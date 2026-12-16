@@ -242,6 +242,7 @@ fn preview_snippet(mut args: InstallMcpArgs) -> Result<String> {
         McpClient::Qoder => render_json_mcp_fragment(&args)?,
         McpClient::WorkBuddy => render_json_mcp_fragment(&args)?,
         McpClient::Mcode => render_json_mcp_fragment(&args)?,
+        McpClient::Junie => render_json_mcp_fragment(&args)?,
         McpClient::Openclaw => render_openclaw(&args)?,
         McpClient::Pi => render_pi(&args)?,
         McpClient::Omp => render_omp(&args)?,
@@ -666,7 +667,8 @@ fn stdio_bridge_entry(args: &InstallMcpArgs) -> Option<serde_json::Value> {
         | McpClient::KiroCli
         | McpClient::Openclaw
         | McpClient::IbmBob
-        | McpClient::Cline => plain(),
+        | McpClient::Cline
+        | McpClient::Junie => plain(),
         McpClient::Qoder => {
             let env = args
                 .auth_token
@@ -996,6 +998,11 @@ pub(crate) fn mcp_config_path_with(
         // mcp-config.json there (project `.mcp.json` / `.github/mcp.json`
         // files are left to `--config-file`).
         McpClient::CopilotCli => copilot_home_in(env("COPILOT_HOME"))?.join("mcp-config.json"),
+        // JetBrains Junie CLI stores user-level MCP servers under
+        // $JUNIE_HOME/mcp/mcp.json (default ~/.junie/mcp/mcp.json).
+        McpClient::Junie => junie_home_in(env("JUNIE_HOME"))?
+            .join("mcp")
+            .join("mcp.json"),
         // Droid's user-level MCP servers live in ~/.factory/mcp.json; a
         // project's `.factory/mcp.json` is left to --config-file.
         McpClient::Droid => factory_home(&home()?).join("mcp.json"),
@@ -1283,6 +1290,21 @@ pub(crate) fn copilot_home_in(env_override: Option<std::ffi::OsString>) -> Resul
         .join(".copilot"))
 }
 
+/// JetBrains Junie CLI's home directory: `$JUNIE_HOME` when set to a
+/// non-empty absolute path, otherwise `~/.junie`.
+pub(crate) fn junie_home() -> Result<PathBuf> {
+    junie_home_in(std::env::var_os("JUNIE_HOME"))
+}
+
+pub(crate) fn junie_home_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
+        return Ok(dir);
+    }
+    Ok(home_dir()
+        .context("could not locate $HOME for Junie CLI configuration")?
+        .join(".junie"))
+}
+
 /// Meta Muse Code's user settings file,
 /// `${XDG_CONFIG_HOME:-~/.config}/muse/settings.json`: the one file both its
 /// hooks and its MCP servers live in. `XDG_CONFIG_HOME` counts only when set
@@ -1520,6 +1542,7 @@ fn json_mcp_location(client: McpClient) -> Option<JsonMcpLocation> {
         | McpClient::Qoder
         | McpClient::WorkBuddy
         | McpClient::Mcode
+        | McpClient::Junie
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::Devin
@@ -2129,7 +2152,9 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
                 entry.insert("headers".into(), json!({"Authorization": b}));
             }
         }
-        McpClient::KiroCli => {
+        McpClient::KiroCli | McpClient::Junie => {
+            // Junie CLI remote HTTP MCP entries use `url` + optional `headers`
+            // and explicitly omit `type` (junie-cli-mcp-configuration.html).
             entry.insert("url".into(), json!(server_url));
             if let Some(b) = &bearer {
                 entry.insert("headers".into(), json!({"Authorization": b}));
@@ -3361,6 +3386,7 @@ mod tests {
             McpClient::ClaudeDesktop,
             McpClient::Cline,
             McpClient::GeminiCli,
+            McpClient::Junie,
         ] {
             let snippet = preview_snippet(args_with_token(client)).unwrap();
             assert!(
@@ -4477,6 +4503,7 @@ mod tests {
             (McpClient::ClaudeCode, "CLAUDE_CONFIG_DIR", ".claude.json"),
             (McpClient::Codex, "CODEX_HOME", "config.toml"),
             (McpClient::CopilotCli, "COPILOT_HOME", "mcp-config.json"),
+            (McpClient::Junie, "JUNIE_HOME", "mcp/mcp.json"),
             (McpClient::Grok, "GROK_HOME", "config.toml"),
             (McpClient::KimiCode, "KIMI_CODE_HOME", "mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", "settings/mcp.json"),
@@ -5060,6 +5087,7 @@ mod tests {
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
             McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Mcode => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Junie => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),
@@ -5106,6 +5134,7 @@ mod tests {
             McpClient::Qoder,
             McpClient::WorkBuddy,
             McpClient::Mcode,
+            McpClient::Junie,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -5158,6 +5187,7 @@ mod tests {
             McpClient::Qoder,
             McpClient::WorkBuddy,
             McpClient::Mcode,
+            McpClient::Junie,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -5288,6 +5318,34 @@ mod tests {
         );
     }
 
+    /// Junie CLI reads MCP servers from `$JUNIE_HOME/mcp/mcp.json` (default
+    /// `~/.junie/mcp/mcp.json`) under `mcpServers`, with HTTP entries using
+    /// `url` + optional `headers` and omitting `"type"`.
+    #[test]
+    fn junie_writes_plain_http_without_type_and_honors_junie_home() {
+        let mut args = args_with_token(McpClient::Junie);
+        args.server_url = Some("http://memory:49374/mcp".into());
+        let entry = build_json_mcp_entry(&args).unwrap();
+        assert!(
+            entry.get("type").is_none(),
+            "Junie HTTP omits type: {entry:#}"
+        );
+        assert_eq!(entry["url"], "http://memory:49374/mcp");
+        assert_eq!(
+            entry["headers"]["Authorization"],
+            "Bearer test-token-deadbeef"
+        );
+        assert!(matches!(
+            json_mcp_location(McpClient::Junie),
+            Some(JsonMcpLocation::RootMcpServers)
+        ));
+        let custom = mcp_config_path_with(McpClient::Junie, &|key| {
+            (key == "JUNIE_HOME").then(|| std::ffi::OsString::from("/custom/junie"))
+        })
+        .unwrap();
+        assert_eq!(custom, PathBuf::from("/custom/junie/mcp/mcp.json"));
+    }
+
     fn render_for_test(client: McpClient) -> String {
         let args = args_for(client);
         match args.client {
@@ -5305,6 +5363,7 @@ mod tests {
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
             McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Mcode => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Junie => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),

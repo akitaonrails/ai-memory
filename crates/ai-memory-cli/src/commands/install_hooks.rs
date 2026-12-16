@@ -794,6 +794,18 @@ pub(crate) fn mcode_hooks_path_in(
         .join("hooks.json"))
 }
 
+/// `$JUNIE_HOME/config.json` (default `~/.junie/config.json`) — JetBrains
+/// Junie CLI's user configuration, where lifecycle hooks live under `hooks`.
+pub(crate) fn junie_config_path() -> anyhow::Result<std::path::PathBuf> {
+    junie_config_path_in(std::env::var_os("JUNIE_HOME"))
+}
+
+pub(crate) fn junie_config_path_in(
+    env_override: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(super::install_mcp::junie_home_in(env_override)?.join("config.json"))
+}
+
 /// `~/.config/zero/hooks.json` — Zero's user-level lifecycle hook config
 /// (issue #156). Zero resolves it under `$XDG_CONFIG_HOME` falling back to
 /// `~/.config`; like the OpenCode plugin path below we target the default
@@ -1581,6 +1593,13 @@ fn run_with_hook_connection(
                 };
                 apply_to_mcode_plugin(&path, &server_url, auth, &config.data_dir, &args)
             }
+            AgentChoice::Junie => {
+                let path = match &args.config_file {
+                    Some(path) => path.clone(),
+                    None => junie_config_path_in(config.runtime_env.var_os("JUNIE_HOME"))?,
+                };
+                apply_to_junie_config(&path, &server_url, auth, &config.data_dir, &args)
+            }
         };
     }
     let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
@@ -1835,6 +1854,13 @@ fn run_with_hook_connection(
             strategy,
             args.absolute_paths,
         ),
+        AgentChoice::Junie => render_junie(
+            &server_url,
+            auth,
+            &config.data_dir,
+            strategy,
+            args.capture_assistant,
+        ),
     }
 }
 
@@ -2057,6 +2083,7 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Qoder => qoder_settings_path().ok()?,
             // `run` resolves it into `args.config_file` before any caller.
             AgentChoice::Mcode => return None,
+            AgentChoice::Junie => junie_config_path().ok()?,
         }
     };
     std::fs::read_to_string(path).ok()
@@ -2335,7 +2362,7 @@ fn infer_installed_mcp_config(
         return Ok(None);
     };
     match client {
-        McpClient::ClaudeCode | McpClient::WorkBuddy | McpClient::Mcode => Ok(
+        McpClient::ClaudeCode | McpClient::WorkBuddy | McpClient::Mcode | McpClient::Junie => Ok(
             infer_json_mcp_config(&content, &["mcpServers", "ai-memory"], "url"),
         ),
         // Codex uses `http_headers`; Grok uses `headers`. The shared TOML
@@ -2539,6 +2566,7 @@ pub(crate) fn mcp_client_for_agent(agent: AgentChoice) -> Option<McpClient> {
         AgentChoice::QwenCode => Some(McpClient::QwenCode),
         AgentChoice::Qoder => Some(McpClient::Qoder),
         AgentChoice::Mcode => Some(McpClient::Mcode),
+        AgentChoice::Junie => Some(McpClient::Junie),
     }
 }
 
@@ -2572,6 +2600,7 @@ pub(crate) fn hook_config_target_with(
         AgentChoice::CopilotCli => copilot_cli_hooks_path_in(env("COPILOT_HOME")),
         AgentChoice::GeminiCli => gemini_settings_path_in(env("GEMINI_CLI_HOME")),
         AgentChoice::QwenCode => qwen_code_settings_path_in(env("QWEN_HOME")),
+        AgentChoice::Junie => junie_config_path_in(env("JUNIE_HOME")),
         AgentChoice::Cline => cline_hooks_path_in(env("HOME")),
         other => anyhow::bail!(
             "{} is not auto-wired by `ai-memory run`",
@@ -2920,6 +2949,7 @@ fn capture_assistant_agent_supported(agent: AgentChoice) -> bool {
             | AgentChoice::OpenCode2
             | AgentChoice::Pi
             | AgentChoice::AntigravityCli
+            | AgentChoice::Junie
     )
 }
 
@@ -9584,6 +9614,98 @@ fn render_qoder(
     Ok(())
 }
 
+/// Merge ai-memory's entries into the `hooks` key of JetBrains Junie CLI's
+/// `config.json` (`$JUNIE_HOME/config.json`, default `~/.junie/config.json`),
+/// keeping every other key and every other hook, idempotently.
+fn apply_to_junie_config(
+    path: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    args: &InstallHooksArgs,
+) -> Result<()> {
+    let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
+    let payload = super::render_shared::build_junie_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        strategy,
+        args.capture_assistant,
+    );
+    let our_hooks = payload
+        .get("hooks")
+        .and_then(serde_json::Value::as_object)
+        .context("internal: build_junie_hooks_payload didn't return a hooks object")?;
+    let outcome = apply_atomic(path, |existing| {
+        mutate_json(existing, |root| {
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .context("`hooks` is present in the Junie config.json but not an object")?;
+            for (event, value) in our_hooks {
+                overlay_event_hooks(hooks, event, value);
+            }
+            Ok(())
+        })
+    })?;
+    println!(
+        "✓ {} {} ({})",
+        outcome.verb(),
+        path.display(),
+        match outcome {
+            ApplyOutcome::Created => "new file",
+            ApplyOutcome::Updated => "backup written next to it",
+            ApplyOutcome::NoOp => "already up to date",
+        }
+    );
+    print!("{JUNIE_INSTALL_NOTES}");
+    Ok(())
+}
+
+const JUNIE_INSTALL_NOTES: &str = "\
+# NOTE: Junie CLI ignores project-local .junie/config.json hooks by default for
+#       safety; hooks live in ~/.junie/config.json (or $JUNIE_HOME/config.json)
+#       and reload automatically across open sessions.
+# NOTE: Junie runs SessionStart in the background and ignores its stdout, so
+#       ai-memory delivers handoffs and recaps on UserPromptSubmit (interactive
+#       TUI). In batch (-p) or ACP sessions, fetch handoffs via MCP
+#       (`memory_handoff_accept`).
+";
+
+/// Print the `hooks` block for `$JUNIE_HOME/config.json` (dry-run counterpart
+/// of [`apply_to_junie_config`]).
+fn render_junie(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    project_strategy: Option<&str>,
+    capture_assistant: bool,
+) -> Result<()> {
+    let payload = super::render_shared::build_junie_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        project_strategy,
+        capture_assistant,
+    );
+    let serialized =
+        serde_json::to_string_pretty(&payload["hooks"]).context("serializing junie hook config")?;
+    println!("# JetBrains Junie CLI hook config — merge under the `hooks` key of");
+    println!("# ~/.junie/config.json (or $JUNIE_HOME/config.json), or re-run with");
+    println!("# --apply to merge it in place.");
+    println!("# AI-memory server URL: {server_url}");
+    if auth_token.is_some() {
+        println!("# Auth: this printed snippet embeds the token in each hook command —");
+        println!("#       treat config.json as sensitive (chmod 600). `--apply` stores it");
+        println!("#       under the data dir instead.");
+    }
+    print!("{JUNIE_INSTALL_NOTES}");
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
 /// Merge ai-memory's entries into IBM Bob's global settings, preserving every
 /// unrelated setting and hook. Bob IDE and Bob Shell both read this file.
 fn apply_to_ibm_bob_settings(
@@ -11284,6 +11406,7 @@ mod tests {
                 AgentChoice::OpenCode2 => "OpenCode 2",
                 AgentChoice::Pi => "Pi",
                 AgentChoice::AntigravityCli => "Antigravity CLI",
+                AgentChoice::Junie => "Junie",
                 other => panic!(
                     "update capture_assistant locale/help sync contract for newly supported {other:?}"
                 ),
@@ -12900,6 +13023,7 @@ mod tests {
             AgentChoice::Codex,
             AgentChoice::Cursor,
             AgentChoice::GeminiCli,
+            AgentChoice::Junie,
             AgentChoice::AntigravityCli,
             AgentChoice::Grok,
             AgentChoice::Zero,

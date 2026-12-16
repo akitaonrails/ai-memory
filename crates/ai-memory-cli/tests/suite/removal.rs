@@ -57,6 +57,7 @@ fn command_with_home(home: &Path) -> Command {
         // variables, so none of them may point outside the sandbox.
         .env_remove("CODEX_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")

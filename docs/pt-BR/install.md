@@ -2347,6 +2347,30 @@ a documentação de hooks do CodeBuddy e as cargas úteis relatadas na v2.164 at
 v2.167; os mantenedores ainda não a executaram de ponta a ponta. Inicie uma nova
 sessão do CodeBuddy após a instalação para que ele carregue os hooks.
 
+### Junie CLI
+
+O **JetBrains Junie CLI** (`junie`, alias `junie-cli`) respeita `JUNIE_HOME`
+(padrão `~/.junie`). Os hooks vivem em `$JUNIE_HOME/config.json` (o Junie
+ignora hooks em `.junie/config.json` do projeto por segurança), o MCP em
+`$JUNIE_HOME/mcp/mcp.json` (`url` + `headers` sem o campo `"type"` para HTTP) e
+as skills em `$JUNIE_HOME/skills` (global) ou `.junie/skills` (projeto):
+
+```bash
+ai-memory setup --agents junie
+# ou separadamente:
+ai-memory install-hooks --agent junie --apply
+ai-memory install-mcp --client junie --apply
+ai-memory install-skills --scope global --agent junie
+```
+
+Como o Junie executa `SessionStart` em background e ignora seu `stdout`, o
+`ai-memory` entrega handoffs pendentes, project briefs e recaps (`reload
+context`) via `UserPromptSubmit` (`hookSpecificOutput.additionalContext`) nas
+sessões TUI interativas. Em execuções batch (`-p`) ou ACP, use a tool MCP
+`memory_handoff_accept`. Edições em `$JUNIE_HOME/config.json` são recarregadas
+automaticamente. O Junie também é suportado por `ai-memory run junie`,
+`uninstall` e `backup-agents`/`restore-agents`.
+
 ### WorkBuddy
 
 O WorkBuddy (`workbuddy`), o agente de código da Tencent, lê os hooks de ciclo

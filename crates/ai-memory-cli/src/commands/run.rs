@@ -647,6 +647,7 @@ const fn run_harness_choice(harness: ManagedHarness) -> RunHarnessChoice {
         ManagedHarness::Copilot => RunHarnessChoice::Copilot,
         ManagedHarness::Gemini => RunHarnessChoice::Gemini,
         ManagedHarness::Qwen => RunHarnessChoice::Qwen,
+        ManagedHarness::Junie => RunHarnessChoice::Junie,
     }
 }
 
@@ -5708,6 +5709,7 @@ fn previous_harness_candidates(agent: AgentKind) -> &'static [ManagedHarness] {
         AgentKind::CopilotCli => &[ManagedHarness::Copilot],
         AgentKind::GeminiCli => &[ManagedHarness::Gemini],
         AgentKind::QwenCode => &[ManagedHarness::Qwen],
+        AgentKind::Junie => &[ManagedHarness::Junie],
         _ => &[],
     }
 }
@@ -7154,6 +7156,7 @@ const fn managed_harness(choice: RunHarnessChoice) -> ManagedHarness {
         RunHarnessChoice::Copilot => ManagedHarness::Copilot,
         RunHarnessChoice::Gemini => ManagedHarness::Gemini,
         RunHarnessChoice::Qwen => ManagedHarness::Qwen,
+        RunHarnessChoice::Junie => ManagedHarness::Junie,
     }
 }
 
@@ -7181,6 +7184,7 @@ const fn managed_harness_from_agent(agent: AgentKind) -> Option<ManagedHarness> 
         AgentKind::CopilotCli => Some(ManagedHarness::Copilot),
         AgentKind::GeminiCli => Some(ManagedHarness::Gemini),
         AgentKind::QwenCode => Some(ManagedHarness::Qwen),
+        AgentKind::Junie => Some(ManagedHarness::Junie),
         _ => None,
     }
 }
@@ -7207,6 +7211,7 @@ pub(crate) fn harness_from_journal_name(name: &str) -> Option<ManagedHarness> {
         "copilot" => Some(ManagedHarness::Copilot),
         "gemini" => Some(ManagedHarness::Gemini),
         "qwen" => Some(ManagedHarness::Qwen),
+        "junie" => Some(ManagedHarness::Junie),
         _ => None,
     }
 }
@@ -7267,6 +7272,7 @@ mod tests {
         ManagedHarness::Copilot,
         ManagedHarness::Gemini,
         ManagedHarness::Qwen,
+        ManagedHarness::Junie,
     ];
 
     /// The exact spelling `append_journal_entry` records for each harness,
@@ -7292,6 +7298,7 @@ mod tests {
             ManagedHarness::Copilot => "copilot",
             ManagedHarness::Gemini => "gemini",
             ManagedHarness::Qwen => "qwen",
+            ManagedHarness::Junie => "junie",
         }
     }
 
@@ -10567,6 +10574,35 @@ mod tests {
         assert_eq!(
             previous_harness_candidates(AgentKind::QwenCode),
             [ManagedHarness::Qwen]
+        );
+    }
+
+    #[test]
+    fn junie_aliases_select_the_managed_adapter() {
+        for name in ["junie", "junie-cli"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("--model"),
+                OsStr::new("sonnet"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Junie, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Junie);
+            assert_eq!(run_harness_choice(ManagedHarness::Junie), choice);
+            assert_eq!(
+                args.native_args,
+                ["--model", "sonnet"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::Junie),
+            Some(ManagedHarness::Junie)
         );
     }
 

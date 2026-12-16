@@ -333,6 +333,14 @@ pub enum AgentKind {
     /// lowercase names otherwise.
     #[serde(rename = "mcode", alias = "minimax-code")]
     MinimaxCode,
+    /// JetBrains Junie CLI (`junie`). Lifecycle hooks in
+    /// `$JUNIE_HOME/config.json` (default `~/.junie/config.json`) send Claude
+    /// Code-shaped payloads (`session_id`, `cwd`, `project_path`, `tool_name`,
+    /// `tool_input`, `tool_use_id`, `tool_response`, `last_assistant_message`).
+    /// `SessionStart` runs in the background and ignores stdout, so handoffs
+    /// and recaps are injected via `UserPromptSubmit` (`additionalContext`).
+    #[serde(rename = "junie", alias = "junie-cli")]
+    Junie,
     /// Anything else (manual capture, future agents).
     Other,
 }
@@ -343,7 +351,7 @@ impl AgentKind {
     /// CHECK constraint accepts every kind (the Zero integration shipped
     /// with the enum variant but without the V26 migration and only a
     /// live test caught it). Extend together with the enum.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::OpenCode,
@@ -376,6 +384,7 @@ impl AgentKind {
         Self::QwenCode,
         Self::Qoder,
         Self::MinimaxCode,
+        Self::Junie,
         Self::Other,
     ];
 
@@ -415,6 +424,7 @@ impl AgentKind {
             Self::QwenCode => "qwen-code",
             Self::Qoder => "qoder",
             Self::MinimaxCode => "mcode",
+            Self::Junie => "junie",
             Self::Other => "other",
         }
     }
@@ -457,6 +467,7 @@ impl AgentKind {
             "qwen-code" | "qwen" | "qwencode" => Self::QwenCode,
             "qoder" => Self::Qoder,
             "mcode" | "minimax-code" | "minimaxcode" => Self::MinimaxCode,
+            "junie" | "junie-cli" => Self::Junie,
             _ => Self::Other,
         }
     }
@@ -542,6 +553,10 @@ impl AgentKind {
                 // Cline CLI runs TaskStart/TaskResume detached by default,
                 // so accepting a single-use handoff there would discard it.
                 | Self::Cline
+                // Junie runs SessionStart in the background and ignores its
+                // stdout / additionalContext (junie-cli-hooks.html), so the
+                // handoff rides UserPromptSubmit instead.
+                | Self::Junie
                 | Self::Other
         )
     }
@@ -564,7 +579,7 @@ impl AgentKind {
     /// [`Self::post_tool_injects_handoff`].
     #[must_use]
     pub fn user_prompt_injects_handoff(self) -> bool {
-        matches!(self, Self::KimiCode)
+        matches!(self, Self::KimiCode | Self::Junie)
     }
 
     /// Whether this agent adds a JSON `context` from the native `user-prompt`
@@ -598,7 +613,12 @@ impl AgentKind {
     pub fn user_prompt_injects_context(self) -> bool {
         matches!(
             self,
-            Self::ClaudeCode | Self::Codex | Self::QwenCode | Self::Qoder | Self::MinimaxCode
+            Self::ClaudeCode
+                | Self::Codex
+                | Self::QwenCode
+                | Self::Qoder
+                | Self::MinimaxCode
+                | Self::Junie
         )
     }
 
@@ -644,7 +664,7 @@ impl AgentKind {
     /// ended).
     #[must_use]
     pub fn reuses_session_id_after_end(self) -> bool {
-        matches!(self, Self::Grok | Self::KimiCode)
+        matches!(self, Self::Grok | Self::KimiCode | Self::Junie)
     }
 }
 
@@ -1071,6 +1091,32 @@ mod tests {
     }
 
     #[test]
+    fn agent_kind_junie_round_trips_and_injects_user_prompt_handoff() {
+        assert_eq!(AgentKind::Junie.as_str(), "junie");
+        for alias in ["junie", "junie-cli"] {
+            assert_eq!(AgentKind::from_wire(alias), AgentKind::Junie, "{alias}");
+        }
+        assert_eq!(
+            serde_json::to_string(&AgentKind::Junie).unwrap(),
+            "\"junie\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentKind>("\"junie\"").unwrap(),
+            AgentKind::Junie
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentKind>("\"junie-cli\"").unwrap(),
+            AgentKind::Junie
+        );
+        assert_eq!(AgentKind::from_wire("junie-2"), AgentKind::Other);
+        assert!(!AgentKind::Junie.session_start_injects_handoff());
+        assert!(AgentKind::Junie.user_prompt_injects_handoff());
+        assert!(AgentKind::Junie.user_prompt_injects_context());
+        assert!(!AgentKind::Junie.post_tool_injects_handoff());
+        assert!(AgentKind::Junie.reuses_session_id_after_end());
+    }
+
+    #[test]
     fn agent_kind_grizzybot_round_trips() {
         assert_eq!(AgentKind::Grizzybot.as_str(), "grizzybot");
         assert_eq!(AgentKind::from_wire("grizzybot"), AgentKind::Grizzybot);
@@ -1161,11 +1207,11 @@ mod tests {
     }
 
     #[test]
-    fn user_prompt_handoff_injection_is_kimi_only() {
+    fn user_prompt_handoff_injection_is_kimi_and_junie_only() {
         for agent in AgentKind::ALL {
             assert_eq!(
                 agent.user_prompt_injects_handoff(),
-                agent == AgentKind::KimiCode,
+                matches!(agent, AgentKind::KimiCode | AgentKind::Junie),
                 "{}",
                 agent.as_str()
             );
@@ -1184,6 +1230,7 @@ mod tests {
                         | AgentKind::QwenCode
                         | AgentKind::Qoder
                         | AgentKind::MinimaxCode
+                        | AgentKind::Junie
                 ),
                 "{}",
                 agent.as_str()

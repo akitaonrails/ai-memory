@@ -1175,6 +1175,49 @@ When a payload omits `cwd`, the native hook uses only `MINIMAX_PROJECT_DIR`.
 There is no `ai-memory run mcode` adapter and no native transcript backfill.
 
 Sources: the `@minimax-ai/code` 0.8.3 package ([npm](https://www.npmjs.com/package/@minimax-ai/code)): its README and the hook, plugin and MCP loaders in its bundle, each checked against a live `mcode exec` and `mcode acp` run.
+## Junie CLI
+
+**Status:** Full first-party support — MCP, lifecycle hooks, Agent Skills,
+token usage extraction, agent backup/restore, and managed workstreams
+(`ai-memory run junie`).
+
+**Config file (MCP):** `$JUNIE_HOME/mcp/mcp.json` (default
+`~/.junie/mcp/mcp.json`), servers under the root `mcpServers` map.
+**Config file (hooks):** `$JUNIE_HOME/config.json` (default
+`~/.junie/config.json`), under `hooks`. **Skills:** `$JUNIE_HOME/skills`
+(global) or `.junie/skills` (project). **Guidelines:** `~/.junie/AGENTS.md`
+(global) or `AGENTS.md` / `.junie/AGENTS.md` (project).
+
+```bash
+ai-memory install-mcp --client junie --apply \
+    --server-url "https://memory.example/mcp" --auth-token "$TOKEN"
+ai-memory install-hooks --agent junie --apply \
+    --server-url "https://memory.example" --auth-token "$TOKEN"
+ai-memory install-skills --scope global --agent junie
+```
+
+The alias `junie-cli` is accepted by every command (`install-mcp`,
+`install-hooks`, `install-skills`, `setup`, `setup-agent`, and `run`).
+
+For HTTP servers, Junie requires `url` and optional `headers` with `"type"`
+omitted. When `--stdio-bridge` is set or the install keeps its bearer token in
+`[auth].bearer_token_file`, `install-mcp` writes a plain stdio `mcp-bridge`
+entry (`command` + `args`, no `"type"`).
+
+The hook installer registers seven native `ai-memory hook` commands without
+`matcher`: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+`Stop` (supporting `--capture-assistant`), `StopFailure`, and `SessionEnd`.
+Project-local `.junie/config.json` hooks are ignored by Junie by default for
+safety, and user-level `$JUNIE_HOME/config.json` reloads automatically across
+open sessions. Because Junie runs `SessionStart` in the background and ignores
+its stdout, pending handoffs, project briefs, and `reload context` recaps are
+injected via `UserPromptSubmit` (`hookSpecificOutput.additionalContext`) in
+interactive TUI sessions; in batch (`-p`) or ACP runs, call
+`memory_handoff_accept` over MCP.
+
+Sources: [Junie CLI hooks](https://junie.jetbrains.com/docs/junie-cli-hooks.html),
+[Junie CLI MCP configuration](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html),
+and [Junie Agent skills](https://junie.jetbrains.com/docs/agent-skills.html).
 
 ---
 

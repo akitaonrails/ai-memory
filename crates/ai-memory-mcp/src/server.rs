@@ -9760,9 +9760,10 @@ impl AiMemoryServer {
         `agent_filenames` for rules-file targets, `managed_skills` for \
         Agent Skill files, and `target_hints` for project/global \
         `.claude/skills`, `.agents/skills`, `.devin/skills`, `.grok/skills`, \
-        `.github/skills`, `.hermes/skills`, Antigravity's `.gemini` skill roots, \
+        `.github/skills`, `.hermes/skills`, `.junie/skills`, Antigravity's `.gemini` skill roots, \
         `$GROK_HOME/skills` (default `~/.grok/skills`), \
-        `$COPILOT_HOME/skills` (default `~/.copilot/skills`), and Devin Windows global roots. \
+        `$COPILOT_HOME/skills` (default `~/.copilot/skills`), \
+        `$JUNIE_HOME/skills` (default `~/.junie/skills`), and Devin Windows global roots. \
         Use when the user asks to install or refresh ai-memory routing in this project. \
         Pass `compact: true` to return the compact routing block that delegates \
         to installed Agent Skills, or when refreshing a file that already uses the compact snippet. \
@@ -9817,6 +9818,7 @@ impl AiMemoryServer {
                 "grok": "AGENTS.md",
                 "copilot_cli": "AGENTS.md",
                 "muse": "AGENTS.md",
+                "junie": "AGENTS.md",
                 "default": "AGENTS.md"
             },
             "managed_skills": managed_skills,
@@ -9828,6 +9830,7 @@ impl AiMemoryServer {
                     "grok": ".grok/skills",
                     "copilot_cli": ".github/skills",
                     "hermes": ".hermes/skills",
+                    "junie": ".junie/skills",
                     "antigravity_cli": ".agents/skills"
                 },
                 "global": {
@@ -9839,6 +9842,7 @@ impl AiMemoryServer {
                     },
                     "grok": "$GROK_HOME/skills (default: ~/.grok/skills)",
                     "copilot_cli": "$COPILOT_HOME/skills (default: ~/.copilot/skills)",
+                    "junie": "$JUNIE_HOME/skills (default: ~/.junie/skills)",
                     "hermes": "~/.hermes/skills",
                     "antigravity_cli": [
                         "~/.gemini/config/skills",

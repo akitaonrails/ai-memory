@@ -162,6 +162,7 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | Qwen Code | Supported |
 | Qoder | Supported |
 | MiniMax Code | Supported |
+| Junie CLI | Supported |
 | VS Code Copilot | MCP-only |
 | Zed | MCP-only |
 | DeepSeek Harness (DSH) | Hooks + MCP |

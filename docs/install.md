@@ -2394,6 +2394,33 @@ CodeBuddy's hook documentation and the payloads reported on v2.164 to
 v2.167; the maintainers have not yet run it end to end. Start a new
 CodeBuddy session after installing so it loads the hooks.
 
+### Junie CLI
+
+JetBrains Junie CLI (`junie`, alias `junie-cli`) honors `JUNIE_HOME` (default
+`~/.junie`). Hooks live in `$JUNIE_HOME/config.json` (Junie ignores
+project-local `.junie/config.json` hooks by default for safety), MCP servers
+live in `$JUNIE_HOME/mcp/mcp.json` (`url` + optional `headers` with `"type"`
+omitted for HTTP), and Agent Skills install to `$JUNIE_HOME/skills` (global) or
+`.junie/skills` (project):
+
+```bash
+ai-memory setup --agents junie
+# or individually:
+ai-memory install-hooks --agent junie --apply
+ai-memory install-mcp --client junie --apply
+ai-memory install-skills --scope global --agent junie
+```
+
+Because Junie runs `SessionStart` in the background and ignores its stdout,
+ai-memory injects pending handoffs, once-per-session project briefs, and
+`reload context` recaps via `UserPromptSubmit`
+(`hookSpecificOutput.additionalContext`) in interactive TUI sessions; in batch
+(`-p`) or ACP runs, call `memory_handoff_accept` over MCP. Edits to
+`$JUNIE_HOME/config.json` reload automatically. Managed workstreams
+(`ai-memory run junie`), session token usage extraction, `uninstall`, and
+`backup-agents`/`restore-agents` are supported. See
+[`mcp-install.md#junie-cli`](mcp-install.md#junie-cli).
+
 ### WorkBuddy
 
 WorkBuddy (`workbuddy`), Tencent's coding agent, reads lifecycle hooks from

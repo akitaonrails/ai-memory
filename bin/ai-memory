@@ -50,6 +50,7 @@
 #   COPILOT_HOME            GitHub Copilot CLI config root (same)
 #   GEMINI_CLI_HOME         Gemini CLI config root (same)
 #   GROK_HOME               Grok CLI config root (same)
+#   JUNIE_HOME              JetBrains Junie CLI config root (same)
 #   KIMI_CODE_HOME          Kimi Code config root (same)
 #   KIRO_HOME               Kiro CLI config root (same)
 #   HERMES_HOME             Hermes config root (same)
@@ -921,6 +922,7 @@ for var in \
   COPILOT_HOME \
   GEMINI_CLI_HOME \
   GROK_HOME \
+  JUNIE_HOME \
   KIMI_CODE_HOME \
   KIRO_HOME \
   HERMES_HOME \

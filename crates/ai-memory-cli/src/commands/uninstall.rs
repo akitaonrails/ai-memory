@@ -21,7 +21,8 @@ use crate::localization::diagnostic;
 use ai_memory_core::routing_skills::{
     AGENTS_SKILL_DIR, CLAUDE_SKILL_DIR, COPILOT_SKILL_DIR, DEVIN_SKILL_DIR, GITHUB_SKILL_DIR,
     GROK_HANDOFF_RULE_FILENAME, GROK_HANDOFF_RULE_MARKER, GROK_RULES_DIR, GROK_SKILL_DIR,
-    HERMES_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+    HERMES_SKILL_DIR, JUNIE_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR,
+    WORKBUDDY_SKILL_DIR,
 };
 use ai_memory_core::{MARKER_END, find_managed_block};
 use anyhow::{Context, Result};
@@ -321,6 +322,10 @@ fn build_plan(
                 install_hooks::qoder_settings_path()?,
                 HookConfigShape::NestedHooksKey,
             ),
+            (
+                install_hooks::junie_config_path_in(env.var_os("JUNIE_HOME"))?,
+                HookConfigShape::NestedHooksKey,
+            ),
         ]);
         // MiniMax Code's local plugin (`<data dir>/plugins/ai-memory/`) consists
         // of `hooks/hooks.json` and `.claude-plugin/plugin.json`. Delete both
@@ -582,6 +587,7 @@ fn build_plan(
             Qoder,
             WorkBuddy,
             Mcode,
+            Junie,
             CopilotCli,
             Droid,
             Swival,
@@ -683,6 +689,7 @@ fn build_plan(
         let appdata = env.var_os("APPDATA").map(PathBuf::from);
         let grok_home = install_mcp::grok_home_in(env.var_os("GROK_HOME")).ok();
         let copilot_home = install_mcp::copilot_home_in(env.var_os("COPILOT_HOME")).ok();
+        let junie_home = install_mcp::junie_home_in(env.var_os("JUNIE_HOME")).ok();
         let hermes_home = hermes_home(env, home.as_deref());
         for root in skill_roots(
             &cwd,
@@ -692,6 +699,7 @@ fn build_plan(
             copilot_home.as_deref(),
             claude_config_dir.as_deref(),
             hermes_home.as_deref(),
+            junie_home.as_deref(),
         ) {
             for skill in MANAGED_SKILLS {
                 push_generated_delete(
@@ -739,6 +747,7 @@ fn build_plan(
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn skill_roots(
     cwd: &Path,
     home: Option<&Path>,
@@ -747,8 +756,9 @@ pub(super) fn skill_roots(
     copilot_home: Option<&Path>,
     claude_config_dir: Option<&Path>,
     hermes_home: Option<&Path>,
+    junie_home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(18);
+    let mut roots = Vec::with_capacity(20);
     push_unique_skill_root(&mut roots, cwd.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(DEVIN_SKILL_DIR).join(SKILLS_DIR));
@@ -756,6 +766,7 @@ pub(super) fn skill_roots(
     push_unique_skill_root(&mut roots, cwd.join(GITHUB_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+    push_unique_skill_root(&mut roots, cwd.join(JUNIE_SKILL_DIR).join(SKILLS_DIR));
     if let Some(home) = home {
         push_unique_skill_root(&mut roots, home.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
@@ -775,6 +786,10 @@ pub(super) fn skill_roots(
         push_unique_skill_root(&mut roots, copilot_root.join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+        let junie_root = junie_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join(JUNIE_SKILL_DIR));
+        push_unique_skill_root(&mut roots, junie_root.join(SKILLS_DIR));
         for root in super::install_skills::antigravity_global_skill_roots(home) {
             push_unique_skill_root(&mut roots, root);
         }
@@ -2053,6 +2068,7 @@ fn mcp_servers_path(client: McpClient) -> Option<&'static [&'static str]> {
         | McpClient::Qoder
         | McpClient::WorkBuddy
         | McpClient::Mcode
+        | McpClient::Junie
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::KimiCode
@@ -2768,22 +2784,22 @@ mod tests {
         let home = Path::new("/home/alice");
         let appdata = Path::new("C:/Users/Alice/AppData/Roaming");
 
-        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None);
+        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None, None);
         assert!(
             roots.contains(&appdata.join("devin").join(SKILLS_DIR)),
             "{roots:?}"
         );
 
-        let without = skill_roots(cwd, Some(home), None, None, None, None, None);
+        let without = skill_roots(cwd, Some(home), None, None, None, None, None, None);
         assert!(
             without.contains(&home.join(".config").join("devin").join(SKILLS_DIR)),
             "{without:?}"
         );
         assert_eq!(
             without.len(),
-            17,
+            19,
             "no phantom root when APPDATA is unset \
-             (claude/agents/devin/grok/copilot/hermes/workbuddy × \
+             (claude/agents/devin/grok/copilot/hermes/workbuddy/junie × \
              project+global, legacy ~/.devin/skills, plus Antigravity's two global roots)"
         );
         assert!(
@@ -2809,6 +2825,7 @@ mod tests {
             None,
             Some(Path::new("/stores/claude")),
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/stores/claude/skills")),
@@ -2827,6 +2844,7 @@ mod tests {
             Some(Path::new("/home/alice")),
             None,
             Some(Path::new("/custom/grok")),
+            None,
             None,
             None,
             None,
@@ -2913,6 +2931,7 @@ mod tests {
             Some(Path::new("/custom/copilot")),
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.github/skills")),
@@ -2932,6 +2951,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             default_home.contains(&PathBuf::from("/home/alice/.copilot/skills")),
@@ -2944,6 +2964,7 @@ mod tests {
         let roots = skill_roots(
             Path::new("/repo"),
             Some(Path::new("/home/alice")),
+            None,
             None,
             None,
             None,
@@ -2971,6 +2992,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/custom/hermes")),
+            None,
         );
         for root in [
             "/repo/.hermes/skills",
@@ -2988,6 +3010,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/home/alice/.hermes")),
+            None,
         );
         let home_hermes_count = default_home
             .iter()
@@ -3008,6 +3031,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.workbuddy/skills")),
@@ -3016,6 +3040,44 @@ mod tests {
         assert!(
             roots.contains(&PathBuf::from("/home/alice/.workbuddy/skills")),
             "{roots:?}"
+        );
+    }
+
+    #[test]
+    fn skill_roots_sweep_junie_project_and_relocated_home() {
+        let roots = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Path::new("/custom/junie")),
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/repo/.junie/skills")),
+            "{roots:?}"
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/custom/junie/skills")),
+            "{roots:?}"
+        );
+        assert!(!roots.contains(&PathBuf::from("/home/alice/.junie/skills")));
+
+        let default_home = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            default_home.contains(&PathBuf::from("/home/alice/.junie/skills")),
+            "{default_home:?}"
         );
     }
 
