@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Scrubbed the same credential shapes in the relay and importer's local
+  spool, queue and preview files as the server does. The shared client
+  scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and Slack tokens,
+  JWTs, base64 JSON tokens, URL credentials and uppercase env assignments
+  such as `OPENAI_API_KEY=…`, so those were written to disk in clear until
+  the server scrubbed them on delivery. (#2963)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
