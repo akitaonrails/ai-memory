@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added the `rerank_overfetch` setting (`AI_MEMORY_RERANK_OVERFETCH`, `1` to
+  `3`) for how many candidates the reranker scores per requested hit. It was
+  fixed at 3, so a slow reranker could only be bounded by its timeout, which
+  discards the whole pass. Lowering it returns the same number of hits from a
+  narrower pool. `memory_query` with `explain=true` now reports how
+  many were selected as `timings.rerank_candidates`. The default stays `3`. (#2984)
+
 - Added `[retrieval] vector_min_cosine`, an opt-in similarity floor for the
   vector streams. The streams had no floor, so once any page had an
   embedding they answered every query; setting the floor (for example

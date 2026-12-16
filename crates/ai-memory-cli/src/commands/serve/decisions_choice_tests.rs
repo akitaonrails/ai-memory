@@ -255,6 +255,16 @@ async fn decisions_choice_configured_server_reorders_through_loopback_decisions(
 }
 
 #[tokio::test]
+async fn rerank_overfetch_reaches_the_configured_stage() {
+    let config = Config {
+        rerank_overfetch: 2,
+        ..choice_config("http://127.0.0.1:9", 20)
+    };
+    let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
+    assert_eq!(setup.server.rerank_stage().unwrap().fetch_limit(4), 8);
+}
+
+#[tokio::test]
 async fn decisions_choice_waits_for_the_configured_foreground_slot() {
     let arrived = Arc::new(Notify::new());
     let release = Arc::new(Semaphore::new(0));

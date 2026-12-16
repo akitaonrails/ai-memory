@@ -142,6 +142,11 @@ log_level = "info"
 # Env equivalent: `AI_MEMORY_RERANK_TIMEOUT_SECS`.
 # rerank_timeout_secs = 20
 
+# How many candidates the reranker scores per requested hit, from 1 to 3 (at
+# most 30 in all). A lower value makes reranking faster but narrows the pool a
+# relevant page can be promoted from. Env equivalent: `AI_MEMORY_RERANK_OVERFETCH`.
+# rerank_overfetch = 3
+
 # --- LLM provider (consolidation, auto-improve, reranker) -----------------
 # With no global or per-task provider, session pages are written heuristically
 # and search needs no provider. A task profile can enable its own LLM features

@@ -1371,7 +1371,8 @@ struct MemoryQueryResponse {
     /// Present only when `explain=true`: wall time per retrieval stream for
     /// the primary search (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`,
     /// `observation_ms`, `rerank_ms`), summed over `scopes`; a stream that
-    /// did not run is omitted. `global=true` reports `fts_ms` only. Not
+    /// did not run is omitted. `rerank_candidates` is how many hits were
+    /// selected for the reranker. `global=true` reports `fts_ms` only. Not
     /// measured at all without `explain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     timings: Option<ai_memory_store::StreamTimings>,
@@ -4318,8 +4319,13 @@ impl AiMemoryServer {
         });
         let hits = hits.map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let rerank_started = (explain && self.rerank.is_some()).then(std::time::Instant::now);
+        let rerank_candidates = self
+            .rerank
+            .as_ref()
+            .map(|stage| stage.candidate_count(hits.len(), limit));
         let (mut hits, rerank_scores) = self.rerank_hits_scored(&args.query, hits, limit).await;
         if let (Some(timings), Some(started)) = (timings.as_mut(), rerank_started) {
+            timings.rerank_candidates = rerank_candidates;
             timings.rerank_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
         // Apply a resolved `min_relevance` floor over the reranker's calibrated
@@ -17011,6 +17017,7 @@ mod tests {
                 .is_some_and(|ms| ms >= 0.0),
             "{explained}"
         );
+        assert_eq!(explained["timings"]["rerank_candidates"], 2, "{explained}");
         let plain = ask(false, false).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(plain.get("timings").is_none(), "{plain}");

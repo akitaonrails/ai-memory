@@ -778,6 +778,7 @@ diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs precisa ser pelo menos 1 segundo (recebido { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS é lido em segundos
 diag-embedding-timeout-secs-must-be-at-least = embedding_timeout_secs precisa ser pelo menos 1 segundo (recebido 0); AI_MEMORY_EMBEDDING_TIMEOUT_SECS é lido em segundos
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs precisa estar entre { $min } e { $max } segundos (recebido { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS é lido em segundos
+diag-rerank-overfetch-must-be-between = rerank_overfetch precisa estar entre 1 e 3 (recebido { $value0 }); AI_MEMORY_RERANK_OVERFETCH é o número de candidatos pontuados por resultado pedido
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs precisa ser pelo menos 1 segundo (recebido { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS é lido em segundos
 diag-parsing-ai-memory-llm-headers-llm-headers = analisando AI_MEMORY_LLM_HEADERS / llm_headers
 diag-validating-llm-fallbacks = validando llm_fallbacks[{ $i }]

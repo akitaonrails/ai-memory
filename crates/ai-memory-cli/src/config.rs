@@ -762,6 +762,11 @@ pub struct Config {
     /// LLM chain falls back across slow free-tier candidates (a hosted 503
     /// can take ~20s alone). Set with `AI_MEMORY_RERANK_TIMEOUT_SECS`.
     pub rerank_timeout_secs: u64,
+    /// How many candidates to fetch and score per requested hit, `1..=3`.
+    /// Defaults to `ai_memory_llm::reranker::RERANK_OVERFETCH` (3). Lower it to
+    /// shorten a slow rerank, at the cost of a narrower pool to promote from.
+    /// Set with `AI_MEMORY_RERANK_OVERFETCH`.
+    pub rerank_overfetch: usize,
     /// Optional embedding provider (`openai`, `voyage`, `google` / `gemini`,
     /// or `openai-compat`).
     pub embedding_provider: Option<String>,
@@ -1911,6 +1916,7 @@ impl Default for Config {
             gemini_safe_schemas: false,
             reranker: None,
             rerank_timeout_secs: ai_memory_llm::reranker::RERANK_TIMEOUT.as_secs(),
+            rerank_overfetch: ai_memory_llm::reranker::RERANK_OVERFETCH,
             embedding_provider: None,
             embedding_model: None,
             embedding_dim: None,
@@ -3563,6 +3569,13 @@ impl Config {
                 "rerank_timeout_secs must be at least 1 second (got {}); \
                  AI_MEMORY_RERANK_TIMEOUT_SECS is read in seconds",
                 config.rerank_timeout_secs
+            );
+        }
+        if !(1..=ai_memory_llm::reranker::RERANK_OVERFETCH).contains(&config.rerank_overfetch) {
+            anyhow::bail!(
+                "rerank_overfetch must be between 1 and 3 (got {}); \
+                 AI_MEMORY_RERANK_OVERFETCH is the number of candidates scored per requested hit",
+                config.rerank_overfetch
             );
         }
         // Parsed (and discarded) here so a malformed header list is rejected
@@ -8004,6 +8017,29 @@ input_token_safety_margin = {margin}
             error.to_string().contains("embedding_timeout_secs"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[test]
+    fn load_defaults_round_trips_and_bounds_the_rerank_overfetch() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        assert_eq!(load("").unwrap().rerank_overfetch, 3);
+        for value in 1..=3 {
+            let cfg = load(&format!("rerank_overfetch = {value}\n")).unwrap();
+            assert_eq!(cfg.rerank_overfetch, value);
+        }
+        for value in [0, 4] {
+            let error = load(&format!("rerank_overfetch = {value}\n"))
+                .expect_err("an out-of-range multiplier must fail closed");
+            assert!(
+                error.to_string().contains("rerank_overfetch"),
+                "unexpected error: {error:#}"
+            );
+        }
     }
 
     #[test]

@@ -1354,6 +1354,10 @@ pub struct StreamTimings {
     /// reranker; the store never sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank_ms: Option<f64>,
+    /// How many candidates were selected for the reranker. Filled by the MCP
+    /// layer, like `rerank_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_candidates: Option<usize>,
 }
 
 impl StreamTimings {
