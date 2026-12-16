@@ -13,6 +13,20 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
+  the workspace: `AgentKind::Junie` and SQLite migration `V126`;
+  `install-hooks` (`$JUNIE_HOME/config.json`, 7 nested matcher-free lifecycle
+  events, opt-in `--capture-assistant` via `last_assistant_message`),
+  `install-mcp` (`$JUNIE_HOME/mcp/mcp.json` HTTP without `"type"` or stdio
+  bridge), `install-skills` (`.junie/skills` and `$JUNIE_HOME/skills`),
+  `setup`, `setup-agent`, `uninstall`, `backup-agents` / `restore-agents`,
+  `ai-memory run junie` (with `--brave` yolo mapping and `--session-id <id>
+  --resume`), `doctor` / `backfill` read-only transcript export from
+  `$JUNIE_HOME/sessions/<id>/events.jsonl` + `summary.json`, session token
+  usage extraction from `SessionCostTrajectorySnapshotEvent`,
+  `memory_install_self_routing` guidance, Web UI display label, and
+  `JUNIE_HOME` forwarding in the Docker wrappers. (#2961)
+
 - Added `[retrieval] vector_min_cosine`, an opt-in similarity floor for the
   vector streams. The streams had no floor, so once any page had an
   embedding they answered every query; setting the floor (for example

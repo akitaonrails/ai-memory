@@ -143,6 +143,12 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         emit_workbuddy(&args)?;
         return Ok(());
     }
+    // Junie CLI: $JUNIE_HOME/config.json (default ~/.junie/config.json) runs
+    // the native `hook` command directly.
+    if matches!(args.agent, AgentChoice::Junie) {
+        emit_junie(&args)?;
+        return Ok(());
+    }
     // IBM Bob's settings run the native hook command directly too.
     if matches!(args.agent, AgentChoice::IbmBob) {
         emit_ibm_bob(&args)?;
@@ -331,7 +337,8 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         | AgentChoice::Cline
         | AgentChoice::QwenCode
         | AgentChoice::Qoder
-        | AgentChoice::Mcode => {
+        | AgentChoice::Mcode
+        | AgentChoice::Junie => {
             bail!(
                 "{}", i18n.text("cli-setup-agent-internal-generated-integration-should-have-returned-before-emitting-staged-h"))
         }
@@ -610,6 +617,32 @@ fn emit_workbuddy(args: &SetupAgentArgs) -> Result<()> {
     println!("# `ai-memory finalize-session --agent workbuddy`.");
     if args.auth_token.is_some() {
         println!("#       Treat settings.json as sensitive (chmod 600).");
+    }
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
+/// Print the `hooks` block for `$JUNIE_HOME/config.json` (default
+/// `~/.junie/config.json`). No scripts are staged: each entry runs the
+/// ai-memory binary's native `hook` command with Junie's event JSON on stdin.
+fn emit_junie(args: &SetupAgentArgs) -> Result<()> {
+    let payload = crate::commands::render_shared::build_junie_hooks_payload(
+        &args.server_url,
+        args.auth_token.as_deref(),
+        None,
+        None,
+        false,
+    );
+    let serialized =
+        serde_json::to_string_pretty(&payload["hooks"]).context("serializing Junie hook config")?;
+    println!("# JetBrains Junie CLI — merge under the `hooks` key of");
+    println!("# ~/.junie/config.json (or $JUNIE_HOME/config.json). Project-local");
+    println!("# .junie/config.json hooks are ignored by default for safety.");
+    println!("# Prefer `ai-memory install-hooks --agent junie --apply` from the host");
+    println!("# that runs Junie.");
+    if args.auth_token.is_some() {
+        println!("#       Treat config.json as sensitive (chmod 600).");
     }
     println!();
     println!("{serialized}");

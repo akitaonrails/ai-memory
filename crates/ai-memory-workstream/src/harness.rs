@@ -159,6 +159,8 @@ pub enum ManagedHarness {
     Gemini,
     /// Qwen Code (`qwen`).
     Qwen,
+    /// JetBrains Junie CLI (`junie`).
+    Junie,
 }
 
 impl ManagedHarness {
@@ -181,6 +183,7 @@ impl ManagedHarness {
             "copilot" | "copilot-cli" => Some(Self::Copilot),
             "gemini" | "gemini-cli" => Some(Self::Gemini),
             "qwen" | "qwen-code" | "qwencode" => Some(Self::Qwen),
+            "junie" | "junie-cli" => Some(Self::Junie),
             _ => None,
         }
     }
@@ -222,6 +225,7 @@ impl ManagedHarness {
             Self::Copilot => AgentKind::CopilotCli,
             Self::Gemini => AgentKind::GeminiCli,
             Self::Qwen => AgentKind::QwenCode,
+            Self::Junie => AgentKind::Junie,
         }
     }
 
@@ -250,6 +254,7 @@ impl ManagedHarness {
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
             Self::Qwen => "qwen",
+            Self::Junie => "junie",
         }
     }
 
@@ -273,6 +278,7 @@ impl ManagedHarness {
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
             Self::Qwen => "qwen",
+            Self::Junie => "junie",
         }
     }
 }
@@ -647,6 +653,19 @@ pub fn build_launch_plan_with_env_lookup(
                 args.extend([OsString::from(selector), OsString::from(&id)]);
                 expected = Some(id);
             }
+            ManagedHarness::Junie => {
+                // Junie CLI generates its own session id (`session-YYMMDD-HHMMSS-xxxx`)
+                // for a fresh session, so only a linked resume injects a
+                // selector (`--session-id <id> --resume`).
+                if let Some(id) = linked_session_id {
+                    args.extend([
+                        OsString::from("--session-id"),
+                        OsString::from(id),
+                        OsString::from("--resume"),
+                    ]);
+                    expected = Some(id.to_string());
+                }
+            }
         }
     }
 
@@ -679,6 +698,7 @@ pub fn apply_yolo(harness: ManagedHarness, args: &mut Vec<OsString>) {
         ManagedHarness::Copilot => Some("--yolo"),
         ManagedHarness::Gemini => Some("--yolo"),
         ManagedHarness::Qwen => Some("--yolo"),
+        ManagedHarness::Junie => Some("--brave"),
     };
     if let Some(flag) = flag {
         // Kimi's `--yolo` has hidden aliases (`--yes`, `--auto-approve`) and
@@ -847,6 +867,20 @@ fn noninteractive_invocation(harness: ManagedHarness, args: &[OsString]) -> bool
                 || qwen_root_positional(args).is_some()
                     && !has_flag(args, &["--prompt-interactive", "-i"])
         }
+        // `--prompt` starts interactive mode with an initial prompt (adoptable);
+        // `--task`, `--output-format`, `--input-format`, `--acp`, `--review`,
+        // and `--demo` run non-interactively or as one-shot modes.
+        ManagedHarness::Junie => has_flag(
+            args,
+            &[
+                "--task",
+                "--output-format",
+                "--input-format",
+                "--acp",
+                "--review",
+                "--demo",
+            ],
+        ),
     }
 }
 
@@ -1175,6 +1209,15 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
         .as_slice(),
         // Every root command in Qwen Code 0.29.6 (`qwen --help`).
         ManagedHarness::Qwen => QWEN_ROOT_COMMANDS,
+        // Root utility subcommands in Junie CLI 26.12 (`junie --help`).
+        ManagedHarness::Junie => [
+            "update",
+            "list-models",
+            "cache",
+            "teleport-session",
+            "continue-session",
+        ]
+        .as_slice(),
     };
     let first = match harness {
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => kiro_root_subcommand(args),
@@ -1299,6 +1342,8 @@ pub fn has_native_session_selector(harness: ManagedHarness, args: &[OsString]) -
                 "--fork-session",
             ],
         ),
+        // Junie CLI uses `--session-id`, `--resume`, and `--fork-session`.
+        ManagedHarness::Junie => has_flag(args, &["--session-id", "--resume", "--fork-session"]),
     }
 }
 
@@ -1343,6 +1388,12 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
                 flag_value(args, &["--resume", "-r", "--session-id"])
             }
         }
+        ManagedHarness::Junie => flag_value(args, &["--session-id"]).map(|value| {
+            value
+                .strip_prefix("junie://sessions/")
+                .unwrap_or(&value)
+                .to_owned()
+        }),
     }
 }
 
@@ -1816,6 +1867,7 @@ pub fn store_override_vars(harness: ManagedHarness) -> &'static [&'static str] {
         ManagedHarness::Copilot => &["COPILOT_HOME"],
         ManagedHarness::Gemini => &["GEMINI_CLI_HOME"],
         ManagedHarness::Qwen => &["QWEN_RUNTIME_DIR", "QWEN_HOME"],
+        ManagedHarness::Junie => &["JUNIE_HOME"],
         ManagedHarness::Crush | ManagedHarness::CommandCode | ManagedHarness::Antigravity => &[],
     }
 }
@@ -2532,6 +2584,8 @@ fn environment_session_dir_with(
         ManagedHarness::Qwen => value("QWEN_RUNTIME_DIR")
             .or_else(|| value("QWEN_HOME"))
             .map(|dir| dir.join("projects")),
+        // Sessions live under `<JUNIE_HOME>/sessions/<session-id>/`.
+        ManagedHarness::Junie => value("JUNIE_HOME").map(|dir| dir.join("sessions")),
     }
 }
 
@@ -5670,5 +5724,95 @@ mod tests {
             qwen_expand_env("$UNSET/${ALSO_UNSET}/$", |_| None),
             "$UNSET/${ALSO_UNSET}/$"
         );
+    }
+
+    #[test]
+    fn junie_launch_resume_yolo_utility_and_home_override_are_wired() {
+        for name in ["junie", "junie-cli"] {
+            assert_eq!(ManagedHarness::from_name(name), Some(ManagedHarness::Junie));
+        }
+        assert_eq!(ManagedHarness::Junie.agent_kind(), AgentKind::Junie);
+        assert_eq!(ManagedHarness::Junie.executable(), "junie");
+        assert_eq!(ManagedHarness::Junie.as_str(), "junie");
+        assert!(!ManagedHarness::Junie.lacks_session_end_hook());
+        assert_eq!(store_override_vars(ManagedHarness::Junie), ["JUNIE_HOME"]);
+        let get = |name: &str| (name == "JUNIE_HOME").then(|| OsString::from("/stores/j"));
+        assert_eq!(
+            environment_session_dir_with(ManagedHarness::Junie, None, None, get).as_deref(),
+            Some(std::path::Path::new("/stores/j/sessions"))
+        );
+
+        let fresh = build_launch_plan(ManagedHarness::Junie, None, vec![], None).unwrap();
+        assert_eq!(fresh.mode, LaunchMode::Session);
+        assert!(fresh.args.is_empty());
+        assert_eq!(fresh.expected_session_id, None);
+
+        let resumed = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from("--model"), OsString::from("sonnet")],
+            Some("session-261214-103654-1dby"),
+        )
+        .unwrap();
+        assert_eq!(
+            strings(&resumed.args),
+            [
+                "--model",
+                "sonnet",
+                "--session-id",
+                "session-261214-103654-1dby",
+                "--resume"
+            ]
+        );
+        assert_eq!(
+            resumed.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        let explicit = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from(
+                "--session-id=junie://sessions/session-261214-103654-1dby",
+            )],
+            Some("session-other"),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        for utility in [
+            "update",
+            "list-models",
+            "cache",
+            "teleport-session",
+            "continue-session",
+        ] {
+            let plan = build_launch_plan(
+                ManagedHarness::Junie,
+                None,
+                vec![OsString::from(utility)],
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{utility}");
+        }
+
+        let mut args = vec![OsString::from("--model"), OsString::from("sonnet")];
+        apply_yolo(ManagedHarness::Junie, &mut args);
+        assert_eq!(strings(&args), ["--model", "sonnet", "--brave"]);
+        apply_yolo(ManagedHarness::Junie, &mut args);
+        assert_eq!(strings(&args), ["--model", "sonnet", "--brave"]);
+
+        assert!(!allows_native_session_adoption(
+            ManagedHarness::Junie,
+            &[OsString::from("--task"), OsString::from("fix bug")]
+        ));
+        assert!(allows_native_session_adoption(
+            ManagedHarness::Junie,
+            &[OsString::from("--prompt"), OsString::from("fix bug")]
+        ));
     }
 }

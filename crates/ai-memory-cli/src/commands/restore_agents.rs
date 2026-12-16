@@ -98,6 +98,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         devin_user_config_dir_in(config.runtime_env.var_os("APPDATA"), None, cfg!(windows));
     let gemini_override = agent_config_home(config.runtime_env.var_os("GEMINI_CLI_HOME"));
     let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
+    let junie_override = agent_config_home(config.runtime_env.var_os("JUNIE_HOME"));
     let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
     let qwen_override = agent_config_home(config.runtime_env.var_os("QWEN_HOME"));
     let mcode_override = agent_config_home(
@@ -112,6 +113,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         devin: devin_override.as_deref(),
         gemini: gemini_override.as_deref(),
         grok: grok_override.as_deref(),
+        junie: junie_override.as_deref(),
         kiro: kiro_override.as_deref(),
         qwen: qwen_override.as_deref(),
         mcode: mcode_override.as_deref(),
@@ -402,6 +404,8 @@ struct TargetOverrides<'a> {
     gemini: Option<&'a Path>,
     /// `GROK_HOME`.
     grok: Option<&'a Path>,
+    /// `JUNIE_HOME`.
+    junie: Option<&'a Path>,
     /// `KIRO_HOME`.
     kiro: Option<&'a Path>,
     /// `QWEN_HOME`.
@@ -487,6 +491,12 @@ fn resolve_target(
     if entry.agent == AgentKind::Grok
         && let Some(custom_dir) = overrides.grok
         && let Some(relative) = entry.target_relative.strip_prefix(".grok/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::Junie
+        && let Some(custom_dir) = overrides.junie
+        && let Some(relative) = entry.target_relative.strip_prefix(".junie/")
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
@@ -834,6 +844,7 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".qwen/",
                 ".qoder/",
                 ".minimax/",
+                ".junie/",
                 ".copilot/skills/",
             ];
             let allowed = matches!(
@@ -859,6 +870,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".vscode/mcp.json",
                 ".cursor/mcp.json",
                 ".grok/config.toml",
+                ".junie/AGENTS.md",
+                ".junie/mcp/mcp.json",
             ];
             const PREFIXES: &[&str] = &[
                 ".claude/skills/",
@@ -868,6 +881,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".devin/skills/",
                 ".grok/skills/",
                 ".github/skills/",
+                ".junie/skills/",
+                ".junie/rules/",
             ];
             let allowed = EXACT.contains(&rel_path)
                 || PREFIXES.iter().any(|prefix| rel_path.starts_with(prefix));
@@ -987,6 +1002,7 @@ mod tests {
                 devin,
                 gemini: None,
                 grok: None,
+                junie: None,
                 kiro: None,
                 qwen: None,
                 mcode: None,

@@ -41,6 +41,7 @@ Project-local targets:
 - `.agents/skills/<skill>/SKILL.md` for cross-client installs.
 - `.grok/skills/<skill>/SKILL.md` for Grok Build CLI installs.
 - `.github/skills/<skill>/SKILL.md` for GitHub Copilot CLI installs.
+- `.junie/skills/<skill>/SKILL.md` for JetBrains Junie CLI installs.
 
 Global targets:
 
@@ -50,11 +51,13 @@ Global targets:
   `~/.grok/skills/<skill>/SKILL.md`).
 - `$COPILOT_HOME/skills/<skill>/SKILL.md` for GitHub Copilot CLI installs
   (default: `~/.copilot/skills/<skill>/SKILL.md`).
+- `$JUNIE_HOME/skills/<skill>/SKILL.md` for JetBrains Junie CLI installs
+  (default: `~/.junie/skills/<skill>/SKILL.md`).
 
 Use platform-aware path joining. Do not build paths by string concatenation.
 
 ## Refresh guidance
 
-For an agent-side refresh, call the install-routing tool (pass `compact: true` if the target file already uses the compact snippet or if managed Agent Skills handle detailed routing). Its returned `target_hints` are authoritative for skill roots: choose the right instruction filename from `agent_filenames`, write the markered block with the agent's file-edit tool, and write each managed skill file below the selected hint using its `relative_path`. When a hint is an array, install the skill under every listed root. Claude Code normally uses `CLAUDE.md` and `.claude/skills`; Codex, OpenCode, Cursor, Gemini CLI, and AGENTS-aware clients normally use `AGENTS.md` and `.agents/skills`; Antigravity uses `AGENTS.md` and `.agents/skills` in a project, with separate App/IDE and CLI roots globally; Grok Build CLI uses `AGENTS.md` and `.grok/skills`; GitHub Copilot CLI uses `AGENTS.md` and `.github/skills` unless the project says otherwise.
+For an agent-side refresh, call the install-routing tool (pass `compact: true` if the target file already uses the compact snippet or if managed Agent Skills handle detailed routing). Its returned `target_hints` are authoritative for skill roots: choose the right instruction filename from `agent_filenames`, write the markered block with the agent's file-edit tool, and write each managed skill file below the selected hint using its `relative_path`. When a hint is an array, install the skill under every listed root. Claude Code normally uses `CLAUDE.md` and `.claude/skills`; Codex, OpenCode, Cursor, Gemini CLI, and AGENTS-aware clients normally use `AGENTS.md` and `.agents/skills`; Antigravity uses `AGENTS.md` and `.agents/skills` in a project, with separate App/IDE and CLI roots globally; Grok Build CLI uses `AGENTS.md` and `.grok/skills`; GitHub Copilot CLI uses `AGENTS.md` and `.github/skills` unless the project says otherwise; JetBrains Junie CLI uses `AGENTS.md` (or `.junie/AGENTS.md` / `~/.junie/AGENTS.md`) and `.junie/skills` (or `$JUNIE_HOME/skills` globally).
 
 For a CLI refresh, prefer the canonical install command. The snippet and skills must be updated from the same core-owned assets so they do not drift.

@@ -192,6 +192,7 @@ fn skills_for(agent: AgentChoice) -> InstallSkillsAgent {
         AgentChoice::Hermes => InstallSkillsAgent::Hermes,
         AgentChoice::AntigravityCli => InstallSkillsAgent::Antigravity,
         AgentChoice::WorkBuddy => InstallSkillsAgent::WorkBuddy,
+        AgentChoice::Junie => InstallSkillsAgent::Junie,
         _ => InstallSkillsAgent::Agents,
     }
 }
@@ -2285,5 +2286,25 @@ mod tests {
             );
             assert_eq!(unit.path.exists(), existing);
         }
+    }
+
+    #[test]
+    fn detect_agents_discovers_junie_via_sessions_and_maps_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join(".junie/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let found = detect_agents(tmp.path(), &|_| None, &|_| None);
+        assert!(
+            found.iter().any(|(agent, evidence)| {
+                *agent == AgentChoice::Junie
+                    && matches!(evidence, Found::SessionStore(p) if p == &sessions)
+            }),
+            "expected Junie session store detection, got {found:?}"
+        );
+        assert_eq!(skills_for(AgentChoice::Junie), InstallSkillsAgent::Junie);
+        let plan = AgentPlan::new(AgentChoice::Junie, None);
+        assert_eq!(plan.mcp, Some(McpClient::Junie));
+        assert_eq!(plan.skills, InstallSkillsAgent::Junie);
     }
 }
