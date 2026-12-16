@@ -25,6 +25,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `voyage`, `google`, `copilot`). They used a fixed 120 seconds (300 for
   `copilot`) that no setting changed. Unset keeps those defaults. (#2922)
 
+- Added local rendering of Mermaid flowchart, sequence, class and state
+  diagrams in wiki pages, with expandable source and a code fallback for
+  unsupported diagrams, including any with non-ASCII text. (#2908)
+
 - Added `--apply` support to `install-hooks --agent hermes` and
   `install-mcp --client hermes`. Both commands can add missing entries to
   the profile's `config.yaml` with a backup. Hermes still handles hook

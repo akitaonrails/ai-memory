@@ -144,6 +144,33 @@ Home or End while focused on the tabs to navigate by keyboard. "Inbox" and
 "Link graph" open their own pages. The tabs wrap on mobile without hiding
 destinations off-screen.
 
+## Mermaid diagrams in wiki pages
+
+Open an existing wiki page in the built-in browser or add a fenced
+`mermaid` block to a page. For example, this draws a flowchart.
+
+```mermaid
+flowchart LR
+  Agent --> Memory
+  Memory --> SQLite
+  Memory --> Wiki
+```
+
+The server draws static images locally with `mermaid-rs-renderer`. No
+JavaScript, network requests to diagram services or migration are needed.
+Expand **View Mermaid source** to copy the code. Page downloads keep the
+original Markdown.
+
+The viewer supports a subset of Mermaid flowcharts, sequence, class and
+state diagrams. It leaves unsupported blocks, detected
+syntax errors and diagrams with custom styles, initialization directives or clickable
+nodes as code. Diagrams containing non-ASCII text (accented letters, for
+example) also stay code, because measuring that text would make the renderer
+read the system fonts and write a font cache on a page view. The same fallback applies when both rendering slots are
+busy. Each page tries up to eight diagrams, each limited to 8 KiB of source,
+128 lines, 32 ampersands, 64 nodes, 96 edges and 12 subgraphs. The SVG
+must fit within 8192 pixels on each axis and 256 KiB.
+
 ## Agent inbox and directed messages
 
 Queue a request for a project, optionally targeting a harness such as Codex
