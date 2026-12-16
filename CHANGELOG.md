@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Opened a session from the management console at its first observation. The
+  session list's "Inspect" link carried the list's own `offset`, so on the
+  second page of sessions (offset 20) the session screen skipped its first 20
+  observations, and a shorter session showed an empty page. (#2974)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
