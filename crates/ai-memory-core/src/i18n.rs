@@ -691,6 +691,18 @@ mod tests {
     }
 
     #[test]
+    fn web_labels_built_in_rust_have_portuguese_entries() {
+        let pt = Localizer::new(Language::PortugueseBrazil);
+        assert_eq!(pt.label("Observation 42"), "Observação 42");
+        assert_eq!(pt.label("This page contradicts"), "Esta página contradiz");
+        assert_eq!(pt.label("Contradicted by"), "Contradita por");
+        assert_eq!(
+            pt.text("web-unreadable-project"),
+            "Um projeto que você não pode ler"
+        );
+    }
+
+    #[test]
     fn language_aliases_and_posix_locale_spellings() {
         for value in ["pt-BR", "pt_BR.UTF-8", "pt", "PT-br", "pt_BR@variant"] {
             assert_eq!(value.parse(), Ok(Language::PortugueseBrazil));

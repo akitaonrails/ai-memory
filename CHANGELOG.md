@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Translated the last fixed web labels that stayed in English on a pt-BR
+  page: a contradicting page's "This page contradicts" / "Contradicted by",
+  a page source's "Observation N", and the mailbox fallbacks for an untitled
+  message and a sender you cannot read. The project page now names an
+  untitled message the way `/inbox` does instead of showing `(no subject)`.
+  (#2980)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
