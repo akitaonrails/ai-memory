@@ -364,7 +364,7 @@ The document route adds these boundaries:
 
 - It accepts one explicit regular file on Unix, refuses a final-component
   symlink, opens with `O_NOFOLLOW`, and verifies the opened inode. The source
-  defaults to a 32 MiB cap (configurable via `--max-file-bytes` up to 128 MiB).
+  is capped at 32 MiB.
   Document import currently fails closed on native Windows; use WSL2 until
   equivalent handle identity checks are implemented.
 - Office ZIP containers are preflighted before extraction: at most 4,096

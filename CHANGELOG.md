@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Ended an SRT or WebVTT cue at a separator line that holds only spaces or a
+  tab. `ai-memory-importer document` split cues on empty lines only, so such
+  a line merged two cues and the next cue's number and timing line were
+  imported as caption text. The importer README also no longer mentions a
+  `--max-file-bytes` flag that does not exist; the document source cap is a
+  fixed 32 MiB. (#2982)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
