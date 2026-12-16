@@ -27006,6 +27006,7 @@ mod tests {
             project: Some("secret".to_string()),
             path: ai_memory_core::PagePath::new("notes/s.md").unwrap(),
             relation: None,
+            bare_markdown: None,
         };
         store
             .writer

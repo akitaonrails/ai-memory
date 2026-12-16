@@ -3095,10 +3095,15 @@ fn replace_links_in_tx(
         }
         let to_page_id = latest_page_id_for_link(tx, &page.workspace_id, &page.project_id, link)?;
         let to_page_blob = to_page_id.as_ref().map(|id| &id.as_bytes()[..]);
+        let bare = link
+            .bare_markdown
+            .as_ref()
+            .filter(|_| link.project.is_none());
         tx.execute(
             "INSERT INTO links \
-                 (from_page_id, to_page_id, to_workspace, to_project, to_path, link_type) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (from_page_id, to_page_id, to_workspace, to_project, to_path, link_type, \
+                  bare_root, bare_root_page, bare_beside, bare_beside_page) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 from_page_id.as_bytes(),
                 to_page_blob,
@@ -3107,6 +3112,10 @@ fn replace_links_in_tx(
                 link.path.as_str(),
                 link.relation
                     .map_or("references", ai_memory_core::Relation::as_str),
+                bare.map(|b| b.root.as_str()),
+                bare.map(|b| b.root_page.as_str()),
+                bare.map(|b| b.beside.as_str()),
+                bare.map(|b| b.beside_page.as_str()),
             ],
         )?;
     }
@@ -3349,6 +3358,7 @@ fn reresolve_project_only_links_after_move_in_tx(
             project: Some(to_project),
             path: PagePath::new(to_path)?,
             relation: None,
+            bare_markdown: None,
         };
         let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
         tx.execute(
@@ -3418,6 +3428,7 @@ fn reresolve_workspace_qualified_links_to_moved_project_in_tx(
             project: Some(project_name.clone()),
             path: PagePath::new(to_path)?,
             relation: None,
+            bare_markdown: None,
         };
         let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
         tx.execute(
@@ -3502,6 +3513,7 @@ fn reresolve_links_after_merge_in_tx(
             project: to_project,
             path: PagePath::new(to_path)?,
             relation: None,
+            bare_markdown: None,
         };
         let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
         tx.execute(
@@ -9985,6 +9997,7 @@ fn reresolve_links_naming_renamed_workspace_in_tx(
             project: Some(to_project),
             path: PagePath::new(to_path)?,
             relation: None,
+            bare_markdown: None,
         };
         let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
         tx.execute(
@@ -11457,6 +11470,7 @@ fn reresolve_links_after_session_page_move_in_tx(
             project: to_project,
             path: PagePath::new(to_path)?,
             relation: None,
+            bare_markdown: None,
         };
         let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
         tx.execute(
@@ -12108,6 +12122,7 @@ pub(crate) mod tests {
             project: Some("api".into()),
             path: PagePath::new(target_path).unwrap(),
             relation: None,
+            bare_markdown: None,
         };
         // An observer in a third workspace names the renamed workspace by its
         // old and its new name, and names an unrelated workspace as a control.
@@ -12122,6 +12137,7 @@ pub(crate) mod tests {
             project: Some("api".into()),
             path: PagePath::new(target_path).unwrap(),
             relation: None,
+            bare_markdown: None,
         });
         let local_id = upsert_page(&mut conn, &local).unwrap();
 
@@ -12180,6 +12196,7 @@ pub(crate) mod tests {
             project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
             path: PagePath::new(target_path).unwrap(),
             relation: None,
+            bare_markdown: None,
         });
         let source_id = upsert_page(&mut conn, &source).unwrap();
         conn.execute(
@@ -15334,6 +15351,162 @@ pub(crate) mod tests {
         }
     }
 
+    /// #2954: the V119 triggers re-resolve a bare Markdown link whenever the
+    /// page of either reading appears, is evicted (`is_latest = 0`), moves or
+    /// is deleted, on any write path. A page with the same path in another
+    /// project never moves the link, a link that lands on a target the page
+    /// already links is dropped as a fresh extraction would dedupe it, and a
+    /// row written without readings keeps its target.
+    #[test]
+    fn bare_markdown_links_follow_their_readings_on_every_page_change() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let bare = |root: &str, beside: &str| LinkTarget {
+            workspace: None,
+            project: None,
+            path: PagePath::new(root).unwrap(),
+            relation: None,
+            bare_markdown: Some(ai_memory_core::BareMarkdownLink {
+                root: PagePath::new(root).unwrap(),
+                root_page: PagePath::new(root).unwrap(),
+                beside: PagePath::new(beside).unwrap(),
+                beside_page: PagePath::new(beside).unwrap(),
+            }),
+        };
+        let plain = |path: &str| LinkTarget {
+            workspace: None,
+            project: None,
+            path: PagePath::new(path).unwrap(),
+            relation: None,
+            bare_markdown: None,
+        };
+        let mut source = page(
+            ws,
+            proj,
+            "notes/a.md",
+            "[b](b.md) [c](c.md) [d](d.md) [[notes/d.md]]",
+        );
+        source.links = vec![
+            bare("b.md", "notes/b.md"),
+            bare("c.md", "notes/c.md"),
+            bare("d.md", "notes/d.md"),
+            plain("notes/d.md"),
+            plain("e.md"),
+        ];
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+        conn.execute(
+            "INSERT INTO links (from_page_id, to_path, link_type) \
+             VALUES (?1, 'f.md', 'references')",
+            params![source_id.as_bytes()],
+        )
+        .unwrap();
+        let targets = |conn: &Connection| -> Vec<(String, bool)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT to_path, to_page_id IS NOT NULL FROM links \
+                     WHERE from_page_id = ?1 ORDER BY to_path",
+                )
+                .unwrap();
+            stmt.query_map(params![source_id.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        let row = |path: &str, resolved: bool| (path.to_owned(), resolved);
+        assert_eq!(
+            targets(&conn),
+            [
+                row("b.md", false),
+                row("c.md", false),
+                row("d.md", false),
+                row("e.md", false),
+                row("f.md", false),
+                row("notes/d.md", false),
+            ]
+        );
+
+        upsert_page(&mut conn, &page(ws, other, "notes/b.md", "other project")).unwrap();
+        assert_eq!(
+            targets(&conn)[0],
+            row("b.md", false),
+            "a sibling path in another project does not move the link"
+        );
+
+        upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling")).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "notes/c.md", "sibling")).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "notes/d.md", "sibling")).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "e.md", "root")).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "notes/f.md", "sibling")).unwrap();
+        assert_eq!(
+            targets(&conn),
+            [
+                row("e.md", true),
+                row("f.md", false),
+                row("notes/b.md", true),
+                row("notes/c.md", true),
+                row("notes/d.md", true),
+            ],
+            "the siblings appeared, the bare d.md link merged into the wikilink, \
+             and the row stored without readings kept its target"
+        );
+
+        upsert_page(&mut conn, &page(ws, proj, "b.md", "root")).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "c.md", "root")).unwrap();
+        assert_eq!(
+            targets(&conn),
+            [
+                row("b.md", true),
+                row("c.md", true),
+                row("e.md", true),
+                row("f.md", false),
+                row("notes/d.md", true),
+            ],
+            "a root page wins once it exists"
+        );
+
+        conn.execute(
+            "UPDATE pages SET is_latest = 0 WHERE workspace_id = ?1 AND project_id = ?2 \
+             AND path = 'b.md'",
+            params![ws.as_bytes(), proj.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pages SET path = 'moved.md' WHERE workspace_id = ?1 AND project_id = ?2 \
+             AND path = 'c.md'",
+            params![ws.as_bytes(), proj.as_bytes()],
+        )
+        .unwrap();
+        assert_eq!(
+            targets(&conn),
+            [
+                row("e.md", true),
+                row("f.md", false),
+                row("notes/b.md", true),
+                row("notes/c.md", true),
+                row("notes/d.md", true),
+            ],
+            "an evicted or moved root page uncovers the sibling"
+        );
+
+        assert!(
+            delete_page(
+                &mut conn,
+                ws,
+                proj,
+                &PagePath::new("notes/b.md").unwrap(),
+                None
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            targets(&conn)[0],
+            row("b.md", false),
+            "with neither page left the link falls back to the root path"
+        );
+    }
+
     #[test]
     fn conditional_page_batch_is_all_or_nothing() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
@@ -16768,6 +16941,7 @@ pub(crate) mod tests {
             project: Some("infra".into()),
             path: PagePath::new("runbooks/02.md").unwrap(),
             relation: None,
+            bare_markdown: None,
         }];
         let source_id = upsert_page(&mut conn, &source).unwrap();
 
@@ -16830,6 +17004,7 @@ pub(crate) mod tests {
             project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
             path: PagePath::new("python-env.md").unwrap(),
             relation: None,
+            bare_markdown: None,
         }];
         let source_id = upsert_page(&mut conn, &source).unwrap();
 
@@ -16937,6 +17112,7 @@ pub(crate) mod tests {
             project: Some("infra".into()),
             path: PagePath::new("runbooks/02.md").unwrap(),
             relation: None,
+            bare_markdown: None,
         }];
         let source_id = upsert_page(&mut conn, &source).unwrap();
         let target_id = upsert_page(
@@ -19046,6 +19222,7 @@ pub(crate) mod tests {
                 project: Some("infra".into()),
                 path: tgt("notes/target.md"),
                 relation: None,
+                bare_markdown: None,
             },
             // Explicit workspace-qualified control: must stay on default/infra.
             LinkTarget {
@@ -19053,6 +19230,7 @@ pub(crate) mod tests {
                 project: Some("infra".into()),
                 path: tgt("notes/target.md"),
                 relation: None,
+                bare_markdown: None,
             },
             // Bare same-project control: follows the moved page by id.
             LinkTarget {
@@ -19060,6 +19238,7 @@ pub(crate) mod tests {
                 project: None,
                 path: tgt("notes/local.md"),
                 relation: None,
+                bare_markdown: None,
             },
             // Implicit cross-project with no destination in the new workspace.
             LinkTarget {
@@ -19067,6 +19246,7 @@ pub(crate) mod tests {
                 project: Some("other".into()),
                 path: tgt("notes/x.md"),
                 relation: None,
+                bare_markdown: None,
             },
         ];
         let source_id = upsert_page(&mut conn, &source).unwrap();
@@ -19143,6 +19323,7 @@ pub(crate) mod tests {
             project: Some("movable-fixture".into()),
             path: PagePath::new("notes/target.md").unwrap(),
             relation: None,
+            bare_markdown: None,
         };
         let mut observer = page(third_ws, observer_project, "notes/observer.md", "o");
         observer.links = vec![link("default"), link("moved")];
@@ -19193,6 +19374,7 @@ pub(crate) mod tests {
             project: project.map(str::to_owned),
             path: PagePath::new(path).unwrap(),
             relation: None,
+            bare_markdown: None,
         };
 
         let mut source_page = page(default_ws, source, "notes/source-only.md", "s");
@@ -22206,6 +22388,7 @@ pub(crate) mod tests {
             project: project.map(str::to_owned),
             path: PagePath::new(target_path).unwrap(),
             relation: None,
+            bare_markdown: None,
         };
         let mut local = page(default, target, "notes/local.md", "local");
         local.links = vec![
@@ -22281,6 +22464,7 @@ pub(crate) mod tests {
             project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
             path: PagePath::new(target_path).unwrap(),
             relation: None,
+            bare_markdown: None,
         });
         let source_id = upsert_page(&mut conn, &source).unwrap();
         conn.execute(

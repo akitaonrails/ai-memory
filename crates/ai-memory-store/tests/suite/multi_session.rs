@@ -5771,6 +5771,7 @@ async fn memory_health_orphans_ignore_links_from_a_superseded_version() {
         project: None,
         path: PagePath::new("notes/b.md").unwrap(),
         relation: None,
+        bare_markdown: None,
     }];
     store.writer.upsert_page(a_v1).await.unwrap();
 
@@ -5827,6 +5828,7 @@ async fn memory_health_orphans_ignore_links_from_an_expired_page() {
         project: None,
         path: PagePath::new(path).unwrap(),
         relation: None,
+        bare_markdown: None,
     };
 
     for path in ["notes/expired_target.md", "notes/live_target.md"] {

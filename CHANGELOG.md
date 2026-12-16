@@ -13,6 +13,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept a bare Markdown link's stored target in step with the pages that exist.
+  A link such as `[b](b.md)` on `notes/a.md` names the root page when it
+  exists, else the page beside it. That answer was fixed when the linking page
+  was written, so the live link graph depended on write order and differed
+  from a clean reindex: a sibling written later got no backlink, and a root
+  page created or deleted later left the link on the wrong page. The link now
+  keeps both readings and re-resolves when either page appears, is evicted,
+  moves or is deleted. Links stored before this release keep their target
+  until the linking page is written again or `ai-memory reindex` runs. (#2954)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses

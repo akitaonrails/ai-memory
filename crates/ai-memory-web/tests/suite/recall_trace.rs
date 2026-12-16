@@ -1093,6 +1093,7 @@ async fn kind_and_tier_filters_hold_in_every_stream() {
                 project: None,
                 path: PagePath::new("procedures/quokka.md").unwrap(),
                 relation: None,
+                bare_markdown: None,
             }],
             author_id: None,
             expires_at: None,

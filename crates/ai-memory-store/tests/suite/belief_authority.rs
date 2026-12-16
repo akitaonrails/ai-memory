@@ -335,6 +335,7 @@ async fn a_live_contradiction_lowers_confidence() {
                 project: None,
                 path: PagePath::new("notes/target.md").unwrap(),
                 relation: Some(Relation::Contradicts),
+                bare_markdown: None,
             }],
         ))
         .await
@@ -443,6 +444,7 @@ async fn contradiction_to_expired_target_does_not_lower_confidence() {
                 project: None,
                 path: PagePath::new("notes/expired_target.md").unwrap(),
                 relation: Some(Relation::Contradicts),
+                bare_markdown: None,
             }],
         ))
         .await
@@ -462,6 +464,7 @@ async fn contradiction_to_expired_target_does_not_lower_confidence() {
                 project: None,
                 path: PagePath::new("notes/live_target.md").unwrap(),
                 relation: Some(Relation::Contradicts),
+                bare_markdown: None,
             }],
         ))
         .await

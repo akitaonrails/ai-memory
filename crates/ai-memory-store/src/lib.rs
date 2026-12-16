@@ -2509,12 +2509,14 @@ mod tests {
                 project: Some("infra".into()),
                 path: PagePath::new("runbooks/02.md").unwrap(),
                 relation: None,
+                bare_markdown: None,
             },
             LinkTarget {
                 workspace: None,
                 project: Some("nope".into()),
                 path: PagePath::new("ghost.md").unwrap(),
                 relation: None,
+                bare_markdown: None,
             },
         ];
         store.writer.upsert_page(dep).await.unwrap();
@@ -3978,6 +3980,7 @@ mod tests {
             project: None,
             path: PagePath::new("target.md").unwrap(),
             relation: Some(ai_memory_core::Relation::Fixes),
+            bare_markdown: None,
         }];
         store.writer.upsert_page(source).await.unwrap();
 
@@ -12003,12 +12006,14 @@ mod tests {
                 project: None,
                 path: ai_memory_core::PagePath::new("notes/b.md").unwrap(),
                 relation: Some(ai_memory_core::Relation::Fixes),
+                bare_markdown: None,
             },
             ai_memory_core::LinkTarget {
                 workspace: None,
                 project: None,
                 path: ai_memory_core::PagePath::new("notes/c.md").unwrap(),
                 relation: None,
+                bare_markdown: None,
             },
         ];
         store.writer.upsert_page(page).await.unwrap();

@@ -263,6 +263,7 @@ async fn memory_query_explain_surfaces_the_typed_graph_edge() {
         project: None,
         path: PagePath::new("target.md").unwrap(),
         relation: Some(Relation::Fixes),
+        bare_markdown: None,
     }];
     h.store.writer.upsert_page(source).await.unwrap();
 

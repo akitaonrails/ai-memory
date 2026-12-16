@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, LinkTarget, PagePath};
+use ai_memory_core::{
+    BareMarkdownLink, DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, LinkTarget, PagePath,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{WikiError, WikiResult};
@@ -156,8 +158,18 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
 
 /// A normalised link key: `(workspace, project, path)`. `workspace` and
 /// `project` are `None` for a link that resolves within the source page's
-/// own project. Collected in a `BTreeSet` so output is deduped + stable.
+/// own project.
 type LinkKey = (Option<String>, Option<String>, String);
+
+/// A [`LinkKey`] plus a bare Markdown link's root and beside readings
+/// ([`bare_markdown_readings`]). Collected in a `BTreeSet` so output is
+/// deduped + stable.
+type ExtractedLink = (
+    Option<String>,
+    Option<String>,
+    String,
+    Option<(String, String)>,
+);
 
 /// Active code fence delimiter and its opening run length (CommonMark §4.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,7 +238,7 @@ fn extract_links_with_pages(
     page_path: &PagePath,
     page_exists: &dyn Fn(&PagePath) -> bool,
 ) -> Vec<LinkTarget> {
-    let mut out: BTreeSet<LinkKey> = BTreeSet::new();
+    let mut out: BTreeSet<ExtractedLink> = BTreeSet::new();
     let mut fence: Option<CodeFence> = None;
 
     for line in body.lines() {
@@ -241,12 +253,20 @@ fn extract_links_with_pages(
     }
 
     out.into_iter()
-        .filter_map(|(workspace, project, path)| {
+        .filter_map(|(workspace, project, path, readings)| {
             PagePath::new(path).ok().map(|path| LinkTarget {
                 workspace,
                 project,
                 path,
                 relation: None,
+                bare_markdown: readings.and_then(|(root, beside)| {
+                    Some(BareMarkdownLink {
+                        root_page: existence_key(&root)?,
+                        root: PagePath::new(root).ok()?,
+                        beside_page: existence_key(&beside)?,
+                        beside: PagePath::new(beside).ok()?,
+                    })
+                }),
             })
         })
         .collect()
@@ -426,6 +446,7 @@ fn relation_links(frontmatter: &serde_json::Value, page: Option<&PagePath>) -> V
                 project,
                 path,
                 relation: Some(relation),
+                bare_markdown: None,
             });
         }
     }
@@ -956,7 +977,7 @@ fn escape_markdown_link_label(label: &str) -> String {
         .replace(')', r"\)")
 }
 
-fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKey>) {
+fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<ExtractedLink>) {
     let mut rest = line;
     while let Some(start) = rest.find("[[") {
         let after_start = &rest[start + 2..];
@@ -969,7 +990,7 @@ fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKe
         let unlabelled = raw.split_once('|').map_or(raw, |(target, _)| target).trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         if let Some(path) = normalize_link_target(&path_part, page_path) {
-            out.insert((workspace, project, path));
+            out.insert((workspace, project, path, None));
         }
         rest = &after_start[end + 2..];
     }
@@ -979,7 +1000,7 @@ fn extract_markdown_links(
     line: &str,
     page_path: &PagePath,
     page_exists: &dyn Fn(&PagePath) -> bool,
-    out: &mut BTreeSet<LinkKey>,
+    out: &mut BTreeSet<ExtractedLink>,
 ) {
     // Track labels in one pass: rescanning an unmatched outer label would
     // make repeated `[` quadratic and hide valid inner links.
@@ -1009,11 +1030,12 @@ fn extract_markdown_links(
                     && let Some((raw, target_end)) = parse_link_destination(&line[pos + 1..])
                 {
                     if !image
-                        && let Some(path) = clean_link_target(raw, false).and_then(|target| {
+                        && let Some(target) = clean_link_target(raw, false)
+                        && let Some(path) =
                             resolve_markdown_link_path(page_path, &target, page_exists)
-                        })
                     {
-                        out.insert((None, None, path));
+                        let readings = bare_markdown_readings(page_path, &target);
+                        out.insert((None, None, path, readings));
                     }
                     pos += target_end + 2;
                     // Images may appear in a link's label; links may not.
@@ -1251,15 +1273,9 @@ pub fn resolve_markdown_link_path(
         return from_root;
     }
     let exists = |path: &Option<String>| {
-        path.as_deref().is_some_and(|path| {
-            let last_segment = path.rsplit_once('/').map_or(path, |(_, s)| s);
-            let key = if last_segment.contains('.') {
-                PagePath::new(path)
-            } else {
-                PagePath::new(format!("{path}.md"))
-            };
-            key.is_ok_and(|key| page_exists(&key))
-        })
+        path.as_deref()
+            .and_then(existence_key)
+            .is_some_and(|key| page_exists(&key))
     };
     if exists(&from_root) {
         return from_root;
@@ -1269,6 +1285,37 @@ pub fn resolve_markdown_link_path(
         beside
     } else {
         from_root
+    }
+}
+
+/// The root and beside readings of a bare Markdown link on a nested page,
+/// when they differ. `None` for an explicit (`/`, `./`, `../`) target, on a
+/// root-level page, or when either reading names nothing. The store keeps
+/// both readings so it can re-resolve the link when either page appears or
+/// disappears, which is what keeps the live link graph equal to a clean
+/// reindex (#2954).
+fn bare_markdown_readings(page_path: &PagePath, target: &str) -> Option<(String, String)> {
+    if target.starts_with('/')
+        || [".", ".."].contains(&target)
+        || target.starts_with("./")
+        || target.starts_with("../")
+        || !page_path.as_str().contains('/')
+    {
+        return None;
+    }
+    let from_root = resolve_relative(page_path, target, true)?;
+    let beside = resolve_relative(page_path, target, false)?;
+    (beside != from_root).then_some((from_root, beside))
+}
+
+/// The page whose existence decides a Markdown link path: the path itself,
+/// or `<path>.md` for an extensionless last segment, as the index keys it.
+fn existence_key(path: &str) -> Option<PagePath> {
+    let last_segment = path.rsplit_once('/').map_or(path, |(_, s)| s);
+    if last_segment.contains('.') {
+        PagePath::new(path).ok()
+    } else {
+        PagePath::new(format!("{path}.md")).ok()
     }
 }
 

@@ -5758,6 +5758,107 @@ mod tests {
         assert_eq!(links_of("batch/a.md").await, ["batch/c.md", "r.md"]);
     }
 
+    /// #2954: a bare Markdown link re-resolves when the page of either of its
+    /// readings appears or disappears, so the live link graph matches a clean
+    /// reindex of the same tree whatever order the pages were written in. The
+    /// root-deletion case is @diegosteffen's reproduction from the issue.
+    #[tokio::test]
+    async fn bare_markdown_links_match_a_clean_reindex_in_any_write_order() {
+        enum Step {
+            Write(&'static str, &'static str),
+            Delete(&'static str),
+        }
+        use Step::{Delete, Write};
+        let pages = ["b.md", "notes/a.md", "notes/b.md", "notes/explicit.md"];
+        let graph = |store: &Store, ws: WorkspaceId, proj: ProjectId| {
+            let reader = store.reader.clone();
+            async move {
+                let mut edges = Vec::new();
+                for page in pages {
+                    let Ok(links) = reader.page_links(ws, proj, page.into(), None).await else {
+                        continue;
+                    };
+                    edges.extend(links.links.into_iter().map(|l| (page, "->", l.path)));
+                    edges.extend(links.backlinks.into_iter().map(|l| (page, "<-", l.path)));
+                }
+                edges.sort_unstable();
+                edges
+            }
+        };
+        let cases: [(&str, &[Step]); 3] = [
+            (
+                "linking page written before the sibling",
+                &[
+                    Write("notes/a.md", "see [b](b.md)"),
+                    Write("notes/b.md", "sibling"),
+                ],
+            ),
+            (
+                "root page created after the sibling resolved",
+                &[
+                    Write("notes/b.md", "sibling"),
+                    Write("notes/a.md", "see [b](b.md)"),
+                    Write("b.md", "root"),
+                ],
+            ),
+            (
+                "root page deleted",
+                &[
+                    Write("notes/b.md", "sibling"),
+                    Write("b.md", "root"),
+                    Write("notes/a.md", "[bare](b.md)"),
+                    Write("notes/explicit.md", "[explicit](./b.md)"),
+                    Delete("b.md"),
+                ],
+            ),
+        ];
+        for (case, steps) in cases {
+            let tmp = TempDir::new().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+            let proj = store
+                .writer
+                .get_or_create_project(ws, "p", None)
+                .await
+                .unwrap();
+            let wiki = Wiki::new(tmp.path(), store.writer.clone())
+                .unwrap()
+                .with_store_reader(store.reader.clone());
+            for step in steps {
+                match *step {
+                    Write(path, body) => {
+                        wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                            .await
+                            .unwrap();
+                    }
+                    Delete(path) => {
+                        assert!(
+                            wiki.delete_page(ws, proj, &PagePath::new(path).unwrap(), None, None)
+                                .await
+                                .unwrap()
+                        );
+                    }
+                }
+            }
+            let live = graph(&store, ws, proj).await;
+
+            let fresh = TempDir::new().unwrap();
+            copy_tree(&tmp.path().join("wiki"), &fresh.path().join("wiki"));
+            let rebuilt = Store::open(fresh.path()).unwrap();
+            Wiki::new(fresh.path(), rebuilt.writer.clone())
+                .unwrap()
+                .reindex_all()
+                .await
+                .unwrap();
+            let expected = graph(&rebuilt, ws, proj).await;
+            assert!(!expected.is_empty(), "{case}");
+            assert_eq!(
+                live, expected,
+                "{case}: live links must match a clean reindex"
+            );
+        }
+    }
+
     /// OKF v0.3 (§5) reads a bare `YYYY-MM-DD` timestamp as the START of that
     /// day in UTC (`00:00:00Z`), whereas ai-memory's `expires_at` TTL reads a
     /// bare date as the END of that day (`23:59:59.999999Z`). The derived

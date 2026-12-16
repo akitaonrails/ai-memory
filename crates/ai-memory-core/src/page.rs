@@ -594,6 +594,28 @@ pub struct LinkTarget {
     /// Typed relation carried by this edge; `None` = a plain reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<Relation>,
+    /// For a bare Markdown link on a nested page, the two pages it can name.
+    /// `path` is the one that resolved when the source page was written; the
+    /// store re-resolves the link when either page appears or disappears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_markdown: Option<BareMarkdownLink>,
+}
+
+/// The two readings of a bare Markdown link (`[b](b.md)`) on a nested page:
+/// the project-root page wins when it exists, else the page beside the
+/// linking page, else the root path. Each reading keeps the stored link path
+/// and the page path whose existence decides it (an extension-less target
+/// names `<path>.md`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BareMarkdownLink {
+    /// Root-relative reading, as stored in the link.
+    pub root: PagePath,
+    /// Page whose existence selects `root`.
+    pub root_page: PagePath,
+    /// Reading relative to the linking page's directory.
+    pub beside: PagePath,
+    /// Page whose existence selects `beside` when `root_page` is missing.
+    pub beside_page: PagePath,
 }
 
 /// The closed typed-edge vocabulary (2.0 item 3). Declared in a page's
@@ -648,6 +670,7 @@ impl LinkTarget {
             project: None,
             path,
             relation: None,
+            bare_markdown: None,
         }
     }
 

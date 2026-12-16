@@ -55,6 +55,7 @@ fn same_project_link(path: &str) -> ai_memory_core::LinkTarget {
         project: None,
         path: PagePath::new(path).unwrap(),
         relation: None,
+        bare_markdown: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn contradiction_link(path: &str) -> ai_memory_core::LinkTarget {
         project: None,
         path: PagePath::new(path).unwrap(),
         relation: Some(Relation::Contradicts),
+        bare_markdown: None,
     }
 }
 
@@ -73,6 +75,7 @@ fn cross_project_link(project: &str, path: &str) -> ai_memory_core::LinkTarget {
         project: Some(project.to_string()),
         path: PagePath::new(path).unwrap(),
         relation: None,
+        bare_markdown: None,
     }
 }
 
