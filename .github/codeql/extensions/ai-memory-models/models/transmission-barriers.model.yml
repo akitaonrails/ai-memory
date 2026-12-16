@@ -22,8 +22,11 @@
 #    was newest: GHSA #155 was dismissed on `/handoff`, and alert #254 then
 #    reopened it on the `/hook/attach/poll` sink (#2113). Routing every hook URL
 #    through this one builder and barriering its return stops the class at a
-#    single choke point instead of dismissing each new sink. The agent name,
-#    routing hints, session id and repo fingerprints in the URL are not secrets.
+#    single choke point instead of dismissing each new sink. The lifecycle
+#    event URL goes through it too: since #2952 a hook whose spool is not
+#    writable POSTs that URL directly, which reopened the class as alert #255.
+#    The agent name, routing hints, session id and repo fingerprints in the
+#    URL are not secrets.
 #
 # Each barrier sits on one function's return value, so a credential reaching a
 # url by any other path is still reported. The CLI test
