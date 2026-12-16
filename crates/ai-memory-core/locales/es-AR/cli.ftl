@@ -530,6 +530,7 @@ cli-project-registry-canonicalizing-project-binding-checkout = normalizando el c
 cli-project-registry-locking-client-project-registry = bloqueando el registro de proyectos del cliente
 cli-project-registry-serializing-client-project-registry = serializando el registro de proyectos del cliente
 cli-read-page-path = ruta: { $value0 }{ "\u000A" }
+cli-read-page-source = origen: { $value0 }{ "\u000A" }
 cli-recent-page-s = { $value0 } página(s):{ "\u000A" }
 cli-recovery-acquiring-the-recovery-spool-lock = obteniendo el bloqueo del spool de recuperación
 cli-recovery-restoring-previously-quarantined-hook-events = restaurando eventos de hooks que estaban en cuarentena

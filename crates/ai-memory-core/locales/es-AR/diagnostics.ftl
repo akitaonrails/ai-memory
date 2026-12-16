@@ -788,6 +788,7 @@ diag-consolidation-max-output-tokens-must-be-at = consolidation.max_output_token
 diag-consolidation-chunk-input-tokens-cannot-exceed = consolidation.chunk_input_tokens ({ $chunk }) no puede superar consolidation.max_input_tokens ({ $max })
 diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_tokens tiene que dejar al menos { $minimum } caracteres para una etapa de map ({ $chunk } tokens con input_token_safety_margin = { $margin } da { $chars }); subí chunk_input_tokens o input_token_safety_margin
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs tiene que ser al menos 1 segundo (se recibió { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS se lee en segundos
+diag-embedding-timeout-secs-must-be-at-least = embedding_timeout_secs tiene que ser al menos 1 segundo (se recibió 0); AI_MEMORY_EMBEDDING_TIMEOUT_SECS se lee en segundos
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs tiene que estar entre { $min } y { $max } segundos (se recibió { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS se lee en segundos
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs tiene que ser al menos 1 segundo (se recibió { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS se lee en segundos
 diag-parsing-ai-memory-llm-headers-llm-headers = analizando AI_MEMORY_LLM_HEADERS / llm_headers
@@ -1116,6 +1117,7 @@ diag-healthcheck-url-must-be-an-http-or-https-base-url-with-a-host-and-no-creden
 diag-profile-min-sessions-must-be-at = profile.min_sessions debe ser al menos 1
 diag-llm-max-background-per-project-must-be-at-least = llm_max_background_per_project debe ser al menos 1 (se recibió 0); AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT limita las llamadas en segundo plano simultáneas por proyecto
 diag-retrieval-tool-result-weight-must-be = retrieval.tool_result_weight debe estar entre 0 y 1 (se recibió { $value0 }); escala el ranking RRF de las páginas tool_result (1 desactiva la degradación)
+diag-retrieval-vector-min-cosine-must-be = retrieval.vector_min_cosine debe estar entre 0 y 1 (se recibió { $value0 }); es la similitud coseno mínima que necesita un resultado del flujo vectorial (0 desactiva el piso)
 diag-loading-local-cross-encoder-reranker = cargando el reranker cross-encoder local (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = ruta de página no válida: { $value0 }
 diag-profile-disconnect-incomplete = la desconexión del perfil no se completó

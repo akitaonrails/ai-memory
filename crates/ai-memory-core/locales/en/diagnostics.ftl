@@ -780,12 +780,14 @@ diag-retrieval-default-result-limit-must-be = retrieval.default_result_limit mus
 diag-retrieval-min-relevance-must-be = retrieval.min_relevance must be between 0 and 1 (got { $value0 }); it sets the lowest calibrated reranker relevance a memory_query hit may have when a call gives no explicit min_relevance
 diag-retrieval-history-retention-must-be = retrieval.history_retention_per_session must be at least 1 (got 0); it caps how many retrieval records are kept per session when retrieval.record_history is on
 diag-retrieval-tool-result-weight-must-be = retrieval.tool_result_weight must be between 0 and 1 (got { $value0 }); it scales RRF ranking for tool_result pages (1 disables demotion)
+diag-retrieval-vector-min-cosine-must-be = retrieval.vector_min_cosine must be between 0 and 1 (got { $value0 }); it is the minimum cosine similarity a vector-stream hit needs (0 disables the floor)
 diag-consolidation-input-token-safety-margin-must-be = consolidation.input_token_safety_margin must be in (0.0, 1.0] (got { $safety_margin }); it scales the approximate input-token budget
 diag-consolidation-max-input-tokens-must-leave-at = consolidation.max_input_tokens must leave at least { $required_input_chars } characters for the prompt ({ $min_input_tokens } tokens at the default input_token_safety_margin) (got { $value0 }, which is { $effective_input_chars } at input_token_safety_margin = { $safety_margin }); below that the system prompt and page conventions leave no room for observations. Raise max_input_tokens, or raise input_token_safety_margin towards 1.0
 diag-consolidation-max-output-tokens-must-be-at = consolidation.max_output_tokens must be at least { $min_output_tokens } (got { $value0 }); below that a structured consolidation response is unlikely to fit
 diag-consolidation-chunk-input-tokens-cannot-exceed = consolidation.chunk_input_tokens ({ $chunk }) cannot exceed consolidation.max_input_tokens ({ $max })
 diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_tokens must leave at least { $minimum } characters for a map stage ({ $chunk } tokens at input_token_safety_margin = { $margin } gives { $chars }); raise chunk_input_tokens or input_token_safety_margin
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS is read in seconds
+diag-embedding-timeout-secs-must-be-at-least = embedding_timeout_secs must be at least 1 second (got 0); AI_MEMORY_EMBEDDING_TIMEOUT_SECS is read in seconds
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs must be between { $min } and { $max } seconds (got { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS is read in seconds
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS is read in seconds
 diag-parsing-ai-memory-llm-headers-llm-headers = parsing AI_MEMORY_LLM_HEADERS / llm_headers
