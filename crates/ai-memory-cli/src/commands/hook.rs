@@ -15900,6 +15900,29 @@ mod tests {
         assert!(proc_url.contains("auto_handoff=0"), "{proc_url}");
     }
 
+    #[derive(Clone)]
+    struct FailFinishOnce {
+        seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: usize,
+        failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn fail_finish_once(
+        axum::extract::State(state): axum::extract::State<FailFinishOnce>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        use std::sync::atomic::Ordering;
+        if request.uri().path().ends_with("/finish") {
+            let seen = state.seen.fetch_add(1, Ordering::SeqCst) + 1;
+            if seen == state.fail_at && !state.failed.swap(true, Ordering::SeqCst) {
+                return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+        }
+        next.run(request).await
+    }
+
     #[tokio::test]
     async fn hook_attach_claude_stop_and_session_end_catch_up_over_4096_events() {
         use ai_memory_hooks::{
@@ -16001,7 +16024,20 @@ mod tests {
             home_dir: Some(home.to_string_lossy().into_owned()),
             trusted_proxy_identity: false,
         };
-        let app = hook_router(hook_state).merge(workstream_router(ws_state));
+        // #2890: deterministically inject a transient refusal on the 8th
+        // 512-event finish batch (the last of Page 1). The import must retry it
+        // instead of silently stopping at 3,584 events.
+        let fail_finish = FailFinishOnce {
+            seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_at: 8,
+            failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let app = hook_router(hook_state)
+            .merge(workstream_router(ws_state))
+            .layer(axum::middleware::from_fn_with_state(
+                fail_finish.clone(),
+                fail_finish_once,
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_url = format!("http://{addr}");
@@ -16095,6 +16131,10 @@ mod tests {
         assert_eq!(
             tail_after_stop1[0].sequence, 4_096,
             "first Stop must import Page 1 (4,096 events) and advance source_cursor"
+        );
+        assert!(
+            fail_finish.failed.load(std::sync::atomic::Ordering::SeqCst),
+            "the one-shot transient 429 must have been injected"
         );
         assert_eq!(tail_after_stop1[0].content, "stop-turn-4095");
 

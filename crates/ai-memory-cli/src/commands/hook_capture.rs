@@ -1459,8 +1459,17 @@ pub(crate) async fn post_attach_poll(
         .ok()
 }
 
+/// Backoff before retrying a transient workstream finish refusal once.
+const WORKSTREAM_FINISH_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
 /// Best-effort `POST /workstream/runs/{id}/finish` batch upload for a
 /// hook-attached session's `Stop` or `SessionEnd` sync (#2113).
+///
+/// A transient refusal (429 backpressure, 408, 5xx, or a post-connect timeout)
+/// is retried once after a short backoff: dropping the batch mid-catch-up
+/// otherwise truncates the import until the next hook (#2890). Replay is safe
+/// because `finish_workstream_run` skips already-stored `event_id`s. Connect
+/// failures and permanent 4xx refusals are not retried.
 pub(crate) async fn post_workstream_finish(
     client: &reqwest::Client,
     url: &str,
@@ -1468,36 +1477,57 @@ pub(crate) async fn post_workstream_finish(
     timeout: Duration,
     request: &ai_memory_core::FinishManagedRunRequest,
 ) -> bool {
-    let mut req = client
-        .post(url)
-        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
-        .timeout(timeout)
-        .json(request);
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    }
-    let result = req.send().await;
-    let success = result.as_ref().is_ok_and(|resp| resp.status().is_success());
-    // A short catch-up in CI otherwise shows only the event count (#2890).
-    // Keep URLs, session IDs and transcript contents out of test output.
-    #[cfg(test)]
-    if !success {
-        let reason = match &result {
-            Ok(resp) => format!("HTTP {}", resp.status()),
-            Err(err) => format!(
-                "transport error (timeout={}, connect={})",
-                err.is_timeout(),
-                err.is_connect()
-            ),
+    let mut attempt = 0_u8;
+    loop {
+        let mut req = client
+            .post(url)
+            .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+            .timeout(timeout)
+            .json(request);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let result = req.send().await;
+        let success = result.as_ref().is_ok_and(|resp| resp.status().is_success());
+        if success {
+            return true;
+        }
+        let retryable = match &result {
+            Ok(resp) => {
+                let status = resp.status();
+                status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status.is_server_error()
+            }
+            Err(err) => err.is_timeout() && !err.is_connect(),
         };
-        eprintln!(
-            "workstream finish failed: {reason}; events={}, has_cursor={}, complete={}",
-            request.events.len(),
-            request.source_cursor.is_some(),
-            request.complete
-        );
+        let will_retry = retryable && attempt == 0;
+        if will_retry {
+            attempt = 1;
+            tokio::time::sleep(WORKSTREAM_FINISH_RETRY_BACKOFF).await;
+            continue;
+        }
+        // A short catch-up in CI otherwise shows only the event count (#2890).
+        // Keep URLs, session IDs and transcript contents out of test output.
+        #[cfg(test)]
+        {
+            let reason = match &result {
+                Ok(resp) => format!("HTTP {}", resp.status()),
+                Err(err) => format!(
+                    "transport error (timeout={}, connect={})",
+                    err.is_timeout(),
+                    err.is_connect()
+                ),
+            };
+            eprintln!(
+                "workstream finish failed: {reason}; events={}, has_cursor={}, complete={}",
+                request.events.len(),
+                request.source_cursor.is_some(),
+                request.complete
+            );
+        }
+        return false;
     }
-    success
 }
 
 #[cfg(test)]

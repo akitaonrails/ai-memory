@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Retried a transiently refused workstream finish batch once during the hook
+  transcript catch-up. A `429`, `5xx` or post-connect timeout on one of the
+  512-event batches used to stop the import mid-page and truncate a `Stop` or
+  `SessionEnd` catch-up until the next hook; the retry replays the batch (the
+  store skips stored event ids). Connect failures and other 4xx are not
+  retried. (#2890)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
