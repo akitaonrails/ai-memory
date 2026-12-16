@@ -42,7 +42,7 @@ version in [`docs/changelog/`](docs/changelog/):
   its own, so the newest top-level rollout is resumed. (#2951, #2953)
 - Stopped the wiki watcher from scanning every page in a project once
   per subdirectory when a batch of directory changes arrives together.
-  It now walks each project once per batch.
+  It now walks each project once per batch. (#2989)
 - Renumbered the duplicated `8n` row in `docs/security-boundaries.md`. The
   messaging inbox cap row reused the id of the per-response usage boundary,
   so the two could not be told apart by id. The usage boundary keeps `8n`,
