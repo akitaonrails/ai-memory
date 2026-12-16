@@ -7,7 +7,8 @@
 //!    modified, we read it from disk, parse the frontmatter, and
 //!    `reindex_page` against the store. Own-writes are absorbed by the
 //!    store's sha256 short-circuit, so the loop terminates after one no-op
-//!    reindex.
+//!    reindex. Directory events trigger one project walk per project
+//!    in each batch the debouncer releases.
 //! 2. **Reconciliation tick** every 300s walks the entire wiki tree and
 //!    reindexes page markdown files (excluding `_meta.md`, bootstrap files,
 //!    raw event ledgers, and symlinks). Catches any events the OS dropped
@@ -412,12 +413,7 @@ async fn run_loop_with_interval(
                 }
             }, if next_flush.is_some() => {
                 let ready = pending.drain_ready(tokio::time::Instant::now());
-                for (path, kind) in ready {
-                    if shutdown.is_requested() {
-                        break;
-                    }
-                    handle_event_with_shutdown(&wiki, kind, &path, &mut shutdown).await;
-                }
+                handle_ready_events(&wiki, ready, &mut shutdown).await;
             }
             _ = tick.tick() => {
                 let first_seeded_pass = !fingerprints_seeded;
@@ -493,15 +489,37 @@ fn is_git_internal(root: &Path, path: &Path) -> bool {
     })
 }
 
+async fn handle_ready_events(
+    wiki: &Wiki,
+    ready: Vec<(PathBuf, EventKind)>,
+    shutdown: &mut ShutdownSignal,
+) {
+    // Each directory event walks its whole project. A tree copied into the
+    // wiki can report many subdirectories in the same debounce flush.
+    let mut scanned = HashSet::new();
+    for (path, kind) in ready {
+        if shutdown.is_requested() {
+            break;
+        }
+        handle_event_with_shutdown(wiki, kind, &path, &mut scanned, shutdown).await;
+    }
+}
+
 #[cfg(test)]
 async fn handle_event(wiki: &Wiki, kind: EventKind, raw_path: &Path) {
-    handle_event_with_shutdown(wiki, kind, raw_path, &mut ShutdownSignal::never()).await;
+    handle_ready_events(
+        wiki,
+        vec![(raw_path.to_owned(), kind)],
+        &mut ShutdownSignal::never(),
+    )
+    .await;
 }
 
 async fn handle_event_with_shutdown(
     wiki: &Wiki,
     kind: EventKind,
     raw_path: &Path,
+    scanned: &mut HashSet<PathBuf>,
     shutdown: &mut ShutdownSignal,
 ) {
     // Nothing to index, but the next auto-commit must stage it.
@@ -546,10 +564,11 @@ async fn handle_event_with_shutdown(
         let Some((ws, proj, proj_root)) = extract_project_dir_ids(wiki.root(), raw_path) else {
             return;
         };
-        if wiki.validate_project_root(ws, proj).is_err() {
-            return;
+        if !scanned.contains(&proj_root)
+            && reindex_project_dir_with_shutdown(wiki, ws, proj, proj_root.clone(), shutdown).await
+        {
+            scanned.insert(proj_root);
         }
-        reindex_project_dir_with_shutdown(wiki, ws, proj, proj_root, shutdown).await;
         return;
     }
     if !ft.is_file() || is_tempfile(raw_path) {
@@ -590,9 +609,7 @@ async fn handle_event_with_shutdown(
     }
 }
 
-/// Returns `false` when the directory was skipped because the store has no
-/// row for it — the same orphan case `reconcile` counts as `skipped_orphans`,
-/// surfaced here so the skip is testable on this path too.
+/// Returns `false` if the scope was skipped or the directory walk failed.
 #[cfg(test)]
 async fn reindex_project_dir(
     wiki: &Wiki,
@@ -642,11 +659,11 @@ async fn reindex_project_dir_with_shutdown(
         Ok(Ok(pages)) => pages,
         Ok(Err(e)) => {
             warn!(error = %e, "watcher directory walk failed");
-            return true;
+            return false;
         }
         Err(e) => {
             warn!(error = %e, "watcher directory walk task failed");
-            return true;
+            return false;
         }
     };
 
@@ -2333,6 +2350,45 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path.as_str(), "external.md");
+    }
+
+    #[tokio::test]
+    async fn directory_events_scan_each_project_once_per_flush() {
+        let (log, _guard, _companion) = crate::markdown::log_capture::capture_warns();
+        let (tmp, store, wiki, ws, proj) = setup().await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let mut ready = Vec::new();
+        for (id, name) in [(proj, "first.md"), (other, "second.md")] {
+            let root = proj_dir(&tmp, ws, id);
+            let nested = root.join("notes");
+            std::fs::create_dir_all(&nested).unwrap();
+            // Each parse emits a warning even if the store skips the unchanged page.
+            std::fs::write(
+                root.join(name),
+                "---\nrelations:\n  fixes: [\"notes/draft.txt\"]\n---\n\nbody\n",
+            )
+            .unwrap();
+            ready.push((root, EventKind::Modify(notify::event::ModifyKind::Any)));
+            ready.push((nested, EventKind::Create(notify::event::CreateKind::Folder)));
+        }
+
+        for flush in 1..=2 {
+            handle_ready_events(&wiki, ready.clone(), &mut ShutdownSignal::never()).await;
+            for name in ["first.md", "second.md"] {
+                let parses = log
+                    .text()
+                    .lines()
+                    .filter(|line| {
+                        line.contains("relation target is not a page") && line.contains(name)
+                    })
+                    .count();
+                assert_eq!(parses, flush, "{name} after flush {flush}");
+            }
+        }
     }
 
     /// The watcher reports what the next auto-commit must stage: removals,
