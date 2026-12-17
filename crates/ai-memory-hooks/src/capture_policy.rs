@@ -387,6 +387,7 @@ pub(crate) fn tool_payload_fields(agent: AgentKind, raw: &Value) -> Option<(&str
         // MiniMax Code's Claude-format plugin hooks carry the same three
         // fields; `tool_use_id` is the provider's call id (mcode 0.8.3).
         | AgentKind::MinimaxCode
+        | AgentKind::Junie
         // Devin CLI's PreToolUse / PostToolUse carry `tool_name` /
         // `tool_input`; an in-tree PostToolUse fixture also has
         // `tool_use_id` (docs.devin.ai lifecycle-hooks).
@@ -496,6 +497,7 @@ pub(crate) fn tool_observation_metadata(
                             | AgentKind::QwenCode
                             | AgentKind::Qoder
                             | AgentKind::MinimaxCode
+                            | AgentKind::Junie
                             | AgentKind::KimiCode
                             | AgentKind::Devin
                     ) {
@@ -601,6 +603,29 @@ pub(crate) fn tool_observation_outcome(agent: AgentKind, raw: &Value) -> ToolOut
         // (MoonshotAI/kimi-code hooks.md).
         // OpenClaw's `after_tool_call` carries optional `error` (string);
         // absence of error is not success (docs.openclaw.ai tool-policy).
+        // JetBrains Junie CLI's PostToolUse carries `tool_response.exit_code`
+        // for finished `Bash`/`powershell` calls (junie-cli-hooks.html). A
+        // non-zero exit code proves a failed shell command; 0 proves success;
+        // a top-level `error` string covers future PostToolUseFailure payloads.
+        AgentKind::Junie => {
+            if raw
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|error| !error.is_empty())
+            {
+                ToolOutcome::Error
+            } else {
+                match raw
+                    .get("tool_response")
+                    .and_then(|response| response.get("exit_code"))
+                    .and_then(Value::as_i64)
+                {
+                    Some(0) => ToolOutcome::Success,
+                    Some(_) => ToolOutcome::Error,
+                    None => ToolOutcome::Unknown,
+                }
+            }
+        }
         AgentKind::Zcode
         | AgentKind::Muse
         | AgentKind::QwenCode
@@ -1447,6 +1472,7 @@ fn extract(agent: AgentKind, raw: &Value) -> Extracted<'_> {
         // lowercase names otherwise (`read`/`write` take `path`, `edit` takes
         // `file_path`); either spelling is a shared name (mcode 0.8.3).
         | AgentKind::MinimaxCode
+        | AgentKind::Junie
         | AgentKind::Devin
         | AgentKind::Hermes
         | AgentKind::KiroCli
@@ -5456,6 +5482,7 @@ mod tests {
             AgentKind::QwenCode,
             AgentKind::Qoder,
             AgentKind::MinimaxCode,
+            AgentKind::Junie,
             AgentKind::KimiCode,
             AgentKind::OpenCode,
             AgentKind::Omp,
@@ -5866,6 +5893,108 @@ mod tests {
                 .protocol()
                 .disposition(),
             CaptureDisposition::MetadataOnly
+        );
+    }
+
+    #[test]
+    fn junie_tools_and_outcomes_follow_capture_policy() {
+        let policy = CapturePolicy::resolve(
+            CaptureSource::Parsed(&CaptureConfig {
+                ignore_paths: vec!["secret/**".into()],
+            }),
+            "/repo",
+            None,
+        );
+        let disposition =
+            |agent, raw: &Value| policy.inspect(agent, raw, "/repo").protocol().clone();
+        let call = |name: &str, input: Value| {
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "session-261214-103654-1dby",
+                "cwd": "/repo",
+                "tool_name": name,
+                "tool_input": input,
+                "tool_use_id": "call_1",
+            })
+        };
+        for (name, input, control) in [
+            (
+                "Read",
+                json!({"file_path": "secret/a"}),
+                json!({"file_path": "src/lib.rs"}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "secret/a", "content": "x"}),
+                json!({"file_path": "src/lib.rs", "content": "x"}),
+            ),
+            (
+                "Edit",
+                json!({"file_path": "secret/a"}),
+                json!({"file_path": "src/lib.rs"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "cat secret/a"}),
+                json!({"command": "cat src/lib.rs"}),
+            ),
+            (
+                "powershell",
+                json!({"command": "Get-Content secret/a"}),
+                json!({"command": "Get-Content src/lib.rs"}),
+            ),
+        ] {
+            assert_eq!(
+                disposition(AgentKind::Junie, &call(name, input.clone())).disposition(),
+                CaptureDisposition::Drop,
+                "{name}"
+            );
+            assert_eq!(
+                disposition(AgentKind::Other, &call(name, input)).disposition(),
+                CaptureDisposition::Keep,
+                "{name}: without the Junie mapping the call is not recognized"
+            );
+            assert_eq!(
+                disposition(AgentKind::Junie, &call(name, control)).disposition(),
+                CaptureDisposition::Keep,
+                "{name}: control"
+            );
+        }
+        assert_eq!(
+            disposition(
+                AgentKind::Junie,
+                &call(
+                    "apply_patch",
+                    json!({"patch": "*** Begin Patch\n*** Update File: secret/a\n*** End Patch"})
+                )
+            )
+            .disposition(),
+            CaptureDisposition::MetadataOnly
+        );
+        assert_eq!(
+            disposition(AgentKind::Junie, &call("Grep", json!({"pattern": "x"}))).disposition(),
+            CaptureDisposition::Drop
+        );
+        assert_eq!(
+            tool_observation_outcome(
+                AgentKind::Junie,
+                &json!({"tool_name": "Bash", "tool_response": {"exit_code": 0}})
+            ),
+            ToolOutcome::Success
+        );
+        assert_eq!(
+            tool_observation_outcome(
+                AgentKind::Junie,
+                &json!({"tool_name": "Bash", "tool_response": {"exit_code": 2}})
+            ),
+            ToolOutcome::Error
+        );
+        assert_eq!(
+            tool_observation_outcome(
+                AgentKind::Junie,
+                &json!({"tool_name": "Write", "tool_response": {"output": "ok"}})
+            ),
+            ToolOutcome::Unknown
         );
     }
 

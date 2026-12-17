@@ -400,6 +400,7 @@ async fn prepare_run(
             | AgentKind::CopilotCli
             | AgentKind::GeminiCli
             | AgentKind::QwenCode
+            | AgentKind::Junie
     ) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -4171,6 +4172,11 @@ mod tests {
             "129fb520-b2ec-4e15-abf0-5f066da4c94b",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn junie_is_accepted_explicitly_but_not_in_the_automatic_pool() {
+        assert_explicit_only_managed_harness(AgentKind::Junie, "session-261214-103654-1dby").await;
     }
 
     async fn assert_explicit_only_managed_harness(agent: AgentKind, native_session_id: &str) {

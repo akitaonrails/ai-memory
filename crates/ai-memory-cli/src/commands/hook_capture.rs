@@ -159,7 +159,7 @@ pub fn extract_cwd(payload: &serde_json::Value) -> Option<String> {
 /// Fixture-backed canonical routing context shared by native marker routing and
 /// pre-spool capture. Only explicit agent payload shapes are accepted.
 pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option<String>) {
-    canonical_context_with_cursor(payload, false)
+    canonical_context_with_agent(payload, false, false)
 }
 
 /// [`canonical_context`] with knowledge of the declared harness.
@@ -167,17 +167,24 @@ pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option
 /// When `agent` is [`ai_memory_core::AgentKind::Cursor`] (or the payload carries
 /// a non-empty `cursor_version`), `workspace_roots[0]` takes precedence over
 /// top-level `cwd` so Cursor tool events stay anchored to the workspace root
-/// (#2546).
+/// (#2546). When `agent` is [`ai_memory_core::AgentKind::Junie`], `project_path`
+/// takes precedence over `cwd` because global `$JUNIE_HOME/config.json` hooks
+/// may report `$JUNIE_HOME` as `cwd`.
 pub fn canonical_context_for_agent(
     agent: ai_memory_core::AgentKind,
     payload: &serde_json::Value,
 ) -> (Option<String>, Option<String>) {
-    canonical_context_with_cursor(payload, agent == ai_memory_core::AgentKind::Cursor)
+    canonical_context_with_agent(
+        payload,
+        agent == ai_memory_core::AgentKind::Cursor,
+        agent == ai_memory_core::AgentKind::Junie,
+    )
 }
 
-fn canonical_context_with_cursor(
+fn canonical_context_with_agent(
     payload: &serde_json::Value,
     is_cursor_agent: bool,
+    is_junie_agent: bool,
 ) -> (Option<String>, Option<String>) {
     let direct = |keys: &[&str]| {
         keys.iter().find_map(|key| {
@@ -219,6 +226,14 @@ fn canonical_context_with_cursor(
         first_array_path(&["workspace_roots", "workspacePaths"])
             .or_else(|| direct(&["cwd", "current_dir", "working_dir", "directory"]))
             .or_else(|| first_array_path(&["workspaceRoots"]))
+    } else if is_junie_agent {
+        direct(&[
+            "project_path",
+            "cwd",
+            "current_dir",
+            "working_dir",
+            "directory",
+        ])
     } else {
         // Antigravity's `cwd` is the agent's command directory, which a tool
         // call on a file outside the repository moves; `workspacePaths` names
@@ -3715,5 +3730,38 @@ drop_subagent_captures = "true"
         let terse = read_capture_config(&marker).expect("valid marker parses");
         let verbose = read_capture_config_verbose(&marker).expect("valid marker parses");
         assert_eq!(terse.ignore_paths, verbose.ignore_paths);
+    }
+
+    #[test]
+    fn canonical_context_for_junie_prefers_project_path_without_affecting_other_agents() {
+        let payload = serde_json::json!({
+            "session_id": "session-261216-100126-135z",
+            "cwd": "/Users/alice/.junie",
+            "project_path": "/Users/alice/Projetos/ai-memory"
+        });
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::Junie, &payload)
+                .0
+                .as_deref(),
+            Some("/Users/alice/Projetos/ai-memory")
+        );
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::ClaudeCode, &payload)
+                .0
+                .as_deref(),
+            Some("/Users/alice/.junie")
+        );
+        // Fallback to `cwd` when `project_path` is absent or blank.
+        let fallback = serde_json::json!({
+            "session_id": "session-261216-100126-135z",
+            "cwd": "/Users/alice/Projetos/ai-memory",
+            "project_path": "   "
+        });
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::Junie, &fallback)
+                .0
+                .as_deref(),
+            Some("/Users/alice/Projetos/ai-memory")
+        );
     }
 }

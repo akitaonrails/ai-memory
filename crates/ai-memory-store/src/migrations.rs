@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 125);
+        assert_eq!(version, 126);
         run(&mut conn).unwrap();
     }
 
@@ -2782,6 +2782,127 @@ mod tests {
                 workspace_id,
                 project_id,
                 agent_kind: AgentKind::MinimaxCode,
+                cwd: Some("/repo".into()),
+                actor_user: Some("user:alice".into()),
+                origin: None,
+                lineage: None,
+            },
+        )
+        .unwrap();
+
+        for name in [
+            "idx_sessions_open_owner",
+            "idx_sessions_open_started",
+            "idx_sessions_summary_backfill_ended",
+            "sessions_ws_proj_pairing_ai",
+            "sessions_clear_display_name_on_scope_change",
+            "auto_improve_scheduler_claims_session_pairing_ai",
+            "session_consolidation_jobs_session_pairing_ai",
+        ] {
+            let kind = if name.starts_with("idx_") {
+                "index"
+            } else {
+                "trigger"
+            };
+            assert_eq!(schema_object_count(&conn, kind, name), 1, "missing {name}");
+        }
+    }
+
+    #[test]
+    fn v125_to_v126_preserves_sessions_and_accepts_junie() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 125).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let workspace_id = ai_memory_core::WorkspaceId::new();
+        let project_id = ai_memory_core::ProjectId::new();
+        let existing = SessionId::new();
+        conn.execute(
+            "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'w', 1)",
+            params![workspace_id.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?1, ?2, 'p', 1)",
+            params![project_id.as_bytes(), workspace_id.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions \
+             (id, workspace_id, project_id, agent_kind, cwd, started_at, ended_observation_count, display_name, origin, lineage) \
+             VALUES (?1, ?2, ?3, 'mcode', '/repo', 1, 0, 'prior', 'hook', 'lin-1')",
+            params![
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO sessions \
+                 (id, workspace_id, project_id, agent_kind, cwd, started_at, ended_observation_count) \
+                 VALUES (?1, ?2, ?3, 'junie', '/repo', 2, 0)",
+                params![
+                    SessionId::new().as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                ],
+            )
+            .is_err(),
+            "the V125 CHECK must reject junie"
+        );
+        conn.execute(
+            "INSERT INTO observations \
+             (id, workspace_id, project_id, session_id, kind, title, body, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'user_prompt', 'hi', 'body', 1)",
+            params![
+                ai_memory_core::ObservationId::new().as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                existing.as_bytes(),
+            ],
+        )
+        .unwrap();
+
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let (kind, origin, lineage, display_name): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT agent_kind, origin, lineage, display_name FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "mcode");
+        assert_eq!(origin.as_deref(), Some("hook"));
+        assert_eq!(lineage.as_deref(), Some("lin-1"));
+        assert_eq!(display_name.as_deref(), Some("prior"));
+
+        let obs_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                params![existing.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(obs_count, 1);
+
+        crate::ops::begin_session(
+            &mut conn,
+            &NewSession {
+                occurred_at: None,
+                id: SessionId::new(),
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::Junie,
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,

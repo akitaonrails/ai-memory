@@ -686,6 +686,87 @@ pub fn discover_assets(
             }
         }
     }
+    // 4d. JetBrains Junie CLI
+    if filter_agent(AgentKind::Junie) {
+        let junie_dir = crate::commands::path_util::agent_config_home(env.var_os("JUNIE_HOME"))
+            .unwrap_or_else(|| home.join(".junie"));
+        if want_global {
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                junie_dir.join("config.json"),
+                ".junie/config.json",
+                "junie/config.json",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                junie_dir.join("mcp").join("mcp.json"),
+                ".junie/mcp/mcp.json",
+                "junie/mcp/mcp.json",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Global,
+                junie_dir.join("AGENTS.md"),
+                ".junie/AGENTS.md",
+                "junie/AGENTS.md",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Global,
+                &junie_dir.join("skills"),
+                ".junie/skills",
+                "junie/skills",
+            )?;
+        }
+        if want_project {
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Project,
+                cwd.join(".junie").join("AGENTS.md"),
+                ".junie/AGENTS.md",
+                "project/junie/AGENTS.md",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Project,
+                cwd.join(".junie").join("mcp").join("mcp.json"),
+                ".junie/mcp/mcp.json",
+                "project/junie/mcp/mcp.json",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Project,
+                &cwd.join(".junie").join("skills"),
+                ".junie/skills",
+                "project/junie/skills",
+            )?;
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Project,
+                &cwd.join(".junie").join("rules"),
+                ".junie/rules",
+                "project/junie/rules",
+            )?;
+        }
+    }
 
     // 4. Cursor
     if filter_agent(AgentKind::Cursor) {

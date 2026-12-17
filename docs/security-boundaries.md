@@ -333,6 +333,30 @@ and boundary **11k** through `router.rs`
 `MinimaxCode` from `subagent_event_seeds_session` fails the test). Coverage:
 **STRONG**.
 
+### JetBrains Junie CLI evidence
+
+Junie extends boundary **11b** through `capture_policy.rs`
+`junie_tools_and_outcomes_follow_capture_policy`: an ignored path is dropped
+for Junie's `Read`, `Write`, `Edit`, `Bash` and `powershell` calls, the
+public-path controls are kept, the same body under an unknown agent stays
+unclassified, and `apply_patch` is metadata-only. Removing Junie from
+`extract` fails the test. The transcript import of `ai-memory run junie`
+extends it through `transcript_capture.rs`
+`junie_exported_tool_calls_honor_capture_exclusions`, which exports a real
+`events.jsonl` and drops a viewed file and a shell read under the ignored
+path, keeps the public file and command, and drops a prose-only tool block and
+its output under the policy. Junie routes by `project_path` before `cwd`,
+because its global hooks run from `$JUNIE_HOME`: `hook_capture.rs`
+`canonical_context_for_junie_prefers_project_path_without_affecting_other_agents`
+and `payload.rs` `junie_post_tool_use_and_stop_failure_use_structured_parsers`
+prove it, with Claude Code's `cwd` precedence as the control. Junie extends
+boundary **4j** through `hook.rs`
+`a_handoff_is_never_claimed_without_a_project_directory` (a Junie
+`UserPromptSubmit`, its handoff event, without a directory) and
+`junie_missing_project_path_and_cwd_uses_no_fallback`: a payload naming no
+directory takes neither the hook process's directory (`$JUNIE_HOME`) nor
+`DEVIN_PROJECT_DIR`. Coverage: **STRONG**.
+
 ## Keeping this current (the standing protocol)
 
 1. **Touch a guard, add/extend its adversarial test.** Any change to code in the

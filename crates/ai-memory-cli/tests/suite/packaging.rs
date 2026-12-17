@@ -1051,6 +1051,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
@@ -1081,6 +1082,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
@@ -1101,6 +1103,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
@@ -2433,6 +2436,7 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("HERMES_HOME")
@@ -4651,6 +4655,7 @@ mod slow {
             ("COPILOT_HOME", "/home/alice/.config/copilot"),
             ("GEMINI_CLI_HOME", "/home/alice/.config/gemini"),
             ("GROK_HOME", "/home/alice/.config/grok"),
+            ("JUNIE_HOME", "/home/alice/.config/junie"),
             ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),

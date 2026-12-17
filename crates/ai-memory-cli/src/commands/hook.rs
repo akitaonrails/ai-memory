@@ -200,6 +200,12 @@ fn compute_session_usage(
             let session_id = session_id?;
             super::session_usage::read_antigravity_usage(data_dir, session_id)
         }
+        AgentKind::Junie => {
+            let session_id = session_id?;
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, session_id)?;
+            super::session_usage::extract_junie_usage(&events)
+        }
         _ => None,
     }
 }
@@ -348,6 +354,11 @@ fn compute_backfill_usage(
         }
         AgentKind::AntigravityCli => {
             super::session_usage::read_antigravity_usage(data_dir, old_session_id)
+        }
+        AgentKind::Junie => {
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, old_session_id)?;
+            super::session_usage::extract_junie_usage(&events)
         }
         _ => None,
     }
@@ -1018,7 +1029,10 @@ fn payload_has_session_id(raw: &serde_json::Value) -> bool {
 /// shares one stable id. Agents whose payloads always carry an id never touch
 /// this path.
 fn agent_needs_session_id_state(agent_kind: AgentKind) -> bool {
-    matches!(agent_kind, AgentKind::Devin | AgentKind::Zcode)
+    matches!(
+        agent_kind,
+        AgentKind::Devin | AgentKind::Zcode | AgentKind::Junie
+    )
 }
 
 fn session_id_query_suffix(
@@ -1029,7 +1043,19 @@ fn session_id_query_suffix(
     session_id_pin: Option<&str>,
 ) -> String {
     let agent_kind = AgentKind::from_wire(agent);
-    if !agent_needs_session_id_state(agent_kind) || payload_has_session_id(raw) {
+    if !agent_needs_session_id_state(agent_kind) {
+        return String::new();
+    }
+    if payload_has_session_id(raw) {
+        // Junie sends `session_id` on `SessionStart` and `UserPromptSubmit`,
+        // while subsequent tool/stop/end events may omit it. Persist the
+        // native id whenever a payload carries one so later events without one
+        // stay correlated to the same session.
+        if agent_kind == AgentKind::Junie
+            && let (_, Some(native_id)) = canonical_context_for_agent(agent_kind, raw)
+        {
+            store_session_id(data_dir, agent_kind, &native_id);
+        }
         return String::new();
     }
     if let Some(session_id) = session_id_pin {
@@ -1786,10 +1812,13 @@ fn write_success_response<W: std::io::Write>(
     agent: AgentKind,
     event: HookEvent,
 ) -> std::io::Result<()> {
-    if agent == AgentKind::KiroCli {
+    if matches!(agent, AgentKind::KiroCli | AgentKind::Junie) {
         // Kiro adds successful SessionStart/UserPromptSubmit stdout to model
-        // context, and v2/v3 Stop parse stdout for a block decision. Capture-only
-        // hooks therefore stay silent unless SessionStart has real context.
+        // context, and v2/v3 Stop parse stdout for a block decision. Junie
+        // treats empty stdout as valid on every hook event and injects
+        // non-empty UserPromptSubmit/PreToolUse/PostToolUse/Stop stdout as
+        // context. Capture-only hooks therefore stay silent unless real
+        // context is emitted.
         Ok(())
     } else if matches!(
         agent,
@@ -3465,7 +3494,11 @@ where
         }
         mark_briefed(&profile_path);
         if let Some(handoff) = handoff {
-            writeln!(stdout, "{handoff}")?;
+            if agent_kind == AgentKind::Junie {
+                writeln!(stdout, "{}", user_prompt_context_envelope(&handoff))?;
+            } else {
+                writeln!(stdout, "{handoff}")?;
+            }
         }
         // Never print the usual `{}` here: kimi injects any non-empty stdout
         // into the turn verbatim, so an envelope would become user-visible
@@ -5422,6 +5455,11 @@ mod tests {
             ("ibm-bob", "session-start", serde_json::json!({})),
             ("qwen-code", "session-start", serde_json::json!({})),
             ("mcode", "session-start", serde_json::json!({})),
+            (
+                "junie",
+                "user-prompt-submit",
+                serde_json::json!({"prompt": "continue"}),
+            ),
             ("claude-code", "session-start", serde_json::json!({})),
             ("codex", "session-start", serde_json::json!({})),
             (
@@ -5981,6 +6019,38 @@ mod tests {
         assert_eq!(
             resolve_hook_cwd_with("claude-code", &bare, project_dir, process),
             None
+        );
+    }
+
+    /// Junie runs `$JUNIE_HOME/config.json` hooks from the config directory and
+    /// documents `project_path` and `cwd` only "when the session provides
+    /// them" (<https://junie.jetbrains.com/docs/junie-cli-hooks.html>). A
+    /// payload without either must stay cwd-less, so the server keeps it on its
+    /// session, instead of routing it by the hook process's directory or
+    /// another harness's variable.
+    #[test]
+    fn junie_missing_project_path_and_cwd_uses_no_fallback() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"}
+        });
+        let cwd = resolve_hook_cwd_with(
+            "junie",
+            &raw,
+            |name| (name == "DEVIN_PROJECT_DIR").then(|| "env-project".into()),
+            || Some(PathBuf::from("/home/u/.junie")),
+        );
+        assert_eq!(cwd, None);
+
+        let with_project = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": "/home/u/.junie",
+            "project_path": "/repo"
+        });
+        assert_eq!(
+            resolve_hook_cwd_with("junie", &with_project, |_| None, || None).as_deref(),
+            Some("/repo")
         );
     }
 

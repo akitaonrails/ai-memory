@@ -647,6 +647,9 @@ pub enum RunHarnessChoice {
     /// Qwen Code (`qwen`).
     #[value(name = "qwen", alias = "qwen-code", alias = "qwencode")]
     Qwen,
+    /// JetBrains Junie CLI (`junie`).
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
 }
 
 /// Parses the `run` harness positional, additionally wildcarding every
@@ -2063,6 +2066,10 @@ pub enum InstallSkillsAgent {
     /// Tencent WorkBuddy's `.workbuddy/skills` directory.
     #[value(name = "workbuddy", alias = "work-buddy")]
     WorkBuddy,
+    /// JetBrains Junie CLI's `.junie/skills` (project) or `$JUNIE_HOME/skills`
+    /// (global, default `~/.junie/skills`) directory.
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
     /// Install into both Claude Code and `.agents` skill directories.
     Both,
 }
@@ -2907,6 +2914,12 @@ pub enum AgentChoice {
     /// and `mcode acp` alike.
     #[value(name = "mcode", alias = "minimax-code")]
     Mcode,
+    /// JetBrains Junie CLI (`junie`) — lifecycle hooks merged into the `hooks`
+    /// key of `$JUNIE_HOME/config.json` (default `~/.junie/config.json`). Junie
+    /// sends Claude Code-shaped JSON on stdin and delivers handoffs via
+    /// `UserPromptSubmit` (`hookSpecificOutput.additionalContext`).
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
 }
 
 impl AgentChoice {
@@ -2948,6 +2961,7 @@ impl AgentChoice {
             Self::QwenCode => AgentKind::QwenCode,
             Self::Qoder => AgentKind::Qoder,
             Self::Mcode => AgentKind::MinimaxCode,
+            Self::Junie => AgentKind::Junie,
         }
     }
 
@@ -2974,7 +2988,7 @@ impl AgentChoice {
             | Self::IbmBob
             | Self::Cline
             | Self::QwenCode => None,
-            Self::Qoder | Self::Mcode => None,
+            Self::Qoder | Self::Mcode | Self::Junie => None,
             _ => Some(self.kind().as_str()),
         }
     }
@@ -3227,6 +3241,14 @@ pub enum McpClient {
     /// file. Pair with `install-hooks --agent mcode` for lifecycle capture.
     #[value(name = "mcode", alias = "minimax-code")]
     Mcode,
+    /// JetBrains Junie CLI (`junie`) — user-level `$JUNIE_HOME/mcp/mcp.json`
+    /// (default `~/.junie/mcp/mcp.json`), servers under the root `mcpServers`
+    /// map with `url` + optional `headers` (no `type` field for HTTP, per
+    /// Junie's MCP configuration reference). Pair with
+    /// `install-hooks --agent junie` for lifecycle capture and
+    /// `UserPromptSubmit` handoff delivery.
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
     /// GitHub Copilot CLI — `$COPILOT_HOME/mcp-config.json` (default
     /// `~/.copilot/mcp-config.json`), servers under the root `mcpServers` map
     /// with `type: "http"` + `url` + optional `headers` (#1040). Pair with
@@ -3816,7 +3838,7 @@ pub struct InstallHooksArgs {
     pub project_strategy: Option<ProjectStrategyArg>,
     /// Capture a sanitized excerpt of the assistant's final turn through the
     /// native Stop hook. Supported for Claude Code, Codex, OpenCode 2,
-    /// Antigravity CLI, and Pi on a native platform. The server must also set
+    /// Antigravity CLI, Junie, and Pi on a native platform. The server must also set
     /// `capture_assistant = true`. A bare re-apply preserves an existing
     /// opt-in. Default off.
     #[arg(long)]
@@ -5773,6 +5795,41 @@ mod tests {
             panic!("expected install-mcp");
         };
         assert_eq!(args.client, McpClient::Qoder);
+    }
+
+    #[test]
+    fn junie_install_hooks_mcp_skills_and_run_parse_with_both_aliases() {
+        for alias in ["junie", "junie-cli"] {
+            let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallHooks(args) = hooks.command else {
+                panic!("expected install-hooks");
+            };
+            assert_eq!(args.agent, AgentChoice::Junie);
+            assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::Junie);
+            assert_eq!(args.agent.script_hook_subdir(), None);
+
+            let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallMcp(args) = mcp.command else {
+                panic!("expected install-mcp");
+            };
+            assert_eq!(args.client, McpClient::Junie);
+
+            let skills = Cli::try_parse_from(["ai-memory", "install-skills", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallSkills(args) = skills.command else {
+                panic!("expected install-skills");
+            };
+            assert_eq!(args.agent, InstallSkillsAgent::Junie);
+
+            let run = Cli::try_parse_from(["ai-memory", "run", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::Run(args) = run.command else {
+                panic!("expected run");
+            };
+            assert_eq!(args.harness, Some(RunHarnessChoice::Junie));
+        }
     }
 
     #[test]

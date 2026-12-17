@@ -362,6 +362,26 @@ pub(crate) const MCODE_EVENTS: [(&str, &str); 9] = [
     ("SubagentStop", "subagent-stop.sh"),
 ];
 
+/// JetBrains Junie CLI lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-$JUNIE_HOME/config.json, native hook-event script stem)`;
+/// Junie has no script bundle, so the `.sh` name only carries the event token
+/// the native command is rendered with.
+///
+/// Junie CLI documents `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+/// `PostToolUse`, `Stop`, `StopFailure`, and `SessionEnd` (plus `ModelResolve`
+/// and `PermissionRequest`, which do not carry memory data). `StopFailure`
+/// follows Claude Code's wire protocol and maps to `stop`. Junie fires no
+/// `PreCompact` event, though `SessionStart` fires with `source: "compact"`.
+pub(crate) const JUNIE_EVENTS: [(&str, &str); 7] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("Stop", "stop.sh"),
+    ("StopFailure", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
 /// Seconds MiniMax Code waits for one ai-memory hook. mcode reads a
 /// handler's `timeout` as whole seconds from 1 to 10 and rejects any other
 /// value as `HOOK_SCHEMA_INVALID`, dropping the handler; without one it
@@ -1820,6 +1840,34 @@ pub(crate) fn build_qwen_code_hooks_payload(
             data_dir,
             project_strategy,
         ),
+    )
+}
+
+/// `{"hooks": <event map>}` for JetBrains Junie CLI's `$JUNIE_HOME/config.json`
+/// (default `~/.junie/config.json`). Junie uses Claude Code's nested shape
+/// without `matcher` (`UserPromptSubmit` and `Stop` do not support `matcher`,
+/// and omitting it matches every value on the other events). Every entry runs
+/// ai-memory's native `hook` command directly; there is no script bundle.
+pub(crate) fn build_junie_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    capture_assistant: bool,
+) -> Value {
+    build_hook_payload_for_platform(
+        &JUNIE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::NestedWithoutMatcher,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "junie",
+            data_dir,
+            project_strategy,
+        )
+        .with_capture_assistant(capture_assistant),
     )
 }
 

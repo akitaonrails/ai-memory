@@ -2025,6 +2025,13 @@ fn export_jsonl_range(
                 &mut events,
                 &mut losses,
             ),
+            ManagedHarness::Junie => parse_junie(
+                &value,
+                native_session_id,
+                &record_id,
+                &mut events,
+                &mut losses,
+            ),
             ManagedHarness::OpenCode
             | ManagedHarness::OpenCode2
             | ManagedHarness::Crush
@@ -5324,6 +5331,16 @@ fn transcript_file(harness: ManagedHarness, path: &Path) -> bool {
                 .and_then(|name| name.to_str())
                 == Some("chats");
     }
+    if harness == ManagedHarness::Junie {
+        // `<JUNIE_HOME>/sessions/<session-id>/events.jsonl` only; `index.jsonl`
+        // at the sessions root and files in subdirectories are not transcripts.
+        return path.file_name().and_then(|name| name.to_str()) == Some("events.jsonl")
+            && path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !name.is_empty());
+    }
     if compressed_codex_rollout(harness, path) {
         return !cursor_path(harness, path).exists();
     }
@@ -5697,6 +5714,9 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
     if harness == ManagedHarness::Qwen {
         return qwen_session_header(path);
     }
+    if harness == ManagedHarness::Junie {
+        return junie_session_header(path);
+    }
     // A damaged compressed rollout or a non-regular entry has no readable
     // header, like a plain file with no parseable line; it is skipped rather
     // than failing store discovery.
@@ -5754,7 +5774,8 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
             | ManagedHarness::Antigravity
             | ManagedHarness::Copilot
             | ManagedHarness::Gemini
-            | ManagedHarness::Qwen => (None, None),
+            | ManagedHarness::Qwen
+            | ManagedHarness::Junie => (None, None),
         };
         if let (Some(id), Some(cwd)) = (id, cwd) {
             return Ok(Some((id.to_string(), PathBuf::from(cwd))));
@@ -6495,6 +6516,300 @@ fn grok_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
         return Ok(None);
     };
     Ok(Some((id.to_string(), PathBuf::from(cwd))))
+}
+
+/// Junie CLI sessions are self-describing in `<session-dir>/summary.json`
+/// (`sessionId` + `projectDir`). The session directory name must match
+/// `sessionId`, and `projectDir` must be an absolute checkout path.
+fn junie_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
+    let Some(session_dir) = path.parent() else {
+        return Ok(None);
+    };
+    let Some(dir_name) = session_dir.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let Ok(raw) = read_bounded_file(
+        &session_dir.join("summary.json"),
+        MAX_SESSION_METADATA_BYTES,
+    ) else {
+        return Ok(None);
+    };
+    let Ok(summary) = serde_json::from_slice::<Value>(&raw) else {
+        return Ok(None);
+    };
+    let (Some(id), Some(project_dir)) = (
+        summary.get("sessionId").and_then(Value::as_str),
+        summary.get("projectDir").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let cwd = PathBuf::from(project_dir);
+    if id != dir_name || id.trim().is_empty() || !cwd.is_absolute() {
+        return Ok(None);
+    }
+    Ok(Some((id.to_string(), cwd)))
+}
+
+/// Metadata for a Junie tool call whose recorded input is free text. Only a
+/// JSON object reads as the call's arguments; anything else is marked
+/// unavailable, so `[capture] ignore_paths` fails closed on it instead of
+/// judging prose as arguments.
+fn junie_call_metadata(tool: &str, input: &str, step_id: Option<&str>) -> Value {
+    let structured = serde_json::from_str::<Value>(input).is_ok_and(|value| value.is_object());
+    let metadata = if structured {
+        json!({"tool": tool})
+    } else {
+        json!({"tool": tool, "arguments_unavailable": true})
+    };
+    with_tool_use_id(metadata, step_id)
+}
+
+/// Junie CLI JSONL session events (`<JUNIE_HOME>/sessions/<id>/events.jsonl`,
+/// verified on Junie CLI 26.12.1). JetBrains documents the session store only
+/// as saved sessions under Junie Home
+/// (<https://junie.jetbrains.com/docs/junie-cli-cache.html>), not this record
+/// format, so the adapter follows what that version writes. Imports visible user prompts, final
+/// assistant results, and completed tool calls/results while excluding hidden
+/// reasoning (`AgentThoughtBlockUpdatedEvent`), environment variables
+/// (`EnvironmentVariablesUpdatedEvent`), and internal billing/status records.
+fn parse_junie(
+    value: &Value,
+    session: &str,
+    record_id: &str,
+    events: &mut Vec<NewWorkstreamEvent>,
+    losses: &mut Vec<String>,
+) {
+    let Some(kind) = value.get("kind").and_then(Value::as_str) else {
+        return;
+    };
+    let occurred_at = value
+        .get("timestampMs")
+        .and_then(Value::as_i64)
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|ts| ts.to_string())
+        .or_else(|| timestamp(value));
+
+    match kind {
+        "UserPromptEvent" => {
+            let text = first_string(value, &["prompt", "presentablePrompt"]).unwrap_or_default();
+            if !text.trim().is_empty() {
+                push_event(
+                    events,
+                    AgentKind::Junie,
+                    session,
+                    record_id,
+                    0,
+                    WorkstreamEventKind::Message,
+                    Some("user"),
+                    text,
+                    occurred_at,
+                    json!({}),
+                );
+            }
+        }
+        "SessionA2uxEvent" => {
+            let Some(agent_event) = value
+                .get("event")
+                .and_then(|event| event.get("agentEvent"))
+                .and_then(Value::as_object)
+            else {
+                return;
+            };
+            let Some(agent_kind) = agent_event.get("kind").and_then(Value::as_str) else {
+                return;
+            };
+            let step_id = agent_event.get("stepId").and_then(Value::as_str);
+            match agent_kind {
+                "AgentThoughtBlockUpdatedEvent" => {
+                    losses.push("Junie CLI hidden reasoning was intentionally excluded".into());
+                }
+                "ResultBlockUpdatedEvent" => {
+                    let result = agent_event
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !result.trim().is_empty() {
+                        push_event(
+                            events,
+                            AgentKind::Junie,
+                            session,
+                            record_id,
+                            0,
+                            WorkstreamEventKind::Message,
+                            Some("assistant"),
+                            result,
+                            occurred_at,
+                            json!({}),
+                        );
+                    }
+                }
+                "ToolBlockUpdatedEvent"
+                    if agent_event.get("status").and_then(Value::as_str) == Some("COMPLETED") =>
+                {
+                    let tool = agent_event
+                        .get("toolType")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or("tool");
+                    let text = agent_event
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let call_body = if text.trim().is_empty() {
+                        tool.to_string()
+                    } else {
+                        format!("{tool}: {text}")
+                    };
+                    let metadata = junie_call_metadata(tool, text, step_id);
+                    push_event(
+                        events,
+                        AgentKind::Junie,
+                        session,
+                        record_id,
+                        0,
+                        WorkstreamEventKind::ToolCall,
+                        Some("assistant"),
+                        &call_body,
+                        occurred_at.clone(),
+                        metadata,
+                    );
+                    if let Some(details) = agent_event
+                        .get("details")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        push_event(
+                            events,
+                            AgentKind::Junie,
+                            session,
+                            record_id,
+                            1,
+                            WorkstreamEventKind::ToolResult,
+                            Some("tool"),
+                            details,
+                            occurred_at,
+                            with_tool_use_id(json!({"status": "completed"}), step_id),
+                        );
+                    }
+                }
+                "TerminalBlockUpdatedEvent"
+                    if agent_event.get("status").and_then(Value::as_str) == Some("COMPLETED") =>
+                {
+                    let command = agent_event
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !command.trim().is_empty() {
+                        push_event(
+                            events,
+                            AgentKind::Junie,
+                            session,
+                            record_id,
+                            0,
+                            WorkstreamEventKind::ToolCall,
+                            Some("assistant"),
+                            &format!("Bash: {}", json!({"command": command})),
+                            occurred_at,
+                            with_tool_use_id(json!({"tool": "Bash"}), step_id),
+                        );
+                    }
+                }
+                "McpBlockUpdatedEvent"
+                    if agent_event.get("status").and_then(Value::as_str) == Some("COMPLETED") =>
+                {
+                    let tool = agent_event
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or("mcp");
+                    let input = agent_event
+                        .get("input")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let call_body = if input.trim().is_empty() {
+                        tool.to_string()
+                    } else {
+                        format!("{tool}: {input}")
+                    };
+                    let metadata = junie_call_metadata(tool, input, step_id);
+                    push_event(
+                        events,
+                        AgentKind::Junie,
+                        session,
+                        record_id,
+                        0,
+                        WorkstreamEventKind::ToolCall,
+                        Some("assistant"),
+                        &call_body,
+                        occurred_at.clone(),
+                        metadata,
+                    );
+                    if let Some(details) = agent_event
+                        .get("details")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        push_event(
+                            events,
+                            AgentKind::Junie,
+                            session,
+                            record_id,
+                            1,
+                            WorkstreamEventKind::ToolResult,
+                            Some("tool"),
+                            details,
+                            occurred_at,
+                            with_tool_use_id(json!({"status": "completed"}), step_id),
+                        );
+                    }
+                }
+                "ViewFilesBlockUpdatedEvent"
+                    if agent_event.get("status").and_then(Value::as_str) == Some("COMPLETED") =>
+                {
+                    // One `Read` call per viewed file, in the hook's `file_path`
+                    // shape, so `[capture] ignore_paths` judges each file as
+                    // the live hook would. An entry whose path cannot be read
+                    // is recorded without arguments and fails closed.
+                    let files = agent_event
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    for (block, file) in files.iter().enumerate() {
+                        let path = file.as_str().or_else(|| {
+                            ["path", "filePath", "file_path"]
+                                .iter()
+                                .find_map(|key| file.get(key).and_then(Value::as_str))
+                        });
+                        let (body, metadata) = match path.filter(|path| !path.trim().is_empty()) {
+                            Some(path) => (
+                                format!("Read: {}", json!({"file_path": path})),
+                                json!({"tool": "Read"}),
+                            ),
+                            None => (
+                                "Read: [arguments unavailable]".to_owned(),
+                                json!({"tool": "Read", "arguments_unavailable": true}),
+                            ),
+                        };
+                        push_event(
+                            events,
+                            AgentKind::Junie,
+                            session,
+                            record_id,
+                            block,
+                            WorkstreamEventKind::ToolCall,
+                            Some("assistant"),
+                            &body,
+                            occurred_at.clone(),
+                            metadata,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Antigravity's binary conversation steps are not decoded. Readable JSONL
@@ -8678,6 +8993,7 @@ fn session_root(harness: ManagedHarness, home: &Path, override_dir: Option<&Path
         ManagedHarness::Copilot => home.join(".copilot/session-state"),
         ManagedHarness::Gemini => home.join(".gemini/tmp"),
         ManagedHarness::Qwen => home.join(".qwen/projects"),
+        ManagedHarness::Junie => home.join(".junie/sessions"),
     }
 }
 
@@ -9160,7 +9476,8 @@ mod tests {
                     | ManagedHarness::Antigravity
                     | ManagedHarness::Copilot
                     | ManagedHarness::Gemini
-                    | ManagedHarness::Qwen => {
+                    | ManagedHarness::Qwen
+                    | ManagedHarness::Junie => {
                         unreachable!()
                     }
                 },
@@ -15280,6 +15597,108 @@ mod tests {
             !page2.transcript.events[0]
                 .content
                 .contains("EXPANDED_FILE_BODY_DO_NOT_EMIT")
+        );
+    }
+
+    #[tokio::test]
+    async fn junie_discovery_isolates_checkouts_and_exports_visible_events_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo-a");
+        let other = temp.path().join("repo-b");
+        let root = temp.path().join("junie-sessions");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let id = "session-261214-103654-1dby";
+        let other_id = "session-261214-103654-9zzz";
+        let own_dir = root.join(id);
+        let foreign_dir = root.join(other_id);
+        fs::create_dir_all(&own_dir).unwrap();
+        fs::create_dir_all(&foreign_dir).unwrap();
+
+        fs::write(
+            own_dir.join("summary.json"),
+            json!({"sessionId": id, "projectDir": cwd, "createdAt": 1_700_000_000_000_i64})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            foreign_dir.join("summary.json"),
+            json!({"sessionId": other_id, "projectDir": other, "createdAt": 1_700_000_000_000_i64})
+                .to_string(),
+        )
+        .unwrap();
+
+        let events_lines = [
+            json!({"kind": "UserPromptEvent", "prompt": "check the build", "timestampMs": 1_700_000_001_000_i64}),
+            json!({"kind": "SessionA2uxEvent", "timestampMs": 1_700_000_002_000_i64, "event": {"agentEvent": {"kind": "AgentThoughtBlockUpdatedEvent", "stepId": "t1", "text": "hidden chain of thought"}}}),
+            json!({"kind": "SessionA2uxEvent", "timestampMs": 1_700_000_003_000_i64, "event": {"agentEvent": {"kind": "EnvironmentVariablesUpdatedEvent", "env": ["SECRET=1"]}}}),
+            json!({"kind": "SessionA2uxEvent", "timestampMs": 1_700_000_004_000_i64, "event": {"agentEvent": {"kind": "TerminalBlockUpdatedEvent", "stepId": "s1", "status": "IN_PROGRESS", "command": "cargo test"}}}),
+            json!({"kind": "SessionA2uxEvent", "timestampMs": 1_700_000_005_000_i64, "event": {"agentEvent": {"kind": "TerminalBlockUpdatedEvent", "stepId": "s1", "status": "COMPLETED", "command": "cargo test"}}}),
+            json!({"kind": "SessionA2uxEvent", "timestampMs": 1_700_000_006_000_i64, "event": {"agentEvent": {"kind": "ResultBlockUpdatedEvent", "stepId": "r1", "result": "All tests pass."}}}),
+        ];
+        let body = events_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(own_dir.join("events.jsonl"), &body).unwrap();
+        fs::write(foreign_dir.join("events.jsonl"), &body).unwrap();
+
+        let candidates =
+            list_native_sessions(ManagedHarness::Junie, temp.path(), &cwd, Some(&root), 8)
+                .await
+                .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].native_session_id, id);
+        assert!(
+            native_session_exists(ManagedHarness::Junie, temp.path(), &cwd, Some(&root), id)
+                .unwrap()
+        );
+        assert!(
+            !native_session_exists(
+                ManagedHarness::Junie,
+                temp.path(),
+                &cwd,
+                Some(&root),
+                other_id
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            session_root(ManagedHarness::Junie, temp.path(), None),
+            temp.path().join(".junie/sessions")
+        );
+
+        let exported = export_jsonl(
+            ManagedHarness::Junie,
+            &own_dir.join("events.jsonl"),
+            id,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.events.len(), 3);
+        assert_eq!(exported.events[0].role.as_deref(), Some("user"));
+        assert_eq!(exported.events[0].content, "check the build");
+        assert_eq!(exported.events[1].kind, WorkstreamEventKind::ToolCall);
+        assert_eq!(
+            exported.events[1].content,
+            r#"Bash: {"command":"cargo test"}"#
+        );
+        assert_eq!(exported.events[2].role.as_deref(), Some("assistant"));
+        assert_eq!(exported.events[2].content, "All tests pass.");
+        assert!(
+            exported
+                .losses
+                .iter()
+                .any(|loss| loss.contains("hidden reasoning"))
+        );
+        assert!(
+            exported
+                .events
+                .iter()
+                .all(|e| !e.content.contains("hidden chain") && !e.content.contains("SECRET"))
         );
     }
 

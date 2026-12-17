@@ -41,6 +41,7 @@ fn command_with_env(home: &Path, cwd: &Path) -> Command {
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("QWEN_HOME")

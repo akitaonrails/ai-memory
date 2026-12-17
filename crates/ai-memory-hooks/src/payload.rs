@@ -875,7 +875,11 @@ pub struct HookPayloadContext {
 /// Extract the session and checkout exactly as [`HookEnvelope`] does.
 #[must_use]
 pub fn hook_payload_context(raw: &serde_json::Value) -> HookPayloadContext {
-    hook_payload_context_with_cursor(agent_from_payload(raw) == Some(AgentKind::Cursor), raw)
+    hook_payload_context_with_agent(
+        agent_from_payload(raw) == Some(AgentKind::Cursor),
+        false,
+        raw,
+    )
 }
 
 /// Extract the session and checkout with knowledge of the declared harness.
@@ -886,6 +890,10 @@ pub fn hook_payload_context(raw: &serde_json::Value) -> HookPayloadContext {
 /// or identified by a non-empty `cursor_version` marker — prefer
 /// `workspace_roots[0]` so every tool call stays anchored to the workspace
 /// root instead of spawning projects for transient directories (#2546).
+///
+/// Junie CLI hooks declared in `$JUNIE_HOME/config.json` may carry the config
+/// directory as `cwd` while `project_path` names the actual checkout, so
+/// `AgentKind::Junie` prefers `project_path` over `cwd`.
 #[must_use]
 pub fn hook_payload_context_for_agent(
     agent: AgentKind,
@@ -893,11 +901,12 @@ pub fn hook_payload_context_for_agent(
 ) -> HookPayloadContext {
     let is_cursor =
         agent == AgentKind::Cursor || agent_from_payload(raw) == Some(AgentKind::Cursor);
-    hook_payload_context_with_cursor(is_cursor, raw)
+    hook_payload_context_with_agent(is_cursor, agent == AgentKind::Junie, raw)
 }
 
-fn hook_payload_context_with_cursor(
+fn hook_payload_context_with_agent(
     prefer_cursor_workspace_roots: bool,
+    prefer_junie_project_path: bool,
     raw: &serde_json::Value,
 ) -> HookPayloadContext {
     let session_id = extract_string(
@@ -930,6 +939,20 @@ fn hook_payload_context_with_cursor(
         extract_first_string_array_item(raw, &["workspace_roots", "workspacePaths"])
             .or_else(|| extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"]))
             .or_else(|| extract_first_string_array_item(raw, &["workspaceRoots"]))
+    } else if prefer_junie_project_path {
+        // Junie CLI hooks declared in `$JUNIE_HOME/config.json` may set `cwd`
+        // to the config directory while `project_path` holds the repository
+        // root.
+        extract_string(
+            raw,
+            &[
+                "project_path",
+                "cwd",
+                "current_dir",
+                "working_dir",
+                "directory",
+            ],
+        )
     } else {
         // Antigravity documents `cwd` as "the agent's default working
         // directory for commands" and `workspacePaths` as the mounted
@@ -1358,6 +1381,10 @@ const fn closed_tool_agent(agent: AgentKind) -> bool {
             // `tool_name` / `tool_input` / `tool_use_id`, and PostToolUse a
             // `tool_response` object (mcode 0.8.3).
             | AgentKind::MinimaxCode
+            // JetBrains Junie CLI's PreToolUse / PostToolUse carry Claude
+            // Code's `tool_name` / `tool_input` / `tool_use_id` /
+            // `tool_response` shape (junie-cli-hooks.html).
+            | AgentKind::Junie
             // Kimi Code's PreToolUse / PostToolUse / PostToolUseFailure carry
             // Claude Code's snake_case `tool_name` / `tool_input` plus
             // `tool_call_id` (MoonshotAI/kimi-code hooks.md).
@@ -4755,6 +4782,8 @@ mod tests {
         assert_eq!(parse_agent("qoder"), AgentKind::Qoder);
         assert_eq!(parse_agent("mcode"), AgentKind::MinimaxCode);
         assert_eq!(parse_agent("minimax-code"), AgentKind::MinimaxCode);
+        assert_eq!(parse_agent("junie"), AgentKind::Junie);
+        assert_eq!(parse_agent("junie-cli"), AgentKind::Junie);
         // Anything else is `Other`. Critical for the hook router:
         // a typo in the query string must not crash, it just gets
         // attributed to the catch-all bucket.
@@ -4963,6 +4992,92 @@ mod tests {
             HookQuery {
                 event: "post-tool-use".into(),
                 agent: Some("mcode-2".into()),
+                ..Default::default()
+            },
+            raw,
+        );
+        assert_eq!(unknown.agent, AgentKind::Other);
+        assert!(unknown.title_hint.is_none());
+        assert!(unknown.body_excerpt.is_none());
+    }
+
+    /// JetBrains Junie CLI sends Claude Code-shaped tool payloads with
+    /// `tool_use_id` and `tool_response` (`output`, `filePath`, `exit_code`).
+    #[test]
+    fn junie_post_tool_use_and_stop_failure_use_structured_parsers() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-261214-103654-1dby",
+            "cwd": "/Users/alice/.junie",
+            "project_path": "/repo",
+            "tool_name": "Write",
+            "tool_use_id": "call_junie_1",
+            "tool_input": {"file_path": "/repo/src/lib.rs", "content": "fn a() {}"},
+            "tool_response": {"output": "Wrote file", "filePath": "/repo/src/lib.rs"},
+            "duration_ms": 12
+        });
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("junie".into()),
+                ..Default::default()
+            },
+            raw.clone(),
+        );
+        assert_eq!(env.agent, AgentKind::Junie);
+        assert_eq!(
+            env.session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+        assert_eq!(env.cwd.as_deref(), Some("/repo"));
+        // Control: non-Junie harnesses keep `cwd` ahead of `project_path`.
+        assert_eq!(
+            hook_payload_context_for_agent(AgentKind::ClaudeCode, &raw)
+                .cwd
+                .as_deref(),
+            Some("/Users/alice/.junie")
+        );
+        assert_eq!(env.title_hint.as_deref(), Some("tool file"));
+        let body = env.body_excerpt.expect("structured tool body");
+        assert!(body.starts_with("tool_family: file\n"), "{body}");
+        assert!(body.contains("tool_call_id: call_junie_1"), "{body}");
+
+        let bash_err = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("junie".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "session-261214-103654-1dby",
+                "cwd": "/repo",
+                "tool_name": "Bash",
+                "tool_use_id": "call_junie_2",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": {"output": "failed", "stdout": "failed", "stderr": "", "exit_code": 1}
+            }),
+        );
+        let bash_body = bash_err.body_excerpt.expect("bash body");
+        assert!(bash_body.contains("outcome: error"), "{bash_body}");
+
+        let stop_failure = serde_json::json!({
+            "hook_event_name": "StopFailure",
+            "error": "rate_limit",
+            "error_details": "429 Too Many Requests"
+        });
+        assert_eq!(
+            abnormal_turn_end(AgentKind::Junie, &stop_failure),
+            Some(AbnormalTurnEnd::Failed {
+                error: Some("rate_limit".into()),
+                details: Some("429 Too Many Requests".into()),
+            })
+        );
+
+        let unknown = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("junie-2".into()),
                 ..Default::default()
             },
             raw,

@@ -99,8 +99,11 @@ pub const fn ai_jail_harness_name(harness: ManagedHarness) -> Option<&'static st
         ManagedHarness::Grok => Some("grok"),
         ManagedHarness::Antigravity => Some("antigravity"),
         ManagedHarness::Gemini => Some("gemini"),
-        // ai-jail 3.7.1 has no preset for Qwen Code.
-        ManagedHarness::CommandCode | ManagedHarness::Copilot | ManagedHarness::Qwen => None,
+        // ai-jail 3.9.0 has no preset for Qwen Code or Junie CLI.
+        ManagedHarness::CommandCode
+        | ManagedHarness::Copilot
+        | ManagedHarness::Qwen
+        | ManagedHarness::Junie => None,
     }
 }
 
@@ -143,7 +146,8 @@ const fn harness_keys(harness: ManagedHarness) -> Option<&'static [&'static str]
         | ManagedHarness::CommandCode
         // Qwen Code reaches OpenAI-compatible, Anthropic, and Gemini endpoints
         // (`--auth-type`).
-        | ManagedHarness::Qwen => None,
+        | ManagedHarness::Qwen
+        | ManagedHarness::Junie => None,
     }
 }
 
@@ -416,7 +420,7 @@ mod tests {
         );
     }
 
-    const ALL_HARNESSES: [ManagedHarness; 16] = [
+    const ALL_HARNESSES: [ManagedHarness; 17] = [
         ManagedHarness::Claude,
         ManagedHarness::Codex,
         ManagedHarness::OpenCode,
@@ -433,6 +437,7 @@ mod tests {
         ManagedHarness::Copilot,
         ManagedHarness::Gemini,
         ManagedHarness::Qwen,
+        ManagedHarness::Junie,
     ];
 
     #[test]
@@ -458,6 +463,7 @@ mod tests {
             }
         }
         assert_eq!(ai_jail_harness_name(ManagedHarness::Gemini), Some("gemini"));
+        assert_eq!(ai_jail_harness_name(ManagedHarness::Junie), None);
         assert_eq!(ai_jail_harness_name(ManagedHarness::Copilot), None);
         assert_eq!(ai_jail_harness_name(ManagedHarness::Qwen), None);
         assert_eq!(ai_jail_harness_name(ManagedHarness::CommandCode), None);
