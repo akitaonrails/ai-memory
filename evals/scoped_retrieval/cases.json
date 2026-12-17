@@ -1,0 +1,20 @@
+[
+  {
+    "id": "queue-vi",
+    "workspace": "default",
+    "project": "retrieval-baseline",
+    "query": "idempotency",
+    "relevant": [
+      "decisions/queue.md"
+    ]
+  },
+  {
+    "id": "failure-en",
+    "workspace": "default",
+    "project": "retrieval-baseline",
+    "query": "BM25",
+    "relevant": [
+      "failures/fts.md"
+    ]
+  }
+]

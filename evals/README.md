@@ -847,3 +847,10 @@ Honest-numbers notes:
   not like-for-like with the default `--ingest hooks` numbers. Its
   0.967 is a different benchmark (the grep baseline on its 15-query
   coding-agent-life-v1 corpus), not LongMemEval-S.
+
+## Project-scoped API smoke baseline
+
+The [scoped retrieval baseline](scoped_retrieval/README.md) complements the
+Rust retrieval eval with explicit project scope and a tiny bilingual corpus.
+It exercises the companion JSON API, checks scope coordinates, and reports
+client-observed first/repeated request percentiles, Recall@5/10 and MRR@10.
