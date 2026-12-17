@@ -6,9 +6,9 @@ It is not a replacement memory service or a migration release.
 
 | Phase | Status |
 | --- | --- |
-| 0 – Capability discovery and baseline | Repository [capability matrix](CAPABILITY_MATRIX.md), repeatable scoped retrieval evaluator, eight Python tests and a real-server synthetic run are complete. Target-hardware and larger held-out measurements are pending. |
-| 1 – Wiki rules, indexes and context routing | Partial. The authenticated project briefing endpoint supports opt-in `settled_first=true` using the existing evidence-ranked store query; omitted and false preserve the default shape. Task-specific context budgets, index conventions, and the rules/authority contract are not implemented by this branch. |
-| 2 – Retrieval and caching | Not implemented. The evaluation tool now separates positive recall from controlled lexical negatives; no new ranker, cache, or token-optimization mechanism was added. |
+| 0 – Capability discovery and baseline | Repository [capability matrix](CAPABILITY_MATRIX.md), repeatable scoped retrieval evaluator, Python tests and a real-server synthetic run are complete. Target-hardware and larger held-out measurements are pending. |
+| 1 – Wiki rules, indexes and context routing | Partial. The authenticated project briefing endpoint supports opt-in `settled_first=true` using the existing evidence-ranked store query; omitted and false preserve the default shape. Verified by native smoke and the full web crate library suite (369 passed). Task-specific context budgets, index conventions, and the rules/authority contract are not implemented by this branch. |
+| 2 – Retrieval and caching | Evaluation slice only. A frozen lexical comparison covers exact, verbose, degraded and negative inputs; no new ranker, cache, or token-optimization mechanism was added. |
 | 3 – Coordination and recovery | One native handoff path verified on loopback with two authenticated test users. No handoff or workstream changes; broader coordination and offline recovery remain unverified by this test. |
 | 4 – Server/desktop synchronization | No extension. No standalone sync service, rollout, or production data replay. |
 | 5 – Consolidation and reflection | No extension. Existing rule/model pathways remain unchanged. No replacement or change to external reflection or routing systems. |

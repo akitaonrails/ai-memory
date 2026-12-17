@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the scoped baseline against a supplied local ai-memory executable."""
 import argparse
+from contextlib import contextmanager
 from functools import partial
 import json
 import os
@@ -24,7 +25,8 @@ PAGES = (
 )
 
 
-def smoke(binary, repeats):
+@contextmanager
+def staging_server(binary):
     env = {
         k: v for k, v in os.environ.items()
         if not k.upper().startswith("AI_MEMORY_")
@@ -58,27 +60,7 @@ def smoke(binary, repeats):
             ) as process:
                 try:
                     wait_ready(opener, api, headers, process)
-                    for project, path, title, body in PAGES:
-                        payload = json.dumps(
-                            {"workspace": "default", "project": project, "path": path,
-                             "title": title, "body": body,
-                             "kind": "decision" if path.startswith("decisions/") else "gotcha"}
-                        ).encode()
-                        req = Request(base + "/admin/write-page", data=payload, headers=headers)
-                        with opener.open(req, timeout=10) as response:
-                            response.read()
-                    cases = read_cases(Path(__file__).with_name("cases.json"))
-                    result = benchmark(
-                        cases, partial(request_hits, opener, endpoint(api), token), repeats,
-                    )
-                    if result["mean_recall_at_5"] != 1.0 or result["first_request_duplicate_hits"]:
-                        raise ValueError("smoke corpus recall or uniqueness check failed")
-                    if result["negative_false_positive_rate"] != 0.0:
-                        raise ValueError("sibling-only query returned a hit in the target project")
-                    briefing = api + "/workspaces/default/projects/retrieval-baseline/briefing"
-                    check_briefing(opener, briefing, headers)
-                    result["settled_briefing"] = "passed"
-                    return result
+                    yield opener, base, token, headers
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -86,6 +68,34 @@ def smoke(binary, repeats):
                             process.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             process.kill()
+
+
+def seed_pages(opener, base, headers, pages):
+    for project, path, title, body in pages:
+        payload = json.dumps(
+            {"workspace": "default", "project": project, "path": path,
+             "title": title, "body": body,
+             "kind": "decision" if path.startswith("decisions/") else "gotcha"}
+        ).encode()
+        req = Request(base + "/admin/write-page", data=payload, headers=headers)
+        with opener.open(req, timeout=10) as response:
+            response.read()
+
+
+def smoke(binary, repeats):
+    with staging_server(binary) as (opener, base, token, headers):
+        seed_pages(opener, base, headers, PAGES)
+        api = base + "/api/v1"
+        cases = read_cases(Path(__file__).with_name("cases.json"))
+        result = benchmark(cases, partial(request_hits, opener, endpoint(api), token), repeats)
+        if result["mean_recall_at_5"] != 1.0 or result["first_request_duplicate_hits"]:
+            raise ValueError("smoke corpus recall or uniqueness check failed")
+        if result["negative_false_positive_rate"] != 0.0:
+            raise ValueError("sibling-only query returned a hit in the target project")
+        briefing = api + "/workspaces/default/projects/retrieval-baseline/briefing"
+        check_briefing(opener, briefing, headers)
+        result["settled_briefing"] = "passed"
+        return result
 
 
 def check_briefing(opener, url, headers):

@@ -88,3 +88,17 @@ See the [AI-Memory 2.0 capability matrix](../../docs/ai-memory-2/CAPABILITY_MATR
 [architecture](../../docs/ARCHITECTURE.md),
 [frontend API](../../docs/frontend-api.md), and [data handling](../../DATA_HANDLING.md)
 for the existing contracts this tool relies on.
+
+## Wider frozen lexical comparison
+
+```sh
+python3 -B evals/scoped_retrieval/lexical_compare.py --binary target/debug/ai-memory
+```
+
+This runs native project-scoped lexical search twice, once with the original
+query and once with a narrow deterministic removal of three conversational
+prefixes. Each arm uses a fresh temporary server and re-seeds the same
+synthetic corpus. Results include the frozen fixture digest, aggregate and
+group recall/rank, and per-case scores without page bodies. This is an
+evaluation only: it changes neither the server's retrieval nor its defaults.
+See [measured results and caveats](../../docs/ai-memory-2/BENCHMARKS.md#wider-frozen-lexical-evaluation).
