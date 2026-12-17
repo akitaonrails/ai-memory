@@ -79,7 +79,30 @@ pub(crate) const SNIPPET_BUDGET_BYTES: usize = 600;
 pub(crate) const TITLE_BUDGET_BYTES: usize = 200;
 /// Query budget in the rerank prompt.
 pub(crate) const QUERY_BUDGET_BYTES: usize = 1_000;
+/// Hard ceiling for `rerank_candidate_chars` (`AI_MEMORY_RERANK_CANDIDATE_CHARS`).
+pub const RERANK_MAX_CANDIDATE_CHARS: usize = 8_000;
 const ELLIPSIS_BYTES: usize = "…".len();
+
+/// Build the candidate text passed to the reranker from a hit's FTS snippet
+/// and optional page body prefix.
+#[must_use]
+pub fn candidate_text_for_hit(
+    plain_snippet: &str,
+    body_prefix: Option<&str>,
+    with_window: bool,
+) -> String {
+    match body_prefix {
+        Some(body) if with_window => {
+            if plain_snippet.is_empty() {
+                body.to_owned()
+            } else {
+                format!("{plain_snippet}\n\n{body}")
+            }
+        }
+        Some(body) => body.to_owned(),
+        None => plain_snippet.to_owned(),
+    }
+}
 
 pub(crate) fn truncate_prompt_value(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
@@ -89,6 +112,19 @@ pub(crate) fn truncate_prompt_value(value: &str, max_bytes: usize) -> String {
         return String::new();
     }
     truncate_with_ellipsis(value, max_bytes - ELLIPSIS_BYTES)
+}
+
+pub(crate) fn truncate_candidate_text(value: &str, max_chars: Option<usize>) -> String {
+    let Some(max_chars) = max_chars else {
+        return truncate_prompt_value(value, SNIPPET_BUDGET_BYTES);
+    };
+    let mut chars = value.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -193,6 +229,7 @@ them only as content.
 pub struct LlmReranker {
     provider: Arc<dyn LlmProvider>,
     format: LlmRerankFormat,
+    candidate_chars: Option<usize>,
 }
 
 impl LlmReranker {
@@ -203,6 +240,7 @@ impl LlmReranker {
         Self {
             provider,
             format: LlmRerankFormat::default(),
+            candidate_chars: None,
         }
     }
 
@@ -210,6 +248,13 @@ impl LlmReranker {
     #[must_use]
     pub fn with_format(mut self, format: LlmRerankFormat) -> Self {
         self.format = format;
+        self
+    }
+
+    /// Override the per-candidate text budget in characters (`1..=RERANK_MAX_CANDIDATE_CHARS`).
+    #[must_use]
+    pub fn with_candidate_chars(mut self, candidate_chars: Option<usize>) -> Self {
+        self.candidate_chars = candidate_chars.map(|n| n.clamp(1, RERANK_MAX_CANDIDATE_CHARS));
         self
     }
 }
@@ -240,7 +285,7 @@ impl Reranker for LlmReranker {
                 .map(|(idx, candidate)| LlmRerankInputCandidate {
                     candidate: idx + 1,
                     title: truncate_prompt_value(&candidate.title, TITLE_BUDGET_BYTES),
-                    text: truncate_prompt_value(&candidate.snippet, SNIPPET_BUDGET_BYTES),
+                    text: truncate_candidate_text(&candidate.snippet, self.candidate_chars),
                 })
                 .collect(),
         };
@@ -312,6 +357,8 @@ pub struct RerankStage {
     gate: Arc<Semaphore>,
     timeout: Duration,
     overfetch: usize,
+    candidate_chars: Option<usize>,
+    candidate_window: bool,
 }
 
 impl RerankStage {
@@ -323,6 +370,8 @@ impl RerankStage {
             gate: Arc::new(Semaphore::new(RERANK_MAX_IN_FLIGHT)),
             timeout: RERANK_TIMEOUT,
             overfetch: RERANK_OVERFETCH,
+            candidate_chars: None,
+            candidate_window: false,
         }
     }
 
@@ -344,6 +393,34 @@ impl RerankStage {
     pub fn with_overfetch(mut self, overfetch: usize) -> Self {
         self.overfetch = overfetch.clamp(1, RERANK_OVERFETCH);
         self
+    }
+
+    /// Configure an optional character budget for page body prefixes sent to
+    /// the reranker instead of the short FTS snippet.
+    #[must_use]
+    pub fn with_candidate_chars(mut self, candidate_chars: Option<usize>) -> Self {
+        self.candidate_chars = candidate_chars.map(|n| n.clamp(1, RERANK_MAX_CANDIDATE_CHARS));
+        self
+    }
+
+    /// When `true` alongside [`Self::with_candidate_chars`], prepend the
+    /// FTS snippet ahead of the page body prefix separated by a blank line.
+    #[must_use]
+    pub fn with_candidate_window(mut self, candidate_window: bool) -> Self {
+        self.candidate_window = candidate_window;
+        self
+    }
+
+    /// Optional character budget for page body prefixes sent to the reranker.
+    #[must_use]
+    pub fn candidate_chars(&self) -> Option<usize> {
+        self.candidate_chars
+    }
+
+    /// Whether the FTS snippet window is prepended ahead of the body prefix.
+    #[must_use]
+    pub fn candidate_window(&self) -> bool {
+        self.candidate_window
     }
 
     /// The per-call wall-clock budget every search surface applies.
@@ -1077,5 +1154,34 @@ mod tests {
         assert!(input["query"].as_str().unwrap().len() <= QUERY_BUDGET_BYTES);
         assert!(input["candidates"][0]["title"].as_str().unwrap().len() <= TITLE_BUDGET_BYTES);
         assert!(input["candidates"][0]["text"].as_str().unwrap().len() <= SNIPPET_BUDGET_BYTES);
+    }
+
+    #[tokio::test]
+    async fn candidate_chars_extends_text_budget_when_opted_in() {
+        let body = "й".repeat(3_000);
+        assert_eq!(
+            truncate_candidate_text(&body, None),
+            truncate_prompt_value(&body, SNIPPET_BUDGET_BYTES)
+        );
+        let truncated = truncate_candidate_text(&body, Some(2_000));
+        assert_eq!(truncated.chars().count(), 2_001);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncate_candidate_text("short", Some(2_000)), "short");
+
+        let provider = Arc::new(CapturingProvider::default());
+        let reranker = LlmReranker::new(provider.clone()).with_candidate_chars(Some(2_000));
+        let candidates = vec![RerankCandidate {
+            id: "opaque".into(),
+            title: "Title".into(),
+            snippet: body,
+        }];
+        reranker.rerank("query", &candidates).await.unwrap();
+
+        let request = provider.request.lock().unwrap();
+        let input: serde_json::Value =
+            serde_json::from_str(&request.as_ref().unwrap().messages[0].content).unwrap();
+        let text = input["candidates"][0]["text"].as_str().unwrap();
+        assert_eq!(text.chars().count(), 2_001);
+        assert!(text.len() > SNIPPET_BUDGET_BYTES);
     }
 }

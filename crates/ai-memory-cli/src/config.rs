@@ -773,6 +773,15 @@ pub struct Config {
     /// shorten a slow rerank, at the cost of a narrower pool to promote from.
     /// Set with `AI_MEMORY_RERANK_OVERFETCH`.
     pub rerank_overfetch: usize,
+    /// Optional per-candidate character budget (`1..=8000`) for page body
+    /// prefixes sent to the reranker (`llm` and `rerank-api`) instead of the
+    /// short FTS snippet; client-visible snippets stay unchanged. Set with
+    /// `AI_MEMORY_RERANK_CANDIDATE_CHARS`.
+    pub rerank_candidate_chars: Option<usize>,
+    /// When `true` alongside `rerank_candidate_chars`, prepend the FTS snippet
+    /// ahead of the page body prefix separated by a blank line. Set with
+    /// `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
+    pub rerank_candidate_window: bool,
     /// Optional embedding provider (`openai`, `voyage`, `google` / `gemini`,
     /// or `openai-compat`).
     pub embedding_provider: Option<String>,
@@ -1923,6 +1932,8 @@ impl Default for Config {
             reranker: None,
             rerank_timeout_secs: ai_memory_llm::reranker::RERANK_TIMEOUT.as_secs(),
             rerank_overfetch: ai_memory_llm::reranker::RERANK_OVERFETCH,
+            rerank_candidate_chars: None,
+            rerank_candidate_window: false,
             embedding_provider: None,
             embedding_model: None,
             embedding_dim: None,
@@ -3583,6 +3594,22 @@ impl Config {
                 "rerank_overfetch must be between 1 and 3 (got {}); \
                  AI_MEMORY_RERANK_OVERFETCH is the number of candidates scored per requested hit",
                 config.rerank_overfetch
+            );
+        }
+        if let Some(chars) = config.rerank_candidate_chars
+            && !(1..=ai_memory_llm::reranker::RERANK_MAX_CANDIDATE_CHARS).contains(&chars)
+        {
+            anyhow::bail!(
+                "rerank_candidate_chars must be between 1 and {} (got {}); \
+                 AI_MEMORY_RERANK_CANDIDATE_CHARS sets the reranker page body budget",
+                ai_memory_llm::reranker::RERANK_MAX_CANDIDATE_CHARS,
+                chars
+            );
+        }
+        if config.rerank_candidate_window && config.rerank_candidate_chars.is_none() {
+            anyhow::bail!(
+                "rerank_candidate_window requires rerank_candidate_chars; \
+                 set AI_MEMORY_RERANK_CANDIDATE_CHARS alongside AI_MEMORY_RERANK_CANDIDATE_WINDOW"
             );
         }
         // Parsed (and discarded) here so a malformed header list is rejected
@@ -8047,6 +8074,39 @@ input_token_safety_margin = {margin}
                 "unexpected error: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn load_defaults_round_trips_and_bounds_rerank_candidate_chars() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        let def = load("").unwrap();
+        assert_eq!(def.rerank_candidate_chars, None);
+        assert!(!def.rerank_candidate_window);
+
+        let configured =
+            load("rerank_candidate_chars = 2000\nrerank_candidate_window = true\n").unwrap();
+        assert_eq!(configured.rerank_candidate_chars, Some(2_000));
+        assert!(configured.rerank_candidate_window);
+
+        for value in [0, 8_001] {
+            let error = load(&format!("rerank_candidate_chars = {value}\n"))
+                .expect_err("out-of-range rerank_candidate_chars must fail closed");
+            assert!(
+                error.to_string().contains("rerank_candidate_chars"),
+                "unexpected error: {error:#}"
+            );
+        }
+        let window_err = load("rerank_candidate_window = true\n")
+            .expect_err("rerank_candidate_window without rerank_candidate_chars must fail closed");
+        assert!(
+            window_err.to_string().contains("rerank_candidate_window"),
+            "unexpected error: {window_err:#}"
+        );
     }
 
     #[test]

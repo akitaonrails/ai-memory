@@ -21769,3 +21769,78 @@ fn query_session_display_name(
         .as_deref()
         .and_then(normalize_session_display_name_title))
 }
+
+impl ReaderPool {
+    /// Return up to `max_chars` leading characters of each page version's stored
+    /// body in `ids`. Callers pass ids of hits already authorized for the same
+    /// caller; unknown ids are skipped.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_body_prefixes(
+        &self,
+        ids: Vec<PageId>,
+        max_chars: usize,
+    ) -> StoreResult<std::collections::HashMap<PageId, String>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare("SELECT body FROM pages WHERE id = ?1")?;
+            let mut out = std::collections::HashMap::new();
+            for id in ids {
+                let body: Option<String> = stmt
+                    .query_row(params![id.as_bytes()], |row| row.get(0))
+                    .optional()?;
+                if let Some(body) = body {
+                    out.insert(id, body.chars().take(max_chars).collect());
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod candidate_chars_tests {
+    use super::*;
+    use crate::Store;
+
+    #[tokio::test]
+    async fn page_body_prefixes_respects_char_boundaries_and_skips_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = WorkspaceId::new();
+        let proj = ProjectId::new();
+        let pid = PageId::new();
+        let missing = PageId::new();
+        let now = now_us();
+        {
+            let conn =
+                rusqlite::Connection::open(tmp.path().join("db").join(crate::DB_FILENAME)).unwrap();
+            conn.execute(
+                "INSERT INTO workspaces(id, name, created_at) VALUES(?1, 'w', ?2)",
+                params![ws.as_bytes(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects(id, workspace_id, name, created_at) VALUES(?1, ?2, 'p', ?3)",
+                params![proj.as_bytes(), ws.as_bytes(), now],
+            )
+            .unwrap();
+            let body = "Ж".repeat(2_500);
+            conn.execute(
+                "INSERT INTO pages(id, workspace_id, project_id, path, title, tier, body, body_sha256, is_latest, created_at, updated_at, expires_at, trust_class)
+                 VALUES(?1, ?2, ?3, 'notes/a.md', 'A', 'semantic', ?4, 'sha', 1, ?5, ?5, NULL, 'operator_authored')",
+                params![pid.as_bytes(), ws.as_bytes(), proj.as_bytes(), body, now],
+            )
+            .unwrap();
+        }
+        let prefixes = store
+            .reader
+            .page_body_prefixes(vec![pid, missing], 2_000)
+            .await
+            .unwrap();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(prefixes.get(&pid).unwrap().chars().count(), 2_000);
+        assert!(!prefixes.contains_key(&missing));
+    }
+}

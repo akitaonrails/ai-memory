@@ -154,6 +154,16 @@ log_level = "info"
 # relevant page can be promoted from. Env equivalent: `AI_MEMORY_RERANK_OVERFETCH`.
 # rerank_overfetch = 3
 
+# Optional per-candidate character budget (`1..=8000`) for page body prefixes
+# sent to `llm` or `rerank-api` rerankers instead of the 600-byte FTS snippet.
+# Client-visible snippets stay unchanged. Env equivalent: `AI_MEMORY_RERANK_CANDIDATE_CHARS`.
+# rerank_candidate_chars = 2000
+
+# When `true` alongside `rerank_candidate_chars`, prepend the FTS snippet ahead
+# of the page body prefix separated by a blank line. Env equivalent:
+# `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
+# rerank_candidate_window = false
+
 # --- LLM provider (consolidation, auto-improve, reranker) -----------------
 # With no global or per-task provider, session pages are written heuristically
 # and search needs no provider. A task profile can enable its own LLM features

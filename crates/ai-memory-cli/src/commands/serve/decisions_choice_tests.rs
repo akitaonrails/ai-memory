@@ -265,6 +265,19 @@ async fn rerank_overfetch_reaches_the_configured_stage() {
 }
 
 #[tokio::test]
+async fn rerank_candidate_chars_reaches_the_configured_stage() {
+    let config = Config {
+        rerank_candidate_chars: Some(2_000),
+        rerank_candidate_window: true,
+        ..choice_config("http://127.0.0.1:9", 20)
+    };
+    let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(stage.candidate_chars(), Some(2_000));
+    assert!(stage.candidate_window());
+}
+
+#[tokio::test]
 async fn decisions_choice_waits_for_the_configured_foreground_slot() {
     let arrived = Arc::new(Notify::new());
     let release = Arc::new(Semaphore::new(0));

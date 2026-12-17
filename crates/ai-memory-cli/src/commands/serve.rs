@@ -4098,6 +4098,16 @@ fn configure_consolidator(
     {
         tracing::warn!("rerank_llm_format is set but reranker is not `llm`; it is ignored");
     }
+    if config.rerank_candidate_chars.is_some()
+        && !matches!(
+            reranker_backend,
+            None | Some(RerankerBackend::Llm | RerankerBackend::RerankApi)
+        )
+    {
+        tracing::warn!(
+            "rerank_candidate_chars is set but the selected reranker keeps the default 600-byte snippet budget"
+        );
+    }
     if let Some(backend) = reranker_backend {
         let reranker: Arc<dyn ai_memory_llm::Reranker> = match (backend, rerank_endpoint) {
             (RerankerBackend::Llm, _) => {
@@ -4106,7 +4116,8 @@ fn configure_consolidator(
                 )?;
                 Arc::new(
                     ai_memory_llm::LlmReranker::new(llm.clone())
-                        .with_format(config.rerank_llm_format),
+                        .with_format(config.rerank_llm_format)
+                        .with_candidate_chars(config.rerank_candidate_chars),
                 )
             }
             (RerankerBackend::DecisionsChoice, Some(endpoint)) => {
@@ -4138,7 +4149,8 @@ fn configure_consolidator(
                 )?
                 .with_timeout_secs(config.rerank_timeout_secs)
                 .with_health(provider_health.clone())
-                .with_scheduler(llm_scheduler.clone());
+                .with_scheduler(llm_scheduler.clone())
+                .with_candidate_chars(config.rerank_candidate_chars);
                 provider_health.set_scheduler(llm_scheduler);
                 Arc::new(adapter)
             }
@@ -4233,7 +4245,9 @@ fn configure_consolidator(
         );
         let stage = ai_memory_llm::RerankStage::new(reranker)
             .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs))
-            .with_overfetch(config.rerank_overfetch);
+            .with_overfetch(config.rerank_overfetch)
+            .with_candidate_chars(config.rerank_candidate_chars)
+            .with_candidate_window(config.rerank_candidate_window);
         server = server.with_rerank_stage(stage);
     }
     Ok(ConsolidatorSetup {

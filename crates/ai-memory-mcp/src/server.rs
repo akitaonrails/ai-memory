@@ -1262,6 +1262,7 @@ async fn rerank_page_hits(
     hits: Vec<(PageHit, Option<ai_memory_store::SearchExplain>)>,
     limit: usize,
     timeout: std::time::Duration,
+    bodies: &std::collections::HashMap<PageId, String>,
 ) -> (
     Vec<(PageHit, Option<ai_memory_store::SearchExplain>)>,
     Vec<Option<f32>>,
@@ -1270,6 +1271,7 @@ async fn rerank_page_hits(
     // `record` closure fills it for every reranked hit in output order, while a
     // tail or an unscored (failed) run leaves it `None`. This makes the score
     // available for filtering without forcing explain mode on.
+    let with_window = stage.candidate_window();
     let wrapped: Vec<(PageHit, Option<ai_memory_store::SearchExplain>, Option<f32>)> = hits
         .into_iter()
         .map(|(hit, explain)| (hit, explain, None))
@@ -1280,10 +1282,18 @@ async fn rerank_page_hits(
             wrapped,
             limit,
             timeout,
-            |(hit, _, _)| ai_memory_llm::RerankCandidate {
-                id: hit.id.to_string(),
-                title: hit.title.clone(),
-                snippet: ai_memory_store::plain_snippet(&hit.snippet),
+            |(hit, _, _)| {
+                let snippet = ai_memory_store::plain_snippet(&hit.snippet);
+                let text = ai_memory_llm::reranker::candidate_text_for_hit(
+                    &snippet,
+                    bodies.get(&hit.id).map(String::as_str),
+                    with_window,
+                );
+                ai_memory_llm::RerankCandidate {
+                    id: hit.id.to_string(),
+                    title: hit.title.clone(),
+                    snippet: text,
+                }
             },
             |(_, explain, score), relevance| {
                 *score = Some(relevance);
@@ -3822,7 +3832,21 @@ impl AiMemoryServer {
             let scores = vec![None; hits.len()];
             return (hits, scores);
         };
-        rerank_page_hits(stage, query, hits, limit, timeout).await
+        let bodies = if let Some(max_chars) = stage.candidate_chars() {
+            let count = stage.candidate_count(hits.len(), limit);
+            if count > 0 {
+                let ids = hits.iter().take(count).map(|(hit, _)| hit.id).collect();
+                self.reader
+                    .page_body_prefixes(ids, max_chars)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashMap::new()
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+        rerank_page_hits(stage, query, hits, limit, timeout, &bodies).await
     }
 
     /// The process counters this server records into. `serve` hands the same
@@ -34910,6 +34934,121 @@ mod tests {
                 }),
                 "memory_query({query:?}) must find {expected_path} titled {expected_title:?}: {response}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn rerank_candidate_chars_preserves_client_snippet_and_passes_body_prefix() {
+        use std::sync::Mutex;
+
+        struct CapturingReranker(Mutex<Vec<ai_memory_llm::RerankCandidate>>);
+        #[async_trait::async_trait]
+        impl ai_memory_llm::Reranker for CapturingReranker {
+            fn name(&self) -> &'static str {
+                "capture"
+            }
+            fn model(&self) -> &str {
+                "capture-1"
+            }
+            async fn rerank(
+                &self,
+                _query: &str,
+                candidates: &[ai_memory_llm::RerankCandidate],
+            ) -> ai_memory_llm::LlmResult<Vec<ai_memory_llm::RerankScore>> {
+                *self.0.lock().unwrap() = candidates.to_vec();
+                Ok(candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| ai_memory_llm::RerankScore {
+                        id: c.id.clone(),
+                        relevance: if i == 1 { 0.9 } else { 0.2 },
+                    })
+                    .collect())
+            }
+        }
+
+        let (_tmp, store, _base_server, ws, proj) = setup_server().await;
+        let long_body_a = format!("intro alpha {} DEEP_FACT_A", "word ".repeat(220));
+        let long_body_b = format!("intro beta {} DEEP_FACT_B", "word ".repeat(220));
+        for (path, title, body) in [
+            ("notes/alpha.md", "Alpha", long_body_a),
+            ("notes/beta.md", "Beta", long_body_b),
+        ] {
+            store
+                .writer
+                .upsert_page(NewPage {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: PagePath::new(path).unwrap(),
+                    title: title.into(),
+                    body,
+                    tier: Tier::Semantic,
+                    frontmatter_json: serde_json::json!({}),
+                    pinned: false,
+                    links: Vec::new(),
+                    author_id: None,
+                    expires_at: None,
+                    entities: Vec::new(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let reranker = Arc::new(CapturingReranker(Mutex::new(Vec::new())));
+        let stage = ai_memory_llm::RerankStage::new(reranker.clone())
+            .with_candidate_chars(Some(1_500))
+            .with_candidate_window(true);
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+            .with_rerank_stage(stage);
+
+        let call_res = server
+            .memory_query(
+                Parameters(QueryArgs {
+                    kind: None,
+                    tier: None,
+                    path_prefix: None,
+                    tag: None,
+                    query: "intro".into(),
+                    limit: Some(2),
+                    project: None,
+                    workspace: None,
+                    scopes: Vec::new(),
+                    global: None,
+                    include_expired: None,
+                    include_superseded: None,
+                    pin_first: None,
+                    explain: None,
+                    as_of: None,
+                    answer: None,
+                    min_relevance: None,
+                    reasoning: None,
+                }),
+                test_optional_parts(),
+            )
+            .await
+            .unwrap();
+        let res: serde_json::Value =
+            serde_json::from_str(call_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let captured = reranker.0.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured
+                .iter()
+                .all(|c| c.snippet.contains("DEEP_FACT_A") || c.snippet.contains("DEEP_FACT_B")),
+            "reranker must receive page body prefix"
+        );
+        assert!(
+            captured.iter().all(|c| c.snippet.contains("\n\n")),
+            "window mode must prepend FTS snippet + blank line"
+        );
+        let hits = res["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            let client_snip = hit["snippet"].as_str().unwrap();
+            assert!(!client_snip.contains("DEEP_FACT_A"));
+            assert!(!client_snip.contains("DEEP_FACT_B"));
         }
     }
 }
