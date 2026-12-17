@@ -255,6 +255,10 @@ character references retain their original spelling.
   opens ai-memory SQLite or wiki files directly or deletes pages.
 - The destination workspace/project must already exist unless
   `--create-destination` is passed.
+- The OMC route checks for existing projects and pages through `/api/v1`, so
+  the server must run with `--enable-api` (or `--enable-web`). Without it,
+  every `/api/v1` path answers a bare `404`, and the import stops before
+  writing rather than treating every page as absent.
 - Existing OMC destination pages abort the import unless `--overwrite` is
   passed. The importer also re-checks each page immediately before writing.
   This is best-effort protection: a concurrent writer could still race between

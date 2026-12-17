@@ -28,6 +28,14 @@ version in [`docs/changelog/`](docs/changelog/):
   the value with the path family's default type or the derived title. Sync
   now names the key and refuses the write, as it does for non-string `tags`
   since #2893. (#2970)
+- Stopped `ai-memory-importer omc-wiki` from overwriting existing pages
+  without `--overwrite` on a server started without `--enable-api`. The route
+  checks for existing projects and pages through `/api/v1`, which answers a
+  bare `404` on every path when it is not mounted, and the importer read that
+  as "absent". With `--create-destination` it skipped the conflict check and
+  replaced every page; without it, it refused an existing project. Only the
+  API's own JSON `404` now means "absent"; a bare `404` stops the import with
+  a hint to start the server with `--enable-api`. (#2972)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
