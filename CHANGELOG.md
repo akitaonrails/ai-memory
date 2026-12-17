@@ -77,6 +77,12 @@ version in [`docs/changelog/`](docs/changelog/):
   project. The write-time guard only saw the newest 100 pages, so a session
   page whose title matched an older page kept the duplicate title and
   `memory_lint` reported it later. (#2960)
+- Stopped `ai-memory run` from expecting a forked session to keep the id it
+  forked from. With Claude's, Grok's or Command Code's `--fork-session`, or
+  OpenCode's `--fork`, the run recorded the parent session as its native
+  session, although the harness writes the fork under a new id. A fork now
+  leaves the id open for the run to resolve, and Claude's or Grok's
+  `--session-id` names the fork when given. (#2965)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
