@@ -199,13 +199,20 @@ pub fn keys_an_import_would_clear(frontmatter: &Value) -> Vec<String> {
         .collect();
     // PageMeta::from_server exports only strings. A full write would
     // silently discard the rest, even on a body-only edit.
-    if let Some(tags) = map.get("tags")
-        && !tags.is_null()
-        && !tags
-            .as_array()
-            .is_some_and(|items| items.iter().all(Value::is_string))
-    {
-        keys.push("tags".to_owned());
+    for key in ["tags", "title", "type"] {
+        let Some(value) = map.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let exported = if key == "tags" {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        } else {
+            value.is_string()
+        };
+        if !exported {
+            keys.push(key.to_owned());
+        }
     }
     keys.sort();
     keys
@@ -1526,6 +1533,11 @@ mod tests {
             keys_an_import_would_clear(&json!({"tags": ["db", 2026], "summary": "s"})),
             vec!["summary", "tags"]
         );
+        assert_eq!(
+            keys_an_import_would_clear(&json!({"type": ["Decision", "ADR"], "title": 2026})),
+            vec!["title", "type"]
+        );
+        assert!(keys_an_import_would_clear(&json!({"type": null, "title": null})).is_empty());
         assert!(keys_an_import_would_clear(&json!(null)).is_empty());
     }
 }

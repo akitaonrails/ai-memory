@@ -22,6 +22,12 @@ version in [`docs/changelog/`](docs/changelog/):
   Those stayed on disk in clear until the server scrubbed them on delivery.
   A test now fails when a server rule has no shared vector for the client to
   pass. (#2963, #2964)
+- Extended `ai-memory-wikisync sync`'s refusal of lossy imports to a
+  non-string `type` or `title`. A server page with `type: [Decision, ADR]` or
+  `title: 2026` still exported, but an import after a body-only edit replaced
+  the value with the path family's default type or the derived title. Sync
+  now names the key and refuses the write, as it does for non-string `tags`
+  since #2893. (#2970)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
