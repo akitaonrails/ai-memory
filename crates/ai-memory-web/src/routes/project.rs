@@ -395,14 +395,14 @@ async fn mailbox(
                     format!("{workspace}/{project}"),
                     Some(project_href(&workspace, &project)),
                 ),
-                None => ("a project you cannot read".to_owned(), None),
+                None => (i18n.text("web-unreadable-sender"), None),
             };
             MailboxRow {
                 subject: entry
                     .message
                     .subject
                     .filter(|subject| !subject.trim().is_empty())
-                    .unwrap_or_else(|| "(no subject)".to_owned()),
+                    .unwrap_or_else(|| i18n.text("web-untitled-message")),
                 nature: entry.message.nature.as_str(),
                 sender,
                 sender_href,

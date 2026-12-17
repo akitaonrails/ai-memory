@@ -683,6 +683,8 @@ web-health-detail-unreadable = unreadable
 web-health-detail-none-fts5-entity-graph-only = none (FTS5 + entity + graph only)
 
 web-untitled-message = Untitled message
+web-unreadable-project = A project you cannot read
+web-unreadable-sender = a project you cannot read
 web-any-project-agent = Any project agent
 web-saving = Saving…
 web-approved-prefix = { "Approved " }
