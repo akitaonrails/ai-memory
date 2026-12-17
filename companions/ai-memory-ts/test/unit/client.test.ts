@@ -259,6 +259,23 @@ describe("pages", () => {
       memory.pages.patch({ ...globalPatch, global: true, scope: OTHER }),
       ArgumentError,
     );
+    await memory.pages.patch({
+      path: "decisions/adr-1.md",
+      expectedPageId: payloads.PAGE_ID,
+      pinned: false,
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      path: "decisions/adr-1.md",
+      expected_page_id: payloads.PAGE_ID,
+      edits: [],
+      pinned: false,
+    });
+    await assert.rejects(
+      memory.pages.patch({ path: "decisions/adr-1.md", expectedPageId: payloads.PAGE_ID }),
+      ArgumentError,
+    );
   });
 
   it("read by path or query, never both, and decodes the page", async () => {
@@ -1201,6 +1218,7 @@ describe("wire names", () => {
           { op: "add_section", anchor: "## B", content: "c" },
           { op: "replace_section", anchor: "C", sectionSha256: "h", content: "d" },
         ],
+        pinned: true,
       }),
       memory.pages.patch({
         path: "global",

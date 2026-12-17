@@ -673,6 +673,12 @@
       "path": {
         "type": "string"
       },
+      "pinned": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
         "type": [
           "null",
@@ -693,7 +699,6 @@
       }
     },
     "required": [
-      "edits",
       "expected_page_id",
       "path"
     ]

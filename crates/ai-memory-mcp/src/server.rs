@@ -541,7 +541,9 @@ should be proposed from a completed session, or at explicit wrap-up \
   sections of an existing page. Read the page first, then pass its required \
   `page_id` and the returned section hash for every `replace_section`. The \
   whole batch is atomic, preserves frontmatter, and rejects missing or \
-  ambiguous headings; use `memory_write_page` for a full replacement.\n\
+  ambiguous headings; use `memory_write_page` for a full replacement. To \
+  pin or unpin an existing page without rewriting it, pass `pinned`; \
+  `edits` may then be empty.\n\
 - `memory_read_page` — when the user asks to read, open, or show the \
   full content of a specific page. Accepts a `query` (searches FTS5 and \
   returns the top hit's full body) or a `path` (direct lookup). Follow \
@@ -2253,8 +2255,14 @@ struct PatchPageArgs {
     /// Required latest page version from `memory_read_page`. The entire batch
     /// fails if another writer changed or deleted the page.
     expected_page_id: String,
-    /// Anchored edits, all resolved against the same captured base body.
+    /// Anchored edits, all resolved against the same captured base body. May
+    /// be empty when `pinned` is set, to change only the pin.
+    #[serde(default)]
     edits: Vec<crate::page_patch::PagePatchEdit>,
+    /// Pin (`true`) or unpin (`false`) the page. Omit to keep its current pin.
+    /// Body and every other frontmatter key are kept as they are.
+    #[serde(default)]
+    pinned: Option<bool>,
     /// Project containing the existing page. Session-aware clients may omit it
     /// for the current project. Static MCP clients must pass it together with
     /// `workspace` for every project-scoped call; partial explicit scope fails
@@ -6968,7 +6976,7 @@ impl AiMemoryServer {
             idempotent_hint = false,
             open_world_hint = false
         ),
-        description = "Patch an existing Markdown page without re-emitting its full body or metadata. Requires `expected_page_id` from `memory_read_page`; every edit is materialized against that one base version and the whole batch either commits through the normal write path or writes nothing. `append` requires `target: section` plus an unambiguous heading anchor, or `target: end_of_page` with no anchor. `add_section` requires a unique ATX level 2-6 heading as its anchor. `replace_section` requires both an unambiguous level 2-6 heading anchor and the exact `section_sha256` returned by `memory_read_page`; its `content` is the section body without the heading line. Headings inside fenced code are ignored. All existing frontmatter is preserved. Static clients pass `workspace` and `project` together. Pass `scope: \"global\"` (and no `workspace`/`project`) to patch a page read with `scope: \"global\"`."
+        description = "Patch an existing Markdown page without re-emitting its full body or metadata. Requires `expected_page_id` from `memory_read_page`; every edit is materialized against that one base version and the whole batch either commits through the normal write path or writes nothing. `append` requires `target: section` plus an unambiguous heading anchor, or `target: end_of_page` with no anchor. `add_section` requires a unique ATX level 2-6 heading as its anchor. `replace_section` requires both an unambiguous level 2-6 heading anchor and the exact `section_sha256` returned by `memory_read_page`; its `content` is the section body without the heading line. Headings inside fenced code are ignored. All existing frontmatter is preserved. Pass `pinned` to pin or unpin the page, with or without edits; `edits` may be empty when `pinned` is set. Static clients pass `workspace` and `project` together. Pass `scope: \"global\"` (and no `workspace`/`project`) to patch a page read with `scope: \"global\"`."
     )]
     async fn memory_patch_page(
         &self,
@@ -6988,6 +6996,18 @@ impl AiMemoryServer {
             .and_then(|path| path.ensure_portable().map(|()| path))
             .map_err(|error| McpError::invalid_params(format!("invalid path: {error}"), None))?;
         let path = self.place_slot_write(path, &parts).await?;
+        if args.edits.is_empty() && args.pinned.is_none() {
+            return Err(page_patch_error(
+                &path,
+                crate::page_patch::PatchError::Empty,
+            ));
+        }
+        if args.pinned == Some(false) && ai_memory_core::is_slot_path(path.as_str()) {
+            return Err(McpError::invalid_params(
+                format!("{path} is a slot page, and slot pages are always pinned"),
+                Some(serde_json::json!({ "reason": "invalid_patch", "path": path.as_str() })),
+            ));
+        }
         let aps_actor = Self::actor_key_from_parts(Some(&parts));
         let viewer = Self::caller_from_parts(Some(&parts));
         let global = match args.scope.as_deref().map(str::trim) {
@@ -7071,8 +7091,12 @@ impl AiMemoryServer {
                     McpError::internal_error(error.to_string(), None)
                 }
             })?;
-        let body = crate::page_patch::apply(&page.body, &args.edits)
-            .map_err(|error| page_patch_error(&path, error))?;
+        let body = if args.edits.is_empty() {
+            page.body
+        } else {
+            crate::page_patch::apply(&page.body, &args.edits)
+                .map_err(|error| page_patch_error(&path, error))?
+        };
         let tier_name = page
             .frontmatter
             .get("tier")
@@ -7084,17 +7108,23 @@ impl AiMemoryServer {
                 Some(serde_json::json!({ "reason": "invalid_existing_page" })),
             )
         })?;
-        let pinned = page
-            .frontmatter
-            .get("pinned")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let pinned = args.pinned.unwrap_or_else(|| {
+            page.frontmatter
+                .get("pinned")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        });
         // A patched session page is a manual correction: stamp it agent-owned
         // so SessionEnd, compaction and queued consolidation keep it (#2700).
         // Only when the session still exists — an orphan session page (its
         // session row gone) is never regenerated, so skip the stamp rather than
         // refuse an otherwise valid patch.
         let mut frontmatter = page.frontmatter;
+        // The write keeps a page pinned when either the request or the
+        // frontmatter says so, so an unpin drops the key as well.
+        if !pinned && let Some(fm) = frontmatter.as_object_mut() {
+            fm.remove("pinned");
+        }
         if let Some(session_id) = path
             .as_str()
             .strip_prefix("sessions/")
@@ -24572,6 +24602,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         scope: None,
+                        pinned: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -24636,6 +24667,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     scope: None,
+                    pinned: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -24719,6 +24751,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     scope: None,
+                    pinned: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -24809,6 +24842,7 @@ mod tests {
             project: None,
             workspace: None,
             scope: None,
+            pinned: None,
         };
         let patched = server
             .memory_patch_page(
@@ -24859,6 +24893,142 @@ mod tests {
             .read_page(ws, proj, &PagePath::new("notes/status.md").unwrap())
             .unwrap();
         assert!(!stored.body.contains("lost"));
+    }
+
+    /// #2959: `pinned` changes only the pin. The body and every other
+    /// frontmatter key stay as they are, the call still needs the current
+    /// `expected_page_id`, and a patch with neither edits nor `pinned` (or an
+    /// unpin of an always-pinned slot page) is refused.
+    #[tokio::test]
+    async fn memory_patch_page_pins_and_unpins_without_touching_the_page() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
+        let path = PagePath::new("decisions/adr-1.md").unwrap();
+        let write = server
+            .memory_write_page(
+                Parameters(WritePageArgs {
+                    cwd: None,
+                    metadata: serde_json::from_value(serde_json::json!({
+                        "kind": "decision",
+                        "abstract": "keep me"
+                    }))
+                    .unwrap(),
+                    path: path.to_string(),
+                    body: "# ADR 1\n## Decision\nUse SQLite.\n".into(),
+                    title: None,
+                    tier: Some("procedural".into()),
+                    tags: vec!["adr".into()],
+                    pinned: false,
+                    project: None,
+                    project_id: None,
+                    workspace: None,
+                    scope: None,
+                    expires_at: None,
+                    session_id: None,
+                    create_only: false,
+                    expected_page_id: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        let first_id = call_tool_json(write)["page_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pin = |expected_page_id: String, pinned: Option<bool>| PatchPageArgs {
+            path: path.to_string(),
+            expected_page_id,
+            edits: Vec::new(),
+            pinned,
+            project: None,
+            workspace: None,
+            scope: None,
+        };
+        let stored = || {
+            server
+                .wiki
+                .as_ref()
+                .unwrap()
+                .read_page(ws, proj, &path)
+                .unwrap()
+        };
+        let before = stored();
+
+        let neither = server
+            .memory_patch_page(
+                Parameters(pin(first_id.clone(), None)),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(neither.data.unwrap()["reason"], "invalid_patch");
+
+        let pinned = server
+            .memory_patch_page(
+                Parameters(pin(first_id.clone(), Some(true))),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        let pinned_id = call_tool_json(pinned)["page_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(pinned_id, first_id);
+        let after_pin = stored();
+        assert_eq!(after_pin.body, before.body);
+        assert_eq!(after_pin.frontmatter["pinned"], true);
+        // `generated` records when the version was written, not page metadata.
+        let metadata = |frontmatter: &serde_json::Value| {
+            let mut frontmatter = frontmatter.clone();
+            let fields = frontmatter.as_object_mut().unwrap();
+            fields.remove("pinned");
+            fields.remove("generated");
+            frontmatter
+        };
+        assert_eq!(
+            metadata(&after_pin.frontmatter),
+            metadata(&before.frontmatter),
+            "only the pin changes"
+        );
+
+        let stale = server
+            .memory_patch_page(
+                Parameters(pin(first_id, Some(false))),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale.data.unwrap()["reason"], "precondition_failed");
+        assert_eq!(stored().frontmatter["pinned"], true);
+
+        server
+            .memory_patch_page(
+                Parameters(pin(pinned_id, Some(false))),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        let after_unpin = stored();
+        assert_eq!(after_unpin.body, before.body);
+        assert!(after_unpin.frontmatter.get("pinned").is_none());
+        assert_eq!(
+            metadata(&after_unpin.frontmatter),
+            metadata(&before.frontmatter)
+        );
+
+        let slot = server
+            .memory_patch_page(
+                Parameters(PatchPageArgs {
+                    path: "_slots/persona.md".into(),
+                    ..pin(PageId::new().to_string(), Some(false))
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap_err();
+        assert!(slot.message.contains("always pinned"), "{}", slot.message);
     }
 
     #[tokio::test]
@@ -24933,6 +25103,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     scope: None,
+                    pinned: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -25001,6 +25172,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     scope: None,
+                    pinned: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -25110,6 +25282,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     scope: None,
+                    pinned: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -25189,6 +25362,7 @@ mod tests {
             project: Some("scratch".into()),
             workspace: Some("default".into()),
             scope: None,
+            pinned: None,
         };
         let mut user_parts = test_parts_default();
         user_parts.extensions.insert(AuthLevel::User);

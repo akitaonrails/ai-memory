@@ -374,6 +374,7 @@ export class PagesNamespace {
   /**
    * Atomically patch an existing page by Markdown heading while preserving
    * all frontmatter. Every edit is resolved against the same base version.
+   * `pinned` pins or unpins the page, with or without edits.
    */
   async patch(args: PatchPageArgs, options?: CallOptions): Promise<PatchPageResult> {
     const where = "pages.patch";
@@ -384,10 +385,14 @@ export class PagesNamespace {
     const scope = a.global === true ? undefined : this.#core.scope(a.scope, where);
     requireText(a.path, "path", where);
     requireText(a.expectedPageId, "expectedPageId", where);
-    if (!Array.isArray(a.edits) || a.edits.length === 0) {
-      throw new ArgumentError(`${where}: edits must be a non-empty array`);
+    if (a.pinned !== undefined && typeof a.pinned !== "boolean") {
+      throw new ArgumentError(`${where}: pinned must be a boolean`);
     }
-    const edits = a.edits.map((edit: PagePatchEdit, index: number) => {
+    const rawEdits = a.edits ?? [];
+    if (!Array.isArray(rawEdits) || (rawEdits.length === 0 && a.pinned === undefined)) {
+      throw new ArgumentError(`${where}: edits must be a non-empty array unless pinned is set`);
+    }
+    const edits = rawEdits.map((edit: PagePatchEdit, index: number) => {
       const item = argsObject(edit, `${where}.edits[${index}]`);
       requireText(item.op, "op", `${where}.edits[${index}]`);
       if (typeof item.content !== "string") {
@@ -421,6 +426,7 @@ export class PagesNamespace {
         path: a.path,
         expected_page_id: a.expectedPageId,
         edits,
+        pinned: a.pinned,
       }),
       true,
       options,

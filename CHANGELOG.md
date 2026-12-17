@@ -27,6 +27,13 @@ version in [`docs/changelog/`](docs/changelog/):
   `memory_install_self_routing` guidance, Web UI display label, and
   `JUNIE_HOME` forwarding in the Docker wrappers. (#2961)
 
+- Added an optional `pinned` argument to `memory_patch_page`. It pins or
+  unpins an existing page in the same conditional write as any edits, and
+  `edits` may be empty when it is set. Pinning was only possible through
+  `memory_write_page`, which replaces the page, so a client had to re-send
+  every metadata key to flip the pin and could drop keys it did not know. An
+  always-pinned `_slots/` page refuses `pinned: false`. (#2959)
+
 - Added `[retrieval] vector_min_cosine`, an opt-in similarity floor for the
   vector streams. The streams had no floor, so once any page had an
   embedding they answered every query; setting the floor (for example

@@ -284,8 +284,13 @@ export interface PatchPageArgs extends ScopedArgs {
   path: string;
   /** Required latest page version returned by a read or mutation. */
   expectedPageId: string;
-  /** Bounded batch resolved against one base body and committed atomically. */
-  edits: readonly PagePatchEdit[];
+  /**
+   * Bounded batch resolved against one base body and committed atomically.
+   * May be omitted or empty when `pinned` is set.
+   */
+  edits?: readonly PagePatchEdit[];
+  /** Pin (`true`) or unpin (`false`) the page; omit to keep its current pin. */
+  pinned?: boolean;
 }
 
 /** Result of {@link PagesNamespace.patch}. */

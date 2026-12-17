@@ -64,6 +64,7 @@ Methods: `pages.patch`
 | `path` | `path` |
 | `expected_page_id` | `expectedPageId` |
 | `edits` | `edits` |
+| `pinned` | `pinned` |
 
 ## `memory_read_page`
 
