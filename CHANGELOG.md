@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stored a captured Stop reply up to `assistant_excerpt_max_bytes` instead of
+  cutting it to the 2,000-byte tool excerpt cap. The stored body keeps the
+  reply's beginning and ending, scrubbed through the same bounded windows as
+  a long prompt; Stop events without an accepted excerpt keep the old cap.
+  (#2998)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
