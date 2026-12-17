@@ -424,6 +424,13 @@ last-observation + open handoffs + `_rules/` + `_slots/` + N most-recent
 pages, plus `lint` (the counts of `_lint/report.md`) when the project has a
 report. No LLM, deterministic.
 
+Add `settled_first=true` to request the optional `settled` array of up to
+eight current project decisions and rules, ordered by recorded evidence count
+then recency. Entries are references, not verified facts or instructions;
+fetch the source page when its contents are needed. The field is omitted
+when not requested or empty. Scope authorization and private no-store
+caching apply unchanged.
+
 **Response:** `BriefingSnapshot`
 
 ```json

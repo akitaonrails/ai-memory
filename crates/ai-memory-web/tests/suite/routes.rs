@@ -2159,6 +2159,58 @@ async fn api_recent_and_briefing_return_project_data() {
     assert_eq!(json["recent_pages"][0]["path"], "foo.md");
 }
 
+#[tokio::test]
+async fn api_briefing_settled_is_opt_in_and_project_scoped() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    for (name, path) in [
+        ("scratch", "decisions/local.md"),
+        ("sibling", "decisions/foreign.md"),
+    ] {
+        let project = store
+            .writer
+            .get_or_create_project(ws, name, None)
+            .await
+            .unwrap();
+        let mut page = new_page(ws, project, path, name, "a durable decision");
+        page.frontmatter_json = serde_json::json!({"kind": "decision"});
+        store.writer.upsert_page(page).await.unwrap();
+    }
+    let app = api_router(store.reader.clone(), wiki);
+    let uri = "/workspaces/default/projects/scratch/briefing";
+    for (suffix, opt_in) in [
+        ("", false),
+        ("?settled_first=false", false),
+        ("?settled_first=true", true),
+    ] {
+        let request = Request::builder()
+            .uri(format!("{uri}{suffix}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        if opt_in {
+            let settled = json["settled"].as_array().unwrap();
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0]["path"], "decisions/local.md");
+        } else {
+            assert!(json.get("settled").is_none());
+        }
+    }
+}
+
 /// Seed one session in `(ws, proj)` with `(kind, title, body)` rows, ended
 /// when `completed`. Returns the session id.
 async fn seed_session(

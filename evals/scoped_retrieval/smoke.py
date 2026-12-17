@@ -61,7 +61,8 @@ def smoke(binary, repeats):
                     for project, path, title, body in PAGES:
                         payload = json.dumps(
                             {"workspace": "default", "project": project, "path": path,
-                             "title": title, "body": body}
+                             "title": title, "body": body,
+                             "kind": "decision" if path.startswith("decisions/") else "gotcha"}
                         ).encode()
                         req = Request(base + "/admin/write-page", data=payload, headers=headers)
                         with opener.open(req, timeout=10) as response:
@@ -72,6 +73,9 @@ def smoke(binary, repeats):
                     )
                     if result["mean_recall_at_5"] != 1.0 or result["first_request_duplicate_hits"]:
                         raise ValueError("smoke corpus recall or uniqueness check failed")
+                    briefing = api + "/workspaces/default/projects/retrieval-baseline/briefing"
+                    check_briefing(opener, briefing, headers)
+                    result["settled_briefing"] = "passed"
                     return result
                 finally:
                     if process.poll() is None:
@@ -80,6 +84,19 @@ def smoke(binary, repeats):
                             process.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             process.kill()
+
+
+def check_briefing(opener, url, headers):
+    for suffix, opt_in in (("", False), ("?settled_first=false", False), ("?settled_first=true", True)):
+        with opener.open(Request(url + suffix, headers=headers), timeout=10) as response:
+            if response.headers.get("Cache-Control") != "private, no-store":
+                raise ValueError("briefing response missing private, no-store")
+            snapshot = json.load(response)
+        if opt_in:
+            if [row["path"] for row in snapshot.get("settled", [])] != ["decisions/queue.md"]:
+                raise ValueError("settled briefing omitted the decision or returned a foreign page")
+        elif "settled" in snapshot:
+            raise ValueError("settled briefing was not opt-in")
 
 
 def wait_ready(opener, api, headers, process):

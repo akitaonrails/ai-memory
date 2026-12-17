@@ -63,7 +63,8 @@ server authorization; test scoped and denied credentials independently.
 - **Phase 0 done in this slice:** map the existing wiki, scope, and search
   paths to a repeatable measurement entry point; test the tool over loopback
   with synthetic JSON. Measure the real 16 GB mini server separately.
-- **Phase 1:** reuse native briefing, pinned slots and scoped search. Add
+- **Phase 1 started:** expose the native evidence-ranked settled briefing to
+  HTTP clients as an opt-in. Reuse native briefing, pinned slots and scoped search. Add
   opt-in progressive project context only after authority and byte/token
   budgets have acceptance tests; Markdown memory remains advisory data.
 - **Phase 2:** compare retrieval strategies on frozen labels; do not add
@@ -75,6 +76,7 @@ server authorization; test scoped and denied credentials independently.
 - Rollback: stop invoking this independent tool or revert this branch.
   No server config, data schema, policy, or migration was changed.
 
-See [architecture](../../docs/ARCHITECTURE.md),
+See the [AI-Memory 2.0 capability matrix](../../docs/ai-memory-2/CAPABILITY_MATRIX.md),
+[architecture](../../docs/ARCHITECTURE.md),
 [frontend API](../../docs/frontend-api.md), and [data handling](../../DATA_HANDLING.md)
 for the existing contracts this tool relies on.
