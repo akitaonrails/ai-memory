@@ -101,6 +101,9 @@ version in [`docs/changelog/`](docs/changelog/):
   HTML that `/admin/search` returns, so a match appeared as
   `<mark>term</mark>` and quotes, ampersands and angle brackets as `&#39;`,
   `&amp;` and `&lt;`. `--json` still returns the server's HTML. (#2909)
+- Forwarded client cancellations of `tools/list` and `tools/call` through
+  `mcp-bridge`. Abandoned requests could keep all upstream HTTP slots
+  busy and delay later calls until the server replied. (#2990)
 - Stopped namespacing a `scope: "profile"` write under `_slots/` when
   `[slots] per_user` is on. The write went to `profile/_slots/u-<you>/…`
   while the profile read and delete used `profile/_slots/…`, so the delete
