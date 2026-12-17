@@ -69,7 +69,11 @@ pub fn sanitize_external_text(input: &str) -> String {
     }
 
     // Tier 3 — Generic key/value rule: run after Tier 2 so already-redacted
-    // markers are preserved and remaining opaque values are redacted.
+    // markers are preserved and remaining opaque values are redacted. Its
+    // names cover the server's `auth_header`, bare `token` and `env_secret`
+    // rules. An env-style name ending in `_KEY` must be uppercase: the relay
+    // and importer run this scrub over their own request URLs, whose
+    // `ingest_key=<sha256>` idempotency hash is not a secret.
     let kv_spans = collect_key_value_spans(&out, shadows.as_ref(), key_value_pattern());
     if !kv_spans.is_empty() {
         out = replace_spans(&out, kv_spans, "[REDACTED]");
@@ -273,8 +277,16 @@ fn key_value_spans_on_view(
     regex
         .captures_iter(view)
         .filter_map(|captures| {
-            let value = captures.get(3)?;
-            if value.as_str().chars().count() < 6
+            let value = captures.name("value")?;
+            // An auth-word name takes the server's 8-character floor, so a
+            // short literal such as `Access-Control-Allow-Credentials:
+            // include` is not lost before it reaches the server.
+            let floor = if captures.name("auth").is_some() {
+                8
+            } else {
+                6
+            };
+            if value.as_str().chars().count() < floor
                 || [
                     "[REDACTED]",
                     "[REDACTED CREDENTIAL]",
@@ -576,7 +588,7 @@ fn key_value_pattern() -> &'static Regex {
     static RULE: OnceLock<Regex> = OnceLock::new();
     RULE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b((?-i:[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?))|secret_key_base|secret[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\b((?:\\*"|')?\s*(?:=>|[:=])\s*)(\\*"[^"\\\r\n]{6,}\\*"|'[^'\r\n]{6,}'|(?:\[REDACTED(?: CREDENTIAL| PRIVATE KEY)?\]|[^\s,;])+)"#,
+            r#"(?i)\b((?-i:[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|KEY_ID|PASSPHRASE|PEPPER|SALT))|[a-z][a-z0-9_]*_(?:token|secret|password|passwd|credentials?)|secret_key_base|secret[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|(?P<auth>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))))\b((?:\\*"|')?\s*(?:=>|[:=])\s*(?:(?:basic|bearer|digest|token|apikey)\s+)?)(?P<value>\\*"[^"\\\r\n]{6,}\\*"|'[^'\r\n]{6,}'|(?:\[REDACTED(?: CREDENTIAL| PRIVATE KEY)?\]|[^\s,;])+)"#,
         )
         .unwrap()
     })

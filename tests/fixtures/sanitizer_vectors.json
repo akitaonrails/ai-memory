@@ -16,7 +16,11 @@
     "xapp-FAKEfake0123456789",
     "eyJFAKEfakeFAKEfake.eyJFAKEfakeFAKEfake.FAKEfakeFAKEfakeFAKEfake",
     "eyJhIjoiRkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFIiwidCI6IkZBS0VGQUtFIn0",
-    "postgres://admin:hunter2@db.internal/prod"
+    "postgres://admin:hunter2@db.internal/prod",
+    ["github_pat", "_FAKE0123456789ABCDEFGHIJ_0123"],
+    ["glpat", "-FAKEfake0123456789ab"],
+    ["npm", "_FAKEfake0123456789abcdefghijklmnopqr"],
+    ["pypi", "-AgEFAKEfake0123456789FAKEfake0123456789abcdefghijFAKEfake"]
   ],
   "credential_fields": [
     {"input": "{\"auth_mode\":\"static\",\"token\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"attempts\":0}", "secret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "kept": ["attempts"]},
@@ -39,7 +43,16 @@
     {"input": "$db = ['password' => 'FAKEfake0123456789abcdef', 'host' => 'localhost'];", "secret": "FAKEfake0123456789abcdef", "kept": ["'host' => 'localhost'"]},
     {"input": "OPENAI_API_KEY=FAKEfake0123456789abcdef\nPORT=3000", "secret": "FAKEfake0123456789abcdef", "kept": ["PORT=3000"]},
     {"input": "export DB_PASSWORD='FAKEfake0123456789abcdef'", "secret": "FAKEfake0123456789abcdef", "kept": ["export "]},
-    {"input": "{\"STRIPE_SECRET\": \"FAKEfake0123456789abcdef\", \"port\": 5432}", "secret": "FAKEfake0123456789abcdef", "kept": ["\"port\": 5432"]}
+    {"input": "{\"STRIPE_SECRET\": \"FAKEfake0123456789abcdef\", \"port\": 5432}", "secret": "FAKEfake0123456789abcdef", "kept": ["\"port\": 5432"]},
+    {"input": "LITESTREAM_ACCESS_KEY_ID=FAKEfake0123456789abcdef\nPORT=3000", "secret": "FAKEfake0123456789abcdef", "kept": ["PORT=3000"]},
+    {"input": "export GPG_PASSPHRASE='FAKEfake0123456789abcdef'", "secret": "FAKEfake0123456789abcdef", "kept": ["export "]},
+    {"input": "APP_PEPPER=FAKEfake0123456789abcdef", "secret": "FAKEfake0123456789abcdef"},
+    {"input": "{\"db_password\":\"FAKEfake0123456789abcdef\",\"host\":\"db\"}", "secret": "FAKEfake0123456789abcdef", "kept": ["\"host\":\"db\""]},
+    {"input": "github_token: FAKEfake0123456789abcdef", "secret": "FAKEfake0123456789abcdef"},
+    {"input": "curl -H 'Authorization: Basic FAKEfake0123456789abcdef==' https://example.test", "secret": "FAKEfake0123456789abcdef", "kept": ["curl -H '", "https://example.test"]},
+    {"input": "Ocp-Apim-Subscription-Key: FAKEfake0123456789abcdef", "secret": "FAKEfake0123456789abcdef"},
+    {"input": "{\"clientSecret\": \"FAKEfake0123456789abcdef\", \"tenant\": \"common\"}", "secret": "FAKEfake0123456789abcdef", "kept": ["\"tenant\": \"common\""]},
+    {"input": "{\"SecretAccessKey\":\"FAKEfake0123456789abcdef\",\"SessionToken\":\"FAKEfake0123456789abcdef\"}", "secret": "FAKEfake0123456789abcdef"}
   ],
   "invisibles": [
     "\u200b",
@@ -121,6 +134,9 @@
     "sha256: 0000000000000000000000000000000000000000000000000000000000000000",
     "pit-stop-strategy-analysis for the race",
     "task_live_progress_tracking_handler and network_live_streaming_dashboard",
-    "see AQ.A headings and 12:30:45 timestamps"
+    "see AQ.A headings and 12:30:45 timestamps",
+    "Access-Control-Allow-Credentials: include",
+    "Idempotency-Key: 00000000-0000-0000-0000-000000000000",
+    "{\"max_tokens\": 4096, \"nextToken\": \"page-2\"}"
   ]
 }
