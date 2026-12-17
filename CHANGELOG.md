@@ -69,6 +69,10 @@ version in [`docs/changelog/`](docs/changelog/):
   ships with macOS. That awk refused to parse the script, so every proposal
   was rejected as an eval-gate error (`eval_gate_error`). BusyBox awk gives
   the same output as before. (#2956)
+- Read a tab after `#`, `##` or a list marker in the built-in `structure`
+  eval scorer. It only accepted a space there, so a page written with tabs
+  had no H1, section or steps for `builtin = "structure"` and was rejected,
+  while the example scorers it mirrors passed it. (#2957)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
