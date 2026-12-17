@@ -11,7 +11,7 @@ It is not a replacement memory service or a migration release.
 | 2 – Retrieval and caching | Evaluation slice only. A frozen lexical comparison covers exact, verbose, degraded and negative inputs; no new ranker, cache, or token-optimization mechanism was added. |
 | 3 – Coordination and recovery | One native handoff path verified on loopback with two authenticated test users. No handoff or workstream changes; broader coordination and offline recovery remain unverified by this test. |
 | 4 – Server/desktop synchronization | No extension. No standalone sync service, rollout, or production data replay. |
-| 5 – Consolidation and reflection | No extension. Existing rule/model pathways remain unchanged. No replacement or change to external reflection or routing systems. |
+| 5 – Consolidation and reflection | [Evidence-gate design](REFLECTION.md) only. Existing rule/model pathways remain unchanged. No provider, promotion engine, external reflection, or routing change. |
 | 6 – Reliability and resource tuning | Synthetic smoke only. Production load, recovery, and target-host resource budgets are not established. |
 | 7 – Controlled integration and migration | Not started. No production deployment, credentials, config, data, schema, migrations, or release automation were changed. |
 
