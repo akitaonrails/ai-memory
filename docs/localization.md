@@ -2,6 +2,9 @@
 
 The built-in web interface and human CLI output support English (`en`) and
 Brazilian Portuguese (`pt-BR`). English remains the CLI default.
+A regional tag selects its language's one catalog, wherever a language is
+read: `en-AU` or `en_CA.UTF-8` gives English, and `pt-PT` gives Brazilian
+Portuguese.
 
 ```sh
 ai-memory --language pt-BR status
