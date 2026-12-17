@@ -76,3 +76,66 @@ async fn collision_guard_sees_a_title_older_than_the_newest_hundred_pages() {
             .await;
     assert!(!own.iter().any(|t| t == title));
 }
+
+#[tokio::test]
+async fn collision_guard_does_not_depend_on_the_briefing() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "titles", None)
+        .await
+        .unwrap();
+    let wiki = Wiki::new(tmp.path(), store.writer.clone())
+        .unwrap()
+        .with_store_reader(store.reader.clone());
+
+    let page_a = SessionId::new();
+    let title = "Weekly audit";
+    wiki.write_page(WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: PagePath::new(format!("sessions/{page_a}.md")).unwrap(),
+        frontmatter: serde_json::json!({"title": title}),
+        body: format!("{title} body."),
+        tier: Tier::Episodic,
+        pinned: false,
+        title: None,
+        admission_ctx: None,
+        author_id: None,
+        actor: ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    })
+    .await
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    conn.execute_batch("DROP TABLE agent_messages").unwrap();
+    drop(conn);
+    let brief = store
+        .reader
+        .briefing_for_project(
+            ws,
+            proj,
+            100,
+            ai_memory_core::OwnerFilter::for_actor_context(&ActorContext::anonymous()),
+            false,
+        )
+        .await;
+    assert!(brief.is_err(), "the briefing must fail for this check");
+
+    let page_b = SessionId::new();
+    let existing =
+        existing_session_page_titles(&store.reader, ws, proj, &ActorContext::anonymous(), page_b)
+            .await;
+    assert!(
+        existing.iter().any(|t| t == title),
+        "the guard must still see every latest title"
+    );
+}
