@@ -233,12 +233,22 @@ impl LlmProvider for CodexProvider {
 }
 
 fn read_credentials(path: &Path) -> LlmResult<CodexCredentials> {
-    let bytes = std::fs::read(path).map_err(|_| {
-        codex_reauth_error(&format!(
-            "Codex auth file is unavailable at {} (file storage is required; keyring-only and ephemeral storage are unsupported)",
-            path.display()
-        ))
-    })?;
+    let bytes = match crate::auth_file::read_capped(path) {
+        Ok(bytes) => bytes,
+        Err(crate::auth_file::CappedReadError::TooLarge) => {
+            return Err(codex_reauth_error(&format!(
+                "Codex auth file {} exceeds {} bytes",
+                path.display(),
+                crate::auth_file::MAX_CREDENTIAL_FILE_BYTES
+            )));
+        }
+        Err(crate::auth_file::CappedReadError::Io(_)) => {
+            return Err(codex_reauth_error(&format!(
+                "Codex auth file is unavailable at {} (file storage is required; keyring-only and ephemeral storage are unsupported)",
+                path.display()
+            )));
+        }
+    };
     let file: CodexAuthFile = serde_json::from_slice(&bytes).map_err(|_| {
         codex_reauth_error(&format!("Codex auth file is invalid at {}", path.display()))
     })?;
@@ -479,6 +489,18 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use super::*;
+
+    #[test]
+    fn oversized_auth_file_is_rejected_by_size_not_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        fs::write(&path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let Err(error) = read_credentials(&path) else {
+            panic!("an oversized auth file must be refused");
+        };
+        let shown = error.to_string();
+        assert!(shown.contains("exceeds"), "expected size refusal: {shown}");
+    }
 
     fn write_auth(path: &Path, access: &str, account: &str) {
         fs::write(

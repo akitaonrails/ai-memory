@@ -448,7 +448,7 @@ async function main() {
       await until(async()=> (await (await request('/web/w/history/app')).text()).includes('Captured calls</span><strong>56</strong>'),'History fixture did not settle');
       await publish([{call_id:'tiny-newest',input_tokens:1,output_tokens:1,model:'unique-tiny-model'}]);
       await until(async()=> (await (await request('/web/w/history/app')).text()).includes('Captured calls</span><strong>57</strong>'),'Small response did not settle');
-      await cdp.goto(href+'?tab=tokens','#token-usage');await selected('tokens');
+      await cdp.goto(href+'?tab=tokens&state=open&sort=events','#token-usage');await selected('tokens');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),50);
       assert(!await cdp.evaluate('document.querySelector(".usage-results").textContent.includes("tiny-newest")'));
       await cdp.evaluate(`document.getElementById('call-sort').value='recent';document.getElementById('call-sort').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -464,6 +464,8 @@ async function main() {
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===50&&!!document.querySelector("[data-call-page]")'),'Clearing search did not restore the page');
       await cdp.evaluate('document.querySelector("[data-call-page]").click()');
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===7&&new URL(location.href).searchParams.get("calls_offset")==="50"'),'Response pagination lost results');
+      assert.equal(await cdp.evaluate('new URL(location.href).searchParams.get("state")'),'open','Paging responses cleared the open-session filter');
+      assert.equal(await cdp.evaluate('new URL(location.href).searchParams.get("sort")'),'events','Paging responses reset the session order');
       await tab('agents');await tab('tokens');
       await cdp.reload();assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7);
       assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
@@ -593,7 +595,8 @@ async function main() {
       await cdp.evaluate('document.getElementById("compose-shortcut").click()');
       assert.equal(new URL(await cdp.evaluate('location.href')).searchParams.get('workspace'), 'other');
       await cdp.evaluate(`document.querySelector('[data-mailbox-workspace="team"][data-mailbox-project="app"]').click()`);
-      await until(() => cdp.evaluate(`document.querySelector('.page-heading strong')?.textContent==='team / app'&&document.querySelectorAll('.mail-row[data-state=pending]').length===1`), 'Queue link must open the named project');
+      // The server renders the rows before the stylesheet sets the links' height.
+      await until(() => cdp.evaluate(`document.readyState==='complete'&&document.querySelector('.page-heading strong')?.textContent==='team / app'&&document.querySelectorAll('.mail-row[data-state=pending]').length===1`), 'Queue link must open the named project');
       for (const width of [320,390,768]) {
         await cdp.send('Emulation.setDeviceMetricsOverride', {width,height:960,deviceScaleFactor:1,mobile:width<640});
         assert(await cdp.evaluate(`document.documentElement.scrollWidth<=innerWidth&&Array.from(document.querySelectorAll('.mailbox-link')).every(a=>{const r=a.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.height>=44;})`), 'Mailbox links overflow or are too small');

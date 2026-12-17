@@ -1156,13 +1156,22 @@ ai_memory_auth_header_file() {
 # `auth-header` above, derived from the environment instead, so the bearer
 # never reaches curl's argv where `ps` can read it (#552). The per-process
 # name keeps concurrent hooks from clobbering each other; the caller removes
-# the file once the POST is done.
+# the file once the POST is done. A missing or read-only data dir stages the
+# file through `mktemp` (created 0600) instead: the bearer still stays out of
+# argv and the event still authenticates (#2933).
 ai_memory_env_token_header_file() {
-    _ametd=$(ai_memory_state_dir) || return 0
-    [ -d "$_ametd" ] || return 0
-    _ametf="$_ametd/auth-header.$$"
-    (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null || return 0
-    printf '%s' "$_ametf"
+    _ametd=$(ai_memory_state_dir) || _ametd=''
+    _ametf=''
+    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ]; then
+        _ametf="$_ametd/auth-header.$$"
+    else
+        _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    fi
+    if (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null; then
+        printf '%s' "$_ametf"
+    else
+        rm -f "$_ametf" 2>/dev/null
+    fi
 }
 
 # Mint the key before the first POST so an ambiguous delivery and its spool
@@ -1208,27 +1217,17 @@ ai_memory_post_hook() {
     _ambody=$(cat)
     _amhdr=$(ai_memory_auth_header_file || printf '')
     _amenvhdr=''
-    _aminline=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
         # Stage the bearer in a 0600 header file so it never reaches curl's
-        # argv (#552), then let the file branch below carry it. The inline
-        # header stays as the fallback for a read-only data dir, because an
-        # unauthenticated request would come back 4xx, which the spool
-        # deliberately does not retry.
+        # argv (#552), then let the file branch below carry it. A read-only
+        # data dir stages it under TMPDIR instead; there is no inline `-H`
+        # fallback, which would put the bearer back in `ps` (#2933).
         _amenvhdr=$(ai_memory_env_token_header_file || printf '')
         if [ -n "$_amenvhdr" ]; then
             _amhdr="$_amenvhdr"
-        else
-            _aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"
         fi
     fi
-    if [ -n "$_aminline" ]; then
-        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
-            -w '%{http_code}' -X POST "$_amurl" \
-            -H "Content-Type: application/json" \
-            -H "$_aminline" \
-            --data-binary @- 2>/dev/null) || _amcode=000
-    elif [ -n "$_amhdr" ]; then
+    if [ -n "$_amhdr" ]; then
         # `-H @file`: curl reads the header from disk, so the bearer never
         # appears in curl's argv the way an inline `-H` would (#552).
         _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
@@ -1288,22 +1287,15 @@ ai_memory_get_handoff() {
     fi
     _amhdr=$(ai_memory_auth_header_file)
     _amenvhdr=''
-    _aminline=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
         # Same staging as `ai_memory_post_hook`: keep the bearer out of argv
-        # (#552), falling back to an inline header only when the data dir
-        # cannot take the file.
+        # (#552), with no inline fallback (#2933).
         _amenvhdr=$(ai_memory_env_token_header_file || printf '')
         if [ -n "$_amenvhdr" ]; then
             _amhdr="$_amenvhdr"
-        else
-            _aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"
         fi
     fi
-    if [ -n "$_aminline" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" \
-            -H "$_aminline") || return $?
-    elif [ -n "$_amhdr" ]; then
+    if [ -n "$_amhdr" ]; then
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
     else
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?

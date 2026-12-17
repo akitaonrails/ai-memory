@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ai_memory_core::{
@@ -61,7 +62,7 @@ pub struct MergeProjectFile {
 /// filesystem. `Wiki::read_scope_meta` opens `<project root>/_meta.md`, and
 /// APFS and NTFS resolve `_META.md` or `_Meta.md` to that same file, so the
 /// rule folds case the way those filesystems do, on every platform (#462).
-fn aliases_scope_manifest(path: &PagePath) -> bool {
+pub(crate) fn aliases_scope_manifest(path: &PagePath) -> bool {
     !path.as_str().contains('/') && ai_memory_core::portable_page_key(path.as_str()) == "_meta.md"
 }
 
@@ -77,7 +78,7 @@ fn manifest_path_error(path: &PagePath) -> WikiError {
 /// file named `_meta.md` that the watcher and `reindex_all` never index
 /// (#2882).
 fn refuse_scope_manifest(path: &PagePath) -> WikiResult<()> {
-    if aliases_scope_manifest(path) || is_manifest_filename(path) {
+    if is_manifest_filename(path) {
         return Err(manifest_path_error(path));
     }
     Ok(())
@@ -256,6 +257,17 @@ pub struct MoveSessionOutcome {
     pub summary: MoveSessionSummary,
     /// Disposition of the on-disk session page file.
     pub file: SessionPageFile,
+}
+
+/// Raises its flag when dropped. A blocking worker that outlives a
+/// cancelled request checks it to release the locks it holds early.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Wiki filesystem handle.
@@ -662,7 +674,7 @@ impl Wiki {
     /// # Errors
     /// Propagates snapshot, confinement, archive, I/O and reader-pool failures.
     pub async fn snapshot_archive(&self, reader: &ReaderPool) -> WikiResult<std::fs::File> {
-        self.snapshot_archive_with(reader, || {}).await
+        self.snapshot_archive_with(reader, |_| {}).await
     }
 
     async fn snapshot_archive_with<F>(
@@ -671,10 +683,14 @@ impl Wiki {
         after_database: F,
     ) -> WikiResult<std::fs::File>
     where
-        F: FnOnce() + Send + 'static,
+        F: FnOnce(&AtomicBool) + Send + 'static,
     {
         let guard = self.mutation_lock.clone().write_owned().await;
         let wiki = self.clone();
+        // Dropping this future (the client went away) tells the worker to
+        // stop at its next checkpoint instead of finishing the copy (#2900).
+        let cancel = CancelOnDrop::default();
+        let cancelled = Arc::clone(&cancel.0);
         reader
             .with_conn(move |conn| {
                 // The blocking task owns both guards, including after cancellation.
@@ -684,9 +700,15 @@ impl Wiki {
                     wiki.inspect_wiki_tree()?;
                     let staging = tempfile::tempdir()?;
                     let database = staging.path().join("memory.sqlite");
-                    conn.backup(c"main", &database, None::<fn(_)>)
-                        .map_err(ai_memory_store::StoreError::from)?;
-                    after_database();
+                    ReaderPool::snapshot_connection_to(conn, &database, &cancelled)?;
+                    after_database(&cancelled);
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "backup cancelled before staging the wiki",
+                        )
+                        .into());
+                    }
                     let mut file = tempfile::tempfile()?;
                     let mut archive = tar::Builder::new(&mut file);
                     archive.mode(tar::HeaderMode::Deterministic);
@@ -1847,6 +1869,13 @@ impl Wiki {
         restore_trust: RestoreTrust,
     ) -> WikiResult<PageId> {
         refuse_scope_manifest(&path)?;
+        // Defence-in-depth: checkpoint blobs capture external edits too
+        // (`commit_all` walks the working tree), so a hand-edited file that
+        // carried a secret would otherwise be restored verbatim into the row,
+        // FTS and embeddings. Every sibling write path scrubs at this
+        // boundary; restore is a write path.
+        md.body = self.sanitizer.scrub(&md.body);
+        scrub_frontmatter_strings(&mut md.frontmatter, &self.sanitizer);
         let (id, body, abstract_text) = {
             let _guard = self.mutation_lock.read().await;
             // Restore shares the writer/reindex lock, including the disk read
@@ -5438,9 +5467,10 @@ mod tests {
         let reader = store.reader.clone();
         let snapshot = tokio::spawn(async move {
             snapshot_wiki
-                .snapshot_archive_with(&reader, move || {
+                .snapshot_archive_with(&reader, move |cancelled| {
                     let _ = started.send(());
                     let _ = wait.recv();
+                    assert!(!cancelled.load(Ordering::Relaxed));
                 })
                 .await
         });
@@ -5519,6 +5549,8 @@ mod tests {
         );
     }
 
+    /// The worker keeps the guard until it reaches a checkpoint, then sees
+    /// the cancellation and stops instead of staging the archive (#2900).
     #[tokio::test]
     async fn cancelling_online_snapshot_retains_the_mutation_guard_in_its_worker() {
         let tmp = TempDir::new().unwrap();
@@ -5526,13 +5558,15 @@ mod tests {
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, ready) = tokio::sync::oneshot::channel();
+        let (seen, observed) = std::sync::mpsc::channel();
         let snapshot_wiki = wiki.clone();
         let reader = store.reader.clone();
         let snapshot = tokio::spawn(async move {
             snapshot_wiki
-                .snapshot_archive_with(&reader, move || {
+                .snapshot_archive_with(&reader, move |cancelled| {
                     let _ = started.send(());
                     let _ = wait.recv();
+                    let _ = seen.send(cancelled.load(Ordering::Relaxed));
                 })
                 .await
         });
@@ -5552,6 +5586,12 @@ mod tests {
         let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), guard)
             .await
             .unwrap();
+        assert!(
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "the worker must learn that its request was cancelled"
+        );
     }
 
     #[tokio::test]
@@ -6930,6 +6970,57 @@ mod tests {
         assert!(meta.pinned);
         let md = wiki.read_page(ws, proj, &path).unwrap();
         assert_eq!(md.body.trim(), "old");
+    }
+
+    #[tokio::test]
+    async fn restore_page_from_checkpoint_scrubs_secrets_at_the_wiki_boundary() {
+        // Checkpoint blobs capture external edits too (commit_all walks the
+        // working tree), so a hand-edited file carrying a secret can be
+        // restored unscrubbed into the row, FTS and embeddings unless the
+        // restore path scrubs like every other wiki write path does.
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let path = PagePath::new("notes/leaky-restore.md").unwrap();
+        let abs = wiki.abs_path(ws, proj, &path);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(
+            &abs,
+            "---\ntitle: Leaky ghp_FAKEFAKE0123FAKEFAKE0123FAKEFAKE0123\n---\nwe pasted ANTHROPIC_API_KEY=sk-ant-leak-1234567890abcdef \
+             and the canary sk-canary-LEAK_ME_PLEASE_xxxxxxxxxxxx into the notes",
+        )
+        .unwrap();
+        let rev = wiki.commit_all("checkpoint").unwrap().unwrap().to_string();
+        wiki.delete_page(ws, proj, &path, None, None).await.unwrap();
+
+        wiki.restore_page_from_checkpoint(ws, proj, path.clone(), &rev)
+            .await
+            .unwrap();
+
+        let md = wiki.read_page(ws, proj, &path).unwrap();
+        assert!(
+            md.body.contains("[REDACTED:"),
+            "expected redaction in restored body: {}",
+            md.body
+        );
+        assert!(
+            !md.body.contains("sk-ant-leak"),
+            "anthropic key leaked into restored page: {}",
+            md.body
+        );
+        assert!(
+            !md.body.contains("LEAK_ME_PLEASE"),
+            "canary leaked into restored page: {}",
+            md.body
+        );
+        let frontmatter = md.frontmatter.to_string();
+        assert!(
+            !frontmatter.contains("ghp_"),
+            "token leaked into restored frontmatter: {frontmatter}"
+        );
+        assert!(
+            frontmatter.contains("Leaky"),
+            "restore kept the title: {frontmatter}"
+        );
     }
 
     #[tokio::test]

@@ -1043,11 +1043,13 @@ async fn handle_export_okf(
 ) -> Response {
     let workspace = q.workspace.trim();
     let project = q.project.trim();
-    let ids = match lookup_ws_proj_no_create(&state, workspace, project).await {
-        Ok(ids) => ids,
-        Err((status, body)) => return (status, body).into_response(),
-    };
-    match build_okf_bundle_file(&state, ids.0, ids.1, (workspace, project)).await {
+    // A derived key can select a project, but wikilinks name it literally.
+    let (ws, proj, stored_name) =
+        match resolve_target_for_admin(&state, workspace, Some(project), None).await {
+            Ok(target) => target,
+            Err((status, body)) => return (status, body).into_response(),
+        };
+    match build_okf_bundle_file(&state, ws, proj, (workspace, &stored_name)).await {
         Ok(file) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/gzip")
@@ -12970,16 +12972,39 @@ mod tests {
                 "---\ntype: Concept\n---\n\n",
                 "See [[decisions/b.md]] and [[workshop/scratch:decisions/b#details|details]].\n",
                 "Also [[other-project:x.md]] and [[default/scratch:decisions/b.md]].\n",
+                "And [[acme-scratch:decisions/b.md]].\n",
             ),
         )
         .unwrap();
 
+        assert_exported_local_wikilinks(&router, "scratch").await;
+
+        // A repository's derived lookup key can select the same project, but
+        // stored links resolve against the literal project name.
+        rusqlite::Connection::open(tmp.path().join("db/memory.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE projects SET identity = 'github.com/acme/scratch', identity_source = 'git_remote', \
+                 canonical_name = 'acme-scratch', legacy_name = 'scratch' WHERE name = 'scratch'",
+                [],
+            )
+            .unwrap();
+        assert_exported_local_wikilinks(&router, "acme-scratch").await;
+
+        // Never mutated on disk.
+        let on_disk = std::fs::read_to_string(proj_dir.join("concepts/a.md")).unwrap();
+        assert!(on_disk.contains("[[decisions/b.md]]"));
+    }
+
+    async fn assert_exported_local_wikilinks(router: &Router, project: &str) {
         let resp = router
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/admin/export-okf?workspace=workshop&project=scratch")
+                    .uri(format!(
+                        "/admin/export-okf?workspace=workshop&project={project}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -13020,10 +13045,11 @@ mod tests {
             "cross-project wikilink must ship untouched: {}",
             parsed.body
         );
-
-        // Never mutated on disk.
-        let on_disk = std::fs::read_to_string(proj_dir.join("concepts/a.md")).unwrap();
-        assert!(on_disk.contains("[[decisions/b.md]]"));
+        assert!(
+            parsed.body.contains("[[acme-scratch:decisions/b.md]]"),
+            "a lookup key must not turn an unresolved link into a local link: {}",
+            parsed.body
+        );
     }
 
     #[tokio::test]

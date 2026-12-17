@@ -1476,9 +1476,28 @@ pub(crate) async fn post_workstream_finish(
     if let Some(t) = token {
         req = req.bearer_auth(t);
     }
-    req.send()
-        .await
-        .is_ok_and(|resp| resp.status().is_success())
+    let result = req.send().await;
+    let success = result.as_ref().is_ok_and(|resp| resp.status().is_success());
+    // A short catch-up in CI otherwise shows only the event count (#2890).
+    // Keep URLs, session IDs and transcript contents out of test output.
+    #[cfg(test)]
+    if !success {
+        let reason = match &result {
+            Ok(resp) => format!("HTTP {}", resp.status()),
+            Err(err) => format!(
+                "transport error (timeout={}, connect={})",
+                err.is_timeout(),
+                err.is_connect()
+            ),
+        };
+        eprintln!(
+            "workstream finish failed: {reason}; events={}, has_cursor={}, complete={}",
+            request.events.len(),
+            request.source_cursor.is_some(),
+            request.complete
+        );
+    }
+    success
 }
 
 #[cfg(test)]
