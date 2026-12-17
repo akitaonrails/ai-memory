@@ -13,8 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
-- Added full first-party **JetBrains Junie CLI** (`junie`, alias `junie-cli`)
-  support across the workspace: `AgentKind::Junie` and SQLite migration `V126`;
+- Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
+  the workspace: `AgentKind::Junie` and SQLite migration `V126`;
   `install-hooks` (`$JUNIE_HOME/config.json`, 7 nested matcher-free lifecycle
   events, opt-in `--capture-assistant` via `last_assistant_message`),
   `install-mcp` (`$JUNIE_HOME/mcp/mcp.json` HTTP without `"type"` or stdio

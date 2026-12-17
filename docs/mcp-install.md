@@ -1178,7 +1178,7 @@ Sources: the `@minimax-ai/code` 0.8.3 package ([npm](https://www.npmjs.com/packa
 
 ## Junie CLI
 
-**Status:** Full first-party support — MCP, lifecycle hooks, Agent Skills,
+**Status:** Full support — MCP, lifecycle hooks, Agent Skills,
 token usage extraction, agent backup/restore, and managed workstreams
 (`ai-memory run junie`).
 
