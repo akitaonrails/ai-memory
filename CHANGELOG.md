@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `rerank_llm_format` (`AI_MEMORY_RERANK_LLM_FORMAT`) for
+  `reranker = "llm"`. The default `indexed` keeps the current reply, one
+  `{candidate, relevance}` object per candidate; `array` asks the model for one
+  number per candidate in prompt order, which generates fewer tokens on
+  self-hosted chat models. A reply with the wrong count or a value outside
+  `[0, 1]` keeps the pre-rerank order. It is opt-in until its ranking quality
+  has been compared on real queries. (#2985)
+
 - Added `[retrieval] vector_min_cosine`, an opt-in similarity floor for the
   vector streams. The streams had no floor, so once any page had an
   embedding they answered every query; setting the floor (for example

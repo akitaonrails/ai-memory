@@ -137,6 +137,13 @@ log_level = "info"
 #   reranker = "gemini-decisions"
 #   reranker = "rerank-api"
 
+# Reply shape for reranker = "llm". "indexed" (the default) asks for one
+# {candidate, relevance} object per candidate; "array" asks for one number per
+# candidate in prompt order, which generates fewer tokens. A reply with the
+# wrong count or an out-of-range value keeps the pre-rerank order. Ignored by
+# the other rerankers. Env equivalent: `AI_MEMORY_RERANK_LLM_FORMAT`.
+# rerank_llm_format = "indexed"
+
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
 # order. Raise it when an LLM fallback chain answers slowly. Must be at least 1.
 # Env equivalent: `AI_MEMORY_RERANK_TIMEOUT_SECS`.

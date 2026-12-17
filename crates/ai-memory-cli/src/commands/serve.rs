@@ -4093,13 +4093,21 @@ fn configure_consolidator(
             None
         }
     };
+    if config.rerank_llm_format != ai_memory_llm::LlmRerankFormat::default()
+        && reranker_backend != Some(RerankerBackend::Llm)
+    {
+        tracing::warn!("rerank_llm_format is set but reranker is not `llm`; it is ignored");
+    }
     if let Some(backend) = reranker_backend {
         let reranker: Arc<dyn ai_memory_llm::Reranker> = match (backend, rerank_endpoint) {
             (RerankerBackend::Llm, _) => {
                 let llm = providers.get(LlmWorkload::Rerank).context(
                     "AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider",
                 )?;
-                Arc::new(ai_memory_llm::LlmReranker::new(llm.clone()))
+                Arc::new(
+                    ai_memory_llm::LlmReranker::new(llm.clone())
+                        .with_format(config.rerank_llm_format),
+                )
             }
             (RerankerBackend::DecisionsChoice, Some(endpoint)) => {
                 let adapter = ai_memory_llm::DecisionsReranker::gateway(
