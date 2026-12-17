@@ -1094,7 +1094,7 @@ fn resolve_hook_cwd_with(
     let (canonical_cwd, _) = canonical_context_for_agent(agent_kind, raw);
     if canonical_cwd.is_some() {
         canonical_cwd
-    } else if matches!(agent_kind, AgentKind::Devin | AgentKind::Junie) {
+    } else if agent_kind == AgentKind::Devin {
         resolve_cwd_with_fallbacks(raw, env_lookup, current_dir)
     } else if agent_kind == AgentKind::CodeBuddy {
         // CodeBuddy's interactive SessionStart can arrive without `cwd`; the
@@ -5444,6 +5444,11 @@ mod tests {
             ("ibm-bob", "session-start", serde_json::json!({})),
             ("qwen-code", "session-start", serde_json::json!({})),
             ("mcode", "session-start", serde_json::json!({})),
+            (
+                "junie",
+                "user-prompt-submit",
+                serde_json::json!({"prompt": "continue"}),
+            ),
             ("claude-code", "session-start", serde_json::json!({})),
             ("codex", "session-start", serde_json::json!({})),
             (
@@ -6003,6 +6008,38 @@ mod tests {
         assert_eq!(
             resolve_hook_cwd_with("claude-code", &bare, project_dir, process),
             None
+        );
+    }
+
+    /// Junie runs `$JUNIE_HOME/config.json` hooks from the config directory and
+    /// documents `project_path` and `cwd` only "when the session provides
+    /// them" (<https://junie.jetbrains.com/docs/junie-cli-hooks.html>). A
+    /// payload without either must stay cwd-less, so the server keeps it on its
+    /// session, instead of routing it by the hook process's directory or
+    /// another harness's variable.
+    #[test]
+    fn junie_missing_project_path_and_cwd_uses_no_fallback() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"}
+        });
+        let cwd = resolve_hook_cwd_with(
+            "junie",
+            &raw,
+            |name| (name == "DEVIN_PROJECT_DIR").then(|| "env-project".into()),
+            || Some(PathBuf::from("/home/u/.junie")),
+        );
+        assert_eq!(cwd, None);
+
+        let with_project = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": "/home/u/.junie",
+            "project_path": "/repo"
+        });
+        assert_eq!(
+            resolve_hook_cwd_with("junie", &with_project, |_| None, || None).as_deref(),
+            Some("/repo")
         );
     }
 
