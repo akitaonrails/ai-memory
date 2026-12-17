@@ -4220,10 +4220,12 @@ fn configure_consolidator(
             provider = reranker.name(),
             model = reranker.model(),
             timeout_secs = config.rerank_timeout_secs,
+            overfetch = config.rerank_overfetch,
             "project/scopes memory_query reranking enabled",
         );
         let stage = ai_memory_llm::RerankStage::new(reranker)
-            .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs));
+            .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs))
+            .with_overfetch(config.rerank_overfetch);
         server = server.with_rerank_stage(stage);
     }
     Ok(ConsolidatorSetup {

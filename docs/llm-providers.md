@@ -610,7 +610,12 @@ to the configured provider; all values are JSON-encoded and treated as
 untrusted data. A timeout, provider error, or incomplete/invalid score set
 preserves the normal order. The timeout is 20 seconds per query; raise it with
 `AI_MEMORY_RERANK_TIMEOUT_SECS` (or `rerank_timeout_secs` in `config.toml`)
-when a slow provider or a fallback chain needs longer to answer. `global=true` and supplemental global-preference
+when a slow provider or a fallback chain needs longer to answer. To give the
+reranker less work instead, lower `AI_MEMORY_RERANK_OVERFETCH` (or
+`rerank_overfetch`): it scores that many candidates per requested hit, `3` by
+default and `1` at the lowest, and the number of returned hits stays the same.
+A smaller pool can miss a relevant page ranked further down. With `explain=true`,
+`timings.rerank_candidates` reports how many were selected. `global=true` and supplemental global-preference
 hits keep their existing non-RRF ranking. Concurrent LLM calls across the server
 share `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, default `4`, bounded
 `1..=64`); when `>= 2`, the scheduler reserves one foreground slot for `rerank`

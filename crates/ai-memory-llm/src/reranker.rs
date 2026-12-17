@@ -215,7 +215,8 @@ impl Reranker for LlmReranker {
 
 /// How many extra candidates to fetch for the reranker to reorder. The
 /// point of reranking is promoting a hit RRF put below the cut, so the
-/// candidate pool has to be deeper than the caller's limit.
+/// candidate pool has to be deeper than the caller's limit. The default and
+/// the most [`RerankStage::with_overfetch`] accepts.
 pub const RERANK_OVERFETCH: usize = 3;
 /// Hard cap on rerank candidates, whatever `limit * RERANK_OVERFETCH`
 /// works out to — bounds both prompt size and latency.
@@ -238,6 +239,7 @@ pub struct RerankStage {
     reranker: Arc<dyn Reranker>,
     gate: Arc<Semaphore>,
     timeout: Duration,
+    overfetch: usize,
 }
 
 impl RerankStage {
@@ -248,6 +250,7 @@ impl RerankStage {
             reranker,
             gate: Arc::new(Semaphore::new(RERANK_MAX_IN_FLIGHT)),
             timeout: RERANK_TIMEOUT,
+            overfetch: RERANK_OVERFETCH,
         }
     }
 
@@ -259,6 +262,15 @@ impl RerankStage {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Replace the overfetch multiplier ([`RERANK_OVERFETCH`] by default),
+    /// clamped to `1..=RERANK_OVERFETCH`. A lower one scores fewer candidates,
+    /// so a relevant page ranked below the smaller pool is not promoted.
+    #[must_use]
+    pub fn with_overfetch(mut self, overfetch: usize) -> Self {
+        self.overfetch = overfetch.clamp(1, RERANK_OVERFETCH);
         self
     }
 
@@ -286,9 +298,19 @@ impl RerankStage {
     pub fn fetch_limit(&self, limit: usize) -> usize {
         limit.max(
             limit
-                .saturating_mul(RERANK_OVERFETCH)
+                .saturating_mul(self.overfetch)
                 .min(RERANK_MAX_CANDIDATES),
         )
+    }
+
+    /// How many of `fetched` hits [`Self::apply`] sends to the reranker for
+    /// this `limit`; 0 when there are too few to reorder.
+    #[must_use]
+    pub fn candidate_count(&self, fetched: usize, limit: usize) -> usize {
+        let count = fetched
+            .min(self.fetch_limit(limit))
+            .min(RERANK_MAX_CANDIDATES);
+        if count < 2 { 0 } else { count }
     }
 
     /// Reorder the bounded prefix of `hits` by reranker relevance and cut to
@@ -306,8 +328,8 @@ impl RerankStage {
         mut record: impl FnMut(&mut T, f32),
     ) -> Vec<T> {
         let reranker = &self.reranker;
-        let candidate_count = hits.len().min(RERANK_MAX_CANDIDATES);
-        if candidate_count < 2 {
+        let candidate_count = self.candidate_count(hits.len(), limit);
+        if candidate_count == 0 {
             hits.truncate(limit);
             return hits;
         }
@@ -524,6 +546,101 @@ mod tests {
         assert_eq!(stage.fetch_limit(5), 15);
         assert_eq!(stage.fetch_limit(20), RERANK_MAX_CANDIDATES);
         assert_eq!(stage.fetch_limit(50), 50);
+    }
+
+    #[test]
+    fn a_lower_overfetch_shrinks_the_fetch_but_never_below_the_limit() {
+        let stage = RerankStage::new(Arc::new(Reverse(std::sync::atomic::AtomicUsize::new(0))));
+        let double = stage.clone().with_overfetch(2);
+        assert_eq!(double.fetch_limit(4), 8);
+        assert_eq!(double.fetch_limit(20), RERANK_MAX_CANDIDATES);
+        assert_eq!(double.fetch_limit(50), 50);
+        assert_eq!(stage.clone().with_overfetch(1).fetch_limit(4), 4);
+        assert_eq!(stage.clone().with_overfetch(0).fetch_limit(4), 4);
+        assert_eq!(stage.with_overfetch(9).fetch_limit(4), 12);
+    }
+
+    /// The scoring window follows the same budget as the fetch, even when a
+    /// caller hands `apply` a longer list.
+    #[tokio::test]
+    async fn a_lower_overfetch_shrinks_the_scored_candidates() {
+        let stage = RerankStage::new(Arc::new(Reverse(std::sync::atomic::AtomicUsize::new(0))))
+            .with_overfetch(2);
+        assert_eq!(stage.candidate_count(12, 4), 8);
+        assert_eq!(stage.candidate_count(50, 50), RERANK_MAX_CANDIDATES);
+        assert_eq!(stage.candidate_count(1, 4), 0);
+        let ids: Vec<String> = (0..12).map(|i| i.to_string()).collect();
+        let order = stage
+            .apply(
+                "q",
+                ids,
+                4,
+                RERANK_TIMEOUT,
+                |id| RerankCandidate {
+                    id: id.clone(),
+                    title: id.clone(),
+                    snippet: String::new(),
+                },
+                |_, _| {},
+            )
+            .await;
+        assert_eq!(order, ["7", "6", "5", "4"]);
+    }
+
+    /// Records how many candidates it was sent, then never answers, so every
+    /// call runs into the stage's timeout.
+    struct Stalled(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Reranker for Stalled {
+        fn name(&self) -> &'static str {
+            "stalled"
+        }
+        fn model(&self) -> &str {
+            "stalled"
+        }
+        async fn rerank(
+            &self,
+            _query: &str,
+            candidates: &[RerankCandidate],
+        ) -> LlmResult<Vec<RerankScore>> {
+            self.0
+                .store(candidates.len(), std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    /// A reduced multiplier keeps the fused order when the narrower pass
+    /// times out: the first `limit` hits come back unscored (#2984).
+    #[tokio::test]
+    async fn a_lower_overfetch_keeps_the_fused_order_after_a_timeout() {
+        let stalled = Arc::new(Stalled(std::sync::atomic::AtomicUsize::new(0)));
+        let stage = RerankStage::new(stalled.clone()).with_overfetch(2);
+        let hits: Vec<(String, Option<f32>)> = (0..12).map(|i| (i.to_string(), None)).collect();
+        let out = stage
+            .apply(
+                "q",
+                hits,
+                4,
+                Duration::from_millis(10),
+                |(id, _)| RerankCandidate {
+                    id: id.clone(),
+                    title: id.clone(),
+                    snippet: String::new(),
+                },
+                |(_, score), relevance| *score = Some(relevance),
+            )
+            .await;
+        assert_eq!(
+            out,
+            [
+                ("0".to_owned(), None),
+                ("1".to_owned(), None),
+                ("2".to_owned(), None),
+                ("3".to_owned(), None),
+            ]
+        );
+        assert_eq!(stalled.0.load(std::sync::atomic::Ordering::SeqCst), 8);
     }
 
     fn candidates() -> Vec<RerankCandidate> {
