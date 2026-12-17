@@ -9,7 +9,8 @@
 //! two `pub(super)` that let the tests call it, the imports it needs from its
 //! new home, and the #2149 machine-turn filter on the prompt tally — a
 //! rendering-rule change that the bounded path and this reference both apply,
-//! so the two still render identically. It exists in test code only.
+//! so the two still render identically — and the #3005 heading-marker strip
+//! on prompt titles, applied the same way. It exists in test code only.
 //!
 //! Each test seeds sessions into a real store, runs the oracle on the rows
 //! `observations_for_session` returns, runs the production path on the same
@@ -27,7 +28,7 @@ mod full_load {
     use ai_memory_core::{
         AgentKind, NewHandoff, NewPage, Observation, ObservationKind, PagePath, ProjectId,
         SessionId, Tier, WorkspaceId, looks_like_machine_turn, looks_like_markup_block,
-        looks_like_scaffolding, truncate_for_title,
+        looks_like_scaffolding, strip_atx_heading, truncate_for_title,
     };
     use jiff::tz::TimeZone;
 
@@ -137,14 +138,16 @@ fn derive_title(observations: &[Observation], session_id: SessionId) -> String {
                 .body
                 .lines()
                 .map(str::trim)
+                .map(strip_atx_heading)
                 .find(|line| !line.is_empty() && !looks_like_title_scaffolding(line))
             {
                 return truncate_for_title(title);
             }
             continue;
         }
-        if !obs.title.is_empty() && !looks_like_scaffolding(&obs.title) {
-            return obs.title.clone();
+        let heading = strip_atx_heading(&obs.title);
+        if !heading.is_empty() && !looks_like_scaffolding(&obs.title) {
+            return heading.to_string();
         }
     }
     if rejected_subagent_preamble {
@@ -1311,6 +1314,18 @@ async fn small_and_boundary_sessions_render_identically() {
         ("whitespace-only last stop", whitespace_stop()),
         ("tied tail", tied_tail()),
         ("scaffolding titles", scaffolding_titles()),
+        (
+            "heading prompt",
+            vec![
+                start(0),
+                prompt("# AUDITORIA SEMANAL — revisar logs", 1),
+                end(2),
+            ],
+        ),
+        (
+            "preamble with a heading body",
+            subagent_preamble("\n# Review the diff in src/lib.rs\nmore"),
+        ),
     ] {
         let sid = fx.seed(&rows).await;
         fx.assert_equivalent(name, sid).await;
