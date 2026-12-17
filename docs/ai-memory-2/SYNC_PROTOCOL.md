@@ -76,15 +76,16 @@ raw cache, spool, or transcript files to another device.
 | --- | --- |
 | No-server launch | **Passed:** built native debug CLI with isolated HOME, fake shell harness and non-listening loopback address. Default degraded launch ran the harness; `--require-server` did not. |
 | Bounded replay; overlap and repeated recovery | Existing [Unix fake-harness integration](../../crates/ai-memory-cli/tests/suite/run_offline.rs) checks a single replay batch, no post-interval events, correlated spool cleanup, retained completion evidence and no second batch on repeat. **Passed** in the native CLI offline suite (8/8, 2.88 s). |
-| Same event identity with changed content; stored dedup | Existing [offline integration](../../crates/ai-memory-cli/tests/suite/run_offline.rs) covers mutated replay refusal; [real hook router test](../../crates/ai-memory-cli/src/commands/backfill.rs) covers idempotent ingestion. **Passed:** mutated replay refusal in the native CLI offline suite. The targeted real-hook router test had not completed when this checkpoint was recorded. |
+| Same event identity with changed content; stored dedup | Existing [offline integration](../../crates/ai-memory-cli/tests/suite/run_offline.rs) covers mutated replay refusal; [real hook router test](../../crates/ai-memory-cli/src/commands/backfill.rs) covers idempotent ingestion. **Passed:** mutated replay refusal in the native CLI offline suite. The targeted real-hook router test passed (1/1), verifying idempotent ingestion and reported outcomes in-process, not recovery across a server restart. |
 | Ambiguous ACK, restart and simultaneous clients | Pending: retry after server commit but before client ACK; restart both sides with queued work; verify one persisted effect, accurate progress, no scope bleed. |
 | Permission and out-of-order replay | Pending: expired/revoked writer, sibling project, wrong owner, gaps and reordered events; verify no silent dropping, merging or cross-scope visibility. |
 | Offline conflict, deletion safety and rollback | Pending: independent edits to the same base, explicit withdrawal versus missing files, and isolated backup/restore with matching client versions. |
 
-Offline suite reproduction:
+Offline and real-router reproduction:
 
 ```sh
 cargo +1.95.0 test --locked -p ai-memory-cli --test suite run_offline::
+cargo +1.95.0 test --locked -p ai-memory-cli --lib real_hook_router_replay_is_idempotent_and_reports_outcomes
 ```
 
 Do not enable a multi-device pilot until the pending acceptance gates have
