@@ -104,6 +104,32 @@ class BenchmarkTest(unittest.TestCase):
         self.assertIn("unique", err)
         self.assertFalse(self.server.requests)
 
+    def test_negative_queries_are_separate_and_count_every_attempt(self):
+        negative = {k: v for k, v in self.case.items() if k != "relevant"}
+        negative.update(id="negative", expected_empty=True)
+        unsafe_hit = self.hit("irrelevant.md")
+        results = iter([([self.hit("events/a.md")], 1.0)] * 3 + [([], 1.0), ([unsafe_hit], 1.0), ([], 1.0)])
+        report = bench.benchmark([self.case, negative], lambda _: next(results), 2)
+        self.assertEqual(report["positive_cases"], 1)
+        self.assertEqual(report["mean_recall_at_5"], 0.5)
+        self.assertEqual(report["negative_cases"], 1)
+        self.assertEqual(report["negative_requests"], 3)
+        self.assertEqual(report["negative_false_positive_requests"], 1)
+        self.assertEqual(report["negative_false_positive_rate"], 1 / 3)
+        self.fixture.write_text(json.dumps([negative]), encoding="utf-8")
+        status, out, err = self.cli()
+        self.assertEqual((status, err), (0, ""))
+        report = json.loads(out)
+        self.assertIsNone(report["mean_recall_at_5"])
+        self.assertEqual(report["negative_false_positive_rate"], 1)
+
+    def test_negative_case_cannot_also_name_relevant_paths(self):
+        self.fixture.write_text(json.dumps([{**self.case, "expected_empty": True}]), encoding="utf-8")
+        status, out, err = self.cli()
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("cannot name relevant paths", err)
+        self.assertFalse(self.server.requests)
+
     def test_percentiles(self):
         self.assertEqual(bench.percentiles([3, 1, 2]), {"p50_ms": 2, "p95_ms": 3, "p99_ms": 3})
         self.assertEqual(bench.percentiles(range(1, 101)), {"p50_ms": 50, "p95_ms": 95, "p99_ms": 99})

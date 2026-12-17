@@ -16,5 +16,12 @@
     "relevant": [
       "failures/fts.md"
     ]
+  },
+  {
+    "id": "sibling-only",
+    "workspace": "default",
+    "project": "retrieval-baseline",
+    "query": "siblingonlyguardzebra",
+    "expected_empty": true
   }
 ]

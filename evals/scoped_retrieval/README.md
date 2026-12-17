@@ -29,8 +29,9 @@ Use the manual workflow below to test a separate staging installation.
    the normal supported page writer to seed:
    - `decisions/queue.md`: “Hàng đợi đồng bộ sử dụng idempotency keys.”
    - `failures/fts.md`: “BM25 benchmark fixtures must contain indexed text.”
-   Place similarly worded distractor pages in a different project; those
-   should never appear in the scoped query. Use a read-only scoped credential
+   Place a similarly worded distractor page in another project with the exact
+   unique marker `siblingonlyguardzebra`. That marker must be absent from the
+   target project; the negative case must return no results. Use a read-only scoped credential
    if the staging install requires a token.
 3. Invoke from the repo root (Python 3.10+, standard library only):
 
@@ -48,10 +49,17 @@ Use the manual workflow below to test a separate staging installation.
 
 The report contains nearest-rank P50/P95/P99 for first and repeated requests
 (including HTTP transport and response reading, excluding JSON decoding),
-macro-average Recall@5/10, MRR@10, and first-request duplicate result count.
+macro-average Recall@5/10 and MRR@10 on positive cases, and first-request
+duplicate result count on those cases. A fixture case can declare
+`"expected_empty": true` instead of providing relevant paths. Any nonempty
+response for that case is a false positive. Negative cases are excluded from
+Recall/MRR and their false-positive rate includes every initial and repeated
+request. Negative cases are appropriate for a controlled lexical corpus;
+hybrid search may legitimately return neighbors for a term absent from the
+corpus, so relabel or separate those configurations before comparing.
 First-per-case is **not** a proven cold-cache measurement. A true cold run
 requires a separately restarted staging server and controlled cache setup.
-Do not use the included two-query smoke fixture to claim production
+Do not use the included three-query smoke fixture to claim production
 performance or multilingual recall. A larger frozen fixture with held-out
 labels and more repetitions is needed for useful percentile comparisons.
 Record the commit, config, runner hardware, fixture hash, and samples per

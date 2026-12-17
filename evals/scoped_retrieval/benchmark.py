@@ -46,7 +46,14 @@ def read_cases(path):
         if case["id"] in seen:
             raise ValueError("case ids must be unique")
         seen.add(case["id"])
+        empty = case.get("expected_empty", False)
         relevant = case.get("relevant")
+        if not isinstance(empty, bool):
+            raise ValueError("expected_empty must be a JSON boolean")
+        if empty:
+            if relevant is not None and relevant != []:
+                raise ValueError("expected_empty case cannot name relevant paths")
+            continue
         if not (
             isinstance(relevant, list)
             and relevant
@@ -82,7 +89,7 @@ def request_hits(opener, url, token, case):
 
 
 def score(case, hits):
-    expected = set(case["relevant"])
+    expected = set(case.get("relevant") or [])
     paths = []
     for hit in hits:
         if not isinstance(hit, dict) or not isinstance(hit.get("path"), str) or not hit["path"]:
@@ -90,6 +97,8 @@ def score(case, hits):
         if (hit.get("workspace"), hit.get("project")) != (case["workspace"], case["project"]):
             raise ValueError(f"case {case['id']}: out-of-scope search result; aborting")
         paths.append(hit["path"])
+    if case.get("expected_empty", False):
+        return {"nonempty": bool(paths)}
     reciprocal = next((1 / i for i, path in enumerate(paths, 1) if path in expected), 0.0)
     return {
         "recall_at_5": len(expected.intersection(paths[:5])) / len(expected),
@@ -107,25 +116,39 @@ def percentiles(samples):
     }
 
 
+def mean_metric(samples, key):
+    return sum(s[key] for s in samples) / len(samples) if samples else None
+
+
 def benchmark(cases, search, repeats):
     first, repeated, samples = [], [], []
+    negatives = sum(case.get("expected_empty", False) for case in cases)
+    false_positives = 0
     for case in cases:
         for i in range(repeats + 1):
             hits, elapsed = search(case)
             metrics = score(case, hits)
+            if case.get("expected_empty", False):
+                false_positives += metrics["nonempty"]
+            elif i == 0:
+                samples.append(metrics)
             if i:
                 repeated.append(elapsed)
             else:
                 first.append(elapsed)
-                samples.append(metrics)
     return {
         "cases": len(cases),
         "repeats_per_case": repeats,
         "first_request": percentiles(first),
         "repeated_request": percentiles(repeated),
-        "mean_recall_at_5": sum(s["recall_at_5"] for s in samples) / len(samples),
-        "mean_recall_at_10": sum(s["recall_at_10"] for s in samples) / len(samples),
-        "mrr_at_10": sum(s["reciprocal_rank_at_10"] for s in samples) / len(samples),
+        "positive_cases": len(samples),
+        "mean_recall_at_5": mean_metric(samples, "recall_at_5"),
+        "mean_recall_at_10": mean_metric(samples, "recall_at_10"),
+        "mrr_at_10": mean_metric(samples, "reciprocal_rank_at_10"),
+        "negative_cases": negatives,
+        "negative_requests": negatives * (repeats + 1),
+        "negative_false_positive_requests": false_positives,
+        "negative_false_positive_rate": false_positives / (negatives * (repeats + 1)) if negatives else None,
         "first_request_duplicate_hits": sum(s["duplicate_hits"] for s in samples),
     }
 

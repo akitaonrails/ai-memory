@@ -20,7 +20,7 @@ from benchmark import NoRedirect, benchmark, endpoint, read_cases, request_hits
 PAGES = (
     ("retrieval-baseline", "decisions/queue.md", "Retry queue", "Hàng đợi đồng bộ sử dụng idempotency keys."),
     ("retrieval-baseline", "failures/fts.md", "FTS failure", "BM25 benchmark fixtures must contain indexed text."),
-    ("retrieval-sibling", "decisions/queue.md", "Sibling queue", "idempotency idempotency BM25 BM25"),
+    ("retrieval-sibling", "decisions/queue.md", "Sibling queue", "idempotency BM25 siblingonlyguardzebra"),
 )
 
 
@@ -73,6 +73,8 @@ def smoke(binary, repeats):
                     )
                     if result["mean_recall_at_5"] != 1.0 or result["first_request_duplicate_hits"]:
                         raise ValueError("smoke corpus recall or uniqueness check failed")
+                    if result["negative_false_positive_rate"] != 0.0:
+                        raise ValueError("sibling-only query returned a hit in the target project")
                     briefing = api + "/workspaces/default/projects/retrieval-baseline/briefing"
                     check_briefing(opener, briefing, headers)
                     result["settled_briefing"] = "passed"
