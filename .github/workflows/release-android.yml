@@ -11,6 +11,11 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  # Verify the workflow itself on the PR that changes it, before it can be
+  # dispatched (workflow_dispatch only sees workflows on the default branch).
+  pull_request:
+    paths:
+      - '.github/workflows/release-android.yml'
   workflow_dispatch:
 
 env:
