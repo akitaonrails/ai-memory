@@ -1586,8 +1586,27 @@ fn validate_destination_path(path: &str) -> Result<()> {
     if !path.ends_with(".md") {
         bail!("destination path must end in .md");
     }
+    if let Some(component) = path.split('/').find(|component| {
+        let stem = component.split('.').next().unwrap_or(component);
+        DOS_DEVICE_NAMES.contains(&stem.trim_end_matches(' ').to_ascii_lowercase().as_str())
+    }) {
+        bail!(
+            "destination path {path} uses the reserved device name {component:?}, which the \
+             server refuses; rename the source file"
+        );
+    }
     Ok(())
 }
+
+/// Names Windows resolves to a device whatever the extension, mirrored from
+/// `is_dos_device_name` in `ai-memory-core/src/ids.rs` (a test keeps the two
+/// lists equal). The server refuses a page path with one in any component, so
+/// planning refuses it too instead of failing partway through a live import.
+const DOS_DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "com¹", "com²", "com³", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8",
+    "lpt9", "conin$", "conout$", "lpt¹", "lpt²", "lpt³",
+];
 
 fn slugify(s: &str) -> String {
     let mut out = String::new();
@@ -2214,6 +2233,58 @@ mod tests {
         assert!(validate_source_rel("../x.md").is_err());
         assert!(validate_destination_path("omc/../x.md").is_err());
         assert!(validate_destination_path("/omc/x.md").is_err());
+    }
+
+    #[test]
+    fn windows_device_names_are_refused_while_planning() {
+        for path in [
+            "omc/aux.md",
+            "omc/CON.md",
+            "omc/nul.backup.md",
+            "omc/com1.md",
+            "omc/lpt9.md",
+            "omc/conout$.md",
+            "aux/note.md",
+        ] {
+            let err = validate_destination_path(path).unwrap_err().to_string();
+            assert!(err.contains("reserved device name"), "{path}: {err}");
+        }
+        for path in [
+            "omc/auxiliary.md",
+            "omc/console.md",
+            "omc/com10.md",
+            "omc/nullable.md",
+        ] {
+            validate_destination_path(path).unwrap();
+        }
+        let td = tempdir().unwrap();
+        write(td.path(), "alpha.md", "# Alpha");
+        write(td.path(), "aux.md", "# Aux");
+        let err = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap_err();
+        assert!(err.to_string().contains("reserved device name"), "{err:#}");
+    }
+
+    /// The importer cannot depend on `ai-memory-core`, so it keeps a copy of
+    /// the server's device-name list. A name added on one side only would let
+    /// planning accept a path the server refuses, or refuse one it accepts.
+    #[test]
+    fn device_names_match_the_server_list() {
+        let core = include_str!("../../../crates/ai-memory-core/src/ids.rs");
+        let start = core
+            .find("const DOS_DEVICE_NAMES: &[&str] = &[")
+            .expect("core device-name list");
+        let list = &core[start..];
+        let list = &list[list.find('[').unwrap() + 1..];
+        let list = &list[list.find('[').unwrap() + 1..list.find("];").unwrap()];
+        let mut server: Vec<&str> = list
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .filter(|name| !name.is_empty())
+            .collect();
+        let mut ours = DOS_DEVICE_NAMES.to_vec();
+        server.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(ours, server);
     }
 
     #[test]
