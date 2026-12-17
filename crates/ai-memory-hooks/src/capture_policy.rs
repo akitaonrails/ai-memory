@@ -5808,6 +5808,11 @@ mod tests {
                 json!({"command": "cat src/lib.rs", "description": "read it"}),
             ),
             (
+                "Bash",
+                json!({"command": "cat secret/a"}),
+                json!({"command": "cat src/lib.rs"}),
+            ),
+            (
                 "grep",
                 json!({"pattern": "token", "path": "secret"}),
                 json!({"pattern": "token", "path": "src"}),

@@ -4987,6 +4987,18 @@ mod tests {
         assert!(body.starts_with("tool_family: non-file\n"), "{body}");
         assert!(body.contains("tool_call_id: call_1"), "{body}");
         assert!(body.contains("hi-acp"), "{body}");
+
+        let unknown = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("mcode-2".into()),
+                ..Default::default()
+            },
+            raw,
+        );
+        assert_eq!(unknown.agent, AgentKind::Other);
+        assert!(unknown.title_hint.is_none());
+        assert!(unknown.body_excerpt.is_none());
     }
 
     /// JetBrains Junie CLI sends Claude Code-shaped tool payloads with
