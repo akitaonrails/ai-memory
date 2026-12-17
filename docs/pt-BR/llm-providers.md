@@ -616,6 +616,19 @@ retornados não muda. Um conjunto menor pode deixar de fora uma página relevant
 Com `explain=true`, `timings.rerank_candidates` informa quantos foram selecionados. `global=true` e ocorrências
 suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas de LLM em todo o servidor compartilham `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, padrão `4`, limitado a `1..=64`); quando `>= 2`, o escalonador reserva um slot de primeiro plano para `rerank` e `query-answer` para que consolidação ou lint em segundo plano não bloqueiem consultas interativas, e chamadas saturadas de `rerank` mantêm sua classificação local sem aguardar.
 
+Por padrão o reranker LLM pede um objeto `{"candidate": n, "relevance": x}`
+por candidato. `rerank_llm_format = "array"` (ou
+`AI_MEMORY_RERANK_LLM_FORMAT=array`) pede em vez disso um número por candidato,
+na ordem em que os candidatos são numerados, `{"scores": [0.1, 0.9, 0.3]}`, o
+que faz o modelo gerar menos tokens. O prompt, a escala `[0, 1]` e os candidatos
+enviados continuam os mesmos. Um valor só pode ser associado ao seu candidato
+pela posição, então uma resposta com valores a menos ou a mais, ou com qualquer
+valor fora de `[0, 1]`, é rejeitada inteira e a consulta mantém a ordem anterior
+ao rerank. A opção é opt-in enquanto sua qualidade não foi medida: um array bem
+formado ainda pode ordenar os candidatos errado, então compare-o nas suas
+próprias consultas antes de depender dele. Os outros rerankers a ignoram e
+registram um aviso na inicialização.
+
 `reranker = "decisions-choice"` (ou `AI_MEMORY_RERANKER=decisions-choice`) envia uma requisição tipada `POST /v1/decisions` à OpenAI para cada consulta elegível. Requer `OPENAI_API_KEY` pelo resolvedor de autenticação existente e um `llm_model` explícito, sem precisar de provedor generativo. A requisição contém uma pergunta Choice sobre os IDs candidatos, com os mesmos orçamentos de consulta/título/trecho e limite de 30 candidatos (corpo limitado a 64 KiB e resposta a 1 MiB). Tempos esgotados, recusas, erros HTTP e probabilidades malformadas mantêm a ordem local, sem novas tentativas ou redirecionamentos. A chave vai apenas para `https://api.openai.com:443`; `llm_base_url` pode selecionar uma origem IP HTTP de loopback para testes (sem cabeçalho Authorization), ignorando configurações herdadas de proxy. Como probabilidades Choice expressam competição relativa dentro do conjunto candidato e não relevância calibrada, deixe `min_relevance` indefinido globalmente, nos marcadores de projeto e nas chamadas individuais com este backend. Para um endpoint externo de avaliação, consulte o [adaptador Jev](jev-reranker-adapter.md).
 
 Para chegar ao Decisions por um gateway, adicione uma tabela [`[rerank_endpoint]`](../config-properties.md#rerank_endpoint) com a `url` completa do gateway, o `model` (ou apelido) a pedir e `api_key_env`, o nome da variável com a credencial do gateway. A URL é usada como está, caminho incluído, e precisa ser `https`, ou `http` para um IP de loopback; `api_key_env` é obrigatório, exceto para um IP de loopback. Nesse caminho só a credencial nomeada é enviada, `OPENAI_API_KEY` e `llm_model` não são lidos, e uma resposta com um modelo diferente do apelido pedido é aceita (gateways resolvem apelidos) e registrada no log em nível debug. Sem a tabela nada muda: a chave continua indo só para `https://api.openai.com:443` e o modelo da resposta precisa ser igual a `llm_model`.

@@ -622,6 +622,18 @@ share `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, default `4`, bounded
 and `query-answer` so background consolidation or lint cannot starve interactive
 queries, and saturated `rerank` calls keep their local ranking without waiting.
 
+By default the LLM reranker asks for one `{"candidate": n, "relevance": x}`
+object per candidate. `rerank_llm_format = "array"` (or
+`AI_MEMORY_RERANK_LLM_FORMAT=array`) asks instead for one number per candidate
+in the order the candidates are numbered, `{"scores": [0.1, 0.9, 0.3]}`, which
+has the model generate fewer tokens. The prompt, the `[0, 1]` scale and the
+candidates sent stay the same. A value can only be matched to its candidate by
+position, so a reply with too few or too many values, or any value outside
+`[0, 1]`, is rejected whole and the query keeps the pre-rerank order. The
+setting is opt-in while its quality is unmeasured: a well-formed array can still
+put the candidates in the wrong order, so compare it on your own queries before
+relying on it. The other rerankers ignore it and log a warning at startup.
+
 `reranker = "decisions-choice"` (or `AI_MEMORY_RERANKER=decisions-choice`) sends one typed `POST /v1/decisions` request to OpenAI for each eligible query.
 It requires `OPENAI_API_KEY` through the existing configuration auth resolver and an explicit `llm_model`; it needs no generative provider.
 The request contains one Choice question over the candidate IDs, with the same query/title/snippet budgets and 30-candidate cap.

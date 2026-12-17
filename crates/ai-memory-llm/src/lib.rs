@@ -188,7 +188,9 @@ pub use opencode::{
 };
 pub use provider::{LlmProvider, complete_structured, complete_structured_with_operation_id};
 pub use rerank_api::RerankApiReranker;
-pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
+pub use reranker::{
+    LlmRerankFormat, LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker,
+};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;
 pub use scheduler::{

@@ -737,6 +737,12 @@ pub struct Config {
     /// `?flavor=gemini` marker on the MCP URL is the equivalent opt-in for one
     /// client.
     pub gemini_safe_schemas: bool,
+    /// Reply shape `reranker = "llm"` asks its model for (#2985): `indexed`
+    /// (the default) emits one `{candidate, relevance}` object per hit,
+    /// `array` one number per hit in prompt order. Ignored, with a startup
+    /// warning, under any other reranker. Set with
+    /// `AI_MEMORY_RERANK_LLM_FORMAT`.
+    pub rerank_llm_format: ai_memory_llm::LlmRerankFormat,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
     /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
@@ -1953,6 +1959,7 @@ impl Default for Config {
             cors_allow_origins: Vec::new(),
             admission_webhooks: Vec::new(),
             rerank_endpoint: RerankEndpointSettings::default(),
+            rerank_llm_format: ai_memory_llm::LlmRerankFormat::default(),
             runtime_env: RuntimeEnv::default(),
         }
     }
@@ -8051,6 +8058,34 @@ input_token_safety_margin = {margin}
             .expect_err("a zero rerank budget must fail closed");
         assert!(
             error.to_string().contains("rerank_timeout_secs"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// #2985: the LLM reranker's reply shape defaults to `indexed`, loads
+    /// `array`, and refuses any other value at startup.
+    #[test]
+    fn load_defaults_and_bounds_the_rerank_llm_format() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        assert_eq!(
+            load("").unwrap().rerank_llm_format,
+            ai_memory_llm::LlmRerankFormat::Indexed
+        );
+        assert_eq!(
+            load("rerank_llm_format = \"array\"\n")
+                .unwrap()
+                .rerank_llm_format,
+            ai_memory_llm::LlmRerankFormat::Array
+        );
+        let error = load("rerank_llm_format = \"compact\"\n")
+            .expect_err("an unknown reply shape must fail closed");
+        assert!(
+            format!("{error:#}").contains("rerank_llm_format"),
             "unexpected error: {error:#}"
         );
     }
