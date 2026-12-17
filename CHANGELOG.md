@@ -65,6 +65,10 @@ version in [`docs/changelog/`](docs/changelog/):
   session list's "Inspect" link carried the list's own `offset`, so on the
   second page of sessions (offset 20) the session screen skipped its first 20
   observations, and a shorter session showed an empty page. (#2974)
+- Made the example eval scorer `score_proposal.sh` run with the BWK awk that
+  ships with macOS. That awk refused to parse the script, so every proposal
+  was rejected as an eval-gate error (`eval_gate_error`). BusyBox awk gives
+  the same output as before. (#2956)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
