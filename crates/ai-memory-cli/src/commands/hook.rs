@@ -396,10 +396,13 @@ fn dispatch_backfill_close(
         .filter(|cwd| !cwd.is_empty())
         .map_or_else(String::new, |cwd| format!("&cwd={}", url_encode(cwd)));
     let base = server_url.trim_end_matches('/');
-    let event_url = format!(
-        "{base}/hook?event=session-end&agent={agent}&session_id={session_id}{cwd_qs}",
-        agent = candidate.agent_kind.as_str(),
-        session_id = url_encode(&candidate.session_id),
+    let event_url = hook_url(
+        base,
+        &format!(
+            "/hook?event=session-end&agent={agent}&session_id={session_id}{cwd_qs}",
+            agent = candidate.agent_kind.as_str(),
+            session_id = url_encode(&candidate.session_id),
+        ),
     );
     let spool = hook_spool::spool_dir(dd);
     let entry = hook_spool::entry_for(event_url, payload, auth_token, oidc_present);
@@ -3023,9 +3026,12 @@ where
             }
             let ingest_key =
                 native_tool_key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-            let event_url = format!(
-                "{base}/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
-                args.event, args.agent, hook_qs, capture_qs
+            let event_url = hook_url(
+                base,
+                &format!(
+                    "/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
+                    args.event, args.agent, hook_qs, capture_qs
+                ),
             );
             let entry =
                 hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
