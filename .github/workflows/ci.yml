@@ -152,8 +152,9 @@ jobs:
           fi
       # The two example eval scorers must keep giving the same verdict; the
       # suite runs the Python one and the sh + awk one on the same proposals.
+      # It runs on macOS too: that leg is where the BWK awk macOS ships
+      # parses the sh scorer, and it rejects syntax gawk accepts (#2956).
       - name: Auto-improve eval example scorer tests
-        if: matrix.os == 'ubuntu-latest'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: uv run --no-project python -m unittest discover -s docs/examples/auto-improve-eval -p 'test_*.py' -v

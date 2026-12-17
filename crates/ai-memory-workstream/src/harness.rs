@@ -1240,6 +1240,15 @@ pub fn has_native_session_selector(harness: ManagedHarness, args: &[OsString]) -
 
 fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<String> {
     match harness {
+        // `--fork-session` writes a new session, so the resumed id is not the
+        // one the run produces; only a `--session-id` names the fork (Claude
+        // Code changelog: "custom session IDs when forking sessions with
+        // `--session-id` combined with `--resume` or `--continue` and
+        // `--fork-session`").
+        // <https://code.claude.com/docs/en/cli-reference>
+        ManagedHarness::Claude if has_flag(args, &["--fork-session"]) => {
+            flag_value(args, &["--session-id"])
+        }
         ManagedHarness::Claude => flag_value(args, &["--resume", "-r", "--session-id"]),
         ManagedHarness::Codex => {
             if codex_exec(args) && args.get(1).and_then(|arg| arg.to_str()) == Some("resume") {
@@ -1252,7 +1261,11 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
             }
         }
         ManagedHarness::OpenCode | ManagedHarness::OpenCode2 => {
-            flag_value(args, &["--session", "-s"])
+            if has_flag(args, &["--fork"]) {
+                None
+            } else {
+                flag_value(args, &["--session", "-s"])
+            }
         }
         ManagedHarness::Pi => flag_value(args, &["--session", "--session-id"]),
         ManagedHarness::Crush => flag_value(args, &["--session", "-s"]),
@@ -1260,8 +1273,16 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
         // A bare `--session`/`--resume` opens the picker: `flag_value`
         // returns `None` when no value follows, as intended.
         ManagedHarness::Kimi => flag_value(args, &["--session", "-S", "--resume", "-r"]),
+        ManagedHarness::CommandCode if has_flag(args, &["--fork-session"]) => None,
         ManagedHarness::CommandCode => flag_value(args, &["--session", "--resume", "-r"]),
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => flag_value(args, &["--resume-id"]),
+        // Grok's fork takes its new id from `-s`/`--session-id`, which with
+        // `-r`/`-c` is only accepted together with `--fork-session`.
+        // <https://docs.grok.com/build/cli/reference>,
+        // <https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md>
+        ManagedHarness::Grok if has_flag(args, &["--fork-session"]) => {
+            flag_value(args, &["--session-id", "-s"])
+        }
         ManagedHarness::Grok => flag_value(args, &["--resume", "-r", "--session-id", "-s"]),
         // A bare `--continue` names no conversation in `build_launch_plan`:
         // `run` resolves it against the checkout's conversation store when a
@@ -3647,6 +3668,71 @@ mod tests {
                     .unwrap();
             assert_eq!(plan.args, native, "{native:?} must stay byte-identical");
             assert_ne!(plan.expected_session_id.as_deref(), Some("linked"));
+        }
+    }
+
+    #[test]
+    fn a_fork_selector_never_expects_the_session_it_forks_from() {
+        let parent = "11111111-1111-4111-8111-111111111111";
+        let fork = "22222222-2222-4222-8222-222222222222";
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for (harness, forked, resumed) in [
+            (
+                ManagedHarness::Claude,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+            (
+                ManagedHarness::OpenCode,
+                args(&["--session", parent, "--fork"]),
+                args(&["--session", parent]),
+            ),
+            (
+                ManagedHarness::OpenCode2,
+                args(&["-s", parent, "--fork"]),
+                args(&["-s", parent]),
+            ),
+            (
+                ManagedHarness::Grok,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+            (
+                ManagedHarness::CommandCode,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+        ] {
+            let plan = build_launch_plan(harness, None, forked.clone(), Some(parent)).unwrap();
+            assert_eq!(plan.args, forked, "{harness:?}");
+            assert_eq!(plan.expected_session_id, None, "{harness:?} fork");
+            let plan = build_launch_plan(harness, None, resumed, Some(parent)).unwrap();
+            assert_eq!(
+                plan.expected_session_id.as_deref(),
+                Some(parent),
+                "{harness:?} resume"
+            );
+        }
+        let plan = build_launch_plan(
+            ManagedHarness::Claude,
+            None,
+            args(&["--resume", parent, "--fork-session", "--session-id", fork]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.expected_session_id.as_deref(), Some(fork));
+        // Grok names a fork with `-s`/`--session-id` the same way; the parent
+        // given to `-r` is never the expected id.
+        for named in [
+            args(&["-r", parent, "--fork-session", "-s", fork]),
+            args(&["--continue", "--fork-session", "--session-id", fork]),
+        ] {
+            let plan = build_launch_plan(ManagedHarness::Grok, None, named, None).unwrap();
+            assert_eq!(
+                plan.expected_session_id.as_deref(),
+                Some(fork),
+                "Grok named fork"
+            );
         }
     }
 
