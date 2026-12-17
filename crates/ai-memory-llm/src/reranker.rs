@@ -587,6 +587,62 @@ mod tests {
         assert_eq!(order, ["7", "6", "5", "4"]);
     }
 
+    /// Records how many candidates it was sent, then never answers, so every
+    /// call runs into the stage's timeout.
+    struct Stalled(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Reranker for Stalled {
+        fn name(&self) -> &'static str {
+            "stalled"
+        }
+        fn model(&self) -> &str {
+            "stalled"
+        }
+        async fn rerank(
+            &self,
+            _query: &str,
+            candidates: &[RerankCandidate],
+        ) -> LlmResult<Vec<RerankScore>> {
+            self.0
+                .store(candidates.len(), std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    /// A reduced multiplier keeps the fused order when the narrower pass
+    /// times out: the first `limit` hits come back unscored (#2984).
+    #[tokio::test]
+    async fn a_lower_overfetch_keeps_the_fused_order_after_a_timeout() {
+        let stalled = Arc::new(Stalled(std::sync::atomic::AtomicUsize::new(0)));
+        let stage = RerankStage::new(stalled.clone()).with_overfetch(2);
+        let hits: Vec<(String, Option<f32>)> = (0..12).map(|i| (i.to_string(), None)).collect();
+        let out = stage
+            .apply(
+                "q",
+                hits,
+                4,
+                Duration::from_millis(10),
+                |(id, _)| RerankCandidate {
+                    id: id.clone(),
+                    title: id.clone(),
+                    snippet: String::new(),
+                },
+                |(_, score), relevance| *score = Some(relevance),
+            )
+            .await;
+        assert_eq!(
+            out,
+            [
+                ("0".to_owned(), None),
+                ("1".to_owned(), None),
+                ("2".to_owned(), None),
+                ("3".to_owned(), None),
+            ]
+        );
+        assert_eq!(stalled.0.load(std::sync::atomic::Ordering::SeqCst), 8);
+    }
+
     fn candidates() -> Vec<RerankCandidate> {
         vec![
             RerankCandidate {
