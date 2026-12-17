@@ -1593,6 +1593,72 @@ mod tests {
         format!("http://{addr}/handoff")
     }
 
+    /// Answer one connection per scripted status, in order, and count the
+    /// requests that arrived. Connections past the script are not accepted.
+    async fn serve_statuses(
+        statuses: &'static [&'static str],
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        tokio::spawn(async move {
+            for status in statuses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/workstream/runs/x/finish"), seen)
+    }
+
+    /// #2890: a transient refusal is retried once and only once; a permanent
+    /// 4xx is never retried. Controls: success needs no retry, and a refusal
+    /// that persists still fails after the single replay.
+    #[tokio::test]
+    async fn workstream_finish_retries_one_transient_refusal_only() {
+        let request = ai_memory_core::FinishManagedRunRequest {
+            native_session_id: None,
+            source_cursor: None,
+            events: Vec::new(),
+            complete: false,
+            checkpoint: ai_memory_core::WorkstreamCheckpoint::default(),
+            losses: Vec::new(),
+            exit_code: None,
+        };
+        let client = reqwest::Client::new();
+        let timeout = Duration::from_secs(5);
+        let cases: [(&'static [&'static str], bool, usize); 7] = [
+            (&["200 OK"], true, 1),
+            (&["429 Too Many Requests", "200 OK"], true, 2),
+            (&["503 Service Unavailable", "200 OK"], true, 2),
+            (&["408 Request Timeout", "200 OK"], true, 2),
+            (
+                &["429 Too Many Requests", "429 Too Many Requests", "200 OK"],
+                false,
+                2,
+            ),
+            (&["400 Bad Request", "200 OK"], false, 1),
+            (&["409 Conflict", "200 OK"], false, 1),
+        ];
+        for (statuses, delivered, requests) in cases {
+            let (url, seen) = serve_statuses(statuses).await;
+            let ok = post_workstream_finish(&client, &url, None, timeout, &request).await;
+            assert_eq!(ok, delivered, "{statuses:?}");
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                requests,
+                "{statuses:?}"
+            );
+        }
+    }
+
     /// Accept one connection and never answer it, holding the stream open so
     /// the client's failure is a request timeout, not a connect error. The
     /// accept proves TCP connected even though the request never got a reply
