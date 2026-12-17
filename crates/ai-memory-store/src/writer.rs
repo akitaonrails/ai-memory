@@ -1081,10 +1081,7 @@ impl WriterHandle {
         let worker_extractor = link_extractor.clone();
         let handle = thread::Builder::new()
             .name("ai-memory-writer".into())
-            .spawn(move || {
-                crate::relink::bind_writer_thread(worker_extractor);
-                worker_loop(conn, rx);
-            })
+            .spawn(move || worker_loop(conn, rx, &worker_extractor))
             .expect("spawn writer thread");
 
         Self {
@@ -4763,13 +4760,22 @@ fn send_or_warn<T>(reply: oneshot::Sender<T>, result: T, op: &'static str) {
     }
 }
 
-fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
+fn worker_loop(
+    mut conn: Connection,
+    mut rx: mpsc::Receiver<WriteCmd>,
+    link_extractor: &crate::relink::ExtractorSlot,
+) {
     // The mode a newly created project starts in — the server's
     // `[auth] new_projects_restricted`, set once at startup. Held here because
     // this actor performs every project insert, so no creation path can
     // forget to apply it.
     let mut new_project_mode = crate::AccessMode::Open;
     while let Some(cmd) = rx.blocking_recv() {
+        // Passed to every page-changing operation, which re-resolves the
+        // bare Markdown links its page changes affect before it commits
+        // (#2954). Read per command: the wiki installs the extractor after
+        // the writer starts.
+        let relink = crate::relink::Relinker::from_slot(link_extractor);
         match cmd {
             WriteCmd::SetNewProjectMode { mode, reply } => {
                 new_project_mode = mode;
@@ -5093,14 +5099,14 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 reply,
             } => {
                 let result = if cap_to_prior_lineage {
-                    ops::upsert_page_non_escalating(&mut conn, &page)
+                    ops::upsert_page_non_escalating(&mut conn, &page, relink)
                 } else {
-                    ops::upsert_page(&mut conn, &page)
+                    ops::upsert_page(&mut conn, &page, relink)
                 };
                 send_or_warn(reply, result, "upsert_page");
             }
             WriteCmd::UpsertPageFromDisk { page, reply } => {
-                let result = ops::upsert_page_from_disk(&mut conn, &page);
+                let result = ops::upsert_page_from_disk(&mut conn, &page, relink);
                 send_or_warn(reply, result, "upsert_page_from_disk");
             }
             WriteCmd::UpsertRestoredCheckpointFromDisk {
@@ -5112,6 +5118,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     &mut conn,
                     &page,
                     &checkpoint_frontmatter,
+                    relink,
                 );
                 send_or_warn(reply, result, "upsert_restored_checkpoint_from_disk");
             }
@@ -5122,9 +5129,9 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 reply,
             } => {
                 let result = if cap_to_prior_lineage {
-                    ops::upsert_page_if_non_escalating(&mut conn, &page, precondition)
+                    ops::upsert_page_if_non_escalating(&mut conn, &page, precondition, relink)
                 } else {
-                    ops::upsert_page_if(&mut conn, &page, precondition)
+                    ops::upsert_page_if(&mut conn, &page, precondition, relink)
                 };
                 send_or_warn(reply, result, "upsert_page_if");
             }
@@ -5133,7 +5140,8 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 page,
                 reply,
             } => {
-                let result = ops::backfill_session_summary(&mut conn, &candidate, page.as_deref());
+                let result =
+                    ops::backfill_session_summary(&mut conn, &candidate, page.as_deref(), relink);
                 send_or_warn(reply, result, "backfill_session_summary");
             }
             WriteCmd::DeletePage {
@@ -5143,8 +5151,14 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 author_id,
                 reply,
             } => {
-                let result =
-                    ops::delete_page(&mut conn, workspace_id, project_id, &path, author_id);
+                let result = ops::delete_page(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    &path,
+                    author_id,
+                    relink,
+                );
                 send_or_warn(reply, result, "delete_page");
             }
             WriteCmd::DeletePageIfLatest {
@@ -5162,11 +5176,12 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     &path,
                     expected_latest_id,
                     author_id,
+                    relink,
                 );
                 send_or_warn(reply, result, "delete_page_if_latest");
             }
             WriteCmd::UpsertPageBatch { pages, reply } => {
-                let result = ops::upsert_pages_batch(&mut conn, &pages);
+                let result = ops::upsert_pages_batch(&mut conn, &pages, relink);
                 send_or_warn(reply, result, "upsert_pages_batch");
             }
             WriteCmd::UpsertPageBatchIf {
@@ -5175,9 +5190,9 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 reply,
             } => {
                 let result = if cap_to_prior_lineage {
-                    ops::upsert_pages_batch_if_non_escalating(&mut conn, &pages)
+                    ops::upsert_pages_batch_if_non_escalating(&mut conn, &pages, relink)
                 } else {
-                    ops::upsert_pages_batch_if(&mut conn, &pages)
+                    ops::upsert_pages_batch_if(&mut conn, &pages, relink)
                 };
                 send_or_warn(reply, result, "upsert_pages_batch_if");
             }
@@ -5251,7 +5266,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 min_age_days,
                 reply,
             } => {
-                let result = ops::sweep_hollow_projects(&mut conn, min_age_days);
+                let result = ops::sweep_hollow_projects(&mut conn, min_age_days, relink);
                 send_or_warn(reply, result, "sweep_hollow_projects");
             }
             WriteCmd::CloseAbandonedSessions { cutoff_us, reply } => {
@@ -5540,7 +5555,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 plan,
                 reply,
             } => {
-                let result = ops::reorg_sessions(&mut conn, &workspace_id, &plan);
+                let result = ops::reorg_sessions(&mut conn, &workspace_id, &plan, relink);
                 send_or_warn(reply, result, "reorg_sessions");
             }
             WriteCmd::RecordPageFeedback {
@@ -5637,6 +5652,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     project_id,
                     &path,
                     expected_latest_id,
+                    relink,
                 );
                 send_or_warn(reply, result, "soft_delete_for_decay_if_latest");
             }
@@ -5653,6 +5669,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     project_id,
                     &path,
                     expected_latest_id,
+                    relink,
                 );
                 send_or_warn(reply, result, "soft_delete_for_reconcile_if_latest");
             }
@@ -5673,6 +5690,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     tombstone_id,
                     expected_latest_id,
                     cutoff_us,
+                    relink,
                 );
                 send_or_warn(reply, result, "hard_delete_decayed_page_chain");
             }
@@ -5779,6 +5797,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     force,
                     compaction,
                     mode,
+                    relink,
                 );
                 send_or_warn(reply, result, "purge_project");
             }
@@ -5801,6 +5820,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     compaction,
                     mode,
                     owner.as_ref(),
+                    relink,
                 );
                 send_or_warn(reply, result, "purge_session");
             }
@@ -5845,8 +5865,13 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 compaction,
                 reply,
             } => {
-                let result =
-                    ops::reclaim_ledger_versions(&mut conn, dry_run, drop_latest, compaction);
+                let result = ops::reclaim_ledger_versions(
+                    &mut conn,
+                    dry_run,
+                    drop_latest,
+                    compaction,
+                    relink,
+                );
                 send_or_warn(reply, result, "reclaim_ledger_versions");
             }
             WriteCmd::DeleteWorkspace {
@@ -5856,8 +5881,14 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 mode,
                 reply,
             } => {
-                let result =
-                    ops::delete_workspace(&mut conn, &workspace_id, force, compaction, mode);
+                let result = ops::delete_workspace(
+                    &mut conn,
+                    &workspace_id,
+                    force,
+                    compaction,
+                    mode,
+                    relink,
+                );
                 send_or_warn(reply, result, "delete_workspace");
             }
             WriteCmd::RenameWorkspace {
@@ -5897,6 +5928,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     target_project,
                     &pages,
                     commit,
+                    relink,
                 );
                 send_or_warn(reply, result, "merge_project");
             }
@@ -5917,6 +5949,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     pages,
                     author_id,
                     commit,
+                    relink,
                 );
                 send_or_warn(reply, result, "move_session");
             }
@@ -6291,7 +6324,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 send_or_warn(reply, result, "fail_auto_improve_proposal");
             }
             WriteCmd::ApproveAutoImproveProposal { input, reply } => {
-                let result = crate::auto_improve::approve_proposal(&mut conn, &input);
+                let result = crate::auto_improve::approve_proposal(&mut conn, &input, relink);
                 send_or_warn(reply, result, "approve_auto_improve_proposal");
             }
             WriteCmd::EnsureAutoImproveSchedulerState {
@@ -6572,7 +6605,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 send_or_warn(reply, result, "list_recent_workstreams");
             }
         }
-        if let Err(e) = crate::relink::settle_leftovers(&mut conn) {
+        if let Err(e) = crate::relink::settle_leftovers(&mut conn, relink) {
             tracing::warn!(error = %e, "bare-link re-resolution of leftover page changes failed");
         }
     }

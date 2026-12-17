@@ -16,7 +16,9 @@
 //! the log is drained, the paths whose presence really changed pick the
 //! source pages whose stored links could now resolve differently, and those
 //! sources' links are re-extracted from their stored Markdown against the
-//! pages that exist inside the same transaction (invariant 3). The worker
+//! pages that exist inside the same transaction (invariant 3). Each such
+//! operation takes a [`Relinker`] parameter for it, which the writer passes
+//! (invariant 12: the dependency is explicit). The worker
 //! loop checks after every command that nothing was left in the log
 //! ([`settle_leftovers`]), so a new page-mutating path that forgets to call
 //! [`settle`] fails the test suite instead of silently skipping it.
@@ -66,23 +68,29 @@ pub type LinkExtractor =
 /// Shared between a [`crate::WriterHandle`] and its worker thread.
 pub(crate) type ExtractorSlot = Arc<OnceLock<LinkExtractor>>;
 
-thread_local! {
-    /// The extractor slot of the store whose writer runs on this thread. Only
-    /// the dedicated writer thread binds one ([`bind_writer_thread`]), so it is
-    /// scoped to that one store, not shared process state. It travels this
-    /// way because the page-mutating functions in `ops` take a bare
-    /// connection, and [`settle`] must run inside their transactions.
-    static WRITER_EXTRACTOR: RefCell<Option<ExtractorSlot>> = const { RefCell::new(None) };
+/// How a page-changing store operation re-resolves bare Markdown links
+/// before it commits. Every `ops` function that can add, remove or move a
+/// page takes one as a parameter, so none can be called without it. The
+/// writer builds it from the extractor the wiki installed on it
+/// ([`Relinker::from_slot`]); a store no wiki is attached to has none, and
+/// then [`settle`] only clears the log, as links behaved before #2954.
+#[derive(Clone, Copy)]
+pub struct Relinker {
+    extractor: Option<LinkExtractor>,
 }
 
-/// Bind `slot` as the extractor of the writer running on this thread.
-pub(crate) fn bind_writer_thread(slot: ExtractorSlot) {
-    WRITER_EXTRACTOR.with(|bound| *bound.borrow_mut() = Some(slot));
+impl Relinker {
+    /// The relinker of the writer owning `slot`.
+    pub(crate) fn from_slot(slot: &ExtractorSlot) -> Self {
+        Self {
+            extractor: slot.get().copied(),
+        }
+    }
 }
 
-fn installed_extractor() -> Option<LinkExtractor> {
-    WRITER_EXTRACTOR.with(|bound| bound.borrow().as_ref().and_then(|slot| slot.get().copied()))
-}
+/// For tests that drive `ops` on a bare connection with no wiki attached.
+#[cfg(test)]
+pub(crate) const NO_RELINK: Relinker = Relinker { extractor: None };
 
 /// The presence log and its triggers, created on the writer connection only.
 /// TEMP objects belong to the connection, so the reader pool and any offline
@@ -158,7 +166,7 @@ pub(crate) fn install_presence_log(conn: &Connection) -> StoreResult<()> {
 /// the transaction that changed the pages, just before it commits. Without
 /// an installed extractor (a store no wiki is attached to) the log is only
 /// cleared, which is how links behaved before.
-pub(crate) fn settle(conn: &Connection) -> StoreResult<()> {
+pub(crate) fn settle(conn: &Connection, relink: Relinker) -> StoreResult<()> {
     if !presence_log_installed(conn)? {
         return Ok(());
     }
@@ -180,7 +188,7 @@ pub(crate) fn settle(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(
         "DELETE FROM temp.ai_memory_page_presence; DELETE FROM temp.ai_memory_relink_sources;",
     )?;
-    let Some(extract) = installed_extractor() else {
+    let Some(extract) = relink.extractor else {
         return Ok(());
     };
 
@@ -238,7 +246,7 @@ pub(crate) fn settle(conn: &Connection) -> StoreResult<()> {
 /// committed. One that did not is a bug (its links commit apart from its
 /// pages); debug builds fail on it, release builds log it and re-link in a
 /// transaction of their own so the graph still converges.
-pub(crate) fn settle_leftovers(conn: &mut Connection) -> StoreResult<()> {
+pub(crate) fn settle_leftovers(conn: &mut Connection, relink: Relinker) -> StoreResult<()> {
     if !presence_log_installed(conn)? {
         return Ok(());
     }
@@ -259,7 +267,7 @@ pub(crate) fn settle_leftovers(conn: &mut Connection) -> StoreResult<()> {
         "a writer command changed page presence without calling relink::settle"
     );
     let tx = conn.transaction()?;
-    settle(&tx)?;
+    settle(&tx, relink)?;
     tx.commit()?;
     Ok(())
 }
@@ -512,6 +520,10 @@ mod tests {
             .collect()
     }
 
+    const RELINK: Relinker = Relinker {
+        extractor: Some(test_extractor),
+    };
+
     fn writer_conn() -> (TempDir, Connection, WorkspaceId, ProjectId) {
         let tmp = TempDir::new().unwrap();
         let mut conn = Connection::open(tmp.path().join("test.sqlite")).unwrap();
@@ -521,9 +533,6 @@ mod tests {
         let ws = get_or_create_workspace(&mut conn, "default").unwrap();
         let proj = get_or_create_project(&mut conn, &ws, "scratch", None).unwrap();
         install_presence_log(&conn).unwrap();
-        let slot = ExtractorSlot::default();
-        slot.set(test_extractor).unwrap();
-        bind_writer_thread(slot);
         (tmp, conn, ws, proj)
     }
 
@@ -567,15 +576,25 @@ mod tests {
     #[test]
     fn only_a_presence_change_re_extracts_and_only_its_dependents() {
         let (_tmp, mut conn, ws, proj) = writer_conn();
-        upsert_page(&mut conn, &page(ws, proj, "notes/a.md", "bare:b.md")).unwrap();
-        upsert_page(&mut conn, &page(ws, proj, "notes/other.md", "bare:z.md")).unwrap();
+        upsert_page(
+            &mut conn,
+            &page(ws, proj, "notes/a.md", "bare:b.md"),
+            RELINK,
+        )
+        .unwrap();
+        upsert_page(
+            &mut conn,
+            &page(ws, proj, "notes/other.md", "bare:z.md"),
+            RELINK,
+        )
+        .unwrap();
         assert_eq!(stored_targets(&conn, "notes/a.md"), ["b.md"]);
-        upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling")).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling"), RELINK).unwrap();
         assert_eq!(stored_targets(&conn, "notes/a.md"), ["notes/b.md"]);
 
         let rewrite = page(ws, proj, "notes/b.md", "sibling v2");
         EXTRACTIONS.with(|count| count.set(0));
-        upsert_page(&mut conn, &rewrite).unwrap();
+        upsert_page(&mut conn, &rewrite, RELINK).unwrap();
         assert_eq!(
             EXTRACTIONS.with(Cell::get),
             0,
@@ -584,7 +603,7 @@ mod tests {
 
         let root = page(ws, proj, "b.md", "root");
         EXTRACTIONS.with(|count| count.set(0));
-        upsert_page(&mut conn, &root).unwrap();
+        upsert_page(&mut conn, &root, RELINK).unwrap();
         assert_eq!(
             EXTRACTIONS.with(Cell::get),
             1,
@@ -603,8 +622,8 @@ mod tests {
         // Extracted while notes/b.md did not exist yet.
         let stale = page(ws, proj, "notes/a.md", "bare:b.md [md](b.md)");
         assert_eq!(stale.links[0].path.as_str(), "b.md");
-        upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling")).unwrap();
-        upsert_page(&mut conn, &stale).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling"), RELINK).unwrap();
+        upsert_page(&mut conn, &stale, RELINK).unwrap();
         assert_eq!(stored_targets(&conn, "notes/a.md"), ["notes/b.md"]);
     }
 
@@ -615,12 +634,12 @@ mod tests {
     #[should_panic(expected = "without calling relink::settle")]
     fn an_unsettled_presence_change_fails_the_writer_contract() {
         let (_tmp, mut conn, ws, proj) = writer_conn();
-        upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling")).unwrap();
+        upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling"), RELINK).unwrap();
         conn.execute(
             "UPDATE pages SET is_latest = 0 WHERE path = 'notes/b.md'",
             [],
         )
         .unwrap();
-        settle_leftovers(&mut conn).unwrap();
+        settle_leftovers(&mut conn, RELINK).unwrap();
     }
 }
