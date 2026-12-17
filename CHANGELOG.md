@@ -330,6 +330,14 @@ version in [`docs/changelog/`](docs/changelog/):
   skipped. The hook makes one bounded attempt with the event's own credential;
   an event that attempt cannot deliver is still skipped with the existing
   warning. (#2952)
+- Made a bare Markdown link on a nested page point at the same page whatever
+  order the pages were written in. The link was resolved once, when its page
+  was written, so a root or sibling page created or deleted later left it on
+  the old target and the live link graph differed from a clean reindex. When a
+  page appears or disappears, the store now re-resolves the bare links in the
+  same project that depend on it, in the same transaction; explicit `./` and
+  `/` links and wikilinks are unaffected. A bare target that climbs above the
+  project root (`x/../../b.md`) now always resolves beside the page. (#2954)
 
 ## [3.7.5] - 2026-12-12
 

@@ -3270,9 +3270,12 @@ mod tests {
             trust_class: None,
         };
         // What the older build wrote: the session citation alone.
-        let old_page =
-            crate::ops::upsert_page(&mut conn, &compiled("old", SourceObservations::Unrecorded))
-                .unwrap();
+        let old_page = crate::ops::upsert_page(
+            &mut conn,
+            &compiled("old", SourceObservations::Unrecorded),
+            crate::relink::NO_RELINK,
+        )
+        .unwrap();
 
         // A direct `run` caller must turn foreign keys off for the trailing
         // `sessions` rebuild, as `Store::open` does.
@@ -3293,6 +3296,7 @@ mod tests {
         let new_page = crate::ops::upsert_page(
             &mut conn,
             &compiled("new", SourceObservations::Listed(vec![observation_id])),
+            crate::relink::NO_RELINK,
         )
         .unwrap();
         let recorded: Vec<(Vec<u8>, Vec<u8>)> = conn
@@ -3446,6 +3450,7 @@ mod tests {
                 evidence: Vec::new(),
                 trust_class: None,
             },
+            crate::relink::NO_RELINK,
         )
         .unwrap();
 
@@ -3581,6 +3586,7 @@ mod tests {
                     evidence: Vec::new(),
                     trust_class: None,
                 },
+                crate::relink::NO_RELINK,
             )
             .unwrap();
         }
