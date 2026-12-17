@@ -1175,6 +1175,7 @@ When a payload omits `cwd`, the native hook uses only `MINIMAX_PROJECT_DIR`.
 There is no `ai-memory run mcode` adapter and no native transcript backfill.
 
 Sources: the `@minimax-ai/code` 0.8.3 package ([npm](https://www.npmjs.com/package/@minimax-ai/code)): its README and the hook, plugin and MCP loaders in its bundle, each checked against a live `mcode exec` and `mcode acp` run.
+
 ## Junie CLI
 
 **Status:** Full first-party support — MCP, lifecycle hooks, Agent Skills,
@@ -1212,7 +1213,7 @@ safety, and user-level `$JUNIE_HOME/config.json` reloads automatically across
 open sessions. Because Junie runs `SessionStart` in the background and ignores
 its stdout, pending handoffs, project briefs, and `reload context` recaps are
 injected via `UserPromptSubmit` (`hookSpecificOutput.additionalContext`) in
-interactive TUI sessions; in batch (`-p`) or ACP runs, call
+interactive TUI sessions; in headless (`--task` or a positional task) or ACP runs, call
 `memory_handoff_accept` over MCP.
 
 Sources: [Junie CLI hooks](https://junie.jetbrains.com/docs/junie-cli-hooks.html),

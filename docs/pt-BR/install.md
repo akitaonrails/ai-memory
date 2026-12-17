@@ -2366,7 +2366,7 @@ ai-memory install-skills --scope global --agent junie
 Como o Junie executa `SessionStart` em background e ignora seu `stdout`, o
 `ai-memory` entrega handoffs pendentes, project briefs e recaps (`reload
 context`) via `UserPromptSubmit` (`hookSpecificOutput.additionalContext`) nas
-sessões TUI interativas. Em execuções batch (`-p`) ou ACP, use a tool MCP
+sessões TUI interativas. Em execuções headless (`--task` ou uma tarefa posicional) ou ACP, use a tool MCP
 `memory_handoff_accept`. Edições em `$JUNIE_HOME/config.json` são recarregadas
 automaticamente. O Junie também é suportado por `ai-memory run junie`,
 `uninstall` e `backup-agents`/`restore-agents`.

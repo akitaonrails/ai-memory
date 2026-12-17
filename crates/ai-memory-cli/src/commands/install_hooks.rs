@@ -9669,7 +9669,7 @@ const JUNIE_INSTALL_NOTES: &str = "\
 #       and reload automatically across open sessions.
 # NOTE: Junie runs SessionStart in the background and ignores its stdout, so
 #       ai-memory delivers handoffs and recaps on UserPromptSubmit (interactive
-#       TUI). In batch (-p) or ACP sessions, fetch handoffs via MCP
+#       TUI). In headless (--task) or ACP sessions, fetch handoffs via MCP
 #       (`memory_handoff_accept`).
 ";
 

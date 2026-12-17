@@ -2,7 +2,7 @@
 
 `ai-memory run` is an opt-in launcher that lets one logical coding session move
 between Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
-CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, Gemini CLI, and Qwen Code. Direct agent launches
+CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, Gemini CLI, Qwen Code, and JetBrains Junie CLI. Direct agent launches
 keep their existing ai-memory behavior unless a repository opts into
 [hook-driven workstream attach](#hook-driven-attach-for-direct-claude-launches)
 in `.ai-memory.toml`. There is no global mode toggle and no
@@ -1033,6 +1033,7 @@ change does not add an atomic disk/SQL seal or change lease/retry policy.
 | GitHub Copilot CLI | generated `--session-id` | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` defaults to `~/.copilot`) |
 | Gemini CLI | generated `--session-id` | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` defaults to `$HOME`) |
 | Qwen Code | generated `--session-id` | `--resume <id>` | `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`, where `<base>` is `$QWEN_RUNTIME_DIR`, else the settings' `advanced.runtimeOutputDir`, else `$QWEN_HOME`, else `~/.qwen` |
+| JetBrains Junie CLI | native default creation | `--session-id <id> --resume` | `$JUNIE_HOME/sessions/<id>/events.jsonl` (+ sibling `summary.json` metadata; `JUNIE_HOME` defaults to `~/.junie`) |
 
 OMP's agent directory is `~/.omp/agent` for the default profile and
 `~/.omp/profiles/<name>/agent` for a named profile. `PI_CONFIG_DIR` changes the
@@ -1196,8 +1197,8 @@ Crush `--yolo`, Kimi Code `--yolo`, Command Code `--yolo`, Kiro CLI v2
 `--always-approve` option), Antigravity CLI
 `--dangerously-skip-permissions`, GitHub Copilot CLI `--yolo` (equivalent
 to its `--allow-all` option), Gemini CLI `--yolo` (avoiding duplicates with
-`-y`, `--yolo`, or `--approval-mode`), and Qwen Code `--yolo` (with the same
-exceptions as Gemini). Kiro takes `--trust-all-tools` on both engines,
+`-y`, `--yolo`, or `--approval-mode`), Qwen Code `--yolo` (with the same
+exceptions as Gemini), and JetBrains Junie CLI `--brave`. Kiro takes `--trust-all-tools` on both engines,
 but only as a `chat` option, so ai-memory places it right after `chat`, or
 starts the launch with `chat --trust-all-tools` when it has no subcommand. An
 `--agent-engine` other than v2 or v3 gets a notice and no unverified flag.
@@ -1479,6 +1480,36 @@ launcher accepts `qwen`, `qwen-code`, and `qwencode`. The transcript format is
 not a documented Qwen Code contract: the adapter follows what Qwen Code 0.29.6
 writes and its `ChatRecordingService` source. Qwen Code is not part of the
 no-argument auto-detection set; name it explicitly.
+
+JetBrains Junie CLI creates its own session id (`session-YYMMDD-HHMMSS-xxxx`),
+so a fresh managed launch adds no selector and a returning one adds
+`--session-id <id> --resume`. Explicit selectors (`--session-id`, `--resume`,
+`--fork-session`, or a `junie://sessions/<id>` link as the positional argument)
+always win; with `--fork-session` Junie copies the session into a new one, so
+no id is expected before launch. The `update`, `list-models`, `cache`,
+`teleport-session`, and `continue-session` subcommands pass through, and
+`--task`, `--output-format`, `--input-format`, `--acp`, `--review`, and
+`--demo` block first-use adoption (`--prompt` keeps the interactive UI and is
+adoptable). Options are documented in Junie's
+[CLI reference](https://junie.jetbrains.com/docs/parameters.html). Discovery
+reads `$JUNIE_HOME/sessions/<id>/events.jsonl` read-only and requires the
+sibling `summary.json` to carry the same `sessionId` as the directory name and
+an absolute `projectDir` naming the exact current checkout. Export imports user
+prompts, final results, and completed tool, terminal, MCP, and view-files
+blocks; viewed files and terminal commands are recorded in the hook's
+`file_path` and `command` shapes so `[capture] ignore_paths` judges them as the
+live hook would, and a tool block whose input is prose is marked as having no
+readable arguments, so it fails closed under a policy. Hidden reasoning and the
+environment-variable snapshot are excluded. JetBrains does not document this
+record format; the adapter follows what Junie CLI 26.12.1 writes and skips
+record kinds it does not recognize. Context is delivered by the
+`UserPromptSubmit` hook, because Junie runs `SessionStart` in the background and
+ignores its output, and Junie's `SessionEnd` closes the session. The first
+managed launch wires hooks into `$JUNIE_HOME/config.json` and MCP into
+`$JUNIE_HOME/mcp/mcp.json`. ai-jail 3.9.0 has no Junie preset, so `--jail`
+keeps the flag-only launch. The managed launcher accepts `junie` and
+`junie-cli`. Junie is not part of the no-argument auto-detection set; name it
+explicitly.
 
 Crush needs no ai-memory hook installation for managed mode. The launcher reads
 its one-time context from the server, copies the global Crush JSON the launch
