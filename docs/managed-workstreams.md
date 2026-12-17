@@ -1067,7 +1067,7 @@ imported, because the adapter reads only that directory. A fork (Claude's,
 Grok's or Command Code's `--fork-session`, OpenCode's `--fork`) writes a new
 session, so ai-memory no longer expects the run to continue the session it
 forks from. It links the session the fork reports or writes instead, or the id
-Claude's `--session-id` names.
+Claude's or Grok's `--session-id` names.
 
 When the linked Claude session is a Claude Code background session that is
 still running in the daemon, Claude refuses `--resume <id>` when another flag

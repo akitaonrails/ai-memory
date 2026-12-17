@@ -1241,7 +1241,10 @@ pub fn has_native_session_selector(harness: ManagedHarness, args: &[OsString]) -
 fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<String> {
     match harness {
         // `--fork-session` writes a new session, so the resumed id is not the
-        // one the run produces; only a `--session-id` names the fork.
+        // one the run produces; only a `--session-id` names the fork (Claude
+        // Code changelog: "custom session IDs when forking sessions with
+        // `--session-id` combined with `--resume` or `--continue` and
+        // `--fork-session`").
         // <https://code.claude.com/docs/en/cli-reference>
         ManagedHarness::Claude if has_flag(args, &["--fork-session"]) => {
             flag_value(args, &["--session-id"])
@@ -1273,7 +1276,13 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
         ManagedHarness::CommandCode if has_flag(args, &["--fork-session"]) => None,
         ManagedHarness::CommandCode => flag_value(args, &["--session", "--resume", "-r"]),
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => flag_value(args, &["--resume-id"]),
-        ManagedHarness::Grok if has_flag(args, &["--fork-session"]) => None,
+        // Grok's fork takes its new id from `-s`/`--session-id`, which with
+        // `-r`/`-c` is only accepted together with `--fork-session`.
+        // <https://docs.grok.com/build/cli/reference>,
+        // <https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md>
+        ManagedHarness::Grok if has_flag(args, &["--fork-session"]) => {
+            flag_value(args, &["--session-id", "-s"])
+        }
         ManagedHarness::Grok => flag_value(args, &["--resume", "-r", "--session-id", "-s"]),
         // A bare `--continue` names no conversation in `build_launch_plan`:
         // `run` resolves it against the checkout's conversation store when a
@@ -3712,6 +3721,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.expected_session_id.as_deref(), Some(fork));
+        // Grok names a fork with `-s`/`--session-id` the same way; the parent
+        // given to `-r` is never the expected id.
+        for named in [
+            args(&["-r", parent, "--fork-session", "-s", fork]),
+            args(&["--continue", "--fork-session", "--session-id", fork]),
+        ] {
+            let plan = build_launch_plan(ManagedHarness::Grok, None, named, None).unwrap();
+            assert_eq!(
+                plan.expected_session_id.as_deref(),
+                Some(fork),
+                "Grok named fork"
+            );
+        }
     }
 
     #[test]

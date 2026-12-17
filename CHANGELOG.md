@@ -17,8 +17,8 @@ version in [`docs/changelog/`](docs/changelog/):
   forked from. With Claude's, Grok's or Command Code's `--fork-session`, or
   OpenCode's `--fork`, the run recorded the parent session as its native
   session, although the harness writes the fork under a new id. A fork now
-  leaves the id open for the run to resolve, and Claude's `--session-id`
-  names the fork when given. (#2965)
+  leaves the id open for the run to resolve, and Claude's or Grok's
+  `--session-id` names the fork when given. (#2965)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
