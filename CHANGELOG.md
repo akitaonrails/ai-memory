@@ -48,6 +48,13 @@ version in [`docs/changelog/`](docs/changelog/):
   imported as caption text. The importer README also no longer mentions a
   `--max-file-bytes` flag that does not exist; the document source cap is a
   fixed 32 MiB. (#2982)
+- Matched regional language tags to their catalog. Only `en`, `en-US`,
+  `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
+  `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
+  English, such as `en-AU,pt;q=0.5`, chose Portuguese, while `pt-PT` fell back
+  to English. Any `en-*` tag now selects English and any `pt-*` tag Brazilian
+  Portuguese, for the browser header, `--language` and the locale
+  environment. (#2978)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
