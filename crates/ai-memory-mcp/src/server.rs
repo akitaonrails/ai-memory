@@ -541,7 +541,9 @@ should be proposed from a completed session, or at explicit wrap-up \
   sections of an existing page. Read the page first, then pass its required \
   `page_id` and the returned section hash for every `replace_section`. The \
   whole batch is atomic, preserves frontmatter, and rejects missing or \
-  ambiguous headings; use `memory_write_page` for a full replacement.\n\
+  ambiguous headings; use `memory_write_page` for a full replacement. To \
+  pin or unpin an existing page without rewriting it, pass `pinned`; \
+  `edits` may then be empty.\n\
 - `memory_read_page` — when the user asks to read, open, or show the \
   full content of a specific page. Accepts a `query` (searches FTS5 and \
   returns the top hit's full body) or a `path` (direct lookup). Follow \
