@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Logged reranker concurrency saturation (`RERANK_MAX_IN_FLIGHT`) at `WARN`
+  instead of `DEBUG`, with `in_flight` and `max_in_flight` fields, so operators
+  can observe silent fallback to pre-rerank order under load.
+
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and

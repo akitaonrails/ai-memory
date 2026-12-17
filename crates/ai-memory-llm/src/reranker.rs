@@ -312,9 +312,10 @@ impl RerankStage {
             return hits;
         }
         let Ok(_permit) = self.gate.clone().try_acquire_owned() else {
-            debug!(
+            warn!(
                 reranker = reranker.name(),
                 model = reranker.model(),
+                in_flight = RERANK_MAX_IN_FLIGHT,
                 max_in_flight = RERANK_MAX_IN_FLIGHT,
                 "reranker concurrency limit reached; keeping pre-rerank order"
             );
@@ -731,5 +732,87 @@ mod tests {
         assert!(input["query"].as_str().unwrap().len() <= QUERY_BUDGET_BYTES);
         assert!(input["candidates"][0]["title"].as_str().unwrap().len() <= TITLE_BUDGET_BYTES);
         assert!(input["candidates"][0]["text"].as_str().unwrap().len() <= SNIPPET_BUDGET_BYTES);
+    }
+
+    #[tokio::test]
+    async fn saturated_rerank_stage_logs_warn_with_in_flight_fields() {
+        use std::sync::Mutex;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Metadata, Subscriber, span};
+
+        type CapturedEvent = (Level, String, Vec<(String, String)>);
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<CapturedEvent>>);
+
+        struct FieldCollector(Vec<(String, String)>);
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push((field.name().to_owned(), format!("{value:?}")));
+            }
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut collector = FieldCollector(Vec::new());
+                event.record(&mut collector);
+                let msg = collector
+                    .0
+                    .iter()
+                    .find(|(k, _)| k == "message")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), msg, collector.0));
+            }
+            fn enter(&self, _span: &span::Id) {}
+            fn exit(&self, _span: &span::Id) {}
+        }
+
+        let subscriber = Arc::new(Capture::default());
+        let _guard = tracing::subscriber::set_default(subscriber.clone());
+
+        let reranker = Arc::new(Reverse(std::sync::atomic::AtomicUsize::new(0)));
+        let stage = RerankStage::new(reranker);
+        let _held: Vec<_> = (0..RERANK_MAX_IN_FLIGHT)
+            .map(|_| stage.gate().clone().try_acquire_owned().unwrap())
+            .collect();
+
+        assert_eq!(apply_ids(&stage, &["a", "b", "c"]).await, ["a", "b", "c"]);
+
+        let events = subscriber.0.lock().unwrap();
+        let warn_event = events
+            .iter()
+            .find(|(level, msg, _)| {
+                *level == Level::WARN && msg.contains("reranker concurrency limit reached")
+            })
+            .expect("expected WARN event on reranker saturation");
+        let expected_cap = RERANK_MAX_IN_FLIGHT.to_string();
+        assert!(
+            warn_event
+                .2
+                .iter()
+                .any(|(k, v)| k == "in_flight" && v == &expected_cap),
+            "missing in_flight field in {:?}",
+            warn_event.2
+        );
+        assert!(
+            warn_event
+                .2
+                .iter()
+                .any(|(k, v)| k == "max_in_flight" && v == &expected_cap),
+            "missing max_in_flight field in {:?}",
+            warn_event.2
+        );
     }
 }
