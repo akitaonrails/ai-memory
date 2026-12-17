@@ -5655,6 +5655,7 @@ async fn proxy_user_cannot_read_or_discover_private_profiles_across_web_and_api(
         format!("/workspaces/default/projects/{alice_profile_name}/history/profile/secret.md"),
         format!("/workspaces/default/projects/{alice_profile_name}/recent"),
         format!("/workspaces/default/projects/{alice_profile_name}/briefing"),
+        format!("/workspaces/default/projects/{alice_profile_name}/briefing?settled_first=true"),
         format!("/workspaces/default/projects/{alice_profile_name}/overview"),
         format!("/workspaces/default/projects/{alice_profile_name}/graph"),
         format!("/workspaces/default/projects/{alice_profile_name}/handoffs"),
