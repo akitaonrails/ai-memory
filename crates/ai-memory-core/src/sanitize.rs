@@ -2636,6 +2636,62 @@ mod tests {
     /// stays under the length the secret scanner's private-key rule needs.
     const FAKE_KEY_LINE: &str = "b3BlbnNzaC1rZXktdjEAAAAA";
 
+    /// A string list from the shared vectors. An entry may be an array of
+    /// parts joined at run time, so a registry token shape (GitLab, npm, PyPI)
+    /// never sits in the fixture as one credential-shaped literal.
+    fn shared_vector_strings(vectors: &serde_json::Value, key: &str) -> Vec<String> {
+        vectors[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| match value.as_array() {
+                Some(parts) => parts.iter().map(|part| part.as_str().unwrap()).collect(),
+                None => value.as_str().unwrap().to_string(),
+            })
+            .collect()
+    }
+
+    /// The client scrub is held to every shared vector, so a built-in rule
+    /// with no vector is a rule the client is free to lack: that is how the
+    /// client fell behind the Stripe, Google, Slack, JWT, URL-credential and
+    /// env-assignment rules (#2963). Every rule here must match at least one
+    /// shared input; adding a rule means adding its vector, which then fails
+    /// the client's copy of `shared_sanitizer_vectors_hold` until the client
+    /// redacts it too.
+    #[test]
+    fn every_builtin_rule_has_a_shared_vector() {
+        // Credential paths name where a credential lives, not the credential.
+        // The client also runs its scrub over identities (`reject_sensitive`
+        // on a cwd), so mirroring them would refuse every event of a session
+        // started under `~/.ssh`; the server still redacts them on delivery.
+        const SERVER_ONLY: &[&str] = &["credential_path"];
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sanitizer_vectors.json"
+        ))
+        .unwrap();
+        let mut inputs = shared_vector_strings(&vectors, "credentials");
+        for key in ["credential_fields", "key_blocks"] {
+            for vector in vectors[key].as_array().unwrap() {
+                inputs.push(vector["input"].as_str().unwrap().to_string());
+            }
+        }
+        let mut missing = Vec::new();
+        for (pattern, label) in BUILTIN_PATTERNS {
+            if SERVER_ONLY.contains(label) {
+                continue;
+            }
+            let rule = Regex::new(pattern).unwrap();
+            if !inputs.iter().any(|input| rule.is_match(input)) {
+                missing.push(format!("{label}: {pattern}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "built-in rules with no vector in tests/fixtures/sanitizer_vectors.json:\n{}",
+            missing.join("\n")
+        );
+    }
+
     /// The vectors the client companion's scrub runs too
     /// (`companions/ai-memory-client`), so the two copies cannot drift.
     #[test]
@@ -2644,14 +2700,7 @@ mod tests {
             "../../../tests/fixtures/sanitizer_vectors.json"
         ))
         .unwrap();
-        let strings = |key: &str| -> Vec<String> {
-            vectors[key]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|value| value.as_str().unwrap().to_string())
-                .collect()
-        };
+        let strings = |key: &str| shared_vector_strings(&vectors, key);
         for secret in strings("credentials") {
             let (head, tail) = secret.split_at(secret.len() / 2);
             for invisible in strings("invisibles") {

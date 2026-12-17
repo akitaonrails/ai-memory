@@ -676,6 +676,8 @@ web-health-detail-unreadable = ilegible
 web-health-detail-none-fts5-entity-graph-only = ninguno (solo FTS5 + entidades + grafo)
 
 web-untitled-message = Mensaje sin título
+web-unreadable-project = Un proyecto que no podés leer
+web-unreadable-sender = un proyecto que no podés leer
 web-any-project-agent = Cualquier agente del proyecto
 web-for-session-only = Solo la sesión { $value0 } puede tomarlo
 web-message-expires-at = Vence el { $value0 }

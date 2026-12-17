@@ -1230,7 +1230,8 @@ fn clean_link_target(raw: &str, wikilink: bool) -> Option<String> {
 /// exists, else the page beside `page_path` when that one exists, and
 /// otherwise the project-root page, the reading the renderer and the OKF
 /// bundle index have always used (#603). On a root-level page the readings
-/// coincide. `page_exists` answers for a page of the source page's project;
+/// coincide. A bare target that climbs above the root from there
+/// (`x/../../b.md`) always takes the reading beside the page. `page_exists` answers for a page of the source page's project;
 /// an extensionless target is checked with `.md` appended, as the index
 /// keys it. Returns `None` when the path names nothing or climbs above the
 /// project root. Wikilinks are project-root relative and do not use this.
@@ -1249,6 +1250,13 @@ pub fn resolve_markdown_link_path(
     let from_root = resolve_relative(page_path, target, true);
     if !page_path.as_str().contains('/') {
         return from_root;
+    }
+    // A target that climbs above the root (`x/../../b.md`) has only the
+    // reading beside the page. Taking it whatever exists keeps the stored
+    // link independent of which pages exist, as with the readings below,
+    // which the store re-resolves when a page appears or disappears (#2954).
+    if from_root.is_none() {
+        return resolve_relative(page_path, target, false);
     }
     let exists = |path: &Option<String>| {
         path.as_deref().is_some_and(|path| {
@@ -2501,6 +2509,9 @@ mod tests {
             (&nested, "[x](%2e%2e/z.md)", &[], Some("z.md")),
             (&nested, "[x](../../z.md)", &["z.md"], None),
             (&nested, "[x](%2e%2e/%2e%2e/z.md)", &["z.md"], None),
+            // #2954: only the reading beside the page exists, whatever exists.
+            (&nested, "[x](x/../../z.md)", &[], Some("z.md")),
+            (&nested, "[x](x/../../../z.md)", &["z.md"], None),
             (&nested, "[x](/b.md)", &["concepts/b.md"], Some("b.md")),
             (&nested, "[[b.md|x]]", &["concepts/b.md"], Some("b.md")),
             (&root, "[x](b.md)", &["concepts/b.md"], Some("b.md")),

@@ -351,6 +351,9 @@ impl Wiki {
         let root = data_dir.join("wiki");
         crate::confinement::initialize_root(&root)?;
         let git = GitAdapter::open_or_init(&root)?;
+        // The store re-derives a page's links with this when a page that
+        // one of its bare Markdown links depends on appears or disappears.
+        writer.install_link_extractor(crate::markdown::extract_all_links);
         Ok(Self {
             root,
             writer,
@@ -5761,6 +5764,330 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(links_of("batch/a.md").await, ["batch/c.md", "r.md"]);
+    }
+
+    /// One row of a project's live link graph, keyed by paths so two stores
+    /// compare: source, target scope, stored target, relation, and the latest
+    /// page the row resolves to.
+    type LinkRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    );
+
+    fn link_graph(store: &Store, ws: WorkspaceId, proj: ProjectId) -> Vec<LinkRow> {
+        let conn = rusqlite::Connection::open_with_flags(
+            store.db_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.path, l.to_workspace, l.to_project, l.to_path, l.link_type, t.path \
+                 FROM links l \
+                 JOIN pages s ON s.id = l.from_page_id AND s.is_latest = 1 \
+                 LEFT JOIN pages t ON t.id = l.to_page_id AND t.is_latest = 1 \
+                 WHERE s.workspace_id = ?1 AND s.project_id = ?2 \
+                 ORDER BY 1, 2, 3, 4, 5, 6",
+            )
+            .unwrap();
+        stmt.query_map(rusqlite::params![ws.as_bytes(), proj.as_bytes()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// The link graph a clean reindex of `data_dir`'s wiki tree produces for
+    /// `(ws, proj)`.
+    async fn reindexed_link_graph(
+        data_dir: &Path,
+        ws: WorkspaceId,
+        proj: ProjectId,
+    ) -> Vec<LinkRow> {
+        let fresh = TempDir::new().unwrap();
+        copy_tree(&data_dir.join("wiki"), &fresh.path().join("wiki"));
+        let rebuilt = Store::open(fresh.path()).unwrap();
+        Wiki::new(fresh.path(), rebuilt.writer.clone())
+            .unwrap()
+            .reindex_all()
+            .await
+            .unwrap();
+        link_graph(&rebuilt, ws, proj)
+    }
+
+    async fn assert_matches_reindex(
+        step: &str,
+        tmp: &TempDir,
+        store: &Store,
+        ws: WorkspaceId,
+        proj: ProjectId,
+    ) {
+        assert_eq!(
+            link_graph(store, ws, proj),
+            reindexed_link_graph(tmp.path(), ws, proj).await,
+            "after {step}: the live link graph must equal a clean reindex"
+        );
+    }
+
+    fn targets_of(graph: &[LinkRow], source: &str) -> Vec<String> {
+        graph
+            .iter()
+            .filter(|row| row.0 == source)
+            .map(|row| row.3.clone())
+            .collect()
+    }
+
+    /// #2954: a bare Markdown link's stored target must not depend on the
+    /// order pages were written in. After every write, batch, delete and
+    /// eviction the live `links` table equals what a clean reindex of the
+    /// same tree builds, while explicit (`./`, `/`) and wikilink targets
+    /// stay where they were written.
+    #[tokio::test]
+    async fn bare_markdown_links_match_a_clean_reindex_after_every_page_change() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        let write = |path: &'static str, body: &'static str| {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+        };
+
+        // The linking pages first: every bare target dangles at the root.
+        write(
+            "notes/a.md",
+            "[bare](b.md) [deep](sub/c.md) [up](x/../../b.md)\n",
+        )
+        .await
+        .unwrap();
+        write(
+            "notes/explicit.md",
+            "[here](./b.md) [root](/b.md) [[b.md]] [[notes/b.md]]\n",
+        )
+        .await
+        .unwrap();
+        write("index.md", "[top](b.md)\n").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "sub/c.md"]);
+        assert_matches_reindex("writing the linking pages", &tmp, &store, ws, proj).await;
+
+        // Reporter case 1: the sibling appears after the linking page.
+        write("notes/b.md", "sibling").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "sub/c.md"]
+        );
+        assert_matches_reindex("the sibling appearing", &tmp, &store, ws, proj).await;
+
+        // Reporter case 2: a root page appears after the sibling resolved.
+        write("b.md", "root").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "sub/c.md"]);
+        assert_eq!(
+            targets_of(&graph, "notes/explicit.md"),
+            ["b.md", "notes/b.md"],
+            "explicit and wikilink targets never move"
+        );
+        assert_matches_reindex("the root page appearing", &tmp, &store, ws, proj).await;
+
+        // Reporter case 3: deleting the root uncovers the sibling again.
+        assert!(
+            wiki.delete_page(ws, proj, &PagePath::new("b.md").unwrap(), None, None)
+                .await
+                .unwrap()
+        );
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "sub/c.md"]
+        );
+        assert_eq!(
+            targets_of(&graph, "notes/explicit.md"),
+            ["b.md", "notes/b.md"]
+        );
+        assert_matches_reindex("deleting the root page", &tmp, &store, ws, proj).await;
+
+        // A deeper target: beside first, then the root page takes over.
+        write("notes/sub/c.md", "deep sibling").await.unwrap();
+        assert_matches_reindex("a nested sibling appearing", &tmp, &store, ws, proj).await;
+        write("sub/c.md", "deep root").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "sub/c.md"]
+        );
+        assert_matches_reindex("a nested root page appearing", &tmp, &store, ws, proj).await;
+
+        // Forget-sweep eviction removes a page like a delete does.
+        let root_c = store
+            .reader
+            .latest_page_id_by_ids(ws, proj, "sub/c.md".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            wiki.evict_page_if_latest(ws, proj, &PagePath::new("sub/c.md").unwrap(), root_c, None)
+                .await
+                .unwrap()
+        );
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "notes/sub/c.md"]
+        );
+        assert_matches_reindex("evicting the nested root page", &tmp, &store, ws, proj).await;
+
+        // A batch that brings the root back and rewrites the sibling.
+        wiki.apply_batch(vec![
+            req(ws, proj, "b.md", "root again", serde_json::json!({})),
+            req(ws, proj, "notes/b.md", "sibling v2", serde_json::json!({})),
+        ])
+        .await
+        .unwrap();
+        assert_matches_reindex("a batch recreating the root", &tmp, &store, ws, proj).await;
+
+        // Removing the sibling while the root exists changes nothing visible.
+        assert!(
+            wiki.delete_page(ws, proj, &PagePath::new("notes/b.md").unwrap(), None, None)
+                .await
+                .unwrap()
+        );
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "notes/sub/c.md"]);
+        assert_matches_reindex("deleting the sibling", &tmp, &store, ws, proj).await;
+    }
+
+    /// #2954, cross-project boundary: a page appearing or disappearing in one
+    /// project never re-resolves, or resolves into, another project's bare
+    /// links, even where both projects hold the same paths. The control: the
+    /// same change inside the linking page's own project does move its link.
+    #[tokio::test]
+    async fn bare_markdown_link_re_resolution_stays_inside_the_source_project() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, home) = scoped(&tmp).await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        for (proj, path, body) in [
+            (home, "notes/b.md", "home sibling"),
+            (home, "notes/a.md", "[bare](b.md)"),
+            (other, "notes/a.md", "[bare](b.md)"),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+        let home_link = |store: &Store| link_graph(store, ws, home);
+        let before = home_link(&store);
+        assert_eq!(targets_of(&before, "notes/a.md"), ["notes/b.md"]);
+
+        // A root page in the other project must not win over home's sibling,
+        // and home's sibling must not satisfy the other project's link.
+        wiki.write_page(req(ws, other, "b.md", "other root", serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(home_link(&store), before);
+        let other_graph = link_graph(&store, ws, other);
+        assert_eq!(targets_of(&other_graph, "notes/a.md"), ["b.md"]);
+        assert_eq!(other_graph[0].5.as_deref(), Some("b.md"));
+        assert!(
+            wiki.delete_page(ws, other, &PagePath::new("b.md").unwrap(), None, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(home_link(&store), before);
+        assert_eq!(
+            targets_of(&link_graph(&store, ws, other), "notes/a.md"),
+            ["b.md"],
+            "home's notes/b.md never resolves the other project's link"
+        );
+        assert_matches_reindex("changes in another project", &tmp, &store, ws, home).await;
+        assert_matches_reindex("changes in another project", &tmp, &store, ws, other).await;
+
+        // Control: the same root page in home moves home's link.
+        wiki.write_page(req(ws, home, "b.md", "home root", serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(targets_of(&home_link(&store), "notes/a.md"), ["b.md"]);
+        assert_matches_reindex("a root page in the same project", &tmp, &store, ws, home).await;
+    }
+
+    /// #2954: merging a project resolves the moved pages' bare links against
+    /// the merged project as a whole, not page by page as they move in, so
+    /// the result equals a clean reindex of the merged tree.
+    #[tokio::test]
+    async fn merge_project_bare_links_match_a_clean_reindex() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, target) = scoped(&tmp).await;
+        let source = store
+            .writer
+            .get_or_create_project(ws, "source", None)
+            .await
+            .unwrap();
+        for (proj, path, body) in [
+            (source, "notes/b.md", "source sibling"),
+            (source, "notes/a.md", "[bare](b.md) [other](c.md)"),
+            (source, "notes/c.md", "source c"),
+            (target, "b.md", "target root"),
+            (target, "notes/c.md", "target c"),
+            (target, "notes/t.md", "[bare](c.md)"),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+        let mut files = Vec::new();
+        for summary in store.reader.list_pages("default", "source").await.unwrap() {
+            let path = PagePath::new(summary.path.clone()).unwrap();
+            if aliases_scope_manifest(&path) {
+                continue;
+            }
+            let source_meta = store
+                .reader
+                .page_meta("default", "source", path.as_str())
+                .await
+                .unwrap()
+                .unwrap();
+            let target_page_id = store
+                .reader
+                .page_meta("default", "scratch", path.as_str())
+                .await
+                .unwrap()
+                .map(|meta| meta.id);
+            files.push(
+                wiki.prepare_project_merge_file(
+                    ws,
+                    source,
+                    target,
+                    MergeProjectPage {
+                        path,
+                        source_page_id: source_meta.id,
+                        target_page_id,
+                        merged_page: None,
+                    },
+                    "default/source",
+                )
+                .unwrap(),
+            );
+        }
+        wiki.merge_project(ws, source, target, files, None)
+            .await
+            .unwrap();
+        let graph = link_graph(&store, ws, target);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "notes/c.md"]);
+        assert_matches_reindex("merging a project", &tmp, &store, ws, target).await;
     }
 
     /// OKF v0.3 (§5) reads a bare `YYYY-MM-DD` timestamp as the START of that

@@ -738,7 +738,7 @@ prunable rather than only after it ages in place.
 | `observations_cjk_fts` | Derived unigram/bigram companion for unspaced CJK observation text and its normalized Arabic-script runs; V114 rebuilds the rows of Arabic text stored before #2426 (#2439). It follows the same transactional write, scope, owner-visibility, raw fallback, timeline, and session-vote boundaries as `observations_fts`. |
 | `workstreams`, `managed_runs`, `workstream_native_sessions` | Optional lease state plus per-harness native source and delivery cursors for `ai-memory run`. |
 | `workstream_events`, `workstream_events_fts` | Append-only normalized visible transcript events and full-text search; immutable sanitized source batches also live under `raw/workstreams/`. |
-| `links` | Wikilink / markdown cross-references. `to_page_id` (a global PageId) is nullable for unresolved forward links. `to_workspace` / `to_project` carry a cross-project scope (NULL = the source page's own project). |
+| `links` | Wikilink / markdown cross-references. `to_page_id` (a global PageId) is nullable for unresolved forward links. `to_workspace` / `to_project` carry a cross-project scope (NULL = the source page's own project). A bare Markdown link on a nested page stores the root or the sibling page it resolves to; when a page appears or disappears, the writer re-extracts the links of the same-project pages that depend on it in that transaction (`relink.rs`, #2954). |
 | `handoffs` | Typed cross-agent handoff records (open / accepted / expired). V101 `manual` marks a `memory_handoff_begin` handoff, which may now carry the caller's own session (#2014); a row with `manual = 1` or no `from_session_id` is manual: project-wide for cwd matching, preferred at delivery, and never refreshed or swept as an automatic baton. |
 | `page_embeddings` | Optional vector rows for latest pages, with `(provider, model, dim)` denormalised so hybrid search can ignore stale vectors after an embedding config change and report missing-embedding diagnostics. |
 | `page_feedback` | Append-only `memory_feedback` signals (`helpful` / `not_helpful` / `stale` / `wrong`) keyed by page *version*, with an optional sanitized reason and `salience_after`. Source of truth for the derived `pages.salience`; the lint pass reads unresolved stale/wrong rows joined against `is_latest = 1`, so a rewrite retires the finding. |
@@ -1016,7 +1016,10 @@ server. The server therefore keeps the same auth, scope resolver, and tool handl
 HTTP clients. Its upstream leg runs on an older MCP revision, so the bridge
 restores the `resultType: "complete"` field the 2026-07-28 revision requires on
 the `tools/list` and `tools/call` results it forwards; rmcp drops it again for a
-stdio client on an older revision. It has two modes, chosen by the entry that launches it:
+stdio client on an older revision. When a stdio client cancels a tool list or
+call, the bridge stops waiting and lets rmcp cancel the matching upstream
+request. Cancellation does not undo work the server already performed.
+The bridge has two modes, chosen by the entry that launches it:
 
 - session-aware (Claude Code, `install-mcp --client claude-code
   --session-aware`, and every Claude Code entry on a token-file install; and

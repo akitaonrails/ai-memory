@@ -38,6 +38,7 @@ mod project_authz;
 mod project_coordinates;
 pub mod query_signals;
 mod reader;
+mod relink;
 mod retrieval_tuning;
 mod scope;
 mod session_consolidation;
@@ -47,6 +48,7 @@ mod workstream;
 mod writer;
 
 pub use fts_query::{FtsStopwords, prepare_fts5_query};
+pub use relink::LinkExtractor;
 
 pub use api_credentials::{AuthenticatedApiUser, generate_api_key, preview_for as api_key_preview};
 pub use auto_improve::{
@@ -357,6 +359,9 @@ impl Store {
             );
         }
 
+        // After the startup backfills, so only the writer's own commands
+        // are logged for bare-link re-resolution (#2954).
+        relink::install_presence_log(&conn)?;
         let writer = WriterHandle::spawn(conn);
         let reader = ReaderPool::new(&db_path, READER_POOL_SOFT_CAP)?;
         Ok(Self {

@@ -254,7 +254,11 @@ impl ConsoleView {
                         } else {
                             owner
                         },
-                        href: format!("{}/session?{q}&session={id}", self.root),
+                        href: format!(
+                            "{}/session?{}&session={id}",
+                            self.root,
+                            query(&self.workspace, &self.project, 0)
+                        ),
                         id,
                     }
                 })

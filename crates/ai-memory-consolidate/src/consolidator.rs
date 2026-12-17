@@ -4764,13 +4764,13 @@ fn short_id(s: &str) -> String {
     s.chars().take(8).collect()
 }
 
-/// How many latest-page titles feed duplicate-title avoidance on the
-/// session page. Bounds both the collision guard's key set and the
-/// briefing query; older collisions fall through to the M8 lint.
+/// How many recent-page titles the briefing query asks for to seed the
+/// prompt examples. Only the prompt list is bounded by this (the briefing
+/// itself clamps it to 100); the collision guard reads every latest page.
 const EXISTING_TITLES_QUERY_LIMIT: usize = 200;
 
 /// How many of the queried titles ride in the prompt. The guard checks
-/// the whole queried set; the prompt only needs enough examples to steer
+/// every latest page of the project; the prompt only needs enough examples to steer
 /// the LLM away from the generic-title local optimum.
 const EXISTING_TITLES_PROMPT_LIMIT: usize = 15;
 
@@ -4866,7 +4866,7 @@ fn render_title_uniqueness_section(titles: &[String], max_chars: usize) -> Strin
     format!("{HEADER}{lines}\n")
 }
 
-/// The collision check needs plain titles from the whole query. Only the
+/// The collision check needs plain titles of every latest page. Only the
 /// bounded prompt list needs paths so the model can form local wikilinks.
 #[derive(Default)]
 struct ExistingPageTitles {
@@ -4929,6 +4929,26 @@ async fn session_page_title_context(
                     titles.prompt.push(format!("{title} (path: {path})"));
                 }
                 titles.raw.push(title);
+            }
+            // The briefing only sees the newest 100 pages, so an older page
+            // with the same title would slip past the guard and surface later
+            // as a lint duplicate. Check against every latest page instead;
+            // a failure here degrades to the briefing titles, like before.
+            match reader
+                .latest_titles_and_paths(workspace_id, project_id)
+                .await
+            {
+                Ok(all) => {
+                    titles.raw = all
+                        .into_iter()
+                        .filter(|(_, path)| *path != own_path)
+                        .map(|(title, _)| title)
+                        .collect();
+                }
+                Err(err) => warn!(
+                    error = %err,
+                    "latest-title query failed; collision guard limited to recent pages"
+                ),
             }
             titles
         }

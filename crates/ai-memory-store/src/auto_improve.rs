@@ -1234,6 +1234,7 @@ pub fn reject_proposal(
 pub fn approve_proposal(
     conn: &mut Connection,
     input: &ApproveAutoImproveProposal,
+    relink: crate::relink::Relinker,
 ) -> StoreResult<ApproveAutoImproveProposalResult> {
     if input.page.workspace_id != input.workspace_id || input.page.project_id != input.project_id {
         return Err(StoreError::InvalidState(
@@ -1358,6 +1359,7 @@ pub fn approve_proposal(
         &serde_json::json!({ "applied_page_id": page_id.to_string() }),
         now,
     )?;
+    crate::relink::settle(&tx, relink)?;
     tx.commit()?;
     Ok(ApproveAutoImproveProposalResult::Approved { page_id })
 }

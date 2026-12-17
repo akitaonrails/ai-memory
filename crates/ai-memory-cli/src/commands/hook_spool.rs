@@ -2713,6 +2713,36 @@ fn list_entries(spool: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
 mod tests {
     use super::*;
 
+    /// #2996: one hook call spools a turn's transcript prompts and then its
+    /// `Stop`, and the drain sends files in name order. Entries that share a
+    /// millisecond must still sort in enqueue order (the per-process sequence
+    /// breaks the tie), so the order never depends on the clock ticking.
+    #[test]
+    fn entries_spooled_in_one_millisecond_drain_in_enqueue_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = tmp.path().join("spool");
+        let created_ms = 1_700_000_000_000;
+        // The test build caps the spool at `MAX_SPOOL_FILES` (3) entries.
+        let bodies = ["prompt-1", "prompt-2", "stop"];
+        for body in bodies {
+            let mut entry = entry_for("http://127.0.0.1:1/hook".into(), body.into(), None, false);
+            entry.created_ms = created_ms;
+            enqueue(&spool, &entry).unwrap();
+        }
+        let (mut files, unreadable) = list_entries(&spool).unwrap();
+        assert_eq!(unreadable, 0);
+        files.sort();
+        let drained: Vec<String> = files
+            .iter()
+            .map(|path| {
+                serde_json::from_slice::<SpoolEntry>(&std::fs::read(path).unwrap())
+                    .unwrap()
+                    .body
+            })
+            .collect();
+        assert_eq!(drained, bodies);
+    }
+
     #[test]
     fn stranded_complete_temp_entry_is_adopted_only_after_the_grace_period() {
         let temp = tempfile::tempdir().unwrap();

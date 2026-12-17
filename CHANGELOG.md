@@ -380,6 +380,82 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Made the relay and importer scrub the same credential shapes as the
+  server before writing their local spool, queue and preview files. The
+  shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
+  Slack tokens, JWTs, base64 JSON tokens, URL credentials, env assignments
+  such as `OPENAI_API_KEY=…` or `LITESTREAM_ACCESS_KEY_ID=…`, and auth-named
+  fields such as `db_password`, `clientSecret` or `Authorization: Basic …`.
+  Those stayed on disk in clear until the server scrubbed them on delivery.
+  A test now fails when a server rule has no shared vector for the client to
+  pass. (#2963, #2964)
+- Extended `ai-memory-wikisync sync`'s refusal of lossy imports to a
+  non-string `type` or `title`. A server page with `type: [Decision, ADR]` or
+  `title: 2026` still exported, but an import after a body-only edit replaced
+  the value with the path family's default type or the derived title. Sync
+  now names the key and refuses the write, as it does for non-string `tags`
+  since #2893. (#2970)
+- Stopped `ai-memory-importer omc-wiki` from overwriting existing pages
+  without `--overwrite` on a server started without `--enable-api`. The route
+  checks for existing projects and pages through `/api/v1`, which answers a
+  bare `404` on every path when it is not mounted, and the importer read that
+  as "absent". With `--create-destination` it skipped the conflict check and
+  replaced every page; without it, it refused an existing project. Only the
+  API's own JSON `404` now means "absent"; a bare `404` stops the import with
+  a hint to start the server with `--enable-api`. (#2972)
+- Refused a Windows device name (`aux.md`, `con.md`, `nul.md`, `com1.md`, …)
+  while `ai-memory-importer` plans a destination path. The server refuses such
+  a page path, but planning accepted it, so a dry run reported success and a
+  live OMC import stopped partway with `HTTP 422`, leaving a half-written
+  manifest and pages that a rerun could only replace with `--overwrite`.
+  (#2976)
+- Ended an SRT or WebVTT cue at a separator line that holds only spaces or a
+  tab. `ai-memory-importer document` split cues on empty lines only, so such
+  a line merged two cues and the next cue's number and timing line were
+  imported as caption text. The importer README also no longer mentions a
+  `--max-file-bytes` flag that does not exist; the document source cap is a
+  fixed 32 MiB. (#2982)
+- Matched regional language tags to their catalog. Only `en`, `en-US`,
+  `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
+  `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
+  English, such as `en-AU,pt;q=0.5`, chose Portuguese, while `pt-PT` fell back
+  to English. Any `en-*` tag now selects English and any `pt-*` tag Brazilian
+  Portuguese, for the browser header, `--language` and the locale
+  environment. (#2978)
+- Translated the last fixed web labels that stayed in English on a pt-BR
+  page: a contradicting page's "This page contradicts" / "Contradicted by",
+  a page source's "Observation N", and the mailbox fallbacks for an untitled
+  message and a sender you cannot read. The project page now names an
+  untitled message the way `/inbox` does instead of showing `(no subject)`.
+  (#2980)
+- Opened a session from the management console at its first observation. The
+  session list's "Inspect" link carried the list's own `offset`, so on the
+  second page of sessions (offset 20) the session screen skipped its first 20
+  observations, and a shorter session showed an empty page. (#2974)
+- Made the example eval scorer `score_proposal.sh` run with the BWK awk that
+  ships with macOS. That awk refused to parse the script, so every proposal
+  was rejected as an eval-gate error (`eval_gate_error`). BusyBox awk gives
+  the same output as before. (#2956)
+- Read a tab after `#`, `##` or a list marker in the built-in `structure`
+  eval scorer. It only accepted a space there, so a page written with tabs
+  had no H1, section or steps for `builtin = "structure"` and was rejected,
+  while the example scorers it mirrors passed it. (#2957)
+- Checked a new session page's title against every latest page in the
+  project. The write-time guard only saw the newest 100 pages, so a session
+  page whose title matched an older page kept the duplicate title and
+  `memory_lint` reported it later. (#2960)
+- Stopped `ai-memory run` from expecting a forked session to keep the id it
+  forked from. With Claude's, Grok's or Command Code's `--fork-session`, or
+  OpenCode's `--fork`, the run recorded the parent session as its native
+  session, although the harness writes the fork under a new id. A fork now
+  leaves the id open for the run to resolve, and Claude's or Grok's
+  `--session-id` names the fork when given. (#2965)
+- Retried a transiently refused workstream finish batch once during the hook
+  transcript catch-up. A `429`, `5xx` or post-connect timeout on one of the
+  512-event batches used to stop the import mid-page and truncate a `Stop` or
+  `SessionEnd` catch-up until the next hook; the retry replays the batch (the
+  store skips stored event ids). Connect failures and other 4xx are not
+  retried. (#2890)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
@@ -392,6 +468,9 @@ version in [`docs/changelog/`](docs/changelog/):
   HTML that `/admin/search` returns, so a match appeared as
   `<mark>term</mark>` and quotes, ampersands and angle brackets as `&#39;`,
   `&amp;` and `&lt;`. `--json` still returns the server's HTML. (#2909)
+- Forwarded client cancellations of `tools/list` and `tools/call` through
+  `mcp-bridge`. Abandoned requests could keep all upstream HTTP slots
+  busy and delay later calls until the server replied. (#2990)
 - Stopped namespacing a `scope: "profile"` write under `_slots/` when
   `[slots] per_user` is on. The write went to `profile/_slots/u-<you>/…`
   while the profile read and delete used `profile/_slots/…`, so the delete
@@ -407,6 +486,9 @@ version in [`docs/changelog/`](docs/changelog/):
   a sub-agent (`source.subagent` or `thread_source: "subagent"`) or an internal
   Guardian reviewer or memory consolidation thread is no longer a session of
   its own, so the newest top-level rollout is resumed. (#2951, #2953)
+- Stopped the wiki watcher from scanning every page in a project once
+  per subdirectory when a batch of directory changes arrives together.
+  It now walks each project once per batch. (#2989)
 - Renumbered the duplicated `8n` row in `docs/security-boundaries.md`. The
   messaging inbox cap row reused the id of the per-response usage boundary,
   so the two could not be told apart by id. The usage boundary keeps `8n`,
@@ -697,6 +779,14 @@ version in [`docs/changelog/`](docs/changelog/):
   skipped. The hook makes one bounded attempt with the event's own credential;
   an event that attempt cannot deliver is still skipped with the existing
   warning. (#2952)
+- Made a bare Markdown link on a nested page point at the same page whatever
+  order the pages were written in. The link was resolved once, when its page
+  was written, so a root or sibling page created or deleted later left it on
+  the old target and the live link graph differed from a clean reindex. When a
+  page appears or disappears, the store now re-resolves the bare links in the
+  same project that depend on it, in the same transaction; explicit `./` and
+  `/` links and wikilinks are unaffected. A bare target that climbs above the
+  project root (`x/../../b.md`) now always resolves beside the page. (#2954)
 
 - Wiki pages whose frontmatter continues a quoted value on a line indented
   no further than its key, or behind a tab (`title: "first` then `second"`),

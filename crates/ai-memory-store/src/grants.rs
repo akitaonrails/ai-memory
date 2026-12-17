@@ -1256,7 +1256,8 @@ mod tests {
             params![probe.as_bytes()],
         )
         .unwrap();
-        let swept = crate::ops::sweep_hollow_projects(&mut conn, 1).unwrap();
+        let swept =
+            crate::ops::sweep_hollow_projects(&mut conn, 1, crate::relink::NO_RELINK).unwrap();
         assert!(swept.contains(&"probe".to_owned()), "{swept:?}");
         assert!(all_rows(&f.store, f.alice, probe).is_empty());
     }

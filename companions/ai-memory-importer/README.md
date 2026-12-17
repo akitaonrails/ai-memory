@@ -276,6 +276,10 @@ character references retain their original spelling.
   opens ai-memory SQLite or wiki files directly or deletes pages.
 - The destination workspace/project must already exist unless
   `--create-destination` is passed.
+- The OMC route checks for existing projects and pages through `/api/v1`, so
+  the server must run with `--enable-api` (or `--enable-web`). Without it,
+  every `/api/v1` path answers a bare `404`, and the import stops before
+  writing rather than treating every page as absent.
 - Existing OMC destination pages abort the import unless `--overwrite` is
   passed. The importer also re-checks each page immediately before writing.
   This is best-effort protection: a concurrent writer could still race between
@@ -284,8 +288,9 @@ character references retain their original spelling.
 - The OMC route stops on the first live-write error and updates the manifest
   with completed writes and the failed checkpoint.
 - Path handling fails closed: absolute paths, `..`, unsafe destination paths,
-  and reserved/internal destination prefixes are rejected. Duplicate generated
-  destination paths abort planning.
+  and reserved/internal destination prefixes are rejected, as is a path
+  component the server refuses as a Windows device name (`aux.md`, `CON.md`,
+  `com1.md`, …). Duplicate generated destination paths abort planning.
 - Each OMC page is read with a 2 MiB cap; a larger page aborts planning with an
   error naming the file.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
@@ -391,7 +396,7 @@ The document route adds these boundaries:
 
 - It accepts one explicit regular file on Unix, refuses a final-component
   symlink, opens with `O_NOFOLLOW`, and verifies the opened inode. The source
-  defaults to a 32 MiB cap (configurable via `--max-file-bytes` up to 128 MiB).
+  is capped at 32 MiB.
   Document import currently fails closed on native Windows; use WSL2 until
   equivalent handle identity checks are implemented.
 - Office ZIP containers are preflighted before extraction: at most 4,096

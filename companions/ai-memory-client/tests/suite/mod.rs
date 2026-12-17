@@ -364,12 +364,17 @@ fn shared_sanitizer_vectors_hold() {
         "../../../../tests/fixtures/sanitizer_vectors.json"
     ))
     .unwrap();
+    // An entry may be an array of parts joined at run time, so a registry
+    // token shape never sits in the fixture as one credential-shaped literal.
     let strings = |key: &str| -> Vec<String> {
         vectors[key]
             .as_array()
             .unwrap()
             .iter()
-            .map(|value| value.as_str().unwrap().to_string())
+            .map(|value| match value.as_array() {
+                Some(parts) => parts.iter().map(|part| part.as_str().unwrap()).collect(),
+                None => value.as_str().unwrap().to_string(),
+            })
             .collect()
     };
     for secret in strings("credentials") {
@@ -408,6 +413,35 @@ fn shared_sanitizer_vectors_hold() {
     }
     for text in strings("unchanged") {
         assert_eq!(sanitize_external_text(&text), text);
+    }
+}
+
+/// The auth-word names mirror the server's `auth_header` rule with a flat
+/// character class, and `regex` is backtracking-free: an adversarial hyphen
+/// run still redacts the secret after it and leaves a harmless header alone.
+#[test]
+fn auth_word_names_handle_adversarial_hyphen_runs() {
+    let long_name = format!("X{}", "-a".repeat(4_000));
+    let secret = "F".repeat(40);
+    let matching = format!("{long_name}-auth-token: {secret}");
+    let out = sanitize_external_text(&matching);
+    assert!(out.contains("[REDACTED") && !out.contains(&secret), "{out}");
+    let harmless = format!("{long_name}-harmless: {secret}");
+    assert_eq!(sanitize_external_text(&harmless), harmless);
+}
+
+/// The relay and importer refuse a request URL the scrub would change, so
+/// their `ingest_key=<sha256>` idempotency hash must stay as written while
+/// an uppercase `*_KEY` assignment and a lowercase `*_token` are redacted.
+#[test]
+fn env_style_key_names_spare_the_ingest_key_query_parameter() {
+    let hash = "0123456789abcdef".repeat(4);
+    let url = format!("http://127.0.0.1:49374/hook?event=Stop&agent=codex&ingest_key={hash}");
+    assert!(reject_sensitive(&json!(url)).is_ok());
+    assert_eq!(sanitize_external_text(&url), url);
+    for secret in [format!("INGEST_KEY={hash}"), format!("ingest_token={hash}")] {
+        assert!(reject_sensitive(&json!(secret)).is_err(), "{secret}");
+        assert!(!sanitize_external_text(&secret).contains(&hash), "{secret}");
     }
 }
 

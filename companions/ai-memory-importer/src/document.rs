@@ -1245,6 +1245,14 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
+    // A separator line holding only spaces or a tab still ends a cue; read as
+    // text it merged two cues and leaked the next one's number and timing
+    // line into the transcript.
+    let normalized = normalized
+        .split('\n')
+        .map(|line| if line.trim().is_empty() { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
     for (block_index, block) in normalized.split("\n\n").enumerate() {
         // Blocks can be separated by more than one blank line (WebVTT allows
         // any number: https://www.w3.org/TR/webvtt1/#file-structure), so
@@ -2587,6 +2595,26 @@ mod tests {
         let srt = b"1\n00:00:01,000 --> 00:00:02,000\n12345\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond line\n";
         let text = extract_transcript(srt, false).unwrap();
         assert_eq!(text.trim(), "12345\n\nSecond line");
+    }
+
+    #[test]
+    fn a_whitespace_only_separator_line_still_ends_a_cue() {
+        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n \n2\n00:00:03,000 --> 00:00:04,000\nWorld\n";
+        assert_eq!(
+            extract_transcript(srt, false).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+        let vtt =
+            b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n\t\n2\n00:02.000 --> 00:03.000\nWorld\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+        let crlf = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n  \r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nWorld\r\n";
+        assert_eq!(
+            extract_transcript(crlf, false).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
     }
 
     #[test]

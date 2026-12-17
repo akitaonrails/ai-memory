@@ -1306,6 +1306,14 @@ fn builtin_has_placeholder(body: &str) -> bool {
         .any(|word| word == "TODO" || word == "TBD")
 }
 
+/// The text after a Markdown heading or list marker. CommonMark separates
+/// the marker from its text with a space or a tab, and so do the example
+/// scorers (`[ \t]+`).
+fn after_marker<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    line.strip_prefix(marker)
+        .filter(|rest| rest.starts_with([' ', '\t']))
+}
+
 /// (`score`, reasons) for one body, the same weights as the shipped example
 /// scorers.
 fn builtin_structure_score(path: &str, body: &str) -> (f64, Vec<String>) {
@@ -1315,28 +1323,24 @@ fn builtin_structure_score(path: &str, body: &str) -> (f64, Vec<String>) {
     let mut score: f64 = 0.0;
     let mut reasons = Vec::new();
     let lines: Vec<&str> = body.split('\n').collect();
-    let has_h1 = lines.iter().any(|line| {
-        line.strip_prefix("# ")
-            .is_some_and(|rest| !rest.trim().is_empty())
-    });
-    let has_h2 = lines.iter().any(|line| {
-        line.strip_prefix("## ")
-            .is_some_and(|rest| !rest.trim().is_empty())
-    });
+    let has_h1 = lines
+        .iter()
+        .any(|line| after_marker(line, "#").is_some_and(|rest| !rest.trim().is_empty()));
+    let has_h2 = lines
+        .iter()
+        .any(|line| after_marker(line, "##").is_some_and(|rest| !rest.trim().is_empty()));
     let has_item = lines.iter().any(|line| {
         let trimmed = line.trim_start();
-        let rest = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
+        let rest = after_marker(trimmed, "-")
+            .or_else(|| after_marker(trimmed, "*"))
+            .or_else(|| after_marker(trimmed, "+"))
             .or_else(|| {
                 let digits = trimmed.len()
                     - trimmed
                         .trim_start_matches(|c: char| c.is_ascii_digit())
                         .len();
-                trimmed[digits..]
-                    .strip_prefix(". ")
-                    .or_else(|| trimmed[digits..].strip_prefix(") "))
+                after_marker(&trimmed[digits..], ".")
+                    .or_else(|| after_marker(&trimmed[digits..], ")"))
                     .filter(|_| digits > 0)
             });
         rest.is_some_and(|rest| !rest.trim().is_empty())
@@ -3595,6 +3599,31 @@ mod tests {
             builtin_structure_score("_rules/b.md", "# Regra\r\n").0 < 0.70,
             "the carriage return is not body text"
         );
+    }
+
+    /// CommonMark accepts a tab after `#` and after a list marker, and the
+    /// example scorers match `[ \t]+` there. A page that uses tabs must score
+    /// like its space twin, or the builtin rejects what the scripts pass.
+    #[test]
+    fn builtin_structure_reads_a_tab_after_a_heading_or_list_marker() {
+        let cases = [
+            ("procedures/a.md", "# P\n\n## S\n- passo\n", true),
+            ("procedures/b.md", "# P\n\n## S\n1. passo\n", true),
+            ("procedures/c.md", "# P\n\n## S\n2) passo\n", true),
+            ("procedures/d.md", "# P\n\n## S\n* passo\n", true),
+            ("procedures/e.md", "# P\n\n## S\n+ passo\n", true),
+            ("_rules/a.md", "# Regra\n\nTexto.\n", true),
+            ("procedures/f.md", "# P\n\n## S\n- \n", false),
+            ("_rules/b.md", "# \n\nTexto.\n", false),
+            ("procedures/g.md", "Sem titulo\n\n## S\n- passo\n", false),
+            ("procedures/h.md", "# P\n\n## S\n-passo\n", false),
+        ];
+        for (path, body, passes) in cases {
+            let spaced = builtin_structure_score(path, body);
+            let tabbed = builtin_structure_score(path, &body.replace(' ', "\t"));
+            assert_eq!(tabbed, spaced, "{path}");
+            assert_eq!(tabbed.0 >= 0.70, passes, "{path}: {tabbed:?}");
+        }
     }
 
     /// An unusable scorer name fails the proposal rather than silently

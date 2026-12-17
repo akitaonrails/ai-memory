@@ -35,5 +35,5 @@ for (const step of scenario.steps) {
     assert.deepEqual(hook.body._ai_memory_usage ?? null, step.expected);
   }
 }
-// MCP bootstrap/flush timers need not keep Node alive once stdout is flushed.
-process.stdout.write(JSON.stringify(hooks) + "\n", (error) => process.exit(error ? 1 : 0));
+// Let Node exit on its own: process.exit() right after a fetch aborts Node 24 on Windows.
+process.stdout.write(JSON.stringify(hooks) + "\n");
