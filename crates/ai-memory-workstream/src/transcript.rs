@@ -6550,8 +6550,25 @@ fn junie_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     Ok(Some((id.to_string(), cwd)))
 }
 
+/// Metadata for a Junie tool call whose recorded input is free text. Only a
+/// JSON object reads as the call's arguments; anything else is marked
+/// unavailable, so `[capture] ignore_paths` fails closed on it instead of
+/// judging prose as arguments.
+fn junie_call_metadata(tool: &str, input: &str, step_id: Option<&str>) -> Value {
+    let structured = serde_json::from_str::<Value>(input).is_ok_and(|value| value.is_object());
+    let metadata = if structured {
+        json!({"tool": tool})
+    } else {
+        json!({"tool": tool, "arguments_unavailable": true})
+    };
+    with_tool_use_id(metadata, step_id)
+}
+
 /// Junie CLI JSONL session events (`<JUNIE_HOME>/sessions/<id>/events.jsonl`,
-/// verified on Junie CLI 26.12.1). Imports visible user prompts, final
+/// verified on Junie CLI 26.12.1). JetBrains documents the session store only
+/// as saved sessions under Junie Home
+/// (<https://junie.jetbrains.com/docs/junie-cli-cache.html>), not this record
+/// format, so the adapter follows what that version writes. Imports visible user prompts, final
 /// assistant results, and completed tool calls/results while excluding hidden
 /// reasoning (`AgentThoughtBlockUpdatedEvent`), environment variables
 /// (`EnvironmentVariablesUpdatedEvent`), and internal billing/status records.
@@ -6643,6 +6660,7 @@ fn parse_junie(
                     } else {
                         format!("{tool}: {text}")
                     };
+                    let metadata = junie_call_metadata(tool, text, step_id);
                     push_event(
                         events,
                         AgentKind::Junie,
@@ -6653,7 +6671,7 @@ fn parse_junie(
                         Some("assistant"),
                         &call_body,
                         occurred_at.clone(),
-                        with_tool_use_id(json!({"tool": tool}), step_id),
+                        metadata,
                     );
                     if let Some(details) = agent_event
                         .get("details")
@@ -6690,7 +6708,7 @@ fn parse_junie(
                             0,
                             WorkstreamEventKind::ToolCall,
                             Some("assistant"),
-                            &format!("Bash: {command}"),
+                            &format!("Bash: {}", json!({"command": command})),
                             occurred_at,
                             with_tool_use_id(json!({"tool": "Bash"}), step_id),
                         );
@@ -6713,6 +6731,7 @@ fn parse_junie(
                     } else {
                         format!("{tool}: {input}")
                     };
+                    let metadata = junie_call_metadata(tool, input, step_id);
                     push_event(
                         events,
                         AgentKind::Junie,
@@ -6723,7 +6742,7 @@ fn parse_junie(
                         Some("assistant"),
                         &call_body,
                         occurred_at.clone(),
-                        with_tool_use_id(json!({"tool": tool}), step_id),
+                        metadata,
                     );
                     if let Some(details) = agent_event
                         .get("details")
@@ -6747,22 +6766,42 @@ fn parse_junie(
                 "ViewFilesBlockUpdatedEvent"
                     if agent_event.get("status").and_then(Value::as_str) == Some("COMPLETED") =>
                 {
+                    // One `Read` call per viewed file, in the hook's `file_path`
+                    // shape, so `[capture] ignore_paths` judges each file as
+                    // the live hook would. An entry whose path cannot be read
+                    // is recorded without arguments and fails closed.
                     let files = agent_event
                         .get("files")
-                        .map(compact_json)
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
                         .unwrap_or_default();
-                    if !files.is_empty() && files != "[]" {
+                    for (block, file) in files.iter().enumerate() {
+                        let path = file.as_str().or_else(|| {
+                            ["path", "filePath", "file_path"]
+                                .iter()
+                                .find_map(|key| file.get(key).and_then(Value::as_str))
+                        });
+                        let (body, metadata) = match path.filter(|path| !path.trim().is_empty()) {
+                            Some(path) => (
+                                format!("Read: {}", json!({"file_path": path})),
+                                json!({"tool": "Read"}),
+                            ),
+                            None => (
+                                "Read: [arguments unavailable]".to_owned(),
+                                json!({"tool": "Read", "arguments_unavailable": true}),
+                            ),
+                        };
                         push_event(
                             events,
                             AgentKind::Junie,
                             session,
                             record_id,
-                            0,
+                            block,
                             WorkstreamEventKind::ToolCall,
                             Some("assistant"),
-                            &format!("Read: {files}"),
-                            occurred_at,
-                            with_tool_use_id(json!({"tool": "Read"}), step_id),
+                            &body,
+                            occurred_at.clone(),
+                            metadata,
                         );
                     }
                 }
@@ -15643,7 +15682,10 @@ mod tests {
         assert_eq!(exported.events[0].role.as_deref(), Some("user"));
         assert_eq!(exported.events[0].content, "check the build");
         assert_eq!(exported.events[1].kind, WorkstreamEventKind::ToolCall);
-        assert_eq!(exported.events[1].content, "Bash: cargo test");
+        assert_eq!(
+            exported.events[1].content,
+            r#"Bash: {"command":"cargo test"}"#
+        );
         assert_eq!(exported.events[2].role.as_deref(), Some("assistant"));
         assert_eq!(exported.events[2].content, "All tests pass.");
         assert!(
