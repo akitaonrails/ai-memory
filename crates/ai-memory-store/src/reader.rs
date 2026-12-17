@@ -14322,6 +14322,40 @@ impl ReaderPool {
         .await
     }
 
+    /// Return `(title, path)` for every latest unexpired page in this scope,
+    /// unbounded. The session-page title collision guard needs the whole set:
+    /// the briefing's recent-pages slice is capped at 100 rows by
+    /// `updated_at`, so an older page that carries the same title would never
+    /// be seen there. Pages are shared across operators (never filtered by
+    /// owner), matching what the briefing and the duplicate-title lint see.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_titles_and_paths(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<(String, String)>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT title, path FROM pages \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{ttl} \
+                 ORDER BY updated_at DESC",
+                ttl = not_expired("pages", "?3"),
+            ))?;
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes(), now_us()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            let mut found = Vec::new();
+            for r in rows {
+                found.push(r?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     /// Return `(title, path)` for every latest unexpired page in this scope
     /// whose title equals one of `titles`, ignoring ASCII case, in a single
     /// query. Consolidation and auto-improve use it to repoint a generated
