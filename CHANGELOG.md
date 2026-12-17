@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `release-android` workflow cross-compiles the CLI with the NDK on version
   tags, attaches `ai-memory-android-aarch64.tar.gz` and its sha256 to the
   GitHub release, and uploads the same files as a workflow artifact on manual
-  dispatch. (#1)
+  dispatch. (#3009)
 
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;
