@@ -1370,7 +1370,12 @@ const MAX_ANTIGRAVITY_TRANSCRIPT_CURSORS: usize = 256;
 const MAX_ANTIGRAVITY_TRANSCRIPT_CURSOR_BYTES: u64 = 16 * 1024;
 /// Filesystem work for transcript recovery must not hold up the harness. A
 /// timeout leaves the cursor untouched, so the next hook retries the read.
+#[cfg(not(test))]
 const ANTIGRAVITY_TRANSCRIPT_READ_BUDGET: Duration = Duration::from_millis(100);
+// A late transcript worker defers prompts to the next hook. Give ordering
+// tests room for CI scheduling. The deadline test passes its own short budget.
+#[cfg(test)]
+const ANTIGRAVITY_TRANSCRIPT_READ_BUDGET: Duration = Duration::from_secs(5);
 
 /// `<data_dir>/hook-state/antigravity-transcripts/<conversationId>.json`.
 fn antigravity_transcript_cursor_path(data_dir: &Path, conversation: &str) -> PathBuf {
