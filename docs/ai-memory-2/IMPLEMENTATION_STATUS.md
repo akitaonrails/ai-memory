@@ -1,0 +1,30 @@
+# AI-Memory 2.0 implementation status
+
+This branch delivers a Phase 0 evaluation baseline and one Phase 1 API slice.
+It is not a replacement memory service or a migration release.
+
+| Phase | Status |
+| --- | --- |
+| 0 – Capability discovery and baseline | Repository [capability matrix](CAPABILITY_MATRIX.md), repeatable scoped retrieval evaluator, eight Python tests and a real-server synthetic run are complete. Target-hardware and larger held-out measurements are pending. |
+| 1 – Wiki rules, indexes and context routing | Partial. The authenticated project briefing endpoint supports opt-in `settled_first=true` using the existing evidence-ranked store query; omitted and false preserve the default shape. Task-specific context budgets, index conventions, and the rules/authority contract are not implemented by this branch. |
+| 2 – Retrieval and caching | Not implemented. The evaluation tool now separates positive recall from controlled lexical negatives; no new ranker, cache, or token-optimization mechanism was added. |
+| 3 – Coordination and recovery | No extension. Existing handoffs and workstream mechanisms remain unchanged. |
+| 4 – Server/desktop synchronization | No extension. No standalone sync service, rollout, or production data replay. |
+| 5 – Consolidation and reflection | No extension. Existing rule/model pathways remain unchanged. No replacement or change to external reflection or routing systems. |
+| 6 – Reliability and resource tuning | Synthetic smoke only. Production load, recovery, and target-host resource budgets are not established. |
+| 7 – Controlled integration and migration | Not started. No production deployment, credentials, config, data, schema, migrations, or release automation were changed. |
+
+## Next executable step
+
+On an isolated staging installation, freeze a larger authorized fixture and
+collect comparable lexical runs before changing the ranker. For the rest of
+Phase 1, reuse the existing briefing-budget mechanisms rather than building a
+second context service; validate deterministic priority, complete-reference
+behavior under tight budgets, private scope, and retrieved content's advisory
+status before enabling new defaults. See [benchmark gates](BENCHMARKS.md).
+
+## Rollback
+
+Do not invoke the independent evaluator, and omit `settled_first` to retain
+the existing API response. The feature commits can be reverted without a data
+migration. Do not touch production memory to roll back this branch.
