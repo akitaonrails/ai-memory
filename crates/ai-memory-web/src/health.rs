@@ -310,6 +310,9 @@ pub fn localized_checks(
         );
     }
     if let Some(embedder) = &s.embedder {
+        // Latest pages only: `embed --force` never reaches a superseded
+        // version, so counting its vector made a warning the fix could not
+        // clear (#3019).
         let stale: u64 = s
             .derived
             .embedding_triples
@@ -319,7 +322,7 @@ pub fn localized_checks(
                     || t.model != embedder.model
                     || t.dim != embedder.dim
             })
-            .map(|t| t.count)
+            .map(|t| t.latest_count)
             .sum();
         if stale > 0 {
             push(
@@ -567,6 +570,7 @@ mod tests {
             model: model.into(),
             dim,
             count,
+            latest_count: count,
         }
     }
 
@@ -582,6 +586,24 @@ mod tests {
         assert_eq!(check.id, "stale_vectors");
         assert!(check.detail.starts_with("5 stored"), "{}", check.detail);
         assert_eq!(check.fix.as_deref(), Some(fix_lines::EMBED_FORCE));
+    }
+
+    /// `embed --force` re-embeds latest pages only, so vectors left on
+    /// superseded versions are history it can never clear (#3019).
+    #[test]
+    fn vectors_on_superseded_versions_are_not_stale() {
+        let mut snapshot = healthy();
+        let mut history = triple("local", "all-MiniLM-L6-v2", 384, 667);
+        history.latest_count = 0;
+        let mut mixed = triple("synthetic", "bag-of-words-v1", 8, 5);
+        mixed.latest_count = 2;
+        snapshot.derived.embedding_triples = vec![history, mixed];
+        let check = only(&snapshot);
+        assert_eq!(check.id, "stale_vectors");
+        assert!(check.detail.starts_with("2 stored"), "{}", check.detail);
+
+        snapshot.derived.embedding_triples.truncate(1);
+        assert!(checks(&snapshot).is_empty());
     }
 
     #[test]
