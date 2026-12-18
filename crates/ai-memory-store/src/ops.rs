@@ -22987,6 +22987,61 @@ pub(crate) mod tests {
         }
     }
 
+    /// `_global` is resolved by `(default, _global)` and read-open regardless
+    /// of `access_mode`: renaming it away strands global preferences, and
+    /// renaming another project onto `_global` would expose a restricted
+    /// project and hijack the reserved scope (#3017).
+    #[test]
+    fn rename_project_refuses_global_scope_both_ways() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let (restricted, _) = get_or_create_project_as(
+            &mut conn,
+            &ws,
+            "secret-team",
+            None,
+            None,
+            crate::AccessMode::Restricted,
+        )
+        .unwrap();
+        let global = get_or_create_project(
+            &mut conn,
+            &ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+
+        for target in [ai_memory_core::GLOBAL_SCOPE_PROJECT, " _global "] {
+            for candidate in [proj, restricted] {
+                let err = rename_project(&mut conn, &ws, &candidate, target, None)
+                    .expect_err("renaming onto _global must be refused");
+                assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+            }
+        }
+
+        for target in ["old-global", ai_memory_core::GLOBAL_SCOPE_PROJECT] {
+            let err = rename_project(&mut conn, &ws, &global, target, None)
+                .expect_err("renaming _global must be refused");
+            assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+        }
+
+        let name_of = |conn: &Connection, id: &ProjectId| -> String {
+            conn.query_row(
+                "SELECT name FROM projects WHERE id = ?1",
+                params![id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(name_of(&conn, &restricted), "secret-team");
+        assert_eq!(name_of(&conn, &global), ai_memory_core::GLOBAL_SCOPE_PROJECT);
+        assert_eq!(audit_row_for(&conn, "rename_project").0, 0);
+
+        // Control: an ordinary project in the same workspace still renames.
+        rename_project(&mut conn, &ws, &proj, "renamed-scratch", None).unwrap();
+        assert_eq!(name_of(&conn, &proj), "renamed-scratch");
+    }
+
     /// A profile project is found by name and a private one's owner is in its
     /// name: renaming a project onto a profile name, or a profile away, is
     /// refused, and the refused rename changes nothing.
