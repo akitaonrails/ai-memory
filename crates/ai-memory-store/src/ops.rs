@@ -23003,13 +23003,9 @@ pub(crate) mod tests {
             crate::AccessMode::Restricted,
         )
         .unwrap();
-        let global = get_or_create_project(
-            &mut conn,
-            &ws,
-            ai_memory_core::GLOBAL_SCOPE_PROJECT,
-            None,
-        )
-        .unwrap();
+        let global =
+            get_or_create_project(&mut conn, &ws, ai_memory_core::GLOBAL_SCOPE_PROJECT, None)
+                .unwrap();
 
         for target in [ai_memory_core::GLOBAL_SCOPE_PROJECT, " _global "] {
             for candidate in [proj, restricted] {
@@ -23034,7 +23030,10 @@ pub(crate) mod tests {
             .unwrap()
         };
         assert_eq!(name_of(&conn, &restricted), "secret-team");
-        assert_eq!(name_of(&conn, &global), ai_memory_core::GLOBAL_SCOPE_PROJECT);
+        assert_eq!(
+            name_of(&conn, &global),
+            ai_memory_core::GLOBAL_SCOPE_PROJECT
+        );
         assert_eq!(audit_row_for(&conn, "rename_project").0, 0);
 
         // Control: an ordinary project in the same workspace still renames.
