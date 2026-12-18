@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Redacted quoted `auth_header` and bare `token` values containing
+  non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
+  quote instead of skipping them or truncating at the symbol and leaving the
+  tail in clear. Brackets and braces remain excluded so template placeholders
+  (`${VAR}`, `{{VAR}}`) and lone Tier-2 redaction markers keep their form.
+  (#3015)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
