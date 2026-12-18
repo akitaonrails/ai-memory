@@ -3215,6 +3215,122 @@ mod tests {
         }
     }
 
+    /// Quoted credentials containing symbols such as `@`, `#`, `$`, `!` and `;`
+    /// were skipped when a symbol fell inside the first 8 characters (or 32
+    /// for bare `token`), and truncated at the symbol with the tail left in
+    /// clear when it fell later.
+    #[test]
+    fn scrubs_quoted_auth_and_token_values_with_symbols() {
+        // Low-entropy fake fixtures so gitleaks sees no credential-shaped literal.
+        let check = |input: &str, leaked: &[&str], expected: &str| {
+            let out = s().scrub(input);
+            assert_eq!(out, expected, "{input} -> {out}");
+            for part in leaked {
+                assert!(!out.contains(part), "{part} leaked: {input} -> {out}");
+            }
+            if input.starts_with(r#"{"stdout":"#) {
+                assert!(
+                    serde_json::from_str::<serde::de::IgnoredAny>(&out).is_ok(),
+                    "invalid JSON: {out}"
+                );
+            }
+        };
+
+        check(
+            r#"{"password":"p@ssw0rd!","host":"db"}"#,
+            &["p@ssw0rd!"],
+            r#"{"[REDACTED:auth_header]","host":"db"}"#,
+        );
+        check(
+            "{'user': 'admin', 'password': 'k#9Lm$2q', 'port': 5432}",
+            &["k#9Lm$2q"],
+            "{'user': 'admin', '[REDACTED:auth_header]', 'port': 5432}",
+        );
+        check(
+            r#"{"password":"11112222!rest","host":"db"}"#,
+            &["11112222", "!rest"],
+            r#"{"[REDACTED:auth_header]","host":"db"}"#,
+        );
+        check(
+            r#"{"clientSecret":"k#9Lm$2q","tenant":"common"}"#,
+            &["k#9Lm$2q"],
+            r#"{"[REDACTED:auth_header]","tenant":"common"}"#,
+        );
+        check(
+            r#"{"password" => "p@ssw0rd!", "host" => "db"}"#,
+            &["p@ssw0rd!"],
+            r#"{"[REDACTED:auth_header]", "host" => "db"}"#,
+        );
+        check(
+            r#"{"Authorization":"Basic p@ssw0rd!","ok":true}"#,
+            &["p@ssw0rd!"],
+            r#"{"[REDACTED:auth_header]","ok":true}"#,
+        );
+        check(
+            r#"{"stdout":"{\"password\":\"11112222!rest\",\"host\":\"db\"}\n","stderr":""}"#,
+            &["11112222", "!rest"],
+            r#"{"stdout":"{\"[REDACTED:auth_header]\",\"host\":\"db\"}\n","stderr":""}"#,
+        );
+        check(
+            r#"{"token":"00001111!22223333000011112222333","ok":true}"#,
+            &["00001111!22223333000011112222333"],
+            r#"{"[REDACTED:auth_header]","ok":true}"#,
+        );
+        check(
+            "{'token': '00001111!22223333000011112222333', 'ok': true}",
+            &["00001111!22223333000011112222333"],
+            "{'[REDACTED:auth_header]', 'ok': true}",
+        );
+        check(
+            r#"{"token":"00001111222233330000111122223333!rest","ok":true}"#,
+            &["0000111122223333", "!rest"],
+            r#"{"[REDACTED:auth_header]","ok":true}"#,
+        );
+        let head = "tid=aaa";
+        let mid = "proxy-ep=https://a.test";
+        let tail = "exp=1:aaa";
+        check(
+            &format!(r#"let token = "{head};{mid};{tail}";"#),
+            &[head, tail],
+            r#"let [REDACTED:auth_header]";"#,
+        );
+        check(
+            r#"{"apiKey":"prefix!sk-leak-0123456789abcdef0123"}"#,
+            &["prefix!", "0123456789"],
+            r#"{"[REDACTED:auth_header]"}"#,
+        );
+        check(
+            r#"{"apiKey":"sk-leak-0123456789abcdef0123!tail"}"#,
+            &["0123456789", "!tail"],
+            r#"{"[REDACTED:auth_header]"}"#,
+        );
+        check(
+            "{'apiKey': 'sk-leak-0123456789abcdef0123!tail'}",
+            &["0123456789", "!tail"],
+            "{'[REDACTED:auth_header]'}",
+        );
+    }
+
+    /// Brackets, braces, whitespace and short strings keep template
+    /// placeholders, lone Tier-2 markers and prose untouched even with symbols.
+    #[test]
+    fn quoted_values_with_symbols_preserve_placeholders_and_prose() {
+        for keep in [
+            r#"{"clientSecret": "${CLIENT_SECRET}"}"#,
+            r#"{"password": "{{DB_PASSWORD}}"}"#,
+            r#"{"password": "[redacted]"}"#,
+            r#"{"apiKey": "[REDACTED:api_key]"}"#,
+            r#"{"token": "[REDACTED:gitlab_token]"}"#,
+            r#"{"password": "Use 8 or more characters"}"#,
+            r#"{"password": "a!b@c#d"}"#,
+            r#"{"token": "short!12"}"#,
+            "credentials: (optional)",
+            "Authorization: <token>",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
     /// Page bodies and observations are replayed to a terminal by
     /// `ai-memory read-page` / `search`, and a NUL makes the markdown file
     /// binary, so `grep` skips it and git stops diffing it.
