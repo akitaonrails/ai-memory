@@ -11,7 +11,7 @@ on a homelab box where mistakes are harder to undo.
 | `purge-project --confirm` | ✅ yes | the one project's data, **plus** any observation stamped into a different project by one of this project's sessions (cascades regardless of the observation's own `project_id`), and it nulls (does not delete) the session reference on any handoff in a different project that this project's sessions authored or accepted | no | Deletes the UUID-namespaced wiki root and raw workstream segments. Refuses with `409` while a managed workstream under the project holds a live run lease; `--force` overrides. Logical delete by default; `--compact` additionally rebuilds the FTS indexes and `VACUUM`s (see below). Without `--confirm` it previews the same counts, including the cross-project ones, before refusing (see below). |
 | `purge-session --session-id --confirm` | ✅ yes | the one session's data, **plus** any observation stamped into a different project by this session (cascades regardless of the observation's own `project_id`), and it nulls (does not delete) the session reference on any handoff in a different project that this session authored or accepted | no | Deletes one session by UUID: its row, its observations, the handoffs it **authored**, its `sessions/<id>.md` page and every superseded version, their embeddings, and its auto-improve runs. Strictly scoped: a session that does not belong to the named workspace/project is a `404` and nothing is deleted. Handoffs the session only *accepted* are kept: that text belongs to the session that wrote it. Logical delete by default; `--compact` additionally rebuilds the FTS indexes and `VACUUM`s (see below). Without `--confirm` it previews the same counts, including the cross-project ones, before refusing (see below). |
 | `handoffs --expire-all --confirm` | ✅ yes | no (state change only) | no (but nothing is destroyed) | Marks every **open** handoff in the scope `expired` so it stops being offered to an agent. Rows, summaries and provenance are kept and stay visible in the audit log. Unlike the automatic sweep it does **not** spare manual handoffs or ones from another directory. A leftover backlog is made of exactly those, so honouring the exemptions would clear nothing. `--older-than-days N` keeps recent batons. Owner-scoped: never touches another user's baton. |
-| `rename-project --from --to` | ✅ yes | no | yes (rename back) | Updates `projects.name` and re-resolves links naming the old or new project coordinate. The on-disk dir is keyed by `project_id` (UUID), so the rename never moves a file. |
+| `rename-project --from --to` | ✅ yes | no | yes (rename back) | Updates `projects.name` and re-resolves links naming the old or new project coordinate. The on-disk dir is keyed by `project_id` (UUID), so the rename never moves a file. Refuses reserved scopes (`_global`, `_profile`, `_profile.<user id>`) in both directions. |
 | `repair-split --project-id --from-project-id` | ✅ yes | no | partly (rename back; the identity stays moved) | Moves an empty project's repository identity onto the project holding the checkout's sessions and archives the empty one (#1993). Refuses when the empty one has sessions, pages or a live run. |
 | `/admin/rename-workspace` | ✅ yes | no | yes (rename back) | Updates `workspaces.name` and re-resolves links naming the old or new workspace name; refreshes `_meta.md` scope manifests and checkpoints the wiki tree. Refuses the `default` workspace. |
 | `/admin/delete-workspace` | ✅ yes | the workspace and every child project, **plus** any observation stamped into a different workspace by one of this workspace's sessions (cascades regardless of the observation's own `workspace_id`), and it nulls (does not delete) the session reference on any handoff in a different workspace that this workspace's sessions authored or accepted | no | Runs `purge_workspace` admission first, deletes SQLite rows in one cascade, removes the UUID-keyed workspace directory and managed-workstream raw segments, reports filesystem partial failures, and dispatches mirror notification after durable work. Logical delete by default; `"compact": true` additionally rebuilds the FTS indexes and `VACUUM`s (see below). `"dry_run": true` previews the same counts, including the cross-workspace ones, without deleting anything (see below). |
@@ -412,8 +412,9 @@ What happens:
 
 1. Look up `(workspace_id, project_id)` by current name. 404 on
    miss.
-2. Validate the new name: non-empty, no `/`, no leading/trailing
-   whitespace. 422 on bad input.
+2. Validate both `from` and `to`: non-empty, no `/`, no leading/trailing
+   whitespace, and neither may be a reserved scope (`_global`, `_profile`,
+   `_profile.<user id>`). 422 on bad input.
 3. `UPDATE projects SET name = ? WHERE id = ?`. UNIQUE-violation on
    the `(workspace_id, name)` index → 422 with "name taken".
    In the same transaction, re-resolve links that name the old or new project
@@ -435,10 +436,17 @@ link. A direct `/admin/rename-project` request cannot update other machines'
 client registries; the next successful managed `run` from a checkout refreshes
 its link.
 
+Reserved scopes (`_global`, `_profile`, `_profile.<user id>`) cannot be
+renamed away or used as a destination (`422`): lookups find them strictly
+by name, and `default/_global` is read-open by construction even when a
+project row carries `access_mode = 'restricted'`, so renaming another
+project onto `_global` would strand global preferences or expose restricted
+pages (#3017).
+
 Failure modes:
 
 - **`to` name already exists in this workspace** → 422.
-- **`to` invalid (empty, slash, whitespace)** → 422.
+- **`from` or `to` invalid (empty, slash, whitespace, or a reserved `_global` / `_profile*` scope)** → 422.
 - **Source `from` not found** → 404.
 - **Manifest refresh/checkpoint failed after commit** → 200 with
   `manifest_warning`; the SQL rename remains committed and startup manifest
