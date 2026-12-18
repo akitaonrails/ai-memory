@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused renaming the reserved `_global` preferences scope away or renaming
+  another project onto `_global` in `rename-project` /
+  `POST /admin/rename-project` (`422`), matching the existing `_profile` /
+  `_profile.<user id>` guard and preventing global preference stranding or
+  exposing a `restricted` project through the read-open `default/_global` rule.
+  (#3017)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
