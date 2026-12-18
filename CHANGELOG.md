@@ -21,7 +21,7 @@ version in [`docs/changelog/`](docs/changelog/):
   current project or repository, a placeholder value such as
   `project: "<current repo name>"` and a rule against hardcoding a value
   still converge. Entries an earlier version
-  wrote stay until `ai-memory profile forget <path>`. (#3010)
+  wrote stay until `ai-memory profile forget <path>`. (#3010, #3021)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
