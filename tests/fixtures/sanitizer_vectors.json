@@ -52,7 +52,14 @@
     {"input": "curl -H 'Authorization: Basic FAKEfake0123456789abcdef==' https://example.test", "secret": "FAKEfake0123456789abcdef", "kept": ["curl -H '", "https://example.test"]},
     {"input": "Ocp-Apim-Subscription-Key: FAKEfake0123456789abcdef", "secret": "FAKEfake0123456789abcdef"},
     {"input": "{\"clientSecret\": \"FAKEfake0123456789abcdef\", \"tenant\": \"common\"}", "secret": "FAKEfake0123456789abcdef", "kept": ["\"tenant\": \"common\""]},
-    {"input": "{\"SecretAccessKey\":\"FAKEfake0123456789abcdef\",\"SessionToken\":\"FAKEfake0123456789abcdef\"}", "secret": "FAKEfake0123456789abcdef"}
+    {"input": "{\"SecretAccessKey\":\"FAKEfake0123456789abcdef\",\"SessionToken\":\"FAKEfake0123456789abcdef\"}", "secret": "FAKEfake0123456789abcdef"},
+    {"input": "{\"password\":\"p@ssw0rd!\",\"host\":\"db\"}", "secret": "p@ssw0rd!", "kept": ["\"host\":\"db\""]},
+    {"input": "{'user': 'admin', 'password': 'k#9Lm$2q', 'port': 5432}", "secret": "k#9Lm$2q", "kept": ["'user': 'admin'", "'port': 5432"]},
+    {"input": "{\"password\":\"11112222!rest\",\"host\":\"db\"}", "secret": "!rest", "kept": ["\"host\":\"db\""]},
+    {"input": "{\"token\":\"00001111!22223333000011112222333\",\"ok\":true}", "secret": "00001111!22223333000011112222333", "kept": ["\"ok\":true"]},
+    {"input": "{'token': '00001111!22223333000011112222333', 'ok': true}", "secret": "00001111!22223333000011112222333", "kept": ["'ok': true"]},
+    {"input": "{\"token\":\"00001111222233330000111122223333!rest\",\"ok\":true}", "secret": "!rest", "kept": ["\"ok\":true"]},
+    {"input": "token: 00001111222233330000111122223333 done", "secret": "00001111222233330000111122223333", "kept": [" done"]}
   ],
   "invisibles": [
     "\u200b",
