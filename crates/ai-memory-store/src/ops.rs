@@ -7940,6 +7940,20 @@ fn validate_project_rename<'a>(current_name: &str, new_name: &'a str) -> StoreRe
             "project name must not contain '/' (it appears in URL paths)".into(),
         ));
     }
+    // `_global` is resolved by `(default, _global)` and bypasses
+    // `access_mode = 'restricted'` by construction: renaming it away strands
+    // global preferences, while renaming another project onto `_global` would
+    // expose that project's pages to every user and hijack the reserved scope.
+    if trimmed == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        return Err(StoreError::InvalidProjectName(format!(
+            "{trimmed} is reserved for the global preferences scope"
+        )));
+    }
+    if current_name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        return Err(StoreError::InvalidProjectName(format!(
+            "the {current_name} preferences scope cannot be renamed"
+        )));
+    }
     if ai_memory_core::profile::is_profile_project(trimmed) {
         return Err(StoreError::InvalidProjectName(format!(
             "{trimmed} is reserved for the cross-project profile"
@@ -7990,8 +8004,7 @@ fn rename_project_in_tx(
         ))),
         Ok(_) => {
             // Scoped links resolve by the literal name, which changes here
-            // without changing any page IDs. Use the same scope for legacy
-            // NULL-workspace global links as for newly written global links.
+            // without changing any page IDs.
             tx.execute(
                 "UPDATE links SET to_page_id = ( \
                     SELECT target.id FROM pages target \
@@ -8000,18 +8013,16 @@ fn rename_project_in_tx(
                       AND links.to_project = ?4 \
                  ) \
                  WHERE to_project IN (?3, ?4) \
-                   AND COALESCE(to_workspace, CASE WHEN to_project = ?5 THEN ?6 ELSE ( \
+                   AND COALESCE(to_workspace, ( \
                        SELECT source_ws.name FROM pages source_page \
                        JOIN workspaces source_ws ON source_ws.id = source_page.workspace_id \
                        WHERE source_page.id = links.from_page_id \
-                   ) END) = (SELECT name FROM workspaces WHERE id = ?1)",
+                   )) = (SELECT name FROM workspaces WHERE id = ?1)",
                 params![
                     workspace_id.as_bytes(),
                     project_id.as_bytes(),
                     current,
                     trimmed,
-                    ai_memory_core::GLOBAL_SCOPE_PROJECT,
-                    ai_memory_core::DEFAULT_WORKSPACE_NAME,
                 ],
             )?;
             let detail = serde_json::json!({ "from": current, "to": trimmed }).to_string();
@@ -8044,7 +8055,8 @@ fn rename_project_in_tx(
 ///
 /// # Errors
 /// - [`StoreError::InvalidProjectName`] when `new_name` is empty,
-///   contains a `/` character, or is all whitespace.
+///   contains a `/` character, is all whitespace, or moves a project onto or
+///   away from `_global`, `_profile`, or `_profile.<user id>`.
 /// - [`StoreError::ProjectNameTaken`] when a project with `new_name`
 ///   already exists in the same workspace.
 /// - [`StoreError::Sqlite`] on any other SQL failure.
@@ -22973,55 +22985,6 @@ pub(crate) mod tests {
         for (source, ws, proj, _, after) in cases {
             assert_eq!(resolved(&conn, source, ws, proj), after, "{ws:?}/{proj:?}");
         }
-    }
-
-    #[test]
-    fn rename_project_reresolves_legacy_global_links() {
-        let (_tmp, mut conn, default, target) = fresh_db();
-        let other = get_or_create_workspace(&mut conn, "other").unwrap();
-        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
-        let target_path = "notes/target.md";
-        let target_id = upsert_page(
-            &mut conn,
-            &page(default, target, target_path, "target"),
-            crate::relink::NO_RELINK,
-        )
-        .unwrap();
-        let mut source = page(other, observer, "notes/source.md", "source");
-        source.links.push(LinkTarget {
-            workspace: None,
-            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
-            path: PagePath::new(target_path).unwrap(),
-            relation: None,
-        });
-        let source_id = upsert_page(&mut conn, &source, crate::relink::NO_RELINK).unwrap();
-        conn.execute(
-            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
-            [source_id.as_bytes()],
-        )
-        .unwrap();
-        let resolved = |conn: &Connection| {
-            let blob: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT to_page_id FROM links WHERE from_page_id = ?1",
-                    [source_id.as_bytes()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            blob.map(|id| PageId::from_slice(&id).unwrap())
-        };
-        assert_eq!(resolved(&conn), None);
-        rename_project(
-            &mut conn,
-            &default,
-            &target,
-            ai_memory_core::GLOBAL_SCOPE_PROJECT,
-            None,
-        )
-        .unwrap();
-        assert_eq!(resolved(&conn), Some(target_id));
-        rename_project(&mut conn, &default, &target, "scratch", None).unwrap();
-        assert_eq!(resolved(&conn), None);
     }
 
     /// A profile project is found by name and a private one's owner is in its
