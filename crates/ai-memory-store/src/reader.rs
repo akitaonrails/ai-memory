@@ -11224,6 +11224,7 @@ impl ReaderPool {
                 ":proj": claim.project_id.as_bytes(),
                 ":session": session.as_bytes(),
                 ":user": claim.claiming_user.as_deref(),
+                ":now": jiff::Timestamp::now().as_microsecond(),
             };
             let claimed_at: Option<i64> = conn
                 .query_row(
@@ -11235,7 +11236,8 @@ impl ReaderPool {
                      SELECT r.claimed_at FROM agent_message_receipts r \
                      JOIN agent_messages m ON m.id = r.message_id \
                      WHERE m.id = :id AND m.to_workspace_id = :ws AND m.to_project_id = :proj \
-                       AND m.broadcast = 1 \
+                       AND m.broadcast = 1 AND m.state != 'cancelled' \
+                       AND (m.expires_at IS NULL OR m.expires_at > :now) \
                        AND r.session_id = :session AND r.claimed_by_user IS :user \
                      LIMIT 1",
                     params,

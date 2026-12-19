@@ -2377,6 +2377,14 @@ async fn cancel_and_expiry_end_a_broadcast_for_everyone_and_purges_drop_receipts
             .await
             .unwrap()
             .unwrap();
+        assert!(
+            store
+                .reader
+                .message_claim_receipt(early.clone(), id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
     store
         .writer
@@ -2384,6 +2392,19 @@ async fn cancel_and_expiry_end_a_broadcast_for_everyone_and_purges_drop_receipts
         .await
         .unwrap();
     expire_now(&store, expiring);
+
+    // The receipts still exist until purge, but neither broadcast is live.
+    for id in [cancelled, expiring] {
+        assert_eq!(receipts(&store, id), 1);
+        assert_eq!(
+            store
+                .reader
+                .message_claim_receipt(early.clone(), id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
 
     assert!(
         store
