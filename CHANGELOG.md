@@ -411,6 +411,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed registration of the Hermes memory provider and restored prompt
+  capture and prefetch on the Hermes worker. Queued prompts keep their
+  original session ID when Hermes switches sessions. (#2183)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
