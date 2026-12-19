@@ -7250,8 +7250,8 @@ impl AiMemoryServer {
                 Self::caller_from_parts(Some(&parts)),
             )
             .await?;
-        let owner_filter =
-            ai_memory_core::OwnerFilter::for_actor_context(&crate::actor::actor_from_parts(&parts));
+        let actor = crate::actor::actor_from_parts(&parts);
+        let owner_filter = ai_memory_core::OwnerFilter::for_actor_context(&actor);
 
         // Validate the cheap arguments before touching the store so a bad
         // call fails the same way whether or not the session exists.
@@ -7349,7 +7349,9 @@ impl AiMemoryServer {
                 // then (no other session worked inside the 30-day window)
                 // the latest completed one. The caller's own session is never the
                 // default; it knows its own work.
-                let caller = aps_actor.session_id.as_deref().map(SessionId::from_native);
+                let caller = Self::caller_hook_session_id(&parts)
+                    .as_deref()
+                    .map(SessionId::from_native);
                 let recent = self
                     .recent_sessions(
                         ws,
@@ -7358,16 +7360,27 @@ impl AiMemoryServer {
                         SESSION_OBSERVATIONS_DEFAULT_SCAN,
                     )
                     .await?;
-                let caller_cwd = recent
+                // A bare SessionStart records a cwd but is not recent work.
+                // Look up that row only when the cwd can affect the choice
+                // of checkout, under the same scope and owner filter as the scan.
+                let caller_cwd = match recent
                     .iter()
                     .find(|activity| Some(activity.session_id) == caller)
-                    .and_then(|activity| activity.cwd.as_deref());
+                {
+                    Some(activity) => activity.cwd.clone(),
+                    None if recent.len() > 1 => self
+                        .caller_session_in_scope(ws, proj, caller, &actor)
+                        .await?
+                        .and_then(|session| session.cwd),
+                    None => None,
+                };
                 let others = || {
                     recent
                         .iter()
                         .filter(|activity| Some(activity.session_id) != caller)
                 };
                 let newest = caller_cwd
+                    .as_deref()
                     .and_then(|cwd| others().find(|activity| activity.cwd.as_deref() == Some(cwd)))
                     .or_else(|| others().next());
                 let summary = match newest {
@@ -7376,12 +7389,15 @@ impl AiMemoryServer {
                         .session_summary_scoped(ws, proj, activity.session_id, owner_filter)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+                    // A resumed caller can still have a recorded end. Read
+                    // one extra row so it cannot hide the previous session.
                     None => self
                         .reader
-                        .sessions_for_scope(ws, proj, owner_filter, false, 1, 0)
+                        .sessions_for_scope(ws, proj, owner_filter, false, 2, 0)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                        .pop(),
+                        .into_iter()
+                        .find(|session| Some(session.session_id) != caller),
                 };
                 match summary {
                     Some(summary) => summary,
@@ -20508,6 +20524,91 @@ mod tests {
             page["session"]["session_id"],
             SessionId::from_native(caller).to_string()
         );
+    }
+
+    /// A session taking over a checkout can ask for its predecessor before
+    /// its first prompt has been captured. Only a visible caller session in
+    /// the resolved project can supply the cwd for that preference (#1512).
+    #[tokio::test]
+    async fn memory_read_session_observations_default_uses_only_a_visible_startup_cwd() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let start = now_us() - 3_600_000_000;
+        let local = SessionId::new();
+        let newer = SessionId::new();
+        seed_owned_session(&store, ws, proj, local, "/w/a", None, start, false).await;
+        seed_owned_session(
+            &store,
+            ws,
+            proj,
+            newer,
+            "/w/b",
+            None,
+            start + 60_000_000,
+            true,
+        )
+        .await;
+
+        for (caller, project_id, owner, expected) in [
+            ("taking-over", proj, "alice", local),
+            ("another-owner", proj, "bob", newer),
+            ("another-project", other, "alice", newer),
+        ] {
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id: SessionId::from_native(caller),
+                    workspace_id: ws,
+                    project_id,
+                    agent_kind: AgentKind::Codex,
+                    cwd: Some("/w/a".into()),
+                    actor_user: Some(ai_memory_core::IdentityKey::User(owner.into()).storage_key()),
+                    origin: None,
+                })
+                .await
+                .unwrap();
+            let page = default_session_read(&server, parts_with_caller(Some("alice"), caller))
+                .await
+                .unwrap();
+            assert_eq!(
+                page["session"]["session_id"],
+                expected.to_string(),
+                "{caller}: {page}"
+            );
+        }
+
+        // A static client's connection id does not identify its checkout.
+        let mut parts = parts_with_caller(Some("alice"), "taking-over");
+        let transport = parts.headers.remove("x-memory-actor-session-id").unwrap();
+        parts.headers.insert("mcp-session-id", transport);
+        let page = default_session_read(&server, parts).await.unwrap();
+        assert_eq!(page["session"]["session_id"], newer.to_string(), "{page}");
+    }
+
+    #[tokio::test]
+    async fn memory_read_session_observations_default_skips_caller_in_completed_fallback() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let caller = "resumed";
+        let id = SessionId::from_native(caller);
+        let start = now_us() - 3_600_000_000;
+        seed_owned_session(&store, ws, proj, id, "/w/a", None, start, true).await;
+        let err = default_session_read(&server, parts_with_caller(None, caller))
+            .await
+            .expect_err("the caller is the only completed session");
+        assert!(err.message.contains("no other session"));
+
+        let old = SessionId::new();
+        let outside_window = start - 40 * 86_400_000_000;
+        seed_owned_session(&store, ws, proj, old, "/w/a", None, outside_window, true).await;
+        let page = default_session_read(&server, parts_with_caller(None, caller))
+            .await
+            .unwrap();
+        assert_eq!(page["session"]["session_id"], old.to_string(), "{page}");
     }
 
     /// The default never reaches another operator's session or another
