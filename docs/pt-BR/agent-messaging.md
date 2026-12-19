@@ -41,6 +41,12 @@ caixa de saída).
   `reported`, `inferred` ou `unknown` (o padrão de compatibilidade). Uma alegação
   medida é recusada a menos que inclua `evidence` comprobatória não vazia; ambos
   os campos são higienizados, delimitados e exibidos pelas respostas de listagem e retirada da caixa de entrada.
+- **Intenção declarada.** O remetente também pode dizer o que espera do
+  destinatário: `intent: "action_requested"` (fazer algo) ou
+  `intent: "information"` (um relato, sem pedido de ação). Qualquer outro valor
+  é recusado. Uma mensagem enviada sem o campo fica sem classificação e aparece
+  como `intent: null`, assim como as mensagens enfileiradas antes da 3.8. O
+  servidor guarda e devolve o campo e nunca o adivinha.
 
 Uma página de wiki não é uma mensagem. Agentes enviam por meio de `memory_message_send`, e
 pessoas podem usar o compositor web descrito abaixo. Escrever uma página no projeto de destino com
@@ -58,7 +64,7 @@ de 12 ferramentas):
 
 | Ferramenta | Papel |
 |---|---|
-| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez. O mesmo projeto é um destinatário válido. |
+| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez; o opcional `intent` diz se o remetente pede uma ação ou só relata algo. O mesmo projeto é um destinatário válido. |
 | `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. `receipt_for` confere se esta sessão reivindicou uma mensagem depois de perder a resposta do pop. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
 | `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
@@ -75,6 +81,13 @@ prompt completo, porque o destinatário não pode ver o projeto A. Quando o corp
 afirmar uma medição direta, envie também `nature: "measured"` e evidências como
 o comando, consulta, `file:line` ou id da mensagem de origem. Alegações retransmitidas devem
 permanecer como `reported`, a menos que o remetente as meça novamente.
+
+Defina `intent` quando o destinatário precisar saber de imediato se deve agir:
+"rode os testes de novo" vai como `action_requested`, "os testes passaram" como
+`information`. É o rótulo do próprio remetente; quem ordena ou filtra por ele
+confia no remetente, como já confia no corpo. A CLI o recebe como `--intent`,
+`/messages/send` como `intent` e o SDK TS como `intent`; `/web` e
+`message list` o mostram ao lado de `nature`.
 
 Defina `to_agent` com um harness registrado, como `codex`, quando apenas esse harness
 puder reivindicar a mensagem; o projeto destinatário deve ter uma sessão registrada para
@@ -330,6 +343,8 @@ ai-memory message send --to-workspace default --to-project project-b \
 ai-memory message send --to-workspace default --to-project project-b \
     --nature measured --evidence "tests/export.rs:42 (100/100 runs)" \
     "The export retry test passed 100 times."
+ai-memory message send --to-workspace default --to-project project-b \
+    --intent action_requested "Rerun the export suite on main."
 # body may also be piped on stdin:
 echo "…request…" | ai-memory message send --to-workspace default --to-project project-b
 

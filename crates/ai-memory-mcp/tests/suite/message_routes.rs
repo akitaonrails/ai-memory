@@ -165,6 +165,7 @@ impl Fixture {
                 subject: None,
                 body: "mail-body-sentinel".into(),
                 nature: MessageNature::Unknown,
+                intent: None,
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
@@ -545,6 +546,32 @@ async fn message_expiry_is_validated_listed_and_refused_over_http() {
     );
 }
 
+/// `POST /messages/send` takes `intent` (#2986) like `nature`: a declared
+/// value is listed and popped back, and an unknown one is refused with
+/// nothing queued.
+#[tokio::test]
+async fn sender_declared_intent_is_validated_listed_and_popped_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    let with_intent = |intent: &str| {
+        let mut body = send_body("open-a", "open-b");
+        body["intent"] = json!(intent);
+        body
+    };
+    let (status, error) = f.post(alice, "/messages/send", with_intent("urgent")).await;
+    assert!(status.is_client_error(), "{status}: {error}");
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+
+    let (status, sent) = f
+        .post(alice, "/messages/send", with_intent("information"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(inbox["messages"][0]["intent"], "information");
+    let (_, popped) = f.post(alice, "/messages/pop", scope("open-b")).await;
+    assert_eq!(popped["message"]["intent"], "information");
+}
+
 /// `GET /messages?claimable_only=true` (#2856) filters with the pop's own
 /// claimant: without a session only unaddressed mail is listed, a visible
 /// `session_id` adds its mail, a hidden one is refused, and the response says
@@ -715,6 +742,7 @@ async fn a_named_session_claims_as_its_recorded_harness() {
                 subject: None,
                 body: body.into(),
                 nature: MessageNature::Unknown,
+                intent: None,
                 evidence: None,
                 expires_at: None,
                 broadcast: false,

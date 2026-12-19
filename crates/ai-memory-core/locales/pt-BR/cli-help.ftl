@@ -109,6 +109,7 @@ cli-help-root-message-send-to-project-help = { "Projeto do destinatário" }
 cli-help-root-message-send-subject-help = { "Assunto opcional de uma linha" }
 cli-help-root-message-send-nature-help = { "Como o remetente conhece a afirmação" }
 cli-help-root-message-send-evidence-help = { "Evidências de apoio. Exigidas pelo servidor com `--nature measured`" }
+cli-help-root-message-send-intent-help = { "O que o remetente espera do destinatário. Sem ela, a mensagem fica sem classificação" }
 cli-help-root-message-send-to-session-help = { "Só esta sessão do projeto destinatário pode coletar a mensagem" }
 cli-help-root-message-send-expires-at-help = { "Deixa de entregar a mensagem depois deste instante (RFC 3339 ou AAAA-MM-DD)" }
 cli-help-root-message-send-broadcast-help = { "Deixa cada sessão do projeto destinatário coletar a mensagem uma vez" }

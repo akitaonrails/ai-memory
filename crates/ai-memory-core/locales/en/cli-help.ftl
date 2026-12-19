@@ -109,6 +109,7 @@ cli-help-root-message-send-to-project-help = { "Recipient project" }
 cli-help-root-message-send-subject-help = { "Optional one-line subject" }
 cli-help-root-message-send-nature-help = { "How the sender knows the claim" }
 cli-help-root-message-send-evidence-help = { "Supporting evidence. Required by the server for `--nature measured`" }
+cli-help-root-message-send-intent-help = { "What the sender expects of the recipient. Omitted leaves the message unclassified" }
 cli-help-root-message-send-to-session-help = { "Only this session of the recipient project may collect the message" }
 cli-help-root-message-send-expires-at-help = { "Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD)" }
 cli-help-root-message-send-broadcast-help = { "Let every session of the recipient project collect the message once" }

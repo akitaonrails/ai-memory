@@ -201,6 +201,71 @@ async fn measured_send_requires_evidence_but_inferred_does_not() {
     assert_eq!(inbox[0]["evidence"], Value::Null);
 }
 
+/// `intent` (#2986) is the sender's declaration: the two values round-trip
+/// through list and pop, an omitted one reads `null`, and anything else is
+/// refused with nothing queued.
+#[tokio::test]
+async fn sender_declared_intent_round_trips_and_unknown_values_are_refused() {
+    let h = harness().await;
+    let refused = call_rpc(
+        &h.router,
+        "memory_message_send",
+        json!({
+            "from_workspace": WS,
+            "from_project": A,
+            "to_workspace": WS,
+            "to_project": B,
+            "body": "maybe do this",
+            "intent": "urgent",
+        }),
+    )
+    .await;
+    let refusal = refused.to_string();
+    assert!(
+        refusal.contains("action_requested") && refusal.contains("information"),
+        "the refusal must name the accepted values: {refused}"
+    );
+    assert!(list(&h.router, B, "inbox").await.is_empty());
+
+    for (body, intent) in [
+        ("please rerun the tests", json!("action_requested")),
+        ("tests passed", json!("information")),
+    ] {
+        call(
+            &h.router,
+            "memory_message_send",
+            json!({
+                "from_workspace": WS,
+                "from_project": A,
+                "to_workspace": WS,
+                "to_project": B,
+                "body": body,
+                "intent": intent,
+            }),
+        )
+        .await;
+    }
+    send(&h.router, "plain", "no intent").await;
+
+    let inbox = list(&h.router, B, "inbox").await;
+    let intents: Vec<&Value> = inbox.iter().map(|m| &m["intent"]).collect();
+    assert_eq!(
+        intents,
+        [
+            &json!("action_requested"),
+            &json!("information"),
+            &Value::Null
+        ]
+    );
+    let popped = call(
+        &h.router,
+        "memory_message_pop",
+        json!({ "workspace": WS, "project": B }),
+    )
+    .await;
+    assert_eq!(popped["message"]["intent"], "action_requested");
+}
+
 /// The messages array from a `memory_message_list` for `workspace/project`.
 async fn list(router: &Router, project: &str, mailbox: &str) -> Vec<Value> {
     let listed = call(

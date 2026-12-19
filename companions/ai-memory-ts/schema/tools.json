@@ -631,6 +631,16 @@
           "string"
         ]
       },
+      "intent": {
+        "enum": [
+          "action_requested",
+          "information"
+        ],
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "nature": {
         "enum": [
           "inferred",

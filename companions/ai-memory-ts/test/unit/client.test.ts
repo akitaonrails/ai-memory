@@ -805,6 +805,7 @@ describe("messages", () => {
       subject: "hi",
       nature: "measured",
       evidence: "tests/export.test.ts:42",
+      intent: "information",
     });
     assert.deepEqual(server.lastArgs(), {
       to_workspace: "demo",
@@ -819,6 +820,7 @@ describe("messages", () => {
       subject: "hi",
       nature: "measured",
       evidence: "tests/export.test.ts:42",
+      intent: "information",
     });
     assert.equal(sent.messageId, payloads.MESSAGE_ID);
     assert.equal(sent.expiresAt, "2026-12-31T23:59:59.999999Z");
@@ -854,6 +856,7 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.body, "please do X");
     assert.equal(listed.messages[0]?.nature, "reported");
     assert.equal(listed.messages[0]?.evidence, "source message 42");
+    assert.equal(listed.messages[0]?.intent, "action_requested");
     assert.equal(listed.messages[0]?.toAgent, null);
     assert.equal(listed.messages[0]?.toSession, null);
     assert.equal(listed.messages[0]?.expiresAt, null);
@@ -1344,6 +1347,7 @@ describe("wire names", () => {
         subject: "s",
         nature: "measured",
         evidence: "test:1",
+        intent: "action_requested",
       }),
       memory.messages.send({ to: OTHER, from: SCOPE, broadcast: true, body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),

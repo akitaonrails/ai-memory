@@ -300,6 +300,10 @@ pub(crate) struct SendBody {
     nature: ai_memory_core::MessageNature,
     #[serde(default)]
     evidence: Option<String>,
+    /// What the sender expects of the recipient (#2986); absent leaves the
+    /// message unclassified.
+    #[serde(default)]
+    intent: Option<ai_memory_core::MessageIntent>,
     /// The one session that may claim the message (#2745). It must be a
     /// session the caller can see in the recipient project.
     #[serde(default)]
@@ -444,6 +448,7 @@ pub(crate) async fn send(
         body,
         nature: req.nature,
         evidence,
+        intent: req.intent,
         expires_at,
         broadcast: req.broadcast,
     };

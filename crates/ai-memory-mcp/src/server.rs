@@ -442,7 +442,9 @@ Tool index (each tool's full routing follows):\n\
   recipient project; omit both for shared project mail. Optional `expires_at` \
   (RFC3339 or `YYYY-MM-DD`, in the future) ends delivery of a notice that goes \
   stale. `broadcast=true` lets every session there pop it once (pair it with \
-  `expires_at`; not with `to_session`). Compose a self-contained request in `body`. \
+  `expires_at`; not with `to_session`). Optional `intent` says what you expect: \
+  `action_requested` or `information`; omit it to leave the message unclassified. \
+  Compose a self-contained request in `body`. \
   The recipient must already exist (unknown target is \
   rejected, not created). This is the ONE tool that crosses project \
   isolation on purpose when the recipient is another project. Unless your \
@@ -2050,6 +2052,12 @@ struct MessageSendArgs {
     /// Capped at 1000 chars.
     #[serde(default)]
     evidence: Option<String>,
+    /// What you expect of the recipient: `action_requested` (you ask it to
+    /// do something) or `information` (you report something; no action is
+    /// asked for). Omit to leave the message unclassified (`null`). Any other
+    /// value is refused.
+    #[serde(default)]
+    intent: Option<ai_memory_core::MessageIntent>,
     /// Sender harness, for static MCP clients whose session the server cannot
     /// see. Ignored when the caller's own session already records its harness.
     #[serde(default)]
@@ -9086,7 +9094,9 @@ impl AiMemoryServer {
         exactly once (memory_message_pop) or you retract it (memory_message_cancel). \
         Set optional `nature` to `measured`, `reported`, `inferred`, or \
         `unknown` (the default); `measured` requires non-empty bounded \
-        `evidence`. Sender is the current project only for session-aware clients; static \
+        `evidence`. Set optional `intent` to `action_requested` (you ask the \
+        recipient to do something) or `information` (a report, no action \
+        asked); omitted, the message stays unclassified (`null`). Sender is the current project only for session-aware clients; static \
         MCP clients MUST set `from_workspace`+`from_project` (a guessed sender \
         is refused). `from_agent` is for static clients whose session does not \
         record the sender harness. Text is secret-scrubbed, then capped: \
@@ -9279,6 +9289,7 @@ impl AiMemoryServer {
             body,
             nature: args.nature,
             evidence,
+            intent: args.intent,
             expires_at,
             broadcast,
         };
@@ -9347,7 +9358,8 @@ impl AiMemoryServer {
         its harness and mail for its session, decided by the pop's own rule; \
         static clients add `agent` / `session_id` as for memory_message_pop. \
         Returns `{ \"messages\": [ ... ] }`, \
-        each with its `to_agent` and `to_session` addressee (null for shared mail) \
+        each with its `to_agent` and `to_session` addressee (null for shared mail), \
+        its sender-declared `intent` (`action_requested`, `information`, or null) \
         and its `expires_at` (null when it does not expire); broadcast mail has \
         `broadcast: true` and, when you call as a session recorded in this project, \
         `claimed_by_caller` saying whether that session already popped it; plus \
@@ -14047,6 +14059,7 @@ mod tests {
                 subject: Some("Browser request".into()),
                 body: "Inspect this project".into(),
                 nature: ai_memory_core::MessageNature::Unknown,
+                intent: None,
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
@@ -14108,6 +14121,7 @@ mod tests {
                         body: "please add the /v1/export endpoint".into(),
                         subject: Some("export".into()),
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
                         evidence: None,
                         from_agent: None,
                         from_project: Some("scratch".into()),
@@ -14232,6 +14246,7 @@ mod tests {
                         body: "please inspect this".into(),
                         subject: None,
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
                         evidence: None,
                         from_agent: None,
                         from_project: Some("scratch".into()),
@@ -14299,6 +14314,7 @@ mod tests {
                     body: "please inspect this".into(),
                     subject: None,
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
                     evidence: None,
                     from_agent: None,
                     from_project: Some("scratch".into()),
@@ -14352,6 +14368,7 @@ mod tests {
                     body: "please inspect this".into(),
                     subject: None,
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
                     evidence: None,
                     from_agent: None,
                     from_project: Some("scratch".into()),
@@ -14405,6 +14422,7 @@ mod tests {
                     body: "please inspect this".into(),
                     subject: None,
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
                     evidence: None,
                     from_agent: Some("grok".into()),
                     from_project: Some("scratch".into()),
@@ -14456,6 +14474,7 @@ mod tests {
                     body: "please inspect this".into(),
                     subject: None,
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
                     evidence: None,
                     from_agent: Some("foo".into()),
                     from_project: Some("scratch".into()),
@@ -14505,6 +14524,7 @@ mod tests {
                         body: "please inspect this project".into(),
                         subject: None,
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
                         evidence: None,
                         from_agent: Some("codex".into()),
                         from_project: Some("scratch".into()),
@@ -14581,6 +14601,7 @@ mod tests {
                     body: "please inspect this".into(),
                     subject: None,
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
                     evidence: None,
                     from_agent: Some("grok".into()),
                     from_project: Some("scratch".into()),
@@ -14694,6 +14715,7 @@ mod tests {
                         body: body.clone(),
                         subject: None,
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
                         evidence: None,
                         from_agent: Some("grok".into()),
                         from_project: Some("scratch".into()),
@@ -14777,6 +14799,7 @@ mod tests {
                 subject: None,
                 body: "codex only".into(),
                 nature: ai_memory_core::MessageNature::Unknown,
+                intent: None,
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
@@ -14817,6 +14840,7 @@ mod tests {
                     body: "hello?".into(),
                     subject: None,
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
                     evidence: None,
                     from_agent: None,
                     from_project: Some("scratch".into()),
@@ -14850,6 +14874,7 @@ mod tests {
                         body: "hello?".into(),
                         subject: None,
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
                         evidence: None,
                         from_agent: None,
                         from_project: Some("scratch".into()),
@@ -14930,6 +14955,7 @@ mod tests {
                             body: "please look at this".into(),
                             subject: None,
                             nature: ai_memory_core::MessageNature::Unknown,
+                            intent: None,
                             evidence: None,
                             from_agent: None,
                             from_project: Some(from.into()),
@@ -30960,6 +30986,7 @@ mod tests {
                         body,
                         subject,
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
                         evidence: None,
                         from_agent: None,
                         from_project: Some("scratch".into()),

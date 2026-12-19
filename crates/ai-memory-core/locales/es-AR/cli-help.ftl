@@ -106,6 +106,7 @@ cli-help-root-message-send-to-project-help = { "Proyecto destinatario" }
 cli-help-root-message-send-subject-help = { "Asunto opcional de una línea" }
 cli-help-root-message-send-nature-help = { "Cómo sabe el remitente lo que afirma" }
 cli-help-root-message-send-evidence-help = { "Evidencia de respaldo. El servidor la exige con `--nature measured`" }
+cli-help-root-message-send-intent-help = { "Qué espera el remitente del destinatario. Sin ella, el mensaje queda sin clasificar" }
 cli-help-root-message-send-to-session-help = { "Solo esta sesión del proyecto destinatario puede tomar el mensaje" }
 cli-help-root-message-send-expires-at-help = { "Deja de entregar el mensaje después de este instante (RFC 3339 o AAAA-MM-DD)" }
 cli-help-root-message-send-broadcast-help = { "Deja que cada sesión del proyecto destinatario tome el mensaje una vez" }

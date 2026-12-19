@@ -154,6 +154,7 @@ export const messageRow = {
   body: "please do X",
   nature: "reported",
   evidence: "source message 42",
+  intent: "action_requested",
   state: "pending",
   created_at: "2026-10-13T15:11:07.983842Z",
   claimed_at: null,

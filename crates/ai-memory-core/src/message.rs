@@ -153,6 +153,45 @@ impl std::str::FromStr for MessageNature {
     }
 }
 
+/// What the sender expects the recipient to do with a message (#2986).
+///
+/// Declared by the sender, never inferred: a message sent without it stays
+/// unclassified (`None` on the wire as `null`). The server stores and returns
+/// it and makes no decision on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageIntent {
+    /// The sender asks the recipient to do something.
+    ActionRequested,
+    /// The sender reports something; no action is asked for.
+    Information,
+}
+
+impl MessageIntent {
+    /// Canonical wire and storage string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ActionRequested => "action_requested",
+            Self::Information => "information",
+        }
+    }
+}
+
+impl std::str::FromStr for MessageIntent {
+    type Err = crate::MemoryError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "action_requested" => Ok(Self::ActionRequested),
+            "information" => Ok(Self::Information),
+            other => Err(crate::MemoryError::MalformedRecord(format!(
+                "unknown message intent: {other} (expected action_requested or information)"
+            ))),
+        }
+    }
+}
+
 impl MessageState {
     /// Canonical wire string.
     #[must_use]
@@ -227,6 +266,9 @@ pub struct NewAgentMessage {
     pub nature: MessageNature,
     /// Bounded supporting evidence. Required for [`MessageNature::Measured`].
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient, when it said (#2986).
+    #[serde(default)]
+    pub intent: Option<MessageIntent>,
     /// Optional instant after which the message is no longer delivered
     /// (#2857): hidden from listings and notices, refused by pop, and deleted
     /// by the forget sweep. `None` keeps it pending until popped or
@@ -326,6 +368,9 @@ pub struct AgentMessage {
     pub nature: MessageNature,
     /// Supporting evidence supplied by the sender, when any.
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient (#2986), or `None` when the
+    /// sender did not say.
+    pub intent: Option<MessageIntent>,
     /// Current state.
     pub state: MessageState,
     /// Creation timestamp.

@@ -888,6 +888,9 @@ pub struct MessageSendArgs {
     /// Supporting evidence. Required by the server for `--nature measured`.
     #[arg(long)]
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient. Omitted leaves the message unclassified.
+    #[arg(long, value_parser = ["action_requested", "information"])]
+    pub intent: Option<String>,
     /// Only this session of the recipient project may collect the message.
     #[arg(long)]
     pub to_session: Option<String>,

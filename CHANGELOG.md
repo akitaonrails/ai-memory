@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added an optional `intent` to `memory_message_send`: `action_requested`
+  when the sender asks the recipient to do something, `information` when it
+  only reports. Any other value is refused. `memory_message_list` and
+  `memory_message_pop` return it, and a message sent without it, or queued
+  before this release, reads `intent: null`. The server stores the sender's
+  label and never infers one. The CLI (`message send --intent`),
+  `/messages/send`, `/web` and the TS SDK carry it too. Migration V127.
+  (#2986)
 - Added `rerank_candidate_chars` (`AI_MEMORY_RERANK_CANDIDATE_CHARS`, `1` to
   `8000`) and `rerank_candidate_window` (`AI_MEMORY_RERANK_CANDIDATE_WINDOW`).
   With them the `llm` and `rerank-api` rerankers judge up to that many

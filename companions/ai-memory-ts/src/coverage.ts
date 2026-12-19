@@ -170,6 +170,7 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
       "subject",
       "nature",
       "evidence",
+      "intent",
     ],
   },
   memory_message_list: {

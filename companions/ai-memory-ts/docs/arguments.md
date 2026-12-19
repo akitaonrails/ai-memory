@@ -206,6 +206,7 @@ Methods: `messages.send`
 | `subject` | `subject` |
 | `nature` | `nature` |
 | `evidence` | `evidence` |
+| `intent` | `intent` |
 
 ## `memory_message_list`
 

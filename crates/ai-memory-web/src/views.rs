@@ -48,6 +48,8 @@ pub(crate) struct MessageRow {
     pub expires: String,
     /// Every session may collect it once (#2855).
     pub broadcast: bool,
+    /// The sender's declared intent (#2986), or empty when it gave none.
+    pub intent: String,
     pub state: String,
     pub state_label: String,
     pub when: String,

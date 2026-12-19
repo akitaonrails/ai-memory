@@ -382,12 +382,17 @@ export function message(value: unknown, where: string): Message {
   if (!["unknown", "measured", "reported", "inferred"].includes(nature)) {
     throw new ProtocolError(`${where}.nature must be a supported message nature`);
   }
+  const intent = nullableStr(o, "intent", where);
+  if (intent !== null && intent !== "action_requested" && intent !== "information") {
+    throw new ProtocolError(`${where}.intent must be a supported message intent`);
+  }
   return {
     id: str(o, "id", where),
     subject: subject === null ? null : untrusted(subject),
     body: untrusted(str(o, "body", where)),
     nature: nature as Message["nature"],
     evidence: evidence === null ? null : untrusted(evidence),
+    intent,
     state: str(o, "state", where),
     createdAt: optStr(o, "created_at", where),
     claimedAt: nullableStr(o, "claimed_at", where),

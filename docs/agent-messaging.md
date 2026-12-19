@@ -39,6 +39,12 @@ outbox).
   `reported`, `inferred`, or `unknown` (the compatibility default). A measured
   claim is refused unless it includes non-empty supporting `evidence`; both
   fields are scrubbed, bounded, and shown by inbox list and pop responses.
+- **Declared intent.** A sender may also say what it expects of the
+  recipient: `intent: "action_requested"` (do something) or
+  `intent: "information"` (a report, no action asked). Any other value is
+  refused. A message sent without it stays unclassified and lists as
+  `intent: null`; messages queued before 3.8 read that way too. The server
+  stores and returns the field and never guesses it.
 
 A wiki page is not a message. Agents send through `memory_message_send`, and
 people can use the web composer described below. Writing a page into the target
@@ -56,7 +62,7 @@ profile):
 
 | Tool | Role |
 |---|---|
-| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once. The same project is a valid recipient. |
+| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once; optional `intent` says whether the sender asks for action or only reports. The same project is a valid recipient. |
 | `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. `receipt_for` checks whether this session claimed one message after a lost pop response. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
 | `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
@@ -73,6 +79,13 @@ complete prompt, because the recipient cannot see project A. When the body
 states a direct measurement, also send `nature: "measured"` and evidence such
 as the command, query, `file:line`, or source message id. Relayed claims should
 remain `reported` unless the sender measures them again.
+
+Set `intent` when the recipient should know at a glance whether to act:
+"please rerun the tests" goes as `action_requested`, "the tests passed" as
+`information`. It is the sender's own label, so a recipient that sorts or
+filters on it is trusting the sender, the same as with the body. The CLI takes
+it as `--intent`, `/messages/send` as `intent`, and the TS SDK as `intent`;
+`/web` and `message list` show it next to `nature`.
 
 Set `to_agent` to a registered harness such as `codex` when only that harness
 may claim the message; the recipient project must have a session recorded for
@@ -349,6 +362,8 @@ ai-memory message send --to-workspace default --to-project project-b \
 ai-memory message send --to-workspace default --to-project project-b \
     --nature measured --evidence "tests/export.rs:42 (100/100 runs)" \
     "The export retry test passed 100 times."
+ai-memory message send --to-workspace default --to-project project-b \
+    --intent action_requested "Rerun the export suite on main."
 # body may also be piped on stdin:
 echo "…request…" | ai-memory message send --to-workspace default --to-project project-b
 

@@ -7481,7 +7481,7 @@ fn bound_message_evidence(value: &str) -> String {
 pub(crate) fn row_to_agent_message(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<StoreResult<ai_memory_core::AgentMessage>> {
-    use ai_memory_core::{AgentMessage, MessageNature, MessageOrigin, MessageState};
+    use ai_memory_core::{AgentMessage, MessageIntent, MessageNature, MessageOrigin, MessageState};
     let id_bytes: Vec<u8> = row.get(0)?;
     let from_ws: Vec<u8> = row.get(1)?;
     let from_pj: Vec<u8> = row.get(2)?;
@@ -7522,6 +7522,11 @@ pub(crate) fn row_to_agent_message(
                 .parse::<MessageNature>()
                 .map_err(StoreError::from)?,
             evidence,
+            intent: row
+                .get::<_, Option<String>>(18)?
+                .map(|s| s.parse::<MessageIntent>())
+                .transpose()
+                .map_err(StoreError::from)?,
             state: state.parse::<MessageState>().map_err(StoreError::from)?,
             created_at: jiff::Timestamp::from_microsecond(created_us).map_err(|e| {
                 StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(format!(
@@ -7554,11 +7559,11 @@ pub(crate) fn row_to_agent_message(
 /// The stable column list backing [`row_to_agent_message`].
 pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id, from_agent, \
      from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, claimed_at, \
-     nature, evidence, to_agent, to_session_id, expires_at, broadcast";
+     nature, evidence, to_agent, to_session_id, expires_at, broadcast, intent";
 
 /// How many columns [`MESSAGE_COLUMNS`] selects: the index of a column
 /// appended after it.
-pub(crate) const MESSAGE_COLUMN_COUNT: usize = 18;
+pub(crate) const MESSAGE_COLUMN_COUNT: usize = 19;
 
 /// The mail a claimant may claim, as a `WHERE` fragment over an unaliased
 /// `agent_messages`. It binds `:agent` (the claiming harness), `:session` (the
@@ -7685,9 +7690,9 @@ pub fn insert_message_with_capacity(
         "INSERT INTO agent_messages ( \
              id, from_workspace_id, from_project_id, from_agent, from_session_id, \
              from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, \
-             nature, evidence, to_agent, to_session_id, expires_at, broadcast \
+             nature, evidence, to_agent, to_session_id, expires_at, broadcast, intent \
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, \
-                   ?16, ?17)",
+                   ?16, ?17, ?18)",
         params![
             id.as_bytes(),
             m.from_workspace_id.as_bytes(),
@@ -7706,6 +7711,7 @@ pub fn insert_message_with_capacity(
             m.to_session.as_ref().map(|s| &s.as_bytes()[..]),
             expires_at,
             i64::from(m.broadcast),
+            m.intent.map(ai_memory_core::MessageIntent::as_str),
         ],
     )?;
     // Audit records the lifecycle event under the recipient scope (the crossing
@@ -22435,6 +22441,7 @@ pub(crate) mod tests {
                         subject: Some("Retained message".into()),
                         body: "Keep the request and its history".into(),
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
                         evidence: None,
                         to_agent: None,
                         to_session: None,

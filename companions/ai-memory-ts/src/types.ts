@@ -1104,6 +1104,12 @@ export interface SendMessageArgs {
   nature?: "unknown" | "measured" | "reported" | "inferred";
   /** Supporting evidence. Required by the server when `nature` is `measured`. */
   evidence?: string;
+  /**
+   * What you expect of the recipient: `action_requested` (you ask it to do
+   * something) or `information` (a report; no action asked). Omit to leave
+   * the message unclassified.
+   */
+  intent?: "action_requested" | "information";
 }
 
 /**
@@ -1152,6 +1158,12 @@ export interface Message {
   readonly nature: "unknown" | "measured" | "reported" | "inferred";
   /** Supporting evidence, or `null`. */
   readonly evidence: UntrustedText | null;
+  /**
+   * What the sender says it expects: `action_requested`, `information`, or
+   * `null` when it did not say. The sender's own claim; the server checks
+   * nothing about it.
+   */
+  readonly intent: "action_requested" | "information" | null;
   /** `pending`, `editing`, `claimed` or `cancelled`. */
   readonly state: string;
   /** Send time. */

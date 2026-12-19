@@ -447,6 +447,7 @@ cli-message-from-agent = { "  " }de: { $value0 }/{ $value1 } (agente: { $value2 
 cli-message-sent-by = { "  " }enviado por: { $value0 }
 cli-message-subject = { "  " }asunto: { $value0 }
 cli-message-nature = { "  " }naturaleza: { $value0 }
+cli-message-intent = { "  " }intención: { $value0 }
 cli-message-created = { "  " }creado: { $value0 }
 cli-message-evidence = evidencia: { $value0 }
 cli-mod-getting-cwd-for-project-auto-detect = obteniendo el CWD para la detección automática del proyecto

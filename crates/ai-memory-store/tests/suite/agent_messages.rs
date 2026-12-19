@@ -9,8 +9,8 @@
 //! recipient inbox is bounded so a flood cannot exhaust its context/storage.
 
 use ai_memory_core::{
-    AgentKind, MessageBox, MessageClaim, MessageNature, MessageState, NewAgentMessage, ProjectId,
-    SessionId, WorkspaceId,
+    AgentKind, MessageBox, MessageClaim, MessageIntent, MessageNature, MessageState,
+    NewAgentMessage, ProjectId, SessionId, WorkspaceId,
 };
 use ai_memory_store::{MAX_PENDING_INBOX_MESSAGES, MessagePurgeScope, PurgeMode, Store};
 
@@ -112,6 +112,53 @@ async fn pre_tag_rows_read_as_unknown_without_evidence() {
     assert_eq!(listed[0].evidence, None);
 }
 
+/// A sender-declared intent (#2986) is stored as sent and comes back on the
+/// listing and the pop; a message sent without one, or written before V127,
+/// stays unclassified (`None`) instead of being given a default.
+#[tokio::test]
+async fn sender_declared_intent_round_trips_and_absent_stays_unclassified() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+
+    let mut ask = message(a, b, "please rerun the tests");
+    ask.intent = Some(MessageIntent::ActionRequested);
+    let ask_id = store.writer.insert_message(ask).await.unwrap();
+    let mut report = message(a, b, "tests passed");
+    report.intent = Some(MessageIntent::Information);
+    let report_id = store.writer.insert_message(report).await.unwrap();
+    let silent_id = store
+        .writer
+        .insert_message(message(a, b, "no intent given"))
+        .await
+        .unwrap();
+
+    let listed = store
+        .reader
+        .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    let intent_of = |id| listed.iter().find(|m| m.id == id).unwrap().intent;
+    assert_eq!(intent_of(ask_id), Some(MessageIntent::ActionRequested));
+    assert_eq!(intent_of(report_id), Some(MessageIntent::Information));
+    assert_eq!(intent_of(silent_id), None);
+    let wire = serde_json::to_value(listed.iter().find(|m| m.id == silent_id).unwrap()).unwrap();
+    assert_eq!(wire["intent"], serde_json::Value::Null, "{wire}");
+
+    let popped = store
+        .writer
+        .pop_message(claim(b), Some(ask_id))
+        .await
+        .unwrap()
+        .expect("the action request pops");
+    assert_eq!(popped.intent, Some(MessageIntent::ActionRequested));
+    assert_eq!(
+        serde_json::to_value(&popped).unwrap()["intent"],
+        "action_requested"
+    );
+}
+
 fn message(
     from: (WorkspaceId, ProjectId),
     to: (WorkspaceId, ProjectId),
@@ -130,6 +177,7 @@ fn message(
         subject: Some("need a thing".into()),
         body: body.into(),
         nature: ai_memory_core::MessageNature::Unknown,
+        intent: None,
         evidence: None,
         expires_at: None,
         broadcast: false,

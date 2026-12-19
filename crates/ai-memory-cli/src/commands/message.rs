@@ -41,6 +41,10 @@ struct AgentMessage {
     nature: ai_memory_core::MessageNature,
     #[serde(default)]
     evidence: Option<String>,
+    /// Sender-declared intent (#2986); `None` when the sender did not say or
+    /// the server predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intent: Option<ai_memory_core::MessageIntent>,
     state: String,
     created_at: String,
     #[serde(default)]
@@ -117,6 +121,8 @@ struct SendRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     to_session: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<&'a str>,
@@ -178,6 +184,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             subject: args.subject.as_deref(),
             nature: &args.nature,
             evidence: args.evidence.as_deref(),
+            intent: args.intent.as_deref(),
             to_session: args.to_session.as_deref(),
             expires_at: args.expires_at.as_deref(),
             broadcast: args.broadcast,
@@ -361,11 +368,19 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                 format!("{workspace}/{project}"),
             )
         };
-        outln!(
-            "  {}  [{nature}] {subject}",
-            i18n.age(age_secs),
-            nature = m.nature.as_str(),
-        )?;
+        match m.intent {
+            Some(intent) => outln!(
+                "  {}  [{nature}, {intent}] {subject}",
+                i18n.age(age_secs),
+                nature = m.nature.as_str(),
+                intent = intent.as_str(),
+            )?,
+            None => outln!(
+                "  {}  [{nature}] {subject}",
+                i18n.age(age_secs),
+                nature = m.nature.as_str(),
+            )?,
+        }
         outln!(
             "{}",
             i18n.format(
@@ -549,6 +564,16 @@ fn render_popped(
             &[("value0", message.nature.as_str().to_string())]
         )
     );
+    if let Some(intent) = message.intent {
+        let _ = writeln!(
+            out,
+            "{}",
+            i18n.format(
+                "cli-message-intent",
+                &[("value0", intent.as_str().to_string())]
+            )
+        );
+    }
     let _ = writeln!(
         out,
         "{}",
@@ -967,6 +992,7 @@ mod tests {
             subject: subject.map(str::to_owned),
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
             evidence: None,
             state: "claimed".to_owned(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
@@ -1181,6 +1207,7 @@ mod tests {
             to_project: "receiver".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
             evidence: None,
             to_session: None,
             body: Some("Status update".into()),
@@ -1223,6 +1250,7 @@ mod tests {
             to_project: "api".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
             evidence: None,
             to_session: None,
             body: None,
@@ -1249,6 +1277,7 @@ mod tests {
             to_project: "  ".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
             evidence: None,
             to_session: None,
             body: None,
@@ -1273,6 +1302,7 @@ mod tests {
             to_project: "api".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
             evidence: None,
             to_session: None,
             body: None,
@@ -1295,6 +1325,7 @@ mod tests {
             to_project: "api".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
             evidence: None,
             to_session: None,
             body: None,

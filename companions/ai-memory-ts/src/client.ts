@@ -816,6 +816,7 @@ export class MessagesNamespace {
         subject: a.subject,
         nature: a.nature,
         evidence: a.evidence,
+        intent: a.intent,
       }),
       true,
       options,

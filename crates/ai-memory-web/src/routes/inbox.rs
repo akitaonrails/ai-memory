@@ -241,6 +241,10 @@ pub(crate) async fn handler(
                 session: m.to_session.map(|s| s.to_string()).unwrap_or_default(),
                 expires: m.expires_at.map(|at| at.to_string()).unwrap_or_default(),
                 broadcast: m.broadcast,
+                intent: m
+                    .intent
+                    .map(|intent| intent.as_str().to_owned())
+                    .unwrap_or_default(),
                 state: if expired { "expired" } else { m.state.as_str() }.into(),
                 state_label: if expired {
                     i18n.text("web-expired")
@@ -480,6 +484,7 @@ pub(crate) async fn send(
         subject: Some(input.subject.trim().to_owned()),
         body: input.body.trim().to_owned(),
         nature: ai_memory_core::MessageNature::Unknown,
+        intent: None,
         evidence: None,
         expires_at: None,
         broadcast: false,

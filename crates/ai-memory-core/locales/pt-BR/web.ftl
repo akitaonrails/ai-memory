@@ -694,6 +694,7 @@ web-any-project-agent = Qualquer agente do projeto
 web-for-session-only = Só a sessão { $value0 } pode coletá-la
 web-message-expires-at = Expira em { $value0 }
 web-message-broadcast = Transmissão: cada sessão pode coletá-la uma vez
+web-message-intent = Intenção do remetente: { $value0 }
 web-saving = Salvando…
 web-approved-prefix = { "Aprovado: " }
 web-rejected-prefix = { "Rejeitado: " }
