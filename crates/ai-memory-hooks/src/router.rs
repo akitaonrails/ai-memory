@@ -15986,6 +15986,52 @@ pub(crate) mod tests {
         assert!(!any_file_contains(tmp.path(), b"_ai_memory_assistant"));
     }
 
+    /// The batch route (spool drain, relay) behind the real client transform
+    /// stores a long reply up to `assistant_excerpt_max_bytes`, head and tail
+    /// kept; the 2,000-byte default stays the stored ceiling (#2998).
+    #[tokio::test]
+    async fn batch_assistant_capture_honors_configured_cap_from_the_client_transform() {
+        let reply = format!("REPLY-START {} REPLY-END", "w".repeat(9_000));
+        for (cap, session) in [(8_000usize, "batch-cap-8k"), (2_000, "batch-cap-default")] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = make_state(&tmp).await;
+            state.capture_assistant_enabled = true;
+            state.assistant_excerpt_max_bytes = cap;
+            let state = Arc::new(state);
+
+            let items = vec![opted_in_stop_item(session, &reply)];
+            let response = handle_hook_batch(
+                State(state.clone()),
+                None,
+                None,
+                None,
+                HeaderMap::new(),
+                Json(items),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let observations = state
+                .reader
+                .observations_for_session(stop_session_id(session))
+                .await
+                .unwrap();
+            let stop = observations
+                .iter()
+                .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+                .expect("Stop persisted");
+            assert!(stop.body.len() <= cap, "{} > {cap}", stop.body.len());
+            assert!(
+                stop.body.len() > cap - 100,
+                "stored {} bytes under a {cap} cap",
+                stop.body.len()
+            );
+            assert!(stop.body.starts_with("REPLY-START"), "{:.40}", stop.body);
+            assert!(stop.body.ends_with("REPLY-END"), "head and tail are kept");
+        }
+    }
+
     #[tokio::test]
     async fn assistant_capture_stays_empty_when_server_disabled() {
         let tmp = TempDir::new().unwrap();
