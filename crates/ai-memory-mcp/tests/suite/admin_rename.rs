@@ -366,6 +366,104 @@ async fn rename_project_whitespace_name_returns_422() {
     );
 }
 
+/// `_global` cannot be renamed away or targeted by another project rename:
+/// both directions answer 422 (whether named or addressed by `project_id`)
+/// and leave the projects untouched (#3017).
+#[tokio::test]
+async fn rename_project_refuses_global_scope_both_ways() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    seed_page(&store, &state.wiki, "src").await;
+    seed_page(&store, &state.wiki, ai_memory_core::GLOBAL_SCOPE_PROJECT).await;
+
+    let ws = store
+        .reader
+        .find_workspace("default".to_string())
+        .await
+        .unwrap()
+        .expect("workspace must exist");
+    let src_id = store
+        .reader
+        .find_project(ws, "src".to_string())
+        .await
+        .unwrap()
+        .expect("src project must exist");
+    let global_id = store
+        .reader
+        .find_project(ws, ai_memory_core::GLOBAL_SCOPE_PROJECT.to_string())
+        .await
+        .unwrap()
+        .expect("_global project must exist");
+
+    for (payload, expected_fragment) in [
+        (
+            json!({ "workspace": "default", "from": "src", "to": "_global" }),
+            "reserved for the global preferences scope",
+        ),
+        (
+            json!({
+                "workspace": "default",
+                "project_id": src_id.to_string(),
+                "to": "_global",
+            }),
+            "reserved for the global preferences scope",
+        ),
+        (
+            json!({ "workspace": "default", "from": "_global", "to": "old-global" }),
+            "preferences scope cannot be renamed",
+        ),
+        (
+            json!({
+                "workspace": "default",
+                "project_id": global_id.to_string(),
+                "to": "old-global",
+            }),
+            "preferences scope cannot be renamed",
+        ),
+    ] {
+        let resp = post(state.clone(), "/admin/rename-project", payload).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = body_json(resp).await;
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.contains(expected_fragment), "{body}");
+    }
+
+    assert_eq!(
+        store
+            .reader
+            .find_project(ws, "src".to_string())
+            .await
+            .unwrap(),
+        Some(src_id)
+    );
+    assert_eq!(
+        store
+            .reader
+            .find_project(ws, "_global".to_string())
+            .await
+            .unwrap(),
+        Some(global_id)
+    );
+    assert!(
+        store
+            .reader
+            .find_project(ws, "old-global".to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Control: renaming `src` to an ordinary name still returns 200.
+    let ok_resp = post(
+        state,
+        "/admin/rename-project",
+        json!({ "workspace": "default", "from": "src", "to": "src-renamed" }),
+    )
+    .await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+}
+
 /// Data integrity: page seeded before rename is still found via search
 /// after rename. The `project_id` foreign key is unchanged; only the
 /// name column on the project row changes.

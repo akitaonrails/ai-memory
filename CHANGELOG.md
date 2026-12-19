@@ -19,6 +19,35 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Redacted quoted `auth_header` and bare `token` values containing
+  non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
+  quote instead of skipping them or truncating at the symbol and leaving the
+  tail in clear. Brackets and braces remain excluded so template placeholders
+  (`${VAR}`, `{{VAR}}`) and lone Tier-2 redaction markers keep their form.
+  (#3015)
+- Stopped the `/web` health page from counting vectors on superseded page
+  versions as stale. Vector search reads only latest pages, but the
+  `stale_vectors` check summed every row in `page_embeddings`, so after a
+  model switch it kept warning about old versions' vectors. The
+  `ai-memory embed --force` it suggested drops those only in the workspace
+  it runs on (or one project with `--project`), so vectors elsewhere kept
+  the warning up for good. Each stored triple in the status report now
+  carries `latest_count`, its rows on latest pages, and the check counts
+  only those. (#3019)
+- Stopped the session-page title collision guard from running the full
+  project briefing on every zero-LLM session write and `memory_write_page`
+  call. The guard now reads every latest page title directly, so a failed
+  briefing no longer leaves it with no titles to check. (#3004)
+- Stored a captured Stop reply up to `assistant_excerpt_max_bytes` instead of
+  cutting it to the 2,000-byte tool excerpt cap. The stored body keeps the
+  reply's beginning and ending, scrubbed through the same bounded windows as
+  a long prompt; Stop events without an accepted excerpt keep the old cap.
+  (#2998)
+- Logged reranker concurrency saturation (`RERANK_MAX_IN_FLIGHT`) at `WARN`
+  instead of `DEBUG`, so operators can see searches falling back to the
+  pre-rerank order under load. The warning is written at most once a minute
+  and reports how many saturations it skipped in a `suppressed` field. (#3003)
+
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
@@ -28,12 +57,27 @@ version in [`docs/changelog/`](docs/changelog/):
   Those stayed on disk in clear until the server scrubbed them on delivery.
   A test now fails when a server rule has no shared vector for the client to
   pass. (#2963, #2964)
+- Refused renaming the reserved `_global` preferences scope away or renaming
+  another project onto `_global` in `rename-project` /
+  `POST /admin/rename-project` (`422`), matching the existing `_profile` /
+  `_profile.<user id>` guard and preventing global preference stranding or
+  exposing a `restricted` project through the read-open `default/_global` rule.
+  (#3017)
 - Extended `ai-memory-wikisync sync`'s refusal of lossy imports to a
   non-string `type` or `title`. A server page with `type: [Decision, ADR]` or
   `title: 2026` still exported, but an import after a body-only edit replaced
   the value with the path family's default type or the derived title. Sync
   now names the key and refuses the write, as it does for non-string `tags`
   since #2893. (#2970)
+- Kept a profile statement that pins the workspace or project to one value
+  out of the global profile. `Always pass workspace: "sandbox" and
+  project: "lesson-lab"` seen in two projects became a default for every
+  project, though it names one destination. Such a statement now needs an
+  explicit cross-project scope ("in all my projects"); a rule about the
+  current project or repository, a placeholder value such as
+  `project: "<current repo name>"` and a rule against hardcoding a value
+  still converge. Entries an earlier version
+  wrote stay until `ai-memory profile forget <path>`. (#3010, #3021)
 - Stopped `ai-memory-importer omc-wiki` from overwriting existing pages
   without `--overwrite` on a server started without `--enable-api`. The route
   checks for existing projects and pages through `/api/v1`, which answers a
@@ -42,6 +86,12 @@ version in [`docs/changelog/`](docs/changelog/):
   replaced every page; without it, it refused an existing project. Only the
   API's own JSON `404` now means "absent"; a bare `404` stops the import with
   a hint to start the server with `--enable-api`. (#2972)
+- Stopped a zero-LLM session page titled from a Markdown heading prompt
+  (`# AUDITORIA SEMANAL — …` from a scheduled job) from keeping the `# ` in
+  its title and rendering a doubled `# # …` H1. Both session synthesis paths
+  now drop a leading ATX heading marker, and an optional closing run of `#`,
+  before using a prompt line as the title. `#hashtag` and other non-heading
+  lines are unchanged. (#3005)
 - Refused a Windows device name (`aux.md`, `con.md`, `nul.md`, `com1.md`, …)
   while `ai-memory-importer` plans a destination path. The server refuses such
   a page path, but planning accepted it, so a dry run reported success and a

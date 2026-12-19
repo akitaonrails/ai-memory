@@ -4832,12 +4832,12 @@ struct ExistingPageTitles {
 }
 
 /// Latest page titles for duplicate-title avoidance on the session
-/// page, seen through the same owner visibility as the slot
-/// snapshots. The session's OWN page is excluded: re-consolidation
+/// page. The session's OWN page is excluded: re-consolidation
 /// refreshing its own previous title is correct, not a collision.
-/// Best-effort — a store hiccup degrades to "no context" rather
-/// than failing consolidation. Shared with the MCP `memory_write_page`
-/// session-page path, which writes the same page without a completion.
+/// Best-effort — a store hiccup degrades to the briefing's recent
+/// pages, then to "no titles", rather than failing the write. Shared
+/// with the MCP `memory_write_page` session-page path, which writes
+/// the same page without a completion.
 pub async fn existing_session_page_titles(
     reader: &ReaderPool,
     workspace_id: WorkspaceId,
@@ -4845,11 +4845,27 @@ pub async fn existing_session_page_titles(
     actor: &ai_memory_core::ActorContext,
     session_id: SessionId,
 ) -> Vec<String> {
-    session_page_title_context(reader, workspace_id, project_id, actor, session_id)
+    let own_path = session_page_path(session_id);
+    match reader
+        .latest_titles_and_paths(workspace_id, project_id)
         .await
-        .raw
+    {
+        Ok(all) => titles_except(all, &own_path),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "latest-title query failed; collision guard limited to recent pages"
+            );
+            briefing_page_titles(reader, workspace_id, project_id, actor, &own_path)
+                .await
+                .raw
+        }
+    }
 }
 
+/// [`existing_session_page_titles`] plus the bounded prompt list the LLM
+/// consolidation prompt shows, seen through the same owner visibility as
+/// the slot snapshots.
 async fn session_page_title_context(
     reader: &ReaderPool,
     workspace_id: WorkspaceId,
@@ -4857,8 +4873,43 @@ async fn session_page_title_context(
     actor: &ai_memory_core::ActorContext,
     session_id: SessionId,
 ) -> ExistingPageTitles {
-    let own_path = format!("sessions/{session_id}.md");
+    let own_path = session_page_path(session_id);
+    let mut titles = briefing_page_titles(reader, workspace_id, project_id, actor, &own_path).await;
     match reader
+        .latest_titles_and_paths(workspace_id, project_id)
+        .await
+    {
+        Ok(all) => titles.raw = titles_except(all, &own_path),
+        Err(err) => warn!(
+            error = %err,
+            "latest-title query failed; collision guard limited to recent pages"
+        ),
+    }
+    titles
+}
+
+fn session_page_path(session_id: SessionId) -> String {
+    format!("sessions/{session_id}.md")
+}
+
+fn titles_except(all: Vec<(String, String)>, own_path: &str) -> Vec<String> {
+    all.into_iter()
+        .filter(|(_, path)| path != own_path)
+        .map(|(title, _)| title)
+        .collect()
+}
+
+/// The briefing's recent, pinned, rule, slot and settled pages. Its
+/// recent-pages slice stops at the newest 100, so the collision guard
+/// only falls back to these titles when the full latest-title query fails.
+async fn briefing_page_titles(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    actor: &ai_memory_core::ActorContext,
+    own_path: &str,
+) -> ExistingPageTitles {
+    let brief = match reader
         .briefing_for_project(
             workspace_id,
             project_id,
@@ -4868,55 +4919,34 @@ async fn session_page_title_context(
         )
         .await
     {
-        Ok(brief) => {
-            let pages = brief
-                .recent_pages
-                .into_iter()
-                .chain(brief.pinned)
-                .chain(brief.rules)
-                .chain(brief.slots)
-                .map(|p| (p.title, p.path))
-                .chain(brief.settled.into_iter().map(|p| (p.title, p.path)));
-            let mut titles = ExistingPageTitles::default();
-            for (title, path) in pages {
-                if path == own_path {
-                    continue;
-                }
-                if titles.prompt.len() < EXISTING_TITLES_PROMPT_LIMIT {
-                    titles.prompt.push(format!("{title} (path: {path})"));
-                }
-                titles.raw.push(title);
-            }
-            // The briefing only sees the newest 100 pages, so an older page
-            // with the same title would slip past the guard and surface later
-            // as a lint duplicate. Check against every latest page instead;
-            // a failure here degrades to the briefing titles, like before.
-            match reader
-                .latest_titles_and_paths(workspace_id, project_id)
-                .await
-            {
-                Ok(all) => {
-                    titles.raw = all
-                        .into_iter()
-                        .filter(|(_, path)| *path != own_path)
-                        .map(|(title, _)| title)
-                        .collect();
-                }
-                Err(err) => warn!(
-                    error = %err,
-                    "latest-title query failed; collision guard limited to recent pages"
-                ),
-            }
-            titles
-        }
+        Ok(brief) => brief,
         Err(err) => {
             warn!(
                 error = %err,
                 "existing-title query failed; skipping duplicate-title context"
             );
-            ExistingPageTitles::default()
+            return ExistingPageTitles::default();
         }
+    };
+    let pages = brief
+        .recent_pages
+        .into_iter()
+        .chain(brief.pinned)
+        .chain(brief.rules)
+        .chain(brief.slots)
+        .map(|p| (p.title, p.path))
+        .chain(brief.settled.into_iter().map(|p| (p.title, p.path)));
+    let mut titles = ExistingPageTitles::default();
+    for (title, path) in pages {
+        if path == own_path {
+            continue;
+        }
+        if titles.prompt.len() < EXISTING_TITLES_PROMPT_LIMIT {
+            titles.prompt.push(format!("{title} (path: {path})"));
+        }
+        titles.raw.push(title);
     }
+    titles
 }
 
 /// Shared collision backstop for every session-page write path: the

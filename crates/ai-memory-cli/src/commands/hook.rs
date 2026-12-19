@@ -15262,6 +15262,7 @@ mod tests {
                     skip_wiki_checkpoints: true,
                     index_file_paths: true,
                 };
+                let ingest = hook_state.ingest_semaphore.clone();
                 let app = hook_router(hook_state)
                     .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -15269,12 +15270,12 @@ mod tests {
                 let handle = tokio::spawn(async move {
                     let _ = axum::serve(listener, app).await;
                 });
-                (store, ingest_metrics, url, handle)
+                (store, ingest_metrics, ingest, url, handle)
             }
         };
 
-        let (spool_store, spool_metrics, spool_url, _srv1) = start_server().await;
-        let (direct_store, direct_metrics, direct_url, _srv2) = start_server().await;
+        let (spool_store, spool_metrics, _, spool_url, _srv1) = start_server().await;
+        let (direct_store, direct_metrics, direct_ingest, direct_url, _srv2) = start_server().await;
 
         let api_secret_core = "K9j8H7g6F5d4S3a2Q1w0E9r8T7y6U5i4O3p2";
         let api_key = format!("sk-ant-api03-{api_secret_core}");
@@ -15641,21 +15642,22 @@ mod tests {
                 other => panic!("unexpected drain outcome: {other:?}"),
             }
 
-            // Wait briefly for the async single-route direct `/hook` insert to commit.
             let canonical_sid = ai_memory_core::SessionId::from_native(native_sid);
             let direct_obs = {
-                let mut found = Vec::new();
-                for _ in 0..50 {
-                    found = direct_store
-                        .reader
-                        .observations_for_session(canonical_sid)
-                        .await
-                        .unwrap_or_default();
-                    if !found.is_empty() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                // A direct /hook can commit the observation before recording
+                // file-path metrics. Its worker holds a permit through both.
+                let _idle = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    direct_ingest.acquire_many(DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT as u32),
+                )
+                .await
+                .expect("direct hook worker did not finish")
+                .unwrap();
+                let mut found = direct_store
+                    .reader
+                    .observations_for_session(canonical_sid)
+                    .await
+                    .unwrap();
                 assert_eq!(found.len(), 1, "direct obs missing for {native_sid}");
                 found.remove(0)
             };

@@ -266,6 +266,15 @@ becomes an entry when:
   entry, so a statement the classifier splits into two topics does not
   produce duplicate pages.
 
+A statement that pins the workspace or project to one quoted value
+(`workspace: "sandbox"`, `project = 'lesson-lab'`) never becomes an entry
+unless you scoped it beyond the project in the same sentence. However many
+projects repeat it, it points at one destination and is no default for the
+others. A statement about "the current project" or "this repository" names no
+value and converges as usual, and so does a placeholder value
+(`project: "<current repo name>"`, `workspace: "$(basename $PWD)"`) or a rule
+against hardcoding one (`Never hardcode workspace: "default"`).
+
 A habit below either threshold stays out of `profile/`; `profile review` lists
 such habits alongside how many more projects or sessions each needs. A language
 used in at least `min_projects` projects becomes a `profile/stack/<language>.md`
