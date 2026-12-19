@@ -246,12 +246,12 @@ pub fn apply_assistant_backstop(env: &mut HookEnvelope, server_enabled: bool, ma
         // cut where the configured cap (#2118) is applied. Head-and-tail, so the
         // stored excerpt keeps the reply's beginning and its final result rather
         // than only the tail.
-        let excerpt = truncate_utf8_bytes_head_tail(
-            &protocol.excerpt,
-            max_bytes.min(OBSERVATION_BODY_MAX_BYTES),
-        );
+        let cap = max_bytes.min(OBSERVATION_BODY_MAX_BYTES);
+        let excerpt = truncate_utf8_bytes_head_tail(&protocol.excerpt, cap);
         if !excerpt.is_empty() {
             env.body_excerpt = Some(excerpt);
+            // The durable body must honor the same cap (#2998).
+            env.assistant_excerpt_cap = Some(cap);
         }
     }
 }

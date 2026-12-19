@@ -162,6 +162,20 @@ const CAPABILITY_WORDS: &[&str] = &[
     "subagentes",
 ];
 
+/// The arguments that route an ai-memory call to one workspace or project.
+/// A rule that pins one of them to a literal value ("pass workspace:
+/// \"sandbox\"") names a destination, not a habit: the same words in several
+/// projects all point at that one place, so they are no default for others
+/// (#3010). A rule about "the current project" names no value and still
+/// travels.
+const COORDINATE_KEYS: &[&str] = &["workspace", "project"];
+
+/// Characters that open a quoted coordinate value.
+const VALUE_QUOTES: [char; 5] = ['"', '\'', '`', '\u{201c}', '\u{2018}'];
+
+/// Characters that close a quoted coordinate key or value.
+const CLOSING_QUOTES: [char; 5] = ['"', '\'', '`', '\u{201d}', '\u{2019}'];
+
 /// Disabling language that has no ordinary negation. These words belong to
 /// the capability filter only: treating "off" as "not" in every topic's
 /// ruling would change how unrelated preferences are compared.
@@ -872,6 +886,53 @@ fn forgoes_a_capability(padded: &str) -> bool {
             || CAPABILITY_BAN_WORDS
                 .iter()
                 .any(|word| has_phrase(padded, word)))
+}
+
+/// Whether `text` pins a [`COORDINATE_KEYS`] argument to a quoted value
+/// (`workspace: "sandbox"`, `"project" = 'lesson-lab'`).
+// Quoted values only: an unquoted `workspace=sandbox` still travels, so prose
+// that merely mentions the arguments is not mistaken for a pin.
+fn names_fixed_coordinates(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    COORDINATE_KEYS.iter().any(|key| {
+        lower.match_indices(key).any(|(at, _)| {
+            let before = &lower[..at];
+            let starts_word = !before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            // "Never hardcode workspace: \"default\"" forbids the pin;
+            // "Don't forget to pass workspace: \"sandbox\"" still sets it.
+            let clause = before
+                .rsplit(['.', ';', '!', '?', '\n'])
+                .next()
+                .unwrap_or(before);
+            let forbids_pin = ruling_sequence(clause).iter().any(|word| word == "not")
+                && clause
+                    .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                    .any(|word| word.starts_with("hardcod") || word.starts_with("hard-cod"));
+            starts_word
+                && !forbids_pin
+                && lower[at + key.len()..]
+                    .trim_start_matches(CLOSING_QUOTES)
+                    .trim_start()
+                    .strip_prefix([':', '='])
+                    .and_then(|value| value.trim_start().strip_prefix(VALUE_QUOTES))
+                    .is_some_and(names_a_destination)
+        })
+    })
+}
+
+/// Whether a quoted value, read from just after its opening quote, names a
+/// destination rather than a placeholder (`"<current repo name>"`,
+/// `"$(basename $PWD)"`, `"{workspace}"`).
+fn names_a_destination(value: &str) -> bool {
+    let value = value.split(CLOSING_QUOTES).next().unwrap_or(value);
+    !value.starts_with(['<', '$', '{', '\u{2026}'])
+        && !value.starts_with("...")
+        && !value
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "current" || word == "this")
 }
 
 /// Whether `text` was written by a program calling the agent as an API.
@@ -1749,6 +1810,14 @@ pub fn converge_with_options(
                         .unwrap_or_default(),
                     &row.candidate.statement,
                 ))
+        {
+            continue;
+        }
+        // A rule pinned to one workspace or project stays with it unless the
+        // user said it holds across projects (#3010).
+        if (names_fixed_coordinates(&row.candidate.quote)
+            || names_fixed_coordinates(&row.candidate.statement))
+            && generality_of(&row.candidate.quote) != ProfileGenerality::General
         {
             continue;
         }
@@ -4239,6 +4308,44 @@ mod tests {
         assert_eq!(applies_to_for("Use pnpm and vitest"), ["javascript"]);
         assert_eq!(applies_to_for("Run cargo clippy"), ["rust"]);
         assert!(applies_to_for("Write small commits").is_empty());
+    }
+
+    #[test]
+    fn a_fixed_workspace_or_project_value_needs_an_explicit_cross_project_scope() {
+        for fixed in [
+            r#"Always pass workspace: "sandbox" in every call."#,
+            "Sempre use project = 'lesson-lab' nas escritas.",
+            r#"Always send {"project": "lesson-lab"} with each write."#,
+            "Always pass workspace: \u{2018}sandbox\u{2019} in every call.",
+            r#"Don't forget to pass workspace: "sandbox"."#,
+            r#"Do not omit project: "lesson-lab" in any call."#,
+        ] {
+            assert!(names_fixed_coordinates(fixed), "{fixed}");
+            let alpha = row("alpha", fixed, day(1), ProfileGenerality::Project);
+            let beta = row("beta", fixed, day(3), ProfileGenerality::Project);
+            let plan = converge(&[&alpha, &beta], &[], &[], 2, 1);
+            assert!(plan.writes.is_empty(), "{fixed}");
+            assert!(plan.waiting.is_empty(), "{fixed}");
+        }
+        for travels in [
+            "Always use the current repository marker.",
+            "Always pass the current project explicitly.",
+            "Never mix projects: keep one workspace per client.",
+            r#"Always pass project: "<current repo name>" on every write."#,
+            r#"Always pass project: "$(basename $PWD)" on every write."#,
+            r#"Always pass workspace: "{workspace}" on every write."#,
+            r#"Never hardcode workspace: "default"; pass the current project."#,
+            r#"Don't hard-code project: "x"; use the current one."#,
+        ] {
+            assert!(!names_fixed_coordinates(travels), "{travels}");
+        }
+        // The LLM's General label does not count as a cross-project scope.
+        let unscoped = r#"Always pass workspace: "sandbox" in every call."#;
+        let labelled = row("alpha", unscoped, day(1), ProfileGenerality::General);
+        assert!(converge(&[&labelled], &[], &[], 2, 1).writes.is_empty());
+        let scoped = r#"In all my projects, pass workspace: "sandbox" on every write."#;
+        let general = row("alpha", scoped, day(1), ProfileGenerality::General);
+        assert_eq!(converge(&[&general], &[], &[], 2, 1).writes.len(), 1);
     }
 
     #[test]
