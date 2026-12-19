@@ -41,12 +41,14 @@ version in [`docs/changelog/`](docs/changelog/):
   instead of `DEBUG`, so operators can see searches falling back to the
   pre-rerank order under load. The warning is written at most once a minute
   and reports how many saturations it skipped in a `suppressed` field. (#3003)
-- Created the POSIX hook bundle's state, spool, briefed-marker and
-  session-id directories owner-only whatever the caller's umask. The bundle
-  ran a plain `mkdir -p` for them, so a permissive umask left the shared
-  data directory and the spool traversable by other local accounts, while
-  the PowerShell bundle and the native writer already made each directory
-  private. An existing directory keeps the operator's mode.
+- Created the hook clients' state, spool, briefed-marker and session-id
+  directories owner-only whatever the caller's umask. The POSIX shell
+  bundle ran a plain `mkdir -p` for them and the native `ai-memory hook`
+  client created its marker and session-id directories the same way, so a
+  permissive umask could leave the data directory and those state files
+  readable by other local accounts. The spool and the PowerShell bundle
+  already made theirs private. An existing directory keeps the operator's
+  mode. (#3030)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
