@@ -356,8 +356,12 @@ sends `profile_digest=0` after the first, which also stops the notice.
 defaults to five entries; `recent_sessions_limit` raises that limit up to 50.
 `memory_handoff_list` names the session as `newer_unended_session` when it is
 newer than every open handoff. `memory_read_session_observations` without a
-`session_id` reads from the same ordering: the newest other session in the
-caller session's cwd, then the newest other session in the scope.
+`session_id` looks at the 16 most recently active sessions in the last 30
+days. It prefers the newest other session in the caller's working directory,
+then the newest other session in the scope. A client that forwards its hook
+session id gets that preference as soon as the session row records its cwd,
+even before the first prompt. If no other session has recent work, the tool
+falls back to the latest completed session other than the caller's.
 
 **Session-start project brief:** when the project's marker sets
 `[briefing] inject_on_session_start`, `GET /handoff` appends a brief of the

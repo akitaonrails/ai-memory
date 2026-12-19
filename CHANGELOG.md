@@ -111,6 +111,10 @@ version in [`docs/changelog/`](docs/changelog/):
   message and a sender you cannot read. The project page now names an
   untitled message the way `/inbox` does instead of showing `(no subject)`.
   (#2980)
+- Fixed `memory_read_session_observations` without a `session_id` picking
+  another checkout's work before the caller's first prompt. The default
+  now uses the caller's recorded working directory from session start and
+  skips the caller even when falling back to completed sessions. (#1512)
 - Opened a session from the management console at its first observation. The
   session list's "Inspect" link carried the list's own `offset`, so on the
   second page of sessions (offset 20) the session screen skipped its first 20
