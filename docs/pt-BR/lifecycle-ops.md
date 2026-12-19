@@ -648,6 +648,13 @@ Move um projeto para um espaço de trabalho **diferente**. Diferente de `rename-
 O destino decide qual das duas estratégias é executada, relatada como
 `moved_via` na resposta:
 
+O escopo de preferências `_global` e perfis privados (`_profile.<user id>`)
+não podem ser movidos entre espaços de trabalho: `POST /admin/move-project`
+recusa ambos (por nome ou `project_id`, e via `merge-workspace`) com `422`, e
+`ai_memory_store::ops::move_project_workspace` recusa ambos com
+`StoreError::InvalidProjectName`. Um `_profile` de espaço de trabalho continua
+podendo ser movido com seu espaço de trabalho.
+
 **1. Destino novo → `"true-move"` (sem perdas, o caso comum).**
 Quando o espaço de trabalho de destino **não** possui nenhum projeto com o mesmo nome, a movimentação é
 uma recarimbagem de baixo nível:
