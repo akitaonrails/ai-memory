@@ -37,6 +37,11 @@ version in [`docs/changelog/`](docs/changelog/):
   reply's beginning and ending, scrubbed through the same bounded windows as
   a long prompt; Stop events without an accepted excerpt keep the old cap.
   (#2998)
+- Logged reranker concurrency saturation (`RERANK_MAX_IN_FLIGHT`) at `WARN`
+  instead of `DEBUG`, so operators can see searches falling back to the
+  pre-rerank order under load. The warning is written at most once a minute
+  and reports how many saturations it skipped in a `suppressed` field. (#3003)
+
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
