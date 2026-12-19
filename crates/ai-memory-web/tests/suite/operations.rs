@@ -826,12 +826,17 @@ async fn operations_pending_mail_skips_expired_messages_before_pagination() {
         let rows = page.matches(r#"class="mail-row""#).count();
         if suffix == "&state=" {
             assert_eq!(rows, 50, "all history still includes unswept mail");
+            assert_eq!(page.matches(r#"data-state="expired""#).count(), 50);
+            assert!(!page.contains(r#"data-message-action="begin""#));
         } else {
             assert_eq!(
                 rows, 1,
                 "pending rows should match the badge for {suffix:?}"
             );
             assert!(page.contains(&live), "the live message belongs on page one");
+            if suffix.is_empty() {
+                assert!(page.contains(r#"data-message-action="begin""#));
+            }
         }
     }
 }
