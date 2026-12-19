@@ -620,7 +620,14 @@ mod tests {
         let path = data.join("auth.json");
         save_entry(&path, "test", Some(sample_entry())).unwrap();
 
+        // `icacls /save` SDDL abbreviates the built-in local Administrator
+        // (`S-1-5-21-...-500`, which GitHub Actions Windows runners use) as `LA`.
         let owner = current_account_sid().unwrap();
+        let owner = if owner.starts_with("S-1-5-21-") && owner.ends_with("-500") {
+            "LA".to_owned()
+        } else {
+            owner
+        };
         let sids = allowed_sids(&path);
         assert!(
             !sids.is_empty() && sids.iter().all(|sid| *sid == owner),
