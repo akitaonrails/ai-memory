@@ -111,6 +111,13 @@ version in [`docs/changelog/`](docs/changelog/):
   message and a sender you cannot read. The project page now names an
   untitled message the way `/inbox` does instead of showing `(no subject)`.
   (#2980)
+- Restricted the shared LLM credential file to the current account on
+  Windows. `<data_dir>/auth.json` holds OAuth access and refresh tokens, and
+  the atomic write set `0600` only on Unix, so on Windows the file inherited
+  whatever the data dir's ancestors grant (a sandbox group on
+  `%LOCALAPPDATA%`, say). It now opens with share mode 0 and an owner-only
+  access list before any bytes land, the same shape the hook token files
+  use.
 - Opened a session from the management console at its first observation. The
   session list's "Inspect" link carried the list's own `offset`, so on the
   second page of sessions (offset 20) the session screen skipped its first 20
