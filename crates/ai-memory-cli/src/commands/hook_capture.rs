@@ -1459,8 +1459,17 @@ pub(crate) async fn post_attach_poll(
         .ok()
 }
 
+/// Backoff before retrying a transient workstream finish refusal once.
+const WORKSTREAM_FINISH_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
 /// Best-effort `POST /workstream/runs/{id}/finish` batch upload for a
 /// hook-attached session's `Stop` or `SessionEnd` sync (#2113).
+///
+/// A transient refusal (429 backpressure, 408, 5xx, or a post-connect timeout)
+/// is retried once after a short backoff: dropping the batch mid-catch-up
+/// otherwise truncates the import until the next hook (#2890). Replay is safe
+/// because `finish_workstream_run` skips already-stored `event_id`s. Connect
+/// failures and permanent 4xx refusals are not retried.
 pub(crate) async fn post_workstream_finish(
     client: &reqwest::Client,
     url: &str,
@@ -1468,36 +1477,57 @@ pub(crate) async fn post_workstream_finish(
     timeout: Duration,
     request: &ai_memory_core::FinishManagedRunRequest,
 ) -> bool {
-    let mut req = client
-        .post(url)
-        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
-        .timeout(timeout)
-        .json(request);
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    }
-    let result = req.send().await;
-    let success = result.as_ref().is_ok_and(|resp| resp.status().is_success());
-    // A short catch-up in CI otherwise shows only the event count (#2890).
-    // Keep URLs, session IDs and transcript contents out of test output.
-    #[cfg(test)]
-    if !success {
-        let reason = match &result {
-            Ok(resp) => format!("HTTP {}", resp.status()),
-            Err(err) => format!(
-                "transport error (timeout={}, connect={})",
-                err.is_timeout(),
-                err.is_connect()
-            ),
+    let mut attempt = 0_u8;
+    loop {
+        let mut req = client
+            .post(url)
+            .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+            .timeout(timeout)
+            .json(request);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let result = req.send().await;
+        let success = result.as_ref().is_ok_and(|resp| resp.status().is_success());
+        if success {
+            return true;
+        }
+        let retryable = match &result {
+            Ok(resp) => {
+                let status = resp.status();
+                status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status.is_server_error()
+            }
+            Err(err) => err.is_timeout() && !err.is_connect(),
         };
-        eprintln!(
-            "workstream finish failed: {reason}; events={}, has_cursor={}, complete={}",
-            request.events.len(),
-            request.source_cursor.is_some(),
-            request.complete
-        );
+        let will_retry = retryable && attempt == 0;
+        if will_retry {
+            attempt = 1;
+            tokio::time::sleep(WORKSTREAM_FINISH_RETRY_BACKOFF).await;
+            continue;
+        }
+        // A short catch-up in CI otherwise shows only the event count (#2890).
+        // Keep URLs, session IDs and transcript contents out of test output.
+        #[cfg(test)]
+        {
+            let reason = match &result {
+                Ok(resp) => format!("HTTP {}", resp.status()),
+                Err(err) => format!(
+                    "transport error (timeout={}, connect={})",
+                    err.is_timeout(),
+                    err.is_connect()
+                ),
+            };
+            eprintln!(
+                "workstream finish failed: {reason}; events={}, has_cursor={}, complete={}",
+                request.events.len(),
+                request.source_cursor.is_some(),
+                request.complete
+            );
+        }
+        return false;
     }
-    success
 }
 
 #[cfg(test)]
@@ -1561,6 +1591,72 @@ mod tests {
             let _ = stream.write_all(response.as_bytes()).await;
         });
         format!("http://{addr}/handoff")
+    }
+
+    /// Answer one connection per scripted status, in order, and count the
+    /// requests that arrived. Connections past the script are not accepted.
+    async fn serve_statuses(
+        statuses: &'static [&'static str],
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        tokio::spawn(async move {
+            for status in statuses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/workstream/runs/x/finish"), seen)
+    }
+
+    /// #2890: a transient refusal is retried once and only once; a permanent
+    /// 4xx is never retried. Controls: success needs no retry, and a refusal
+    /// that persists still fails after the single replay.
+    #[tokio::test]
+    async fn workstream_finish_retries_one_transient_refusal_only() {
+        let request = ai_memory_core::FinishManagedRunRequest {
+            native_session_id: None,
+            source_cursor: None,
+            events: Vec::new(),
+            complete: false,
+            checkpoint: ai_memory_core::WorkstreamCheckpoint::default(),
+            losses: Vec::new(),
+            exit_code: None,
+        };
+        let client = reqwest::Client::new();
+        let timeout = Duration::from_secs(5);
+        let cases: [(&'static [&'static str], bool, usize); 7] = [
+            (&["200 OK"], true, 1),
+            (&["429 Too Many Requests", "200 OK"], true, 2),
+            (&["503 Service Unavailable", "200 OK"], true, 2),
+            (&["408 Request Timeout", "200 OK"], true, 2),
+            (
+                &["429 Too Many Requests", "429 Too Many Requests", "200 OK"],
+                false,
+                2,
+            ),
+            (&["400 Bad Request", "200 OK"], false, 1),
+            (&["409 Conflict", "200 OK"], false, 1),
+        ];
+        for (statuses, delivered, requests) in cases {
+            let (url, seen) = serve_statuses(statuses).await;
+            let ok = post_workstream_finish(&client, &url, None, timeout, &request).await;
+            assert_eq!(ok, delivered, "{statuses:?}");
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                requests,
+                "{statuses:?}"
+            );
+        }
     }
 
     /// Accept one connection and never answer it, holding the stream open so

@@ -396,10 +396,13 @@ fn dispatch_backfill_close(
         .filter(|cwd| !cwd.is_empty())
         .map_or_else(String::new, |cwd| format!("&cwd={}", url_encode(cwd)));
     let base = server_url.trim_end_matches('/');
-    let event_url = format!(
-        "{base}/hook?event=session-end&agent={agent}&session_id={session_id}{cwd_qs}",
-        agent = candidate.agent_kind.as_str(),
-        session_id = url_encode(&candidate.session_id),
+    let event_url = hook_url(
+        base,
+        &format!(
+            "/hook?event=session-end&agent={agent}&session_id={session_id}{cwd_qs}",
+            agent = candidate.agent_kind.as_str(),
+            session_id = url_encode(&candidate.session_id),
+        ),
     );
     let spool = hook_spool::spool_dir(dd);
     let entry = hook_spool::entry_for(event_url, payload, auth_token, oidc_present);
@@ -1367,7 +1370,12 @@ const MAX_ANTIGRAVITY_TRANSCRIPT_CURSORS: usize = 256;
 const MAX_ANTIGRAVITY_TRANSCRIPT_CURSOR_BYTES: u64 = 16 * 1024;
 /// Filesystem work for transcript recovery must not hold up the harness. A
 /// timeout leaves the cursor untouched, so the next hook retries the read.
+#[cfg(not(test))]
 const ANTIGRAVITY_TRANSCRIPT_READ_BUDGET: Duration = Duration::from_millis(100);
+// A late transcript worker defers prompts to the next hook. Give ordering
+// tests room for CI scheduling. The deadline test passes its own short budget.
+#[cfg(test)]
+const ANTIGRAVITY_TRANSCRIPT_READ_BUDGET: Duration = Duration::from_secs(5);
 
 /// `<data_dir>/hook-state/antigravity-transcripts/<conversationId>.json`.
 fn antigravity_transcript_cursor_path(data_dir: &Path, conversation: &str) -> PathBuf {
@@ -3018,9 +3026,12 @@ where
             }
             let ingest_key =
                 native_tool_key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-            let event_url = format!(
-                "{base}/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
-                args.event, args.agent, hook_qs, capture_qs
+            let event_url = hook_url(
+                base,
+                &format!(
+                    "/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
+                    args.event, args.agent, hook_qs, capture_qs
+                ),
             );
             let entry =
                 hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
@@ -15251,6 +15262,7 @@ mod tests {
                     skip_wiki_checkpoints: true,
                     index_file_paths: true,
                 };
+                let ingest = hook_state.ingest_semaphore.clone();
                 let app = hook_router(hook_state)
                     .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -15258,12 +15270,12 @@ mod tests {
                 let handle = tokio::spawn(async move {
                     let _ = axum::serve(listener, app).await;
                 });
-                (store, ingest_metrics, url, handle)
+                (store, ingest_metrics, ingest, url, handle)
             }
         };
 
-        let (spool_store, spool_metrics, spool_url, _srv1) = start_server().await;
-        let (direct_store, direct_metrics, direct_url, _srv2) = start_server().await;
+        let (spool_store, spool_metrics, _, spool_url, _srv1) = start_server().await;
+        let (direct_store, direct_metrics, direct_ingest, direct_url, _srv2) = start_server().await;
 
         let api_secret_core = "K9j8H7g6F5d4S3a2Q1w0E9r8T7y6U5i4O3p2";
         let api_key = format!("sk-ant-api03-{api_secret_core}");
@@ -15630,21 +15642,22 @@ mod tests {
                 other => panic!("unexpected drain outcome: {other:?}"),
             }
 
-            // Wait briefly for the async single-route direct `/hook` insert to commit.
             let canonical_sid = ai_memory_core::SessionId::from_native(native_sid);
             let direct_obs = {
-                let mut found = Vec::new();
-                for _ in 0..50 {
-                    found = direct_store
-                        .reader
-                        .observations_for_session(canonical_sid)
-                        .await
-                        .unwrap_or_default();
-                    if !found.is_empty() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                // A direct /hook can commit the observation before recording
+                // file-path metrics. Its worker holds a permit through both.
+                let _idle = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    direct_ingest.acquire_many(DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT as u32),
+                )
+                .await
+                .expect("direct hook worker did not finish")
+                .unwrap();
+                let mut found = direct_store
+                    .reader
+                    .observations_for_session(canonical_sid)
+                    .await
+                    .unwrap();
                 assert_eq!(found.len(), 1, "direct obs missing for {native_sid}");
                 found.remove(0)
             };
@@ -15900,6 +15913,29 @@ mod tests {
         assert!(proc_url.contains("auto_handoff=0"), "{proc_url}");
     }
 
+    #[derive(Clone)]
+    struct FailFinishOnce {
+        seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: usize,
+        failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn fail_finish_once(
+        axum::extract::State(state): axum::extract::State<FailFinishOnce>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        use std::sync::atomic::Ordering;
+        if request.uri().path().ends_with("/finish") {
+            let seen = state.seen.fetch_add(1, Ordering::SeqCst) + 1;
+            if seen == state.fail_at && !state.failed.swap(true, Ordering::SeqCst) {
+                return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+        }
+        next.run(request).await
+    }
+
     #[tokio::test]
     async fn hook_attach_claude_stop_and_session_end_catch_up_over_4096_events() {
         use ai_memory_hooks::{
@@ -16001,7 +16037,20 @@ mod tests {
             home_dir: Some(home.to_string_lossy().into_owned()),
             trusted_proxy_identity: false,
         };
-        let app = hook_router(hook_state).merge(workstream_router(ws_state));
+        // #2890: deterministically inject a transient refusal on the 8th
+        // 512-event finish batch (the last of Page 1). The import must retry it
+        // instead of silently stopping at 3,584 events.
+        let fail_finish = FailFinishOnce {
+            seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_at: 8,
+            failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let app = hook_router(hook_state)
+            .merge(workstream_router(ws_state))
+            .layer(axum::middleware::from_fn_with_state(
+                fail_finish.clone(),
+                fail_finish_once,
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_url = format!("http://{addr}");
@@ -16095,6 +16144,10 @@ mod tests {
         assert_eq!(
             tail_after_stop1[0].sequence, 4_096,
             "first Stop must import Page 1 (4,096 events) and advance source_cursor"
+        );
+        assert!(
+            fail_finish.failed.load(std::sync::atomic::Ordering::SeqCst),
+            "the one-shot transient 429 must have been injected"
         );
         assert_eq!(tail_after_stop1[0].content, "stop-turn-4095");
 

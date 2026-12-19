@@ -5,7 +5,7 @@
 {% if !knowledge.sources.is_empty() %}<ul class="knowledge-sources">{% for source in knowledge.sources %}<li><strong>{{ source.kind }}</strong> · <time datetime="{{ source.at }}">{{ source.at }}</time><br>{% if source.href != "" %}<a href="{{ source.href }}">{{ i18n.label(source.label) }} ↗</a>{% else %}{{ i18n.label(source.label) }}{% endif %}</li>{% endfor %}</ul>{% endif %}
 <nav class="usage-pagination" aria-label="{{ i18n.text("web-evidence-pages") }}">{% if knowledge.newer != "" %}<a href="{{ knowledge.newer }}">{{ i18n.text("web-newer-sources") }}</a>{% endif %}{% if knowledge.older != "" %}<a href="{{ knowledge.older }}">{{ i18n.text("web-older-sources") }}</a>{% endif %}</nav>
 <h2>{{ i18n.text("web-declared-contradictions") }}</h2><p class="section-note">{{ i18n.one("web-knowledge-live-edges", knowledge.disagreement_count) }}</p>
-<ul>{% for edge in knowledge.disagreements %}<li>{{ edge.direction }}: <a href="{{ edge.href }}">{{ edge.title }}</a></li>{% endfor %}</ul>
+<ul>{% for edge in knowledge.disagreements %}<li>{{ i18n.label(edge.direction) }}: <a href="{{ edge.href }}">{{ edge.title }}</a></li>{% endfor %}</ul>
 </details>
 <details {% if knowledge.query != "" %}open{% endif %}><summary>{{ i18n.text("web-why-was-this-page-retrieved") }}</summary>
 {% if knowledge.query != "" %}<p>{{ i18n.text("web-query") }} <strong>{{ knowledge.query }}</strong> · <a href="{{ knowledge.search_href }}">{{ i18n.text("web-search-with-this-context") }}</a></p><a class="secondary-button" href="{{ knowledge.explain_href }}">{{ i18n.text("web-recompute-explanation") }}</a>{% endif %}

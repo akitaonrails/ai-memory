@@ -1615,6 +1615,36 @@ async fn sync_refuses_to_drop_server_tags_on_a_body_only_edit() {
 }
 
 #[tokio::test]
+async fn sync_refuses_to_drop_a_non_string_type_or_title_on_a_body_only_edit() {
+    for (key, value) in [("type", json!(["Decision", "ADR"])), ("title", json!(2026))] {
+        let mut page = decision();
+        page.frontmatter[key] = value.clone();
+        page.pinned = false;
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        let args = sync_args(addr, &dest, None);
+        sync(addr, &dest).await.expect("initial export");
+
+        let path = dest.join("decisions/db.md");
+        let edit = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edit).unwrap();
+
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked, "{key}: {value}");
+        let err = sync(addr, &dest).await.expect_err("would lose the value");
+        assert!(err.to_string().contains("refused"), "{key}: {err}");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0, "{key}");
+        assert_eq!(
+            fixture.page("decisions/db.md").unwrap().frontmatter[key],
+            value
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), edit);
+    }
+}
+
+#[tokio::test]
 async fn sync_refuses_to_replace_a_custom_okf_type_on_import() {
     let mut custom = decision();
     custom.frontmatter["type"] = json!("Terminology");

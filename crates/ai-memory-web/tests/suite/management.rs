@@ -233,3 +233,72 @@ async fn management_form_refuses_cross_site_metadata_and_a_missing_origin() {
     }
     assert_eq!(engine.purges.load(Ordering::SeqCst), 0);
 }
+
+/// The session list's `offset` pages the list. "Inspect" opens the session at
+/// its first observation, so the link must not carry the list's offset into
+/// the observation listing.
+#[tokio::test]
+async fn inspect_opens_a_session_at_its_first_observation() {
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let recorded = Arc::clone(&seen);
+    let backend = Router::new()
+        .route("/auth/me", get(engine_me))
+        .route(
+            "/management/v1/projects",
+            get(|| async {
+                Json(
+                    json!({"projects": [{"workspace_name": "default", "project_name": "scratch"}]}),
+                )
+            }),
+        )
+        .route(
+            "/management/v1/sessions",
+            get(|| async {
+                Json(json!({"page_size": 20, "sessions": [{
+                    "session_id": SESSION, "actor_user": "", "agent_kind": "claude-code",
+                    "started_at": "2026-01-01T00:00:00Z", "ended_at": null,
+                    "observation_count": 5
+                }]}))
+            }),
+        )
+        .route(
+            "/management/v1/sessions/{session}/observations",
+            get(
+                move |axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                    let recorded = Arc::clone(&recorded);
+                    async move {
+                        recorded.lock().unwrap().push(query.unwrap_or_default());
+                        Json(json!({"page_size": 50, "total": 5, "records": []}))
+                    }
+                },
+            ),
+        );
+    let app = Router::new().nest("/memory", management::router("/memory", backend));
+    let list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/memory/manage/sessions?workspace=default&project=scratch&offset=20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = body_text(list).await;
+    let start = html.find("/memory/manage/session?").expect("inspect link");
+    let href: String = html[start..]
+        .chars()
+        .take_while(|c| *c != '"')
+        .collect::<String>()
+        .replace("&amp;", "&")
+        .replace("&#38;", "&");
+    assert!(href.contains("offset=0&"), "{href}");
+
+    app.oneshot(Request::builder().uri(&href).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["workspace=default&project=scratch&offset=0"]
+    );
+}

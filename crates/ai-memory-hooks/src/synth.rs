@@ -21,7 +21,7 @@ use ai_memory_core::{
     ActorContext, AgentKind, FAILED_TOOL_OUTCOME_LINE, NewPage, Observation, ObservationKind,
     PagePath, ProjectId, SessionId, TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, Tier,
     WorkspaceId, looks_like_machine_turn, looks_like_markup_block, looks_like_scaffolding,
-    truncate_for_title, truncate_utf8_bytes,
+    strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
 };
 use ai_memory_store::{
     ObservationOrder, ReaderPool, SessionKindSummary, SessionLine, SessionObservationSnapshot,
@@ -680,6 +680,7 @@ impl PromptTitleScan {
             if let Some(line) = body
                 .lines()
                 .map(str::trim)
+                .map(strip_atx_heading)
                 .find(|line| !line.is_empty() && !looks_like_title_scaffolding(line))
             {
                 self.found = Some(truncate_for_title(line));
@@ -698,11 +699,12 @@ impl PromptTitleScan {
                 .map_or(body.len(), |(idx, _)| idx);
             &body[..end]
         });
-        if !title.is_empty()
+        let heading = strip_atx_heading(title);
+        if !heading.is_empty()
             && !looks_like_scaffolding(title)
             && !delegated_body.is_some_and(looks_like_scaffolding)
         {
-            self.found = Some(title.to_string());
+            self.found = Some(heading.to_string());
             return false;
         }
         true
@@ -1797,6 +1799,31 @@ mod tests {
         assert!(
             body.contains("<agent-message"),
             "subagent hand-backs remain in raw session history"
+        );
+    }
+
+    #[test]
+    fn a_heading_prompt_titles_the_page_without_its_marker() {
+        let prompts = vec![obs(
+            ObservationKind::UserPrompt,
+            "# AUDITORIA SEMANAL — revisar logs",
+        )];
+        let title = derive_title(&prompts, test_session_id());
+        assert_eq!(title, "AUDITORIA SEMANAL — revisar logs");
+        let tally = tally_session(&prompts);
+        let body = render_body(test_session_id(), &tally, &title);
+        assert!(
+            body.starts_with("# AUDITORIA SEMANAL — revisar logs\n"),
+            "the page H1 must carry one marker: {body}"
+        );
+
+        let only_marker = vec![
+            obs(ObservationKind::UserPrompt, "#"),
+            obs(ObservationKind::UserPrompt, "## fix the auth bug ##"),
+        ];
+        assert_eq!(
+            derive_title(&only_marker, test_session_id()),
+            "fix the auth bug"
         );
     }
 

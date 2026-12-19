@@ -8087,3 +8087,66 @@ async fn web_pages_refuse_browser_caching() {
         "a static asset keeps its own caching"
     );
 }
+
+async fn get_in(app: &axum::Router, uri: &str, language: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::ACCEPT_LANGUAGE, language)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The project mailbox's empty-subject fallback and a page's contradiction
+/// labels are fixed web text, so a pt-BR request shows them in Portuguese
+/// like their neighbours, and the project page names an untitled message the
+/// way `/inbox` does.
+#[tokio::test]
+async fn ptbr_pages_translate_mailbox_fallbacks_and_contradiction_labels() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    send_mail(&store, (ws, sender), (ws, recipient), "", "hello").await;
+    wiki.write_page(wiki_req(ws, recipient, "b.md", "# B\n\nother"))
+        .await
+        .unwrap();
+    let mut claim = wiki_req(ws, recipient, "a.md", "# A\n\nclaim");
+    claim.frontmatter = serde_json::json!({"kind": "fact", "relations": {"contradicts": ["b.md"]}});
+    wiki.write_page(claim).await.unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+
+    let (status, project) = get_in(&web, "/w/default/recipient", "pt-BR").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!project.contains("(no subject)"), "{project}");
+    assert!(project.contains("Mensagem sem título"));
+    let (_, a) = get_in(&web, "/w/default/recipient/p/a.md", "pt-BR").await;
+    assert!(a.contains("Esta página contradiz") && !a.contains("This page contradicts"));
+    let (_, b) = get_in(&web, "/w/default/recipient/p/b.md", "pt-BR").await;
+    assert!(b.contains("Contradita por") && !b.contains("Contradicted by"));
+
+    let (_, english) = get_in(&web, "/w/default/recipient/p/a.md", "en").await;
+    assert!(english.contains("This page contradicts"));
+}
