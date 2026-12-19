@@ -1407,6 +1407,10 @@ struct BriefingResponse {
     /// with `ended: false` that is not `current` was cut off or is still
     /// running elsewhere; its observations are where the work stopped.
     recent_sessions: Vec<RecentSession>,
+    /// Server time each `lease_state` was read against. Present only when
+    /// the caller passed `include_lease_state: true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_at: Option<String>,
     /// Which project the briefing describes — the inbox `pending_message_count`
     /// counts, so the agent can pop it by name.
     scope: AnsweredScope,
@@ -1419,6 +1423,10 @@ struct RecentSession {
     activity: ai_memory_store::SessionActivity,
     /// The caller's own session, when the client forwards its session id.
     current: bool,
+    /// Lease state of the one managed run this session belongs to, at
+    /// `observed_at` (#3013). Present only with `include_lease_state: true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_state: Option<ai_memory_store::ManagedRunLeaseState>,
 }
 
 /// How many sessions `memory_briefing` lists in `recent_sessions`, and how
@@ -2147,6 +2155,14 @@ struct BriefingArgs {
     /// leaves the briefing shape unchanged.
     #[serde(default)]
     settled_first: Option<bool>,
+    /// Add `lease_state` to each `recent_sessions` entry and the server time
+    /// `observed_at` it was read against: `current`, `expired` or `finished`
+    /// for the one managed run (`ai-memory run`) the session was linked to
+    /// during that run, else `unknown`. A lease shows only that a run still
+    /// holds the workstream, never progress. Default `false` leaves the
+    /// briefing shape unchanged.
+    #[serde(default)]
+    include_lease_state: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -9580,7 +9596,13 @@ impl AiMemoryServer {
         when present, counts the warnings in the project's latest \
         `_lint/report.md`; read that page before relying on the pages it \
         flags. `scope` names the project briefed — pass it to \
-        memory_message_pop when `pending_message_count` is non-zero."
+        memory_message_pop when `pending_message_count` is non-zero. Pass \
+        `include_lease_state: true` to tell a quiet session whose managed \
+        run still holds its lease (`lease_state: current`) from one whose \
+        lease lapsed (`expired`) or whose run `finished`, read at \
+        `observed_at`; `unknown` when no single run can be named. A lease \
+        is not progress, and an expired one alone is no reason to reassign \
+        work."
     )]
     async fn memory_briefing(
         &self,
@@ -9617,24 +9639,47 @@ impl AiMemoryServer {
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let caller = aps_actor.session_id.as_deref().map(SessionId::from_native);
-        let recent_sessions = self
-            .recent_sessions(
-                ws,
-                proj,
-                ai_memory_core::OwnerFilter::for_actor_context(&actor),
-                sessions_limit,
+        let owner_filter = ai_memory_core::OwnerFilter::for_actor_context(&actor);
+        let activities = self
+            .recent_sessions(ws, proj, owner_filter.clone(), sessions_limit)
+            .await?;
+        let (observed_at, lease_states) = if args.include_lease_state.unwrap_or(false) {
+            let now = jiff::Timestamp::now();
+            let states = self
+                .reader
+                .managed_run_lease_states(
+                    ws,
+                    proj,
+                    owner_filter,
+                    activities
+                        .iter()
+                        .map(|a| (a.session_id, a.agent_kind.clone()))
+                        .collect(),
+                    now,
+                )
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            (
+                Some(now.to_string()),
+                states.into_iter().map(Some).collect(),
             )
-            .await?
+        } else {
+            (None, vec![None; activities.len()])
+        };
+        let recent_sessions = activities
             .into_iter()
-            .map(|activity| RecentSession {
+            .zip(lease_states)
+            .map(|(activity, lease_state)| RecentSession {
                 current: Some(activity.session_id) == caller,
                 activity,
+                lease_state,
             })
             .collect();
         let (workspace, project) = self.scope_names(ws, proj).await;
         ok_json(&BriefingResponse {
             snapshot,
             recent_sessions,
+            observed_at,
             scope: AnsweredScope {
                 workspace,
                 project,
@@ -20851,6 +20896,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(parts),
                 )
@@ -20880,6 +20926,103 @@ mod tests {
         assert_eq!(sessions[0]["session_id"], cut_off.to_string());
     }
 
+    /// `include_lease_state` tells a quiet session whose managed run still
+    /// holds its lease from one whose run is gone, read at `observed_at`
+    /// (#3013); without it the response keeps its old shape.
+    #[tokio::test]
+    async fn memory_briefing_reports_managed_run_lease_state_only_on_request() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let start = now_us() - 3_600_000_000;
+        let native = "ses_in_run";
+        seed_session_at(
+            &store,
+            ws,
+            proj,
+            SessionId::from_native(native),
+            AgentKind::OpenCode,
+            start,
+            &[ObservationKind::UserPrompt],
+            false,
+        )
+        .await;
+        seed_session_at(
+            &store,
+            ws,
+            proj,
+            SessionId::from_native("ses_direct"),
+            AgentKind::OpenCode,
+            start - 60_000_000,
+            &[ObservationKind::UserPrompt],
+            false,
+        )
+        .await;
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            let run = ai_memory_core::WorkstreamId::new();
+            conn.execute(
+                "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
+                 worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'repo', 'tree', 'main', '/w', ?4, ?4, ?4)",
+                rusqlite::params![run.as_bytes(), ws.as_bytes(), proj.as_bytes(), start],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO managed_runs (id, workstream_id, agent_kind, lease_owner, \
+                 native_session_id, state, lease_expires_at, started_at, \
+                 native_session_linked_at) \
+                 VALUES (?1, ?1, 'open-code', 'launcher', ?2, 'active', ?3, ?4, ?4)",
+                rusqlite::params![run.as_bytes(), native, now_us() + 600_000_000, start],
+            )
+            .unwrap();
+        }
+        let briefing = |include_lease_state| {
+            server.memory_briefing(
+                Parameters(BriefingArgs {
+                    recent_pages_limit: None,
+                    recent_sessions_limit: None,
+                    project: None,
+                    workspace: None,
+                    settled_first: None,
+                    include_lease_state,
+                }),
+                test_optional_parts(),
+            )
+        };
+        let plain = call_tool_json(briefing(None).await.unwrap());
+        assert!(plain.get("observed_at").is_none(), "{plain}");
+        for entry in plain["recent_sessions"].as_array().unwrap() {
+            assert!(entry.get("lease_state").is_none(), "{plain}");
+            assert_eq!(entry["ended"], false);
+        }
+        let leased = call_tool_json(briefing(Some(true)).await.unwrap());
+        assert!(
+            leased["observed_at"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .is_ok(),
+            "{leased}"
+        );
+        let states: Vec<(&str, &str)> = leased["recent_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["session_id"].as_str().unwrap(),
+                    e["lease_state"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let in_run = SessionId::from_native(native).to_string();
+        let direct = SessionId::from_native("ses_direct").to_string();
+        assert_eq!(
+            states,
+            vec![(in_run.as_str(), "current"), (direct.as_str(), "unknown")],
+            "{leased}"
+        );
+    }
+
     #[tokio::test]
     async fn briefing_recent_sessions_defaults_to_five() {
         let (_tmp, store, server, ws, proj) = setup_server().await;
@@ -20893,6 +21036,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -20926,6 +21070,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -20948,6 +21093,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -20965,6 +21111,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -22187,6 +22334,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -22269,6 +22417,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -22327,6 +22476,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: Some(true),
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -29971,6 +30121,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -32192,6 +32343,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -32234,6 +32386,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )

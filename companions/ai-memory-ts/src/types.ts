@@ -670,9 +670,21 @@ export interface Briefing {
    * `current` was cut off (a quota limit, a crash) or is still running.
    */
   readonly recentSessions: readonly SessionActivity[];
+  /**
+   * Server time each {@link SessionActivity.leaseState} was read against;
+   * present only when {@link BriefingArgs.includeLeaseState} was set.
+   */
+  readonly observedAt: string | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
+
+/**
+ * Lease state of the one managed run (`ai-memory run`) a session belongs to.
+ * A current lease shows only that the run still holds the workstream, never
+ * progress; an expired one alone is no reason to reassign work.
+ */
+export type ManagedRunLeaseState = "current" | "expired" | "finished" | "unknown";
 
 /** One session's newest captured work, from `memory_briefing` or `memory_handoff_list`. */
 export interface SessionActivity {
@@ -690,6 +702,12 @@ export interface SessionActivity {
   readonly handedOff: boolean;
   /** The caller's own session (`memory_briefing` only, when the client forwards its id). */
   readonly current: boolean;
+  /**
+   * Lease state of the session's managed run at {@link Briefing.observedAt}
+   * (`memory_briefing` with `includeLeaseState` only): `current`, `expired`,
+   * `finished`, or `unknown` when no single run can be named.
+   */
+  readonly leaseState: ManagedRunLeaseState | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -702,6 +720,8 @@ export interface BriefingArgs extends ScopedArgs {
   recentSessionsLimit?: number;
   /** Lead with the project's settled rule and decision pages. */
   settledFirst?: boolean;
+  /** Add each recent session's managed-run `leaseState` and the server's `observedAt`. */
+  includeLeaseState?: boolean;
 }
 
 /** Arguments of {@link AiMemoryClient.explore}. */

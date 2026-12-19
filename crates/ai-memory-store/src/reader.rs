@@ -1747,6 +1747,34 @@ pub struct SessionActivity {
     pub handed_off: bool,
 }
 
+/// Lease state of the one managed run (`ai-memory run`) a recent session
+/// belongs to, observed at a caller-supplied server time (#3013). It answers
+/// "does the run's lease still hold?", never "is the session making
+/// progress?": a current lease cannot show progress, and an expired one alone
+/// is no reason to reassign work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedRunLeaseState {
+    /// The run finished, even if its lease deadline has since passed.
+    Finished,
+    /// The run expired, or it is stored as active with a lease deadline at or
+    /// before the observation time.
+    Expired,
+    /// The run is stored as active and its lease extends past the
+    /// observation time.
+    Current,
+    /// No single run can be named: no run, a run the caller cannot see, a
+    /// native session id that was carried over rather than linked during the
+    /// run, several runs sharing the native id, or too many candidate runs
+    /// to check.
+    Unknown,
+}
+
+/// Upper bound on the managed runs [`ReaderPool::managed_run_lease_states`]
+/// reads for one briefing. Past it every session reads `unknown` rather than
+/// risk naming one run while a second, unread run shares its native id.
+pub const MANAGED_RUN_LEASE_CANDIDATES_MAX: usize = 512;
+
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
 /// and [`ReaderPool::session_summary_scoped`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -7269,6 +7297,107 @@ impl ReaderPool {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Lease state of the managed run each of `sessions` belongs to, in the
+    /// same order, observed at `now` (#3013).
+    ///
+    /// A session is matched to a run only inside the resolved `(workspace,
+    /// project)`, through the run's workstream, with the same harness and a
+    /// native session id that hashes to the session id. Runs the
+    /// `owner_filter` hides are never read, so a caller learns nothing about
+    /// another operator's run. Exactly one matching run, linked to the native
+    /// session during that run, yields a state; zero or several matches, a
+    /// carried-over id (`native_session_linked_at IS NULL`), or more than
+    /// [`MANAGED_RUN_LEASE_CANDIDATES_MAX`] candidates yield `Unknown`. The
+    /// read never chooses between runs by timestamp and never writes.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn managed_run_lease_states(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        sessions: Vec<(SessionId, String)>,
+        now: jiff::Timestamp,
+    ) -> StoreResult<Vec<ManagedRunLeaseState>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let owner_clause = match &owner_filter {
+                OwnerFilter::Any => "",
+                OwnerFilter::User(_) => " AND (r.owner_user IS NULL OR r.owner_user = :actor)",
+                OwnerFilter::Unattributed => " AND r.owner_user IS NULL",
+            };
+            let sql = format!(
+                "SELECT r.agent_kind, r.native_session_id, \
+                        r.native_session_linked_at IS NOT NULL, r.state, r.lease_expires_at \
+                 FROM managed_runs r \
+                 JOIN workstreams w ON w.id = r.workstream_id \
+                 WHERE w.workspace_id = :ws AND w.project_id = :proj \
+                   AND r.native_session_id IS NOT NULL \
+                   AND r.agent_kind IN (SELECT value FROM json_each(:kinds)){owner_clause} \
+                 ORDER BY r.rowid DESC \
+                 LIMIT :limit"
+            );
+            let mut kinds: Vec<&str> = sessions.iter().map(|(_, kind)| kind.as_str()).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let kinds = serde_json::to_string(&kinds)?;
+            let ws_bytes = workspace_id.as_bytes();
+            let proj_bytes = project_id.as_bytes();
+            let limit = i64::try_from(MANAGED_RUN_LEASE_CANDIDATES_MAX + 1).unwrap_or(i64::MAX);
+            let mut named: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                (":ws", &ws_bytes as &dyn rusqlite::ToSql),
+                (":proj", &proj_bytes),
+                (":kinds", &kinds),
+                (":limit", &limit),
+            ];
+            if let OwnerFilter::User(user) = &owner_filter {
+                named.push((":actor", user));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(named.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.len() > MANAGED_RUN_LEASE_CANDIDATES_MAX {
+                return Ok(vec![ManagedRunLeaseState::Unknown; sessions.len()]);
+            }
+            let now_us = now.as_microsecond();
+            Ok(sessions
+                .iter()
+                .map(|(session_id, agent_kind)| {
+                    let mut matches = rows.iter().filter(|(kind, native, ..)| {
+                        kind == agent_kind && SessionId::from_native(native) == *session_id
+                    });
+                    let (Some(run), None) = (matches.next(), matches.next()) else {
+                        return ManagedRunLeaseState::Unknown;
+                    };
+                    let (_, _, linked, state, lease_expires_at) = run;
+                    match (*linked, state.as_str()) {
+                        (false, _) => ManagedRunLeaseState::Unknown,
+                        (true, "finished") => ManagedRunLeaseState::Finished,
+                        (true, "expired") => ManagedRunLeaseState::Expired,
+                        (true, "active") if *lease_expires_at > now_us => {
+                            ManagedRunLeaseState::Current
+                        }
+                        (true, "active") => ManagedRunLeaseState::Expired,
+                        (true, _) => ManagedRunLeaseState::Unknown,
+                    }
+                })
+                .collect())
         })
         .await
     }
