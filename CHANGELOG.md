@@ -28,6 +28,12 @@ version in [`docs/changelog/`](docs/changelog/):
   the warning up for good. Each stored triple in the status report now
   carries `latest_count`, its rows on latest pages, and the check counts
   only those. (#3019)
+- Returned the documented JSON error object for invalid query parameters
+  and rejected JSON bodies on `/api/v1` routes. Clients can now read
+  `error` even when request parsing fails before the handler runs, and the
+  bundled documentation routes (`/api/v1/docs`) return it for an over-long
+  search, an unknown guide or release, and a failed feature lookup instead of
+  an empty body. HTTP status codes stay the same. (#3023)
 - Stopped the session-page title collision guard from running the full
   project briefing on every zero-LLM session write and `memory_write_page`
   call. The guard now reads every latest page title directly, so a failed
