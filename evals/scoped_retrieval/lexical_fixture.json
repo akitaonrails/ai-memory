@@ -1,0 +1,241 @@
+{
+  "workspace": "default",
+  "project": "retrieval-baseline",
+  "pages": [
+    [
+      "decisions/queue.md",
+      "Queue retry safety",
+      "Queuing retries use idempotency keys. The deduplication window is 24 hours."
+    ],
+    [
+      "failures/queue.md",
+      "Queue retry failure",
+      "Blind retries produced duplicate jobs after a timeout. Recover with an idempotency key."
+    ],
+    [
+      "decisions/sqlite.md",
+      "SQLite concurrency",
+      "WAL mode permits concurrent readers. A single writer transaction serializes updates."
+    ],
+    [
+      "runbooks/sqlite.md",
+      "Restore SQLite after lock",
+      "For SQLITE_BUSY, enumerate active writers; use busy_timeout before retrying."
+    ],
+    [
+      "decisions/tls.md",
+      "Certificate rotation",
+      "Rotate the TLS certificate via a staged restart before expiry."
+    ],
+    [
+      "runbooks/tls.md",
+      "TLS expiry check",
+      "Open the monitoring dashboard and check certificate expiry before rotation."
+    ],
+    [
+      "failures/auth.md",
+      "Denied credential",
+      "HTTP 403 means a valid credential lacks project read permission."
+    ],
+    [
+      "runbooks/backup.md",
+      "Backups and restore",
+      "Create an offsite backup every day. Verify a checksum before restore."
+    ],
+    [
+      "decisions/cache.md",
+      "Cache partition",
+      "A cache key includes workspace, project and authorization identity."
+    ],
+    [
+      "failures/utf8.md",
+      "Lỗi mã hóa Unicode",
+      "Lỗi mã hóa xảy ra khi tệp chứa dữ liệu không hợp lệ."
+    ],
+    [
+      "runbooks/vn.md",
+      "Khôi phục chỉ mục",
+      "Khôi phục chỉ mục tìm kiếm bằng cách xây lại chỉ mục từ tệp Markdown."
+    ],
+    [
+      "decisions/network.md",
+      "Private overlay network",
+      "Tailscale serves as a transport. Project access is still verified by the server."
+    ],
+    [
+      "decisions/retention.md",
+      "Time-to-live retention",
+      "An expired temporary page is hidden before a periodic deletion sweep."
+    ],
+    [
+      "reports/cache.md",
+      "Cache notes",
+      "Current synthetic note: policy review pending. Workspace limits will be considered."
+    ],
+    [
+      "decisions/no.md",
+      "No shared key",
+      "Do not reuse a shared key for two tenants. Use independent credentials."
+    ],
+    [
+      "runbooks/certold.md",
+      "Cancelled certificate work",
+      "Historical: deployed a temporary test certificate. This is not a rotation decision."
+    ]
+  ],
+  "sibling_pages": [
+    [
+      "decisions/queue.md",
+      "Sibling queue",
+      "queue retry idempotency sqlite tls siblingonlyguardzebra"
+    ],
+    [
+      "runbooks/vn.md",
+      "Sibling notes",
+      "khôi phục chỉ mục và mã hóa chỉ dành cho project khác"
+    ]
+  ],
+  "cases": [
+    [
+      "exact-id",
+      "exact",
+      "SQLITE_BUSY",
+      [
+        "runbooks/sqlite.md"
+      ]
+    ],
+    [
+      "exact-policy",
+      "exact",
+      "certificate rotation",
+      [
+        "decisions/tls.md",
+        "runbooks/tls.md"
+      ]
+    ],
+    [
+      "exact-vn",
+      "exact",
+      "khôi phục chỉ mục",
+      [
+        "runbooks/vn.md"
+      ]
+    ],
+    [
+      "exact-403",
+      "exact",
+      "HTTP 403",
+      [
+        "failures/auth.md"
+      ]
+    ],
+    [
+      "exact-negative-meaning",
+      "exact",
+      "no shared key",
+      [
+        "decisions/no.md"
+      ]
+    ],
+    [
+      "exact-clean",
+      "exact",
+      "offsite backup",
+      [
+        "runbooks/backup.md"
+      ]
+    ],
+    [
+      "natural-en",
+      "verbose",
+      "please tell me how to perform offsite backup restore",
+      [
+        "runbooks/backup.md"
+      ]
+    ],
+    [
+      "natural-vn",
+      "verbose",
+      "cho tôi hỏi cách khôi phục chỉ mục tìm kiếm",
+      [
+        "runbooks/vn.md"
+      ]
+    ],
+    [
+      "natural-retry",
+      "verbose",
+      "can you show me how to prevent duplicate jobs after a timeout",
+      [
+        "failures/queue.md",
+        "decisions/queue.md"
+      ]
+    ],
+    [
+      "natural-tenant",
+      "verbose",
+      "please tell me about a cache key for workspace project authorization identity",
+      [
+        "decisions/cache.md"
+      ]
+    ],
+    [
+      "degraded-vn",
+      "degraded",
+      "loi ma hoa unicode",
+      [
+        "failures/utf8.md"
+      ]
+    ],
+    [
+      "degraded-typo",
+      "degraded",
+      "certifcate expry",
+      [
+        "decisions/tls.md",
+        "runbooks/tls.md"
+      ]
+    ],
+    [
+      "degraded-synonym",
+      "degraded",
+      "prolong ephemeral journal lifespan",
+      [
+        "decisions/retention.md"
+      ]
+    ],
+    [
+      "degraded-403",
+      "degraded",
+      "access denied to a restricted repository",
+      [
+        "failures/auth.md"
+      ]
+    ],
+    [
+      "degraded-no-key",
+      "degraded",
+      "never share a credential across tenants",
+      [
+        "decisions/no.md"
+      ]
+    ],
+    [
+      "no-sibling",
+      "negative",
+      "siblingonlyguardzebra",
+      []
+    ],
+    [
+      "no-topic",
+      "negative",
+      "windturbinecalibrationflux",
+      []
+    ],
+    [
+      "no-distractor",
+      "negative",
+      "which browser renders our backup dashboard",
+      []
+    ]
+  ]
+}

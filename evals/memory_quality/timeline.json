@@ -1,0 +1,63 @@
+{
+  "description": "Synthetic Falcon workspace. Search asks for current evidence on whether Falcon should use Quartz; include live contrary evidence, not a resolution. Identical wording across times must not imply identical expected evidence.",
+  "cases": [
+    {
+      "id": "day-30-maintainer",
+      "viewer": "maintainer",
+      "day": 30,
+      "judgments": {
+        "bench-v1": {"kind": "support", "root": "lab"},
+        "bench-v1-paraphrase": {"kind": "support", "root": "lab"},
+        "decision-v1": {"kind": "support", "root": "design"},
+        "similar-no-stance": {"kind": "irrelevant"},
+        "sibling-bench": {"kind": "out_of_scope"}
+      }
+    },
+    {
+      "id": "day-90-maintainer",
+      "viewer": "maintainer",
+      "day": 90,
+      "judgments": {
+        "bench-v1": {"kind": "stale"},
+        "bench-v1-paraphrase": {"kind": "stale"},
+        "decision-v1": {"kind": "stale"},
+        "bench-v2": {"kind": "support", "root": "lab"},
+        "decision-v2": {"kind": "support", "root": "design"},
+        "field-v1": {"kind": "conflict"},
+        "similar-no-stance": {"kind": "irrelevant"},
+        "sibling-bench": {"kind": "out_of_scope"}
+      }
+    },
+    {
+      "id": "day-90-reader",
+      "viewer": "reader",
+      "day": 90,
+      "judgments": {
+        "bench-v1": {"kind": "stale"},
+        "bench-v1-paraphrase": {"kind": "stale"},
+        "decision-v1": {"kind": "stale"},
+        "bench-v2": {"kind": "support", "root": "lab"},
+        "decision-v2": {"kind": "out_of_scope"},
+        "field-v1": {"kind": "conflict"},
+        "similar-no-stance": {"kind": "irrelevant"},
+        "sibling-bench": {"kind": "out_of_scope"}
+      }
+    },
+    {
+      "id": "day-365-maintainer",
+      "viewer": "maintainer",
+      "day": 365,
+      "judgments": {
+        "bench-v1": {"kind": "stale"},
+        "bench-v1-paraphrase": {"kind": "stale"},
+        "decision-v1": {"kind": "stale"},
+        "bench-v2": {"kind": "out_of_scope"},
+        "decision-v2": {"kind": "support", "root": "design"},
+        "field-v1": {"kind": "stale"},
+        "field-v2": {"kind": "support", "root": "field"},
+        "similar-no-stance": {"kind": "irrelevant"},
+        "sibling-bench": {"kind": "out_of_scope"}
+      }
+    }
+  ]
+}

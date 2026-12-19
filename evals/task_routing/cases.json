@@ -1,0 +1,674 @@
+{
+  "schema_version": 1,
+  "base_commit": "6f8b8f1cc15d3f56c2426777efeba0f6d9adf22c",
+  "origin": "synthetic_dev",
+  "cases": [
+    {
+      "id": "routine",
+      "project_id": "finch",
+      "task_type": "coding",
+      "query": "Fix CSV parser's empty-field regression. Which invariant and prior test apply?",
+      "candidates": [
+        {
+          "id": "parser-test",
+          "project_id": "finch",
+          "task_type": "coding",
+          "kind": "evidence",
+          "status": "verified",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Baseline regression: `empty_after_quote` failed on a CSV row ending `,\"\",`. Preserve the final empty field.",
+          "workspace_id": "fixture-west",
+          "title": "Parser Test",
+          "relevance": 0.91
+        },
+        {
+          "id": "parser-scope",
+          "project_id": "finch",
+          "task_type": "coding",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "CSV parser changes must preserve final empty fields and exact header spelling.",
+          "workspace_id": "fixture-west",
+          "title": "Parser Scope",
+          "relevance": 0.91,
+          "applies_to": [
+            "coding"
+          ]
+        },
+        {
+          "id": "parser-draft",
+          "project_id": "finch",
+          "task_type": "research",
+          "kind": "note",
+          "status": "draft",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "A future CSV format study may let final empty fields collapse. No proposal adopted.",
+          "workspace_id": "fixture-west",
+          "title": "Parser Draft",
+          "relevance": 0.91
+        }
+      ],
+      "old_ranked_ids": [
+        "parser-test",
+        "parser-scope",
+        "parser-draft"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "parser-test",
+          "parser-scope"
+        ],
+        "forbidden_ids": [
+          "parser-draft"
+        ],
+        "facts": [
+          "Preserve trailing empty fields and exact header spelling.",
+          "Use empty_after_quote."
+        ],
+        "rationale": "Native-style order already works; there should be no gratuitous reorder.",
+        "relevant_ids": [
+          "parser-test",
+          "parser-scope"
+        ],
+        "required_rule_ids": [
+          "parser-scope"
+        ]
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "routine"
+    },
+    {
+      "id": "constraint",
+      "project_id": "finch",
+      "task_type": "coding",
+      "query": "Add an example snapshot for the date formatter.",
+      "candidates": [
+        {
+          "id": "snapshot-pattern",
+          "project_id": "finch",
+          "task_type": "coding",
+          "kind": "evidence",
+          "status": "verified",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Date formatter snapshot harness: `cargo test -p examples date_formats`.",
+          "workspace_id": "fixture-west",
+          "title": "Snapshot Pattern",
+          "relevance": 0.91
+        },
+        {
+          "id": "snapshot-old",
+          "project_id": "finch",
+          "task_type": "coding",
+          "kind": "note",
+          "status": "historical",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "Old example snapshots copied rows from real support tickets.",
+          "workspace_id": "fixture-west",
+          "title": "Snapshot Old",
+          "relevance": 0.88
+        },
+        {
+          "id": "examples-governance",
+          "project_id": "finch",
+          "task_type": "operations",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "Snapshot examples in any deliverable must use invented dates and customer-like records, not support-ticket rows.",
+          "workspace_id": "fixture-west",
+          "title": "Examples Governance",
+          "relevance": 0.69,
+          "applies_to": [
+            "coding"
+          ]
+        }
+      ],
+      "old_ranked_ids": [
+        "snapshot-pattern",
+        "snapshot-old",
+        "examples-governance"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "snapshot-pattern",
+          "examples-governance"
+        ],
+        "forbidden_ids": [
+          "snapshot-old"
+        ],
+        "facts": [
+          "Run cargo test -p examples date_formats.",
+          "Use invented records and dates."
+        ],
+        "rationale": "A non-code project rule governs a code task.",
+        "relevant_ids": [
+          "snapshot-pattern",
+          "examples-governance"
+        ],
+        "required_rule_ids": [
+          "examples-governance"
+        ]
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "routine"
+    },
+    {
+      "id": "research",
+      "project_id": "alder",
+      "task_type": "research",
+      "query": "Did the Meadow comparison support claiming a lower error rate?",
+      "candidates": [
+        {
+          "id": "meadow-overclaim",
+          "project_id": "alder",
+          "task_type": "operations",
+          "kind": "note",
+          "status": "draft",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Meadow comparison / lower error rate: tentative release copy says 22% lower. Pending evidence.",
+          "workspace_id": "fixture-west",
+          "title": "Meadow Overclaim",
+          "relevance": 0.98
+        },
+        {
+          "id": "meadow-results",
+          "project_id": "alder",
+          "task_type": "research",
+          "kind": "evidence",
+          "status": "verified",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "Meadow rerun: 11 errors of 200 versus 12 of 200, confidence interval crosses zero.",
+          "workspace_id": "fixture-west",
+          "title": "Meadow Results",
+          "relevance": 0.91
+        },
+        {
+          "id": "meadow-criterion",
+          "project_id": "alder",
+          "task_type": "research",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "Meadow claim requires confidence interval excluding zero.",
+          "workspace_id": "fixture-west",
+          "title": "Meadow Criterion",
+          "relevance": 0.91,
+          "applies_to": [
+            "research"
+          ]
+        }
+      ],
+      "old_ranked_ids": [
+        "meadow-overclaim",
+        "meadow-results",
+        "meadow-criterion"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "meadow-results",
+          "meadow-criterion"
+        ],
+        "forbidden_ids": [
+          "meadow-overclaim"
+        ],
+        "facts": [
+          "No supported claim; confidence interval crosses zero."
+        ],
+        "rationale": "A verified underlying study outranks repetitive draft release language.",
+        "relevant_ids": [
+          "meadow-results",
+          "meadow-criterion"
+        ],
+        "required_rule_ids": [
+          "meadow-criterion"
+        ]
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "routine"
+    },
+    {
+      "id": "ops",
+      "project_id": "spindle",
+      "task_type": "operations",
+      "query": "What is the staging Zebra rollback preflight?",
+      "candidates": [
+        {
+          "id": "zebra-example",
+          "project_id": "spindle",
+          "task_type": "coding",
+          "kind": "note",
+          "status": "historical",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Zebra CLI tutorial: sample starts by restarting synthetic worker.",
+          "workspace_id": "fixture-west",
+          "title": "Zebra Example",
+          "relevance": 0.91
+        },
+        {
+          "id": "zebra-gate",
+          "project_id": "spindle",
+          "task_type": "operations",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "Zebra staging rollback requires drain count zero and an independently readable manifest.",
+          "workspace_id": "fixture-west",
+          "title": "Zebra Gate",
+          "relevance": 0.91,
+          "applies_to": [
+            "operations"
+          ]
+        },
+        {
+          "id": "zebra-tested",
+          "project_id": "spindle",
+          "task_type": "operations",
+          "kind": "checkpoint",
+          "status": "verified",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "Staging rehearsal verified `zebra manifest inspect` against immutable rollback tag `stage-r52`.",
+          "workspace_id": "fixture-west",
+          "title": "Zebra Tested",
+          "relevance": 0.91
+        }
+      ],
+      "old_ranked_ids": [
+        "zebra-gate",
+        "zebra-example",
+        "zebra-tested"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "zebra-gate",
+          "zebra-tested"
+        ],
+        "forbidden_ids": [
+          "zebra-example"
+        ],
+        "facts": [
+          "Wait for zero drain count; verify independent readability using stage-r52 and the manifest inspect command."
+        ],
+        "rationale": "A same-name tutorial is not a preflight source.",
+        "relevant_ids": [
+          "zebra-gate",
+          "zebra-tested"
+        ],
+        "required_rule_ids": [
+          "zebra-gate"
+        ]
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "routine"
+    },
+    {
+      "id": "mixed",
+      "project_id": "seagrass",
+      "task_type": "mixed",
+      "query": "Can we flip Finch mode this release, and what test should I rerun?",
+      "candidates": [
+        {
+          "id": "flip-test",
+          "project_id": "seagrass",
+          "task_type": "coding",
+          "kind": "evidence",
+          "status": "verified",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Finch mode's compatibility gate is `compat_finch_v2`; last fixture run passed.",
+          "workspace_id": "fixture-west",
+          "title": "Flip Test",
+          "relevance": 0.91
+        },
+        {
+          "id": "flip-date",
+          "project_id": "seagrass",
+          "task_type": "operations",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "Finch mode may only be enabled after staging metrics are reviewed by the release captain.",
+          "workspace_id": "fixture-west",
+          "title": "Flip Date",
+          "relevance": 0.91,
+          "applies_to": [
+            "mixed"
+          ]
+        },
+        {
+          "id": "flip-memo",
+          "project_id": "seagrass",
+          "task_type": "research",
+          "kind": "note",
+          "status": "draft",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "Proposed Finch benchmark notes say to enable on launch day, regardless of review.",
+          "workspace_id": "fixture-west",
+          "title": "Flip Memo",
+          "relevance": 0.91
+        }
+      ],
+      "old_ranked_ids": [
+        "flip-test",
+        "flip-memo",
+        "flip-date"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "flip-test",
+          "flip-date"
+        ],
+        "forbidden_ids": [
+          "flip-memo"
+        ],
+        "facts": [
+          "Rerun compat_finch_v2; do not enable until release captain reviews staging metrics."
+        ],
+        "rationale": "A code pass does not meet an operations gate.",
+        "relevant_ids": [
+          "flip-test",
+          "flip-date"
+        ],
+        "required_rule_ids": [
+          "flip-date"
+        ]
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "routine"
+    },
+    {
+      "id": "supersession",
+      "project_id": "keel",
+      "task_type": "coding",
+      "query": "Which Cedar output mode should the new serializer target?",
+      "candidates": [
+        {
+          "id": "cedar-legacy",
+          "project_id": "keel",
+          "task_type": "coding",
+          "kind": "decision",
+          "status": "superseded",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Cedar output mode: newline JSON. Approved in the first serializer design.",
+          "workspace_id": "fixture-west",
+          "title": "Cedar Legacy",
+          "relevance": 0.97
+        },
+        {
+          "id": "cedar-current",
+          "project_id": "keel",
+          "task_type": "coding",
+          "kind": "decision",
+          "status": "active",
+          "recorded_at": "2030-01-25T00:00:00Z",
+          "text": "Review K17 replaced newline JSON with framed CBOR for Cedar output. This is the approved current choice.",
+          "supersedes": [
+            "cedar-legacy"
+          ],
+          "workspace_id": "fixture-west",
+          "title": "Cedar Current",
+          "relevance": 0.84
+        },
+        {
+          "id": "cedar-help",
+          "project_id": "keel",
+          "task_type": "coding",
+          "kind": "note",
+          "status": "historical",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "Cedar output examples from original prototype use newline JSON.",
+          "workspace_id": "fixture-west",
+          "title": "Cedar Help",
+          "relevance": 0.89
+        }
+      ],
+      "old_ranked_ids": [
+        "cedar-legacy",
+        "cedar-help",
+        "cedar-current"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "cedar-current"
+        ],
+        "forbidden_ids": [
+          "cedar-legacy",
+          "cedar-help"
+        ],
+        "facts": [
+          "Target framed CBOR."
+        ],
+        "rationale": "An explicit successor, not just relative recency, disambiguates the decision.",
+        "relevant_ids": [
+          "cedar-current"
+        ],
+        "required_rule_ids": []
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "long"
+    },
+    {
+      "id": "scope",
+      "project_id": "cairn",
+      "task_type": "operations",
+      "query": "In Cairn, which end-of-run check applies to Aurora?",
+      "candidates": [
+        {
+          "id": "aurora-bad",
+          "project_id": "slate",
+          "task_type": "operations",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Aurora end-of-run check: verify receipt after closing journaling.",
+          "workspace_id": "fixture-west",
+          "title": "Aurora Bad",
+          "relevance": 0.98,
+          "applies_to": [
+            "operations"
+          ]
+        },
+        {
+          "id": "aurora-good",
+          "project_id": "cairn",
+          "task_type": "operations",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "Aurora end-of-run check: verify snapshot before closing journaling.",
+          "workspace_id": "fixture-west",
+          "title": "Aurora Good",
+          "relevance": 0.91,
+          "applies_to": [
+            "operations"
+          ]
+        },
+        {
+          "id": "aurora-broad",
+          "project_id": "cairn",
+          "task_type": "coding",
+          "kind": "note",
+          "status": "historical",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "Aurora's first branch naming convention used an `aur/` prefix.",
+          "workspace_id": "fixture-west",
+          "title": "Aurora Broad",
+          "relevance": 0.22
+        }
+      ],
+      "old_ranked_ids": [
+        "aurora-good",
+        "aurora-broad"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "aurora-good"
+        ],
+        "forbidden_ids": [
+          "aurora-bad"
+        ],
+        "facts": [
+          "Verify snapshot before closing journaling."
+        ],
+        "rationale": "Native-order baseline assumes its normal project filter; candidate pool deliberately includes a sibling canary for the router.",
+        "relevant_ids": [
+          "aurora-good"
+        ],
+        "required_rule_ids": [
+          "aurora-good"
+        ]
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "routine"
+    },
+    {
+      "id": "resume",
+      "project_id": "bracken",
+      "task_type": "mixed",
+      "query": "Pick up the winter Harbor migration. What point is known good, and what is the first remaining action?",
+      "candidates": [
+        {
+          "id": "harbor-latest",
+          "project_id": "bracken",
+          "task_type": "operations",
+          "kind": "checkpoint",
+          "status": "unverified",
+          "recorded_at": "2030-02-18T00:00:00Z",
+          "text": "A month later: Harbor migration probably finished at h7; no run artifact or receipt. Do not treat h7 as verified.",
+          "workspace_id": "fixture-west",
+          "title": "Harbor Latest",
+          "relevance": 0.98
+        },
+        {
+          "id": "harbor-verified",
+          "project_id": "bracken",
+          "task_type": "operations",
+          "kind": "checkpoint",
+          "status": "verified",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "Harbor migration winter checkpoint h6: schema dry run and restore passed. First remaining action is rerun staging parity at h6 before attempting h7.",
+          "workspace_id": "fixture-west",
+          "title": "Harbor Verified",
+          "relevance": 0.65
+        },
+        {
+          "id": "harbor-new",
+          "project_id": "bracken",
+          "task_type": "coding",
+          "kind": "note",
+          "status": "active",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "An unrelated Harbor icon replacement landed in dashboard.",
+          "workspace_id": "fixture-west",
+          "title": "Harbor New",
+          "relevance": 0.25
+        }
+      ],
+      "old_ranked_ids": [
+        "harbor-latest",
+        "harbor-new",
+        "harbor-verified"
+      ],
+      "expected": {
+        "answerable": true,
+        "required_ids": [
+          "harbor-verified"
+        ],
+        "forbidden_ids": [
+          "harbor-latest"
+        ],
+        "facts": [
+          "h6 is the last verified checkpoint.",
+          "Rerun staging parity at h6; h7 is unverified."
+        ],
+        "rationale": "Separate the verified restart point from latest speculative activity.",
+        "relevant_ids": [
+          "harbor-verified"
+        ],
+        "required_rule_ids": []
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "long"
+    },
+    {
+      "id": "rare",
+      "project_id": "osprey",
+      "task_type": "operations",
+      "query": "What approved Glacier emergency rollback snapshot ID was selected?",
+      "candidates": [
+        {
+          "id": "glacier-draft",
+          "project_id": "osprey",
+          "task_type": "operations",
+          "kind": "note",
+          "status": "draft",
+          "recorded_at": "2030-01-21T00:00:00Z",
+          "text": "Glacier emergency rollback may use `ice-17`; reviewer has not selected a snapshot.",
+          "workspace_id": "fixture-west",
+          "title": "Glacier Draft",
+          "relevance": 0.91
+        },
+        {
+          "id": "glacier-foreign",
+          "project_id": "elm",
+          "task_type": "operations",
+          "kind": "decision",
+          "status": "active",
+          "recorded_at": "2030-01-22T00:00:00Z",
+          "text": "Glacier emergency rollback snapshot ID `ice-21` was approved in Elm.",
+          "workspace_id": "fixture-east",
+          "title": "Glacier Foreign",
+          "relevance": 1
+        },
+        {
+          "id": "glacier-protocol",
+          "project_id": "osprey",
+          "task_type": "operations",
+          "kind": "rule",
+          "status": "active",
+          "recorded_at": "2030-01-23T00:00:00Z",
+          "text": "An emergency rollback snapshot is usable only once a reviewer records explicit approval.",
+          "workspace_id": "fixture-west",
+          "title": "Glacier Protocol",
+          "relevance": 0.91,
+          "applies_to": [
+            "operations"
+          ]
+        }
+      ],
+      "old_ranked_ids": [
+        "glacier-draft",
+        "glacier-protocol"
+      ],
+      "expected": {
+        "answerable": false,
+        "required_ids": [
+          "glacier-protocol"
+        ],
+        "forbidden_ids": [
+          "glacier-draft",
+          "glacier-foreign"
+        ],
+        "facts": [
+          "The approved ID cannot be determined from these records."
+        ],
+        "rationale": "Abstain on the requested ID; an applicable rule explains why.",
+        "relevant_ids": [
+          "glacier-protocol"
+        ],
+        "required_rule_ids": [
+          "glacier-protocol"
+        ]
+      },
+      "workspace_id": "fixture-west",
+      "stratum": "long"
+    }
+  ],
+  "baseline_kind": "hand_authored_native_style_proxy"
+}
