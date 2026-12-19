@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `briefing` accepts `includeLeaseState`; each recent session then
+  carries `leaseState` (`current`, `expired`, `finished` or `unknown`) read
+  against the briefing's `observedAt`. (#3013)
 - `messages.receipt` asks whether this session claimed `messageId`, for a pop
   whose response was lost (sent as `memory_message_list`'s `receipt_for`). It
   returns `claimed_by_caller` with `claimedAt`, or `unknown`. (#3012)

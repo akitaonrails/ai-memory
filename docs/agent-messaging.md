@@ -156,10 +156,10 @@ on `memory_message_list` (TS SDK `messages.receipt`). The answer is one of:
 - `claimed_by_caller` means your session claimed it, as the same operator
   (on a multi-user server, the same credential identity). For a broadcast it
   means your session already popped it once.
-- `unknown` covers everything else alike: another session claimed it, it is
+- `unknown` covers every other case: another session claimed it, it is
   still pending, it was cancelled, expired or purged, the id does not exist,
-  or it belongs to another project's inbox. Nothing tells those apart, so the
-  lookup reveals nothing about mail you did not claim.
+  or it belongs to another project's inbox. All of them get the same answer, so
+  the lookup reveals nothing about mail you did not claim.
 - The lookup is read-only. It claims nothing, never returns the body, and
   never falls back to another message. If you lost the only copy of the body,
   the receipt cannot restore it.

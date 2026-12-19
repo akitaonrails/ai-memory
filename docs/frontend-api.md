@@ -369,9 +369,9 @@ GET  /api/v1/search/explain?q=karpathy&workspace=default&project=ai-memory
 POST /api/v1/search/explain
 ```
 
-The same request, scope rules, filters and ranking as `/api/v1/search`, with
-the trace the `/web/search?explain=1` page shows. The response is an object
-rather than a bare array:
+This route takes the same request, scope rules, filters and ranking as
+`/api/v1/search` and adds the trace the `/web/search?explain=1` page shows.
+Its response is an object rather than a bare array:
 
 ```json
 {
@@ -903,8 +903,8 @@ GET /api/v1/workspaces/{workspace}/projects/{project}/usage?calls_sort=recent&ca
 GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/usage
 ```
 
-The project page's Tokens tab and the session page's usage panel as JSON:
-coverage totals and one page of up to 50 measured responses. The filters are
+These return the project page's Tokens tab and the session page's usage panel
+as JSON: coverage totals and one page of up to 50 measured responses. The filters are
 the dashboard's: `calls_q` (literal substring of response id, model or
 harness, at most 256 characters), `calls_sort` (`tokens`, the default, or
 `recent`), `calls_signal` (`all` or `signals`), `calls_offset`, `calls_model`,

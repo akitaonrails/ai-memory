@@ -244,7 +244,7 @@ managed run only when all of these hold:
 | `unknown` | No run, a hidden run, a carried-over id, several runs sharing the native id, or too many candidate runs to check (512). |
 
 When more than one run matches, the answer is `unknown`: the server does not
-choose between them by timestamp. The read is read-only and needs no polling
+choose between them by timestamp. The lookup is read-only and needs no polling
 or heartbeat. A `current` lease says only that the run still holds its
 workstream, not that the session is making progress, and an `expired` lease is
 no reason by itself to reassign the work. `last_activity_at` and `ended` keep
