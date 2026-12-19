@@ -40,6 +40,15 @@ version in [`docs/changelog/`](docs/changelog/):
   the value with the path family's default type or the derived title. Sync
   now names the key and refuses the write, as it does for non-string `tags`
   since #2893. (#2970)
+- Kept a profile statement that pins the workspace or project to one value
+  out of the global profile. `Always pass workspace: "sandbox" and
+  project: "lesson-lab"` seen in two projects became a default for every
+  project, though it names one destination. Such a statement now needs an
+  explicit cross-project scope ("in all my projects"); a rule about the
+  current project or repository, a placeholder value such as
+  `project: "<current repo name>"` and a rule against hardcoding a value
+  still converge. Entries an earlier version
+  wrote stay until `ai-memory profile forget <path>`. (#3010, #3021)
 - Stopped `ai-memory-importer omc-wiki` from overwriting existing pages
   without `--overwrite` on a server started without `--enable-api`. The route
   checks for existing projects and pages through `/api/v1`, which answers a
