@@ -1557,6 +1557,56 @@ async fn queue_message(app: &axum::Router) -> String {
 }
 
 #[tokio::test]
+async fn inbox_counts_all_held_messages_beyond_the_history_limit() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    let app = router(store.reader.clone(), wiki);
+    for _ in 0..101 {
+        let id = queue_message(&app).await.parse().unwrap();
+        store
+            .writer
+            .begin_message_edit(ws, project, id)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    queue_message(&app).await;
+
+    for (name, expected) in [("app", true), ("other", false)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/inbox?workspace=team&project={name}&state=pending"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = text(response).await;
+        assert_eq!(page.contains("held for editing"), expected, "{name}");
+        if expected {
+            assert!(page.contains("101 held for editing"));
+        }
+    }
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, project)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn operations_edit_holds_a_queued_message_until_it_is_saved_or_discarded() {
     let (_tmp, store, wiki, ws, project, _) = fixture().await;
     let app = router(store.reader.clone(), wiki);

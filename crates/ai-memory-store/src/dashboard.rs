@@ -139,6 +139,23 @@ impl ReaderPool {
         )?)).await
     }
 
+    /// Count all messages held for editing in the recipient inbox, regardless of pagination.
+    pub async fn editing_message_count(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+    ) -> StoreResult<usize> {
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM agent_messages \
+                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'editing'",
+                params![ws.as_bytes(), project.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
     /// Read queued and historical mail without claiming it. The opposite
     /// project's name is deliberately absent; callers resolve visible names.
     pub async fn message_history(
