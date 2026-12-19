@@ -21622,6 +21622,7 @@ mod tests {
                     cwd: Some("/w/a".into()),
                     actor_user: Some(ai_memory_core::IdentityKey::User(owner.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -21692,6 +21693,7 @@ mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
