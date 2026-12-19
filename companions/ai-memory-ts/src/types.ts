@@ -1191,6 +1191,32 @@ export interface ListMessagesResult {
   readonly raw: Raw;
 }
 
+/** Arguments of {@link MessagesNamespace.receipt}. */
+export interface MessageReceiptArgs extends ScopedArgs {
+  /** The exact id of the message you popped. */
+  messageId: string;
+  /** The harness that popped, as on {@link PopMessageArgs.agent}. */
+  agent?: string;
+  /** The session that popped, as on {@link PopMessageArgs.sessionId}. */
+  sessionId?: string;
+}
+
+/** Result of {@link MessagesNamespace.receipt}. */
+export interface MessageReceipt {
+  /** The id that was looked up. */
+  readonly messageId: string;
+  /**
+   * `claimed_by_caller` when this session and operator claimed the message;
+   * `unknown` for every other case (another claimant, still pending,
+   * cancelled, purged, or not in this inbox).
+   */
+  readonly result: "claimed_by_caller" | "unknown";
+  /** When the caller claimed it, for `claimed_by_caller`. */
+  readonly claimedAt: string | undefined;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
 /** Arguments of {@link MessagesNamespace.pop}. */
 export interface PopMessageArgs extends ScopedArgs {
   /** Claim exactly this message. Omit to claim the oldest pending one. */

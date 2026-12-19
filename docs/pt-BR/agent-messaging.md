@@ -56,7 +56,7 @@ de 12 ferramentas):
 | Ferramenta | Papel |
 |---|---|
 | `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez. O mesmo projeto é um destinatário válido. |
-| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
+| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. `receipt_for` confere se esta sessão reivindicou uma mensagem depois de perder a resposta do pop. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
 | `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
@@ -131,6 +131,33 @@ com sessão, ou uma sessão que o chamador não vê, é recusado do mesmo jeito 
 o pop recusa. O filtro vale só para a caixa de entrada. A resposta traz
 `claimable_only: true` quando o filtro rodou; a CLI recusa uma resposta sem
 isso, que é o que um servidor antigo, que ignora o parâmetro, devolve.
+
+### Conferindo o próprio claim depois de perder a resposta
+
+Um pop pode ser confirmado no servidor e perder a resposta no caminho de
+volta, por timeout ou conexão caída. A mensagem sai da fila e um segundo pop
+pelo id não retorna nada, então a sessão não sabe se ganhou o claim ou perdeu
+a corrida para outra sessão. Fazer outro pop sem o id reivindicaria outra
+mensagem.
+
+Pergunte com o id exato que você retirou: `memory_message_list` com
+`workspace`, `project` e `receipt_for: "<message-id>"` (no SDK TS,
+`messages.receipt`). A resposta é `{"receipt": {"result": "claimed_by_caller",
+"claimed_at": ...}}` quando a sua sessão, com o mesmo operador, reivindicou a
+mensagem (numa transmissão, quando a sua sessão já a retirou), ou
+`{"receipt": {"result": "unknown"}}` em qualquer outro caso: outra sessão a
+reivindicou, ela continua pendente, foi cancelada, expirou ou foi apagada, o
+id não existe ou pertence a outro projeto. Os casos não se distinguem. A
+consulta é somente leitura: não reivindica nada, nunca devolve o corpo e
+nunca passa para outra mensagem.
+
+O reivindicador é o mesmo do `memory_message_pop`: um cliente que conhece a
+sessão usa a própria sessão do hook; um cliente estático passa `session_id`
+(e `agent`, se preciso) como no pop. Um pop sem sessão não tem recibo. A
+consulta recusa um escopo adivinhado, como o pop, e exige acesso de leitura
+ao projeto. Dentro de um mesmo operador, um cliente estático pode nomear
+qualquer sessão desse operador no projeto, o mesmo alcance que já tem no pop;
+outro operador não lê o seu recibo nem nomeando a sua sessão.
 
 ### Mensagens que expiram
 

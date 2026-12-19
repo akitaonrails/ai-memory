@@ -2507,3 +2507,104 @@ async fn an_expired_held_message_frees_its_inbox_slot() {
         .expect_err("the freed slot is taken again");
     assert!(err.to_string().contains("full"), "{err}");
 }
+
+/// A session that lost a pop's response can check whether it won the claim
+/// (#3012). Sessions A and B race for M; only A's receipt reads as a claim,
+/// and every other case (the loser, a claim-once message still pending, a
+/// lookup from another project, another operator borrowing A's session, a
+/// claim with no session, a purged message) reads the same `None`. Lookups
+/// never claim anything: N stays pending throughout.
+#[tokio::test]
+async fn only_the_claiming_session_and_operator_read_a_claim_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+    let session_a = session(&store, b, AgentKind::Codex).await;
+    let session_b = session(&store, b, AgentKind::Codex).await;
+    let m = store
+        .writer
+        .insert_message(message(a, b, "M"))
+        .await
+        .unwrap();
+    let n = store
+        .writer
+        .insert_message(message(a, b, "N"))
+        .await
+        .unwrap();
+    let alice = |session| MessageClaim {
+        claiming_user: Some("user:alice".into()),
+        ..as_session(b, AgentKind::Codex, session)
+    };
+    let (won, lost) = tokio::join!(
+        store.writer.pop_message(alice(session_a), Some(m)),
+        store.writer.pop_message(alice(session_b), Some(m)),
+    );
+    let (won, lost) = (won.unwrap(), lost.unwrap());
+    assert!(won.is_some() && lost.is_none(), "A pops first in the queue");
+    let claimed_at = won.unwrap().claimed_at.expect("claimed");
+
+    let receipt = |c: MessageClaim, id| {
+        let reader = store.reader.clone();
+        async move { reader.message_claim_receipt(c, id).await.unwrap() }
+    };
+    for _ in 0..3 {
+        assert_eq!(receipt(alice(session_a), m).await, Some(claimed_at));
+    }
+    // Same operator, the losing session: no receipt.
+    assert_eq!(receipt(alice(session_b), m).await, None);
+    // Pending mail has no receipt, and looking it up never claims it.
+    assert_eq!(receipt(alice(session_a), n).await, None);
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        1
+    );
+    // Another operator naming A's session (visible to it: A records no
+    // operator) does not inherit A's claim.
+    let bob = MessageClaim {
+        claiming_user: Some("user:bob".into()),
+        ..as_session(b, AgentKind::Codex, session_a)
+    };
+    assert_eq!(receipt(bob, m).await, None);
+    // A claim without a session proves nothing.
+    let sessionless = MessageClaim {
+        claiming_user: Some("user:alice".into()),
+        ..claim(b)
+    };
+    assert_eq!(receipt(sessionless, m).await, None);
+    // The id looked up in another inbox is foreign mail.
+    let elsewhere = MessageClaim {
+        workspace_id: a.0,
+        project_id: a.1,
+        ..alice(session_a)
+    };
+    assert_eq!(receipt(elsewhere, m).await, None);
+
+    // Broadcast mail: the receipt is the claiming session's own.
+    let all = store
+        .writer
+        .insert_message(broadcast(a, b, "everyone"))
+        .await
+        .unwrap();
+    store
+        .writer
+        .pop_message(alice(session_a), Some(all))
+        .await
+        .unwrap()
+        .expect("A claims the broadcast once");
+    assert!(receipt(alice(session_a), all).await.is_some());
+    assert_eq!(receipt(alice(session_b), all).await, None);
+
+    // Once purged, the claim is unknown.
+    let cutoff = jiff::Timestamp::now().as_microsecond() + 1;
+    store
+        .writer
+        .purge_finished_messages(MessagePurgeScope::All, cutoff, PurgeMode::Commit)
+        .await
+        .unwrap();
+    assert_eq!(receipt(alice(session_a), m).await, None);
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        2
+    );
+}

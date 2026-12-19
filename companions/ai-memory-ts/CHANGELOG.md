@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `messages.receipt` asks whether this session claimed `messageId`, for a pop
+  whose response was lost (sent as `memory_message_list`'s `receipt_for`). It
+  returns `claimed_by_caller` with `claimedAt`, or `unknown`. (#3012)
 - `pages.patch` accepts `pinned` to pin or unpin a page, and `edits` may be
   omitted or empty when it is set. (#2959)
 - `messages.send` accepts `broadcast` to queue mail that every session of the

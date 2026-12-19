@@ -56,7 +56,7 @@ profile):
 | Tool | Role |
 |---|---|
 | `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once. The same project is a valid recipient. |
-| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
+| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. `receipt_for` checks whether this session claimed one message after a lost pop response. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
 | `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
@@ -130,6 +130,51 @@ or a session the caller cannot see, is refused the same way the pop refuses it.
 The filter applies to the inbox only. The response carries `claimable_only:
 true` when the filter ran; the CLI refuses an answer without it, which is what
 an older server that ignores the parameter returns.
+
+### Checking your own claim after a lost response
+
+A pop can commit on the server and still lose its response on the way back,
+through a timeout or a dropped connection. The message is gone from the queue
+and a second pop by its id returns nothing, so the session cannot tell
+whether it won the claim or lost a race to a sibling session. Popping again
+without the id would claim unrelated mail.
+
+Ask instead, with the exact id you popped:
+
+```json
+{ "workspace": "default", "project": "project-b", "receipt_for": "<message-id>" }
+```
+
+on `memory_message_list` (TS SDK `messages.receipt`). The answer is one of:
+
+```json
+{ "receipt": { "message_id": "<id>", "result": "claimed_by_caller", "claimed_at": "2026-12-19T10:00:00Z" } }
+{ "receipt": { "message_id": "<id>", "result": "unknown" } }
+```
+
+- `claimed_by_caller` means your session claimed it, as the same operator
+  (on a multi-user server, the same credential identity). For a broadcast it
+  means your session already popped it once.
+- `unknown` covers everything else alike: another session claimed it, it is
+  still pending, it was cancelled, expired or purged, the id does not exist,
+  or it belongs to another project's inbox. Nothing tells those apart, so the
+  lookup reveals nothing about mail you did not claim.
+- The lookup is read-only. It claims nothing, never returns the body, and
+  never falls back to another message. If you lost the only copy of the body,
+  the receipt cannot restore it.
+
+The claimant is the one `memory_message_pop` uses. A session-aware client is
+its own hook session. A static client passes `session_id` (and `agent` if
+needed) exactly as on the pop; a pop that named no session has no receipt to
+find. Name the inbox with `workspace` and `project`: like a pop, a receipt
+lookup refuses a scope the server would have guessed. It needs read access to
+the project, so a caller whose access was revoked gets a refusal, not a
+receipt.
+
+A session id is the strongest identity the claim records. Within one
+operator, a static client can name any of that operator's sessions in the
+project, which is the same reach it has on `memory_message_pop`. Another
+operator cannot read your receipt even by naming your session.
 
 ### Expiring mail
 

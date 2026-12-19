@@ -2063,13 +2063,21 @@ struct MessageListArgs {
     /// filter ran.
     #[serde(default)]
     claimable_only: Option<bool>,
-    /// With `claimable_only`: the receiving harness, as on `memory_message_pop`.
-    /// Omit when session metadata identifies it.
+    /// Instead of listing, check whether THIS session claimed the message with
+    /// this exact id in this inbox, for a pop whose response was lost.
+    /// Returns `{ "receipt": { "result": "claimed_by_caller", "claimed_at" } }`
+    /// only for this session's own claim (operator included), else
+    /// `{ "receipt": { "result": "unknown" } }`. Never returns the body and
+    /// never falls back to another message.
+    #[serde(default)]
+    receipt_for: Option<String>,
+    /// With `claimable_only` or `receipt_for`: the receiving harness, as on
+    /// `memory_message_pop`. Omit when session metadata identifies it.
     #[serde(default)]
     agent: Option<String>,
-    /// With `claimable_only`: your own session id, for static clients, as on
-    /// `memory_message_pop`. Session-aware clients omit it; naming a different
-    /// session is refused.
+    /// With `claimable_only` or `receipt_for`: your own session id, for static
+    /// clients, as on `memory_message_pop`. Session-aware clients omit it;
+    /// naming a different session is refused.
     #[serde(default)]
     session_id: Option<String>,
     /// Project whose mailbox to read. Session-aware clients may omit it for the
@@ -3633,6 +3641,74 @@ impl AiMemoryServer {
             .or_else(|| caller.agent.as_deref().map(AgentKind::from_wire))
             .unwrap_or(AgentKind::Other);
         Ok((claiming_agent, claiming_session))
+    }
+
+    /// `memory_message_list`'s `receipt_for` (#3012): whether the caller's own
+    /// claimant (the session and operator `memory_message_pop` would claim as)
+    /// claimed message `raw` in `(ws, proj)`. The id is required and exact.
+    /// Every other outcome answers `unknown`, so a lookup cannot tell another
+    /// session's claim from pending, cancelled, purged or foreign mail.
+    #[allow(clippy::too_many_arguments)]
+    async fn message_receipt(
+        &self,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        scope_source: ai_memory_store::ScopeSource,
+        raw: &str,
+        args: &MessageListArgs,
+        aps_actor: &ai_memory_core::ActorKey,
+        parts: &axum::http::request::Parts,
+    ) -> Result<CallToolResult, McpError> {
+        let id = ai_memory_core::MessageId::from_str(raw.trim()).map_err(|e| {
+            McpError::invalid_params(format!("receipt_for must be a message id: {e}"), None)
+        })?;
+        // An answer about a guessed inbox would read as "unknown" and send
+        // the caller after the wrong conclusion, so name the scope as for a pop.
+        self.refuse_inferred_message_scope(
+            ws,
+            proj,
+            scope_source,
+            "look up a receipt in",
+            "Pass the workspace and project you popped from.",
+        )
+        .await?;
+        let caller = crate::actor::actor_from_parts(parts);
+        let (claiming_agent, claiming_session) = self
+            .message_claimant(
+                ws,
+                proj,
+                aps_actor,
+                &caller,
+                args.agent.as_deref(),
+                args.session_id.as_deref(),
+            )
+            .await?;
+        let claimed_at = self
+            .reader
+            .message_claim_receipt(
+                ai_memory_core::MessageClaim {
+                    workspace_id: ws,
+                    project_id: proj,
+                    claiming_agent,
+                    claiming_session,
+                    claiming_user: caller.identity_key().map(|key| key.storage_key()),
+                },
+                id,
+            )
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let receipt = match claimed_at {
+            Some(at) => serde_json::json!({
+                "message_id": id.to_string(),
+                "result": "claimed_by_caller",
+                "claimed_at": at.to_string(),
+            }),
+            None => serde_json::json!({
+                "message_id": id.to_string(),
+                "result": "unknown",
+            }),
+        };
+        ok_json(&serde_json::json!({ "receipt": receipt }))
     }
 
     /// Resolve `memory_message_send`'s `to_session` (#2745): `None` when it is
@@ -9214,7 +9290,11 @@ impl AiMemoryServer {
         and its `expires_at` (null when it does not expire); broadcast mail has \
         `broadcast: true` and, when you call as a session recorded in this project, \
         `claimed_by_caller` saying whether that session already popped it; plus \
-        `resolved_scope`/`scope_source`/`hint` when the project was guessed."
+        `resolved_scope`/`scope_source`/`hint` when the project was guessed. \
+        Lost a pop's response? Pass `receipt_for` with that exact `message_id` \
+        (and the project, as for the pop) to learn whether YOUR session claimed \
+        it: `{ \"receipt\": { \"result\": \"claimed_by_caller\", \"claimed_at\" } }`, \
+        or `\"unknown\"` for anything else. It returns no body and claims nothing."
     )]
     async fn memory_message_list(
         &self,
@@ -9253,9 +9333,26 @@ impl AiMemoryServer {
             })?),
         };
         let claimable_only = args.claimable_only.unwrap_or(false);
+        if let Some(raw) = args.receipt_for.as_deref() {
+            if claimable_only || args.after_id.is_some() || args.limit.is_some() {
+                return Err(McpError::invalid_params(
+                    "receipt_for cannot be combined with claimable_only, after_id or limit",
+                    None,
+                ));
+            }
+            if mailbox != ai_memory_core::MessageBox::Inbox {
+                return Err(McpError::invalid_params(
+                    "receipt_for applies to the inbox only",
+                    None,
+                ));
+            }
+            return self
+                .message_receipt(ws, proj, scope_source, raw, &args, &aps_actor, &parts)
+                .await;
+        }
         if !claimable_only && (args.agent.is_some() || args.session_id.is_some()) {
             return Err(McpError::invalid_params(
-                "agent and session_id only apply with claimable_only=true",
+                "agent and session_id only apply with claimable_only=true or receipt_for",
                 None,
             ));
         }
@@ -13934,6 +14031,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14122,6 +14220,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14174,6 +14273,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14224,6 +14324,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14276,6 +14377,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14325,6 +14427,7 @@ mod tests {
                         project: Some("scratch".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14397,6 +14500,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),

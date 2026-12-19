@@ -11063,6 +11063,67 @@ impl ReaderPool {
         .await
     }
 
+    /// When `claim`'s session and operator claimed message `id` in the
+    /// `claim` inbox (#3012): the claim time of a claim-once message that
+    /// session took, or of that session's receipt for a broadcast. `None`
+    /// covers every other case alike (claimed by another session or operator,
+    /// still pending, cancelled, expired, purged, never existed, or in another
+    /// project), so a caller learns nothing about mail it did not claim.
+    ///
+    /// A claim without a session proves nothing and always reads `None`, as
+    /// does a claim recorded before the claiming session's row existed. The
+    /// operator must match too, null-safe, so a session another operator can
+    /// see (one with no recorded operator) does not lend its claims.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn message_claim_receipt(
+        &self,
+        claim: ai_memory_core::MessageClaim,
+        id: MessageId,
+    ) -> StoreResult<Option<jiff::Timestamp>> {
+        let Some(session) = claim.claiming_session else {
+            return Ok(None);
+        };
+        self.with_conn(move |conn| {
+            let params = rusqlite::named_params! {
+                ":id": id.as_bytes(),
+                ":ws": claim.workspace_id.as_bytes(),
+                ":proj": claim.project_id.as_bytes(),
+                ":session": session.as_bytes(),
+                ":user": claim.claiming_user.as_deref(),
+            };
+            let claimed_at: Option<i64> = conn
+                .query_row(
+                    "SELECT claimed_at FROM agent_messages \
+                     WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                       AND broadcast = 0 AND state = 'claimed' \
+                       AND claimed_by_session = :session AND claimed_by_user IS :user \
+                     UNION ALL \
+                     SELECT r.claimed_at FROM agent_message_receipts r \
+                     JOIN agent_messages m ON m.id = r.message_id \
+                     WHERE m.id = :id AND m.to_workspace_id = :ws AND m.to_project_id = :proj \
+                       AND m.broadcast = 1 \
+                       AND r.session_id = :session AND r.claimed_by_user IS :user \
+                     LIMIT 1",
+                    params,
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten();
+            claimed_at
+                .map(|us| {
+                    jiff::Timestamp::from_microsecond(us).map_err(|e| {
+                        StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(format!(
+                            "bad claimed_at: {e}"
+                        )))
+                    })
+                })
+                .transpose()
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn message_page(
         &self,
