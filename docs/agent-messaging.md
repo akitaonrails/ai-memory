@@ -622,8 +622,10 @@ project that holds the mailbox and to the project the message came from, the
 same access that sending it needed. Held messages show as Editing. A banner above the list counts them and links
 to them; Continue editing and Discard changes work from any tab. Closing an
 editor tab leaves the message held outside the queue until someone saves or
-discards it. A held message still counts toward the inbox's capacity. The legacy GET-only login cannot
-edit.
+discards it. A held message counts toward the inbox's capacity until it
+expires. Expiry prevents new edits. If a message expires during an edit,
+you can still save or discard it. The next forget sweep can then remove it.
+The legacy GET-only login cannot edit.
 
 Queuing a message does not start or wake an agent, or authorize it to follow
 the request. The recipient checks its inbox independently and evaluates the
