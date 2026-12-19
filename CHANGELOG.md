@@ -14,8 +14,9 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Logged reranker concurrency saturation (`RERANK_MAX_IN_FLIGHT`) at `WARN`
-  instead of `DEBUG`, with `in_flight` and `max_in_flight` fields, so operators
-  can observe silent fallback to pre-rerank order under load.
+  instead of `DEBUG`, so operators can see searches falling back to the
+  pre-rerank order under load. The warning is written at most once a minute
+  and reports how many saturations it skipped in a `suppressed` field. (#3003)
 
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
