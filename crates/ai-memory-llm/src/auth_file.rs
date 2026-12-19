@@ -169,7 +169,7 @@ fn write_auth_file(path: &Path, value: &serde_json::Value) -> LlmResult<()> {
                 .share_mode(0)
                 .open(&tmp)
                 .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
-            restrict_to_owner(&tmp)
+            crate::owner_only::restrict_to_owner(&tmp)
                 .map_err(|e| LlmError::Auth(format!("restrict auth tmp {}: {e}", tmp.display())))?;
             file.set_len(0)
                 .map_err(|e| LlmError::Auth(format!("truncate auth tmp {}: {e}", tmp.display())))?;
@@ -210,108 +210,6 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
-}
-
-/// Windows has no mode bits, so a new file inherits its parent's access
-/// list: a read grant anywhere above the data dir (a sandbox group on
-/// `%LOCALAPPDATA%`, say) would reach an OAuth refresh token written here.
-/// Replace the temp file's inherited list with one entry for the account
-/// this process runs as before any bytes land, the same `icacls
-/// /inheritance:r /grant:r` shape `ai-memory-cli`'s `path_util` uses. The
-/// account is named by SID, so the grant does not depend on the display
-/// language or on how the name resolves.
-///
-/// `ai-memory-llm` deliberately does not depend on `ai-memory-cli` (its
-/// tree is far heavier than this write helper), so the helper is a copy —
-/// keep it in step with `path_util.rs::restrict_to_owner`.
-#[cfg(windows)]
-fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
-    let sid = current_account_sid()?;
-    let grant = format!("*{sid}:F");
-    let output = std::process::Command::new(windows_system32_tool("icacls.exe"))
-        .arg(icacls_target_path(path).as_ref())
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(grant)
-        .arg("/q")
-        .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "icacls could not restrict {} to the current account",
-            path.display()
-        )))
-    }
-}
-
-/// `icacls` reads `?` as a wildcard and rejects the `\\?\` verbatim prefix
-/// `std::fs::canonicalize` puts on the data dir, which is where `auth.json`
-/// lives. Strip the drive (`\\?\C:\`) and UNC (`\\?\UNC\`) forms, as
-/// `path_util.rs::icacls_target_path` does; anything else passes through.
-#[cfg(any(windows, test))]
-fn icacls_target_path(path: &Path) -> std::borrow::Cow<'_, Path> {
-    use std::borrow::Cow;
-    let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) else {
-        return Cow::Borrowed(path);
-    };
-    let bytes = rest.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        return Cow::Borrowed(Path::new(rest));
-    }
-    if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\' {
-        return Cow::Owned(std::path::PathBuf::from(format!(r"\\{}", &rest[4..])));
-    }
-    Cow::Borrowed(path)
-}
-
-/// Resolve a Windows built-in tool from `%SystemRoot%\System32`, so a Git
-/// for Windows / MSYS2 tool earlier on `PATH` (notably `whoami.exe`) cannot
-/// shadow or hijack it.
-#[cfg(windows)]
-fn windows_system32_tool(exe_name: &str) -> std::path::PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|t| !t.trim().is_empty()));
-    let exe_name = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
-    match root {
-        Some(root) => std::path::PathBuf::from(root)
-            .join("System32")
-            .join(format!("{exe_name}.exe")),
-        None => std::path::PathBuf::from(exe_name),
-    }
-}
-
-/// The SID of the account this process runs as, from `whoami /user`.
-#[cfg(windows)]
-fn current_account_sid() -> std::io::Result<String> {
-    let output = std::process::Command::new(windows_system32_tool("whoami.exe"))
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other(
-            "whoami could not report the current account",
-        ));
-    }
-    parse_whoami_sid(&String::from_utf8_lossy(&output.stdout))
-        .ok_or_else(|| std::io::Error::other("whoami reported no SID for the current account"))
-}
-
-/// The SID column of `whoami /user /fo csv /nh` (`"domain\user","S-1-5-..."`).
-/// Only a well-formed SID comes back, so nothing else reaches `icacls`.
-#[cfg(any(windows, test))]
-fn parse_whoami_sid(csv: &str) -> Option<String> {
-    let sid = csv
-        .lines()
-        .next()?
-        .rsplit(',')
-        .next()?
-        .trim()
-        .trim_matches('"');
-    let valid = sid.starts_with("S-1-")
-        && sid.len() > 4
-        && sid[4..]
-            .split('-')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    valid.then(|| sid.to_owned())
 }
 
 #[cfg(test)]
@@ -510,45 +408,6 @@ mod tests {
         assert!(!path.exists(), "last-entry removal deletes the auth file");
     }
 
-    /// The data dir is canonicalized, which on Windows yields a `\\?\` path
-    /// that `icacls` rejects; the drive and UNC forms reach it plain.
-    #[test]
-    fn icacls_target_strips_only_safe_verbatim_prefixes() {
-        use std::path::Path;
-        for (input, expected) in [
-            (r"\\?\C:\data\auth.json.tmp", r"C:\data\auth.json.tmp"),
-            (
-                r"\\?\unc\server\share\auth.json",
-                r"\\server\share\auth.json",
-            ),
-            (r"C:\data\auth.json", r"C:\data\auth.json"),
-            (r"\\?\Volume{1234}\auth.json", r"\\?\Volume{1234}\auth.json"),
-        ] {
-            assert_eq!(
-                super::icacls_target_path(Path::new(input)).as_ref(),
-                Path::new(expected),
-                "{input}"
-            );
-        }
-    }
-
-    /// Only a well-formed SID reaches `icacls`.
-    #[test]
-    fn whoami_sid_parser_accepts_only_a_well_formed_sid() {
-        assert_eq!(
-            super::parse_whoami_sid("\"host\\user\",\"S-1-5-21-1-2-3-1001\"\r\n").as_deref(),
-            Some("S-1-5-21-1-2-3-1001")
-        );
-        for bad in [
-            "",
-            "\"host\\user\",\"S-1-\"",
-            "\"u\",\"S-1-5-x\"",
-            "\"u\",\"*S-1-5-32-545:F\"",
-        ] {
-            assert_eq!(super::parse_whoami_sid(bad), None, "{bad}");
-        }
-    }
-
     /// The real data dir path is canonical, so on Windows it carries the
     /// verbatim prefix; the restricted write must still succeed there.
     #[cfg(windows)]
@@ -569,6 +428,8 @@ mod tests {
     #[test]
     fn saved_file_drops_a_read_grant_inherited_from_above() {
         use std::path::Path;
+
+        use crate::owner_only::{current_account_sid, windows_system32_tool};
 
         fn allowed_sids(path: &Path) -> Vec<String> {
             let scratch = tempfile::tempdir().unwrap();
