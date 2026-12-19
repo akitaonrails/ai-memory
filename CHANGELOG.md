@@ -13,11 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
-- Added an Android aarch64 (`arm64-v8a`) release build. The
-  `release-android` workflow cross-compiles the CLI with the NDK on version
-  tags, attaches `ai-memory-android-aarch64.tar.gz` and its sha256 to the
-  GitHub release, and uploads the same files as a workflow artifact on manual
-  dispatch. (#3009)
+- Added an experimental Android aarch64 (`arm64-v8a`, API 30) release asset,
+  `ai-memory-android-aarch64.tar.gz` with its sha256, for Termux and other
+  bionic userlands where the glibc `linux-aarch64` binary cannot start. The
+  release workflow cross-compiles it with the NDK next to the other targets.
+  It is a manual install: `install.sh` and `ai-memory upgrade` do not select
+  it. (#3009)
 
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;
