@@ -64,14 +64,15 @@ version in [`docs/changelog/`](docs/changelog/):
   now names the key and refuses the write, as it does for non-string `tags`
   since #2893. (#2970)
 - Stopped the Windows git CLI fallback from running a program named by the
-  wiki repository's own config. A wiki tree treated as imported content
-  could carry `.git/config` with `core.hooksPath` or `core.fsmonitor`
-  naming a script, which the fallback commit executed as the server user.
-  Every fallback command now runs with hooks and the monitor command
-  disabled and with the system and global config ignored, so an operator
-  who set either key keeps their checkpoint history and nothing they
-  configured runs. The fallback read path also no longer passes a caller
-  revision to `git show` where it can be parsed as an option.
+  wiki repository's own config. libgit2 never runs one, but a `.git/config`
+  in the wiki that set a hooks path, `core.fsmonitor`, commit or log
+  signing with `gpg.program`, or a filter driver made the fallback run that
+  program as the server user. Every fallback command now overrides the
+  hooks, monitor and signing settings, so an operator who set them keeps
+  their checkpoint history and nothing runs; a repository config that
+  defines a filter driver is refused. The fallback read path also stopped
+  passing a caller revision to `git show` where it could be parsed as an
+  option. (#3031)
 - Kept a profile statement that pins the workspace or project to one value
   out of the global profile. `Always pass workspace: "sandbox" and
   project: "lesson-lab"` seen in two projects became a default for every

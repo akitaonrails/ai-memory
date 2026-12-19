@@ -336,11 +336,38 @@ fn check_repository_durability(root: &Path, repo: &Repository) {
 
 fn validate_cli_fallback_root(root: &Path) -> WikiResult<()> {
     let git_dir = crate::confinement::inspect_git_directory(root)?;
+    refuse_repository_filter_drivers(&git_dir)?;
     crate::confinement::inspect_tree_except(root, &[git_dir.as_path()])?;
     let worktree = git_resolved_path(root, "--show-toplevel")?;
     let resolved_git_dir = git_resolved_path(root, "--absolute-git-dir")?;
     let common_dir = git_resolved_path(root, "--git-common-dir")?;
     validate_resolved_repository_paths(root, &git_dir, &worktree, &resolved_git_dir, &common_dir)
+}
+
+/// Refuse a wiki repository whose own config defines a filter driver. `git
+/// add` runs a driver's `clean` (or `process`) command for every path a
+/// `.gitattributes` maps to it, and unlike hooks or the monitor a driver has
+/// no single switch [`git_command`] can turn off. libgit2 never runs one, so
+/// only the CLI fallback is exposed. Drivers from the operator's global or
+/// system config are trusted and stay usable.
+fn refuse_repository_filter_drivers(git_dir: &Path) -> WikiResult<()> {
+    for config_path in [git_dir.join("config"), git_dir.join("config.worktree")] {
+        if !config_path.is_file() {
+            continue;
+        }
+        let config = git2::Config::open(&config_path).map_err(map_git_err)?;
+        let mut entries = config
+            .entries(Some(r"^filter\..*\.(clean|smudge|process)$"))
+            .map_err(map_git_err)?;
+        if let Some(entry) = entries.next() {
+            entry.map_err(map_git_err)?;
+            return Err(WikiError::Confinement {
+                path: config_path,
+                reason: "wiki repository config defines a filter driver the git CLI fallback would run",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Establish the configured repository root as a validated filesystem
@@ -417,22 +444,21 @@ fn git_command(root: &Path) -> std::process::Command {
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         // The CLI fallback runs inside a wiki tree that ai-memory treats as
-        // imported content, so neither the repo's own config nor the
-        // contributor's global/system config may name a program git runs
-        // (`core.hooksPath`, `core.fsmonitor`, filters, `include.path`,
-        // aliases). `inspect_git_directory` refuses the dangerous keys; these
-        // flags are the second line, covering a config swapped in between
-        // the inspection and the command. An empty `hooksPath` disables
-        // hooks; `fsmonitor=false` disables the monitor command.
+        // imported content (a restore regenerates `.git/config` for the same
+        // reason), so the repository's own config must not name a program git
+        // runs for these commands. Command-line `-c` outranks the repo config:
+        // an empty `hooksPath` disables every hook, including the default
+        // `.git/hooks`; `fsmonitor=false` disables the monitor command; the
+        // two signing keys keep `gpg.program` from running on the fallback
+        // commit or on `log`. Filter drivers cannot be switched off by name,
+        // so `validate_cli_fallback_root` refuses a repo config that defines
+        // one. The operator's global and system config stay in effect: they
+        // are trusted, libgit2 reads them too, and they carry
+        // `safe.directory`.
         .args(["-c", "core.hooksPath="])
         .args(["-c", "core.fsmonitor=false"])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        // An empty global config path makes git read no global config. On
-        // Windows the null device is the only path guaranteed never to exist.
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
+        .args(["-c", "commit.gpgSign=false"])
+        .args(["-c", "log.showSignature=false"])
         .arg("-C")
         .arg(root); // lgtm [rust/command-line-injection]
     command
@@ -2248,10 +2274,9 @@ mod tests {
         );
     }
 
-    /// Every command the CLI fallback runs must ignore config that git would
-    /// let execute programs (`core.hooksPath`, `core.fsmonitor`, filters,
-    /// include.path) and must not read the contributor's global or system
-    /// config. The repo-local settings are also refused outright.
+    /// Every command the CLI fallback runs overrides the repo config keys that
+    /// would make git run a program for it: hooks, the monitor command and
+    /// commit/log signing.
     #[test]
     fn cli_git_commands_do_not_inherit_config_that_runs_commands() {
         let command = git_command(Path::new(r"C:\wiki"));
@@ -2268,26 +2293,121 @@ mod tests {
             joined.contains("-c core.fsmonitor=false"),
             "the fsmonitor command must be disabled: {joined}"
         );
-        let env: Vec<String> = command
-            .get_envs()
-            .map(|(k, v)| {
-                format!(
-                    "{}={}",
-                    k.to_string_lossy(),
-                    v.map(|v| v.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                )
-            })
-            .collect();
         assert!(
-            env.iter().any(|pair| pair == "GIT_CONFIG_NOSYSTEM=1"),
-            "system config must be ignored: {env:?}"
+            joined.contains("-c commit.gpgSign=false")
+                && joined.contains("-c log.showSignature=false"),
+            "signing must not run gpg.program: {joined}"
         );
-        assert!(
-            env.iter()
-                .any(|pair| pair.starts_with("GIT_CONFIG_GLOBAL=")),
-            "global config must be replaced: {env:?}"
+    }
+
+    /// A repo config that turns on commit signing or `log.showSignature`
+    /// names `gpg.program`; neither the fallback commit nor its `log` may
+    /// run it. The control runs the same `log` without the overrides and the
+    /// program runs.
+    #[cfg(unix)]
+    #[test]
+    fn cli_git_commands_never_run_the_repo_configured_signing_program() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (tmp, root, adapter) = committed(&[("a.md", "one")]);
+        drop(adapter);
+        let canary = tmp.path().join("gpg-ran");
+        let program = tmp.path().join("fake-gpg");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", canary.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A signed-looking commit: `log.showSignature` hands any `gpgsig`
+        // header to the verifier, no key needed.
+        let repo = Repository::open(&root).unwrap();
+        let (tree_id, head_id) = {
+            let head = repo.head().unwrap().peel_to_commit().unwrap();
+            (head.tree_id(), head.id())
+        };
+        let raw = format!(
+            "tree {}\nparent {}\nauthor a <a@b> 1700000000 +0000\n\
+             committer a <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n \
+             abc\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            tree_id, head_id
         );
+        let oid = repo
+            .odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, raw.as_bytes())
+            .unwrap();
+        repo.reference("refs/heads/main", oid, true, "fixture")
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut config = repo
+            .config()
+            .unwrap()
+            .open_level(git2::ConfigLevel::Local)
+            .unwrap();
+        config.set_bool("commit.gpgSign", true).unwrap();
+        config.set_bool("log.showSignature", true).unwrap();
+        config
+            .set_str("gpg.program", &program.to_string_lossy())
+            .unwrap();
+        drop((config, repo));
+
+        // Control: git without the overrides runs the configured program.
+        let control = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["log", "-n", "1", "--format=%H"])
+            .output()
+            .unwrap();
+        assert!(control.status.success());
+        assert!(canary.exists(), "the control log must run gpg.program");
+        std::fs::remove_file(&canary).unwrap();
+
+        git_output(&root, ["log", "-n", "2", "--format=%H%x1f%s%x1f%ct"]).unwrap();
+        assert!(!canary.exists(), "the fallback log ran gpg.program");
+        write(&root, "b.md", "two");
+        git_output(&root, ["add", "-A"]).unwrap();
+        git_output(
+            &root,
+            [
+                "-c",
+                "user.name=ai-memory",
+                "-c",
+                "user.email=ai-memory@local",
+                "commit",
+                "-q",
+                "-m",
+                "fallback",
+            ],
+        )
+        .unwrap();
+        assert!(!canary.exists(), "the fallback commit ran gpg.program");
+    }
+
+    /// `git add` would run a repo-configured filter driver for every path a
+    /// `.gitattributes` maps to it, so the fallback refuses such a repo. The
+    /// same repository without the driver is the control.
+    #[test]
+    fn cli_fallback_refuses_a_repo_config_with_a_filter_driver() {
+        let (_tmp, root, adapter) = committed(&[("a.md", "one")]);
+        drop(adapter);
+        validate_cli_fallback_root(&root).expect("a clean repository validates");
+        for key in ["clean", "smudge", "process"] {
+            let repo = Repository::open(&root).unwrap();
+            let mut config = repo
+                .config()
+                .unwrap()
+                .open_level(git2::ConfigLevel::Local)
+                .unwrap();
+            let name = format!("filter.x.{key}");
+            config.set_str(&name, "run-me").unwrap();
+            let error = validate_cli_fallback_root(&root).expect_err(&name);
+            assert!(
+                matches!(error, WikiError::Confinement { .. }),
+                "{name}: {error:?}"
+            );
+            config.remove(&name).unwrap();
+        }
+        validate_cli_fallback_root(&root).expect("removing the driver restores the fallback");
     }
 
     /// The wiki tree is imported content, so a `.git/config` in it may name a
