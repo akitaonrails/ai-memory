@@ -304,6 +304,9 @@ version in [`docs/changelog/`](docs/changelog/):
   repeatedly log `Too many open files`. Re-running `ai-memory setup` updates
   and restarts an installed agent; a hand-rendered plist needs re-rendering
   and a reload (`docs/macos.md`). (#2936)
+- Fixed the inbox notice stopping at 100 messages held for editing. It now
+  counts all held messages for the selected project, including those beyond
+  the first two pages. (#3025)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
