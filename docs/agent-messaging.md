@@ -252,6 +252,27 @@ result echoes `broadcast: true`; the CLI checks for it and, when an older
 server ignored the flag and queued ordinary mail, names the queued message
 and the `message cancel` command to retract it.
 
+**In Claude (project B), receiving:**
+
+> "Check my ai-memory inbox."
+
+Claude calls `memory_message_pop` with the `workspace` and `project` the
+SessionStart notice named, which returns the message and empties it from the
+queue. If you only want to look without consuming, `memory_message_list`.
+
+**Giving up on a request (from A):**
+
+> "Never mind that request I sent to project-b — cancel it."
+
+Kimi calls `memory_message_cancel`. With no id it clears every pending message A
+has sent; with a `message_id` it retracts just that one. A message already
+popped by B cannot be cancelled.
+
+For pop and cancel, omit `message_id` to use that default. An explicitly empty
+or whitespace-only id is refused without claiming or cancelling any message.
+A valid UUID may have surrounding whitespace. The HTTP/admin endpoints apply
+the same rule, and the CLI refuses an empty `--id` before sending a request.
+
 ### Inbox capacity
 
 Every project inbox holds at most 256 messages unless the server's operator
@@ -285,27 +306,6 @@ before a send fails:
 `warning` is `null` below 80%, `near_full` from 80%, `almost_full` from 95%,
 and `full` once a send would be refused. `used` counts mail for every harness
 and session, and held mail, so it can be larger than `pending_message_count`.
-
-**In Claude (project B), receiving:**
-
-> "Check my ai-memory inbox."
-
-Claude calls `memory_message_pop` with the `workspace` and `project` the
-SessionStart notice named, which returns the message and empties it from the
-queue. If you only want to look without consuming, `memory_message_list`.
-
-**Giving up on a request (from A):**
-
-> "Never mind that request I sent to project-b — cancel it."
-
-Kimi calls `memory_message_cancel`. With no id it clears every pending message A
-has sent; with a `message_id` it retracts just that one. A message already
-popped by B cannot be cancelled.
-
-For pop and cancel, omit `message_id` to use that default. An explicitly empty
-or whitespace-only id is refused without claiming or cancelling any message.
-A valid UUID may have surrounding whitespace. The HTTP/admin endpoints apply
-the same rule, and the CLI refuses an empty `--id` before sending a request.
 
 ### Naming the project: pop, cancel, and send refuse a guess
 

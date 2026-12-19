@@ -252,6 +252,42 @@ ou contendo apenas espaços em branco é recusado sem reivindicar nem cancelar n
 mensagem. Um UUID válido pode ter espaços ao redor. Os endpoints HTTP/admin aplicam a
 mesma regra, e a CLI recusa um `--id` vazio antes de enviar a requisição.
 
+### Capacidade da caixa de entrada
+
+Cada caixa de entrada de projeto guarda no máximo 256 mensagens, a menos que o
+operador do servidor mude isso no `config.toml`:
+
+```toml
+[messaging]
+inbox_capacity = 1024
+```
+
+O valor precisa estar entre 1 e 4096; com qualquer outro, o servidor se recusa
+a iniciar. Ele vale para todas as caixas de entrada de projeto do servidor. A
+contagem é a mesma usada para conferir um envio: mensagens pendentes, mais as
+mensagens retidas para edição no `/web`, seja qual for o destinatário. Mensagem
+expirada não conta, nem mensagem reivindicada ou cancelada, que fica no
+histórico até o `message purge` removê-la. A conferência da capacidade e a
+inserção rodam na mesma transação do escritor, então dois envios simultâneos
+não conseguem passar do limite.
+
+Baixar a capacidade nunca remove mensagens. Uma caixa de entrada que já tem
+mais do que a nova capacidade recusa novos envios até que pops, cancelamentos
+ou expirações a tragam para baixo do limite. Um envio recusado não enfileira
+nada e informa a contagem e a capacidade.
+
+O `memory_briefing` informa o uso da caixa de entrada, para que um agente veja
+o problema chegando antes de um envio falhar:
+
+```json
+"inbox_capacity": { "used": 212, "limit": 256, "warning": "near_full" }
+```
+
+`warning` é `null` abaixo de 80%, `near_full` a partir de 80%, `almost_full` a
+partir de 95% e `full` quando um envio seria recusado. `used` conta mensagens
+para todos os harnesses e sessões, e as retidas, então pode ser maior que
+`pending_message_count`.
+
 ### Nomeando o projeto: pop, cancel e send recusam suposições
 
 Um cliente MCP ciente de sessão encaminha o id de sessão do seu hook de ciclo de vida, para que o servidor
