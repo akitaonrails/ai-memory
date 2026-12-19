@@ -376,6 +376,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Logged reranker concurrency saturation (`RERANK_MAX_IN_FLIGHT`) at `WARN`
+  instead of `DEBUG`, so operators can see searches falling back to the
+  pre-rerank order under load. The warning is written at most once a minute
+  and reports how many saturations it skipped in a `suppressed` field. (#3003)
+
 - Filtered out expired messages before paginating pending mail in the web
   inbox and outbox. A page of expired mail could hide a live message even
   when the notification count showed one waiting. Full history keeps expired

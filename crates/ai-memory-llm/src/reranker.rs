@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
@@ -346,6 +346,31 @@ pub const RERANK_MAX_IN_FLIGHT: usize = 4;
 /// from the adjusted pre-rerank order instead of waiting.
 pub const RERANK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Minimum gap between two saturation warnings. Saturation comes in bursts
+/// (every concurrent search past [`RERANK_MAX_IN_FLIGHT`] hits it), so the
+/// skipped ones drop to `debug` and the next warning reports how many there
+/// were instead of writing one line per search.
+const SATURATION_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Rate limit for the saturation warning, shared by every clone of a stage.
+#[derive(Default)]
+struct SaturationLog(Mutex<(Option<Instant>, u64)>);
+
+impl SaturationLog {
+    /// `Some(suppressed)` when this saturation should be logged at `warn`,
+    /// carrying the saturations skipped since the previous warning.
+    fn should_warn(&self, now: Instant) -> Option<u64> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (last, suppressed) = &mut *state;
+        if last.is_some_and(|at| now.saturating_duration_since(at) < SATURATION_WARN_INTERVAL) {
+            *suppressed += 1;
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(suppressed))
+    }
+}
+
 /// The post-fusion rerank step every search surface runs: the configured
 /// [`Reranker`] behind one shared concurrency gate.
 ///
@@ -359,6 +384,7 @@ pub struct RerankStage {
     overfetch: usize,
     candidate_chars: Option<usize>,
     candidate_window: bool,
+    saturation_log: Arc<SaturationLog>,
 }
 
 impl RerankStage {
@@ -372,6 +398,7 @@ impl RerankStage {
             overfetch: RERANK_OVERFETCH,
             candidate_chars: None,
             candidate_window: false,
+            saturation_log: Arc::default(),
         }
     }
 
@@ -483,12 +510,22 @@ impl RerankStage {
             return hits;
         }
         let Ok(_permit) = self.gate.clone().try_acquire_owned() else {
-            debug!(
-                reranker = reranker.name(),
-                model = reranker.model(),
-                max_in_flight = RERANK_MAX_IN_FLIGHT,
-                "reranker concurrency limit reached; keeping pre-rerank order"
-            );
+            if let Some(suppressed) = self.saturation_log.should_warn(Instant::now()) {
+                warn!(
+                    reranker = reranker.name(),
+                    model = reranker.model(),
+                    max_in_flight = RERANK_MAX_IN_FLIGHT,
+                    suppressed,
+                    "reranker concurrency limit reached; keeping pre-rerank order"
+                );
+            } else {
+                debug!(
+                    reranker = reranker.name(),
+                    model = reranker.model(),
+                    max_in_flight = RERANK_MAX_IN_FLIGHT,
+                    "reranker concurrency limit reached; keeping pre-rerank order"
+                );
+            }
             hits.truncate(limit);
             return hits;
         };
@@ -1183,5 +1220,122 @@ mod tests {
         let text = input["candidates"][0]["text"].as_str().unwrap();
         assert_eq!(text.chars().count(), 2_001);
         assert!(text.len() > SNIPPET_BUDGET_BYTES);
+    }
+
+    #[tokio::test]
+    async fn saturated_rerank_stage_warns_once_per_burst() {
+        use std::sync::Mutex;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Metadata, Subscriber, span};
+
+        type CapturedEvent = (Level, String, Vec<(String, String)>);
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<CapturedEvent>>);
+
+        struct FieldCollector(Vec<(String, String)>);
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push((field.name().to_owned(), format!("{value:?}")));
+            }
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut collector = FieldCollector(Vec::new());
+                event.record(&mut collector);
+                let msg = collector
+                    .0
+                    .iter()
+                    .find(|(k, _)| k == "message")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), msg, collector.0));
+            }
+            fn enter(&self, _span: &span::Id) {}
+            fn exit(&self, _span: &span::Id) {}
+        }
+
+        let subscriber = Arc::new(Capture::default());
+        let _guard = tracing::subscriber::set_default(subscriber.clone());
+
+        let reranker = Arc::new(Reverse(std::sync::atomic::AtomicUsize::new(0)));
+        let stage = RerankStage::new(reranker);
+        let _held: Vec<_> = (0..RERANK_MAX_IN_FLIGHT)
+            .map(|_| stage.gate().clone().try_acquire_owned().unwrap())
+            .collect();
+
+        // A burst of saturated searches writes one warning; the rest go to
+        // debug so the log cannot fill with one line per search.
+        for _ in 0..3 {
+            assert_eq!(apply_ids(&stage, &["a", "b", "c"]).await, ["a", "b", "c"]);
+        }
+
+        let events = subscriber.0.lock().unwrap();
+        let saturation: Vec<_> = events
+            .iter()
+            .filter(|(_, msg, _)| msg.contains("reranker concurrency limit reached"))
+            .collect();
+        let levels: Vec<Level> = saturation.iter().map(|(level, _, _)| *level).collect();
+        assert_eq!(levels, [Level::WARN, Level::DEBUG, Level::DEBUG]);
+        let warn_event = saturation[0];
+        let expected_cap = RERANK_MAX_IN_FLIGHT.to_string();
+        assert!(
+            warn_event
+                .2
+                .iter()
+                .any(|(k, v)| k == "max_in_flight" && v == &expected_cap),
+            "missing max_in_flight field in {:?}",
+            warn_event.2
+        );
+        assert!(
+            warn_event
+                .2
+                .iter()
+                .any(|(k, v)| k == "suppressed" && v == "0"),
+            "missing suppressed field in {:?}",
+            warn_event.2
+        );
+    }
+
+    #[test]
+    fn saturation_warning_is_rate_limited_and_counts_the_skipped_ones() {
+        let log = SaturationLog::default();
+        let start = Instant::now();
+        assert_eq!(log.should_warn(start), Some(0));
+        assert_eq!(log.should_warn(start + Duration::from_secs(1)), None);
+        assert_eq!(
+            log.should_warn(start + SATURATION_WARN_INTERVAL - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            log.should_warn(start + SATURATION_WARN_INTERVAL),
+            Some(2),
+            "the next warning reports the saturations it skipped"
+        );
+        assert_eq!(
+            log.should_warn(start + SATURATION_WARN_INTERVAL + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn stage_clones_share_one_saturation_rate_limit() {
+        let stage = RerankStage::new(Arc::new(Reverse(std::sync::atomic::AtomicUsize::new(0))));
+        let clone = stage.clone();
+        let now = Instant::now();
+        assert_eq!(stage.saturation_log.should_warn(now), Some(0));
+        assert_eq!(clone.saturation_log.should_warn(now), None);
     }
 }
