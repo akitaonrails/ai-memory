@@ -10435,6 +10435,9 @@ pub fn move_project_workspace(
 /// Edges keep their rows, but a target named by path or project name can now
 /// reach a different page, so those are re-resolved as a clean reindex would
 /// resolve them (#2727).
+///
+/// Reserved scopes (`_global`, `_profile`, and `_profile.<user id>`) are
+/// refused as either source or target (#3034).
 pub fn merge_project(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
@@ -10454,14 +10457,21 @@ pub fn merge_project(
     let src = source_project.as_bytes();
     let dst = target_project.as_bytes();
     for (id, label) in [(src, "source"), (dst, "target")] {
-        let present: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND workspace_id = ?2)",
-            params![id, ws],
-            |row| row.get(0),
-        )?;
-        if !present {
-            return Err(StoreError::NotFound(format!(
+        let name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM projects WHERE id = ?1 AND workspace_id = ?2",
+                params![id, ws],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let name = name.ok_or_else(|| {
+            StoreError::NotFound(format!(
                 "{label} project does not exist in workspace {workspace_id}"
+            ))
+        })?;
+        if ai_memory_core::profile::is_reserved_scope_project(&name) {
+            return Err(StoreError::InvalidProjectName(format!(
+                "reserved scope '{name}' cannot be used as the {label} of a project merge"
             )));
         }
     }
