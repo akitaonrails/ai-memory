@@ -204,6 +204,69 @@ async fn token_calls_group_by_session_and_agent_without_merging_foreign_response
     assert_eq!((foreign.call_count, foreign.input), (1, 900));
 }
 
+/// SQLite's `lower()` folds ASCII only, so the search must match both a pasted
+/// label (`Écho` against `Écho`) and a typed uppercase one against a stored
+/// lowercase label (`ÉCHO` against `écho`), as it did before #3026.
+#[tokio::test]
+async fn token_call_search_matches_non_ascii_labels_in_either_case_direction() {
+    use ai_memory_store::TokenCallQuery;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store.writer.get_or_create_workspace("team").await.unwrap();
+    let project = store
+        .writer
+        .get_or_create_project(ws, "app", None)
+        .await
+        .unwrap();
+    let sid = session(&store, ws, project, AgentKind::Codex).await;
+    let labelled = |id: &str, model: &str| {
+        let mut c = call(1, 1);
+        c.call_id = id.into();
+        c.model = Some(model.into());
+        c
+    };
+    store
+        .writer
+        .upsert_token_calls(
+            sid,
+            vec![
+                labelled("upper", "Écho-pasted"),
+                labelled("lower", "écho-typed"),
+                labelled("control", "plain-model"),
+            ],
+        )
+        .await
+        .unwrap();
+    for (search, expected) in [
+        ("Écho-pasted", Some("upper")),
+        ("ÉCHO-PASTED", Some("upper")),
+        ("ÉCHO-TYPED", Some("lower")),
+        ("écho-typed", Some("lower")),
+        ("ÉCHO-MISSING", None),
+    ] {
+        let page = store
+            .reader
+            .token_usage_report_page(
+                ws,
+                project,
+                OwnerFilter::Any,
+                Some(sid),
+                TokenCallQuery {
+                    search: search.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let ids = page
+            .calls
+            .iter()
+            .map(|c| c.call_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected.into_iter().collect::<Vec<_>>(), "{search}");
+    }
+}
+
 #[tokio::test]
 async fn token_call_queries_search_and_order_before_pagination_with_scope_and_owner_guards() {
     use ai_memory_store::{TokenCallOrder, TokenCallQuery};
