@@ -451,6 +451,10 @@ version in [`docs/changelog/`](docs/changelog/):
   and so is a title that no page or several pages carry. Other pages written in
   the same batch or proposed in the same review count, so links between them
   resolve too. (#2869)
+- Fixed the project and session usage search missing a response when a
+  pasted model name contained a non-ASCII uppercase letter, such as
+  `Écho-GPT`. ASCII letters still match regardless of case, and an uppercase
+  query such as `ÉCHO` still finds a model stored as `écho`. (#3026)
 - Fixed token usage filters rejecting multibyte model and tool names
   on the project and session dashboards. Clicking a captured tool name
   longer than 128 bytes could return HTTP 400. (#2946)
