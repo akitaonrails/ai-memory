@@ -341,16 +341,21 @@ async fn seeded_fixture_uniform(
 /// The prompt needs the fixture paths for wikilinks. The shared collision
 /// check still works on plain titles, independent of the prompt formatting.
 fn fixture_prompt_titles(titles: Vec<String>) -> Vec<String> {
-    titles
+    let mut pages: Vec<(usize, String)> = titles
         .into_iter()
         .map(|title| {
-            let (path, _) = FIXTURE_PAGES
+            let (index, (path, _)) = FIXTURE_PAGES
                 .iter()
-                .find(|(_, name)| *name == title)
+                .enumerate()
+                .find(|(_, (_, name))| *name == title)
                 .expect("only the other pages' plain titles belong in the collision check");
-            format!("{title} (path: {path})")
+            (index, format!("{title} (path: {path})"))
         })
-        .collect()
+        .collect();
+    // The collision set is unordered (#3004); the prompt lists the briefing's
+    // newest pages first, and the fixture writes them in `FIXTURE_PAGES` order.
+    pages.sort_by_key(|page| std::cmp::Reverse(page.0));
+    pages.into_iter().map(|(_, line)| line).collect()
 }
 
 /// The inputs the production builders read, computed the same way the
