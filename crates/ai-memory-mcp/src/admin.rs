@@ -7463,6 +7463,12 @@ async fn true_move_project(
         .await
     {
         Ok(s) => s,
+        Err(WikiError::Store(StoreError::InvalidProjectName(msg))) => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": msg })),
+            ));
+        }
         Err(WikiError::Store(StoreError::NotFound(msg))) => {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -7723,20 +7729,30 @@ async fn move_project_core(
         ));
     }
 
-    // A private profile is found as `default/_profile.<user id>`; moving it to
-    // another workspace would orphan it. (A workspace `_profile` may move with
-    // its workspace: it lands in, or merges into, the target's own profile.)
-    // Checked on the requested NAME first so a nonexistent profile project is
-    // still refused as 422 rather than surfacing the lookup's 404.
-    if let Some(name) = req.project.as_deref()
-        && name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX)
-    {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a private cross-project profile stays in the default workspace and cannot be moved"
-            })),
-        ));
+    // `_global` and a private profile (`_profile.<user id>`) are found in
+    // `default` by name; moving either across workspaces would strand it or
+    // promote another workspace's `_global` into the read-open `default/_global`
+    // scope. (A workspace `_profile` may move with its workspace: it lands in,
+    // or merges into, the target's own profile.) Checked on the requested NAME
+    // first so a nonexistent reserved project is refused as 422 rather than
+    // surfacing the lookup's 404.
+    if let Some(name) = req.project.as_deref().map(str::trim) {
+        if name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": "the _global preferences scope stays in the default workspace and cannot be moved"
+                })),
+            ));
+        }
+        if name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": "a private cross-project profile stays in the default workspace and cannot be moved"
+                })),
+            ));
+        }
     }
 
     // Resolve the SOURCE without auto-creating — 404 on a typo.
@@ -7754,6 +7770,14 @@ async fn move_project_core(
 
     // Same guard on the RESOLVED name, so the `project_id` path (which has no
     // name to inspect up front) is refused identically.
+    if project_name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "the _global preferences scope stays in the default workspace and cannot be moved"
+            })),
+        ));
+    }
     if project_name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
