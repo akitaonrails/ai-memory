@@ -13,6 +13,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `rerank_candidate_chars` (`AI_MEMORY_RERANK_CANDIDATE_CHARS`, `1` to
+  `8000`) and `rerank_candidate_window` (`AI_MEMORY_RERANK_CANDIDATE_WINDOW`).
+  With them the `llm` and `rerank-api` rerankers judge up to that many
+  characters of each candidate's page body, optionally preceded by the FTS
+  snippet, instead of only the 600-byte snippet, so a fact far into a long page
+  can still promote it. Both are off by default; the hits returned to clients
+  keep their usual snippets, and other rerankers ignore the settings. (#3001,
+  #3002)
+
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;
   `install-hooks` (`$JUNIE_HOME/config.json`, 7 nested matcher-free lifecycle
@@ -369,6 +378,11 @@ version in [`docs/changelog/`](docs/changelog/):
   if structured calls come back truncated. (#2835)
 
 ### Fixed
+
+- Logged reranker concurrency saturation (`RERANK_MAX_IN_FLIGHT`) at `WARN`
+  instead of `DEBUG`, so operators can see searches falling back to the
+  pre-rerank order under load. The warning is written at most once a minute
+  and reports how many saturations it skipped in a `suppressed` field. (#3003)
 
 - Filtered out expired messages before paginating pending mail in the web
   inbox and outbox. A page of expired mail could hide a live message even

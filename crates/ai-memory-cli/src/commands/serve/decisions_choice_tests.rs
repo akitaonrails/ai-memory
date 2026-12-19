@@ -265,6 +265,39 @@ async fn rerank_overfetch_reaches_the_configured_stage() {
 }
 
 #[tokio::test]
+async fn rerank_candidate_chars_reaches_a_rerank_api_stage() {
+    let config = Config {
+        rerank_candidate_chars: Some(2_000),
+        rerank_candidate_window: true,
+        ..endpoint_config(
+            "rerank-api",
+            "http://127.0.0.1:9/v2/rerank".into(),
+            "rerank-v3.5",
+        )
+    };
+    let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(stage.candidate_chars(), Some(2_000));
+    assert!(stage.candidate_window());
+}
+
+/// A backend with a fixed 600-byte snippet budget must keep receiving the FTS
+/// snippet: a body prefix cut to 600 bytes would replace the matched window
+/// with the page's opening.
+#[tokio::test]
+async fn rerank_candidate_chars_is_ignored_by_a_fixed_budget_backend() {
+    let config = Config {
+        rerank_candidate_chars: Some(2_000),
+        rerank_candidate_window: true,
+        ..choice_config("http://127.0.0.1:9", 20)
+    };
+    let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(stage.candidate_chars(), None);
+    assert!(!stage.candidate_window());
+}
+
+#[tokio::test]
 async fn decisions_choice_waits_for_the_configured_foreground_slot() {
     let arrived = Arc::new(Notify::new());
     let release = Arc::new(Semaphore::new(0));
