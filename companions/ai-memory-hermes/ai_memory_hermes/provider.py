@@ -1,10 +1,9 @@
 """Hermes ``MemoryProvider`` adapter over :class:`AiMemoryClient`.
 
 Each Hermes hook maps to one public ai-memory surface (see the design doc).
-Recall and the brief are read-only GETs; capture is fire-and-forget on a
-context thread so ``sync_turn`` stays non-blocking. Every path fails soft: a
-server that is down degrades recall to empty and drops capture, never raising
-into Hermes's turn loop.
+Hermes dispatches turn capture and prefetch on its background worker.
+If the server is down, recall returns an empty string and capture drops
+the event without interrupting the turn.
 """
 
 from __future__ import annotations
@@ -18,12 +17,9 @@ from .config import get_config_schema, resolve_settings
 log = logging.getLogger("ai_memory_hermes")
 
 try:  # inside a Hermes runtime
-    from agent.memory_provider import MemoryProvider, spawn_context_thread
+    from agent.memory_provider import MemoryProvider
 except ImportError:  # standalone (tests, linting, discovery)
     MemoryProvider = object  # type: ignore[assignment,misc]
-
-    def spawn_context_thread(fn: Any, name: str | None = None) -> None:  # noqa: ARG001
-        fn()
 
 
 #: Upper bound on a recall block injected into a prompt. Well under Hermes's
@@ -46,6 +42,9 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
         """Runs at init with no network: available when a server URL is set."""
         settings = resolve_settings()
         return settings.enabled
+
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        return []
 
     def get_config_schema(self) -> list[dict[str, Any]]:
         return get_config_schema()
@@ -82,13 +81,8 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
         return self._client.recall_text(query, max_chars=RECALL_MAX_CHARS)
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:  # noqa: ARG002
-        if not self._client:
-            return
-        # Best-effort warm of the next turn's recall; discard the result.
-        spawn_context_thread(
-            lambda: self._client and self._client.search(query),
-            name="ai-memory-prefetch",
-        )
+        if self._client:
+            self._client.search(query)
 
     # -- capture ------------------------------------------------------------
 
@@ -97,10 +91,10 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
         user: str,
         assistant: str,  # noqa: ARG002
         *,
-        session_id: str = "",  # noqa: ARG002
+        session_id: str = "",
         messages: Any = None,  # noqa: ARG002
     ) -> None:
-        """Capture the turn's user prompt, non-blocking.
+        """Capture the turn's user prompt on the Hermes worker.
 
         ai-memory captures user prompts and reconstructs the rest during
         consolidation, so the assistant text is not sent as its own event, the
@@ -108,10 +102,13 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
         """
         if not self._client or not (user or "").strip():
             return
-        spawn_context_thread(
-            lambda: self._capture("user-prompt", {"prompt": user}),
-            name="ai-memory-sync-turn",
+        # Hermes can switch sessions before its FIFO worker reaches this turn.
+        self._client.capture(
+            "user-prompt", session_id=session_id or self._session_id, body={"prompt": user}
         )
+
+    def on_session_switch(self, new_session_id: str, **kwargs: Any) -> None:  # noqa: ARG002
+        self._session_id = new_session_id
 
     def on_session_end(self, messages: Any = None) -> None:  # noqa: ARG002
         if not self._client:

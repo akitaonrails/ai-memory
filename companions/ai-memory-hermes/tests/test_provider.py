@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+
+from ai_memory_hermes import register
 from ai_memory_hermes.provider import AiMemoryProvider, _render_brief
 
 
@@ -44,10 +47,34 @@ def test_name_and_schema():
     assert any(f["key"] == "server_url" for f in provider.get_config_schema())
 
 
+def test_register_provides_the_required_tool_schema_hook():
+    providers = []
+    register(SimpleNamespace(register_memory_provider=providers.append))
+    assert providers[0].get_tool_schemas() == []
+
+
 def test_sync_turn_captures_user_prompt():
     provider, fake = provider_with_fake()
     provider.sync_turn("what is the deploy token?", "it is in Vault", session_id="sid-1")
     assert fake.captures == [("user-prompt", "sid-1", {"prompt": "what is the deploy token?"})]
+
+
+def test_queued_turn_keeps_its_session_after_a_switch():
+    provider, fake = provider_with_fake()
+    provider.on_session_switch("sid-2", parent_session_id="sid-1", reset=True)
+    # The Hermes worker can receive the old turn after the switch.
+    provider.sync_turn("first", "reply", session_id="sid-1")
+    provider.queue_prefetch("staging")
+    provider.sync_turn("second", "reply")
+    provider.on_session_end()
+    provider.shutdown()
+    assert fake.captures == [
+        ("user-prompt", "sid-1", {"prompt": "first"}),
+        ("user-prompt", "sid-2", {"prompt": "second"}),
+        ("session-end", "sid-2", {}),
+    ]
+    assert fake.searches == ["staging"]
+    assert fake.closed
 
 
 def test_sync_turn_ignores_blank_user_text():

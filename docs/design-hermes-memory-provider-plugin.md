@@ -87,9 +87,12 @@ memory writes (`on_memory_write`) is a deliberate write, which the read-only
 endpoint or `/admin/write-page` and is off by default; the core plugin needs
 only a token-bearing HTTP client.
 
-Threading: capture and `queue_prefetch` run on `spawn_context_thread` so
-`sync_turn` stays non-blocking and the profile context is preserved, as Hermes
-requires. Profile isolation: all paths derive from `kwargs["hermes_home"]` and
+Hermes dispatches `sync_turn` and `queue_prefetch` on its serialized
+background worker. Both hooks finish their HTTP call there so the manager
+can preserve write order, carry the profile context and wait for queued
+writes during shutdown. A separate provider thread would outlive that wait.
+
+All paths derive from `kwargs["hermes_home"]` and
 `register()` returns a fresh instance, with no module/class-level state.
 
 ## Configuration and setup
