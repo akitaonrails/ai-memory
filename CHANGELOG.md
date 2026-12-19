@@ -29,6 +29,14 @@ version in [`docs/changelog/`](docs/changelog/):
   a `warning` of `near_full` from 80%, `almost_full` from 95%, or `full`), and
   a refused send names the count and the capacity (#3011).
 
+- Added `receipt_for` to `memory_message_list`: a session whose
+  `memory_message_pop` response was lost passes the exact message id and gets
+  `claimed_by_caller` with `claimed_at` only if that session, as the same
+  operator, claimed it (or popped that broadcast), and `unknown` for every
+  other case. The lookup is read-only, needs read access to the inbox, refuses
+  a guessed scope like a pop, and never returns the body. The TS SDK adds
+  `messages.receipt` (#3012).
+
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;
   `install-hooks` (`$JUNIE_HOME/config.json`, 7 nested matcher-free lifecycle

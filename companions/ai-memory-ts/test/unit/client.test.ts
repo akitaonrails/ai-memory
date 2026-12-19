@@ -886,6 +886,33 @@ describe("messages", () => {
       memory.messages.list({ claimableOnly: true, box: "outbox" }),
       ArgumentError,
     );
+    server.tools.set("memory_message_list", () => ({
+      receipt: {
+        message_id: payloads.MESSAGE_ID,
+        result: "claimed_by_caller",
+        claimed_at: "2026-12-19T10:00:00Z",
+      },
+    }));
+    const receipt = await memory.messages.receipt({
+      messageId: payloads.MESSAGE_ID,
+      sessionId: "codex-session-a",
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      receipt_for: payloads.MESSAGE_ID,
+      session_id: "codex-session-a",
+    });
+    assert.equal(receipt.result, "claimed_by_caller");
+    assert.equal(receipt.claimedAt, "2026-12-19T10:00:00Z");
+    server.tools.set("memory_message_list", () => ({
+      receipt: { message_id: payloads.MESSAGE_ID, result: "unknown" },
+    }));
+    const unknown = await memory.messages.receipt({ messageId: payloads.MESSAGE_ID });
+    assert.equal(unknown.result, "unknown");
+    assert.equal(unknown.claimedAt, undefined);
+    await assert.rejects(memory.messages.receipt({ messageId: "" }), ArgumentError);
+    server.tools.set("memory_message_list", () => ({ messages: [payloads.messageRow] }));
     const popped = await memory.messages.pop({
       messageId: payloads.MESSAGE_ID,
       agent: "codex",
@@ -1287,6 +1314,7 @@ describe("wire names", () => {
       memory.messages.send({ to: OTHER, from: SCOPE, broadcast: true, body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
       memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s" }),
+      memory.messages.receipt({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.cancel({ messageId: "m" }),
     ];

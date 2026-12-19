@@ -209,7 +209,7 @@ Methods: `messages.send`
 
 ## `memory_message_list`
 
-Methods: `messages.list`
+Methods: `messages.list`, `messages.receipt`
 
 | Wire name | SDK name |
 |---|---|
@@ -219,6 +219,7 @@ Methods: `messages.list`
 | `limit` | `limit` |
 | `after_id` | `afterId` |
 | `claimable_only` | `claimableOnly` |
+| `receipt_for` | `receiptFor` |
 | `agent` | `agent` |
 | `session_id` | `sessionId` |
 

@@ -528,6 +528,12 @@
           "string"
         ]
       },
+      "receipt_for": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "session_id": {
         "type": [
           "null",

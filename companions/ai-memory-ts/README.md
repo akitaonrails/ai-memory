@@ -152,6 +152,7 @@ scope. Arguments are the server's wire names in camelCase
 | `recent` | `memory_recent` |
 | `messages.send` | `memory_message_send` |
 | `messages.list` | `memory_message_list` |
+| `messages.receipt` | `memory_message_list` |
 | `messages.pop` | `memory_message_pop` |
 | `messages.cancel` | `memory_message_cancel` |
 | `briefing` | `memory_briefing` |

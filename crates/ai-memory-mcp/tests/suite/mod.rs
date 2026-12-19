@@ -25,6 +25,7 @@ mod admin_repair_session_times;
 mod admin_status_search;
 mod admin_write_page;
 mod agent_messages_briefing;
+mod agent_messages_receipt;
 mod agent_messages_scope;
 mod agent_messages_session;
 mod agent_messages_tools;
