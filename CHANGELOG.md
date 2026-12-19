@@ -13,12 +13,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Refused renaming the reserved `_global` preferences scope away or renaming
-  another project onto `_global` in `rename-project` /
-  `POST /admin/rename-project` (`422`), matching the existing `_profile` /
-  `_profile.<user id>` guard and preventing global preference stranding or
-  exposing a `restricted` project through the read-open `default/_global` rule.
-  (#3017)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
@@ -28,6 +22,12 @@ version in [`docs/changelog/`](docs/changelog/):
   Those stayed on disk in clear until the server scrubbed them on delivery.
   A test now fails when a server rule has no shared vector for the client to
   pass. (#2963, #2964)
+- Refused renaming the reserved `_global` preferences scope away or renaming
+  another project onto `_global` in `rename-project` /
+  `POST /admin/rename-project` (`422`), matching the existing `_profile` /
+  `_profile.<user id>` guard and preventing global preference stranding or
+  exposing a `restricted` project through the read-open `default/_global` rule.
+  (#3017)
 - Extended `ai-memory-wikisync sync`'s refusal of lossy imports to a
   non-string `type` or `title`. A server page with `type: [Decision, ADR]` or
   `title: 2026` still exported, but an import after a body-only edit replaced
