@@ -117,7 +117,7 @@ version in [`docs/changelog/`](docs/changelog/):
   whatever the data dir's ancestors grant (a sandbox group on
   `%LOCALAPPDATA%`, say). It now opens with share mode 0 and an owner-only
   access list before any bytes land, the same shape the hook token files
-  use.
+  use. (#3033)
 - Opened a session from the management console at its first observation. The
   session list's "Inspect" link carried the list's own `offset`, so on the
   second page of sessions (offset 20) the session screen skipped its first 20
