@@ -1,0 +1,6 @@
+{
+  "day-30-maintainer": ["bench-v1", "decision-v1"],
+  "day-90-maintainer": ["bench-v2", "decision-v2", "field-v1"],
+  "day-90-reader": ["bench-v2", "field-v1"],
+  "day-365-maintainer": ["field-v2", "decision-v2"]
+}

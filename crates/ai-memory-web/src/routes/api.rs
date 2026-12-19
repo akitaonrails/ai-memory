@@ -901,7 +901,7 @@ async fn briefing_handler(
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Path((workspace, project)): Path<(String, String)>,
-    Query(query): Query<LimitQuery>,
+    Query(query): Query<BriefingQuery>,
 ) -> Result<Response, Response> {
     let caller = super::caller_from_auth(level, viewer);
     let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
@@ -912,7 +912,7 @@ async fn briefing_handler(
             project_id,
             query.limit.clamp(1, 100),
             owner_filter_for(actor),
-            false,
+            query.settled_first,
         )
         .await
         .map_err(internal_error)?;
@@ -1764,6 +1764,14 @@ enum SearchMode {
 struct LimitQuery {
     #[serde(default = "default_limit")]
     limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct BriefingQuery {
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    settled_first: bool,
 }
 
 fn default_session_list_limit() -> usize {

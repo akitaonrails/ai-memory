@@ -4489,13 +4489,20 @@ mod slow {
             std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        // This asserts the wrapper's wording, not native release acquisition.
+        // The wrapper only checks that the supplied native executable exists.
+        let native = tmp.path().join("native-ai-memory");
+        std::fs::copy(&docker, &native).unwrap();
+
         let output = shell_script_command(&repo_root().join("bin/ai-memory"))
             .arg("upgrade")
             .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_NATIVE_BIN", &native)
             .env("AI_MEMORY_SKIP_SELF_UPGRADE", "1")
             .env("AI_MEMORY_SERVER_URL", "http://192.168.0.90:49374")
             .env("HOME", tmp.path())
             .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .output()
             .unwrap();
         assert!(
