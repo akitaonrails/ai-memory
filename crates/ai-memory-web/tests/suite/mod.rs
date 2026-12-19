@@ -19,6 +19,8 @@ mod management;
 
 mod contextual;
 
+mod dashboard_api;
+
 mod design_tokens;
 
 mod localization;
