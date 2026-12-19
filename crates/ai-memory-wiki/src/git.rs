@@ -416,6 +416,23 @@ fn git_command(root: &Path) -> std::process::Command {
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        // The CLI fallback runs inside a wiki tree that ai-memory treats as
+        // imported content, so neither the repo's own config nor the
+        // contributor's global/system config may name a program git runs
+        // (`core.hooksPath`, `core.fsmonitor`, filters, `include.path`,
+        // aliases). `inspect_git_directory` refuses the dangerous keys; these
+        // flags are the second line, covering a config swapped in between
+        // the inspection and the command. An empty `hooksPath` disables
+        // hooks; `fsmonitor=false` disables the monitor command.
+        .args(["-c", "core.hooksPath="])
+        .args(["-c", "core.fsmonitor=false"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // An empty global config path makes git read no global config. On
+        // Windows the null device is the only path guaranteed never to exist.
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .arg("-C")
         .arg(root); // lgtm [rust/command-line-injection]
     command
@@ -1397,7 +1414,10 @@ fn file_at_rev_fallback(
     warn!(error = %original, root = %root.display(), "libgit2 show failed; trying git CLI fallback");
     let rel = slash_path(path);
     let spec = format!("{rev}:{rel}");
-    let out = git_output(root, ["show", &spec])?;
+    // Keep caller text out of option parsing, like `resolve_commit_fallback`:
+    // without this a rev of `--format=%H` is read as an option and a blob
+    // read succeeds or writes an arbitrary output file.
+    let out = git_output(root, ["show", "--end-of-options", &spec])?;
     Ok(out.stdout)
 }
 
@@ -2226,6 +2246,165 @@ mod tests {
             adapter.file_at_rev(&second, Path::new("a.md")).unwrap(),
             b"two"
         );
+    }
+
+    /// Every command the CLI fallback runs must ignore config that git would
+    /// let execute programs (`core.hooksPath`, `core.fsmonitor`, filters,
+    /// include.path) and must not read the contributor's global or system
+    /// config. The repo-local settings are also refused outright.
+    #[test]
+    fn cli_git_commands_do_not_inherit_config_that_runs_commands() {
+        let command = git_command(Path::new(r"C:\wiki"));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("-c core.hooksPath="),
+            "hooks must be disabled: {joined}"
+        );
+        assert!(
+            joined.contains("-c core.fsmonitor=false"),
+            "the fsmonitor command must be disabled: {joined}"
+        );
+        let env: Vec<String> = command
+            .get_envs()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    k.to_string_lossy(),
+                    v.map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        assert!(
+            env.iter().any(|pair| pair == "GIT_CONFIG_NOSYSTEM=1"),
+            "system config must be ignored: {env:?}"
+        );
+        assert!(
+            env.iter()
+                .any(|pair| pair.starts_with("GIT_CONFIG_GLOBAL=")),
+            "global config must be replaced: {env:?}"
+        );
+    }
+
+    /// The wiki tree is imported content, so a `.git/config` in it may name a
+    /// program git runs. The checkpoint must still succeed (an operator who
+    /// set `core.fsmonitor` or a hooks path keeps their history) while never
+    /// executing that program.
+    #[cfg(windows)]
+    #[test]
+    fn cli_fallback_never_runs_a_program_named_by_the_repo_config() {
+        let tmp = tempdir();
+        let root = tmp.path().join("wiki");
+        let adapter = GitAdapter::open_or_init(&root).unwrap();
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let canary = tmp.path().join("hook-ran");
+        for name in ["pre-commit", "post-commit"] {
+            std::fs::write(
+                hooks.join(name),
+                format!(
+                    "#!/bin/sh\ntouch '{}'\n",
+                    slash_path(&canary).replace('\'', "'\\''")
+                ),
+            )
+            .unwrap();
+        }
+        let monitor = hooks.join("monitor");
+        std::fs::write(
+            &monitor,
+            format!(
+                "#!/bin/sh\ntouch '{}.monitor'\nexit 1\n",
+                slash_path(&canary).replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        write(&root, "p/a.md", "one");
+        adapter.commit_all("initial").unwrap();
+        let config = root.join(".git/config");
+        let original = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "{original}[core]\n\thooksPath = {}\n\tfsmonitor = {}\n",
+                slash_path(&hooks),
+                slash_path(&monitor)
+            ),
+        )
+        .unwrap();
+        write(&root, "p/b.md", "two");
+
+        // Control: plain git honours both settings, so the canary proves
+        // execution when nothing stops it.
+        run_git(&root, ["add", "-A"]).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@local",
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "control",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(canary.exists(), "the control hook must have run");
+        std::fs::remove_file(&canary).unwrap();
+        let _ = std::fs::remove_file(canary.with_extension("monitor"));
+        // The control committed everything above; leave one more page so the
+        // fallback has something to commit.
+        write(&root, "p/c.md", "three");
+
+        let oid = commit_all_fallback(&root, "fallback", git2::Error::from_str("forced"))
+            .unwrap()
+            .expect("the page is new");
+        assert!(!canary.exists(), "the fallback commit ran the repo's hook");
+        assert!(
+            !canary.with_extension("monitor").exists(),
+            "the fallback ran the repo's fsmonitor command"
+        );
+        let repo = Repository::open(&root).unwrap();
+        let tree = repo.find_commit(oid).unwrap().tree().unwrap();
+        assert!(tree.get_path(Path::new("p/c.md")).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_at_rev_fallback_refuses_option_like_revisions() {
+        let (_tmp, root, adapter) = committed(&[("a.md", "one")]);
+        assert_eq!(
+            file_at_rev_fallback(
+                &root,
+                "HEAD",
+                Path::new("a.md"),
+                WikiError::Io(std::io::Error::other("control")),
+            )
+            .unwrap(),
+            b"one",
+            "the legitimate control still reads the blob"
+        );
+        drop(adapter);
+        for rev in ["--format=%H", "--output=out.txt", "-c"] {
+            let result = file_at_rev_fallback(
+                &root,
+                rev,
+                Path::new("a.md"),
+                WikiError::Io(std::io::Error::other("forced")),
+            );
+            assert!(
+                result.is_err(),
+                "option-like rev {rev} must not be parsed as an option"
+            );
+        }
     }
 
     /// `apply_batch` keeps one `.ai-memory-tmp.*` staging file per page on disk
