@@ -14,6 +14,7 @@ import type {
   ApiHandoff,
   FieldTruncation,
   ApiPage,
+  ApiSearchExplain,
   ApiSearchHit,
   Briefing,
   ManagedRunLeaseState,
@@ -25,15 +26,23 @@ import type {
   ObservationHit,
   ObservationsResult,
   PageSummary,
+  PendingCounts,
+  PendingProjectCount,
   ProjectSummary,
   QueryHit,
   Raw,
   RelatedPage,
+  RetrievalHistory,
+  RetrievalRecord,
   SessionSummary,
   SimilarExistingPage,
   StatusCounts,
   UntrustedText,
+  UsageCall,
+  UsageReport,
   WorkspaceSummary,
+  WorkstreamOverview,
+  WorkstreamOverviewEntry,
 } from "./types.js";
 
 /** Mark stored-memory text with the {@link UntrustedText} brand. */
@@ -513,6 +522,113 @@ export function apiHandoff(value: unknown, where: string): ApiHandoff {
     redacted: flag(o, "redacted"),
     fromSessionId: nullableStr(o, "from_session_id", where),
     acceptedBySession: nullableStr(o, "accepted_by_session", where),
+    raw: o,
+  };
+}
+
+/** One measured response from the usage routes. */
+export function usageCall(value: unknown, where: string): UsageCall {
+  const o = record(value, where);
+  return {
+    callId: str(o, "call_id", where),
+    sessionId: str(o, "session_id", where),
+    agent: str(o, "agent", where),
+    model: str(o, "model", where),
+    total: num(o, "total", where),
+    signal: nullableStr(o, "signal", where),
+    observedAt: str(o, "observed_at", where),
+    raw: o,
+  };
+}
+
+/** The usage routes' report. */
+export function usageReport(value: unknown, where: string): UsageReport {
+  const o = record(value, where);
+  return {
+    callCount: num(o, "call_count", where),
+    matchingCalls: num(o, "matching_calls", where),
+    matchingTokens: num(o, "matching_tokens", where),
+    input: num(o, "input", where),
+    output: num(o, "output", where),
+    cacheRead: num(o, "cache_read", where),
+    cacheWrite: num(o, "cache_write", where),
+    calls: requiredList(o, "calls", where, usageCall),
+    raw: o,
+  };
+}
+
+function retrievalRecord(value: unknown, where: string): RetrievalRecord {
+  const o = record(value, where);
+  return {
+    id: str(o, "id", where),
+    createdAt: str(o, "created_at", where),
+    query: untrusted(str(o, "query", where)),
+    resultCount: num(o, "result_count", where),
+    raw: o,
+  };
+}
+
+/** A page of recorded retrievals. */
+export function retrievalHistory(value: unknown, where: string): RetrievalHistory {
+  const o = record(value, where);
+  return {
+    total: num(o, "total", where),
+    records: requiredList(o, "records", where, retrievalRecord),
+    raw: o,
+  };
+}
+
+/** The `/api/v1/search/explain` envelope. */
+export function apiSearchExplain(value: unknown, where: string): ApiSearchExplain {
+  const o = record(value, where);
+  const timings = o["timings"];
+  return {
+    hits: requiredList(o, "hits", where, apiSearchHit),
+    streamsActive: strings(o, "streams_active", where),
+    timings: timings === undefined || timings === null ? null : record(timings, `${where}.timings`),
+    raw: o,
+  };
+}
+
+function workstreamEntry(value: unknown, where: string): WorkstreamOverviewEntry {
+  const o = record(value, where);
+  return {
+    workstreamId: str(o, "workstream_id", where),
+    workspace: str(o, "workspace", where),
+    project: str(o, "project", where),
+    name: untrusted(str(o, "name", where)),
+    status: str(o, "status", where),
+    raw: o,
+  };
+}
+
+/** A page of the managed-workstream overview. */
+export function workstreamOverview(value: unknown, where: string): WorkstreamOverview {
+  const o = record(value, where);
+  return {
+    page: num(o, "page", where),
+    hasNext: bool(o, "has_next", where),
+    workstreams: requiredList(o, "workstreams", where, workstreamEntry),
+    raw: o,
+  };
+}
+
+function pendingProject(value: unknown, where: string): PendingProjectCount {
+  const o = record(value, where);
+  return {
+    workspace: str(o, "workspace", where),
+    project: str(o, "project", where),
+    pending: num(o, "pending", where),
+  };
+}
+
+/** Pending inbox counts. */
+export function pendingCounts(value: unknown, where: string): PendingCounts {
+  const o = record(value, where);
+  return {
+    pending: num(o, "pending", where),
+    projectCount: num(o, "project_count", where),
+    projects: requiredList(o, "projects", where, pendingProject),
     raw: o,
   };
 }
