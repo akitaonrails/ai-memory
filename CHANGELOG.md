@@ -28,6 +28,10 @@ version in [`docs/changelog/`](docs/changelog/):
   the warning up for good. Each stored triple in the status report now
   carries `latest_count`, its rows on latest pages, and the check counts
   only those. (#3019)
+- Stopped the session-page title collision guard from running the full
+  project briefing on every zero-LLM session write and `memory_write_page`
+  call. The guard now reads every latest page title directly, so a failed
+  briefing no longer leaves it with no titles to check. (#3004)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and

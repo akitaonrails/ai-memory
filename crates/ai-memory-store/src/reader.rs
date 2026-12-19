@@ -14326,11 +14326,12 @@ impl ReaderPool {
     }
 
     /// Return `(title, path)` for every latest unexpired page in this scope,
-    /// unbounded. The session-page title collision guard needs the whole set:
-    /// the briefing's recent-pages slice is capped at 100 rows by
-    /// `updated_at`, so an older page that carries the same title would never
-    /// be seen there. Pages are shared across operators (never filtered by
-    /// owner), matching what the briefing and the duplicate-title lint see.
+    /// unbounded and in no particular order. The session-page title collision
+    /// guard needs the whole set: the briefing's recent-pages slice is capped
+    /// at 100 rows by `updated_at`, so an older page that carries the same
+    /// title would never be seen there. Pages are shared across operators
+    /// (never filtered by owner), matching what the briefing and the
+    /// duplicate-title lint see.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -14342,8 +14343,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT title, path FROM pages \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{ttl} \
-                 ORDER BY updated_at DESC",
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{ttl}",
                 ttl = not_expired("pages", "?3"),
             ))?;
             let rows = stmt.query_map(
