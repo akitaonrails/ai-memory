@@ -63,6 +63,15 @@ version in [`docs/changelog/`](docs/changelog/):
   the value with the path family's default type or the derived title. Sync
   now names the key and refuses the write, as it does for non-string `tags`
   since #2893. (#2970)
+- Stopped the Windows git CLI fallback from running a program named by the
+  wiki repository's own config. A wiki tree treated as imported content
+  could carry `.git/config` with `core.hooksPath` or `core.fsmonitor`
+  naming a script, which the fallback commit executed as the server user.
+  Every fallback command now runs with hooks and the monitor command
+  disabled and with the system and global config ignored, so an operator
+  who set either key keeps their checkpoint history and nothing they
+  configured runs. The fallback read path also no longer passes a caller
+  revision to `git show` where it can be parsed as an option.
 - Kept a profile statement that pins the workspace or project to one value
   out of the global profile. `Always pass workspace: "sandbox" and
   project: "lesson-lab"` seen in two projects became a default for every
