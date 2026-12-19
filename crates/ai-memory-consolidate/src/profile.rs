@@ -890,7 +890,8 @@ fn forgoes_a_capability(padded: &str) -> bool {
 
 /// Whether `text` pins a [`COORDINATE_KEYS`] argument to a quoted value
 /// (`workspace: "sandbox"`, `"project" = 'lesson-lab'`).
-// shortcut: quoted values only; unquoted forms like workspace=sandbox still travel, extend if reports show them.
+// Quoted values only: an unquoted `workspace=sandbox` still travels, so prose
+// that merely mentions the arguments is not mistaken for a pin.
 fn names_fixed_coordinates(text: &str) -> bool {
     let lower = text.to_lowercase();
     COORDINATE_KEYS.iter().any(|key| {
