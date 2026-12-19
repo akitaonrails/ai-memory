@@ -2470,6 +2470,9 @@ pub struct EmbeddingTripleCount {
     pub dim: u32,
     /// Rows using this triple.
     pub count: u64,
+    /// Rows using this triple whose page is the latest version. The rest
+    /// belong to superseded versions, which vector search never reads.
+    pub latest_count: u64,
 }
 
 /// Rolling activity counters over a fixed time window. Surfaced by
@@ -15955,10 +15958,11 @@ impl ReaderPool {
     ) -> StoreResult<DerivedIndexStatus> {
         self.with_conn(move |conn| {
             let mut triples_stmt = conn.prepare(
-                "SELECT provider, model, dim, COUNT(*) \
-                 FROM page_embeddings \
-                 GROUP BY provider, model, dim \
-                 ORDER BY COUNT(*) DESC, provider, model, dim",
+                "SELECT pe.provider, pe.model, pe.dim, COUNT(*), COUNT(pg.id) \
+                 FROM page_embeddings pe \
+                 LEFT JOIN pages pg ON pg.id = pe.page_id AND pg.is_latest = 1 \
+                 GROUP BY pe.provider, pe.model, pe.dim \
+                 ORDER BY COUNT(*) DESC, pe.provider, pe.model, pe.dim",
             )?;
             let embedding_triples = triples_stmt
                 .query_map([], |row| {
@@ -15966,11 +15970,13 @@ impl ReaderPool {
                     let model: String = row.get(1)?;
                     let dim: i64 = row.get(2)?;
                     let count: i64 = row.get(3)?;
+                    let latest_count: i64 = row.get(4)?;
                     Ok(EmbeddingTripleCount {
                         provider,
                         model,
                         dim: u32::try_from(dim.max(0)).unwrap_or(0),
                         count: u64::try_from(count.max(0)).unwrap_or(0),
+                        latest_count: u64::try_from(latest_count.max(0)).unwrap_or(0),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
