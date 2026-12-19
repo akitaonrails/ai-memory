@@ -12,16 +12,21 @@ import { argsObject, type Core, requireText } from "./core.js";
 import {
   apiHandoff,
   apiPage,
+  apiSearchExplain,
   apiSearchHit,
   array,
   briefing,
   observationsResult,
   pageSummary,
+  pendingCounts,
   projectSummary,
   record,
   requiredList,
+  retrievalHistory,
   sessionSummary,
+  usageReport,
   workspaceSummary,
+  workstreamOverview,
 } from "./decode.js";
 import { ArgumentError, ProtocolError, ScopeError, UnsupportedServerError } from "./errors.js";
 import { validateScopes, type Scope } from "./scope.js";
@@ -33,16 +38,23 @@ import type {
   ApiPageArgs,
   ApiPageResult,
   ApiRecentArgs,
+  ApiRetrievalsArgs,
   ApiSearchArgs,
+  ApiSearchExplain,
   ApiSearchHit,
   ApiSessionsArgs,
+  ApiUsageArgs,
   Briefing,
   ObservationsResult,
   PageSummary,
+  PendingCounts,
   ProjectSummary,
+  RetrievalHistory,
   ScopedArgs,
   SessionSummary,
+  UsageReport,
   WorkspaceSummary,
+  WorkstreamOverview,
 } from "./types.js";
 
 /** Exclusive cutoff that lists every page. */
@@ -218,22 +230,43 @@ export class ApiNamespace {
    * cross-project FTS5 search. `GET` or `POST /api/v1/search`.
    */
   async search(args: ApiSearchArgs, options?: CallOptions): Promise<ApiSearchHit[]> {
-    const where = "api.search";
+    const body = await this.#search("/api/v1/search", "api.search", args, options);
+    return array(body, "/api/v1/search").map((item, index) =>
+      apiSearchHit(item, `/api/v1/search[${index}]`),
+    );
+  }
+
+  /**
+   * The same search as {@link ApiNamespace.search}, with the recall trace:
+   * per-hit stream ranks (scoped searches), the streams that ran and their
+   * timings. `GET` or `POST /api/v1/search/explain`.
+   */
+  async searchExplain(args: ApiSearchArgs, options?: CallOptions): Promise<ApiSearchExplain> {
+    const path = "/api/v1/search/explain";
+    return apiSearchExplain(await this.#search(path, "api.searchExplain", args, options), path);
+  }
+
+  async #search(
+    path: string,
+    where: string,
+    args: ApiSearchArgs,
+    options?: CallOptions,
+  ): Promise<unknown> {
     const a = argsObject(args, where) as ApiSearchArgs & Record<string, unknown>;
     requireText(a.query, "query", where);
     const limit = numberParam(a.limit);
-    let body: unknown;
     if (a.global === true) {
       if (a.scope !== undefined || a.scopes !== undefined) {
         throw new ScopeError(`${where}: global: true takes no scope or scopes`);
       }
-      body = await this.#get("/api/v1/search", { q: a.query, limit }, options);
-    } else if (a.scopes !== undefined) {
+      return this.#get(path, { q: a.query, limit }, options);
+    }
+    if (a.scopes !== undefined) {
       if (a.scope !== undefined) throw new ScopeError(`${where}: pass scope or scopes, not both`);
       const scopes = validateScopes(a.scopes, where);
-      body = await this.#core.transport.json(
+      return this.#core.transport.json(
         "POST",
-        "/api/v1/search",
+        path,
         {
           json: { q: a.query, scopes, ...(a.limit === undefined ? {} : { limit: a.limit }) },
           route: "api",
@@ -241,16 +274,12 @@ export class ApiNamespace {
         },
         options,
       );
-    } else {
-      const scope = this.#core.scope(a.scope as Scope | undefined, where);
-      body = await this.#get(
-        "/api/v1/search",
-        { q: a.query, workspace: scope.workspace, project: scope.project, limit },
-        options,
-      );
     }
-    return array(body, "/api/v1/search").map((item, index) =>
-      apiSearchHit(item, `/api/v1/search[${index}]`),
+    const scope = this.#core.scope(a.scope as Scope | undefined, where);
+    return this.#get(
+      path,
+      { q: a.query, workspace: scope.workspace, project: scope.project, limit },
+      options,
     );
   }
 
@@ -330,4 +359,88 @@ export class ApiNamespace {
     );
     return observationsResult(body, path);
   }
+
+  /**
+   * The project's token usage, as the dashboard's Tokens tab shows it.
+   * `GET /api/v1/workspaces/{w}/projects/{p}/usage`.
+   */
+  async usage(args?: ApiUsageArgs, options?: CallOptions): Promise<UsageReport> {
+    const where = "api.usage";
+    const a = argsObject(args, where);
+    const scope = this.#core.scope(a.scope, where);
+    const path = `${projectPath(scope, where)}/usage`;
+    return usageReport(await this.#get(path, usageQuery(a), options), path);
+  }
+
+  /**
+   * One session's token usage, as its dashboard page shows it.
+   * `GET .../sessions/{id}/usage`.
+   */
+  async sessionUsage(
+    sessionId: string,
+    args?: ApiUsageArgs,
+    options?: CallOptions,
+  ): Promise<UsageReport> {
+    const where = "api.sessionUsage";
+    const a = argsObject(args, where);
+    const scope = this.#core.scope(a.scope, where);
+    requireText(sessionId, "sessionId", where);
+    const path = `${projectPath(scope, where)}/sessions/${segment(sessionId, "sessionId", where)}/usage`;
+    return usageReport(await this.#get(path, usageQuery(a), options), path);
+  }
+
+  /**
+   * A session's recorded retrievals, newest first (servers with
+   * `[retrieval] record_history`). `GET .../sessions/{id}/retrievals`.
+   */
+  async retrievals(
+    sessionId: string,
+    args?: ApiRetrievalsArgs,
+    options?: CallOptions,
+  ): Promise<RetrievalHistory> {
+    const where = "api.retrievals";
+    const a = argsObject(args, where);
+    const scope = this.#core.scope(a.scope, where);
+    requireText(sessionId, "sessionId", where);
+    const path = `${projectPath(scope, where)}/sessions/${segment(sessionId, "sessionId", where)}/retrievals`;
+    return retrievalHistory(
+      await this.#get(path, { offset: numberParam(a.offset), limit: numberParam(a.limit) }, options),
+      path,
+    );
+  }
+
+  /**
+   * The managed-workstream overview across every scope. Root only once the
+   * server distinguishes operators. `GET /api/v1/workstreams`.
+   */
+  async workstreams(args?: { page?: number }, options?: CallOptions): Promise<WorkstreamOverview> {
+    const a = argsObject(args, "api.workstreams");
+    const path = "/api/v1/workstreams";
+    return workstreamOverview(await this.#get(path, { page: numberParam(a.page) }, options), path);
+  }
+
+  /**
+   * Pending agent mail per readable project, counts only.
+   * `GET /api/v1/inbox/pending-counts`.
+   */
+  async pendingCounts(options?: CallOptions): Promise<PendingCounts> {
+    const path = "/api/v1/inbox/pending-counts";
+    return pendingCounts(await this.#get(path, {}, options), path);
+  }
+}
+
+function usageQuery(a: ApiUsageArgs): Record<string, string | undefined> {
+  return {
+    calls_q: a.search,
+    calls_sort: a.sort,
+    calls_signal: a.signalsOnly === true ? "signals" : undefined,
+    calls_offset: numberParam(a.offset),
+    calls_model: a.model,
+    calls_agent: a.agent,
+    calls_session: a.session,
+    calls_from: a.from,
+    calls_until: a.until,
+    calls_turn: a.turn,
+    calls_tool: a.tool,
+  };
 }

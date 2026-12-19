@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added read-only `/api/v1` JSON routes for dashboard data that only the
+  HTML pages showed: project and session token usage with the `calls_*`
+  filters (`.../usage`, `.../sessions/{id}/usage`), a session's recorded
+  retrievals (`.../sessions/{id}/retrievals`), search with the recall trace
+  (`/api/v1/search/explain`), the root-only managed-workstream overview
+  (`/api/v1/workstreams`) and pending inbox counts for every readable project
+  (`/api/v1/inbox/pending-counts`). Each route keeps its web page's project,
+  owner and root gates; the TypeScript SDK wraps them. (#3022)
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;
   `install-hooks` (`$JUNIE_HOME/config.json`, 7 nested matcher-free lifecycle

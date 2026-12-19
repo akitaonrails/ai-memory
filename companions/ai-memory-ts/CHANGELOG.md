@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `api.usage` and `api.sessionUsage` read the dashboard's token usage with its
+  `calls_*` filters, `api.retrievals` a session's recorded retrievals,
+  `api.searchExplain` the search with its recall trace, `api.workstreams` the
+  root-only managed-workstream overview and `api.pendingCounts` pending inbox
+  counts per readable project, through the new read-only `/api/v1` routes.
+  (#3022)
 - `pages.patch` accepts `pinned` to pin or unpin a page, and `edits` may be
   omitted or empty when it is set. (#2959)
 - `messages.send` accepts `broadcast` to queue mail that every session of the
