@@ -196,17 +196,10 @@ pub(crate) async fn handler(
     let editing_count = match (&scope, inbox) {
         (Some(scope), true) => match state
             .reader
-            .message_history_filtered(
-                scope.workspace_id,
-                scope.project_id,
-                MessageBox::Inbox,
-                Some(MessageState::Editing),
-                100,
-                0,
-            )
+            .editing_message_count(scope.workspace_id, scope.project_id)
             .await
         {
-            Ok(held) => held.len(),
+            Ok(count) => count,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
         _ => 0,

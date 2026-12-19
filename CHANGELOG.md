@@ -429,6 +429,12 @@ version in [`docs/changelog/`](docs/changelog/):
   the warning up for good. Each stored triple in the status report now
   carries `latest_count`, its rows on latest pages, and the check counts
   only those. (#3019)
+- Returned the documented JSON error object for invalid query parameters
+  and rejected JSON bodies on `/api/v1` routes. Clients can now read
+  `error` even when request parsing fails before the handler runs, and the
+  bundled documentation routes (`/api/v1/docs`) return it for an over-long
+  search, an unknown guide or release, and a failed feature lookup instead of
+  an empty body. HTTP status codes stay the same. (#3023)
 - Stopped the session-page title collision guard from running the full
   project briefing on every zero-LLM session write and `memory_write_page`
   call. The guard now reads every latest page title directly, so a failed
@@ -496,6 +502,14 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Created the hook clients' state, spool, briefed-marker and session-id
+  directories owner-only whatever the caller's umask. The POSIX shell
+  bundle ran a plain `mkdir -p` for them and the native `ai-memory hook`
+  client created its marker and session-id directories the same way, so a
+  permissive umask could leave the data directory and those state files
+  readable by other local accounts. The spool and the PowerShell bundle
+  already made theirs private. An existing directory keeps the operator's
+  mode. (#3030)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
@@ -517,6 +531,16 @@ version in [`docs/changelog/`](docs/changelog/):
   the value with the path family's default type or the derived title. Sync
   now names the key and refuses the write, as it does for non-string `tags`
   since #2893. (#2970)
+- Stopped the Windows git CLI fallback from running a program named by the
+  wiki repository's own config. libgit2 never runs one, but a `.git/config`
+  in the wiki that set a hooks path, `core.fsmonitor`, commit or log
+  signing with `gpg.program`, or a filter driver made the fallback run that
+  program as the server user. Every fallback command now overrides the
+  hooks, monitor and signing settings, so an operator who set them keeps
+  their checkpoint history and nothing runs; a repository config that
+  defines a filter driver is refused. The fallback read path also stopped
+  passing a caller revision to `git show` where it could be parsed as an
+  option. (#3031)
 - Kept a profile statement that pins the workspace or project to one value
   out of the global profile. `Always pass workspace: "sandbox" and
   project: "lesson-lab"` seen in two projects became a default for every
@@ -552,6 +576,14 @@ version in [`docs/changelog/`](docs/changelog/):
   imported as caption text. The importer README also no longer mentions a
   `--max-file-bytes` flag that does not exist; the document source cap is a
   fixed 32 MiB. (#2982)
+- Kept page attribution out of an admission webhook's hands. The chain ran
+  after `last_modified_by` was stamped, so a webhook could rewrite or drop
+  the block and move the write onto another operator, and a non-object
+  `frontmatter` mutation replaced the whole page's metadata. Attribution is
+  now re-stamped from the authenticated actor after the chain on single,
+  batch and auto-improve approval writes, and a non-object mutation keeps
+  the pre-chain object; the webhook's other frontmatter additions still
+  land. The payload sent to webhooks is unchanged. (#3032)
 - Matched regional language tags to their catalog. Only `en`, `en-US`,
   `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
   `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
@@ -565,6 +597,17 @@ version in [`docs/changelog/`](docs/changelog/):
   message and a sender you cannot read. The project page now names an
   untitled message the way `/inbox` does instead of showing `(no subject)`.
   (#2980)
+- Restricted the shared LLM credential file to the current account on
+  Windows. `<data_dir>/auth.json` holds OAuth access and refresh tokens, and
+  the atomic write set `0600` only on Unix, so on Windows the file inherited
+  whatever the data dir's ancestors grant (a sandbox group on
+  `%LOCALAPPDATA%`, say). It now opens with share mode 0 and an owner-only
+  access list before any bytes land, the same shape the hook token files
+  use. (#3033)
+- Fixed `memory_read_session_observations` without a `session_id` picking
+  another checkout's work before the caller's first prompt. The default
+  now uses the caller's recorded working directory from session start and
+  skips the caller even when falling back to completed sessions. (#1512, #3029)
 - Opened a session from the management console at its first observation. The
   session list's "Inspect" link carried the list's own `offset`, so on the
   second page of sessions (offset 20) the session screen skipped its first 20
@@ -739,6 +782,10 @@ version in [`docs/changelog/`](docs/changelog/):
   branches. Both now skip a blank title: the database fallback uses the
   indexed title, then the H1, then the path stem, and the admin route uses the
   H1, then the path stem. (#2889, #2891)
+- Reset the wiki watcher's missing-page count when a project leaves a
+  workspace. With `reconcile_tombstones_deleted_pages` enabled, moving a
+  project back could hide a page from search after a single missing pass,
+  even if the watcher had seen it in the other workspace. (#929, #2988)
 - Kept online backups on one SQLite snapshot so concurrent writes no longer
   restart the database copy. Repeated restarts could keep hook events
   waiting for the ledger lock until the store went quiet. A backup whose
@@ -758,6 +805,9 @@ version in [`docs/changelog/`](docs/changelog/):
   repeatedly log `Too many open files`. Re-running `ai-memory setup` updates
   and restarts an installed agent; a hand-rendered plist needs re-rendering
   and a reload (`docs/macos.md`). (#2936)
+- Fixed the inbox notice stopping at 100 messages held for editing. It now
+  counts all held messages for the selected project, including those beyond
+  the first two pages. (#3025)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
@@ -864,6 +914,10 @@ version in [`docs/changelog/`](docs/changelog/):
   and so is a title that no page or several pages carry. Other pages written in
   the same batch or proposed in the same review count, so links between them
   resolve too. (#2869)
+- Fixed the project and session usage search missing a response when a
+  pasted model name contained a non-ASCII uppercase letter, such as
+  `Écho-GPT`. ASCII letters still match regardless of case, and an uppercase
+  query such as `ÉCHO` still finds a model stored as `écho`. (#3026)
 - Fixed token usage filters rejecting multibyte model and tool names
   on the project and session dashboards. Clicking a captured tool name
   longer than 128 bytes could return HTTP 400. (#2946)

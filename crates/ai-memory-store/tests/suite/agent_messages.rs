@@ -831,6 +831,54 @@ async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
         .expect("a pop still frees a slot");
 }
 
+/// The held total behind the web inbox notice counts only the recipient's own
+/// held mail: never its pending mail, and never mail it sent that the other
+/// project holds (#3025).
+#[tokio::test]
+async fn editing_message_count_counts_only_the_recipients_held_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "other", "project-b").await;
+
+    let mut to_b = Vec::new();
+    for i in 0..3 {
+        to_b.push(
+            store
+                .writer
+                .insert_message(message(a, b, &format!("to b {i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    let to_a = store
+        .writer
+        .insert_message(message(b, a, "to a"))
+        .await
+        .unwrap();
+    for (recipient, id) in [(b, to_b[0]), (b, to_b[1]), (a, to_a)] {
+        store
+            .writer
+            .begin_message_edit(recipient.0, recipient.1, id)
+            .await
+            .unwrap()
+            .expect("a pending message can be held");
+    }
+
+    assert_eq!(
+        store.reader.editing_message_count(b.0, b.1).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        store.reader.editing_message_count(a.0, a.1).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        1
+    );
+}
+
 /// Repeating hold, send, release cannot grow a full inbox past its cap, and
 /// counting held mail toward the cap never puts it back in the queue: while held
 /// it stays out of the pending count and cannot be popped, even by id (#2884).

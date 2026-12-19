@@ -206,9 +206,23 @@ pub(crate) async fn page(
     }
 }
 
+/// The `/api/v1` error envelope for a status the shared document lookup
+/// returns bare, so an API client can always read `error`.
+fn api_error(status: StatusCode) -> Response {
+    let message = match status {
+        StatusCode::BAD_REQUEST => "this document has no releases to select",
+        StatusCode::NOT_FOUND => "unknown document release",
+        _ => "internal error",
+    };
+    super::api::json_error(status, message)
+}
+
 pub(crate) async fn api_index(Query(query): Query<DocsQuery>) -> Response {
     if query.q.chars().count() > 200 {
-        return StatusCode::BAD_REQUEST.into_response();
+        return super::api::json_error(
+            StatusCode::BAD_REQUEST,
+            "search is limited to 200 characters",
+        );
     }
     response(Json(
         serde_json::json!({"version":VERSION,"documents":documentation::search(&query.q)}),
@@ -217,12 +231,12 @@ pub(crate) async fn api_index(Query(query): Query<DocsQuery>) -> Response {
 
 pub(crate) async fn api_page(Path(slug): Path<String>, Query(query): Query<DocsQuery>) -> Response {
     let Some(doc) = documentation::find(&slug) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return super::api::json_error(StatusCode::NOT_FOUND, "unknown document");
     };
     let (body, release, options) = match selected(doc, query.release.as_deref(), Language::English)
     {
         Ok(s) => s,
-        Err(s) => return s.into_response(),
+        Err(s) => return api_error(s),
     };
     response(Json(
         serde_json::json!({"version":VERSION,"document":doc,"markdown":body,"release":release,"releases":options.into_iter().map(|r|r.id).collect::<Vec<_>>()}),
@@ -244,6 +258,6 @@ pub(crate) async fn api_status(
             );
             r
         }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
