@@ -152,18 +152,48 @@ fn write_auth_file(path: &Path, value: &serde_json::Value) -> LlmResult<()> {
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value)?;
     {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| LlmError::Auth(format!("chmod auth tmp {}: {e}", tmp.display())))?;
-        }
+        let _ = &bytes;
+        #[cfg(windows)]
+        let mut file = {
+            // Windows has no mode bits, so the temp file inherits its
+            // parent's access list; a read grant above the data dir would
+            // reach the token. Share mode 0 keeps every other opener out
+            // while this handle is held (changing the access list is not a
+            // shared-access request, so `icacls` still gets through), and
+            // the old contents are only truncated once the narrowing
+            // succeeded. Mirrors `config.rs` `write_secret_bytes`.
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&tmp)
+                .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
+            restrict_to_owner(&tmp)
+                .map_err(|e| LlmError::Auth(format!("restrict auth tmp {}: {e}", tmp.display())))?;
+            file.set_len(0)
+                .map_err(|e| LlmError::Auth(format!("truncate auth tmp {}: {e}", tmp.display())))?;
+            file
+        };
+        #[cfg(not(windows))]
+        let mut file = {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        LlmError::Auth(format!("chmod auth tmp {}: {e}", tmp.display()))
+                    })?;
+            }
+            file
+        };
         file.write_all(&bytes)
             .map_err(|e| LlmError::Auth(format!("write auth tmp {}: {e}", tmp.display())))?;
         file.sync_all()
@@ -181,6 +211,88 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+/// Windows has no mode bits, so a new file inherits its parent's access
+/// list: a read grant anywhere above the data dir (a sandbox group on
+/// `%LOCALAPPDATA%`, say) would reach an OAuth refresh token written here.
+/// Replace the temp file's inherited list with one entry for the account
+/// this process runs as before any bytes land, the same `icacls
+/// /inheritance:r /grant:r` shape `ai-memory-cli`'s `path_util` uses. The
+/// account is named by SID, so the grant does not depend on the display
+/// language or on how the name resolves.
+///
+/// `ai-memory-llm` deliberately does not depend on `ai-memory-cli` (its
+/// tree is far heavier than this write helper), so the helper is a copy —
+/// keep it in step with `path_util.rs::restrict_to_owner`.
+#[cfg(windows)]
+fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
+    let sid = current_account_sid()?;
+    let grant = format!("*{sid}:F");
+    let output = std::process::Command::new(windows_system32_tool("icacls.exe"))
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(grant)
+        .arg("/q")
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "icacls could not restrict {} to the current account",
+            path.display()
+        )))
+    }
+}
+
+/// Resolve a Windows built-in tool from `%SystemRoot%\System32`, so a Git
+/// for Windows / MSYS2 tool earlier on `PATH` (notably `whoami.exe`) cannot
+/// shadow or hijack it.
+#[cfg(windows)]
+fn windows_system32_tool(exe_name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|t| !t.trim().is_empty()));
+    let exe_name = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
+    match root {
+        Some(root) => std::path::PathBuf::from(root)
+            .join("System32")
+            .join(format!("{exe_name}.exe")),
+        None => std::path::PathBuf::from(exe_name),
+    }
+}
+
+/// The SID of the account this process runs as, from `whoami /user`.
+#[cfg(windows)]
+fn current_account_sid() -> std::io::Result<String> {
+    let output = std::process::Command::new(windows_system32_tool("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(
+            "whoami could not report the current account",
+        ));
+    }
+    parse_whoami_sid(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| std::io::Error::other("whoami reported no SID for the current account"))
+}
+
+/// The SID column of `whoami /user /fo csv /nh` (`"domain\user","S-1-5-..."`).
+/// Only a well-formed SID comes back, so nothing else reaches `icacls`.
+#[cfg(windows)]
+fn parse_whoami_sid(csv: &str) -> Option<String> {
+    let sid = csv
+        .lines()
+        .next()?
+        .rsplit(',')
+        .next()?
+        .trim()
+        .trim_matches('"');
+    let valid = sid.starts_with("S-1-")
+        && sid.len() > 4
+        && sid[4..]
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    valid.then(|| sid.to_owned())
 }
 
 #[cfg(test)]
@@ -377,6 +489,75 @@ mod tests {
         assert!(path.exists());
         save_entry::<TestEntry>(&path, "test", None).unwrap();
         assert!(!path.exists(), "last-entry removal deletes the auth file");
+    }
+
+    /// A credential file beside a data dir another local account can read must
+    /// not carry that grant itself, and no staging file may outlive the write.
+    #[cfg(windows)]
+    #[test]
+    fn saved_file_drops_a_read_grant_inherited_from_above() {
+        use std::path::Path;
+
+        fn allowed_sids(path: &Path) -> Vec<String> {
+            let scratch = tempfile::tempdir().unwrap();
+            let saved = scratch.path().join("acl.txt");
+            let output = std::process::Command::new(windows_system32_tool("icacls.exe"))
+                .arg(path)
+                .arg("/save")
+                .arg(&saved)
+                .arg("/q")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "icacls /save failed: {output:?}");
+            let raw = std::fs::read(&saved).unwrap();
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            let sddl = text.lines().nth(1).unwrap_or_default().to_owned();
+            let dacl = sddl.split("D:").nth(1).unwrap_or_default();
+            let dacl = dacl.split("S:").next().unwrap_or_default();
+            dacl.split('(')
+                .skip(1)
+                .filter_map(|ace| {
+                    let fields: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
+                    (fields.first() == Some(&"A")).then(|| fields.last().unwrap().to_string())
+                })
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let grant = std::process::Command::new(windows_system32_tool("icacls.exe"))
+            .arg(&data)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R", "/q"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "{grant:?}");
+        let control = data.join("control.txt");
+        std::fs::write(&control, "not a secret").unwrap();
+        assert!(
+            allowed_sids(&control)
+                .iter()
+                .any(|sid| sid == "BU" || sid == "S-1-5-32-545"),
+            "the test grant must reach a plain file in the data dir"
+        );
+
+        let path = data.join("auth.json");
+        save_entry(&path, "test", Some(sample_entry())).unwrap();
+
+        let owner = current_account_sid().unwrap();
+        let sids = allowed_sids(&path);
+        assert!(
+            !sids.is_empty() && sids.iter().all(|sid| *sid == owner),
+            "the auth file must be readable by the owner alone, got {sids:?}"
+        );
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "no staging file may outlive the write"
+        );
     }
 
     #[cfg(unix)]
