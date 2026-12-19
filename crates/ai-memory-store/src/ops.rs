@@ -20027,6 +20027,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn merge_project_refuses_reserved_scopes() {
+        let (_tmp, mut conn, ws, source) = fresh_db();
+        let target = get_or_create_project(&mut conn, &ws, "target", None).unwrap();
+        let (restricted, _) = get_or_create_project_as(
+            &mut conn,
+            &ws,
+            "secret-team",
+            None,
+            None,
+            crate::AccessMode::Restricted,
+        )
+        .unwrap();
+        let global =
+            get_or_create_project(&mut conn, &ws, ai_memory_core::GLOBAL_SCOPE_PROJECT, None)
+                .unwrap();
+        let ws_profile = get_or_create_project(
+            &mut conn,
+            &ws,
+            ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+            None,
+        )
+        .unwrap();
+        let user_profile = get_or_create_project(
+            &mut conn,
+            &ws,
+            "_profile.00000000000000000000000000000001",
+            None,
+        )
+        .unwrap();
+
+        let reserved = [global, ws_profile, user_profile];
+        for scope in reserved {
+            for ordinary in [source, restricted] {
+                for commit in [false, true] {
+                    for (from, into) in [(scope, ordinary), (ordinary, scope)] {
+                        let err = merge_project(
+                            &mut conn,
+                            ws,
+                            from,
+                            into,
+                            &[],
+                            commit,
+                            crate::relink::NO_RELINK,
+                        )
+                        .expect_err("merging a reserved scope must be refused");
+                        assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+                    }
+                }
+            }
+        }
+        let err = merge_project(
+            &mut conn,
+            ws,
+            global,
+            ws_profile,
+            &[],
+            true,
+            crate::relink::NO_RELINK,
+        )
+        .expect_err("merging two reserved scopes must be refused");
+        assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+
+        for id in [source, target, restricted, global, ws_profile, user_profile] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM projects WHERE id = ?1",
+                    params![id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "refused merge must keep every project row");
+        }
+        let global_mode: String = conn
+            .query_row(
+                "SELECT access_mode FROM projects WHERE id = ?1",
+                params![global.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(global_mode, "open");
+
+        // Control: ordinary projects in the same workspace still merge.
+        merge_project(
+            &mut conn,
+            ws,
+            source,
+            target,
+            &[],
+            true,
+            crate::relink::NO_RELINK,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn merge_project_preserves_colliding_workstreams() {
         let (_tmp, mut conn, ws, source) = fresh_db();
         let target = get_or_create_project(&mut conn, &ws, "target", None).unwrap();
