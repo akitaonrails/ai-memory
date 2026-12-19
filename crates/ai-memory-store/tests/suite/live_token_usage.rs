@@ -225,7 +225,7 @@ async fn token_call_queries_search_and_order_before_pagination_with_scope_and_ow
         .collect::<Vec<_>>();
     let mut tiny = call(1, 1);
     tiny.call_id = "tiny-newest".into();
-    tiny.model = Some("unique-tiny-model".into());
+    tiny.model = Some("Écho-unique-tiny-model".into());
     rows.push(tiny.clone());
     store.writer.upsert_token_calls(sid, rows).await.unwrap();
     let conn = rusqlite::Connection::open(tmp.path().join("db/memory.sqlite")).unwrap();
@@ -258,7 +258,7 @@ async fn token_call_queries_search_and_order_before_pagination_with_scope_and_ow
     .unwrap();
     assert_eq!(recent.calls[0].call_id, "tiny-newest");
     let q = TokenCallQuery {
-        search: "UNIQUE-tiny-model".into(),
+        search: "ÉCHO-unique".into(),
         ..Default::default()
     };
     let found = read(q.clone(), OwnerFilter::Any).await.unwrap();
@@ -266,6 +266,7 @@ async fn token_call_queries_search_and_order_before_pagination_with_scope_and_ow
         (found.call_count, found.matching_calls, found.calls.len()),
         (57, 1, 1)
     );
+    assert_eq!(found.matching_tokens, 32);
     assert_eq!(found.calls[0].call_id, "tiny-newest");
     let tail = read(
         TokenCallQuery {

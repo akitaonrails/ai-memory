@@ -6498,7 +6498,7 @@ impl ReaderPool {
             let context = "(c.input_tokens + c.cache_write_tokens + c.cache_read_tokens)";
             let mean = (report.input + report.output + report.cache_write + report.cache_read)
                 .checked_div(report.call_count).unwrap_or(0);
-            let filtered = format!("{from} AND (?6 = '' OR instr(lower(c.call_id || ' ' || COALESCE(c.native_response_id,'') || ' ' || s.agent_kind || ' ' || replace(s.agent_kind,'-',' ') || ' ' || COALESCE(c.model,'')), ?6) > 0) \
+            let filtered = format!("{from} AND (?6 = '' OR instr(lower(c.call_id || ' ' || COALESCE(c.native_response_id,'') || ' ' || s.agent_kind || ' ' || replace(s.agent_kind,'-',' ') || ' ' || COALESCE(c.model,'')), lower(?6)) > 0) \
                 AND (?7 = 0 OR {context} >= 100000 OR c.output_tokens >= 20000 OR (?8 >= 5 AND {total} > ?9)) \
                 AND (?10 IS NULL OR COALESCE(c.model,'Not reported')=?10) \
                 AND (?11 IS NULL OR s.agent_kind=?11) AND (?12 IS NULL OR s.id=?12) \
@@ -6506,7 +6506,9 @@ impl ReaderPool {
                 AND (?14 IS NULL OR COALESCE(c.response_at,c.observed_at)<?14) \
                 AND (?15 IS NULL OR c.turn_id=?15) \
                 AND (?16 IS NULL OR EXISTS(SELECT 1 FROM token_call_tools t WHERE t.session_id=c.session_id AND t.call_id=c.call_id AND t.tool_name=?16))");
-            let search = query.search.chars().take(256).collect::<String>().to_lowercase();
+            // Apply SQLite's lower() on both sides. Rust also folds non-ASCII
+            // letters, so a pasted model name like Écho could miss its own row.
+            let search = query.search.chars().take(256).collect::<String>();
             let filter_session = query.session_id.map(|s| s.as_bytes().to_vec());
             let filter_agent = query.agent.map(AgentKind::as_str);
             let filtered_params = rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor,
