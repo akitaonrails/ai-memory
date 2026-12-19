@@ -32,8 +32,11 @@ caixa de saída).
 - **Falha fechada em caso de destinatário desconhecido.** O projeto de destino já deve
   existir (um agente deve ter sido executado lá pelo menos uma vez). Um erro de digitação é rejeitado, não
   transformado em uma caixa de entrada morta que ninguém lê.
-- **Delimitada.** Cada caixa de entrada de destinatário comporta no máximo 256 mensagens pendentes,
-  contando as retidas para edição; uma caixa de entrada cheia rejeita novos envios.
+- **Delimitada.** Cada caixa de entrada de destinatário comporta no máximo 256 mensagens pendentes
+  por padrão, contando as retidas para edição; uma caixa de entrada cheia rejeita novos envios.
+  O operador do servidor muda esse limite com `[messaging] inbox_capacity` no `config.toml`
+  (de 1 a 4096); diminuí-lo nunca remove mensagens, e `memory_briefing` informa o uso em
+  `inbox_capacity`, com aviso a partir de 80%.
 - **Proveniência epistêmica.** Um remetente pode classificar uma alegação como `measured`,
   `reported`, `inferred` ou `unknown` (o padrão de compatibilidade). Uma alegação
   medida é recusada a menos que inclua `evidence` comprobatória não vazia; ambos
@@ -152,7 +155,7 @@ A partir desse instante a mensagem:
   `message_expired` (HTTP 409 em `/messages/pop`). Esse motivo só é dado a
   quem poderia reivindicar a mensagem, então não revela nada sobre mensagens
   endereçadas a outro harness ou sessão;
-- deixa de contar no limite de 256 mensagens da caixa de entrada;
+- deixa de contar no limite da caixa de entrada;
 - é apagada pela próxima varredura de esquecimento do projeto destinatário,
   cujo relatório a conta em `expired_messages`. Um dry run conta sem apagar.
   Mensagens reivindicadas e canceladas ficam para o `message purge`, qualquer
@@ -475,7 +478,8 @@ A sondagem é o loop do próprio chamador, com seu próprio intervalo incrementa
 em `message_send` pode despertar um companion: a notificação transporta o escopo
 do destinatário e o ator, e o companion então lista essa caixa de entrada. É o
 sinal de melhor esforço descrito acima, não uma fila e não um despertar para o
-orquestrador. Cada caixa de entrada ainda comporta no máximo 256 mensagens pendentes.
+orquestrador. Cada caixa de entrada ainda comporta no máximo `[messaging] inbox_capacity`
+mensagens pendentes (256 por padrão).
 
 ## Na interface web
 
@@ -523,7 +527,7 @@ projeto que contém a caixa de correio e ao projeto do qual a mensagem veio, o
 mesmo acesso que o envio exigiu. Mensagens retidas aparecem como Editing. Um banner acima da lista as contabiliza e vincula
 a elas; Continue editing e Discard changes funcionam a partir de qualquer aba. Fechar uma
 aba do editor deixa a mensagem retida fora da fila até que alguém a salve ou
-descarte. Uma mensagem retida continua contando para o limite de 256 mensagens da caixa. O login legado somente GET não pode
+descarte. Uma mensagem retida continua contando para o limite da caixa. O login legado somente GET não pode
 editar.
 
 Colocar uma mensagem na fila não inicia nem desperta um agente, nem o autoriza a seguir

@@ -1468,6 +1468,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     store
         .reader
         .set_fts_stopwords(config.search.fts.stopwords());
+    // Every writer handle is cloned from this one too (#3011).
+    store
+        .writer
+        .set_inbox_capacity(config.messaging.inbox_capacity);
     let store = store;
 
     // One-shot legacy heal (issue #103): NULL out any project repo_path that

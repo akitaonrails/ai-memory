@@ -7461,10 +7461,12 @@ const MESSAGE_FIELD_MAX_BYTES: usize = 32 * 1024;
 /// (#2283).
 const MESSAGE_EVIDENCE_MAX_BYTES: usize = 4 * 1024;
 
-/// Maximum pending messages one recipient project may hold. A full inbox
-/// rejects new sends, so a hostile or buggy sender cannot flood a recipient's
-/// context or exhaust its storage (context-flood / DoS guard).
-pub const MAX_PENDING_INBOX_MESSAGES: u64 = 256;
+/// Default maximum pending messages one recipient project may hold. A full
+/// inbox rejects new sends, so a hostile or buggy sender cannot flood a
+/// recipient's context or exhaust its storage (context-flood / DoS guard).
+/// An operator can change it with `[messaging] inbox_capacity`, up to
+/// [`ai_memory_core::INBOX_CAPACITY_CEILING`] (#3011).
+pub const MAX_PENDING_INBOX_MESSAGES: u64 = ai_memory_core::DEFAULT_INBOX_CAPACITY;
 
 fn bound_message_field(value: &str) -> String {
     ai_memory_core::truncate_utf8_bytes(value, MESSAGE_FIELD_MAX_BYTES)
@@ -7588,13 +7590,52 @@ pub(crate) const CLAIMED_BY_VIEWER_COLUMN: &str = "CASE WHEN broadcast = 1 AND :
 /// Listings and counts that are not about one claimant use it (#2857).
 pub(crate) const UNEXPIRED_MESSAGE_PREDICATE: &str = "(expires_at IS NULL OR expires_at > :now)";
 
+/// Send a message into a recipient project's inbox under the default
+/// capacity, [`MAX_PENDING_INBOX_MESSAGES`].
+///
+/// # Errors
+/// See [`insert_message_with_capacity`].
+#[cfg(test)]
+pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
+    insert_message_with_capacity(conn, m, MAX_PENDING_INBOX_MESSAGES)
+}
+
+/// Count what the inbox capacity check counts for a recipient (#3011): pending
+/// and held messages that have not expired, whoever they are addressed to.
+pub(crate) fn inbox_capacity_used(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    now: i64,
+) -> rusqlite::Result<u64> {
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM agent_messages \
+             WHERE to_workspace_id = :ws AND to_project_id = :proj \
+               AND state IN ('pending', 'editing') AND {UNEXPIRED_MESSAGE_PREDICATE}"
+        ),
+        rusqlite::named_params! {
+            ":ws": workspace_id.as_bytes(),
+            ":proj": project_id.as_bytes(),
+            ":now": now,
+        },
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| u64::try_from(count).unwrap_or(0))
+}
+
 /// Send a message into a recipient project's inbox.
 ///
-/// Fails closed with [`StoreError::InvalidState`] when the recipient inbox is
-/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending or held messages — the
-/// caller surfaces this as a full-inbox rejection rather than flooding the
-/// recipient.
-pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
+/// Fails closed with [`StoreError::InvalidState`] when the recipient inbox
+/// already holds `capacity` pending or held messages — the caller surfaces
+/// this as a full-inbox rejection rather than flooding the recipient. A
+/// capacity lowered below what an inbox holds refuses new mail and keeps the
+/// existing mail (#3011).
+pub fn insert_message_with_capacity(
+    conn: &mut Connection,
+    m: &NewAgentMessage,
+    capacity: u64,
+) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
         && m.evidence
@@ -7626,22 +7667,10 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
     // only, so counting it here never makes held mail claimable. Expired mail
     // no longer counts: it is waiting only for the sweep. Counting inside the
     // transaction (single-writer actor) makes the check-then-insert atomic.
-    let pending: i64 = tx.query_row(
-        &format!(
-            "SELECT COUNT(*) FROM agent_messages \
-             WHERE to_workspace_id = :ws AND to_project_id = :proj \
-               AND state IN ('pending', 'editing') AND {UNEXPIRED_MESSAGE_PREDICATE}"
-        ),
-        rusqlite::named_params! {
-            ":ws": m.to_workspace_id.as_bytes(),
-            ":proj": m.to_project_id.as_bytes(),
-            ":now": now,
-        },
-        |row| row.get(0),
-    )?;
-    if pending as u64 >= MAX_PENDING_INBOX_MESSAGES {
+    let pending = inbox_capacity_used(&tx, &m.to_workspace_id, &m.to_project_id, now)?;
+    if pending >= capacity {
         return Err(StoreError::InvalidState(format!(
-            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending or held messages); \
+            "recipient inbox is full ({pending} pending or held messages, capacity {capacity}); \
              the recipient must pop or finish editing, or the sender cancel, before more can be sent"
         )));
     }

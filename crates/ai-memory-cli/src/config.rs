@@ -901,6 +901,8 @@ pub struct Config {
     /// Session-start handoff delivery (design: #959). Default keeps today's
     /// automatic-claim behavior unchanged.
     pub handoff: HandoffSettings,
+    /// `[messaging]` cross-project inbox limits (#3011).
+    pub messaging: MessagingSettings,
     /// Session-start unfinished-session recovery delivery. Default keeps
     /// today's automatic delivery unchanged.
     pub recovery: RecoverySettings,
@@ -1944,6 +1946,7 @@ impl Default for Config {
             query_answer: QueryAnswerSettings::default(),
             auto_improve: AutoImproveSettings::default(),
             handoff: HandoffSettings::default(),
+            messaging: MessagingSettings::default(),
             recovery: RecoverySettings::default(),
             profile: ai_memory_core::profile::ProfileSettings::default(),
             sanitize: ai_memory_core::SanitizeConfig::default(),
@@ -2187,6 +2190,29 @@ impl Default for HandoffSettings {
             claim_on_session_start: true,
             deliver_on_session_start: true,
             create_on_session_end: true,
+        }
+    }
+}
+
+/// `[messaging]` server-side cross-project inbox settings (#3011).
+///
+/// Not to be confused with a project marker's `[messaging]` table, which a
+/// repository uses for client-side notices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MessagingSettings {
+    /// Pending or held messages one recipient inbox may hold before new sends
+    /// are refused. Applies to every project inbox on this server. Must be
+    /// between 1 and [`ai_memory_core::INBOX_CAPACITY_CEILING`]. Lowering it
+    /// never removes mail: an inbox over the new capacity refuses sends until
+    /// it drains below it.
+    pub inbox_capacity: u64,
+}
+
+impl Default for MessagingSettings {
+    fn default() -> Self {
+        Self {
+            inbox_capacity: ai_memory_core::DEFAULT_INBOX_CAPACITY,
         }
     }
 }
@@ -3198,6 +3224,14 @@ impl Config {
             .unwrap_or_else(|| config.data_dir.clone());
 
         validate_run_profiles(&config.run)?;
+        if !(1..=ai_memory_core::INBOX_CAPACITY_CEILING).contains(&config.messaging.inbox_capacity)
+        {
+            anyhow::bail!(
+                "messaging.inbox_capacity must be between 1 and {}, got {}",
+                ai_memory_core::INBOX_CAPACITY_CEILING,
+                config.messaging.inbox_capacity
+            );
+        }
         if config.profile.max_output_tokens == 0 {
             anyhow::bail!("profile.max_output_tokens must be at least 1");
         }
@@ -5641,6 +5675,26 @@ mod tests {
             cfg.llm_max_background_per_project,
             ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT
         );
+    }
+
+    #[test]
+    fn messaging_inbox_capacity_defaults_loads_and_stays_under_the_ceiling() {
+        let cfg = load_with_toml("").unwrap();
+        assert_eq!(
+            cfg.messaging.inbox_capacity,
+            ai_memory_core::DEFAULT_INBOX_CAPACITY
+        );
+        let cfg = load_with_toml("[messaging]\ninbox_capacity = 1024\n").unwrap();
+        assert_eq!(cfg.messaging.inbox_capacity, 1024);
+        let ceiling = ai_memory_core::INBOX_CAPACITY_CEILING;
+        let cfg = load_with_toml(&format!("[messaging]\ninbox_capacity = {ceiling}\n")).unwrap();
+        assert_eq!(cfg.messaging.inbox_capacity, ceiling);
+        for bad in [0, ceiling + 1] {
+            let err = load_with_toml(&format!("[messaging]\ninbox_capacity = {bad}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("messaging.inbox_capacity"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -1407,6 +1407,11 @@ struct BriefingResponse {
     /// with `ended: false` that is not `current` was cut off or is still
     /// running elsewhere; its observations are where the work stopped.
     recent_sessions: Vec<RecentSession>,
+    /// How full this project's inbox is against the server's capacity, with
+    /// an early warning from 80% (#3011). `used` also counts held messages
+    /// and mail for other harnesses and sessions, so it can exceed
+    /// `pending_message_count`.
+    inbox_capacity: ai_memory_core::InboxUsage,
     /// Which project the briefing describes — the inbox `pending_message_count`
     /// counts, so the agent can pop it by name.
     scope: AnsweredScope,
@@ -9580,7 +9585,10 @@ impl AiMemoryServer {
         when present, counts the warnings in the project's latest \
         `_lint/report.md`; read that page before relying on the pages it \
         flags. `scope` names the project briefed — pass it to \
-        memory_message_pop when `pending_message_count` is non-zero."
+        memory_message_pop when `pending_message_count` is non-zero. \
+        `inbox_capacity` gives the inbox's `used` and `limit`, with \
+        `warning` set from 80% full (`near_full`, `almost_full`, `full`); \
+        a full inbox refuses new mail."
     )]
     async fn memory_briefing(
         &self,
@@ -9631,10 +9639,19 @@ impl AiMemoryServer {
                 activity,
             })
             .collect();
+        let inbox_used = self
+            .reader
+            .inbox_capacity_used(ws, proj)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let (workspace, project) = self.scope_names(ws, proj).await;
         ok_json(&BriefingResponse {
             snapshot,
             recent_sessions,
+            inbox_capacity: ai_memory_core::InboxUsage::new(
+                inbox_used,
+                self.writer.inbox_capacity(),
+            ),
             scope: AnsweredScope {
                 workspace,
                 project,

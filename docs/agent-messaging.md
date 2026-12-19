@@ -32,8 +32,9 @@ outbox).
 - **Fail closed on an unknown recipient.** The recipient project must already
   exist (an agent must have run there at least once). A typo is rejected, not
   turned into a dead inbox nobody reads.
-- **Bounded.** Each recipient inbox holds at most 256 pending messages,
-  counting any held for editing; a full inbox rejects new sends.
+- **Bounded.** Each recipient inbox holds at most 256 pending messages by
+  default, counting any held for editing; a full inbox rejects new sends. See
+  [Inbox capacity](#inbox-capacity) to change the bound.
 - **Epistemic provenance.** A sender may classify a claim as `measured`,
   `reported`, `inferred`, or `unknown` (the compatibility default). A measured
   claim is refused unless it includes non-empty supporting `evidence`; both
@@ -151,7 +152,7 @@ From that instant the message:
   `message_expired` (HTTP 409 on `/messages/pop`). That reason is given only to
   a caller that could otherwise have claimed the message, so it says nothing
   about mail addressed to another harness or session;
-- no longer counts against the 256-message inbox bound;
+- no longer counts against the inbox capacity;
 - is deleted by the next forget sweep of the recipient project, whose report
   counts it as `expired_messages`. A dry run counts without deleting.
   Cancelling by ID or clearing the outbox skips mail that has already
@@ -205,6 +206,40 @@ so a session that popped one before the merge does not get it again. The send
 result echoes `broadcast: true`; the CLI checks for it and, when an older
 server ignored the flag and queued ordinary mail, names the queued message
 and the `message cancel` command to retract it.
+
+### Inbox capacity
+
+Every project inbox holds at most 256 messages unless the server's operator
+changes it in `config.toml`:
+
+```toml
+[messaging]
+inbox_capacity = 1024
+```
+
+The value must be between 1 and 4096; the server refuses to start with
+anything else. It applies to every project inbox on the server. The count is
+the one a send is checked against: pending messages, plus messages held for
+editing in `/web`, whoever they are addressed to. Expired mail does not count,
+and neither does mail that was claimed or cancelled, which stays in history
+until `message purge` removes it. The capacity check and the insert run in the
+same writer transaction, so two racing sends cannot overfill an inbox.
+
+Lowering the capacity never removes mail. An inbox that already holds more
+than the new capacity refuses new sends until popping, cancelling or expiry
+brings it below the bound. A refused send queues nothing and names the count
+and the capacity.
+
+`memory_briefing` reports the inbox's usage so an agent sees trouble coming
+before a send fails:
+
+```json
+"inbox_capacity": { "used": 212, "limit": 256, "warning": "near_full" }
+```
+
+`warning` is `null` below 80%, `near_full` from 80%, `almost_full` from 95%,
+and `full` once a send would be refused. `used` counts mail for every harness
+and session, and held mail, so it can be larger than `pending_message_count`.
 
 **In Claude (project B), receiving:**
 
@@ -491,7 +526,8 @@ The poll is the caller's own loop, with its own backoff. An observer webhook
 on `message_send` can wake a companion: the notification carries the recipient
 scope and the actor, and the companion then lists that inbox. It is the
 best-effort signal described above, not a queue and not a wakeup for the
-orchestrator. Each inbox still holds at most 256 pending messages.
+orchestrator. Each inbox still holds at most `[messaging] inbox_capacity`
+pending messages (256 by default).
 
 ## In the web UI
 
@@ -541,7 +577,7 @@ project that holds the mailbox and to the project the message came from, the
 same access that sending it needed. Held messages show as Editing. A banner above the list counts them and links
 to them; Continue editing and Discard changes work from any tab. Closing an
 editor tab leaves the message held outside the queue until someone saves or
-discards it. A held message still counts toward the inbox's 256-message limit. The legacy GET-only login cannot
+discards it. A held message still counts toward the inbox's capacity. The legacy GET-only login cannot
 edit.
 
 Queuing a message does not start or wake an agent, or authorize it to follow

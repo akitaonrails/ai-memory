@@ -11288,6 +11288,29 @@ impl ReaderPool {
         .await
     }
 
+    /// How many messages count against a recipient inbox's capacity (#3011):
+    /// pending and held messages that have not expired, the same count the
+    /// send-time capacity check makes.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn inbox_capacity_used(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<u64> {
+        self.with_conn(move |conn| {
+            let now = jiff::Timestamp::now().as_microsecond();
+            Ok(crate::ops::inbox_capacity_used(
+                conn,
+                &workspace_id,
+                &project_id,
+                now,
+            )?)
+        })
+        .await
+    }
+
     /// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
     ///
     /// Ownership, state, accepting-session, and keyset cursor predicates all run

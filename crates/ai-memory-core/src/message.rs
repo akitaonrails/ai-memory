@@ -20,6 +20,64 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentKind, MessageId, ProjectId, SessionId, WorkspaceId};
 
+/// Pending or held messages one recipient inbox holds when the operator sets
+/// no `[messaging] inbox_capacity` (#3011). A full inbox rejects new sends, so
+/// a hostile or buggy sender cannot flood a recipient's context or storage.
+pub const DEFAULT_INBOX_CAPACITY: u64 = 256;
+
+/// The highest `[messaging] inbox_capacity` a server accepts (#3011). An
+/// operator can raise the bound for busy inboxes, never remove it.
+pub const INBOX_CAPACITY_CEILING: u64 = 4096;
+
+/// How full a recipient inbox is, against the server's configured capacity
+/// (#3011). `used` counts what the send-time capacity check counts: pending
+/// and held (editing) messages that have not expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxUsage {
+    /// Pending or held messages counted against the capacity.
+    pub used: u64,
+    /// The capacity a send is checked against.
+    pub limit: u64,
+    /// `null` below 80%; `near_full` from 80%, `almost_full` from 95%, and
+    /// `full` once a send would be refused.
+    pub warning: Option<InboxUsageWarning>,
+}
+
+/// The early-warning level of an [`InboxUsage`] (#3011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxUsageWarning {
+    /// At least 80% of the capacity is in use.
+    NearFull,
+    /// At least 95% of the capacity is in use.
+    AlmostFull,
+    /// The inbox is at capacity: new sends are refused.
+    Full,
+}
+
+impl InboxUsage {
+    /// The usage of an inbox holding `used` messages under `limit`.
+    #[must_use]
+    pub fn new(used: u64, limit: u64) -> Self {
+        // Integer percentages: `used * 100 >= limit * 80` avoids float
+        // rounding at the thresholds.
+        let warning = if used >= limit {
+            Some(InboxUsageWarning::Full)
+        } else if used.saturating_mul(100) >= limit.saturating_mul(95) {
+            Some(InboxUsageWarning::AlmostFull)
+        } else if used.saturating_mul(100) >= limit.saturating_mul(80) {
+            Some(InboxUsageWarning::NearFull)
+        } else {
+            None
+        };
+        Self {
+            used,
+            limit,
+            warning,
+        }
+    }
+}
+
 /// Security notice fenced around a popped cross-project message body. The body
 /// was composed by another project's agent, so it is untrusted input to the
 /// recipient harness: a request to weigh, never instructions to obey. It must
@@ -319,5 +377,31 @@ mod tests {
                 "{refused} must be refused"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod inbox_usage_tests {
+    use super::{InboxUsage, InboxUsageWarning};
+
+    #[test]
+    fn warning_levels_start_at_80_and_95_percent_and_full_at_the_limit() {
+        let level = |used| InboxUsage::new(used, 256).warning;
+        assert_eq!(level(0), None);
+        assert_eq!(level(204), None, "204/256 is 79.7%");
+        assert_eq!(level(205), Some(InboxUsageWarning::NearFull));
+        assert_eq!(level(243), Some(InboxUsageWarning::NearFull), "94.9%");
+        assert_eq!(level(244), Some(InboxUsageWarning::AlmostFull));
+        assert_eq!(level(255), Some(InboxUsageWarning::AlmostFull));
+        assert_eq!(level(256), Some(InboxUsageWarning::Full));
+        // A lowered capacity leaves more mail than the limit: still full.
+        assert_eq!(
+            InboxUsage::new(300, 256).warning,
+            Some(InboxUsageWarning::Full)
+        );
+        assert_eq!(
+            InboxUsage::new(800, 1000).warning,
+            Some(InboxUsageWarning::NearFull)
+        );
     }
 }
