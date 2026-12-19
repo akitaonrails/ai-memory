@@ -413,7 +413,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed registration of the Hermes memory provider and restored prompt
   capture and prefetch on the Hermes worker. Queued prompts keep their
-  original session ID when Hermes switches sessions. (#2183)
+  original session ID when Hermes switches sessions. (#2183, #3027)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
@@ -456,7 +456,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped stale inbox tabs from starting an edit after a message expired.
   The web history marks the message as expired and the next forget sweep can
-  still remove it. Edits already in progress remain available. (#2857)
+  still remove it. Edits already in progress remain available. (#2857, #3024)
 
 - Preserved the later cooldown deadline when overlapping embedding requests
   fail on the same API key, so a shorter retry hint does not send traffic
@@ -493,7 +493,7 @@ version in [`docs/changelog/`](docs/changelog/):
   and move them into history instead. (#2857)
 
 - Fixed broadcast receipt lookups returning a claim time after cancellation
-  or expiry. They now return `unknown` even before the next purge. (#3012)
+  or expiry. They now return `unknown` even before the next purge. (#3012, #3028)
 
 - A periodic re-import of an external conversation no longer re-duplicates the
   transcript once its ingest keys age past the 30-day ordinary-key TTL. The
