@@ -310,9 +310,10 @@ pub fn localized_checks(
         );
     }
     if let Some(embedder) = &s.embedder {
-        // Latest pages only: `embed --force` never reaches a superseded
-        // version, so counting its vector made a warning the fix could not
-        // clear (#3019).
+        // Latest pages only: vector search never reads a superseded version,
+        // and `embed --force` drops those vectors only in the workspace it
+        // runs on, so counting them kept a warning the fix could not clear
+        // (#3019).
         let stale: u64 = s
             .derived
             .embedding_triples
@@ -588,8 +589,8 @@ mod tests {
         assert_eq!(check.fix.as_deref(), Some(fix_lines::EMBED_FORCE));
     }
 
-    /// `embed --force` re-embeds latest pages only, so vectors left on
-    /// superseded versions are history it can never clear (#3019).
+    /// Vectors left on superseded versions are history vector search never
+    /// reads, so they raise no stale-vector warning (#3019).
     #[test]
     fn vectors_on_superseded_versions_are_not_stale() {
         let mut snapshot = healthy();

@@ -14,12 +14,14 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Stopped the `/web` health page from counting vectors on superseded page
-  versions as stale. The `stale_vectors` check summed every row in
-  `page_embeddings`, but `ai-memory embed --force` only re-embeds latest
-  pages, so after a model switch the warning kept the old versions' count and
-  the fix it suggested could never clear it. Each stored triple in the status
-  report now carries `latest_count`, its rows on latest pages, and the check
-  warns only about those. (#3019)
+  versions as stale. Vector search reads only latest pages, but the
+  `stale_vectors` check summed every row in `page_embeddings`, so after a
+  model switch it kept warning about old versions' vectors. The
+  `ai-memory embed --force` it suggested drops those only in the workspace
+  it runs on (or one project with `--project`), so vectors elsewhere kept
+  the warning up for good. Each stored triple in the status report now
+  carries `latest_count`, its rows on latest pages, and the check counts
+  only those. (#3019)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and

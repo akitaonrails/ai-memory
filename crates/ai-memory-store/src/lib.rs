@@ -11986,10 +11986,10 @@ mod tests {
         assert_eq!(derived.latest_pages_missing_embeddings, 0, "{derived:?}");
     }
 
-    /// A vector on a superseded page version is history: `embed` only
-    /// touches latest pages and never reaches it. Each triple reports its
-    /// latest-page rows apart from all stored rows, so a health check can
-    /// warn only about vectors a re-embed would replace (#3019).
+    /// A vector on a superseded page version is history vector search never
+    /// reads. Each triple reports its latest-page rows apart from all stored
+    /// rows, so a health check can warn only about vectors a re-embed would
+    /// replace (#3019).
     #[tokio::test]
     async fn embedding_triples_count_latest_page_rows_apart() {
         let tmp = TempDir::new().unwrap();

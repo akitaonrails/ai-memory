@@ -2471,7 +2471,7 @@ pub struct EmbeddingTripleCount {
     /// Rows using this triple.
     pub count: u64,
     /// Rows using this triple whose page is the latest version. The rest
-    /// belong to superseded versions, which `embed` never touches.
+    /// belong to superseded versions, which vector search never reads.
     pub latest_count: u64,
 }
 
