@@ -1237,6 +1237,31 @@ pub fn truncate_for_title(s: &str) -> String {
     }
 }
 
+/// A prompt line without its Markdown ATX heading marker (`# `..`###### `,
+/// plus an optional closing run of `#`), so a session titled from a heading
+/// prompt does not render its page H1 as `# # …` (#3005). Anything that is
+/// not an ATX heading, such as `#hashtag` or `####### seven`, comes back
+/// unchanged.
+#[must_use]
+pub fn strip_atx_heading(line: &str) -> &str {
+    let rest = line.trim_start();
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return line;
+    }
+    let text = &rest[hashes..];
+    if !text.is_empty() && !text.starts_with([' ', '\t']) {
+        return line;
+    }
+    let text = text.trim();
+    let open = text.trim_end_matches('#');
+    if open.is_empty() || open.ends_with([' ', '\t']) {
+        open.trim_end()
+    } else {
+        text
+    }
+}
+
 /// Truncate text to at most `max` UTF-8 bytes, reserving the ellipsis inside
 /// the requested cap and never splitting a code point.
 #[must_use]
@@ -2197,6 +2222,27 @@ mod tests {
             scrubbed.title
         );
         assert!(scrubbed.title.chars().count() <= 80);
+    }
+
+    #[test]
+    fn atx_heading_markers_are_stripped_and_anything_else_is_kept() {
+        for (line, want) in [
+            ("# AUDITORIA SEMANAL — logs", "AUDITORIA SEMANAL — logs"),
+            ("###### six", "six"),
+            ("   ## indented", "indented"),
+            ("#\ttab", "tab"),
+            ("## closed ##", "closed"),
+            ("# C# tips", "C# tips"),
+            ("# issue #42", "issue #42"),
+            ("#", ""),
+            ("# ##", ""),
+            ("#hashtag", "#hashtag"),
+            ("####### seven", "####### seven"),
+            ("fix #3005", "fix #3005"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(strip_atx_heading(line), want, "{line:?}");
+        }
     }
 
     #[test]

@@ -57,6 +57,12 @@ version in [`docs/changelog/`](docs/changelog/):
   replaced every page; without it, it refused an existing project. Only the
   API's own JSON `404` now means "absent"; a bare `404` stops the import with
   a hint to start the server with `--enable-api`. (#2972)
+- Stopped a zero-LLM session page titled from a Markdown heading prompt
+  (`# AUDITORIA SEMANAL — …` from a scheduled job) from keeping the `# ` in
+  its title and rendering a doubled `# # …` H1. Both session synthesis paths
+  now drop a leading ATX heading marker, and an optional closing run of `#`,
+  before using a prompt line as the title. `#hashtag` and other non-heading
+  lines are unchanged. (#3005)
 - Refused a Windows device name (`aux.md`, `con.md`, `nul.md`, `com1.md`, …)
   while `ai-memory-importer` plans a destination path. The server refuses such
   a page path, but planning accepted it, so a dry run reported success and a
