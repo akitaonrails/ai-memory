@@ -20590,6 +20590,77 @@ mod tests {
         assert_eq!(page["session"]["session_id"], newer.to_string(), "{page}");
     }
 
+    /// Invariant #16 for the startup-cwd preference: a caller session in a
+    /// same-named project of another workspace supplies no cwd, and two fresh
+    /// sessions in different checkouts of one project, reading at once, each
+    /// get their own checkout's predecessor. The preference is computed per
+    /// request from the caller's own row, never from shared state.
+    #[tokio::test]
+    async fn memory_read_session_observations_startup_cwd_is_per_caller_and_workspace_bound() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let start = now_us() - 3_600_000_000;
+        let in_a = SessionId::new();
+        let in_b = SessionId::new();
+        seed_owned_session(&store, ws, proj, in_a, "/w/a", None, start, false).await;
+        seed_owned_session(
+            &store,
+            ws,
+            proj,
+            in_b,
+            "/w/b",
+            None,
+            start + 60_000_000,
+            false,
+        )
+        .await;
+        let elsewhere = store
+            .writer
+            .get_or_create_workspace("elsewhere")
+            .await
+            .unwrap();
+        let twin = store
+            .writer
+            .get_or_create_project(elsewhere, "scratch", None)
+            .await
+            .unwrap();
+        for (caller, workspace_id, project_id, cwd) in [
+            ("fresh-in-a", ws, proj, "/w/a"),
+            ("fresh-in-b", ws, proj, "/w/b"),
+            ("foreign-workspace", elsewhere, twin, "/w/a"),
+        ] {
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id: SessionId::from_native(caller),
+                    workspace_id,
+                    project_id,
+                    agent_kind: AgentKind::Codex,
+                    cwd: Some(cwd.into()),
+                    actor_user: None,
+                    origin: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (a, b, foreign) = tokio::join!(
+            default_session_read(&server, parts_with_caller(None, "fresh-in-a")),
+            default_session_read(&server, parts_with_caller(None, "fresh-in-b")),
+            default_session_read(&server, parts_with_caller(None, "foreign-workspace")),
+        );
+        let (a, b, foreign) = (a.unwrap(), b.unwrap(), foreign.unwrap());
+        assert_eq!(a["session"]["session_id"], in_a.to_string(), "{a}");
+        assert_eq!(b["session"]["session_id"], in_b.to_string(), "{b}");
+        // The /w/a row in another workspace is not visible from
+        // default/scratch, so that caller gets the newest work instead.
+        assert_eq!(
+            foreign["session"]["session_id"],
+            in_b.to_string(),
+            "{foreign}"
+        );
+    }
+
     #[tokio::test]
     async fn memory_read_session_observations_default_skips_caller_in_completed_fallback() {
         let (_tmp, store, server, ws, proj) = setup_server().await;
