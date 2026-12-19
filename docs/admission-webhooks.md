@@ -35,6 +35,14 @@ A caller's explicit title takes precedence over a webhook's `frontmatter.title`.
 The final frontmatter records that same selected title. Without an explicit
 title, the final frontmatter and body determine the indexed title.
 
+Attribution is the engine's, not the chain's. `last_modified_by` is written
+from the authenticated actor and re-stamped after every blocking webhook
+runs, so a mutation that rewrites or drops it cannot move the write onto
+another operator; for an anonymous write the value the caller supplied is
+kept. A `frontmatter` mutation that is not an object is discarded and the
+page keeps its pre-chain object, because every reader expects that shape.
+The body and the remaining frontmatter keys the webhook returns still land.
+
 Webhooks run **sequentially**, in the order declared in config. Each one
 sees the (possibly mutated) page from the previous webhook, so a
 `contributors` hook that adds frontmatter is followed by a `git-mirror`
@@ -475,7 +483,9 @@ unless the endpoint is on loopback or a network you trust.
 ```
 
 The engine replaces `frontmatter` with the returned object before
-persisting. `body` is left untouched (not in the response).
+persisting. `body` is left untouched (not in the response). Attribution is
+the exception: `last_modified_by` is re-stamped from the authenticated actor
+after the chain, and a non-object `frontmatter` is discarded.
 
 ### Side-effect: mirror the write into an external git repo
 
