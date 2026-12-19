@@ -105,7 +105,7 @@ version in [`docs/changelog/`](docs/changelog/):
   now re-stamped from the authenticated actor after the chain on single,
   batch and auto-improve approval writes, and a non-object mutation keeps
   the pre-chain object; the webhook's other frontmatter additions still
-  land.
+  land. The payload sent to webhooks is unchanged. (#3032)
 - Matched regional language tags to their catalog. Only `en`, `en-US`,
   `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
   `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
