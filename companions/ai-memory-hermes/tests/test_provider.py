@@ -1,5 +1,10 @@
-from types import SimpleNamespace
+import importlib
+import sys
+import threading
+from abc import ABC, abstractmethod
+from types import ModuleType, SimpleNamespace
 
+import ai_memory_hermes.provider as provider_module
 from ai_memory_hermes import register
 from ai_memory_hermes.provider import AiMemoryProvider, _render_brief
 
@@ -51,6 +56,45 @@ def test_register_provides_the_required_tool_schema_hook():
     providers = []
     register(SimpleNamespace(register_memory_provider=providers.append))
     assert providers[0].get_tool_schemas() == []
+
+
+def test_provider_satisfies_the_hermes_base_class_contract(monkeypatch):
+    # Mirrors agent/memory_provider.py in Hermes 1.0.7: these members are
+    # abstract, and spawn_context_thread hands back an unstarted thread.
+    class MemoryProvider(ABC):
+        @property
+        @abstractmethod
+        def name(self): ...
+
+        @abstractmethod
+        def is_available(self): ...
+
+        @abstractmethod
+        def initialize(self, session_id, **kwargs): ...
+
+        @abstractmethod
+        def get_tool_schemas(self): ...
+
+    def spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+        return threading.Thread(target=target, name=name, daemon=daemon)
+
+    hermes_base = ModuleType("agent.memory_provider")
+    hermes_base.MemoryProvider = MemoryProvider
+    hermes_base.spawn_context_thread = spawn_context_thread
+    monkeypatch.setitem(sys.modules, "agent", ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.memory_provider", hermes_base)
+    try:
+        hermes_provider = importlib.reload(provider_module).AiMemoryProvider()
+        assert isinstance(hermes_provider, MemoryProvider)
+        fake = FakeClient()
+        hermes_provider._client = fake
+        hermes_provider._session_id = "sid-1"
+        # The capture must happen on the calling (Hermes worker) thread.
+        hermes_provider.sync_turn("hello", "reply", session_id="sid-1")
+        assert fake.captures == [("user-prompt", "sid-1", {"prompt": "hello"})]
+    finally:
+        monkeypatch.undo()
+        importlib.reload(provider_module)
 
 
 def test_sync_turn_captures_user_prompt():
