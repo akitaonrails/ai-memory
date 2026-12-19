@@ -412,7 +412,7 @@ version in [`docs/changelog/`](docs/changelog/):
   resolve too. (#2869)
 - Fixed the project and session usage search missing a response when a
   pasted model name contained a non-ASCII uppercase letter, such as
-  `Écho-GPT`. ASCII letters still match regardless of case.
+  `Écho-GPT`. ASCII letters still match regardless of case. (#3026)
 - Fixed token usage filters rejecting multibyte model and tool names
   on the project and session dashboards. Clicking a captured tool name
   longer than 128 bytes could return HTTP 400. (#2946)
