@@ -66,6 +66,8 @@ import type {
   ListHandoffsResult,
   ListMessagesArgs,
   ListMessagesResult,
+  MessageReceipt,
+  MessageReceiptArgs,
   ObservationsArgs,
   ObservationsResult,
   Page,
@@ -864,6 +866,43 @@ export class MessagesNamespace {
   }
 
   /**
+   * Whether this session claimed `messageId`, for a pop whose response was
+   * lost. Read-only: it claims nothing and returns no body. Calls
+   * `memory_message_list` with `receipt_for`.
+   */
+  async receipt(args: MessageReceiptArgs, options?: CallOptions): Promise<MessageReceipt> {
+    const where = "messages.receipt";
+    const a = argsObject(args, where);
+    const scope = this.#core.scope(a.scope, where);
+    requireText(a.messageId, "messageId", where);
+    if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    const decoded = await this.#core.invoke(
+      "memory_message_list",
+      wire({
+        ...scopeWire(scope),
+        receipt_for: a.messageId,
+        agent: a.agent,
+        session_id: a.sessionId,
+      }),
+      false,
+      options,
+    );
+    const o = record(decoded, "memory_message_list");
+    const r = record(o["receipt"], "memory_message_list.receipt");
+    const result = str(r, "result", "memory_message_list.receipt");
+    if (result !== "claimed_by_caller" && result !== "unknown") {
+      throw new ProtocolError(`memory_message_list.receipt: unexpected result ${result}`);
+    }
+    return {
+      messageId: str(r, "message_id", "memory_message_list.receipt"),
+      result,
+      claimedAt: optStr(r, "claimed_at", "memory_message_list.receipt"),
+      raw: o,
+    };
+  }
+
+  /**
    * Claim one message: `messageId`, or the oldest pending. Claimed once.
    * Calls `memory_message_pop`.
    */
@@ -1151,6 +1190,7 @@ export class AiMemoryClient {
         recent_pages_limit: a.recentPagesLimit,
         recent_sessions_limit: a.recentSessionsLimit,
         settled_first: a.settledFirst === true ? true : undefined,
+        include_lease_state: a.includeLeaseState === true ? true : undefined,
       }),
       false,
       options,

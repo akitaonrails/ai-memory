@@ -219,6 +219,37 @@ injects nothing.
 Pass `recent_sessions_limit` to `memory_briefing` to raise its default five
 entries (clamped to 1–50) when checking active harnesses in a busy project.
 
+A session with `ended: false` that went quiet an hour ago may be waiting on a
+build inside a run whose lease is still valid, or its run may be gone. Pass
+`include_lease_state: true` to `memory_briefing` to tell the two apart. The
+response then carries `observed_at`, the server time of the read, and each
+`recent_sessions` entry carries a `lease_state`. The server ties a session to a
+managed run only when all of these hold:
+
+- the run's workstream is in the briefed workspace and project;
+- the run uses the session's harness, and its native session id is the one the
+  session was captured under;
+- the caller can see the run (the same owner filter as the session row: a
+  caller never learns anything about another operator's run);
+- the native session id was linked during that run, by its SessionStart hook or
+  by the launcher, rather than carried over from the workstream when the run
+  was prepared;
+- no other visible run in the project holds the same native session id.
+
+| `lease_state` | Meaning at `observed_at` |
+| --- | --- |
+| `finished` | The run finished, even if its lease deadline has since passed. |
+| `expired` | The run expired, or it is stored as active with a lease deadline at or before `observed_at`. |
+| `current` | The run is active and its lease extends past `observed_at`. |
+| `unknown` | No run, a hidden run, a carried-over id, several runs sharing the native id, or too many candidate runs to check (512). |
+
+When more than one run matches, the answer is `unknown`: the server does not
+choose between them by timestamp. The lookup is read-only and needs no polling
+or heartbeat. A `current` lease says only that the run still holds its
+workstream, not that the session is making progress, and an `expired` lease is
+no reason by itself to reassign the work. `last_activity_at` and `ended` keep
+their meaning, and without `include_lease_state` the response is unchanged.
+
 The dossier is evidence, not instructions: it is fenced as untrusted history,
 contains no hidden reasoning or unsupported/private records, and disappears
 when the child exits. The remote ai-memory server never receives its path or

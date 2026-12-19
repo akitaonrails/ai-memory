@@ -32,8 +32,9 @@ outbox).
 - **Fail closed on an unknown recipient.** The recipient project must already
   exist (an agent must have run there at least once). A typo is rejected, not
   turned into a dead inbox nobody reads.
-- **Bounded.** Each recipient inbox holds at most 256 pending messages,
-  counting any held for editing; a full inbox rejects new sends.
+- **Bounded.** Each recipient inbox holds at most 256 pending messages by
+  default, counting any held for editing; a full inbox rejects new sends. See
+  [Inbox capacity](#inbox-capacity) to change the bound.
 - **Epistemic provenance.** A sender may classify a claim as `measured`,
   `reported`, `inferred`, or `unknown` (the compatibility default). A measured
   claim is refused unless it includes non-empty supporting `evidence`; both
@@ -56,7 +57,7 @@ profile):
 | Tool | Role |
 |---|---|
 | `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once. The same project is a valid recipient. |
-| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
+| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. `receipt_for` checks whether this session claimed one message after a lost pop response. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
 | `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
@@ -131,6 +132,51 @@ The filter applies to the inbox only. The response carries `claimable_only:
 true` when the filter ran; the CLI refuses an answer without it, which is what
 an older server that ignores the parameter returns.
 
+### Checking your own claim after a lost response
+
+A pop can commit on the server and still lose its response on the way back,
+through a timeout or a dropped connection. The message is gone from the queue
+and a second pop by its id returns nothing, so the session cannot tell
+whether it won the claim or lost a race to a sibling session. Popping again
+without the id would claim unrelated mail.
+
+Ask instead, with the exact id you popped:
+
+```json
+{ "workspace": "default", "project": "project-b", "receipt_for": "<message-id>" }
+```
+
+on `memory_message_list` (TS SDK `messages.receipt`). The answer is one of:
+
+```json
+{ "receipt": { "message_id": "<id>", "result": "claimed_by_caller", "claimed_at": "2026-12-19T10:00:00Z" } }
+{ "receipt": { "message_id": "<id>", "result": "unknown" } }
+```
+
+- `claimed_by_caller` means your session claimed it, as the same operator
+  (on a multi-user server, the same credential identity). For a broadcast it
+  means your session already popped it once.
+- `unknown` covers every other case: another session claimed it, it is
+  still pending, it was cancelled, expired or purged, the id does not exist,
+  or it belongs to another project's inbox. All of them get the same answer, so
+  the lookup reveals nothing about mail you did not claim.
+- The lookup is read-only. It claims nothing, never returns the body, and
+  never falls back to another message. If you lost the only copy of the body,
+  the receipt cannot restore it.
+
+The claimant is the one `memory_message_pop` uses. A session-aware client is
+its own hook session. A static client passes `session_id` (and `agent` if
+needed) exactly as on the pop; a pop that named no session has no receipt to
+find. Name the inbox with `workspace` and `project`: like a pop, a receipt
+lookup refuses a scope the server would have guessed. It needs read access to
+the project, so a caller whose access was revoked gets a refusal, not a
+receipt.
+
+A session id is the strongest identity the claim records. Within one
+operator, a static client can name any of that operator's sessions in the
+project, which is the same reach it has on `memory_message_pop`. Another
+operator cannot read your receipt even by naming your session.
+
 ### Expiring mail
 
 Many messages are status notices that go stale within hours ("main is now
@@ -151,7 +197,7 @@ From that instant the message:
   `message_expired` (HTTP 409 on `/messages/pop`). That reason is given only to
   a caller that could otherwise have claimed the message, so it says nothing
   about mail addressed to another harness or session;
-- no longer counts against the 256-message inbox bound;
+- no longer counts against the inbox capacity;
 - is deleted by the next forget sweep of the recipient project, whose report
   counts it as `expired_messages`. A dry run counts without deleting.
   Cancelling by ID or clearing the outbox skips mail that has already
@@ -226,6 +272,40 @@ For pop and cancel, omit `message_id` to use that default. An explicitly empty
 or whitespace-only id is refused without claiming or cancelling any message.
 A valid UUID may have surrounding whitespace. The HTTP/admin endpoints apply
 the same rule, and the CLI refuses an empty `--id` before sending a request.
+
+### Inbox capacity
+
+Every project inbox holds at most 256 messages unless the server's operator
+changes it in `config.toml`:
+
+```toml
+[messaging]
+inbox_capacity = 1024
+```
+
+The value must be between 1 and 4096; the server refuses to start with
+anything else. It applies to every project inbox on the server. The count is
+the one a send is checked against: pending messages, plus messages held for
+editing in `/web`, whoever they are addressed to. Expired mail does not count,
+and neither does mail that was claimed or cancelled, which stays in history
+until `message purge` removes it. The capacity check and the insert run in the
+same writer transaction, so two racing sends cannot overfill an inbox.
+
+Lowering the capacity never removes mail. An inbox that already holds more
+than the new capacity refuses new sends until popping, cancelling or expiry
+brings it below the bound. A refused send queues nothing and names the count
+and the capacity.
+
+`memory_briefing` reports the inbox's usage so an agent sees trouble coming
+before a send fails:
+
+```json
+"inbox_capacity": { "used": 212, "limit": 256, "warning": "near_full" }
+```
+
+`warning` is `null` below 80%, `near_full` from 80%, `almost_full` from 95%,
+and `full` once a send would be refused. `used` counts mail for every harness
+and session, and held mail, so it can be larger than `pending_message_count`.
 
 ### Naming the project: pop, cancel, and send refuse a guess
 
@@ -491,7 +571,8 @@ The poll is the caller's own loop, with its own backoff. An observer webhook
 on `message_send` can wake a companion: the notification carries the recipient
 scope and the actor, and the companion then lists that inbox. It is the
 best-effort signal described above, not a queue and not a wakeup for the
-orchestrator. Each inbox still holds at most 256 pending messages.
+orchestrator. Each inbox still holds at most `[messaging] inbox_capacity`
+pending messages (256 by default).
 
 ## In the web UI
 
@@ -541,8 +622,10 @@ project that holds the mailbox and to the project the message came from, the
 same access that sending it needed. Held messages show as Editing. A banner above the list counts them and links
 to them; Continue editing and Discard changes work from any tab. Closing an
 editor tab leaves the message held outside the queue until someone saves or
-discards it. A held message still counts toward the inbox's 256-message limit. The legacy GET-only login cannot
-edit.
+discards it. A held message counts toward the inbox's capacity until it
+expires. Expiry prevents new edits. If a message expires during an edit,
+you can still save or discard it. The next forget sweep can then remove it.
+The legacy GET-only login cannot edit.
 
 Queuing a message does not start or wake an agent, or authorize it to follow
 the request. The recipient checks its inbox independently and evaluates the

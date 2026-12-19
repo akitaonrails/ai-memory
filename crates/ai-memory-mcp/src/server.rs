@@ -1262,6 +1262,7 @@ async fn rerank_page_hits(
     hits: Vec<(PageHit, Option<ai_memory_store::SearchExplain>)>,
     limit: usize,
     timeout: std::time::Duration,
+    bodies: &std::collections::HashMap<PageId, String>,
 ) -> (
     Vec<(PageHit, Option<ai_memory_store::SearchExplain>)>,
     Vec<Option<f32>>,
@@ -1270,6 +1271,7 @@ async fn rerank_page_hits(
     // `record` closure fills it for every reranked hit in output order, while a
     // tail or an unscored (failed) run leaves it `None`. This makes the score
     // available for filtering without forcing explain mode on.
+    let with_window = stage.candidate_window();
     let wrapped: Vec<(PageHit, Option<ai_memory_store::SearchExplain>, Option<f32>)> = hits
         .into_iter()
         .map(|(hit, explain)| (hit, explain, None))
@@ -1280,10 +1282,18 @@ async fn rerank_page_hits(
             wrapped,
             limit,
             timeout,
-            |(hit, _, _)| ai_memory_llm::RerankCandidate {
-                id: hit.id.to_string(),
-                title: hit.title.clone(),
-                snippet: ai_memory_store::plain_snippet(&hit.snippet),
+            |(hit, _, _)| {
+                let snippet = ai_memory_store::plain_snippet(&hit.snippet);
+                let text = ai_memory_llm::reranker::candidate_text_for_hit(
+                    &snippet,
+                    bodies.get(&hit.id).map(String::as_str),
+                    with_window,
+                );
+                ai_memory_llm::RerankCandidate {
+                    id: hit.id.to_string(),
+                    title: hit.title.clone(),
+                    snippet: text,
+                }
             },
             |(_, explain, score), relevance| {
                 *score = Some(relevance);
@@ -1407,6 +1417,15 @@ struct BriefingResponse {
     /// with `ended: false` that is not `current` was cut off or is still
     /// running elsewhere; its observations are where the work stopped.
     recent_sessions: Vec<RecentSession>,
+    /// How full this project's inbox is against the server's capacity, with
+    /// an early warning from 80% (#3011). `used` also counts held messages
+    /// and mail for other harnesses and sessions, so it can exceed
+    /// `pending_message_count`.
+    inbox_capacity: ai_memory_core::InboxUsage,
+    /// Server time each `lease_state` was read against. Present only when
+    /// the caller passed `include_lease_state: true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_at: Option<String>,
     /// Which project the briefing describes — the inbox `pending_message_count`
     /// counts, so the agent can pop it by name.
     scope: AnsweredScope,
@@ -1419,6 +1438,10 @@ struct RecentSession {
     activity: ai_memory_store::SessionActivity,
     /// The caller's own session, when the client forwards its session id.
     current: bool,
+    /// Lease state of the one managed run this session belongs to, at
+    /// `observed_at` (#3013). Present only with `include_lease_state: true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_state: Option<ai_memory_store::ManagedRunLeaseState>,
 }
 
 /// How many sessions `memory_briefing` lists in `recent_sessions`, and how
@@ -2063,13 +2086,21 @@ struct MessageListArgs {
     /// filter ran.
     #[serde(default)]
     claimable_only: Option<bool>,
-    /// With `claimable_only`: the receiving harness, as on `memory_message_pop`.
-    /// Omit when session metadata identifies it.
+    /// Instead of listing, check whether THIS session claimed the message with
+    /// this exact id in this inbox, for a pop whose response was lost.
+    /// Returns `{ "receipt": { "result": "claimed_by_caller", "claimed_at" } }`
+    /// only for this session's own claim (operator included), else
+    /// `{ "receipt": { "result": "unknown" } }`. Never returns the body and
+    /// never falls back to another message.
+    #[serde(default)]
+    receipt_for: Option<String>,
+    /// With `claimable_only` or `receipt_for`: the receiving harness, as on
+    /// `memory_message_pop`. Omit when session metadata identifies it.
     #[serde(default)]
     agent: Option<String>,
-    /// With `claimable_only`: your own session id, for static clients, as on
-    /// `memory_message_pop`. Session-aware clients omit it; naming a different
-    /// session is refused.
+    /// With `claimable_only` or `receipt_for`: your own session id, for static
+    /// clients, as on `memory_message_pop`. Session-aware clients omit it;
+    /// naming a different session is refused.
     #[serde(default)]
     session_id: Option<String>,
     /// Project whose mailbox to read. Session-aware clients may omit it for the
@@ -2147,6 +2178,14 @@ struct BriefingArgs {
     /// leaves the briefing shape unchanged.
     #[serde(default)]
     settled_first: Option<bool>,
+    /// Add `lease_state` to each `recent_sessions` entry and the server time
+    /// `observed_at` it was read against: `current`, `expired` or `finished`
+    /// for the one managed run (`ai-memory run`) the session was linked to
+    /// during that run, else `unknown`. A lease shows only that a run still
+    /// holds the workstream, never progress. Default `false` leaves the
+    /// briefing shape unchanged.
+    #[serde(default)]
+    include_lease_state: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -3635,6 +3674,74 @@ impl AiMemoryServer {
         Ok((claiming_agent, claiming_session))
     }
 
+    /// `memory_message_list`'s `receipt_for` (#3012): whether the caller's own
+    /// claimant (the session and operator `memory_message_pop` would claim as)
+    /// claimed message `raw` in `(ws, proj)`. The id is required and exact.
+    /// Every other outcome answers `unknown`, so a lookup cannot tell another
+    /// session's claim from pending, cancelled, purged or foreign mail.
+    #[allow(clippy::too_many_arguments)]
+    async fn message_receipt(
+        &self,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        scope_source: ai_memory_store::ScopeSource,
+        raw: &str,
+        args: &MessageListArgs,
+        aps_actor: &ai_memory_core::ActorKey,
+        parts: &axum::http::request::Parts,
+    ) -> Result<CallToolResult, McpError> {
+        let id = ai_memory_core::MessageId::from_str(raw.trim()).map_err(|e| {
+            McpError::invalid_params(format!("receipt_for must be a message id: {e}"), None)
+        })?;
+        // An answer about a guessed inbox would read as "unknown" and send
+        // the caller after the wrong conclusion, so name the scope as for a pop.
+        self.refuse_inferred_message_scope(
+            ws,
+            proj,
+            scope_source,
+            "look up a receipt in",
+            "Pass the workspace and project you popped from.",
+        )
+        .await?;
+        let caller = crate::actor::actor_from_parts(parts);
+        let (claiming_agent, claiming_session) = self
+            .message_claimant(
+                ws,
+                proj,
+                aps_actor,
+                &caller,
+                args.agent.as_deref(),
+                args.session_id.as_deref(),
+            )
+            .await?;
+        let claimed_at = self
+            .reader
+            .message_claim_receipt(
+                ai_memory_core::MessageClaim {
+                    workspace_id: ws,
+                    project_id: proj,
+                    claiming_agent,
+                    claiming_session,
+                    claiming_user: caller.identity_key().map(|key| key.storage_key()),
+                },
+                id,
+            )
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let receipt = match claimed_at {
+            Some(at) => serde_json::json!({
+                "message_id": id.to_string(),
+                "result": "claimed_by_caller",
+                "claimed_at": at.to_string(),
+            }),
+            None => serde_json::json!({
+                "message_id": id.to_string(),
+                "result": "unknown",
+            }),
+        };
+        ok_json(&serde_json::json!({ "receipt": receipt }))
+    }
+
     /// Resolve `memory_message_send`'s `to_session` (#2745): `None` when it is
     /// absent or blank, else the session it names, which must be visible in
     /// the recipient project under the sender's owner filter. A session that
@@ -3822,7 +3929,21 @@ impl AiMemoryServer {
             let scores = vec![None; hits.len()];
             return (hits, scores);
         };
-        rerank_page_hits(stage, query, hits, limit, timeout).await
+        let bodies = if let Some(max_chars) = stage.candidate_chars() {
+            let count = stage.candidate_count(hits.len(), limit);
+            if count > 0 {
+                let ids = hits.iter().take(count).map(|(hit, _)| hit.id).collect();
+                self.reader
+                    .page_body_prefixes(ids, max_chars)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashMap::new()
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+        rerank_page_hits(stage, query, hits, limit, timeout, &bodies).await
     }
 
     /// The process counters this server records into. `serve` hands the same
@@ -7682,8 +7803,8 @@ impl AiMemoryServer {
                 Self::caller_from_parts(Some(&parts)),
             )
             .await?;
-        let owner_filter =
-            ai_memory_core::OwnerFilter::for_actor_context(&crate::actor::actor_from_parts(&parts));
+        let actor = crate::actor::actor_from_parts(&parts);
+        let owner_filter = ai_memory_core::OwnerFilter::for_actor_context(&actor);
 
         // Validate the cheap arguments before touching the store so a bad
         // call fails the same way whether or not the session exists.
@@ -7781,7 +7902,9 @@ impl AiMemoryServer {
                 // then (no other session worked inside the 30-day window)
                 // the latest completed one. The caller's own session is never the
                 // default; it knows its own work.
-                let caller = aps_actor.session_id.as_deref().map(SessionId::from_native);
+                let caller = Self::caller_hook_session_id(&parts)
+                    .as_deref()
+                    .map(SessionId::from_native);
                 let recent = self
                     .recent_sessions(
                         ws,
@@ -7790,16 +7913,27 @@ impl AiMemoryServer {
                         SESSION_OBSERVATIONS_DEFAULT_SCAN,
                     )
                     .await?;
-                let caller_cwd = recent
+                // A bare SessionStart records a cwd but is not recent work.
+                // Look up that row only when the cwd can affect the choice
+                // of checkout, under the same scope and owner filter as the scan.
+                let caller_cwd = match recent
                     .iter()
                     .find(|activity| Some(activity.session_id) == caller)
-                    .and_then(|activity| activity.cwd.as_deref());
+                {
+                    Some(activity) => activity.cwd.clone(),
+                    None if recent.len() > 1 => self
+                        .caller_session_in_scope(ws, proj, caller, &actor)
+                        .await?
+                        .and_then(|session| session.cwd),
+                    None => None,
+                };
                 let others = || {
                     recent
                         .iter()
                         .filter(|activity| Some(activity.session_id) != caller)
                 };
                 let newest = caller_cwd
+                    .as_deref()
                     .and_then(|cwd| others().find(|activity| activity.cwd.as_deref() == Some(cwd)))
                     .or_else(|| others().next());
                 let summary = match newest {
@@ -7808,12 +7942,15 @@ impl AiMemoryServer {
                         .session_summary_scoped(ws, proj, activity.session_id, owner_filter)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+                    // A resumed caller can still have a recorded end. Read
+                    // one extra row so it cannot hide the previous session.
                     None => self
                         .reader
-                        .sessions_for_scope(ws, proj, owner_filter, false, 1, 0)
+                        .sessions_for_scope(ws, proj, owner_filter, false, 2, 0)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                        .pop(),
+                        .into_iter()
+                        .find(|session| Some(session.session_id) != caller),
                 };
                 match summary {
                     Some(summary) => summary,
@@ -9214,7 +9351,11 @@ impl AiMemoryServer {
         and its `expires_at` (null when it does not expire); broadcast mail has \
         `broadcast: true` and, when you call as a session recorded in this project, \
         `claimed_by_caller` saying whether that session already popped it; plus \
-        `resolved_scope`/`scope_source`/`hint` when the project was guessed."
+        `resolved_scope`/`scope_source`/`hint` when the project was guessed. \
+        Lost a pop's response? Pass `receipt_for` with that exact `message_id` \
+        (and the project, as for the pop) to learn whether YOUR session claimed \
+        it: `{ \"receipt\": { \"result\": \"claimed_by_caller\", \"claimed_at\" } }`, \
+        or `\"unknown\"` for anything else. It returns no body and claims nothing."
     )]
     async fn memory_message_list(
         &self,
@@ -9253,9 +9394,26 @@ impl AiMemoryServer {
             })?),
         };
         let claimable_only = args.claimable_only.unwrap_or(false);
+        if let Some(raw) = args.receipt_for.as_deref() {
+            if claimable_only || args.after_id.is_some() || args.limit.is_some() {
+                return Err(McpError::invalid_params(
+                    "receipt_for cannot be combined with claimable_only, after_id or limit",
+                    None,
+                ));
+            }
+            if mailbox != ai_memory_core::MessageBox::Inbox {
+                return Err(McpError::invalid_params(
+                    "receipt_for applies to the inbox only",
+                    None,
+                ));
+            }
+            return self
+                .message_receipt(ws, proj, scope_source, raw, &args, &aps_actor, &parts)
+                .await;
+        }
         if !claimable_only && (args.agent.is_some() || args.session_id.is_some()) {
             return Err(McpError::invalid_params(
-                "agent and session_id only apply with claimable_only=true",
+                "agent and session_id only apply with claimable_only=true or receipt_for",
                 None,
             ));
         }
@@ -9580,7 +9738,16 @@ impl AiMemoryServer {
         when present, counts the warnings in the project's latest \
         `_lint/report.md`; read that page before relying on the pages it \
         flags. `scope` names the project briefed — pass it to \
-        memory_message_pop when `pending_message_count` is non-zero."
+        memory_message_pop when `pending_message_count` is non-zero. \
+        `inbox_capacity` gives the inbox's `used` and `limit`, with \
+        `warning` set from 80% full (`near_full`, `almost_full`, `full`); \
+        a full inbox refuses new mail. Pass \
+        `include_lease_state: true` to tell a quiet session whose managed \
+        run still holds its lease (`lease_state: current`) from one whose \
+        lease lapsed (`expired`) or whose run `finished`, read at \
+        `observed_at`; `unknown` when no single run can be named. A lease \
+        is not progress, and an expired one alone is no reason to reassign \
+        work."
     )]
     async fn memory_briefing(
         &self,
@@ -9617,24 +9784,56 @@ impl AiMemoryServer {
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let caller = aps_actor.session_id.as_deref().map(SessionId::from_native);
-        let recent_sessions = self
-            .recent_sessions(
-                ws,
-                proj,
-                ai_memory_core::OwnerFilter::for_actor_context(&actor),
-                sessions_limit,
+        let owner_filter = ai_memory_core::OwnerFilter::for_actor_context(&actor);
+        let activities = self
+            .recent_sessions(ws, proj, owner_filter.clone(), sessions_limit)
+            .await?;
+        let (observed_at, lease_states) = if args.include_lease_state.unwrap_or(false) {
+            let now = jiff::Timestamp::now();
+            let states = self
+                .reader
+                .managed_run_lease_states(
+                    ws,
+                    proj,
+                    owner_filter,
+                    activities
+                        .iter()
+                        .map(|a| (a.session_id, a.agent_kind.clone()))
+                        .collect(),
+                    now,
+                )
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            (
+                Some(now.to_string()),
+                states.into_iter().map(Some).collect(),
             )
-            .await?
+        } else {
+            (None, vec![None; activities.len()])
+        };
+        let recent_sessions = activities
             .into_iter()
-            .map(|activity| RecentSession {
+            .zip(lease_states)
+            .map(|(activity, lease_state)| RecentSession {
                 current: Some(activity.session_id) == caller,
                 activity,
+                lease_state,
             })
             .collect();
+        let inbox_used = self
+            .reader
+            .inbox_capacity_used(ws, proj)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let (workspace, project) = self.scope_names(ws, proj).await;
         ok_json(&BriefingResponse {
             snapshot,
             recent_sessions,
+            inbox_capacity: ai_memory_core::InboxUsage::new(
+                inbox_used,
+                self.writer.inbox_capacity(),
+            ),
+            observed_at,
             scope: AnsweredScope {
                 workspace,
                 project,
@@ -13934,6 +14133,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14122,6 +14322,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14174,6 +14375,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14224,6 +14426,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14276,6 +14479,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14325,6 +14529,7 @@ mod tests {
                         project: Some("scratch".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -14397,6 +14602,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        receipt_for: None,
                         agent: None,
                         session_id: None,
                     }),
@@ -20851,6 +21057,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(parts),
                 )
@@ -20880,6 +21087,103 @@ mod tests {
         assert_eq!(sessions[0]["session_id"], cut_off.to_string());
     }
 
+    /// `include_lease_state` tells a quiet session whose managed run still
+    /// holds its lease from one whose run is gone, read at `observed_at`
+    /// (#3013); without it the response keeps its old shape.
+    #[tokio::test]
+    async fn memory_briefing_reports_managed_run_lease_state_only_on_request() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let start = now_us() - 3_600_000_000;
+        let native = "ses_in_run";
+        seed_session_at(
+            &store,
+            ws,
+            proj,
+            SessionId::from_native(native),
+            AgentKind::OpenCode,
+            start,
+            &[ObservationKind::UserPrompt],
+            false,
+        )
+        .await;
+        seed_session_at(
+            &store,
+            ws,
+            proj,
+            SessionId::from_native("ses_direct"),
+            AgentKind::OpenCode,
+            start - 60_000_000,
+            &[ObservationKind::UserPrompt],
+            false,
+        )
+        .await;
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            let run = ai_memory_core::WorkstreamId::new();
+            conn.execute(
+                "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
+                 worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'repo', 'tree', 'main', '/w', ?4, ?4, ?4)",
+                rusqlite::params![run.as_bytes(), ws.as_bytes(), proj.as_bytes(), start],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO managed_runs (id, workstream_id, agent_kind, lease_owner, \
+                 native_session_id, state, lease_expires_at, started_at, \
+                 native_session_linked_at) \
+                 VALUES (?1, ?1, 'open-code', 'launcher', ?2, 'active', ?3, ?4, ?4)",
+                rusqlite::params![run.as_bytes(), native, now_us() + 600_000_000, start],
+            )
+            .unwrap();
+        }
+        let briefing = |include_lease_state| {
+            server.memory_briefing(
+                Parameters(BriefingArgs {
+                    recent_pages_limit: None,
+                    recent_sessions_limit: None,
+                    project: None,
+                    workspace: None,
+                    settled_first: None,
+                    include_lease_state,
+                }),
+                test_optional_parts(),
+            )
+        };
+        let plain = call_tool_json(briefing(None).await.unwrap());
+        assert!(plain.get("observed_at").is_none(), "{plain}");
+        for entry in plain["recent_sessions"].as_array().unwrap() {
+            assert!(entry.get("lease_state").is_none(), "{plain}");
+            assert_eq!(entry["ended"], false);
+        }
+        let leased = call_tool_json(briefing(Some(true)).await.unwrap());
+        assert!(
+            leased["observed_at"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .is_ok(),
+            "{leased}"
+        );
+        let states: Vec<(&str, &str)> = leased["recent_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["session_id"].as_str().unwrap(),
+                    e["lease_state"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let in_run = SessionId::from_native(native).to_string();
+        let direct = SessionId::from_native("ses_direct").to_string();
+        assert_eq!(
+            states,
+            vec![(in_run.as_str(), "current"), (direct.as_str(), "unknown")],
+            "{leased}"
+        );
+    }
+
     #[tokio::test]
     async fn briefing_recent_sessions_defaults_to_five() {
         let (_tmp, store, server, ws, proj) = setup_server().await;
@@ -20893,6 +21197,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -20926,6 +21231,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -20948,6 +21254,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -20965,6 +21272,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         settled_first: None,
+                        include_lease_state: None,
                     }),
                     OptionalParts(test_parts_default()),
                 )
@@ -21269,6 +21577,164 @@ mod tests {
             page["session"]["session_id"],
             SessionId::from_native(caller).to_string()
         );
+    }
+
+    /// A session taking over a checkout can ask for its predecessor before
+    /// its first prompt has been captured. Only a visible caller session in
+    /// the resolved project can supply the cwd for that preference (#1512).
+    #[tokio::test]
+    async fn memory_read_session_observations_default_uses_only_a_visible_startup_cwd() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let start = now_us() - 3_600_000_000;
+        let local = SessionId::new();
+        let newer = SessionId::new();
+        seed_owned_session(&store, ws, proj, local, "/w/a", None, start, false).await;
+        seed_owned_session(
+            &store,
+            ws,
+            proj,
+            newer,
+            "/w/b",
+            None,
+            start + 60_000_000,
+            true,
+        )
+        .await;
+
+        for (caller, project_id, owner, expected) in [
+            ("taking-over", proj, "alice", local),
+            ("another-owner", proj, "bob", newer),
+            ("another-project", other, "alice", newer),
+        ] {
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id: SessionId::from_native(caller),
+                    workspace_id: ws,
+                    project_id,
+                    agent_kind: AgentKind::Codex,
+                    cwd: Some("/w/a".into()),
+                    actor_user: Some(ai_memory_core::IdentityKey::User(owner.into()).storage_key()),
+                    origin: None,
+                    lineage: None,
+                })
+                .await
+                .unwrap();
+            let page = default_session_read(&server, parts_with_caller(Some("alice"), caller))
+                .await
+                .unwrap();
+            assert_eq!(
+                page["session"]["session_id"],
+                expected.to_string(),
+                "{caller}: {page}"
+            );
+        }
+
+        // A static client's connection id does not identify its checkout.
+        let mut parts = parts_with_caller(Some("alice"), "taking-over");
+        let transport = parts.headers.remove("x-memory-actor-session-id").unwrap();
+        parts.headers.insert("mcp-session-id", transport);
+        let page = default_session_read(&server, parts).await.unwrap();
+        assert_eq!(page["session"]["session_id"], newer.to_string(), "{page}");
+    }
+
+    /// Invariant #16 for the startup-cwd preference: a caller session in a
+    /// same-named project of another workspace supplies no cwd, and two fresh
+    /// sessions in different checkouts of one project, reading at once, each
+    /// get their own checkout's predecessor. The preference is computed per
+    /// request from the caller's own row, never from shared state.
+    #[tokio::test]
+    async fn memory_read_session_observations_startup_cwd_is_per_caller_and_workspace_bound() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let start = now_us() - 3_600_000_000;
+        let in_a = SessionId::new();
+        let in_b = SessionId::new();
+        seed_owned_session(&store, ws, proj, in_a, "/w/a", None, start, false).await;
+        seed_owned_session(
+            &store,
+            ws,
+            proj,
+            in_b,
+            "/w/b",
+            None,
+            start + 60_000_000,
+            false,
+        )
+        .await;
+        let elsewhere = store
+            .writer
+            .get_or_create_workspace("elsewhere")
+            .await
+            .unwrap();
+        let twin = store
+            .writer
+            .get_or_create_project(elsewhere, "scratch", None)
+            .await
+            .unwrap();
+        for (caller, workspace_id, project_id, cwd) in [
+            ("fresh-in-a", ws, proj, "/w/a"),
+            ("fresh-in-b", ws, proj, "/w/b"),
+            ("foreign-workspace", elsewhere, twin, "/w/a"),
+        ] {
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id: SessionId::from_native(caller),
+                    workspace_id,
+                    project_id,
+                    agent_kind: AgentKind::Codex,
+                    cwd: Some(cwd.into()),
+                    actor_user: None,
+                    origin: None,
+                    lineage: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (a, b, foreign) = tokio::join!(
+            default_session_read(&server, parts_with_caller(None, "fresh-in-a")),
+            default_session_read(&server, parts_with_caller(None, "fresh-in-b")),
+            default_session_read(&server, parts_with_caller(None, "foreign-workspace")),
+        );
+        let (a, b, foreign) = (a.unwrap(), b.unwrap(), foreign.unwrap());
+        assert_eq!(a["session"]["session_id"], in_a.to_string(), "{a}");
+        assert_eq!(b["session"]["session_id"], in_b.to_string(), "{b}");
+        // The /w/a row in another workspace is not visible from
+        // default/scratch, so that caller gets the newest work instead.
+        assert_eq!(
+            foreign["session"]["session_id"],
+            in_b.to_string(),
+            "{foreign}"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_read_session_observations_default_skips_caller_in_completed_fallback() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let caller = "resumed";
+        let id = SessionId::from_native(caller);
+        let start = now_us() - 3_600_000_000;
+        seed_owned_session(&store, ws, proj, id, "/w/a", None, start, true).await;
+        let err = default_session_read(&server, parts_with_caller(None, caller))
+            .await
+            .expect_err("the caller is the only completed session");
+        assert!(err.message.contains("no other session"));
+
+        let old = SessionId::new();
+        let outside_window = start - 40 * 86_400_000_000;
+        seed_owned_session(&store, ws, proj, old, "/w/a", None, outside_window, true).await;
+        let page = default_session_read(&server, parts_with_caller(None, caller))
+            .await
+            .unwrap();
+        assert_eq!(page["session"]["session_id"], old.to_string(), "{page}");
     }
 
     /// The default never reaches another operator's session or another
@@ -22187,6 +22653,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -22269,6 +22736,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -22327,6 +22795,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: Some(true),
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -29971,6 +30440,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -32192,6 +32662,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -32234,6 +32705,7 @@ mod tests {
                     project: None,
                     workspace: None,
                     settled_first: None,
+                    include_lease_state: None,
                 }),
                 OptionalParts(test_parts_default()),
             )
@@ -34910,6 +35382,121 @@ mod tests {
                 }),
                 "memory_query({query:?}) must find {expected_path} titled {expected_title:?}: {response}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn rerank_candidate_chars_preserves_client_snippet_and_passes_body_prefix() {
+        use std::sync::Mutex;
+
+        struct CapturingReranker(Mutex<Vec<ai_memory_llm::RerankCandidate>>);
+        #[async_trait::async_trait]
+        impl ai_memory_llm::Reranker for CapturingReranker {
+            fn name(&self) -> &'static str {
+                "capture"
+            }
+            fn model(&self) -> &str {
+                "capture-1"
+            }
+            async fn rerank(
+                &self,
+                _query: &str,
+                candidates: &[ai_memory_llm::RerankCandidate],
+            ) -> ai_memory_llm::LlmResult<Vec<ai_memory_llm::RerankScore>> {
+                *self.0.lock().unwrap() = candidates.to_vec();
+                Ok(candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| ai_memory_llm::RerankScore {
+                        id: c.id.clone(),
+                        relevance: if i == 1 { 0.9 } else { 0.2 },
+                    })
+                    .collect())
+            }
+        }
+
+        let (_tmp, store, _base_server, ws, proj) = setup_server().await;
+        let long_body_a = format!("intro alpha {} DEEP_FACT_A", "word ".repeat(220));
+        let long_body_b = format!("intro beta {} DEEP_FACT_B", "word ".repeat(220));
+        for (path, title, body) in [
+            ("notes/alpha.md", "Alpha", long_body_a),
+            ("notes/beta.md", "Beta", long_body_b),
+        ] {
+            store
+                .writer
+                .upsert_page(NewPage {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: PagePath::new(path).unwrap(),
+                    title: title.into(),
+                    body,
+                    tier: Tier::Semantic,
+                    frontmatter_json: serde_json::json!({}),
+                    pinned: false,
+                    links: Vec::new(),
+                    author_id: None,
+                    expires_at: None,
+                    entities: Vec::new(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let reranker = Arc::new(CapturingReranker(Mutex::new(Vec::new())));
+        let stage = ai_memory_llm::RerankStage::new(reranker.clone())
+            .with_candidate_chars(Some(1_500))
+            .with_candidate_window(true);
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+            .with_rerank_stage(stage);
+
+        let call_res = server
+            .memory_query(
+                Parameters(QueryArgs {
+                    kind: None,
+                    tier: None,
+                    path_prefix: None,
+                    tag: None,
+                    query: "intro".into(),
+                    limit: Some(2),
+                    project: None,
+                    workspace: None,
+                    scopes: Vec::new(),
+                    global: None,
+                    include_expired: None,
+                    include_superseded: None,
+                    pin_first: None,
+                    explain: None,
+                    as_of: None,
+                    answer: None,
+                    min_relevance: None,
+                    reasoning: None,
+                }),
+                test_optional_parts(),
+            )
+            .await
+            .unwrap();
+        let res: serde_json::Value =
+            serde_json::from_str(call_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let captured = reranker.0.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured
+                .iter()
+                .all(|c| c.snippet.contains("DEEP_FACT_A") || c.snippet.contains("DEEP_FACT_B")),
+            "reranker must receive page body prefix"
+        );
+        assert!(
+            captured.iter().all(|c| c.snippet.contains("\n\n")),
+            "window mode must prepend FTS snippet + blank line"
+        );
+        let hits = res["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            let client_snip = hit["snippet"].as_str().unwrap();
+            assert!(!client_snip.contains("DEEP_FACT_A"));
+            assert!(!client_snip.contains("DEEP_FACT_B"));
         }
     }
 }

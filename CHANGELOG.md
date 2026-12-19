@@ -20,6 +20,47 @@ version in [`docs/changelog/`](docs/changelog/):
   It is a manual install: `install.sh` and `ai-memory upgrade` do not select
   it. (#3009)
 
+- Added `rerank_candidate_chars` (`AI_MEMORY_RERANK_CANDIDATE_CHARS`, `1` to
+  `8000`) and `rerank_candidate_window` (`AI_MEMORY_RERANK_CANDIDATE_WINDOW`).
+  With them the `llm` and `rerank-api` rerankers judge up to that many
+  characters of each candidate's page body, optionally preceded by the FTS
+  snippet, instead of only the 600-byte snippet, so a fact far into a long page
+  can still promote it. Both are off by default; the hits returned to clients
+  keep their usual snippets, and other rerankers ignore the settings. (#3001,
+  #3002)
+
+- Added the `[messaging] inbox_capacity` server setting: how many pending or
+  held messages one project inbox may hold, 256 by default and at most 4096.
+  Lowering it keeps existing mail and only refuses new sends until the inbox
+  drains. `memory_briefing` now returns `inbox_capacity` (`used`, `limit`, and
+  a `warning` of `near_full` from 80%, `almost_full` from 95%, or `full`), and
+  a refused send names the count and the capacity (#3011).
+
+- Added `receipt_for` to `memory_message_list`: a session whose
+  `memory_message_pop` response was lost passes the exact message id and gets
+  `claimed_by_caller` with `claimed_at` only if that session, as the same
+  operator, claimed it (or popped that broadcast), and `unknown` for every
+  other case. The lookup is read-only, needs read access to the inbox, refuses
+  a guessed scope like a pop, and never returns the body. The TS SDK adds
+  `messages.receipt` (#3012).
+
+- Added opt-in `include_lease_state` to `memory_briefing`: the response gains
+  the server time `observed_at`, and each `recent_sessions` entry gains a
+  `lease_state` (`current`, `expired`, `finished` or `unknown`) for the one
+  managed run the session was linked to during that run, so a quiet session
+  holding a valid lease reads differently from one whose run lapsed or
+  finished. The read is owner-filtered and scoped to the briefed project,
+  never picks between runs by timestamp, and leaves the default response
+  unchanged. The TypeScript SDK exposes it as `includeLeaseState`,
+  `observedAt` and `leaseState` (#3013).
+- Added read-only `/api/v1` JSON routes for dashboard data that only the
+  HTML pages showed: project and session token usage with the `calls_*`
+  filters (`.../usage`, `.../sessions/{id}/usage`), a session's recorded
+  retrievals (`.../sessions/{id}/retrievals`), search with the recall trace
+  (`/api/v1/search/explain`), the root-only managed-workstream overview
+  (`/api/v1/workstreams`) and pending inbox counts for every readable project
+  (`/api/v1/inbox/pending-counts`). Each route keeps its web page's project,
+  owner and root gates; the TypeScript SDK wraps them. (#3022)
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;
   `install-hooks` (`$JUNIE_HOME/config.json`, 7 nested matcher-free lifecycle
@@ -377,10 +418,52 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed registration of the Hermes memory provider and restored prompt
+  capture and prefetch on the Hermes worker. Queued prompts keep their
+  original session ID when Hermes switches sessions. (#2183, #3027)
+- Redacted quoted `auth_header` and bare `token` values containing
+  non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
+  quote instead of skipping them or truncating at the symbol and leaving the
+  tail in clear. Brackets and braces remain excluded so template placeholders
+  (`${VAR}`, `{{VAR}}`) and lone Tier-2 redaction markers keep their form.
+  (#3015)
+- Stopped the `/web` health page from counting vectors on superseded page
+  versions as stale. Vector search reads only latest pages, but the
+  `stale_vectors` check summed every row in `page_embeddings`, so after a
+  model switch it kept warning about old versions' vectors. The
+  `ai-memory embed --force` it suggested drops those only in the workspace
+  it runs on (or one project with `--project`), so vectors elsewhere kept
+  the warning up for good. Each stored triple in the status report now
+  carries `latest_count`, its rows on latest pages, and the check counts
+  only those. (#3019)
+- Returned the documented JSON error object for invalid query parameters
+  and rejected JSON bodies on `/api/v1` routes. Clients can now read
+  `error` even when request parsing fails before the handler runs, and the
+  bundled documentation routes (`/api/v1/docs`) return it for an over-long
+  search, an unknown guide or release, and a failed feature lookup instead of
+  an empty body. HTTP status codes stay the same. (#3023)
+- Stopped the session-page title collision guard from running the full
+  project briefing on every zero-LLM session write and `memory_write_page`
+  call. The guard now reads every latest page title directly, so a failed
+  briefing no longer leaves it with no titles to check. (#3004)
+- Stored a captured Stop reply up to `assistant_excerpt_max_bytes` instead of
+  cutting it to the 2,000-byte tool excerpt cap. The stored body keeps the
+  reply's beginning and ending, scrubbed through the same bounded windows as
+  a long prompt; Stop events without an accepted excerpt keep the old cap.
+  (#2998)
+- Logged reranker concurrency saturation (`RERANK_MAX_IN_FLIGHT`) at `WARN`
+  instead of `DEBUG`, so operators can see searches falling back to the
+  pre-rerank order under load. The warning is written at most once a minute
+  and reports how many saturations it skipped in a `suppressed` field. (#3003)
+
 - Filtered out expired messages before paginating pending mail in the web
   inbox and outbox. A page of expired mail could hide a live message even
   when the notification count showed one waiting. Full history keeps expired
   messages until the next forget sweep. (#2857)
+
+- Stopped stale inbox tabs from starting an edit after a message expired.
+  The web history marks the message as expired and the next forget sweep can
+  still remove it. Edits already in progress remain available. (#2857, #3024)
 
 - Preserved the later cooldown deadline when overlapping embedding requests
   fail on the same API key, so a shorter retry hint does not send traffic
@@ -416,6 +499,9 @@ version in [`docs/changelog/`](docs/changelog/):
   by ID or clearing the outbox used to count expired messages as cancelled
   and move them into history instead. (#2857)
 
+- Fixed broadcast receipt lookups returning a claim time after cancellation
+  or expiry. They now return `unknown` even before the next purge. (#3012, #3028)
+
 - A periodic re-import of an external conversation no longer re-duplicates the
   transcript once its ingest keys age past the 30-day ordinary-key TTL. The
   importer now asks the server to retain each event's ingest key for the
@@ -423,6 +509,14 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Created the hook clients' state, spool, briefed-marker and session-id
+  directories owner-only whatever the caller's umask. The POSIX shell
+  bundle ran a plain `mkdir -p` for them and the native `ai-memory hook`
+  client created its marker and session-id directories the same way, so a
+  permissive umask could leave the data directory and those state files
+  readable by other local accounts. The spool and the PowerShell bundle
+  already made theirs private. An existing directory keeps the operator's
+  mode. (#3030)
 - Made the relay and importer scrub the same credential shapes as the
   server before writing their local spool, queue and preview files. The
   shared client scrub missed Stripe, Google, Meta, Telegram, GoHighLevel and
@@ -432,12 +526,37 @@ version in [`docs/changelog/`](docs/changelog/):
   Those stayed on disk in clear until the server scrubbed them on delivery.
   A test now fails when a server rule has no shared vector for the client to
   pass. (#2963, #2964)
+- Refused renaming the reserved `_global` preferences scope away or renaming
+  another project onto `_global` in `rename-project` /
+  `POST /admin/rename-project` (`422`), matching the existing `_profile` /
+  `_profile.<user id>` guard and preventing global preference stranding or
+  exposing a `restricted` project through the read-open `default/_global` rule.
+  (#3017)
 - Extended `ai-memory-wikisync sync`'s refusal of lossy imports to a
   non-string `type` or `title`. A server page with `type: [Decision, ADR]` or
   `title: 2026` still exported, but an import after a body-only edit replaced
   the value with the path family's default type or the derived title. Sync
   now names the key and refuses the write, as it does for non-string `tags`
   since #2893. (#2970)
+- Stopped the Windows git CLI fallback from running a program named by the
+  wiki repository's own config. libgit2 never runs one, but a `.git/config`
+  in the wiki that set a hooks path, `core.fsmonitor`, commit or log
+  signing with `gpg.program`, or a filter driver made the fallback run that
+  program as the server user. Every fallback command now overrides the
+  hooks, monitor and signing settings, so an operator who set them keeps
+  their checkpoint history and nothing runs; a repository config that
+  defines a filter driver is refused. The fallback read path also stopped
+  passing a caller revision to `git show` where it could be parsed as an
+  option. (#3031)
+- Kept a profile statement that pins the workspace or project to one value
+  out of the global profile. `Always pass workspace: "sandbox" and
+  project: "lesson-lab"` seen in two projects became a default for every
+  project, though it names one destination. Such a statement now needs an
+  explicit cross-project scope ("in all my projects"); a rule about the
+  current project or repository, a placeholder value such as
+  `project: "<current repo name>"` and a rule against hardcoding a value
+  still converge. Entries an earlier version
+  wrote stay until `ai-memory profile forget <path>`. (#3010, #3021)
 - Stopped `ai-memory-importer omc-wiki` from overwriting existing pages
   without `--overwrite` on a server started without `--enable-api`. The route
   checks for existing projects and pages through `/api/v1`, which answers a
@@ -446,6 +565,12 @@ version in [`docs/changelog/`](docs/changelog/):
   replaced every page; without it, it refused an existing project. Only the
   API's own JSON `404` now means "absent"; a bare `404` stops the import with
   a hint to start the server with `--enable-api`. (#2972)
+- Stopped a zero-LLM session page titled from a Markdown heading prompt
+  (`# AUDITORIA SEMANAL — …` from a scheduled job) from keeping the `# ` in
+  its title and rendering a doubled `# # …` H1. Both session synthesis paths
+  now drop a leading ATX heading marker, and an optional closing run of `#`,
+  before using a prompt line as the title. `#hashtag` and other non-heading
+  lines are unchanged. (#3005)
 - Refused a Windows device name (`aux.md`, `con.md`, `nul.md`, `com1.md`, …)
   while `ai-memory-importer` plans a destination path. The server refuses such
   a page path, but planning accepted it, so a dry run reported success and a
@@ -458,6 +583,14 @@ version in [`docs/changelog/`](docs/changelog/):
   imported as caption text. The importer README also no longer mentions a
   `--max-file-bytes` flag that does not exist; the document source cap is a
   fixed 32 MiB. (#2982)
+- Kept page attribution out of an admission webhook's hands. The chain ran
+  after `last_modified_by` was stamped, so a webhook could rewrite or drop
+  the block and move the write onto another operator, and a non-object
+  `frontmatter` mutation replaced the whole page's metadata. Attribution is
+  now re-stamped from the authenticated actor after the chain on single,
+  batch and auto-improve approval writes, and a non-object mutation keeps
+  the pre-chain object; the webhook's other frontmatter additions still
+  land. The payload sent to webhooks is unchanged. (#3032)
 - Matched regional language tags to their catalog. Only `en`, `en-US`,
   `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
   `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
@@ -471,6 +604,17 @@ version in [`docs/changelog/`](docs/changelog/):
   message and a sender you cannot read. The project page now names an
   untitled message the way `/inbox` does instead of showing `(no subject)`.
   (#2980)
+- Restricted the shared LLM credential file to the current account on
+  Windows. `<data_dir>/auth.json` holds OAuth access and refresh tokens, and
+  the atomic write set `0600` only on Unix, so on Windows the file inherited
+  whatever the data dir's ancestors grant (a sandbox group on
+  `%LOCALAPPDATA%`, say). It now opens with share mode 0 and an owner-only
+  access list before any bytes land, the same shape the hook token files
+  use. (#3033)
+- Fixed `memory_read_session_observations` without a `session_id` picking
+  another checkout's work before the caller's first prompt. The default
+  now uses the caller's recorded working directory from session start and
+  skips the caller even when falling back to completed sessions. (#1512, #3029)
 - Opened a session from the management console at its first observation. The
   session list's "Inspect" link carried the list's own `offset`, so on the
   second page of sessions (offset 20) the session screen skipped its first 20
@@ -645,6 +789,10 @@ version in [`docs/changelog/`](docs/changelog/):
   branches. Both now skip a blank title: the database fallback uses the
   indexed title, then the H1, then the path stem, and the admin route uses the
   H1, then the path stem. (#2889, #2891)
+- Reset the wiki watcher's missing-page count when a project leaves a
+  workspace. With `reconcile_tombstones_deleted_pages` enabled, moving a
+  project back could hide a page from search after a single missing pass,
+  even if the watcher had seen it in the other workspace. (#929, #2988)
 - Kept online backups on one SQLite snapshot so concurrent writes no longer
   restart the database copy. Repeated restarts could keep hook events
   waiting for the ledger lock until the store went quiet. A backup whose
@@ -664,6 +812,9 @@ version in [`docs/changelog/`](docs/changelog/):
   repeatedly log `Too many open files`. Re-running `ai-memory setup` updates
   and restarts an installed agent; a hand-rendered plist needs re-rendering
   and a reload (`docs/macos.md`). (#2936)
+- Fixed the inbox notice stopping at 100 messages held for editing. It now
+  counts all held messages for the selected project, including those beyond
+  the first two pages. (#3025)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
@@ -770,6 +921,10 @@ version in [`docs/changelog/`](docs/changelog/):
   and so is a title that no page or several pages carry. Other pages written in
   the same batch or proposed in the same review count, so links between them
   resolve too. (#2869)
+- Fixed the project and session usage search missing a response when a
+  pasted model name contained a non-ASCII uppercase letter, such as
+  `Écho-GPT`. ASCII letters still match regardless of case, and an uppercase
+  query such as `ÉCHO` still finds a model stored as `écho`. (#3026)
 - Fixed token usage filters rejecting multibyte model and tool names
   on the project and session dashboards. Clicking a captured tool name
   longer than 128 bytes could return HTTP 400. (#2946)

@@ -696,6 +696,87 @@ async fn a_full_inbox_rejects_further_sends() {
         .expect("a send succeeds once the inbox drops below the cap");
 }
 
+/// `[messaging] inbox_capacity` (#3011) replaces the 256 default for every
+/// inbox the writer serves. A capacity set above the ceiling is clamped, a
+/// lowered one refuses new mail without removing any, and the reader's usage
+/// count is the one the send checks (held mail included).
+#[tokio::test]
+async fn a_configured_inbox_capacity_bounds_sends_and_lowering_it_keeps_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    store.writer.set_inbox_capacity(u64::MAX);
+    assert_eq!(
+        store.writer.inbox_capacity(),
+        ai_memory_core::INBOX_CAPACITY_CEILING,
+        "an operator can raise the bound, never remove it"
+    );
+    store.writer.set_inbox_capacity(4);
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+    let c = project(&store, "default", "project-c").await;
+
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        ids.push(
+            store
+                .writer
+                .insert_message(message(a, b, &format!("msg {i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    let err = store
+        .writer
+        .insert_message(message(a, b, "one too many"))
+        .await
+        .expect_err("the fifth send exceeds a capacity of four");
+    assert!(
+        err.to_string().contains("capacity 4"),
+        "the refusal names the configured capacity: {err}"
+    );
+    store
+        .writer
+        .begin_message_edit(b.0, b.1, ids[0])
+        .await
+        .unwrap()
+        .expect("held");
+    assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 4);
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        3
+    );
+    // Control: the bound is per recipient, so another inbox still receives.
+    store
+        .writer
+        .insert_message(message(a, c, "other inbox"))
+        .await
+        .expect("a full inbox does not block other recipients");
+
+    // Lowering the capacity below what the inbox holds keeps every message
+    // and refuses new ones until the inbox drains under the new bound.
+    store.writer.set_inbox_capacity(2);
+    store
+        .writer
+        .insert_message(message(a, b, "over the lowered bound"))
+        .await
+        .expect_err("an inbox over a lowered capacity refuses new mail");
+    assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 4);
+    for _ in 0..3 {
+        store
+            .writer
+            .pop_message(claim(b), None)
+            .await
+            .unwrap()
+            .expect("existing mail stays claimable");
+    }
+    assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 1);
+    store
+        .writer
+        .insert_message(message(a, b, "room again"))
+        .await
+        .expect("below the lowered capacity a send succeeds");
+}
+
 #[tokio::test]
 async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
     let tmp = tempfile::tempdir().unwrap();
@@ -748,6 +829,54 @@ async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
         .insert_message(message(a, b, "now there is room"))
         .await
         .expect("a pop still frees a slot");
+}
+
+/// The held total behind the web inbox notice counts only the recipient's own
+/// held mail: never its pending mail, and never mail it sent that the other
+/// project holds (#3025).
+#[tokio::test]
+async fn editing_message_count_counts_only_the_recipients_held_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "other", "project-b").await;
+
+    let mut to_b = Vec::new();
+    for i in 0..3 {
+        to_b.push(
+            store
+                .writer
+                .insert_message(message(a, b, &format!("to b {i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    let to_a = store
+        .writer
+        .insert_message(message(b, a, "to a"))
+        .await
+        .unwrap();
+    for (recipient, id) in [(b, to_b[0]), (b, to_b[1]), (a, to_a)] {
+        store
+            .writer
+            .begin_message_edit(recipient.0, recipient.1, id)
+            .await
+            .unwrap()
+            .expect("a pending message can be held");
+    }
+
+    assert_eq!(
+        store.reader.editing_message_count(b.0, b.1).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        store.reader.editing_message_count(a.0, a.1).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        1
+    );
 }
 
 /// Repeating hold, send, release cannot grow a full inbox past its cap, and
@@ -1771,6 +1900,44 @@ async fn cancel_skips_expired_mail_before_the_forget_sweep() {
     }
 }
 
+/// An edit begun after expiry would move the message out of reach of
+/// the forget sweep. A hold taken before expiry still belongs to its editor.
+#[tokio::test]
+async fn expired_mail_cannot_be_taken_for_editing_before_the_forget_sweep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let send = |body| {
+        let mut m = message(a, b, body);
+        m.expires_at = in_an_hour();
+        store.writer.insert_message(m)
+    };
+    let stale = send("stale").await.unwrap();
+    let held = send("already held").await.unwrap();
+    let edit = |id| store.writer.begin_message_edit(b.0, b.1, id);
+    assert!(edit(held).await.unwrap().is_some());
+    expire_now(&store, stale);
+    expire_now(&store, held);
+
+    assert!(edit(stale).await.unwrap().is_none());
+    for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+        let removed = store
+            .writer
+            .purge_expired_messages(b.0, b.1, now_us(), mode)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+    }
+    assert!(
+        store
+            .writer
+            .finish_message_edit(b.0, b.1, held, None)
+            .await
+            .unwrap()
+    );
+}
+
 /// The forget sweep's message pass deletes only this inbox's expired pending
 /// mail (#2857): a preview counts without deleting, a claimed message past
 /// its expiry is history and stays, and another project's expired mail is
@@ -2258,6 +2425,14 @@ async fn cancel_and_expiry_end_a_broadcast_for_everyone_and_purges_drop_receipts
             .await
             .unwrap()
             .unwrap();
+        assert!(
+            store
+                .reader
+                .message_claim_receipt(early.clone(), id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
     store
         .writer
@@ -2265,6 +2440,19 @@ async fn cancel_and_expiry_end_a_broadcast_for_everyone_and_purges_drop_receipts
         .await
         .unwrap();
     expire_now(&store, expiring);
+
+    // The receipts still exist until purge, but neither broadcast is live.
+    for id in [cancelled, expiring] {
+        assert_eq!(receipts(&store, id), 1);
+        assert_eq!(
+            store
+                .reader
+                .message_claim_receipt(early.clone(), id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
 
     assert!(
         store
@@ -2506,4 +2694,105 @@ async fn an_expired_held_message_frees_its_inbox_slot() {
         .await
         .expect_err("the freed slot is taken again");
     assert!(err.to_string().contains("full"), "{err}");
+}
+
+/// A session that lost a pop's response can check whether it won the claim
+/// (#3012). Sessions A and B race for M; only A's receipt reads as a claim,
+/// and every other case (the loser, a claim-once message still pending, a
+/// lookup from another project, another operator borrowing A's session, a
+/// claim with no session, a purged message) reads the same `None`. Lookups
+/// never claim anything: N stays pending throughout.
+#[tokio::test]
+async fn only_the_claiming_session_and_operator_read_a_claim_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+    let session_a = session(&store, b, AgentKind::Codex).await;
+    let session_b = session(&store, b, AgentKind::Codex).await;
+    let m = store
+        .writer
+        .insert_message(message(a, b, "M"))
+        .await
+        .unwrap();
+    let n = store
+        .writer
+        .insert_message(message(a, b, "N"))
+        .await
+        .unwrap();
+    let alice = |session| MessageClaim {
+        claiming_user: Some("user:alice".into()),
+        ..as_session(b, AgentKind::Codex, session)
+    };
+    let (won, lost) = tokio::join!(
+        store.writer.pop_message(alice(session_a), Some(m)),
+        store.writer.pop_message(alice(session_b), Some(m)),
+    );
+    let (won, lost) = (won.unwrap(), lost.unwrap());
+    assert!(won.is_some() && lost.is_none(), "A pops first in the queue");
+    let claimed_at = won.unwrap().claimed_at.expect("claimed");
+
+    let receipt = |c: MessageClaim, id| {
+        let reader = store.reader.clone();
+        async move { reader.message_claim_receipt(c, id).await.unwrap() }
+    };
+    for _ in 0..3 {
+        assert_eq!(receipt(alice(session_a), m).await, Some(claimed_at));
+    }
+    // Same operator, the losing session: no receipt.
+    assert_eq!(receipt(alice(session_b), m).await, None);
+    // Pending mail has no receipt, and looking it up never claims it.
+    assert_eq!(receipt(alice(session_a), n).await, None);
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        1
+    );
+    // Another operator naming A's session (visible to it: A records no
+    // operator) does not inherit A's claim.
+    let bob = MessageClaim {
+        claiming_user: Some("user:bob".into()),
+        ..as_session(b, AgentKind::Codex, session_a)
+    };
+    assert_eq!(receipt(bob, m).await, None);
+    // A claim without a session proves nothing.
+    let sessionless = MessageClaim {
+        claiming_user: Some("user:alice".into()),
+        ..claim(b)
+    };
+    assert_eq!(receipt(sessionless, m).await, None);
+    // The id looked up in another inbox is foreign mail.
+    let elsewhere = MessageClaim {
+        workspace_id: a.0,
+        project_id: a.1,
+        ..alice(session_a)
+    };
+    assert_eq!(receipt(elsewhere, m).await, None);
+
+    // Broadcast mail: the receipt is the claiming session's own.
+    let all = store
+        .writer
+        .insert_message(broadcast(a, b, "everyone"))
+        .await
+        .unwrap();
+    store
+        .writer
+        .pop_message(alice(session_a), Some(all))
+        .await
+        .unwrap()
+        .expect("A claims the broadcast once");
+    assert!(receipt(alice(session_a), all).await.is_some());
+    assert_eq!(receipt(alice(session_b), all).await, None);
+
+    // Once purged, the claim is unknown.
+    let cutoff = jiff::Timestamp::now().as_microsecond() + 1;
+    store
+        .writer
+        .purge_finished_messages(MessagePurgeScope::All, cutoff, PurgeMode::Commit)
+        .await
+        .unwrap();
+    assert_eq!(receipt(alice(session_a), m).await, None);
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        2
+    );
 }

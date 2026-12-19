@@ -33,7 +33,9 @@ what the project is and is not designed to defend against.
   SQLite, managed-workstream segment, and downloaded backup files are owner
   read/write only (`0600`), independent of umask. Existing installations are
   not chmodded automatically. Windows uses its filesystem ACLs rather than
-  POSIX mode bits.
+  POSIX mode bits; the shared LLM credential file (`<data_dir>/auth.json`,
+  which holds OAuth access and refresh tokens) is restricted to the current
+  account there the same way the hook token files are.
 
   The hook spool (`<data_dir>/hook-spool/`) holds each captured lifecycle
   event until the server accepts it. Each file carries the event body as the

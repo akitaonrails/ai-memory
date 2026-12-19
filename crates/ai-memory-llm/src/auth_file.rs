@@ -152,18 +152,47 @@ fn write_auth_file(path: &Path, value: &serde_json::Value) -> LlmResult<()> {
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value)?;
     {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| LlmError::Auth(format!("chmod auth tmp {}: {e}", tmp.display())))?;
-        }
+        #[cfg(windows)]
+        let mut file = {
+            // Windows has no mode bits, so the temp file inherits its
+            // parent's access list; a read grant above the data dir would
+            // reach the token. Share mode 0 keeps every other opener out
+            // while this handle is held (changing the access list is not a
+            // shared-access request, so `icacls` still gets through), and
+            // the old contents are only truncated once the narrowing
+            // succeeded. Mirrors `config.rs` `write_secret_bytes`.
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&tmp)
+                .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
+            crate::owner_only::restrict_to_owner(&tmp)
+                .map_err(|e| LlmError::Auth(format!("restrict auth tmp {}: {e}", tmp.display())))?;
+            file.set_len(0)
+                .map_err(|e| LlmError::Auth(format!("truncate auth tmp {}: {e}", tmp.display())))?;
+            file
+        };
+        #[cfg(not(windows))]
+        let mut file = {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        LlmError::Auth(format!("chmod auth tmp {}: {e}", tmp.display()))
+                    })?;
+            }
+            file
+        };
         file.write_all(&bytes)
             .map_err(|e| LlmError::Auth(format!("write auth tmp {}: {e}", tmp.display())))?;
         file.sync_all()
@@ -377,6 +406,98 @@ mod tests {
         assert!(path.exists());
         save_entry::<TestEntry>(&path, "test", None).unwrap();
         assert!(!path.exists(), "last-entry removal deletes the auth file");
+    }
+
+    /// The real data dir path is canonical, so on Windows it carries the
+    /// verbatim prefix; the restricted write must still succeed there.
+    #[cfg(windows)]
+    #[test]
+    fn saved_file_is_restricted_through_a_canonical_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        assert!(data.to_string_lossy().starts_with(r"\\?\"), "{data:?}");
+        let path = data.join("auth.json");
+        save_entry(&path, "test", Some(sample_entry())).unwrap();
+        assert!(path.exists());
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    /// A credential file beside a data dir another local account can read must
+    /// not carry that grant itself, and no staging file may outlive the write.
+    #[cfg(windows)]
+    #[test]
+    fn saved_file_drops_a_read_grant_inherited_from_above() {
+        use std::path::Path;
+
+        use crate::owner_only::{current_account_sid, windows_system32_tool};
+
+        fn allowed_sids(path: &Path) -> Vec<String> {
+            let scratch = tempfile::tempdir().unwrap();
+            let saved = scratch.path().join("acl.txt");
+            let output = std::process::Command::new(windows_system32_tool("icacls.exe"))
+                .arg(path)
+                .arg("/save")
+                .arg(&saved)
+                .arg("/q")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "icacls /save failed: {output:?}");
+            let raw = std::fs::read(&saved).unwrap();
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            let sddl = text.lines().nth(1).unwrap_or_default().to_owned();
+            let dacl = sddl.split("D:").nth(1).unwrap_or_default();
+            let dacl = dacl.split("S:").next().unwrap_or_default();
+            dacl.split('(')
+                .skip(1)
+                .filter_map(|ace| {
+                    let fields: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
+                    (fields.first() == Some(&"A")).then(|| fields.last().unwrap().to_string())
+                })
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let grant = std::process::Command::new(windows_system32_tool("icacls.exe"))
+            .arg(&data)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R", "/q"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "{grant:?}");
+        let control = data.join("control.txt");
+        std::fs::write(&control, "not a secret").unwrap();
+        assert!(
+            allowed_sids(&control)
+                .iter()
+                .any(|sid| sid == "BU" || sid == "S-1-5-32-545"),
+            "the test grant must reach a plain file in the data dir"
+        );
+
+        let path = data.join("auth.json");
+        save_entry(&path, "test", Some(sample_entry())).unwrap();
+
+        // `icacls /save` SDDL abbreviates the built-in local Administrator
+        // (`S-1-5-21-...-500`, which GitHub Actions Windows runners use) as `LA`.
+        let owner = current_account_sid().unwrap();
+        let owner = if owner.starts_with("S-1-5-21-") && owner.ends_with("-500") {
+            "LA".to_owned()
+        } else {
+            owner
+        };
+        let sids = allowed_sids(&path);
+        assert!(
+            !sids.is_empty() && sids.iter().all(|sid| *sid == owner),
+            "the auth file must be readable by the owner alone, got {sids:?}"
+        );
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "no staging file may outlive the write"
+        );
     }
 
     #[cfg(unix)]

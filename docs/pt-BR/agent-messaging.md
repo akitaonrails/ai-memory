@@ -32,8 +32,11 @@ caixa de saída).
 - **Falha fechada em caso de destinatário desconhecido.** O projeto de destino já deve
   existir (um agente deve ter sido executado lá pelo menos uma vez). Um erro de digitação é rejeitado, não
   transformado em uma caixa de entrada morta que ninguém lê.
-- **Delimitada.** Cada caixa de entrada de destinatário comporta no máximo 256 mensagens pendentes,
-  contando as retidas para edição; uma caixa de entrada cheia rejeita novos envios.
+- **Delimitada.** Cada caixa de entrada de destinatário comporta no máximo 256 mensagens pendentes
+  por padrão, contando as retidas para edição; uma caixa de entrada cheia rejeita novos envios.
+  O operador do servidor muda esse limite com `[messaging] inbox_capacity` no `config.toml`
+  (de 1 a 4096); diminuí-lo nunca remove mensagens, e `memory_briefing` informa o uso em
+  `inbox_capacity`, com aviso a partir de 80%.
 - **Proveniência epistêmica.** Um remetente pode classificar uma alegação como `measured`,
   `reported`, `inferred` ou `unknown` (o padrão de compatibilidade). Uma alegação
   medida é recusada a menos que inclua `evidence` comprobatória não vazia; ambos
@@ -56,7 +59,7 @@ de 12 ferramentas):
 | Ferramenta | Papel |
 |---|---|
 | `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez. O mesmo projeto é um destinatário válido. |
-| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
+| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. `receipt_for` confere se esta sessão reivindicou uma mensagem depois de perder a resposta do pop. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
 | `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
@@ -132,6 +135,33 @@ o pop recusa. O filtro vale só para a caixa de entrada. A resposta traz
 `claimable_only: true` quando o filtro rodou; a CLI recusa uma resposta sem
 isso, que é o que um servidor antigo, que ignora o parâmetro, devolve.
 
+### Conferindo o próprio claim depois de perder a resposta
+
+Um pop pode ser confirmado no servidor e perder a resposta no caminho de
+volta, por timeout ou conexão caída. A mensagem sai da fila e um segundo pop
+pelo id não retorna nada, então a sessão não sabe se ganhou o claim ou perdeu
+a corrida para outra sessão. Fazer outro pop sem o id reivindicaria outra
+mensagem.
+
+Pergunte com o id exato que você retirou: `memory_message_list` com
+`workspace`, `project` e `receipt_for: "<message-id>"` (no SDK TS,
+`messages.receipt`). A resposta é `{"receipt": {"result": "claimed_by_caller",
+"claimed_at": ...}}` quando a sua sessão, com o mesmo operador, reivindicou a
+mensagem (numa transmissão, quando a sua sessão já a retirou), ou
+`{"receipt": {"result": "unknown"}}` em qualquer outro caso: outra sessão a
+reivindicou, ela continua pendente, foi cancelada, expirou ou foi apagada, o
+id não existe ou pertence a outro projeto. Os casos não se distinguem. A
+consulta é somente leitura: não reivindica nada, nunca devolve o corpo e
+nunca passa para outra mensagem.
+
+O reivindicador é o mesmo do `memory_message_pop`: um cliente que conhece a
+sessão usa a própria sessão do hook; um cliente estático passa `session_id`
+(e `agent`, se preciso) como no pop. Um pop sem sessão não tem recibo. A
+consulta recusa um escopo adivinhado, como o pop, e exige acesso de leitura
+ao projeto. Dentro de um mesmo operador, um cliente estático pode nomear
+qualquer sessão desse operador no projeto, o mesmo alcance que já tem no pop;
+outro operador não lê o seu recibo nem nomeando a sua sessão.
+
 ### Mensagens que expiram
 
 Muitas mensagens são avisos de status que ficam velhos em poucas horas ("a
@@ -152,7 +182,7 @@ A partir desse instante a mensagem:
   `message_expired` (HTTP 409 em `/messages/pop`). Esse motivo só é dado a
   quem poderia reivindicar a mensagem, então não revela nada sobre mensagens
   endereçadas a outro harness ou sessão;
-- deixa de contar no limite de 256 mensagens da caixa de entrada;
+- deixa de contar no limite da caixa de entrada;
 - é apagada pela próxima varredura de esquecimento do projeto destinatário,
   cujo relatório a conta em `expired_messages`. Um dry run conta sem apagar.
   Mensagens reivindicadas e canceladas ficam para o `message purge`, qualquer
@@ -221,6 +251,42 @@ Para pop e cancel, omita `message_id` para usar esse padrão. Um id explicitamen
 ou contendo apenas espaços em branco é recusado sem reivindicar nem cancelar nenhuma
 mensagem. Um UUID válido pode ter espaços ao redor. Os endpoints HTTP/admin aplicam a
 mesma regra, e a CLI recusa um `--id` vazio antes de enviar a requisição.
+
+### Capacidade da caixa de entrada
+
+Cada caixa de entrada de projeto guarda no máximo 256 mensagens, a menos que o
+operador do servidor mude isso no `config.toml`:
+
+```toml
+[messaging]
+inbox_capacity = 1024
+```
+
+O valor precisa estar entre 1 e 4096; com qualquer outro, o servidor se recusa
+a iniciar. Ele vale para todas as caixas de entrada de projeto do servidor. A
+contagem é a mesma usada para conferir um envio: mensagens pendentes, mais as
+mensagens retidas para edição no `/web`, seja qual for o destinatário. Mensagem
+expirada não conta, nem mensagem reivindicada ou cancelada, que fica no
+histórico até o `message purge` removê-la. A conferência da capacidade e a
+inserção rodam na mesma transação do escritor, então dois envios simultâneos
+não conseguem passar do limite.
+
+Baixar a capacidade nunca remove mensagens. Uma caixa de entrada que já tem
+mais do que a nova capacidade recusa novos envios até que pops, cancelamentos
+ou expirações a tragam para baixo do limite. Um envio recusado não enfileira
+nada e informa a contagem e a capacidade.
+
+O `memory_briefing` informa o uso da caixa de entrada, para que um agente veja
+o problema chegando antes de um envio falhar:
+
+```json
+"inbox_capacity": { "used": 212, "limit": 256, "warning": "near_full" }
+```
+
+`warning` é `null` abaixo de 80%, `near_full` a partir de 80%, `almost_full` a
+partir de 95% e `full` quando um envio seria recusado. `used` conta mensagens
+para todos os harnesses e sessões, e as retidas, então pode ser maior que
+`pending_message_count`.
 
 ### Nomeando o projeto: pop, cancel e send recusam suposições
 
@@ -475,7 +541,8 @@ A sondagem é o loop do próprio chamador, com seu próprio intervalo incrementa
 em `message_send` pode despertar um companion: a notificação transporta o escopo
 do destinatário e o ator, e o companion então lista essa caixa de entrada. É o
 sinal de melhor esforço descrito acima, não uma fila e não um despertar para o
-orquestrador. Cada caixa de entrada ainda comporta no máximo 256 mensagens pendentes.
+orquestrador. Cada caixa de entrada ainda comporta no máximo `[messaging] inbox_capacity`
+mensagens pendentes (256 por padrão).
 
 ## Na interface web
 
@@ -523,7 +590,7 @@ projeto que contém a caixa de correio e ao projeto do qual a mensagem veio, o
 mesmo acesso que o envio exigiu. Mensagens retidas aparecem como Editing. Um banner acima da lista as contabiliza e vincula
 a elas; Continue editing e Discard changes funcionam a partir de qualquer aba. Fechar uma
 aba do editor deixa a mensagem retida fora da fila até que alguém a salve ou
-descarte. Uma mensagem retida continua contando para o limite de 256 mensagens da caixa. O login legado somente GET não pode
+descarte. Uma mensagem retida continua contando para o limite da caixa. O login legado somente GET não pode
 editar.
 
 Colocar uma mensagem na fila não inicia nem desperta um agente, nem o autoriza a seguir

@@ -196,21 +196,15 @@ pub(crate) async fn handler(
     let editing_count = match (&scope, inbox) {
         (Some(scope), true) => match state
             .reader
-            .message_history_filtered(
-                scope.workspace_id,
-                scope.project_id,
-                MessageBox::Inbox,
-                Some(MessageState::Editing),
-                100,
-                0,
-            )
+            .editing_message_count(scope.workspace_id, scope.project_id)
             .await
         {
-            Ok(held) => held.len(),
+            Ok(count) => count,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
         _ => 0,
     };
+    let now = jiff::Timestamp::now();
     let rows = messages
         .into_iter()
         .map(|m| {
@@ -225,6 +219,10 @@ pub(crate) async fn handler(
                 .get(&(m.to_workspace_id.to_string(), m.to_project_id.to_string()))
                 .cloned()
                 .unwrap_or_else(|| i18n.text("web-unreadable-project"));
+            // History retains expired pending mail until the next sweep.
+            // An edit already in progress can still be saved or discarded.
+            let expired =
+                m.state == MessageState::Pending && m.expires_at.is_some_and(|at| at <= now);
             let raw_subject = m.subject.clone().unwrap_or_default();
             MessageRow {
                 id: m.id.to_string(),
@@ -243,8 +241,10 @@ pub(crate) async fn handler(
                 session: m.to_session.map(|s| s.to_string()).unwrap_or_default(),
                 expires: m.expires_at.map(|at| at.to_string()).unwrap_or_default(),
                 broadcast: m.broadcast,
-                state: m.state.as_str().into(),
-                state_label: if i18n.tag() == "en" {
+                state: if expired { "expired" } else { m.state.as_str() }.into(),
+                state_label: if expired {
+                    i18n.text("web-expired")
+                } else if i18n.tag() == "en" {
                     match m.state {
                         MessageState::Pending => "Queued",
                         MessageState::Claimed => "Collected",

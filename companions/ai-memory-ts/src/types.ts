@@ -670,9 +670,21 @@ export interface Briefing {
    * `current` was cut off (a quota limit, a crash) or is still running.
    */
   readonly recentSessions: readonly SessionActivity[];
+  /**
+   * Server time each {@link SessionActivity.leaseState} was read against;
+   * present only when {@link BriefingArgs.includeLeaseState} was set.
+   */
+  readonly observedAt: string | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
+
+/**
+ * Lease state of the one managed run (`ai-memory run`) a session belongs to.
+ * A current lease shows only that the run still holds the workstream, never
+ * progress; an expired one alone is no reason to reassign work.
+ */
+export type ManagedRunLeaseState = "current" | "expired" | "finished" | "unknown";
 
 /** One session's newest captured work, from `memory_briefing` or `memory_handoff_list`. */
 export interface SessionActivity {
@@ -690,6 +702,12 @@ export interface SessionActivity {
   readonly handedOff: boolean;
   /** The caller's own session (`memory_briefing` only, when the client forwards its id). */
   readonly current: boolean;
+  /**
+   * Lease state of the session's managed run at {@link Briefing.observedAt}
+   * (`memory_briefing` with `includeLeaseState` only): `current`, `expired`,
+   * `finished`, or `unknown` when no single run can be named.
+   */
+  readonly leaseState: ManagedRunLeaseState | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -702,6 +720,8 @@ export interface BriefingArgs extends ScopedArgs {
   recentSessionsLimit?: number;
   /** Lead with the project's settled rule and decision pages. */
   settledFirst?: boolean;
+  /** Add each recent session's managed-run `leaseState` and the server's `observedAt`. */
+  includeLeaseState?: boolean;
 }
 
 /** Arguments of {@link AiMemoryClient.explore}. */
@@ -1191,6 +1211,32 @@ export interface ListMessagesResult {
   readonly raw: Raw;
 }
 
+/** Arguments of {@link MessagesNamespace.receipt}. */
+export interface MessageReceiptArgs extends ScopedArgs {
+  /** The exact id of the message you popped. */
+  messageId: string;
+  /** The harness that popped, as on {@link PopMessageArgs.agent}. */
+  agent?: string;
+  /** The session that popped, as on {@link PopMessageArgs.sessionId}. */
+  sessionId?: string;
+}
+
+/** Result of {@link MessagesNamespace.receipt}. */
+export interface MessageReceipt {
+  /** The id that was looked up. */
+  readonly messageId: string;
+  /**
+   * `claimed_by_caller` when this session and operator claimed the message;
+   * `unknown` for every other case (another claimant, still pending,
+   * cancelled, purged, or not in this inbox).
+   */
+  readonly result: "claimed_by_caller" | "unknown";
+  /** When the caller claimed it, for `claimed_by_caller`. */
+  readonly claimedAt: string | undefined;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
 /** Arguments of {@link MessagesNamespace.pop}. */
 export interface PopMessageArgs extends ScopedArgs {
   /** Claim exactly this message. Omit to claim the oldest pending one. */
@@ -1438,4 +1484,166 @@ export interface ApiObservationsArgs extends ScopedArgs {
   query?: string;
   /** Per-body cap (200..16384, default 4000). */
   bodyMaxChars?: number;
+}
+
+/** Filters of {@link ApiNamespace.usage} and {@link ApiNamespace.sessionUsage}. */
+export interface ApiUsageArgs extends ScopedArgs {
+  /** Literal substring of response id, model or harness (`calls_q`). */
+  search?: string;
+  /** `tokens` (largest first, the default) or `recent`. */
+  sort?: "tokens" | "recent";
+  /** Keep only responses that carry a signal. */
+  signalsOnly?: boolean;
+  /** Matching responses to skip; pages hold 50. */
+  offset?: number;
+  /** Exact reported model. */
+  model?: string;
+  /** Exact harness, as its wire name. */
+  agent?: string;
+  /** One session's responses (`calls_session`). */
+  session?: string;
+  /** Inclusive UTC lower bound (RFC 3339). */
+  from?: string;
+  /** Exclusive UTC upper bound (RFC 3339). */
+  until?: string;
+  /** Exact native turn id. */
+  turn?: string;
+  /** Exact tool label. */
+  tool?: string;
+}
+
+/** One measured model response from the usage routes. */
+export interface UsageCall {
+  /** Native response id. */
+  readonly callId: string;
+  /** Session that produced it. */
+  readonly sessionId: string;
+  /** Harness wire name. */
+  readonly agent: string;
+  /** Reported model, or the server's unavailable marker. */
+  readonly model: string;
+  /** Every token it used, cache included. */
+  readonly total: number;
+  /** `above_3x_average`, `large_context`, `long_output`, or `null`. */
+  readonly signal: string | null;
+  /** First capture time. */
+  readonly observedAt: string;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Token usage from {@link ApiNamespace.usage} or {@link ApiNamespace.sessionUsage}. */
+export interface UsageReport {
+  /** Every measured response in scope, before the filters. */
+  readonly callCount: number;
+  /** Responses matching the filters, before paging. */
+  readonly matchingCalls: number;
+  /** Tokens across the matching responses. */
+  readonly matchingTokens: number;
+  /** Fresh input across measured responses. */
+  readonly input: number;
+  /** Output across measured responses. */
+  readonly output: number;
+  /** Cache reads across measured responses. */
+  readonly cacheRead: number;
+  /** Cache writes across measured responses. */
+  readonly cacheWrite: number;
+  /** One page of up to 50 responses. */
+  readonly calls: readonly UsageCall[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Arguments of {@link ApiNamespace.retrievals}. */
+export interface ApiRetrievalsArgs extends ScopedArgs {
+  /** Records to skip, newest first. */
+  offset?: number;
+  /** Records per page (clamped to 1..200, default 25). */
+  limit?: number;
+}
+
+/** One recorded retrieval call. */
+export interface RetrievalRecord {
+  /** Record id. */
+  readonly id: string;
+  /** When it was recorded. */
+  readonly createdAt: string;
+  /** Scrubbed query text. */
+  readonly query: UntrustedText;
+  /** Hits returned. */
+  readonly resultCount: number;
+  /** The server's decoded JSON, hits included. */
+  readonly raw: Raw;
+}
+
+/** A page of {@link ApiNamespace.retrievals}. */
+export interface RetrievalHistory {
+  /** Records for the session in this project. */
+  readonly total: number;
+  /** Newest first. */
+  readonly records: readonly RetrievalRecord[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** {@link ApiNamespace.searchExplain}: hits with their ranking details. */
+export interface ApiSearchExplain {
+  /** Hits; each `raw.explain` holds the per-stream ranks on a scoped search. */
+  readonly hits: readonly ApiSearchHit[];
+  /** Retrieval streams that ran. */
+  readonly streamsActive: readonly string[];
+  /** Per-stream wall time in milliseconds, or `null` for a blank query. */
+  readonly timings: Raw | null;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** One managed workstream in {@link ApiNamespace.workstreams}. */
+export interface WorkstreamOverviewEntry {
+  /** Workstream id. */
+  readonly workstreamId: string;
+  /** Workspace name. */
+  readonly workspace: string;
+  /** Project name. */
+  readonly project: string;
+  /** Workstream name. */
+  readonly name: UntrustedText;
+  /** `active`, `interrupted`, `completed` or `empty`. */
+  readonly status: string;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** A page of {@link ApiNamespace.workstreams}. */
+export interface WorkstreamOverview {
+  /** Page number, from 1. */
+  readonly page: number;
+  /** Whether another page follows. */
+  readonly hasNext: boolean;
+  /** Up to 100 workstreams. */
+  readonly workstreams: readonly WorkstreamOverviewEntry[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Pending mail for one project in {@link ApiNamespace.pendingCounts}. */
+export interface PendingProjectCount {
+  /** Workspace name. */
+  readonly workspace: string;
+  /** Project name. */
+  readonly project: string;
+  /** Pending messages. */
+  readonly pending: number;
+}
+
+/** {@link ApiNamespace.pendingCounts}. */
+export interface PendingCounts {
+  /** Pending messages across every listed project. */
+  readonly pending: number;
+  /** Projects with pending mail. */
+  readonly projectCount: number;
+  /** Every readable project with pending mail, most first. */
+  readonly projects: readonly PendingProjectCount[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
 }

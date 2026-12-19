@@ -154,6 +154,18 @@ log_level = "info"
 # relevant page can be promoted from. Env equivalent: `AI_MEMORY_RERANK_OVERFETCH`.
 # rerank_overfetch = 3
 
+# Characters of each candidate's page body (`1` to `8000`) that the `llm` or
+# `rerank-api` reranker judges instead of the 600-byte FTS snippet. The budget
+# covers the whole candidate text; larger values make each rerank call bigger
+# and slower. Client-visible snippets stay unchanged and other rerankers ignore
+# it. Env equivalent: `AI_MEMORY_RERANK_CANDIDATE_CHARS`.
+# rerank_candidate_chars = 2000
+
+# When `true` alongside `rerank_candidate_chars`, start the candidate text with
+# the FTS snippet, then a blank line, then the page body. Env equivalent:
+# `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
+# rerank_candidate_window = false
+
 # --- LLM provider (consolidation, auto-improve, reranker) -----------------
 # With no global or per-task provider, session pages are written heuristically
 # and search needs no provider. A task profile can enable its own LLM features
@@ -913,6 +925,16 @@ brief_on_project_change = false
 # claim_on_session_start = true
 # deliver_on_session_start = true
 # create_on_session_end = true
+
+# Cross-project inbox limits (docs/agent-messaging.md). inbox_capacity is how
+# many pending or held messages one project inbox may hold before new sends are
+# refused, from 1 to 4096 (default 256). It applies to every project on this
+# server. Lowering it keeps existing mail; an inbox over the new capacity
+# refuses sends until it drains. `memory_briefing` reports `inbox_capacity`
+# with a warning from 80% full. This is the server config, not the
+# `[messaging]` table of a project's `.ai-memory.toml`.
+# [messaging]
+# inbox_capacity = 256
 
 # Session-start unfinished-session recovery. deliver_on_session_start true
 # (the default) renders the bounded recovery snapshot and its backfill marker.

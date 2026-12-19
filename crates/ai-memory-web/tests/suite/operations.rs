@@ -826,12 +826,17 @@ async fn operations_pending_mail_skips_expired_messages_before_pagination() {
         let rows = page.matches(r#"class="mail-row""#).count();
         if suffix == "&state=" {
             assert_eq!(rows, 50, "all history still includes unswept mail");
+            assert_eq!(page.matches(r#"data-state="expired""#).count(), 50);
+            assert!(!page.contains(r#"data-message-action="begin""#));
         } else {
             assert_eq!(
                 rows, 1,
                 "pending rows should match the badge for {suffix:?}"
             );
             assert!(page.contains(&live), "the live message belongs on page one");
+            if suffix.is_empty() {
+                assert!(page.contains(r#"data-message-action="begin""#));
+            }
         }
     }
 }
@@ -1613,6 +1618,56 @@ async fn queue_message(app: &axum::Router) -> String {
     assert_eq!(response.status(), StatusCode::CREATED);
     let created: Value = serde_json::from_str(&text(response).await).unwrap();
     created["message_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn inbox_counts_all_held_messages_beyond_the_history_limit() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    let app = router(store.reader.clone(), wiki);
+    for _ in 0..101 {
+        let id = queue_message(&app).await.parse().unwrap();
+        store
+            .writer
+            .begin_message_edit(ws, project, id)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    queue_message(&app).await;
+
+    for (name, expected) in [("app", true), ("other", false)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/inbox?workspace=team&project={name}&state=pending"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = text(response).await;
+        assert_eq!(page.contains("held for editing"), expected, "{name}");
+        if expected {
+            assert!(page.contains("101 held for editing"));
+        }
+    }
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, project)
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 #[tokio::test]

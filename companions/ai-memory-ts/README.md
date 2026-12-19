@@ -152,6 +152,7 @@ scope. Arguments are the server's wire names in camelCase
 | `recent` | `memory_recent` |
 | `messages.send` | `memory_message_send` |
 | `messages.list` | `memory_message_list` |
+| `messages.receipt` | `memory_message_list` |
 | `messages.pop` | `memory_message_pop` |
 | `messages.cancel` | `memory_message_cancel` |
 | `briefing` | `memory_briefing` |
@@ -170,6 +171,12 @@ scope. Arguments are the server's wire names in camelCase
 | `api.handoffs` | `GET /api/v1/workspaces/{w}/projects/{p}/handoffs` |
 | `api.sessions` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions` |
 | `api.observations` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions/{id}/observations` |
+| `api.searchExplain` | `GET` or `POST /api/v1/search/explain` |
+| `api.usage` | `GET /api/v1/workspaces/{w}/projects/{p}/usage` |
+| `api.sessionUsage` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions/{id}/usage` |
+| `api.retrievals` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions/{id}/retrievals` |
+| `api.workstreams` | `GET /api/v1/workstreams` |
+| `api.pendingCounts` | `GET /api/v1/inbox/pending-counts` |
 | `AdminClient.checkpoints` | `GET /admin/checkpoints` |
 | `AdminClient.restorePage` | `POST /admin/restore-page` |
 | `AdminClient.purgeSession` | `POST /admin/purge-session` |

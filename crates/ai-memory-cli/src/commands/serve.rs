@@ -1468,6 +1468,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     store
         .reader
         .set_fts_stopwords(config.search.fts.stopwords());
+    // Every writer handle is cloned from this one too (#3011).
+    store
+        .writer
+        .set_inbox_capacity(config.messaging.inbox_capacity);
     let store = store;
 
     // One-shot legacy heal (issue #103): NULL out any project repo_path that
@@ -4098,6 +4102,18 @@ fn configure_consolidator(
     {
         tracing::warn!("rerank_llm_format is set but reranker is not `llm`; it is ignored");
     }
+    // Only these two backends read past the 600-byte snippet budget. Every
+    // other one would truncate a body prefix back to 600 bytes, so it would
+    // judge the page's opening instead of the FTS window around the match.
+    let body_candidates = matches!(
+        reranker_backend,
+        Some(RerankerBackend::Llm | RerankerBackend::RerankApi)
+    );
+    if config.rerank_candidate_chars.is_some() && reranker_backend.is_some() && !body_candidates {
+        tracing::warn!(
+            "rerank_candidate_chars is set but the selected reranker is not `llm` or `rerank-api`; it is ignored"
+        );
+    }
     if let Some(backend) = reranker_backend {
         let reranker: Arc<dyn ai_memory_llm::Reranker> = match (backend, rerank_endpoint) {
             (RerankerBackend::Llm, _) => {
@@ -4106,7 +4122,8 @@ fn configure_consolidator(
                 )?;
                 Arc::new(
                     ai_memory_llm::LlmReranker::new(llm.clone())
-                        .with_format(config.rerank_llm_format),
+                        .with_format(config.rerank_llm_format)
+                        .with_candidate_chars(config.rerank_candidate_chars),
                 )
             }
             (RerankerBackend::DecisionsChoice, Some(endpoint)) => {
@@ -4138,7 +4155,8 @@ fn configure_consolidator(
                 )?
                 .with_timeout_secs(config.rerank_timeout_secs)
                 .with_health(provider_health.clone())
-                .with_scheduler(llm_scheduler.clone());
+                .with_scheduler(llm_scheduler.clone())
+                .with_candidate_chars(config.rerank_candidate_chars);
                 provider_health.set_scheduler(llm_scheduler);
                 Arc::new(adapter)
             }
@@ -4233,7 +4251,9 @@ fn configure_consolidator(
         );
         let stage = ai_memory_llm::RerankStage::new(reranker)
             .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs))
-            .with_overfetch(config.rerank_overfetch);
+            .with_overfetch(config.rerank_overfetch)
+            .with_candidate_chars(config.rerank_candidate_chars.filter(|_| body_candidates))
+            .with_candidate_window(config.rerank_candidate_window && body_candidates);
         server = server.with_rerank_stage(stage);
     }
     Ok(ConsolidatorSetup {

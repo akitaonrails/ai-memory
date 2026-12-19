@@ -1627,6 +1627,9 @@ async fn reconcile_core(
     }
 
     if !stats.cancelled {
+        // A project can move away and back with the same page IDs. A miss
+        // before the move must not count toward a tombstone after its return.
+        missing_streaks.retain(|(ws, proj, _), _| visited_valid_scopes.contains(&(*ws, *proj)));
         indexed_fingerprints
             .retain(|(k_ws, k_proj, _), _| visited_valid_scopes.contains(&(*k_ws, *k_proj)));
         if let Some(persisted) = persisted_fingerprints {
@@ -3673,6 +3676,64 @@ mod tests {
                 .unwrap(),
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_delete_forgets_a_miss_when_the_project_moves_away_and_back() {
+        let (tmp, store, wiki, ws, proj) = setup_reconcile_delete().await;
+        let other = store.writer.get_or_create_workspace("other").await.unwrap();
+        let id = write_and_index(&wiki, &tmp, ws, proj, "note.md", "same body").await;
+        // Keep the empty-walk breaker out of both missing passes.
+        write_and_index(&wiki, &tmp, ws, proj, "control.md", "always here").await;
+        let mut streaks = MissingStreaks::new();
+        let mut fingerprints = IndexedFingerprints::new();
+
+        std::fs::remove_file(proj_dir(&tmp, ws, proj).join("note.md")).unwrap();
+        let first = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(first.tombstoned_missing, 0);
+        assert_eq!(streaks.len(), 1);
+
+        // A workspace move preserves the page ID. The intervening pass must
+        // break the old streak even though it sees the page in another scope.
+        wiki.move_project_workspace(proj, ws, other, None)
+            .await
+            .unwrap();
+        std::fs::write(proj_dir(&tmp, other, proj).join("note.md"), "same body").unwrap();
+        let present = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(present.tombstoned_missing, 0);
+        assert_eq!(
+            store
+                .reader
+                .latest_page_id_by_ids(other, proj, "note.md".into())
+                .await
+                .unwrap(),
+            Some(id)
+        );
+
+        wiki.move_project_workspace(proj, other, ws, None)
+            .await
+            .unwrap();
+        std::fs::remove_file(proj_dir(&tmp, ws, proj).join("note.md")).unwrap();
+        let fresh = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(fresh.tombstoned_missing, 0, "first miss after moving back");
+        assert_eq!(
+            store
+                .reader
+                .latest_page_id_by_ids(ws, proj, "note.md".into())
+                .await
+                .unwrap(),
+            Some(id)
+        );
+        let second = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(second.tombstoned_missing, 1);
     }
 
     /// Circuit breaker (design item #4): when most of a scope's candidates

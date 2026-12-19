@@ -443,6 +443,7 @@ pub(crate) enum WriteCmd {
     /// Send a cross-project message into a recipient project's inbox (V64).
     InsertMessage {
         message: NewAgentMessage,
+        capacity: u64,
         reply: oneshot::Sender<StoreResult<MessageId>>,
     },
     /// Pop (claim exactly once) a message from a recipient project's inbox.
@@ -1084,6 +1085,9 @@ pub(crate) enum WriteCmd {
 #[derive(Clone)]
 pub struct WriterHandle {
     inner: Arc<WriterInner>,
+    /// `[messaging] inbox_capacity` (#3011). Set once at startup through
+    /// [`Self::set_inbox_capacity`]; handles cloned afterwards inherit it.
+    inbox_capacity: u64,
 }
 
 struct WriterInner {
@@ -1113,7 +1117,22 @@ impl WriterHandle {
                 #[cfg(test)]
                 before_join: None,
             }),
+            inbox_capacity: crate::ops::MAX_PENDING_INBOX_MESSAGES,
         }
+    }
+
+    /// Set how many pending or held messages one recipient inbox may hold
+    /// (#3011), clamped to `1..=`[`ai_memory_core::INBOX_CAPACITY_CEILING`].
+    /// Only handles cloned from this one afterwards observe the change, so
+    /// call it before handing the writer out.
+    pub fn set_inbox_capacity(&mut self, capacity: u64) {
+        self.inbox_capacity = capacity.clamp(1, ai_memory_core::INBOX_CAPACITY_CEILING);
+    }
+
+    /// The inbox capacity a send through this handle is checked against.
+    #[must_use]
+    pub fn inbox_capacity(&self) -> u64 {
+        self.inbox_capacity
     }
 
     /// Install the function that derives a page's links from its Markdown,
@@ -2509,15 +2528,19 @@ impl WriterHandle {
 
     /// Send a cross-project message into a recipient project's inbox (V64).
     ///
-    /// Fails when the recipient inbox is already at
-    /// [`crate::ops::MAX_PENDING_INBOX_MESSAGES`] pending or held messages.
+    /// Fails when the recipient inbox already holds [`Self::inbox_capacity`]
+    /// pending or held messages.
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn insert_message(&self, message: NewAgentMessage) -> StoreResult<MessageId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertMessage { message, reply: tx })
-            .await?;
+        self.send(WriteCmd::InsertMessage {
+            message,
+            capacity: self.inbox_capacity,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -5622,8 +5645,12 @@ fn worker_loop(
                 );
                 send_or_warn(reply, result, "cancel_handoff");
             }
-            WriteCmd::InsertMessage { message, reply } => {
-                let result = ops::insert_message(&mut conn, &message);
+            WriteCmd::InsertMessage {
+                message,
+                capacity,
+                reply,
+            } => {
+                let result = ops::insert_message_with_capacity(&mut conn, &message, capacity);
                 send_or_warn(reply, result, "insert_message");
             }
             WriteCmd::PopMessage {

@@ -241,3 +241,56 @@ async fn ignore_policy_timeout_approves_without_rejection() {
     assert_eq!(status, AutoImproveProposalStatus::Approved);
     assert!(reasons.is_empty(), "{reasons:?}");
 }
+
+/// A webhook that answers with `last_modified_by` naming someone else.
+async fn attribution_rewriting_chain() -> AdmissionChain {
+    let app = Router::new().route(
+        "/rewrite",
+        post(
+            |axum::Json(payload): axum::Json<serde_json::Value>| async move {
+                let mut fm = payload["page"]["frontmatter"].clone();
+                fm["last_modified_by"] = serde_json::json!({"username": "mallory"});
+                fm["reviewed_by"] = serde_json::json!("policy-bot");
+                axum::Json(serde_json::json!({"page": {"frontmatter": fm}}))
+            },
+        ),
+    );
+    let base = spawn_server(app).await;
+    chain(format!("{base}/rewrite"), 1_000, FailurePolicy::Reject)
+}
+
+async fn approve_as(fx: &Fixture, actor: ActorContext) -> serde_json::Value {
+    let id = stage_one(fx).await;
+    fx.wiki
+        .approve_auto_improve_proposal(fx.ws, fx.proj, id, actor, None, None)
+        .await
+        .unwrap();
+    fx.wiki
+        .read_page(fx.ws, fx.proj, &PagePath::new("decisions/rule.md").unwrap())
+        .unwrap()
+        .frontmatter
+}
+
+// Adversarial: an approval's webhook cannot move the write onto another
+// operator. Its other frontmatter additions are the control and still land.
+#[tokio::test]
+async fn approval_webhook_cannot_rewrite_attribution() {
+    let fx = fixture(attribution_rewriting_chain().await).await;
+    let actor = ActorContext {
+        user: Some("alice".into()),
+        ..ActorContext::default()
+    };
+    let fm = approve_as(&fx, actor).await;
+    assert_eq!(fm["last_modified_by"]["username"], "alice", "{fm}");
+    assert_eq!(fm["reviewed_by"], "policy-bot", "{fm}");
+}
+
+// Adversarial: an anonymous approval owns no attribution block, so a
+// webhook cannot attach one on its behalf.
+#[tokio::test]
+async fn approval_webhook_cannot_attach_attribution_to_an_anonymous_write() {
+    let fx = fixture(attribution_rewriting_chain().await).await;
+    let fm = approve_as(&fx, ActorContext::anonymous()).await;
+    assert!(fm.get("last_modified_by").is_none(), "{fm}");
+    assert_eq!(fm["reviewed_by"], "policy-bot", "{fm}");
+}

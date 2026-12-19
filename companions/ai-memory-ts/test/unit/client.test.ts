@@ -886,6 +886,33 @@ describe("messages", () => {
       memory.messages.list({ claimableOnly: true, box: "outbox" }),
       ArgumentError,
     );
+    server.tools.set("memory_message_list", () => ({
+      receipt: {
+        message_id: payloads.MESSAGE_ID,
+        result: "claimed_by_caller",
+        claimed_at: "2026-12-19T10:00:00Z",
+      },
+    }));
+    const receipt = await memory.messages.receipt({
+      messageId: payloads.MESSAGE_ID,
+      sessionId: "codex-session-a",
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      receipt_for: payloads.MESSAGE_ID,
+      session_id: "codex-session-a",
+    });
+    assert.equal(receipt.result, "claimed_by_caller");
+    assert.equal(receipt.claimedAt, "2026-12-19T10:00:00Z");
+    server.tools.set("memory_message_list", () => ({
+      receipt: { message_id: payloads.MESSAGE_ID, result: "unknown" },
+    }));
+    const unknown = await memory.messages.receipt({ messageId: payloads.MESSAGE_ID });
+    assert.equal(unknown.result, "unknown");
+    assert.equal(unknown.claimedAt, undefined);
+    await assert.rejects(memory.messages.receipt({ messageId: "" }), ArgumentError);
+    server.tools.set("memory_message_list", () => ({ messages: [payloads.messageRow] }));
     const popped = await memory.messages.pop({
       messageId: payloads.MESSAGE_ID,
       agent: "codex",
@@ -948,6 +975,35 @@ describe("reads", () => {
     assert.equal(briefing.recentSessions[0]?.sessionId, "09db5007-256a-5d22-970e-c9deb0081218");
     assert.equal(briefing.recentSessions[0]?.ended, false);
     assert.equal(briefing.recentSessions[0]?.current, false);
+    assert.equal(briefing.recentSessions[0]?.leaseState, undefined);
+    assert.equal(briefing.observedAt, undefined);
+  });
+
+  it("briefing sends include_lease_state only when set and decodes lease states", async () => {
+    const { server, memory } = setup();
+    const [entry] = payloads.briefing.recent_sessions;
+    server.tools.set("memory_briefing", () => ({
+      ...payloads.briefing,
+      observed_at: "2026-10-13T15:30:00Z",
+      recent_sessions: [
+        { ...entry, lease_state: "current" },
+        { ...entry, lease_state: "expired" },
+        { ...entry, lease_state: "some-future-state" },
+      ],
+    }));
+    const briefing = await memory.briefing({ includeLeaseState: true });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      include_lease_state: true,
+    });
+    assert.equal(briefing.observedAt, "2026-10-13T15:30:00Z");
+    assert.deepEqual(
+      briefing.recentSessions.map((s) => s.leaseState),
+      ["current", "expired", "unknown"],
+    );
+    await memory.briefing({ includeLeaseState: false });
+    assert.deepEqual(server.lastArgs(), { workspace: "demo", project: "app" });
   });
 
   it("explore without a provider returns the briefing and a reason", async () => {
@@ -1249,7 +1305,12 @@ describe("wire names", () => {
       memory.query({ query: "q", global: true }),
       memory.status(),
       memory.recent({ limit: 1, pathPrefix: "decisions/" }),
-      memory.briefing({ recentPagesLimit: 1, recentSessionsLimit: 1, settledFirst: true }),
+      memory.briefing({
+        recentPagesLimit: 1,
+        recentSessionsLimit: 1,
+        settledFirst: true,
+        includeLeaseState: true,
+      }),
       memory.explore({ focus: "f", recentPagesLimit: 1, reasoning: "low" }),
       memory.observations({
         sessionId: "s",
@@ -1287,6 +1348,7 @@ describe("wire names", () => {
       memory.messages.send({ to: OTHER, from: SCOPE, broadcast: true, body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
       memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s" }),
+      memory.messages.receipt({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.cancel({ messageId: "m" }),
     ];

@@ -88,8 +88,9 @@ pub use ids::{
     portable_page_key,
 };
 pub use message::{
-    AgentMessage, MessageBox, MessageClaim, MessageNature, MessageOrigin, MessageState,
-    NewAgentMessage, UNTRUSTED_MESSAGE_NOTICE, parse_message_expires_at,
+    AgentMessage, DEFAULT_INBOX_CAPACITY, INBOX_CAPACITY_CEILING, InboxUsage, InboxUsageWarning,
+    MessageBox, MessageClaim, MessageNature, MessageOrigin, MessageState, NewAgentMessage,
+    UNTRUSTED_MESSAGE_NOTICE, parse_message_expires_at,
 };
 pub use observation::{
     FAILED_TOOL_OUTCOME_LINE, FILE_PATH_MAX_CHARS, NewObservation, NewSession, NewSessionUsage,
@@ -109,8 +110,8 @@ pub use routing_snippet::{
 pub use sanitize::{
     AllowTextError, ExemptionReport, MAX_ALLOW_TEXT_BYTES, MAX_ALLOW_TEXT_ENTRIES,
     MIN_ALLOW_TEXT_BYTES, MIN_ALLOW_TEXT_CHARS, OBSERVATION_BODY_MAX_BYTES, SanitizeConfig,
-    Sanitized, Sanitizer, truncate_for_title, truncate_utf8_bytes, truncate_utf8_bytes_head_tail,
-    truncate_utf8_bytes_head_tail_around, validate_allow_text,
+    Sanitized, Sanitizer, strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
+    truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around, validate_allow_text,
 };
 pub use slots::{
     SLOT_PREFIX, SlotPlacement, SlotVisibility, is_slot_named, is_slot_path, slot_owner,

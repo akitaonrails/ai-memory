@@ -287,6 +287,11 @@ pub struct HookEnvelope {
     /// command). The server still gates on its own `capture_assistant` config
     /// before honoring it (#196).
     pub capture_assistant_requested: bool,
+    /// Durable-body cap for an assistant excerpt the server accepted onto this
+    /// Stop (`assistant_excerpt_max_bytes`, clamped), set only by
+    /// `apply_assistant_backstop`. `None` keeps the per-event default cap
+    /// (#2998).
+    pub assistant_excerpt_cap: Option<usize>,
     /// Validated client idempotency key (`ingest_key` query param): 1–64
     /// ASCII `[A-Za-z0-9_-]` chars, else dropped at parse time. `Some` makes
     /// the ingest path dedup the event against a replayed delivery.
@@ -1162,6 +1167,7 @@ impl HookEnvelope {
             auto_handoff_off,
             consolidate_off,
             capture_assistant_requested,
+            assistant_excerpt_cap: None,
             ingest_key,
             ingest_retain,
             extension,

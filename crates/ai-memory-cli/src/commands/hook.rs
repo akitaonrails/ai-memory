@@ -44,7 +44,7 @@ use super::hook_capture::{
 };
 use super::hook_drain_process;
 use super::hook_spool;
-use super::path_util::{home_dir, strip_windows_verbatim_prefix};
+use super::path_util::{create_private_dir, home_dir, strip_windows_verbatim_prefix};
 
 // All drain/handoff timings default to the current short values and can be
 // overridden by whole-minute env vars for very high-latency or large-backlog
@@ -480,6 +480,9 @@ fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
 
 fn store_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
     let path = session_id_state_path(data_dir, agent);
+    if let Some(parent) = path.parent() {
+        let _ = create_private_dir(parent);
+    }
     let _ = ai_memory_wiki::write_atomic(&path, format!("{session_id}\n").as_bytes());
 }
 
@@ -600,7 +603,7 @@ fn record_project_brief_state(path: &Path, routing_qs: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if routing_qs.len() > PROJECT_BRIEF_STATE_MAX_BYTES || fs::create_dir_all(parent).is_err() {
+    if routing_qs.len() > PROJECT_BRIEF_STATE_MAX_BYTES || create_private_dir(parent).is_err() {
         return;
     }
     let _ = fs::write(path, routing_qs);
@@ -638,7 +641,7 @@ fn mark_inbox_notice_shown(path: &Path, notice: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() {
+    if create_private_dir(parent).is_err() {
         return;
     }
     let bounded = &notice.as_bytes()[..notice.len().min(INBOX_NOTICE_STATE_MAX_BYTES)];
@@ -667,7 +670,7 @@ fn mark_attach_superseded_shown(path: &Path) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() || fs::write(path, b"1").is_err() {
+    if create_private_dir(parent).is_err() || fs::write(path, b"1").is_err() {
         return;
     }
     prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
@@ -992,7 +995,7 @@ fn mark_briefed(path: &Path) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() || fs::write(path, b"").is_err() {
+    if create_private_dir(parent).is_err() || fs::write(path, b"").is_err() {
         return;
     }
     prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
@@ -1411,7 +1414,7 @@ fn antigravity_conversation_start_marker(
 /// case is a repeated start, never a lost one).
 fn claim_conversation_start(marker: &Path) -> bool {
     if let Some(parent) = marker.parent() {
-        let _ = fs::create_dir_all(parent);
+        let _ = create_private_dir(parent);
     }
     match fs::OpenOptions::new()
         .write(true)
@@ -1943,7 +1946,7 @@ fn unix_now_secs() -> u64 {
 /// failed write only means the request is not delivered.
 fn mark_recap_pending(path: &Path) {
     if let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_ok()
+        && create_private_dir(parent).is_ok()
     {
         let _ = fs::write(path, unix_now_secs().to_string());
     }
@@ -4547,6 +4550,50 @@ fn resolve_data_dir_with(data_dir: Option<&Path>, runtime_env: &RuntimeEnv) -> P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The native hook's state writers create the directories they own
+    /// owner-only whatever the process umask, like the spool and the shell
+    /// bundle's `ai_memory_private_mkdir`; an existing directory keeps the
+    /// operator's mode.
+    #[cfg(unix)]
+    #[test]
+    fn native_hook_state_dirs_are_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = tempfile::tempdir().unwrap();
+
+        let data = tmp.path().join("fresh-data");
+        mark_briefed(&data.join("briefed").join("k1"));
+        store_session_id(&data, AgentKind::Zcode, "s-1");
+        record_project_brief_state(&data.join("project-brief").join("k1"), "q=1");
+        mark_inbox_notice_shown(&data.join("inbox-notice").join("k1"), "notice");
+        mark_attach_superseded_shown(&data.join("attach-superseded").join("k1"));
+        mark_recap_pending(&data.join("recap").join("k1"));
+        claim_conversation_start(&data.join("starts").join("k1"));
+        for dir in [
+            data.clone(),
+            data.join("briefed"),
+            data.join("hook-state"),
+            data.join("project-brief"),
+            data.join("inbox-notice"),
+            data.join("attach-superseded"),
+            data.join("recap"),
+            data.join("starts"),
+        ] {
+            assert_eq!(mode(&dir), 0o700, "{} is not owner-only", dir.display());
+        }
+
+        let existing = tmp.path().join("existing-data");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        mark_briefed(&existing.join("briefed").join("k1"));
+        assert_eq!(
+            mode(&existing),
+            0o755,
+            "an existing data dir keeps its mode"
+        );
+        assert_eq!(mode(&existing.join("briefed")), 0o700);
+    }
 
     #[test]
     fn lineage_env_forwards_only_a_valid_key() {
@@ -15472,6 +15519,7 @@ mod tests {
                     skip_wiki_checkpoints: true,
                     index_file_paths: true,
                 };
+                let ingest = hook_state.ingest_semaphore.clone();
                 let app = hook_router(hook_state)
                     .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -15479,12 +15527,12 @@ mod tests {
                 let handle = tokio::spawn(async move {
                     let _ = axum::serve(listener, app).await;
                 });
-                (store, ingest_metrics, url, handle)
+                (store, ingest_metrics, ingest, url, handle)
             }
         };
 
-        let (spool_store, spool_metrics, spool_url, _srv1) = start_server().await;
-        let (direct_store, direct_metrics, direct_url, _srv2) = start_server().await;
+        let (spool_store, spool_metrics, _, spool_url, _srv1) = start_server().await;
+        let (direct_store, direct_metrics, direct_ingest, direct_url, _srv2) = start_server().await;
 
         let api_secret_core = "K9j8H7g6F5d4S3a2Q1w0E9r8T7y6U5i4O3p2";
         let api_key = format!("sk-ant-api03-{api_secret_core}");
@@ -15851,21 +15899,22 @@ mod tests {
                 other => panic!("unexpected drain outcome: {other:?}"),
             }
 
-            // Wait briefly for the async single-route direct `/hook` insert to commit.
             let canonical_sid = ai_memory_core::SessionId::from_native(native_sid);
             let direct_obs = {
-                let mut found = Vec::new();
-                for _ in 0..50 {
-                    found = direct_store
-                        .reader
-                        .observations_for_session(canonical_sid)
-                        .await
-                        .unwrap_or_default();
-                    if !found.is_empty() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                // A direct /hook can commit the observation before recording
+                // file-path metrics. Its worker holds a permit through both.
+                let _idle = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    direct_ingest.acquire_many(DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT as u32),
+                )
+                .await
+                .expect("direct hook worker did not finish")
+                .unwrap();
+                let mut found = direct_store
+                    .reader
+                    .observations_for_session(canonical_sid)
+                    .await
+                    .unwrap();
                 assert_eq!(found.len(), 1, "direct obs missing for {native_sid}");
                 found.remove(0)
             };

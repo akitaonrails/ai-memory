@@ -32,6 +32,7 @@ pub(crate) fn private_page(body: String) -> Response {
 
 mod agents;
 mod api;
+mod api_dashboard;
 mod documentation;
 mod graph;
 mod health;

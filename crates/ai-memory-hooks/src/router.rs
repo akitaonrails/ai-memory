@@ -7026,10 +7026,22 @@ const DURABLE_BODY_SCRUB_OVERLAP_BYTES: usize = 64 * 1024;
 /// configured (`sanitizer.has_extra_patterns()`), the bounded pre-slice is
 /// bypassed and the full excerpt is scrubbed so multi-line delimited blocks or
 /// end-anchored (`$`) custom rules cannot miss context past `cap + 64 KiB`.
-fn durable_body(event: HookEvent, excerpt: Option<&str>, sanitizer: &Sanitizer) -> String {
+///
+/// A Stop carrying an accepted assistant excerpt passes its configured cap as
+/// `assistant_cap` (#2998): that body keeps head and tail up to the cap,
+/// scrubbed through the same bounded windows as a long prompt.
+fn durable_body(
+    event: HookEvent,
+    excerpt: Option<&str>,
+    assistant_cap: Option<usize>,
+    sanitizer: &Sanitizer,
+) -> String {
     let Some(excerpt) = excerpt else {
         return String::new();
     };
+    if let Some(cap) = assistant_cap.filter(|_| event == HookEvent::Stop) {
+        return durable_prompt_body(excerpt, cap, sanitizer);
+    }
     let cap = durable_body_cap(event);
     if event == HookEvent::UserPrompt {
         return durable_prompt_body(excerpt, cap, sanitizer);
@@ -7414,7 +7426,12 @@ async fn process_authorized(
             extension: env.extension.clone(),
             source_event: env.source_event.clone(),
             title,
-            body: durable_body(env.event, env.body_excerpt.as_deref(), &state.sanitizer),
+            body: durable_body(
+                env.event,
+                env.body_excerpt.as_deref(),
+                env.assistant_excerpt_cap,
+                &state.sanitizer,
+            ),
             importance: importance_for(env.event),
             occurred_at: env.occurred_at_micros(),
             file_path: env.file_path.clone(),
@@ -17104,6 +17121,52 @@ pub(crate) mod tests {
         );
         // The synthetic marker must not survive anywhere on disk.
         assert!(!any_file_contains(tmp.path(), b"_ai_memory_assistant"));
+    }
+
+    /// The batch route (spool drain, relay) behind the real client transform
+    /// stores a long reply up to `assistant_excerpt_max_bytes`, head and tail
+    /// kept; the 2,000-byte default stays the stored ceiling (#2998).
+    #[tokio::test]
+    async fn batch_assistant_capture_honors_configured_cap_from_the_client_transform() {
+        let reply = format!("REPLY-START {} REPLY-END", "w".repeat(9_000));
+        for (cap, session) in [(8_000usize, "batch-cap-8k"), (2_000, "batch-cap-default")] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = make_state(&tmp).await;
+            state.capture_assistant_enabled = true;
+            state.assistant_excerpt_max_bytes = cap;
+            let state = Arc::new(state);
+
+            let items = vec![opted_in_stop_item(session, &reply)];
+            let response = handle_hook_batch(
+                State(state.clone()),
+                None,
+                None,
+                None,
+                HeaderMap::new(),
+                Json(items),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let observations = state
+                .reader
+                .observations_for_session(stop_session_id(session))
+                .await
+                .unwrap();
+            let stop = observations
+                .iter()
+                .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+                .expect("Stop persisted");
+            assert!(stop.body.len() <= cap, "{} > {cap}", stop.body.len());
+            assert!(
+                stop.body.len() > cap - 100,
+                "stored {} bytes under a {cap} cap",
+                stop.body.len()
+            );
+            assert!(stop.body.starts_with("REPLY-START"), "{:.40}", stop.body);
+            assert!(stop.body.ends_with("REPLY-END"), "head and tail are kept");
+        }
     }
 
     #[tokio::test]
@@ -32849,7 +32912,7 @@ pub(crate) mod tests {
             "update the parser {} FINAL_CORRECTION: only touch the lexer",
             "a".repeat(20_000)
         );
-        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), None, &sanitizer);
         assert!(body.starts_with("update the parser"), "{body:.80}");
         assert!(
             body.ends_with("FINAL_CORRECTION: only touch the lexer"),
@@ -32859,7 +32922,7 @@ pub(crate) mod tests {
         assert!(body.len() <= cap, "body exceeded the cap: {}", body.len());
 
         let tool = format!("tool: Read\n---\n{} TOOL_END", "b".repeat(5_000));
-        let body = durable_body(HookEvent::PostToolUse, Some(&tool), &sanitizer);
+        let body = durable_body(HookEvent::PostToolUse, Some(&tool), None, &sanitizer);
         assert!(!body.contains("TOOL_END"), "tool excerpts stay prefix-only");
         assert!(body.ends_with('…'));
     }
@@ -32873,7 +32936,7 @@ pub(crate) mod tests {
         // Backslashes make `Sanitizer::scrub` build its shadow view too.
         let prompt = format!("START {} FINAL", "a\\b".repeat(2 * 1024 * 1024));
         let start = std::time::Instant::now();
-        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), None, &sanitizer);
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(1),
@@ -32902,7 +32965,7 @@ pub(crate) mod tests {
             prompt.replace_range(half - 10..half - 10 + secret.len(), &secret);
             let tail_cut = prompt.len() - half;
             prompt.replace_range(tail_cut - 10..tail_cut - 10 + secret.len(), &secret);
-            let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+            let body = durable_body(HookEvent::UserPrompt, Some(&prompt), None, &sanitizer);
             assert!(
                 !body.contains("ghp_") && !body.contains("Q7Q7Q7"),
                 "a secret fragment survived the cut of a {total}-byte prompt: {body:?}"
@@ -32961,7 +33024,7 @@ pub(crate) mod tests {
         // Include backslashes so `Sanitizer::scrub` builds the Shadow view too.
         let huge = format!("line\\n{}", "a\\b".repeat(2 * 1024 * 1024));
         let start = std::time::Instant::now();
-        let body = durable_body(HookEvent::PostToolUse, Some(&huge), &sanitizer);
+        let body = durable_body(HookEvent::PostToolUse, Some(&huge), None, &sanitizer);
         let elapsed = start.elapsed();
         assert!(
             body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
@@ -33082,7 +33145,7 @@ pub(crate) mod tests {
             "prefix BEGIN_CUSTOM_SECRET\nSENSITIVE_CUSTOM_PAYLOAD_MARKER\n{padding}\nEND_CUSTOM_SECRET\ntrailing"
         );
 
-        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), &sanitizer);
+        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), None, &sanitizer);
         assert!(
             !direct.contains("BEGIN_CUSTOM_SECRET")
                 && !direct.contains("SENSITIVE_CUSTOM_PAYLOAD_MARKER"),
@@ -33155,7 +33218,7 @@ pub(crate) mod tests {
         let payload =
             format!("prefix ANCHORED_SECRET_START SENSITIVE_ANCHORED_TOKEN {padding} END_MARKER");
 
-        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), &sanitizer);
+        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), None, &sanitizer);
         assert!(
             !direct.contains("ANCHORED_SECRET_START")
                 && !direct.contains("SENSITIVE_ANCHORED_TOKEN"),
@@ -34001,6 +34064,130 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A captured Stop reply is stored up to `assistant_excerpt_max_bytes`, not
+    /// the 2,000-byte tool excerpt cap; above the cap head and tail survive
+    /// (#2998).
+    #[tokio::test]
+    async fn stop_assistant_excerpt_is_stored_up_to_configured_cap() {
+        for (reply_len, cap) in [(9_000usize, 16_384usize), (9_000, 4_000)] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = make_state(&tmp).await;
+            state.capture_assistant_enabled = true;
+            state.assistant_excerpt_max_bytes = cap;
+            let session_id = "assistant-cap";
+            let reply = format!(
+                "START-MARKER {} END-MARKER",
+                "y".repeat(reply_len - "START-MARKER  END-MARKER".len())
+            );
+            let mut env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("claude-code".into()),
+                    capture_assistant: Some("1".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "session_id": session_id,
+                    "cwd": "/repo",
+                    "_ai_memory_assistant": { "version": 1, "excerpt": reply },
+                }),
+            );
+            crate::assistant_capture::apply_assistant_backstop(
+                &mut env,
+                state.capture_assistant_enabled,
+                state.assistant_excerpt_max_bytes,
+            );
+            process(&state, env, None, Vec::new()).await.unwrap();
+            let sid = resolve_session_id(&HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "session-start".into(),
+                    ..Default::default()
+                },
+                serde_json::json!({ "session_id": session_id }),
+            ))
+            .unwrap();
+            let observations = state.reader.observations_for_session(sid).await.unwrap();
+            let stop = observations
+                .iter()
+                .find(|o| o.kind == ObservationKind::Stop)
+                .expect("stop stored");
+            assert!(stop.body.len() <= cap, "{} > {cap}", stop.body.len());
+            assert!(stop.body.len() > 2_000, "stored {} bytes", stop.body.len());
+            assert!(stop.body.starts_with("START-MARKER"));
+            assert!(stop.body.ends_with("END-MARKER"));
+            if cap >= reply_len {
+                assert_eq!(stop.body, reply);
+            }
+        }
+    }
+
+    /// A Stop whose assistant excerpt the backstop declines (server capture
+    /// off) keeps the old durable body: head-only, cut at the tool excerpt cap,
+    /// whatever `assistant_excerpt_max_bytes` says (#2998).
+    #[tokio::test]
+    async fn stop_without_accepted_assistant_excerpt_keeps_tool_excerpt_cap() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.capture_assistant_enabled = false;
+        state.assistant_excerpt_max_bytes = 16_384;
+        let session_id = "assistant-declined";
+        let details = format!(
+            "DETAILS-START {} DETAILS-END",
+            "z".repeat(9_000 - "DETAILS-START  DETAILS-END".len())
+        );
+        let mut env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "stop".into(),
+                agent: Some("claude-code".into()),
+                capture_assistant: Some("1".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": "/repo",
+                "hook_event_name": "StopFailure",
+                "error": "rate_limit",
+                "error_details": details,
+                "_ai_memory_assistant": { "version": 1, "excerpt": "ASSISTANT-REPLY" },
+            }),
+        );
+        crate::assistant_capture::apply_assistant_backstop(
+            &mut env,
+            state.capture_assistant_enabled,
+            state.assistant_excerpt_max_bytes,
+        );
+        assert!(env.assistant_excerpt_cap.is_none());
+        assert!(
+            env.body_excerpt
+                .as_deref()
+                .is_some_and(|body| body.len() > crate::payload::TOOL_EXCERPT_MAX_BYTES)
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+        let sid = resolve_session_id(&HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-start".into(),
+                ..Default::default()
+            },
+            serde_json::json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        let observations = state.reader.observations_for_session(sid).await.unwrap();
+        let stop = observations
+            .iter()
+            .find(|o| o.kind == ObservationKind::Stop)
+            .expect("stop stored");
+        assert!(
+            stop.body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+            "stored {} bytes",
+            stop.body.len()
+        );
+        assert!(stop.body.len() > 1_000, "stored {} bytes", stop.body.len());
+        assert!(stop.body.starts_with("error: rate_limit"));
+        assert!(stop.body.contains("DETAILS-START"));
+        assert!(!stop.body.contains("DETAILS-END"), "head-only cut");
+        assert!(!stop.body.contains("ASSISTANT-REPLY"));
     }
 
     /// An oversized prompt is stored and indexed within the cap: its head and

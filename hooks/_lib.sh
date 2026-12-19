@@ -1067,13 +1067,22 @@ ai_memory_briefed_file() {
     printf '%s/briefed/%s' "$(ai_memory_state_dir)" "$key"
 }
 
+# Create `$1` and every missing parent with `umask 077`, so a directory this
+# bundle creates is owner-only whatever the caller's umask (SECURITY.md's
+# 0700 contract for the data dir). An existing directory keeps its mode: it
+# is the operator's, exactly as the native writer's `create_private_dir`
+# leaves one. Prints nothing and reports failure like a plain `mkdir -p`.
+ai_memory_private_mkdir() {
+    (umask 077 && mkdir -p "$1") 2>/dev/null
+}
+
 # Write a once-per-session briefing marker and keep only the 512 newest
 # markers. All marker names are sanitized by ai_memory_briefed_file.
 ai_memory_mark_briefed() {
     path="$1"
     [ -n "$path" ] || return 0
     dir=$(dirname "$path")
-    mkdir -p "$dir" 2>/dev/null || return 0
+    ai_memory_private_mkdir "$dir" || return 0
     : > "$path" 2>/dev/null || return 0
     LC_ALL=C ls -1t "$dir" 2>/dev/null \
         | sed -n '513,$p' \
@@ -1143,7 +1152,7 @@ ai_memory_session_id_qs() {
     if [ -z "$sid" ]; then
         sid=$(ai_memory_new_session_id "$agent")
         dir=$(dirname "$file")
-        mkdir -p "$dir" 2>/dev/null || true
+        ai_memory_private_mkdir "$dir" || true
         _am_tmp="$file.tmp.$$.$(ai_memory_ingest_key)"
         if printf '%s\n' "$sid" > "$_am_tmp" 2>/dev/null; then
             mv -f "$_am_tmp" "$file" 2>/dev/null || rm -f "$_am_tmp" 2>/dev/null || true
@@ -1499,7 +1508,7 @@ ai_memory_spool_event() {
     _amsurl=$(ai_memory_url_with_ingest_key "$1")
     _amsbody="$2"
     _amsdir=$(ai_memory_spool_dir)
-    mkdir -p "$_amsdir" 2>/dev/null || return 0
+    ai_memory_private_mkdir "$_amsdir" || return 0
     chmod 700 "$_amsdir" 2>/dev/null || true
     ai_memory_spool_make_room "$_amsdir" || return 0
     _amstok=$(ai_memory_spool_token)

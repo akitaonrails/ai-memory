@@ -11,7 +11,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `purge-project --confirm` | ✅ sim | os dados do único projeto, **além de** qualquer observação carimbada em um projeto diferente por uma das sessões deste projeto (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que as sessões deste projeto tenham criado ou aceitado | não | Exclui a raiz da wiki com namespace por UUID e os segmentos brutos do workstream. Recusa com `409` enquanto um workstream gerenciado sob o projeto mantiver um lease de execução ativo; `--force` substitui. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
 | `purge-session --session-id --confirm` | ✅ sim | os dados da única sessão, **além de** qualquer observação carimbada em um projeto diferente por esta sessão (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que esta sessão tenha criado ou aceitado | não | Exclui uma sessão por UUID: sua linha, suas observações, os handoffs que ela **criou**, sua página `sessions/<id>.md` e cada versão substituída, seus embeddings e suas execuções de auto-aprimoramento. Escopo estrito: uma sessão que não pertença ao espaço de trabalho/projeto nomeado resulta em um `404` e nada é excluído. Handoffs que a sessão apenas *aceitou* são mantidos: esse texto pertence à sessão que o escreveu. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
 | `handoffs --expire-all --confirm` | ✅ sim | não (apenas mudança de estado) | não (mas nada é destruído) | Marca cada handoff **aberto** no escopo como `expired` para que pare de ser oferecido a um agente. Linhas, resumos e proveniência são mantidos e permanecem visíveis no log de auditoria. Ao contrário da varredura automática, ele **não** poupa handoffs manuais ou de outro diretório. Um backlog restante é composto exatamente por esses, portanto, respeitar as isenções não limparia nada. `--older-than-days N` mantém bastões recentes. Escopo do proprietário: nunca toca no bastão de outro usuário. |
-| `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualiza `projects.name` e resolve novamente os links que nomeiam a coordenada antiga ou a nova do projeto. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. |
+| `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualiza `projects.name` e resolve novamente os links que nomeiam a coordenada antiga ou a nova do projeto. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. Recusa escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) nas duas direções. |
 | `repair-split --project-id --from-project-id` | ✅ sim | não | parcialmente (renomear de volta; a identidade permanece movida) | Move a identidade de repositório de um projeto vazio para o projeto que contém as sessões do checkout e arquiva o vazio (#1993). Recusa quando o vazio tem sessões, páginas ou uma execução ativa. |
 | `/admin/rename-workspace` | ✅ sim | não | sim (renomear de volta) | Atualiza `workspaces.name` e resolve novamente os links que nomeiam o nome antigo ou o novo do espaço de trabalho; atualiza manifestos de escopo `_meta.md` e cria pontos de verificação na árvore da wiki. Recusa o espaço de trabalho `default`. |
 | `/admin/delete-workspace` | ✅ sim | o espaço de trabalho e cada projeto filho, **além de** qualquer observação carimbada em um espaço de trabalho diferente por uma das sessões deste espaço de trabalho (em cascata, independentemente do `workspace_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um espaço de trabalho diferente que as sessões deste espaço de trabalho tenham criado ou aceitado | não | Executa a admissão `purge_workspace` primeiro, exclui linhas do SQLite em uma única cascata, remove o diretório do espaço de trabalho com chave UUID e segmentos brutos do workstream gerenciado, relata falhas parciais do sistema de arquivos e despacha notificação de espelho após o trabalho durável. Exclusão lógica por padrão; `"compact": true` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). `"dry_run": true` pré-visualiza as mesmas contagens, incluindo as entre espaços de trabalho, sem excluir nada (veja abaixo). |
@@ -412,7 +412,8 @@ O que acontece:
 1. Pesquisa `(workspace_id, project_id)` pelo nome atual. 404 se não
    encontrar.
 2. Valida o novo nome: não vazio, sem `/`, sem espaços em branco no
-   início ou fim. 422 em entrada inválida.
+   início ou fim. Nem o nome atual nem o novo podem ser um escopo reservado
+   (`_global`, `_profile`, `_profile.<id do usuário>`). 422 em entrada inválida.
 3. `UPDATE projects SET name = ? WHERE id = ?`. Violação de UNIQUE
    no índice `(workspace_id, name)` → 422 com "name taken".
    Na mesma transação, resolve novamente os links que nomeiam a coordenada
@@ -435,10 +436,18 @@ Uma solicitação direta a `/admin/rename-project` não pode atualizar registros
 o próximo `run` gerenciado bem-sucedido a partir de um checkout atualiza
 seu link.
 
+Escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) não
+podem ser renomeados para outro nome nem usados como destino (`422`): as
+buscas os encontram estritamente pelo nome, e `default/_global` é aberto para
+leitura por construção mesmo quando uma linha de projeto tem
+`access_mode = 'restricted'`. Renomear `_global` para outro nome isolaria as
+preferências globais, e renomear um projeto restrito para `_global` tornaria
+suas páginas legíveis por todos (#3017).
+
 Modos de falha:
 
 - **Nome `to` já existe neste espaço de trabalho** → 422.
-- **`to` inválido (vazio, barra, espaços em branco)** → 422.
+- **`to` inválido (vazio, barra, espaços em branco), ou `from` ou `to` um escopo reservado `_global` / `_profile*`** → 422.
 - **Origem `from` não encontrada** → 404.
 - **Atualização de manifesto/ponto de verificação falhou após a confirmação** → 200 com
   `manifest_warning`; a renomeação no SQL permanece confirmada e o backfill

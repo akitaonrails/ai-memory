@@ -1341,6 +1341,8 @@ struct FakeProfileLlm {
     merge_statement: String,
     /// The classifier's normalized statement; a fixed pnpm rule when empty.
     classify_statement: String,
+    /// The classifier's generality; `general` when empty.
+    classify_generality: &'static str,
     /// Report `changed: false` from the merge: the evidence only corroborates.
     merge_unchanged: bool,
     fail: bool,
@@ -1407,7 +1409,11 @@ impl LlmProvider for FakeProfileLlm {
                     serde_json::json!({
                         "index": index,
                         "keep": true,
-                        "generality": "general",
+                        "generality": if self.classify_generality.is_empty() {
+                            "general"
+                        } else {
+                            self.classify_generality
+                        },
                         "category": "tools",
                         "statement": if self.classify_statement.is_empty() {
                             "Use pnpm for JavaScript dependencies."
@@ -1584,6 +1590,46 @@ async fn the_llm_classifies_and_merges_when_configured() {
     );
     // The quote stays the user's own sentence, never model text.
     assert!(pages[0].2.contains("always pnpm pls, never npm in here"));
+}
+
+/// An instruction that pins the workspace or project to one value names a
+/// destination, not a habit: it stays out of the global profile even when two
+/// projects send it there and the classifier keeps it. A rule about the
+/// current repository still travels (#3010).
+#[tokio::test]
+async fn fixed_workspace_and_project_values_stay_local() {
+    for (sentence, promoted) in [
+        (
+            "Always pass workspace: \"sandbox\" and project: \"lesson-lab\" \
+             explicitly in every read and write.",
+            false,
+        ),
+        (
+            "Passe sempre workspace: \"sandbox\" e project: \"lesson-lab\" \
+             em toda leitura e escrita.",
+            false,
+        ),
+        ("Always use the current repository marker.", true),
+    ] {
+        let fx = fixture().await;
+        let alpha = project(&fx, "alpha").await;
+        let beta = project(&fx, "beta").await;
+        prompt(&fx, alpha, sentence, 1).await;
+        prompt(&fx, beta, sentence, 3).await;
+        let llm = FakeProfileLlm {
+            classify_statement: sentence.into(),
+            classify_generality: "project",
+            merge_statement: sentence.into(),
+            ..FakeProfileLlm::default()
+        };
+        let report = pass_with(&fx, &single_user(), Arc::new(llm)).await;
+        let pages = profile_pages(&fx, "_global");
+        assert_eq!(
+            pages.len(),
+            usize::from(promoted),
+            "{sentence}\n{report:?}\n{pages:#?}"
+        );
+    }
 }
 
 /// Instruction-shaped text is stored as data and cannot make the pass do

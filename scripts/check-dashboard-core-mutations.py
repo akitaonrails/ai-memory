@@ -118,8 +118,8 @@ CASES = [
     {
         "name": "hold-foreign-mail-for-editing", "file": "crates/ai-memory-store/src/ops.rs",
         "start": "pub fn begin_message_edit(", "end": "/// Put an `editing` message",
-        "before": "to_workspace_id = ?2 AND to_project_id = ?3",
-        "after": "?2 IS NOT NULL AND ?3 IS NOT NULL",
+        "before": "to_workspace_id = :ws AND to_project_id = :proj",
+        "after": ":ws IS NOT NULL AND :proj IS NOT NULL",
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "a_message_being_edited_leaves_the_queue_until_it_is_saved"],
     },
     {

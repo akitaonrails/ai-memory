@@ -7461,10 +7461,12 @@ const MESSAGE_FIELD_MAX_BYTES: usize = 32 * 1024;
 /// (#2283).
 const MESSAGE_EVIDENCE_MAX_BYTES: usize = 4 * 1024;
 
-/// Maximum pending messages one recipient project may hold. A full inbox
-/// rejects new sends, so a hostile or buggy sender cannot flood a recipient's
-/// context or exhaust its storage (context-flood / DoS guard).
-pub const MAX_PENDING_INBOX_MESSAGES: u64 = 256;
+/// Default maximum pending messages one recipient project may hold. A full
+/// inbox rejects new sends, so a hostile or buggy sender cannot flood a
+/// recipient's context or exhaust its storage (context-flood / DoS guard).
+/// An operator can change it with `[messaging] inbox_capacity`, up to
+/// [`ai_memory_core::INBOX_CAPACITY_CEILING`] (#3011).
+pub const MAX_PENDING_INBOX_MESSAGES: u64 = ai_memory_core::DEFAULT_INBOX_CAPACITY;
 
 fn bound_message_field(value: &str) -> String {
     ai_memory_core::truncate_utf8_bytes(value, MESSAGE_FIELD_MAX_BYTES)
@@ -7588,13 +7590,52 @@ pub(crate) const CLAIMED_BY_VIEWER_COLUMN: &str = "CASE WHEN broadcast = 1 AND :
 /// Listings and counts that are not about one claimant use it (#2857).
 pub(crate) const UNEXPIRED_MESSAGE_PREDICATE: &str = "(expires_at IS NULL OR expires_at > :now)";
 
+/// Send a message into a recipient project's inbox under the default
+/// capacity, [`MAX_PENDING_INBOX_MESSAGES`].
+///
+/// # Errors
+/// See [`insert_message_with_capacity`].
+#[cfg(test)]
+pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
+    insert_message_with_capacity(conn, m, MAX_PENDING_INBOX_MESSAGES)
+}
+
+/// Count what the inbox capacity check counts for a recipient (#3011): pending
+/// and held messages that have not expired, whoever they are addressed to.
+pub(crate) fn inbox_capacity_used(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    now: i64,
+) -> rusqlite::Result<u64> {
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM agent_messages \
+             WHERE to_workspace_id = :ws AND to_project_id = :proj \
+               AND state IN ('pending', 'editing') AND {UNEXPIRED_MESSAGE_PREDICATE}"
+        ),
+        rusqlite::named_params! {
+            ":ws": workspace_id.as_bytes(),
+            ":proj": project_id.as_bytes(),
+            ":now": now,
+        },
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| u64::try_from(count).unwrap_or(0))
+}
+
 /// Send a message into a recipient project's inbox.
 ///
-/// Fails closed with [`StoreError::InvalidState`] when the recipient inbox is
-/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending or held messages — the
-/// caller surfaces this as a full-inbox rejection rather than flooding the
-/// recipient.
-pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
+/// Fails closed with [`StoreError::InvalidState`] when the recipient inbox
+/// already holds `capacity` pending or held messages — the caller surfaces
+/// this as a full-inbox rejection rather than flooding the recipient. A
+/// capacity lowered below what an inbox holds refuses new mail and keeps the
+/// existing mail (#3011).
+pub fn insert_message_with_capacity(
+    conn: &mut Connection,
+    m: &NewAgentMessage,
+    capacity: u64,
+) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
         && m.evidence
@@ -7626,22 +7667,10 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
     // only, so counting it here never makes held mail claimable. Expired mail
     // no longer counts: it is waiting only for the sweep. Counting inside the
     // transaction (single-writer actor) makes the check-then-insert atomic.
-    let pending: i64 = tx.query_row(
-        &format!(
-            "SELECT COUNT(*) FROM agent_messages \
-             WHERE to_workspace_id = :ws AND to_project_id = :proj \
-               AND state IN ('pending', 'editing') AND {UNEXPIRED_MESSAGE_PREDICATE}"
-        ),
-        rusqlite::named_params! {
-            ":ws": m.to_workspace_id.as_bytes(),
-            ":proj": m.to_project_id.as_bytes(),
-            ":now": now,
-        },
-        |row| row.get(0),
-    )?;
-    if pending as u64 >= MAX_PENDING_INBOX_MESSAGES {
+    let pending = inbox_capacity_used(&tx, &m.to_workspace_id, &m.to_project_id, now)?;
+    if pending >= capacity {
         return Err(StoreError::InvalidState(format!(
-            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending or held messages); \
+            "recipient inbox is full ({pending} pending or held messages, capacity {capacity}); \
              the recipient must pop or finish editing, or the sender cancel, before more can be sent"
         )));
     }
@@ -8129,6 +8158,7 @@ pub fn purge_expired_messages(
 /// `pending` becomes `editing` in one guarded `UPDATE` scoped to the recipient
 /// coordinate, so a message that another session already popped, a foreign
 /// project's message and an unknown id all change nothing and return `None`.
+/// Expired mail must stay pending so the forget sweep can remove it.
 /// While the row is `editing` no claim path can select it. The returned row is
 /// the content to edit.
 pub fn begin_message_edit(
@@ -8140,14 +8170,17 @@ pub fn begin_message_edit(
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE agent_messages SET state = 'editing' \
-         WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 \
-           AND state = 'pending'",
-        params![
-            id.as_bytes(),
-            to_workspace_id.as_bytes(),
-            to_project_id.as_bytes()
-        ],
+        &format!(
+            "UPDATE agent_messages SET state = 'editing' \
+             WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+               AND state = 'pending' AND {UNEXPIRED_MESSAGE_PREDICATE}"
+        ),
+        rusqlite::named_params! {
+            ":id": id.as_bytes(),
+            ":ws": to_workspace_id.as_bytes(),
+            ":proj": to_project_id.as_bytes(),
+            ":now": now,
+        },
     )?;
     if changed == 0 {
         return Ok(None);
@@ -8378,6 +8411,20 @@ fn validate_project_rename<'a>(current_name: &str, new_name: &'a str) -> StoreRe
             "project name must not contain '/' (it appears in URL paths)".into(),
         ));
     }
+    // `_global` is resolved by `(default, _global)` and bypasses
+    // `access_mode = 'restricted'` by construction: renaming it away strands
+    // global preferences, while renaming another project onto `_global` would
+    // expose that project's pages to every user and hijack the reserved scope.
+    if trimmed == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        return Err(StoreError::InvalidProjectName(format!(
+            "{trimmed} is reserved for the global preferences scope"
+        )));
+    }
+    if current_name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        return Err(StoreError::InvalidProjectName(format!(
+            "the {current_name} preferences scope cannot be renamed"
+        )));
+    }
     if ai_memory_core::profile::is_profile_project(trimmed) {
         return Err(StoreError::InvalidProjectName(format!(
             "{trimmed} is reserved for the cross-project profile"
@@ -8428,8 +8475,7 @@ fn rename_project_in_tx(
         ))),
         Ok(_) => {
             // Scoped links resolve by the literal name, which changes here
-            // without changing any page IDs. Use the same scope for legacy
-            // NULL-workspace global links as for newly written global links.
+            // without changing any page IDs.
             tx.execute(
                 "UPDATE links SET to_page_id = ( \
                     SELECT target.id FROM pages target \
@@ -8438,18 +8484,16 @@ fn rename_project_in_tx(
                       AND links.to_project = ?4 \
                  ) \
                  WHERE to_project IN (?3, ?4) \
-                   AND COALESCE(to_workspace, CASE WHEN to_project = ?5 THEN ?6 ELSE ( \
+                   AND COALESCE(to_workspace, ( \
                        SELECT source_ws.name FROM pages source_page \
                        JOIN workspaces source_ws ON source_ws.id = source_page.workspace_id \
                        WHERE source_page.id = links.from_page_id \
-                   ) END) = (SELECT name FROM workspaces WHERE id = ?1)",
+                   )) = (SELECT name FROM workspaces WHERE id = ?1)",
                 params![
                     workspace_id.as_bytes(),
                     project_id.as_bytes(),
                     current,
                     trimmed,
-                    ai_memory_core::GLOBAL_SCOPE_PROJECT,
-                    ai_memory_core::DEFAULT_WORKSPACE_NAME,
                 ],
             )?;
             let detail = serde_json::json!({ "from": current, "to": trimmed }).to_string();
@@ -8482,7 +8526,8 @@ fn rename_project_in_tx(
 ///
 /// # Errors
 /// - [`StoreError::InvalidProjectName`] when `new_name` is empty,
-///   contains a `/` character, or is all whitespace.
+///   contains a `/` character, is all whitespace, or moves a project onto or
+///   away from `_global`, `_profile`, or `_profile.<user id>`.
 /// - [`StoreError::ProjectNameTaken`] when a project with `new_name`
 ///   already exists in the same workspace.
 /// - [`StoreError::Sqlite`] on any other SQL failure.
@@ -23611,53 +23656,66 @@ pub(crate) mod tests {
         }
     }
 
+    /// `_global` is resolved by `(default, _global)` and read-open regardless
+    /// of `access_mode`: renaming it away strands global preferences, and
+    /// renaming another project onto `_global` would expose a restricted
+    /// project and hijack the reserved scope (#3017).
     #[test]
-    fn rename_project_reresolves_legacy_global_links() {
-        let (_tmp, mut conn, default, target) = fresh_db();
-        let other = get_or_create_workspace(&mut conn, "other").unwrap();
-        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
-        let target_path = "notes/target.md";
-        let target_id = upsert_page(
+    fn rename_project_refuses_global_scope_both_ways() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let (restricted, _) = get_or_create_project_as(
             &mut conn,
-            &page(default, target, target_path, "target"),
-            crate::relink::NO_RELINK,
-        )
-        .unwrap();
-        let mut source = page(other, observer, "notes/source.md", "source");
-        source.links.push(LinkTarget {
-            workspace: None,
-            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
-            path: PagePath::new(target_path).unwrap(),
-            relation: None,
-        });
-        let source_id = upsert_page(&mut conn, &source, crate::relink::NO_RELINK).unwrap();
-        conn.execute(
-            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
-            [source_id.as_bytes()],
-        )
-        .unwrap();
-        let resolved = |conn: &Connection| {
-            let blob: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT to_page_id FROM links WHERE from_page_id = ?1",
-                    [source_id.as_bytes()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            blob.map(|id| PageId::from_slice(&id).unwrap())
-        };
-        assert_eq!(resolved(&conn), None);
-        rename_project(
-            &mut conn,
-            &default,
-            &target,
-            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            &ws,
+            "secret-team",
             None,
+            None,
+            crate::AccessMode::Restricted,
         )
         .unwrap();
-        assert_eq!(resolved(&conn), Some(target_id));
-        rename_project(&mut conn, &default, &target, "scratch", None).unwrap();
-        assert_eq!(resolved(&conn), None);
+
+        // Onto `_global`, both before the scope exists (where the name is
+        // free and only this guard stops the hijack) and after (where the
+        // refusal must still say why rather than report a taken name).
+        let mut global = None;
+        for _ in 0..2 {
+            for target in [ai_memory_core::GLOBAL_SCOPE_PROJECT, " _global "] {
+                for candidate in [proj, restricted] {
+                    let err = rename_project(&mut conn, &ws, &candidate, target, None)
+                        .expect_err("renaming onto _global must be refused");
+                    assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+                }
+            }
+            global = Some(
+                get_or_create_project(&mut conn, &ws, ai_memory_core::GLOBAL_SCOPE_PROJECT, None)
+                    .unwrap(),
+            );
+        }
+        let global = global.unwrap();
+
+        for target in ["old-global", ai_memory_core::GLOBAL_SCOPE_PROJECT] {
+            let err = rename_project(&mut conn, &ws, &global, target, None)
+                .expect_err("renaming _global must be refused");
+            assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+        }
+
+        let name_of = |conn: &Connection, id: &ProjectId| -> String {
+            conn.query_row(
+                "SELECT name FROM projects WHERE id = ?1",
+                params![id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(name_of(&conn, &restricted), "secret-team");
+        assert_eq!(
+            name_of(&conn, &global),
+            ai_memory_core::GLOBAL_SCOPE_PROJECT
+        );
+        assert_eq!(audit_row_for(&conn, "rename_project").0, 0);
+
+        // Control: an ordinary project in the same workspace still renames.
+        rename_project(&mut conn, &ws, &proj, "renamed-scratch", None).unwrap();
+        assert_eq!(name_of(&conn, &proj), "renamed-scratch");
     }
 
     /// A profile project is found by name and a private one's owner is in its

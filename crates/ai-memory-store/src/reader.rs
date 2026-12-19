@@ -1747,6 +1747,34 @@ pub struct SessionActivity {
     pub handed_off: bool,
 }
 
+/// Lease state of the one managed run (`ai-memory run`) a recent session
+/// belongs to, observed at a caller-supplied server time (#3013). It answers
+/// "does the run's lease still hold?", never "is the session making
+/// progress?": a current lease cannot show progress, and an expired one alone
+/// is no reason to reassign work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedRunLeaseState {
+    /// The run finished, even if its lease deadline has since passed.
+    Finished,
+    /// The run expired, or it is stored as active with a lease deadline at or
+    /// before the observation time.
+    Expired,
+    /// The run is stored as active and its lease extends past the
+    /// observation time.
+    Current,
+    /// No single run can be named: no run, a run the caller cannot see, a
+    /// native session id that was carried over rather than linked during the
+    /// run, several runs sharing the native id, or too many candidate runs
+    /// to check.
+    Unknown,
+}
+
+/// Upper bound on the managed runs [`ReaderPool::managed_run_lease_states`]
+/// reads for one briefing. Past it every session reads `unknown` rather than
+/// risk naming one run while a second, unread run shares its native id.
+pub const MANAGED_RUN_LEASE_CANDIDATES_MAX: usize = 512;
+
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
 /// and [`ReaderPool::session_summary_scoped`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2480,6 +2508,9 @@ pub struct EmbeddingTripleCount {
     pub dim: u32,
     /// Rows using this triple.
     pub count: u64,
+    /// Rows using this triple whose page is the latest version. The rest
+    /// belong to superseded versions, which vector search never reads.
+    pub latest_count: u64,
 }
 
 /// Rolling activity counters over a fixed time window. Surfaced by
@@ -6608,7 +6639,8 @@ impl ReaderPool {
             let context = "(c.input_tokens + c.cache_write_tokens + c.cache_read_tokens)";
             let mean = (report.input + report.output + report.cache_write + report.cache_read)
                 .checked_div(report.call_count).unwrap_or(0);
-            let filtered = format!("{from} AND (?6 = '' OR instr(lower(c.call_id || ' ' || COALESCE(c.native_response_id,'') || ' ' || s.agent_kind || ' ' || replace(s.agent_kind,'-',' ') || ' ' || COALESCE(c.model,'')), ?6) > 0) \
+            let haystack = "lower(c.call_id || ' ' || COALESCE(c.native_response_id,'') || ' ' || s.agent_kind || ' ' || replace(s.agent_kind,'-',' ') || ' ' || COALESCE(c.model,''))";
+            let filtered = format!("{from} AND (?6 = '' OR instr({haystack}, lower(?6)) > 0 OR instr({haystack}, ?17) > 0) \
                 AND (?7 = 0 OR {context} >= 100000 OR c.output_tokens >= 20000 OR (?8 >= 5 AND {total} > ?9)) \
                 AND (?10 IS NULL OR COALESCE(c.model,'Not reported')=?10) \
                 AND (?11 IS NULL OR s.agent_kind=?11) AND (?12 IS NULL OR s.id=?12) \
@@ -6616,12 +6648,16 @@ impl ReaderPool {
                 AND (?14 IS NULL OR COALESCE(c.response_at,c.observed_at)<?14) \
                 AND (?15 IS NULL OR c.turn_id=?15) \
                 AND (?16 IS NULL OR EXISTS(SELECT 1 FROM token_call_tools t WHERE t.session_id=c.session_id AND t.call_id=c.call_id AND t.tool_name=?16))");
-            let search = query.search.chars().take(256).collect::<String>().to_lowercase();
+            // SQLite's lower() folds ASCII only. Match the query lowered the same
+            // way (a pasted `Écho` finds `Écho`) or fully lowered in Rust (a
+            // typed `ÉCHO` still finds a stored `écho`).
+            let search = query.search.chars().take(256).collect::<String>();
+            let search_folded = search.to_lowercase();
             let filter_session = query.session_id.map(|s| s.as_bytes().to_vec());
             let filter_agent = query.agent.map(AgentKind::as_str);
             let filtered_params = rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor,
                 session_bytes, search, query.signals_only, report.call_count, mean.saturating_mul(3),
-                query.model,filter_agent,filter_session,query.from_us,query.until_us,query.turn_id,query.tool];
+                query.model,filter_agent,filter_session,query.from_us,query.until_us,query.turn_id,query.tool,search_folded];
             (report.matching_calls,report.matching_tokens) = tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM({total}),0){filtered}"), filtered_params, |r| Ok((r.get(0)?,r.get(1)?)))?;
             let order = match query.order {
                 TokenCallOrder::Largest => format!("{total} DESC, c.observed_at DESC"),
@@ -7269,6 +7305,107 @@ impl ReaderPool {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Lease state of the managed run each of `sessions` belongs to, in the
+    /// same order, observed at `now` (#3013).
+    ///
+    /// A session is matched to a run only inside the resolved `(workspace,
+    /// project)`, through the run's workstream, with the same harness and a
+    /// native session id that hashes to the session id. Runs the
+    /// `owner_filter` hides are never read, so a caller learns nothing about
+    /// another operator's run. Exactly one matching run, linked to the native
+    /// session during that run, yields a state; zero or several matches, a
+    /// carried-over id (`native_session_linked_at IS NULL`), or more than
+    /// [`MANAGED_RUN_LEASE_CANDIDATES_MAX`] candidates yield `Unknown`. The
+    /// read never chooses between runs by timestamp and never writes.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn managed_run_lease_states(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        sessions: Vec<(SessionId, String)>,
+        now: jiff::Timestamp,
+    ) -> StoreResult<Vec<ManagedRunLeaseState>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let owner_clause = match &owner_filter {
+                OwnerFilter::Any => "",
+                OwnerFilter::User(_) => " AND (r.owner_user IS NULL OR r.owner_user = :actor)",
+                OwnerFilter::Unattributed => " AND r.owner_user IS NULL",
+            };
+            let sql = format!(
+                "SELECT r.agent_kind, r.native_session_id, \
+                        r.native_session_linked_at IS NOT NULL, r.state, r.lease_expires_at \
+                 FROM managed_runs r \
+                 JOIN workstreams w ON w.id = r.workstream_id \
+                 WHERE w.workspace_id = :ws AND w.project_id = :proj \
+                   AND r.native_session_id IS NOT NULL \
+                   AND r.agent_kind IN (SELECT value FROM json_each(:kinds)){owner_clause} \
+                 ORDER BY r.rowid DESC \
+                 LIMIT :limit"
+            );
+            let mut kinds: Vec<&str> = sessions.iter().map(|(_, kind)| kind.as_str()).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let kinds = serde_json::to_string(&kinds)?;
+            let ws_bytes = workspace_id.as_bytes();
+            let proj_bytes = project_id.as_bytes();
+            let limit = i64::try_from(MANAGED_RUN_LEASE_CANDIDATES_MAX + 1).unwrap_or(i64::MAX);
+            let mut named: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                (":ws", &ws_bytes as &dyn rusqlite::ToSql),
+                (":proj", &proj_bytes),
+                (":kinds", &kinds),
+                (":limit", &limit),
+            ];
+            if let OwnerFilter::User(user) = &owner_filter {
+                named.push((":actor", user));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(named.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.len() > MANAGED_RUN_LEASE_CANDIDATES_MAX {
+                return Ok(vec![ManagedRunLeaseState::Unknown; sessions.len()]);
+            }
+            let now_us = now.as_microsecond();
+            Ok(sessions
+                .iter()
+                .map(|(session_id, agent_kind)| {
+                    let mut matches = rows.iter().filter(|(kind, native, ..)| {
+                        kind == agent_kind && SessionId::from_native(native) == *session_id
+                    });
+                    let (Some(run), None) = (matches.next(), matches.next()) else {
+                        return ManagedRunLeaseState::Unknown;
+                    };
+                    let (_, _, linked, state, lease_expires_at) = run;
+                    match (*linked, state.as_str()) {
+                        (false, _) => ManagedRunLeaseState::Unknown,
+                        (true, "finished") => ManagedRunLeaseState::Finished,
+                        (true, "expired") => ManagedRunLeaseState::Expired,
+                        (true, "active") if *lease_expires_at > now_us => {
+                            ManagedRunLeaseState::Current
+                        }
+                        (true, "active") => ManagedRunLeaseState::Expired,
+                        (true, _) => ManagedRunLeaseState::Unknown,
+                    }
+                })
+                .collect())
         })
         .await
     }
@@ -11063,6 +11200,69 @@ impl ReaderPool {
         .await
     }
 
+    /// When `claim`'s session and operator claimed message `id` in the
+    /// `claim` inbox (#3012): the claim time of a claim-once message that
+    /// session took, or of that session's receipt for a broadcast. `None`
+    /// covers every other case alike (claimed by another session or operator,
+    /// still pending, cancelled, expired, purged, never existed, or in another
+    /// project), so a caller learns nothing about mail it did not claim.
+    ///
+    /// A claim without a session proves nothing and always reads `None`, as
+    /// does a claim recorded before the claiming session's row existed. The
+    /// operator must match too, null-safe, so a session another operator can
+    /// see (one with no recorded operator) does not lend its claims.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn message_claim_receipt(
+        &self,
+        claim: ai_memory_core::MessageClaim,
+        id: MessageId,
+    ) -> StoreResult<Option<jiff::Timestamp>> {
+        let Some(session) = claim.claiming_session else {
+            return Ok(None);
+        };
+        self.with_conn(move |conn| {
+            let params = rusqlite::named_params! {
+                ":id": id.as_bytes(),
+                ":ws": claim.workspace_id.as_bytes(),
+                ":proj": claim.project_id.as_bytes(),
+                ":session": session.as_bytes(),
+                ":user": claim.claiming_user.as_deref(),
+                ":now": jiff::Timestamp::now().as_microsecond(),
+            };
+            let claimed_at: Option<i64> = conn
+                .query_row(
+                    "SELECT claimed_at FROM agent_messages \
+                     WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                       AND broadcast = 0 AND state = 'claimed' \
+                       AND claimed_by_session = :session AND claimed_by_user IS :user \
+                     UNION ALL \
+                     SELECT r.claimed_at FROM agent_message_receipts r \
+                     JOIN agent_messages m ON m.id = r.message_id \
+                     WHERE m.id = :id AND m.to_workspace_id = :ws AND m.to_project_id = :proj \
+                       AND m.broadcast = 1 AND m.state != 'cancelled' \
+                       AND (m.expires_at IS NULL OR m.expires_at > :now) \
+                       AND r.session_id = :session AND r.claimed_by_user IS :user \
+                     LIMIT 1",
+                    params,
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten();
+            claimed_at
+                .map(|us| {
+                    jiff::Timestamp::from_microsecond(us).map_err(|e| {
+                        StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(format!(
+                            "bad claimed_at: {e}"
+                        )))
+                    })
+                })
+                .transpose()
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn message_page(
         &self,
@@ -11284,6 +11484,29 @@ impl ReaderPool {
                    AND (expires_at IS NULL OR expires_at > ?3)",
                 &[workspace_id.as_bytes(), project_id.as_bytes(), &now],
             )
+        })
+        .await
+    }
+
+    /// How many messages count against a recipient inbox's capacity (#3011):
+    /// pending and held messages that have not expired, the same count the
+    /// send-time capacity check makes.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn inbox_capacity_used(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<u64> {
+        self.with_conn(move |conn| {
+            let now = jiff::Timestamp::now().as_microsecond();
+            Ok(crate::ops::inbox_capacity_used(
+                conn,
+                &workspace_id,
+                &project_id,
+                now,
+            )?)
         })
         .await
     }
@@ -14788,11 +15011,12 @@ impl ReaderPool {
     }
 
     /// Return `(title, path)` for every latest unexpired page in this scope,
-    /// unbounded. The session-page title collision guard needs the whole set:
-    /// the briefing's recent-pages slice is capped at 100 rows by
-    /// `updated_at`, so an older page that carries the same title would never
-    /// be seen there. Pages are shared across operators (never filtered by
-    /// owner), matching what the briefing and the duplicate-title lint see.
+    /// unbounded and in no particular order. The session-page title collision
+    /// guard needs the whole set: the briefing's recent-pages slice is capped
+    /// at 100 rows by `updated_at`, so an older page that carries the same
+    /// title would never be seen there. Pages are shared across operators
+    /// (never filtered by owner), matching what the briefing and the
+    /// duplicate-title lint see.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -14804,8 +15028,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT title, path FROM pages \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{ttl} \
-                 ORDER BY updated_at DESC",
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{ttl}",
                 ttl = not_expired("pages", "?3"),
             ))?;
             let rows = stmt.query_map(
@@ -16420,10 +16643,11 @@ impl ReaderPool {
     ) -> StoreResult<DerivedIndexStatus> {
         self.with_conn(move |conn| {
             let mut triples_stmt = conn.prepare(
-                "SELECT provider, model, dim, COUNT(*) \
-                 FROM page_embeddings \
-                 GROUP BY provider, model, dim \
-                 ORDER BY COUNT(*) DESC, provider, model, dim",
+                "SELECT pe.provider, pe.model, pe.dim, COUNT(*), COUNT(pg.id) \
+                 FROM page_embeddings pe \
+                 LEFT JOIN pages pg ON pg.id = pe.page_id AND pg.is_latest = 1 \
+                 GROUP BY pe.provider, pe.model, pe.dim \
+                 ORDER BY COUNT(*) DESC, pe.provider, pe.model, pe.dim",
             )?;
             let embedding_triples = triples_stmt
                 .query_map([], |row| {
@@ -16431,11 +16655,13 @@ impl ReaderPool {
                     let model: String = row.get(1)?;
                     let dim: i64 = row.get(2)?;
                     let count: i64 = row.get(3)?;
+                    let latest_count: i64 = row.get(4)?;
                     Ok(EmbeddingTripleCount {
                         provider,
                         model,
                         dim: u32::try_from(dim.max(0)).unwrap_or(0),
                         count: u64::try_from(count.max(0)).unwrap_or(0),
+                        latest_count: u64::try_from(latest_count.max(0)).unwrap_or(0),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -21768,4 +21994,79 @@ fn query_session_display_name(
     Ok(raw
         .as_deref()
         .and_then(normalize_session_display_name_title))
+}
+
+impl ReaderPool {
+    /// Return up to `max_chars` leading characters of each page version's stored
+    /// body in `ids`. Callers pass ids of hits already authorized for the same
+    /// caller; unknown ids are skipped.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_body_prefixes(
+        &self,
+        ids: Vec<PageId>,
+        max_chars: usize,
+    ) -> StoreResult<std::collections::HashMap<PageId, String>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare("SELECT body FROM pages WHERE id = ?1")?;
+            let mut out = std::collections::HashMap::new();
+            for id in ids {
+                let body: Option<String> = stmt
+                    .query_row(params![id.as_bytes()], |row| row.get(0))
+                    .optional()?;
+                if let Some(body) = body {
+                    out.insert(id, body.chars().take(max_chars).collect());
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod candidate_chars_tests {
+    use super::*;
+    use crate::Store;
+
+    #[tokio::test]
+    async fn page_body_prefixes_respects_char_boundaries_and_skips_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = WorkspaceId::new();
+        let proj = ProjectId::new();
+        let pid = PageId::new();
+        let missing = PageId::new();
+        let now = now_us();
+        {
+            let conn =
+                rusqlite::Connection::open(tmp.path().join("db").join(crate::DB_FILENAME)).unwrap();
+            conn.execute(
+                "INSERT INTO workspaces(id, name, created_at) VALUES(?1, 'w', ?2)",
+                params![ws.as_bytes(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects(id, workspace_id, name, created_at) VALUES(?1, ?2, 'p', ?3)",
+                params![proj.as_bytes(), ws.as_bytes(), now],
+            )
+            .unwrap();
+            let body = "Ж".repeat(2_500);
+            conn.execute(
+                "INSERT INTO pages(id, workspace_id, project_id, path, title, tier, body, body_sha256, is_latest, created_at, updated_at, expires_at, trust_class)
+                 VALUES(?1, ?2, ?3, 'notes/a.md', 'A', 'semantic', ?4, 'sha', 1, ?5, ?5, NULL, 'operator_authored')",
+                params![pid.as_bytes(), ws.as_bytes(), proj.as_bytes(), body, now],
+            )
+            .unwrap();
+        }
+        let prefixes = store
+            .reader
+            .page_body_prefixes(vec![pid, missing], 2_000)
+            .await
+            .unwrap();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(prefixes.get(&pid).unwrap().chars().count(), 2_000);
+        assert!(!prefixes.contains_key(&missing));
+    }
 }

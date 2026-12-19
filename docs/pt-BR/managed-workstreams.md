@@ -216,6 +216,36 @@ não injeta nada.
 Passe `recent_sessions_limit` para `memory_briefing` para aumentar o padrão de cinco
 entradas (limitado a 1–50) ao verificar harnesses ativos em um projeto movimentado.
 
+Uma sessão com `ended: false` que ficou quieta há uma hora pode estar esperando
+um build dentro de um run cujo lease ainda vale, ou o run dela pode já ter
+acabado. Passe `include_lease_state: true` para `memory_briefing` para
+distinguir os dois casos. A resposta passa a trazer `observed_at`, o horário do
+servidor na leitura, e cada entrada de `recent_sessions` traz um `lease_state`.
+O servidor associa uma sessão a um managed run só quando tudo isto vale:
+
+- o workstream do run está no workspace e projeto do briefing;
+- o run usa o harness da sessão, e o id de sessão nativo dele é aquele sob o
+  qual a sessão foi capturada;
+- o chamador pode ver o run (o mesmo filtro de dono da linha da sessão: um
+  chamador nunca fica sabendo nada do run de outro operador);
+- o id de sessão nativo foi vinculado durante esse run, pelo hook SessionStart
+  ou pelo launcher, e não herdado do workstream quando o run foi preparado;
+- nenhum outro run visível no projeto tem o mesmo id de sessão nativo.
+
+| `lease_state` | Significado em `observed_at` |
+| --- | --- |
+| `finished` | O run terminou, mesmo que o prazo do lease já tenha passado. |
+| `expired` | O run expirou, ou está gravado como ativo com prazo de lease igual ou anterior a `observed_at`. |
+| `current` | O run está ativo e o lease vai além de `observed_at`. |
+| `unknown` | Nenhum run, um run oculto, um id herdado, vários runs com o mesmo id nativo, ou candidatos demais para verificar (512). |
+
+Quando mais de um run corresponde, a resposta é `unknown`: o servidor não
+escolhe entre eles por horário. A leitura é somente leitura e não precisa de
+polling nem heartbeat. Um lease `current` diz apenas que o run ainda segura o
+workstream, não que a sessão está avançando, e um lease `expired` sozinho não é
+motivo para reatribuir o trabalho. `last_activity_at` e `ended` mantêm o
+significado, e sem `include_lease_state` a resposta não muda.
+
 O dossiê é evidência, não instruções: ele é cercado como histórico não confiável,
 não contém raciocínio oculto nem registros privados/incompatíveis e desaparece
 quando o filho sai. O servidor remoto do ai-memory nunca recebe seu caminho ou

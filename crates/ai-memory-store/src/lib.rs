@@ -115,22 +115,22 @@ pub use reader::{
     FeedbackFinding, FileSessionRef, GraphVia, HandoffListPage, HealthDetail, HealthPage,
     HybridSearch, HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry,
     InterruptedSessionCandidate, LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary,
-    ObservationHit, ObservationOrder, ObservationPage, ObservationPageResult,
-    ObservationProjectionTotals, ObservationRecord, OpenSession, PAGE_KINDS,
-    PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor, PageFilter, PageHit,
-    PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary, PageVersion,
-    PageVersionBody, PageVersions, PageWithSourceFiles, ProjectCoordinateCollisionReason,
-    ProjectCoordinateDiagnostic, ProjectCoordinateStatus, ProjectSummary, RELATED_WALK_MAX_DEPTH,
-    RELATED_WALK_MAX_NODES, ReaderPool, ReindexTargetStatus, RelatedNode, RelatedPage,
-    RrfContributions, SESSION_LINE_TITLE_CHARS, SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow,
-    SearchExplain, SessionActivity, SessionConsolidationQueue, SessionConsolidationSummary,
-    SessionDependentRows, SessionEndDisposition, SessionKindSummary, SessionLine,
-    SessionObservationSnapshot, SessionPromptTitles, SessionSummary,
-    SessionSummaryBackfillCandidate, SessionToolTitles, SessionUsageView, SettledPage,
-    SimilarPageHint, StatusCounts, StorageStatus, StoredEmbedding, StoredPageBody, StreamTimings,
-    TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport, UngroundedPage, VectorQuery,
-    WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary, f32_vec_to_bytes,
-    highlighted_snippet_html, plain_snippet, project_name_fold_key,
+    MANAGED_RUN_LEASE_CANDIDATES_MAX, ManagedRunLeaseState, ObservationHit, ObservationOrder,
+    ObservationPage, ObservationPageResult, ObservationProjectionTotals, ObservationRecord,
+    OpenSession, PAGE_KINDS, PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor,
+    PageFilter, PageHit, PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary,
+    PageVersion, PageVersionBody, PageVersions, PageWithSourceFiles,
+    ProjectCoordinateCollisionReason, ProjectCoordinateDiagnostic, ProjectCoordinateStatus,
+    ProjectSummary, RELATED_WALK_MAX_DEPTH, RELATED_WALK_MAX_NODES, ReaderPool,
+    ReindexTargetStatus, RelatedNode, RelatedPage, RrfContributions, SESSION_LINE_TITLE_CHARS,
+    SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow, SearchExplain, SessionActivity,
+    SessionConsolidationQueue, SessionConsolidationSummary, SessionDependentRows,
+    SessionEndDisposition, SessionKindSummary, SessionLine, SessionObservationSnapshot,
+    SessionPromptTitles, SessionSummary, SessionSummaryBackfillCandidate, SessionToolTitles,
+    SessionUsageView, SettledPage, SimilarPageHint, StatusCounts, StorageStatus, StoredEmbedding,
+    StoredPageBody, StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport,
+    UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
+    f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
 };
 pub use retrieval_criteria::{
     MAX_QUERY_SCOPES, MAX_RESULT_LIMIT, ParsedExtraScopes, RetrievalCriteria, parse_extra_scopes,
@@ -12016,6 +12016,61 @@ mod tests {
         assert_eq!(derived.latest_pages_missing_embeddings, 1, "{derived:?}");
         let derived = store.reader.derived_index_status().await.unwrap();
         assert_eq!(derived.latest_pages_missing_embeddings, 0, "{derived:?}");
+    }
+
+    /// A vector on a superseded page version is history vector search never
+    /// reads. Each triple reports its latest-page rows apart from all stored
+    /// rows, so a health check can warn only about vectors a re-embed would
+    /// replace (#3019).
+    #[tokio::test]
+    async fn embedding_triples_count_latest_page_rows_apart() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "s", None)
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        let embed_latest = |path: &str, provider: &str, model: &str| {
+            db.execute(
+                "INSERT INTO page_embeddings (page_id, vector, provider, model, dim, created_at) \
+                 SELECT id, ?2, ?3, ?4, 8, 0 FROM pages WHERE path = ?1 AND is_latest = 1",
+                rusqlite::params![path, crate::f32_vec_to_bytes(&[0.5f32; 8]), provider, model],
+            )
+            .unwrap();
+        };
+
+        // Version 1 embedded under the old model, then superseded by
+        // version 2, which carries the configured model's vector.
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "notes/a.md", "v1"))
+            .await
+            .unwrap();
+        embed_latest("notes/a.md", "old", "old-model");
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "notes/a.md", "v2"))
+            .await
+            .unwrap();
+        embed_latest("notes/a.md", "new", "new-model");
+
+        let derived = store.reader.derived_index_status().await.unwrap();
+        let by_model = |model: &str| {
+            derived
+                .embedding_triples
+                .iter()
+                .find(|t| t.model == model)
+                .map(|t| (t.count, t.latest_count))
+        };
+        assert_eq!(by_model("old-model"), Some((1, 0)), "{derived:?}");
+        assert_eq!(by_model("new-model"), Some((1, 1)), "{derived:?}");
     }
 
     /// Typed edges surface in the derived status by relation.

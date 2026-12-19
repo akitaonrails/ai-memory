@@ -60,6 +60,12 @@
   },
   "memory_briefing": {
     "properties": {
+      "include_lease_state": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
         "type": [
           "null",
@@ -523,6 +529,12 @@
         ]
       },
       "project": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "receipt_for": {
         "type": [
           "null",
           "string"

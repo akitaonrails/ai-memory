@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::ProviderAuth;
 use crate::decisions::{RerankRecording, direct_client, invalid, unit};
 use crate::reranker::{
-    QUERY_BUDGET_BYTES, RERANK_MAX_CANDIDATES, SNIPPET_BUDGET_BYTES, TITLE_BUDGET_BYTES,
-    truncate_prompt_value,
+    QUERY_BUDGET_BYTES, RERANK_MAX_CANDIDATE_CHARS, RERANK_MAX_CANDIDATES, TITLE_BUDGET_BYTES,
+    truncate_candidate_text, truncate_prompt_value,
 };
 use crate::scheduler::LlmSlotScheduler;
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
 };
 
 const MAX_REQUEST_BYTES: usize = 65_536;
+const MAX_EXTENDED_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Validate an operator-configured rerank destination.
@@ -69,6 +70,7 @@ pub struct RerankApiReranker {
     timeout: Duration,
     health: Option<ProviderHealth>,
     scheduler: Option<LlmSlotScheduler>,
+    candidate_chars: Option<usize>,
 }
 
 impl RerankApiReranker {
@@ -103,6 +105,7 @@ impl RerankApiReranker {
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
             health: None,
             scheduler: None,
+            candidate_chars: None,
         })
     }
 
@@ -127,6 +130,13 @@ impl RerankApiReranker {
         self
     }
 
+    /// Override the per-candidate text budget in characters (`1..=RERANK_MAX_CANDIDATE_CHARS`).
+    #[must_use]
+    pub fn with_candidate_chars(mut self, candidate_chars: Option<usize>) -> Self {
+        self.candidate_chars = candidate_chars.map(|n| n.clamp(1, RERANK_MAX_CANDIDATE_CHARS));
+        self
+    }
+
     fn request(&self, query: &str, candidates: &[RerankCandidate]) -> LlmResult<Vec<u8>> {
         if candidates.len() > RERANK_MAX_CANDIDATES {
             return Err(invalid("invalid rerank candidate pool"));
@@ -138,7 +148,7 @@ impl RerankApiReranker {
                 .iter()
                 .map(|candidate| {
                     let title = truncate_prompt_value(&candidate.title, TITLE_BUDGET_BYTES);
-                    let text = truncate_prompt_value(&candidate.snippet, SNIPPET_BUDGET_BYTES);
+                    let text = truncate_candidate_text(&candidate.snippet, self.candidate_chars);
                     if title.is_empty() {
                         text
                     } else {
@@ -150,7 +160,12 @@ impl RerankApiReranker {
         };
         let bytes = serde_json::to_vec(&request)
             .map_err(|_| invalid("rerank request serialization failed"))?;
-        if bytes.len() > MAX_REQUEST_BYTES {
+        let max_bytes = if self.candidate_chars.is_some() {
+            MAX_EXTENDED_REQUEST_BYTES
+        } else {
+            MAX_REQUEST_BYTES
+        };
+        if bytes.len() > max_bytes {
             return Err(invalid("rerank request exceeds byte limit"));
         }
         Ok(bytes)
@@ -365,5 +380,23 @@ mod tests {
         ] {
             assert!(super::scores(bad, &pool()).is_err());
         }
+    }
+
+    #[test]
+    fn candidate_chars_allows_longer_documents_within_extended_limit() {
+        let auth = ProviderAuth::optional_api_key_from_env("RERANK_TEST_KEY", None);
+        let adapter = RerankApiReranker::new(auth, "http://127.0.0.1:9/rerank", "rerank-model")
+            .unwrap()
+            .with_candidate_chars(Some(2_000));
+        let candidates = vec![RerankCandidate {
+            id: "a".into(),
+            title: "Title".into(),
+            snippet: "й".repeat(2_500),
+        }];
+        let bytes = adapter.request("query", &candidates).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let doc = payload["documents"][0].as_str().unwrap();
+        assert!(doc.contains("Title\n"));
+        assert!(doc.len() > 4_000);
     }
 }
