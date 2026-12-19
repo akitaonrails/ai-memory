@@ -1,3 +1,11 @@
+import importlib
+import sys
+import threading
+from abc import ABC, abstractmethod
+from types import ModuleType, SimpleNamespace
+
+import ai_memory_hermes.provider as provider_module
+from ai_memory_hermes import register
 from ai_memory_hermes.provider import AiMemoryProvider, _render_brief
 
 
@@ -44,10 +52,73 @@ def test_name_and_schema():
     assert any(f["key"] == "server_url" for f in provider.get_config_schema())
 
 
+def test_register_provides_the_required_tool_schema_hook():
+    providers = []
+    register(SimpleNamespace(register_memory_provider=providers.append))
+    assert providers[0].get_tool_schemas() == []
+
+
+def test_provider_satisfies_the_hermes_base_class_contract(monkeypatch):
+    # Mirrors agent/memory_provider.py in Hermes 1.0.7: these members are
+    # abstract, and spawn_context_thread hands back an unstarted thread.
+    class MemoryProvider(ABC):
+        @property
+        @abstractmethod
+        def name(self): ...
+
+        @abstractmethod
+        def is_available(self): ...
+
+        @abstractmethod
+        def initialize(self, session_id, **kwargs): ...
+
+        @abstractmethod
+        def get_tool_schemas(self): ...
+
+    def spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+        return threading.Thread(target=target, name=name, daemon=daemon)
+
+    hermes_base = ModuleType("agent.memory_provider")
+    hermes_base.MemoryProvider = MemoryProvider
+    hermes_base.spawn_context_thread = spawn_context_thread
+    monkeypatch.setitem(sys.modules, "agent", ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.memory_provider", hermes_base)
+    try:
+        hermes_provider = importlib.reload(provider_module).AiMemoryProvider()
+        assert isinstance(hermes_provider, MemoryProvider)
+        fake = FakeClient()
+        hermes_provider._client = fake
+        hermes_provider._session_id = "sid-1"
+        # The capture must happen on the calling (Hermes worker) thread.
+        hermes_provider.sync_turn("hello", "reply", session_id="sid-1")
+        assert fake.captures == [("user-prompt", "sid-1", {"prompt": "hello"})]
+    finally:
+        monkeypatch.undo()
+        importlib.reload(provider_module)
+
+
 def test_sync_turn_captures_user_prompt():
     provider, fake = provider_with_fake()
     provider.sync_turn("what is the deploy token?", "it is in Vault", session_id="sid-1")
     assert fake.captures == [("user-prompt", "sid-1", {"prompt": "what is the deploy token?"})]
+
+
+def test_queued_turn_keeps_its_session_after_a_switch():
+    provider, fake = provider_with_fake()
+    provider.on_session_switch("sid-2", parent_session_id="sid-1", reset=True)
+    # The Hermes worker can receive the old turn after the switch.
+    provider.sync_turn("first", "reply", session_id="sid-1")
+    provider.queue_prefetch("staging")
+    provider.sync_turn("second", "reply")
+    provider.on_session_end()
+    provider.shutdown()
+    assert fake.captures == [
+        ("user-prompt", "sid-1", {"prompt": "first"}),
+        ("user-prompt", "sid-2", {"prompt": "second"}),
+        ("session-end", "sid-2", {}),
+    ]
+    assert fake.searches == ["staging"]
+    assert fake.closed
 
 
 def test_sync_turn_ignores_blank_user_text():
