@@ -1629,7 +1629,7 @@ fn scope_error_response(err: ScopeResolutionError) -> Response {
     }
 }
 
-fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(super) fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (
         status,
         Json(ErrorResponse {
