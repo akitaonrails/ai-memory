@@ -16,6 +16,7 @@ import type {
   ApiPage,
   ApiSearchHit,
   Briefing,
+  ManagedRunLeaseState,
   SessionActivity,
   Handoff,
   HandoffMetadata,
@@ -265,8 +266,20 @@ export function briefing(value: unknown, where: string): Briefing {
     slots: list(o, "slots", where, pageSummary),
     recentPages: requiredList(o, "recent_pages", where, pageSummary),
     recentSessions: list(o, "recent_sessions", where, sessionActivity),
+    observedAt: optStr(o, "observed_at", where),
     raw: o,
   };
+}
+
+const LEASE_STATES: readonly ManagedRunLeaseState[] = ["current", "expired", "finished", "unknown"];
+
+/** A `lease_state`; a value this SDK does not know reads as `unknown`. */
+function leaseState(o: Raw, where: string): ManagedRunLeaseState | undefined {
+  const value = optStr(o, "lease_state", where);
+  if (value === undefined) return undefined;
+  return (LEASE_STATES as readonly string[]).includes(value)
+    ? (value as ManagedRunLeaseState)
+    : "unknown";
 }
 
 /** A `SessionActivity` row: one session's newest captured work. */
@@ -280,6 +293,7 @@ export function sessionActivity(value: unknown, where: string): SessionActivity 
     ended: bool(o, "ended", where),
     handedOff: flag(o, "handed_off"),
     current: flag(o, "current"),
+    leaseState: leaseState(o, where),
     raw: o,
   };
 }

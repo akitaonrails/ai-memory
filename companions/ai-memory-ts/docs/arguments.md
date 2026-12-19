@@ -256,6 +256,7 @@ Methods: `briefing`
 | `recent_pages_limit` | `recentPagesLimit` |
 | `recent_sessions_limit` | `recentSessionsLimit` |
 | `settled_first` | `settledFirst` |
+| `include_lease_state` | `includeLeaseState` |
 
 ## `memory_explore`
 

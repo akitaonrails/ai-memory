@@ -37,6 +37,15 @@ version in [`docs/changelog/`](docs/changelog/):
   a guessed scope like a pop, and never returns the body. The TS SDK adds
   `messages.receipt` (#3012).
 
+- Added opt-in `include_lease_state` to `memory_briefing`: the response gains
+  the server time `observed_at`, and each `recent_sessions` entry gains a
+  `lease_state` (`current`, `expired`, `finished` or `unknown`) for the one
+  managed run the session was linked to during that run, so a quiet session
+  holding a valid lease reads differently from one whose run lapsed or
+  finished. The read is owner-filtered and scoped to the briefed project,
+  never picks between runs by timestamp, and leaves the default response
+  unchanged. The TypeScript SDK exposes it as `includeLeaseState`,
+  `observedAt` and `leaseState` (#3013).
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;
   `install-hooks` (`$JUNIE_HOME/config.json`, 7 nested matcher-free lifecycle

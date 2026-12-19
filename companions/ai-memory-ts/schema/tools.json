@@ -60,6 +60,12 @@
   },
   "memory_briefing": {
     "properties": {
+      "include_lease_state": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
         "type": [
           "null",

@@ -1190,6 +1190,7 @@ export class AiMemoryClient {
         recent_pages_limit: a.recentPagesLimit,
         recent_sessions_limit: a.recentSessionsLimit,
         settled_first: a.settledFirst === true ? true : undefined,
+        include_lease_state: a.includeLeaseState === true ? true : undefined,
       }),
       false,
       options,
