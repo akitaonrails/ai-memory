@@ -696,6 +696,87 @@ async fn a_full_inbox_rejects_further_sends() {
         .expect("a send succeeds once the inbox drops below the cap");
 }
 
+/// `[messaging] inbox_capacity` (#3011) replaces the 256 default for every
+/// inbox the writer serves. A capacity set above the ceiling is clamped, a
+/// lowered one refuses new mail without removing any, and the reader's usage
+/// count is the one the send checks (held mail included).
+#[tokio::test]
+async fn a_configured_inbox_capacity_bounds_sends_and_lowering_it_keeps_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    store.writer.set_inbox_capacity(u64::MAX);
+    assert_eq!(
+        store.writer.inbox_capacity(),
+        ai_memory_core::INBOX_CAPACITY_CEILING,
+        "an operator can raise the bound, never remove it"
+    );
+    store.writer.set_inbox_capacity(4);
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+    let c = project(&store, "default", "project-c").await;
+
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        ids.push(
+            store
+                .writer
+                .insert_message(message(a, b, &format!("msg {i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    let err = store
+        .writer
+        .insert_message(message(a, b, "one too many"))
+        .await
+        .expect_err("the fifth send exceeds a capacity of four");
+    assert!(
+        err.to_string().contains("capacity 4"),
+        "the refusal names the configured capacity: {err}"
+    );
+    store
+        .writer
+        .begin_message_edit(b.0, b.1, ids[0])
+        .await
+        .unwrap()
+        .expect("held");
+    assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 4);
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        3
+    );
+    // Control: the bound is per recipient, so another inbox still receives.
+    store
+        .writer
+        .insert_message(message(a, c, "other inbox"))
+        .await
+        .expect("a full inbox does not block other recipients");
+
+    // Lowering the capacity below what the inbox holds keeps every message
+    // and refuses new ones until the inbox drains under the new bound.
+    store.writer.set_inbox_capacity(2);
+    store
+        .writer
+        .insert_message(message(a, b, "over the lowered bound"))
+        .await
+        .expect_err("an inbox over a lowered capacity refuses new mail");
+    assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 4);
+    for _ in 0..3 {
+        store
+            .writer
+            .pop_message(claim(b), None)
+            .await
+            .unwrap()
+            .expect("existing mail stays claimable");
+    }
+    assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 1);
+    store
+        .writer
+        .insert_message(message(a, b, "room again"))
+        .await
+        .expect("below the lowered capacity a send succeeds");
+}
+
 #[tokio::test]
 async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
     let tmp = tempfile::tempdir().unwrap();

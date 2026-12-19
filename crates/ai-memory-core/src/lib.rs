@@ -88,8 +88,9 @@ pub use ids::{
     portable_page_key,
 };
 pub use message::{
-    AgentMessage, MessageBox, MessageClaim, MessageNature, MessageOrigin, MessageState,
-    NewAgentMessage, UNTRUSTED_MESSAGE_NOTICE, parse_message_expires_at,
+    AgentMessage, DEFAULT_INBOX_CAPACITY, INBOX_CAPACITY_CEILING, InboxUsage, InboxUsageWarning,
+    MessageBox, MessageClaim, MessageNature, MessageOrigin, MessageState, NewAgentMessage,
+    UNTRUSTED_MESSAGE_NOTICE, parse_message_expires_at,
 };
 pub use observation::{
     FAILED_TOOL_OUTCOME_LINE, FILE_PATH_MAX_CHARS, NewObservation, NewSession, NewSessionUsage,

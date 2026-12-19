@@ -926,6 +926,16 @@ brief_on_project_change = false
 # deliver_on_session_start = true
 # create_on_session_end = true
 
+# Cross-project inbox limits (docs/agent-messaging.md). inbox_capacity is how
+# many pending or held messages one project inbox may hold before new sends are
+# refused, from 1 to 4096 (default 256). It applies to every project on this
+# server. Lowering it keeps existing mail; an inbox over the new capacity
+# refuses sends until it drains. `memory_briefing` reports `inbox_capacity`
+# with a warning from 80% full. This is the server config, not the
+# `[messaging]` table of a project's `.ai-memory.toml`.
+# [messaging]
+# inbox_capacity = 256
+
 # Session-start unfinished-session recovery. deliver_on_session_start true
 # (the default) renders the bounded recovery snapshot and its backfill marker.
 # False skips only that snapshot; the source session stays open and the brief,
