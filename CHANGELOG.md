@@ -13,11 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
-- Added `rerank_candidate_chars` (`AI_MEMORY_RERANK_CANDIDATE_CHARS`, `1..=8000`)
-  and `rerank_candidate_window` (`AI_MEMORY_RERANK_CANDIDATE_WINDOW`) so `llm`
-  and `rerank-api` rerankers can judge up to `N` characters of each page body
-  (optionally preceded by the FTS snippet) instead of only the 600-byte FTS
-  snippet, while keeping client-visible `hit.snippet` values unchanged.
+- Added `rerank_candidate_chars` (`AI_MEMORY_RERANK_CANDIDATE_CHARS`, `1` to
+  `8000`) and `rerank_candidate_window` (`AI_MEMORY_RERANK_CANDIDATE_WINDOW`).
+  With them the `llm` and `rerank-api` rerankers judge up to that many
+  characters of each candidate's page body, optionally preceded by the FTS
+  snippet, instead of only the 600-byte snippet, so a fact far into a long page
+  can still promote it. Both are off by default; the hits returned to clients
+  keep their usual snippets, and other rerankers ignore the settings. (#3001,
+  #3002)
 
 - Added **JetBrains Junie CLI** (`junie`, alias `junie-cli`) support across
   the workspace: `AgentKind::Junie` and SQLite migration `V126`;

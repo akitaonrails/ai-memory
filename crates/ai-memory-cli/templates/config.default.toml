@@ -154,13 +154,15 @@ log_level = "info"
 # relevant page can be promoted from. Env equivalent: `AI_MEMORY_RERANK_OVERFETCH`.
 # rerank_overfetch = 3
 
-# Optional per-candidate character budget (`1..=8000`) for page body prefixes
-# sent to `llm` or `rerank-api` rerankers instead of the 600-byte FTS snippet.
-# Client-visible snippets stay unchanged. Env equivalent: `AI_MEMORY_RERANK_CANDIDATE_CHARS`.
+# Characters of each candidate's page body (`1` to `8000`) that the `llm` or
+# `rerank-api` reranker judges instead of the 600-byte FTS snippet. The budget
+# covers the whole candidate text; larger values make each rerank call bigger
+# and slower. Client-visible snippets stay unchanged and other rerankers ignore
+# it. Env equivalent: `AI_MEMORY_RERANK_CANDIDATE_CHARS`.
 # rerank_candidate_chars = 2000
 
-# When `true` alongside `rerank_candidate_chars`, prepend the FTS snippet ahead
-# of the page body prefix separated by a blank line. Env equivalent:
+# When `true` alongside `rerank_candidate_chars`, start the candidate text with
+# the FTS snippet, then a blank line, then the page body. Env equivalent:
 # `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
 # rerank_candidate_window = false
 

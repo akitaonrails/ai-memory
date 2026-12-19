@@ -4098,14 +4098,16 @@ fn configure_consolidator(
     {
         tracing::warn!("rerank_llm_format is set but reranker is not `llm`; it is ignored");
     }
-    if config.rerank_candidate_chars.is_some()
-        && !matches!(
-            reranker_backend,
-            None | Some(RerankerBackend::Llm | RerankerBackend::RerankApi)
-        )
-    {
+    // Only these two backends read past the 600-byte snippet budget. Every
+    // other one would truncate a body prefix back to 600 bytes, so it would
+    // judge the page's opening instead of the FTS window around the match.
+    let body_candidates = matches!(
+        reranker_backend,
+        Some(RerankerBackend::Llm | RerankerBackend::RerankApi)
+    );
+    if config.rerank_candidate_chars.is_some() && reranker_backend.is_some() && !body_candidates {
         tracing::warn!(
-            "rerank_candidate_chars is set but the selected reranker keeps the default 600-byte snippet budget"
+            "rerank_candidate_chars is set but the selected reranker is not `llm` or `rerank-api`; it is ignored"
         );
     }
     if let Some(backend) = reranker_backend {
@@ -4246,8 +4248,8 @@ fn configure_consolidator(
         let stage = ai_memory_llm::RerankStage::new(reranker)
             .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs))
             .with_overfetch(config.rerank_overfetch)
-            .with_candidate_chars(config.rerank_candidate_chars)
-            .with_candidate_window(config.rerank_candidate_window);
+            .with_candidate_chars(config.rerank_candidate_chars.filter(|_| body_candidates))
+            .with_candidate_window(config.rerank_candidate_window && body_candidates);
         server = server.with_rerank_stage(stage);
     }
     Ok(ConsolidatorSetup {
