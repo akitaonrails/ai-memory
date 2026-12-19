@@ -3331,6 +3331,62 @@ mod tests {
         }
     }
 
+    /// The quoted rules scan a value up to its closing quote, so input full of
+    /// opened quotes that never close, or of keys whose values stop short of
+    /// the floor, is the worst case for them. The scrub must stay linear in
+    /// the input: an 8x larger input may cost at most 32x the time, well
+    /// short of the 64x a quadratic scan would need, and the hostile inputs
+    /// keep their bytes or lose only the secret.
+    #[test]
+    fn quoted_value_rules_stay_linear_on_hostile_input() {
+        let sanitizer = s();
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 6] = [
+            ("unclosed double quote", |n| {
+                format!("{{\"password\":\"{}", "a!".repeat(n / 2))
+            }),
+            ("unclosed single quote", |n| {
+                format!("{{'password': '{}", "a!".repeat(n / 2))
+            }),
+            ("keys under the floor", |n| {
+                "\"password\":\"a!".repeat(n / 14)
+            }),
+            ("bare token keys", |n| " token:'ab!".repeat(n / 11)),
+            ("escaped quotes", |n| {
+                format!("password:\\\\\\\"{}", "\\".repeat(n))
+            }),
+            ("many secrets", |n| {
+                "{\"password\":\"p@ss0000w0rd!\"}".repeat(n / 28)
+            }),
+        ];
+        let fastest = |input: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let out = sanitizer.scrub(input);
+                    (started.elapsed(), out)
+                })
+                .min_by_key(|(elapsed, _)| *elapsed)
+                .unwrap()
+        };
+        for (name, shape) in shapes {
+            let small = shape(32 * 1024);
+            let large = shape(256 * 1024);
+            let (small_time, _) = fastest(&small);
+            let (large_time, out) = fastest(&large);
+            assert!(
+                large_time < small_time * 32 + std::time::Duration::from_millis(50),
+                "{name}: 32 KiB took {small_time:?}, 256 KiB took {large_time:?}"
+            );
+            if name == "many secrets" {
+                assert!(!out.contains("p@ss0000w0rd!"), "{name} leaked");
+                assert!(out.contains("[REDACTED:auth_header]"), "{name}");
+            } else {
+                assert_eq!(out, large, "{name} must stay byte-identical");
+            }
+        }
+    }
+
     /// Page bodies and observations are replayed to a terminal by
     /// `ai-memory read-page` / `search`, and a NUL makes the markdown file
     /// binary, so `grep` skips it and git stops diffing it.
