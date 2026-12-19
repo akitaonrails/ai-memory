@@ -115,6 +115,14 @@ version in [`docs/changelog/`](docs/changelog/):
   imported as caption text. The importer README also no longer mentions a
   `--max-file-bytes` flag that does not exist; the document source cap is a
   fixed 32 MiB. (#2982)
+- Kept page attribution out of an admission webhook's hands. The chain ran
+  after `last_modified_by` was stamped, so a webhook could rewrite or drop
+  the block and move the write onto another operator, and a non-object
+  `frontmatter` mutation replaced the whole page's metadata. Attribution is
+  now re-stamped from the authenticated actor after the chain on single,
+  batch and auto-improve approval writes, and a non-object mutation keeps
+  the pre-chain object; the webhook's other frontmatter additions still
+  land. The payload sent to webhooks is unchanged. (#3032)
 - Matched regional language tags to their catalog. Only `en`, `en-US`,
   `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
   `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
