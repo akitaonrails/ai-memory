@@ -3839,6 +3839,108 @@ async fn merge_project_refuses_open_sessions_and_foreign_ids() {
 }
 
 #[tokio::test]
+async fn merge_project_refuses_reserved_scopes() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let source = store
+        .writer
+        .get_or_create_project(ws, "source", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "target", None)
+        .await
+        .unwrap();
+    let private_profile = "_profile.00000000000000000000000000000001";
+
+    // Refuse by name before any reserved scope exists (422, not 404).
+    for reserved in [
+        ai_memory_core::GLOBAL_SCOPE_PROJECT,
+        " _global ",
+        ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        private_profile,
+    ] {
+        for confirm in [false, true] {
+            for body in [
+                json!({
+                    "workspace": "default",
+                    "from": reserved,
+                    "into": "target",
+                    "confirm": confirm,
+                }),
+                json!({
+                    "workspace": "default",
+                    "from": "source",
+                    "into": reserved,
+                    "confirm": confirm,
+                }),
+            ] {
+                let resp = post(state.clone(), "/admin/merge-project", body).await;
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+    }
+
+    // Refuse by project id once the reserved scopes exist.
+    for name in [
+        ai_memory_core::GLOBAL_SCOPE_PROJECT,
+        ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        private_profile,
+    ] {
+        let reserved = store
+            .writer
+            .get_or_create_project(ws, name, None)
+            .await
+            .unwrap();
+        for body in [
+            json!({
+                "workspace": "default",
+                "from_project_id": reserved.to_string(),
+                "into_project_id": source.to_string(),
+                "confirm": true,
+            }),
+            json!({
+                "workspace": "default",
+                "from_project_id": source.to_string(),
+                "into_project_id": reserved.to_string(),
+                "confirm": true,
+            }),
+        ] {
+            let resp = post(state.clone(), "/admin/merge-project", body).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert!(
+            store
+                .reader
+                .find_project(ws, name.to_string())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Control: ordinary projects in the same workspace still merge.
+    let ok = post(
+        state,
+        "/admin/merge-project",
+        json!({
+            "workspace": "default",
+            "from": "source",
+            "into": "target",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn concurrent_project_merges_have_one_winner_without_losing_the_page() {
     let tmp = TempDir::new().unwrap();
     let (state, store) = make_state(&tmp).await;
