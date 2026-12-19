@@ -23003,17 +23003,25 @@ pub(crate) mod tests {
             crate::AccessMode::Restricted,
         )
         .unwrap();
-        let global =
-            get_or_create_project(&mut conn, &ws, ai_memory_core::GLOBAL_SCOPE_PROJECT, None)
-                .unwrap();
 
-        for target in [ai_memory_core::GLOBAL_SCOPE_PROJECT, " _global "] {
-            for candidate in [proj, restricted] {
-                let err = rename_project(&mut conn, &ws, &candidate, target, None)
-                    .expect_err("renaming onto _global must be refused");
-                assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+        // Onto `_global`, both before the scope exists (where the name is
+        // free and only this guard stops the hijack) and after (where the
+        // refusal must still say why rather than report a taken name).
+        let mut global = None;
+        for _ in 0..2 {
+            for target in [ai_memory_core::GLOBAL_SCOPE_PROJECT, " _global "] {
+                for candidate in [proj, restricted] {
+                    let err = rename_project(&mut conn, &ws, &candidate, target, None)
+                        .expect_err("renaming onto _global must be refused");
+                    assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+                }
             }
+            global = Some(
+                get_or_create_project(&mut conn, &ws, ai_memory_core::GLOBAL_SCOPE_PROJECT, None)
+                    .unwrap(),
+            );
         }
+        let global = global.unwrap();
 
         for target in ["old-global", ai_memory_core::GLOBAL_SCOPE_PROJECT] {
             let err = rename_project(&mut conn, &ws, &global, target, None)

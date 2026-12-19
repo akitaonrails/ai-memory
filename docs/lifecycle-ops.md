@@ -412,9 +412,9 @@ What happens:
 
 1. Look up `(workspace_id, project_id)` by current name. 404 on
    miss.
-2. Validate both `from` and `to`: non-empty, no `/`, no leading/trailing
-   whitespace, and neither may be a reserved scope (`_global`, `_profile`,
-   `_profile.<user id>`). 422 on bad input.
+2. Validate the new name: non-empty, no `/`, no leading/trailing
+   whitespace. Neither the current nor the new name may be a reserved
+   scope (`_global`, `_profile`, `_profile.<user id>`). 422 on bad input.
 3. `UPDATE projects SET name = ? WHERE id = ?`. UNIQUE-violation on
    the `(workspace_id, name)` index → 422 with "name taken".
    In the same transaction, re-resolve links that name the old or new project
@@ -439,14 +439,14 @@ its link.
 Reserved scopes (`_global`, `_profile`, `_profile.<user id>`) cannot be
 renamed away or used as a destination (`422`): lookups find them strictly
 by name, and `default/_global` is read-open by construction even when a
-project row carries `access_mode = 'restricted'`, so renaming another
-project onto `_global` would strand global preferences or expose restricted
-pages (#3017).
+project row carries `access_mode = 'restricted'`. Renaming `_global` away
+would strand global preferences, and renaming a restricted project onto it
+would make its pages readable by everyone (#3017).
 
 Failure modes:
 
 - **`to` name already exists in this workspace** → 422.
-- **`from` or `to` invalid (empty, slash, whitespace, or a reserved `_global` / `_profile*` scope)** → 422.
+- **`to` invalid (empty, slash, whitespace), or `from` or `to` a reserved `_global` / `_profile*` scope** → 422.
 - **Source `from` not found** → 404.
 - **Manifest refresh/checkpoint failed after commit** → 200 with
   `manifest_warning`; the SQL rename remains committed and startup manifest

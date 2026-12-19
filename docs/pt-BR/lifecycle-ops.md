@@ -411,8 +411,8 @@ O que acontece:
 
 1. Pesquisa `(workspace_id, project_id)` pelo nome atual. 404 se não
    encontrar.
-2. Valida o nome atual e o novo nome: não vazio, sem `/`, sem espaços em
-   branco no início ou fim, e nenhum dos dois pode ser um escopo reservado
+2. Valida o novo nome: não vazio, sem `/`, sem espaços em branco no
+   início ou fim. Nem o nome atual nem o novo podem ser um escopo reservado
    (`_global`, `_profile`, `_profile.<id do usuário>`). 422 em entrada inválida.
 3. `UPDATE projects SET name = ? WHERE id = ?`. Violação de UNIQUE
    no índice `(workspace_id, name)` → 422 com "name taken".
@@ -440,13 +440,14 @@ Escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) não
 podem ser renomeados para outro nome nem usados como destino (`422`): as
 buscas os encontram estritamente pelo nome, e `default/_global` é aberto para
 leitura por construção mesmo quando uma linha de projeto tem
-`access_mode = 'restricted'`, portanto renomear outro projeto para `_global`
-isolaria preferências globais ou exporia páginas restritas (#3017).
+`access_mode = 'restricted'`. Renomear `_global` para outro nome isolaria as
+preferências globais, e renomear um projeto restrito para `_global` tornaria
+suas páginas legíveis por todos (#3017).
 
 Modos de falha:
 
 - **Nome `to` já existe neste espaço de trabalho** → 422.
-- **`from` ou `to` inválido (vazio, barra, espaços em branco ou escopo reservado `_global` / `_profile*`)** → 422.
+- **`to` inválido (vazio, barra, espaços em branco), ou `from` ou `to` um escopo reservado `_global` / `_profile*`** → 422.
 - **Origem `from` não encontrada** → 404.
 - **Atualização de manifesto/ponto de verificação falhou após a confirmação** → 200 com
   `manifest_warning`; a renomeação no SQL permanece confirmada e o backfill
