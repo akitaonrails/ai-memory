@@ -445,6 +445,10 @@ version in [`docs/changelog/`](docs/changelog/):
   when the notification count showed one waiting. Full history keeps expired
   messages until the next forget sweep. (#2857)
 
+- Stopped stale inbox tabs from starting an edit after a message expired.
+  The web history marks the message as expired and the next forget sweep can
+  still remove it. Edits already in progress remain available. (#2857)
+
 - Preserved the later cooldown deadline when overlapping embedding requests
   fail on the same API key, so a shorter retry hint does not send traffic
   back to the key early. (#2776)

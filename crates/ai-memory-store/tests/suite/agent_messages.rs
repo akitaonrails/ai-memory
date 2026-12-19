@@ -1852,6 +1852,44 @@ async fn cancel_skips_expired_mail_before_the_forget_sweep() {
     }
 }
 
+/// An edit begun after expiry would move the message out of reach of
+/// the forget sweep. A hold taken before expiry still belongs to its editor.
+#[tokio::test]
+async fn expired_mail_cannot_be_taken_for_editing_before_the_forget_sweep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let send = |body| {
+        let mut m = message(a, b, body);
+        m.expires_at = in_an_hour();
+        store.writer.insert_message(m)
+    };
+    let stale = send("stale").await.unwrap();
+    let held = send("already held").await.unwrap();
+    let edit = |id| store.writer.begin_message_edit(b.0, b.1, id);
+    assert!(edit(held).await.unwrap().is_some());
+    expire_now(&store, stale);
+    expire_now(&store, held);
+
+    assert!(edit(stale).await.unwrap().is_none());
+    for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+        let removed = store
+            .writer
+            .purge_expired_messages(b.0, b.1, now_us(), mode)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+    }
+    assert!(
+        store
+            .writer
+            .finish_message_edit(b.0, b.1, held, None)
+            .await
+            .unwrap()
+    );
+}
+
 /// The forget sweep's message pass deletes only this inbox's expired pending
 /// mail (#2857): a preview counts without deleting, a claimed message past
 /// its expiry is history and stays, and another project's expired mail is

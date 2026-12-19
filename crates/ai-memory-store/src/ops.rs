@@ -8158,6 +8158,7 @@ pub fn purge_expired_messages(
 /// `pending` becomes `editing` in one guarded `UPDATE` scoped to the recipient
 /// coordinate, so a message that another session already popped, a foreign
 /// project's message and an unknown id all change nothing and return `None`.
+/// Expired mail must stay pending so the forget sweep can remove it.
 /// While the row is `editing` no claim path can select it. The returned row is
 /// the content to edit.
 pub fn begin_message_edit(
@@ -8169,14 +8170,17 @@ pub fn begin_message_edit(
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE agent_messages SET state = 'editing' \
-         WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 \
-           AND state = 'pending'",
-        params![
-            id.as_bytes(),
-            to_workspace_id.as_bytes(),
-            to_project_id.as_bytes()
-        ],
+        &format!(
+            "UPDATE agent_messages SET state = 'editing' \
+             WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+               AND state = 'pending' AND {UNEXPIRED_MESSAGE_PREDICATE}"
+        ),
+        rusqlite::named_params! {
+            ":id": id.as_bytes(),
+            ":ws": to_workspace_id.as_bytes(),
+            ":proj": to_project_id.as_bytes(),
+            ":now": now,
+        },
     )?;
     if changed == 0 {
         return Ok(None);
