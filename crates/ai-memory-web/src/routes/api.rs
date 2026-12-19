@@ -82,7 +82,32 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             "/workspaces/{workspace}/projects/{project}/graph",
             axum::routing::get(project_graph_handler),
         )
+        .layer(axum::middleware::map_response(json_input_errors))
         .with_state(state)
+}
+
+// Axum rejects malformed queries and JSON before our handlers can use
+// json_error. Keep the extractor's status and diagnostic in the API envelope.
+async fn json_input_errors(response: Response) -> Response {
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY
+    ) || !response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/plain"))
+    {
+        return response;
+    }
+    let message = match axum::body::to_bytes(response.into_body(), 4096).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => "invalid request".to_owned(),
+    };
+    json_error(status, message)
 }
 
 /// Prevent browser reuse of a response whose body depends on request identity.
