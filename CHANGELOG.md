@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Added
+
+- Added the opt-in `settled_first=true` parameter to project JSON briefing.
+  It includes up to eight settled decision and rule references without changing
+  the default response.
+
 ### Fixed
 
 - Made the relay and importer scrub the same credential shapes as the
