@@ -479,6 +479,9 @@ version in [`docs/changelog/`](docs/changelog/):
   by ID or clearing the outbox used to count expired messages as cancelled
   and move them into history instead. (#2857)
 
+- Fixed broadcast receipt lookups returning a claim time after cancellation
+  or expiry. They now return `unknown` even before the next purge. (#3012)
+
 - A periodic re-import of an external conversation no longer re-duplicates the
   transcript once its ingest keys age past the 30-day ordinary-key TTL. The
   importer now asks the server to retain each event's ingest key for the
