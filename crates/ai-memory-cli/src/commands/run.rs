@@ -4277,6 +4277,7 @@ async fn exec_under_ai_jail(
         launch.support.supports("no-save-config"),
         toggles,
         folders,
+        &config.server_url,
     );
     eprintln!("{}", jail_summary(toggles, project_config, folders));
     supervise_under_ai_jail(
@@ -4306,7 +4307,9 @@ fn legacy_jail_argv(
     no_save_config: bool,
     toggles: &[JailToggleChoice],
     folders: &[super::jail_folders::ExtraFolder],
+    server_url: &str,
 ) -> Vec<OsString> {
+    let reach = crate::ai_memory_workstream::jail_contract::server_reach(server_url);
     build_ai_jail_invocation(
         exe,
         forwarded,
@@ -4318,6 +4321,7 @@ fn legacy_jail_argv(
             .iter()
             .map(|folder| (folder.path.as_path(), folder.writable))
             .collect::<Vec<_>>(),
+        Some(reach),
     )
 }
 
@@ -8219,6 +8223,7 @@ mod tests {
             true,
             &[],
             &[],
+            "http://127.0.0.1:49374",
         );
         let rendered: Vec<String> = argv
             .iter()
@@ -8251,6 +8256,7 @@ mod tests {
             true,
             &[],
             &[],
+            "http://127.0.0.1:49374",
         );
         let rendered: Vec<String> = automatic
             .iter()

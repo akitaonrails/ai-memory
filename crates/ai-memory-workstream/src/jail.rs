@@ -7,6 +7,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::jail_contract::ServerReach;
+
 /// Environment variable names forwarded into ai-jail with `--env NAME`, when
 /// actually set in the current process environment. ai-jail clears the
 /// environment by default and re-adds only what is explicitly named, so a
@@ -892,8 +894,16 @@ pub fn build_ai_jail_invocation(
     no_save_config: bool,
     toggles: &[JailToggleChoice],
     folders: &[(&Path, bool)],
+    reach: Option<ServerReach>,
 ) -> Vec<OsString> {
-    let mut argv = vec![OsString::from("--network")];
+    let mut argv = Vec::with_capacity(4 + folders.len() * 2);
+    match reach {
+        Some(ServerReach::Loopback { port }) => {
+            argv.push(OsString::from("--forward-port"));
+            argv.push(OsString::from(port.to_string()));
+        }
+        _ => argv.push(OsString::from("--network")),
+    }
     if agent_state {
         argv.push(OsString::from("--agent-state"));
     }
@@ -1067,7 +1077,7 @@ mod tests {
             OsString::from("--yolo"),
         ];
         let present = ["AI_MEMORY_SERVER_URL", "ANTHROPIC_API_KEY"];
-        let argv = build_ai_jail_invocation(exe, &forwarded, &present, true, true, &[], &[]);
+        let argv = build_ai_jail_invocation(exe, &forwarded, &present, true, true, &[], &[], None);
         assert_eq!(
             strings(&argv),
             [
@@ -1090,7 +1100,7 @@ mod tests {
     #[test]
     fn build_ai_jail_invocation_omits_agent_state_when_none() {
         let exe = Path::new("/usr/local/bin/ai-memory");
-        let argv = build_ai_jail_invocation(exe, &[], &[], false, false, &[], &[]);
+        let argv = build_ai_jail_invocation(exe, &[], &[], false, false, &[], &[], None);
         assert_eq!(
             strings(&argv),
             ["--network", "--", "/usr/local/bin/ai-memory"]
@@ -1098,10 +1108,50 @@ mod tests {
     }
 
     #[test]
+    fn build_ai_jail_invocation_uses_forward_port_for_loopback_reach() {
+        let exe = Path::new("/bin/ai-memory");
+        // A loopback server must not get the full `--network` grant: bridge the
+        // host port instead, matching the contract path.
+        let argv = strings(&build_ai_jail_invocation(
+            exe,
+            &[],
+            &["AI_MEMORY_SERVER_URL"],
+            false,
+            false,
+            &[],
+            &[],
+            Some(ServerReach::Loopback { port: 49374 }),
+        ));
+        assert_eq!(
+            strings(&argv),
+            ["--forward-port", "49374", "--", "/bin/ai-memory"]
+        );
+    }
+
+    #[test]
+    fn build_ai_jail_invocation_uses_network_for_remote_reach() {
+        let exe = Path::new("/bin/ai-memory");
+        let argv = strings(&build_ai_jail_invocation(
+            exe,
+            &[],
+            &[],
+            false,
+            false,
+            &[],
+            &[],
+            Some(ServerReach::Network),
+        ));
+        assert_eq!(
+            strings(&argv),
+            ["--network", "--", "/bin/ai-memory"]
+        );
+    }
+
+    #[test]
     fn build_ai_jail_invocation_only_forwards_present_env_names() {
         let exe = Path::new("/bin/ai-memory");
         let argv =
-            build_ai_jail_invocation(exe, &[], &["CLAUDE_CONFIG_DIR"], false, false, &[], &[]);
+            build_ai_jail_invocation(exe, &[], &["CLAUDE_CONFIG_DIR"], false, false, &[], &[], None);
         assert_eq!(
             strings(&argv),
             [
@@ -1137,6 +1187,7 @@ mod tests {
             true,
             &[],
             &[],
+            None,
         ));
         let separator = argv
             .iter()
@@ -1319,6 +1370,7 @@ mod tests {
                 (Path::new("/home/u/Projects/ai-jail"), false),
                 (Path::new("/home/u/Projects/tap"), true),
             ],
+            None,
         ));
         let separator = argv.iter().position(|arg| arg == "--").unwrap();
         let mounts = &argv[..separator];
@@ -1766,6 +1818,7 @@ mod tests {
             true,
             &toggles,
             &[],
+            None,
         ));
         assert_eq!(
             argv,
