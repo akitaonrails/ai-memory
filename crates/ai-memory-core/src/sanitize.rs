@@ -773,19 +773,22 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // Provider-specific env-var assignments (kept explicit for clarity
     // and so that bare `OPENAI_API_KEY=anything-at-all` still triggers
     // even without `sk-` shape). In this rule and the three below, a quoted
-    // value ends at its closing quote, escapes inside it included: compact
-    // JSON has no whitespace for `\S+` to stop at, so it would redact the
-    // rest of the stored result and leave it unparseable. Text glued to the
-    // closing quote (`"abc"tail`, shell concatenation) stays part of the
-    // value; a JSON delimiter after the quote ends it.
+    // value (double- or single-quoted) ends at its closing quote, escapes
+    // inside it included (`\'` and POSIX `'\''` for single quotes): compact
+    // JSON and Python/Node dicts have no whitespace for `\S+` to stop at, so
+    // `\S+` would redact the rest of the stored result and leave it
+    // unparseable, while a single-quoted value with spaces would stop at the
+    // first space and leak the tail. Text glued to the closing quote
+    // (`"abc"tail` or `'abc'tail`, shell concatenation) stays part of the
+    // value; a delimiter after the quote ends it.
     (
-        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Generic env-var catch-all: any *_KEY / *_TOKEN / *_SECRET /
     // *_PASSWORD / *_CREDENTIAL[S] / *_PRIVATE_KEY assignment.
     (
-        r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // The suffixes one step outside those: `*_KEY_ID` (the other half of an
@@ -795,7 +798,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // convention: as code identifiers (`api_key_id`, `password_salt`) they are
     // ordinary column and field names, and redaction is irreversible.
     (
-        r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
@@ -808,7 +811,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // <https://guides.rubyonrails.org/security.html#session-storage>
     // <https://hexdocs.pm/phoenix/deployment.html#handling-of-your-application-secrets>
     (
-        r#"(?i)\bsecret_key_base(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)\bsecret_key_base(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Filesystem paths that commonly contain credentials. The separator
@@ -1463,7 +1466,7 @@ mod tests {
         }
         assert_eq!(
             s().scrub(&format!("secret_key_base = '{secret}'")),
-            "[REDACTED:env_secret]"
+            "[REDACTED:env_secret]'"
         );
     }
 
