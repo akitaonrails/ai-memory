@@ -994,6 +994,109 @@ ai_memory_marker_qs() {
     printf '%s' "$qs"
 }
 
+# Extract the `[capture] ignore_paths` glob patterns from the nearest marker
+# for cwd "$1". Prints one pattern per line, or nothing when the marker has no
+# `[capture] ignore_paths`. Mirrors the server's `CaptureConfig.ignore_paths`
+# so shell hooks enforce the same exclusions the native hook computes
+# client-side (#capture-exclusion shell gap). Patterns may be quoted or bare;
+# unsupported glob characters (`! { } [ ] ( ) | ^ $ %`) are rejected by the
+# server anyway, so we match literally with `**` as a wildcard for any path.
+ai_memory_ignore_paths_for_marker() {
+    marker="$1"
+    [ -f "$marker" ] || return 0
+    # Grab everything after `ignore_paths = [` up to the matching `]`.
+    ai_memory_strip_utf8_bom <"$marker" \
+        | LC_ALL=C awk '
+            BEGIN { in_arr = 0; buf = "" }
+            /^[[:space:]]*\[capture\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /ignore_paths[[:space:]]*=/ {
+                line = $0
+                sub(/.*ignore_paths[[:space:]]*=[[:space:]]*/, "", line)
+                sub(/#.*/, "", line)
+                if (line ~ /\[/) { in_arr = 1; buf = line }
+                else if (in_arr) { buf = buf " " line }
+                if (in_arr && line ~ /\]/) {
+                    gsub(/.*\[/, "", buf)
+                    gsub(/\].*/, "", buf)
+                    print buf
+                    in_arr = 0; buf = ""
+                }
+            }
+        '
+}
+
+# Whether path "$1" matches any ignore_paths pattern read from marker "$2".
+# Patterns are newline-separated (one per line). `**` matches any path
+# including slashes; `*` matches within a single segment. An empty pattern
+# list means nothing is ignored (return 0 / not ignored).
+ai_memory_match_ignore_paths() {
+    path="$1"; marker="$2"
+    [ -z "$path" ] && return 0
+    [ -f "$marker" ] || return 0
+    patterns=$(ai_memory_ignore_paths_for_marker "$marker")
+    [ -n "$patterns" ] || return 0
+    # Normalize: make the path relative to the marker dir for relative patterns.
+    marker_dir=$(dirname "$marker")
+    case "$path" in
+        /*) ;; # absolute: compare as-is against absolute patterns
+        *) path="$marker_dir/$path" ;;
+    esac
+    # Collapse duplicate slashes and trailing slash.
+    path=$(printf '%s' "$path" | sed -E 's#/+#/#g; s#/$##')
+    while IFS= read -r pat; do
+        [ -z "$pat" ] && continue
+        # Strip surrounding quotes.
+        pat=$(printf '%s' "$pat" | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/')
+        [ -z "$pat" ] && continue
+        case "$pat" in
+            */**)
+                base=$(printf '%s' "$pat" | sed 's#/\*\*$##')
+                # Match the base dir or anything under it.
+                case "$path" in
+                    "$base"|"$base"/* ) return 0 ;;
+                esac ;;
+            */*)
+                # Exact path match (possibly with trailing slash stripped).
+                pat=$(printf '%s' "$pat" | sed 's#/$##')
+                [ "$path" = "$pat" ] && return 0 ;;
+            *)
+                # Basename or segment match: match against any path segment.
+                case "/$path/" in
+                    *"/$pat/"* ) return 0 ;;
+                esac ;;
+        esac
+    done <<EOF
+$patterns
+EOF
+    return 1
+}
+
+# Extract the file path a tool event names, for ignore_paths matching.
+# Handles Claude Code `tool_input.path`, Cursor `tool_input.filePath`/`path`,
+# and Codex `tool_input.arguments.path`. Prints the path or nothing.
+ai_memory_extract_tool_path() {
+    payload="${1:-$(cat)}"
+    # Claude Code: tool_input.path
+    if rest=$(printf '%s' "$payload" | ai_memory_after_key tool_input); then
+        raw=$(printf '%s' "$rest" \
+            | sed -n -E 's/^[[:space:]]*"path"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
+            | head -n 1)
+        [ -n "$raw" ] && { ai_memory_json_unescape_path "$raw"; return 0; }
+        # Cursor: tool_input.filePath
+        raw=$(printf '%s' "$rest" \
+            | sed -n -E 's/^[[:space:]]*"filePath"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
+            | head -n 1)
+        [ -n "$raw" ] && { ai_memory_json_unescape_path "$raw"; return 0; }
+        # Codex: tool_input.arguments.path
+        raw=$(printf '%s' "$rest" \
+            | sed -n -E 's/^[[:space:]]*"arguments"[[:space:]]*:[[:space:]]*\{[^}]*"path"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
+            | head -n 1)
+        [ -n "$raw" ] && { ai_memory_json_unescape_path "$raw"; return 0; }
+    fi
+    return 1
+}
+
 # Build `&briefing=<v>[&briefing_budget=<v>]` from the `[briefing]` section
 # of the marker walked up from "$1" (the opt-in key "$2", by default
 # inject_on_session_start, + optional max_chars). Prints nothing when cwd is
@@ -1222,8 +1325,28 @@ ai_memory_post_hook() {
     case "$1" in
         *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) cat >/dev/null; return 0 ;;
     esac
-    _amurl=$(ai_memory_url_with_ingest_key "$1")
+    # [capture] ignore_paths enforcement: drop tool events naming an ignored
+    # path before anything reaches spool, transport, or storage. Mirrors the
+    # server's capture policy so shell hooks never leak an excluded file.
     _ambody=$(cat)
+    # Normalize the event name like the server's is_tool_event: lowercase,
+    # strip hyphens/underscores, so "post-tool-use" matches "posttooluse".
+    _am_event=$(printf '%s' "$1" | sed -n -E 's/.*[?&]event=([^&]*).*/\1/p' \
+        | tr '[:upper:]' '[:lower:]' | tr -d '-_')
+    case "$_am_event" in
+        pretooluse|posttooluse|tooluse)
+            _am_cwd=$(printf '%s' "$_ambody" | ai_memory_extract_cwd || printf '')
+            _am_marker=$(ai_memory_find_settings_marker "$_am_cwd" 2>/dev/null || printf '')
+            if [ -n "$_am_marker" ]; then
+                _am_path=$(printf '%s' "$_ambody" | ai_memory_extract_tool_path || printf '')
+                if [ -n "$_am_path" ] && ai_memory_match_ignore_paths "$_am_path" "$_am_marker"; then
+                    # Event targets an ignored path: drop it entirely.
+                    return 0
+                fi
+            fi
+            ;;
+    esac
+    _amurl=$(ai_memory_url_with_ingest_key "$1")
     _amhdr=$(ai_memory_auth_header_file || printf '')
     _amenvhdr=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
@@ -1305,9 +1428,9 @@ ai_memory_get_handoff() {
         fi
     fi
     if [ -n "$_amhdr" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
+        _amhandoff=$(curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
     else
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
+        _amhandoff=$(curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
     [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
     # Appending the status preserves the body's final newlines in the command
