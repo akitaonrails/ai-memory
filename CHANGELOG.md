@@ -418,7 +418,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved positional tabs in DOCX imports so values separated by a
   `w:ptab` in Word no longer run together in the extracted text. (#2911)
 - Stopped `ai-memory-importer document` from repeating text boxes in DOCX
-  and PPTX files that store both a modern drawing and a compatibility fallback.
+  and PPTX files that store both a modern drawing and a compatibility fallback. (#3048)
 - Fixed `list-projects` listing every workspace when `--workspace` was
   empty or contained only whitespace. Omit the flag to list all
   workspaces. (#1774, #2879)
