@@ -652,6 +652,16 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Move um projeto para um espaço de trabalho **diferente**. Diferente de `rename-project`
 (uma atualização de coluna no mesmo espaço de trabalho), este cruza o limite do espaço de trabalho.
+
+O escopo de preferências `_global` e perfis privados (`_profile.<user id>`)
+não podem ser movidos entre espaços de trabalho: `POST /admin/move-project`
+recusa ambos (por nome ou `project_id`) com `422`, e
+`ai_memory_store::ops::move_project_workspace` recusa ambos com
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` verifica todos
+os projetos de origem antes e recusa com `422`, sem mover nada, quando o espaço
+de trabalho de origem contém algum deles. Um `_profile` de espaço de trabalho
+continua podendo ser movido com seu espaço de trabalho.
+
 O destino decide qual das duas estratégias é executada, relatada como
 `moved_via` na resposta:
 

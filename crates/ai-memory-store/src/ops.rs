@@ -10255,6 +10255,10 @@ pub struct MergeProjectSummary {
 /// UPDATE violate `UNIQUE (workspace_id, name)` and the whole transaction
 /// rolls back — the caller must detect that merge case and route it through
 /// copy+purge instead.
+///
+/// The `_global` preferences scope and private profiles (`_profile.<user id>`)
+/// are refused with [`StoreError::InvalidProjectName`]; a workspace `_profile`
+/// remains movable (#3036).
 pub fn move_project_workspace(
     conn: &mut Connection,
     project_id: &ProjectId,
@@ -10266,6 +10270,30 @@ pub fn move_project_workspace(
     let pid = project_id.as_bytes();
     let from = from_workspace.as_bytes();
     let to = to_workspace.as_bytes();
+
+    let name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM projects WHERE id = ?1 AND workspace_id = ?2",
+            params![&pid[..], &from[..]],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let name = name.ok_or_else(|| {
+        StoreError::NotFound(format!(
+            "project {project_id} not found in source workspace {from_workspace}"
+        ))
+    })?;
+    if name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        return Err(StoreError::InvalidProjectName(format!(
+            "the {name} preferences scope stays in the default workspace and cannot be moved"
+        )));
+    }
+    if name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+        return Err(StoreError::InvalidProjectName(
+            "a private cross-project profile stays in the default workspace and cannot be moved"
+                .into(),
+        ));
+    }
 
     // Re-stamp child tables first (they carry the denormalized workspace_id),
     // then the project row last. Order is irrelevant inside the transaction,
@@ -19467,6 +19495,69 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(src_pages, 1, "rollback must preserve source pages");
+    }
+
+    #[test]
+    fn move_project_workspace_refuses_global_and_private_profiles() {
+        let (_tmp, mut conn, src_ws, _proj) = fresh_db();
+        let dst_ws = get_or_create_workspace(&mut conn, "elsewhere").unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let global = get_or_create_project(
+            &mut conn,
+            &src_ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        let (other_global, _) = get_or_create_project_as(
+            &mut conn,
+            &other_ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+            None,
+            crate::AccessMode::Restricted,
+        )
+        .unwrap();
+        let private_profile = get_or_create_project(
+            &mut conn,
+            &src_ws,
+            "_profile.00000000000000000000000000000001",
+            None,
+        )
+        .unwrap();
+        let ws_profile = get_or_create_project(
+            &mut conn,
+            &src_ws,
+            ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+            None,
+        )
+        .unwrap();
+
+        for (project, from, to) in [
+            (global, src_ws, dst_ws),
+            (other_global, other_ws, dst_ws),
+            (private_profile, src_ws, dst_ws),
+        ] {
+            let err = move_project_workspace(&mut conn, &project, &from, &to)
+                .expect_err("reserved scope move must be refused");
+            assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+        }
+
+        let ws_of = |conn: &Connection, id: &ProjectId| -> Vec<u8> {
+            conn.query_row(
+                "SELECT workspace_id FROM projects WHERE id = ?1",
+                params![id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ws_of(&conn, &global), src_ws.as_bytes().as_slice());
+        assert_eq!(ws_of(&conn, &other_global), other_ws.as_bytes().as_slice());
+        assert_eq!(ws_of(&conn, &private_profile), src_ws.as_bytes().as_slice());
+
+        // Control: a workspace `_profile` remains movable with its workspace.
+        move_project_workspace(&mut conn, &ws_profile, &src_ws, &dst_ws).unwrap();
+        assert_eq!(ws_of(&conn, &ws_profile), dst_ws.as_bytes().as_slice());
     }
 
     /// A true move re-resolves project-only cross-project edges so the live

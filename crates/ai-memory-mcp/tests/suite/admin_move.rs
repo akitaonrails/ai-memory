@@ -665,6 +665,117 @@ async fn move_project_refuses_a_private_profile() {
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+#[tokio::test]
+async fn move_project_refuses_global_scope() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let global = ai_memory_core::GLOBAL_SCOPE_PROJECT;
+    let ws_profile = ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT;
+
+    // Refuse by name before `_global` exists (422, not 404).
+    for project in [global, " _global "] {
+        let resp = post(
+            state.clone(),
+            "/admin/move-project",
+            json!({
+                "from_workspace": "default",
+                "project": project,
+                "to_workspace": "elsewhere",
+                "confirm": true,
+                "allow_lossy_merge": true,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let other_ws = store.writer.get_or_create_workspace("other").await.unwrap();
+    let default_global = store
+        .writer
+        .get_or_create_project(default_ws, global, None)
+        .await
+        .unwrap();
+    let other_global = store
+        .writer
+        .get_or_create_project(other_ws, global, None)
+        .await
+        .unwrap();
+
+    for body in [
+        json!({
+            "from_workspace": "default",
+            "project": "_global",
+            "to_workspace": "elsewhere",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "default",
+            "project_id": default_global.to_string(),
+            "to_workspace": "elsewhere",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "other",
+            "project": "_global",
+            "to_workspace": "default",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "other",
+            "project_id": other_global.to_string(),
+            "to_workspace": "default",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+    ] {
+        let resp = post(state.clone(), "/admin/move-project", body).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert!(
+        store
+            .reader
+            .find_project(default_ws, "_global".to_string())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .reader
+            .find_project(other_ws, "_global".to_string())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Control: a workspace `_profile` remains movable with its workspace.
+    store
+        .writer
+        .get_or_create_project(other_ws, ws_profile, None)
+        .await
+        .unwrap();
+    let ok = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "other",
+            "project": "_profile",
+            "to_workspace": "elsewhere",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
 /// The move carries the source page's existing embedding over instead of
 /// recomputing it. Proven by overwriting the source embedding with a
 /// recognisable marker vector: if the move re-embedded, the destination would

@@ -650,6 +650,16 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Moves a project into a **different** workspace. Unlike `rename-project`
 (a same-workspace column update), this crosses the workspace boundary.
+
+The `_global` preferences scope and private profiles (`_profile.<user id>`)
+cannot be moved across workspaces: `POST /admin/move-project` refuses both
+(by name or `project_id`) with `422`, and
+`ai_memory_store::ops::move_project_workspace` refuses both with
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` checks every
+source project first and refuses with `422` before moving anything when the
+source workspace holds either. A workspace `_profile` remains movable with its
+workspace.
+
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:
 
