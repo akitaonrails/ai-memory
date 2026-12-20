@@ -196,17 +196,16 @@ pub fn commit_sha() -> String {
 }
 
 pub fn hardware() -> String {
-    let model = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("model name"))
-                .map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string())
-        })
+    // Cross-platform CPU reporting so published benchmark numbers are auditable
+    // on Windows/macOS CI as well as Linux (the previous /proc/cpuinfo parse
+    // fell back to "unknown cpu" on those platforms).
+    let sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::new().cpu());
+    let model = sys
+        .cpus()
+        .first()
+        .map(|cpu| cpu.brand().to_string())
         .unwrap_or_else(|| "unknown cpu".into());
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(0);
+    let threads = sys.cpus().len();
     format!("{model} ({threads} threads)")
 }
 
