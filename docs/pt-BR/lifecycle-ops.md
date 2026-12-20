@@ -1713,6 +1713,46 @@ identificado e um sinalizador explícito para descartá-lo — acrescentaria
 superfície para o operador e um novo estado em disco sem ganho sobre uma
 reconstrução que simplesmente nunca suja o banco ativo.
 
+### Reparo do índice de links na inicialização
+
+O índice de links guarda os links que o Markdown de cada página produz, e uma
+gravação cujo conteúdo é igual ao da versão mais recente não é reindexada.
+Então, quando o leitor de links muda o que registra, as páginas que ninguém
+edita manteriam as linhas que o leitor antigo gravou. Antes do #3041, o leitor
+tratava como links os wikilinks dentro de blocos de código indentados, de
+blocos cercados dentro de citações e de trechos de código inline que cruzam uma
+quebra de linha, e essas linhas apareciam como backlinks e arestas do grafo a
+mais.
+
+O `serve` corrige isso uma vez por versão do leitor, em segundo plano, logo
+depois da inicialização. Ele percorre a versão mais recente de cada página em
+todos os workspaces e projetos, incluindo `_global` e os escopos de perfil,
+deriva de novo os links da página a partir do corpo e do frontmatter guardados
+no SQLite e substitui as linhas de link dessa página só quando elas diferem.
+Cada lote de páginas é uma transação do escritor, então as gravações em
+andamento se intercalam com ele. Linhas de página, versões, cadeias de
+substituição, arquivos e o histórico git da wiki não são tocados. O log
+registra o resultado: `link index repair completed`, com as páginas lidas e
+alteradas e as linhas removidas e adicionadas.
+
+A versão do leitor fica registrada na tabela `backfill_watermarks`
+(`link_index_scanner_version`) só depois que uma passada chega à última página
+sem nenhuma falha. Uma passada interrompida por um desligamento ou uma queda
+não registra nada, e o mesmo vale para uma que pulou uma página que não
+conseguiu ler (registrada como aviso com o nome da página). A próxima
+inicialização então lê tudo de novo desde o começo; as páginas já corrigidas
+custam uma leitura e nenhuma gravação. Um banco sem páginas registra a versão
+sem trabalho, e depois de registrada as próximas inicializações pulam a
+leitura. Medido em um banco sintético: 5.000 páginas levaram 0,3 s com todas
+alteradas e 0,06 s com nenhuma, 50.000 páginas levaram 3 s e 0,6 s, e uma
+gravação na fila atrás de um lote esperou no máximo 12 ms.
+
+Para corrigir uma página manualmente, reindexe-a: salve o arquivo (o observador
+o detecta) ou deixe a passada de reconciliação lê-lo. Uma reindexação cujo
+arquivo é igual à versão mais recente não grava versão nova, mas ainda atualiza
+as linhas de link daquela página. O `ai-memory reindex` reconstrói todas as
+linhas de link, já que só roda sobre um banco de dados limpo.
+
 ### Consolidação map-reduce (opcional)
 
 `[consolidation] chunk_input_tokens` (variável

@@ -3819,6 +3819,34 @@ impl Wiki {
         Ok(written)
     }
 
+    /// Pages the stored-link repair re-derives per writer transaction.
+    const LINK_REPAIR_BATCH: usize = 256;
+
+    /// Bring the stored link rows of every page, in every workspace and
+    /// project, up to [`crate::LINK_SCANNER_VERSION`] once (#3041): a page
+    /// indexed by an older scanner keeps the rows that scanner recorded
+    /// until its body changes, since an unchanged write is not re-indexed.
+    /// See [`ai_memory_store::WriterHandle::repair_link_index`] for the
+    /// batching, the recorded version and how an interrupted pass resumes.
+    /// Only link rows change; files, page rows and git history do not.
+    /// `cancelled` is polled between batches.
+    ///
+    /// # Errors
+    /// Returns [`WikiError`] for a store error.
+    pub async fn repair_link_index(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> WikiResult<ai_memory_store::LinkRepairSummary> {
+        Ok(self
+            .writer
+            .repair_link_index(
+                crate::LINK_SCANNER_VERSION,
+                Self::LINK_REPAIR_BATCH,
+                cancelled,
+            )
+            .await?)
+    }
+
     /// Repair the OKF `stale_after` that builds before this one copied
     /// verbatim from a date-only `expires_at` (docs/okf.md): the index rows
     /// in place through the writer, then each page's file, body and

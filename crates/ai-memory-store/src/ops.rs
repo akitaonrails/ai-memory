@@ -239,6 +239,11 @@ fn upsert_page_with_lineage_mode(
 /// The tombstone and any surviving manual version are checked in the upsert
 /// transaction, so a directory walk's earlier snapshot cannot authorize a
 /// write after a session purge. Explicit new page writes use `upsert_page`.
+///
+/// When the file matches the latest version, no version is written, but the
+/// page's stored links are still re-derived from its Markdown and replaced
+/// if they differ, so reindexing a page refreshes links recorded by an older
+/// link scanner (#3041).
 pub fn upsert_page_from_disk(
     conn: &mut Connection,
     page: &NewPage,
@@ -253,7 +258,22 @@ pub fn upsert_page_from_disk(
         &page.path,
         &page.frontmatter_json,
     )?;
+    let previous: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT id FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND is_latest = 1",
+            params![
+                page.workspace_id.as_bytes(),
+                page.project_id.as_bytes(),
+                page.path.as_str(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
     let id = upsert_page_in_tx(&tx, page, now, false)?;
+    if previous.as_deref() == Some(&id.as_bytes()[..]) {
+        crate::relink::refresh_unchanged(&tx, &id, relink)?;
+    }
     crate::relink::settle(&tx, relink)?;
     tx.commit()?;
     Ok(id)
@@ -3289,6 +3309,19 @@ fn page_sources_trust_class_in_tx(
 /// Workspace recorded on a scoped link. A project-only `[[_global:path]]`
 /// qualifier has no workspace in the source, but the reserved preferences
 /// project lives in [`ai_memory_core::DEFAULT_WORKSPACE_NAME`] (issue #1042).
+/// The `links` row key [`replace_page_links`] stores for `link`, without the
+/// source page id: `(to_workspace, to_project, to_path, link_type)`.
+pub(crate) fn link_row_key(link: &LinkTarget) -> (Option<String>, Option<String>, String, String) {
+    (
+        link_workspace_name(link).map(str::to_owned),
+        link.project.clone(),
+        link.path.as_str().to_string(),
+        link.relation
+            .map_or("references", ai_memory_core::Relation::as_str)
+            .to_string(),
+    )
+}
+
 fn link_workspace_name(link: &LinkTarget) -> Option<&str> {
     match (link.workspace.as_deref(), link.project.as_deref()) {
         (None, Some(ai_memory_core::GLOBAL_SCOPE_PROJECT)) => {

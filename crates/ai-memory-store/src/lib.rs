@@ -48,7 +48,7 @@ mod workstream;
 mod writer;
 
 pub use fts_query::{FtsStopwords, prepare_fts5_query};
-pub use relink::LinkExtractor;
+pub use relink::{LinkExtractor, LinkRepairBatch, LinkRepairCursor};
 
 pub use api_credentials::{AuthenticatedApiUser, generate_api_key, preview_for as api_key_preview};
 pub use auto_improve::{
@@ -167,7 +167,7 @@ pub use workstream::{
     StoredManagedRunStatus, StoredWorkstreamSummary, WorkstreamOperationalStatus,
     WorkstreamSelection, WorkstreamSelector,
 };
-pub use writer::{StartupContextAcceptance, WriterHandle};
+pub use writer::{LinkRepairSummary, StartupContextAcceptance, WriterHandle};
 
 /// Filename used inside the data dir's `db/` subdirectory.
 pub const DB_FILENAME: &str = "memory.sqlite";

@@ -437,6 +437,20 @@ struct StoredSource {
 /// Replace the links of the latest page `id` with the ones its stored
 /// Markdown yields against the pages of its project that exist now.
 fn relink_source(conn: &Connection, id: &PageId, extract: LinkExtractor) -> StoreResult<()> {
+    let Some((workspace_id, project_id, links)) = derive_stored_links(conn, id, extract)? else {
+        return Ok(());
+    };
+    crate::ops::replace_page_links(conn, id, &workspace_id, &project_id, &links)
+}
+
+/// The links the latest page `id`'s stored Markdown yields against the pages
+/// of its project that exist now, with the page's scope. `None` when `id` is
+/// not a latest page.
+fn derive_stored_links(
+    conn: &Connection,
+    id: &PageId,
+    extract: LinkExtractor,
+) -> StoreResult<Option<(WorkspaceId, ProjectId, Vec<LinkTarget>)>> {
     let row = conn
         .query_row(
             "SELECT workspace_id, project_id, path, body, frontmatter_json FROM pages \
@@ -454,7 +468,7 @@ fn relink_source(conn: &Connection, id: &PageId, extract: LinkExtractor) -> Stor
         )
         .optional()?;
     let Some(source) = row else {
-        return Ok(());
+        return Ok(None);
     };
     let workspace_id = WorkspaceId::from_slice(&source.workspace)?;
     let project_id = ProjectId::from_slice(&source.project)?;
@@ -472,7 +486,206 @@ fn relink_source(conn: &Connection, id: &PageId, extract: LinkExtractor) -> Stor
     if let Some(e) = failure.into_inner() {
         return Err(e);
     }
-    crate::ops::replace_page_links(conn, id, &workspace_id, &project_id, &links)
+    Ok(Some((workspace_id, project_id, links)))
+}
+
+/// Rows a link refresh removed from and added to one page's stored links.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinkDelta {
+    pub(crate) removed: u64,
+    pub(crate) added: u64,
+}
+
+impl LinkDelta {
+    fn changed(self) -> bool {
+        self.removed > 0 || self.added > 0
+    }
+}
+
+/// What identifies a stored link row of one page: the `links` primary key
+/// without `from_page_id`. `to_page_id` is left out: it follows from these
+/// and the pages that exist, and the page-change paths keep it current.
+type LinkRowKey = (Option<String>, Option<String>, String, String);
+
+/// Re-derive the links of the latest page `id` from its stored Markdown and
+/// replace its stored rows only when the derived set differs from them, so a
+/// page whose links are already current costs reads and no write.
+fn refresh_source(
+    conn: &Connection,
+    id: &PageId,
+    extract: LinkExtractor,
+) -> StoreResult<LinkDelta> {
+    let Some((workspace_id, project_id, links)) = derive_stored_links(conn, id, extract)? else {
+        return Ok(LinkDelta::default());
+    };
+    let derived: BTreeSet<LinkRowKey> = links.iter().map(crate::ops::link_row_key).collect();
+    let stored: BTreeSet<LinkRowKey> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT to_workspace, to_project, to_path, link_type FROM links \
+             WHERE from_page_id = ?1",
+        )?;
+        stmt.query_map(params![id.as_bytes()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    let delta = LinkDelta {
+        removed: stored.difference(&derived).count() as u64,
+        added: derived.difference(&stored).count() as u64,
+    };
+    if delta.changed() {
+        crate::ops::replace_page_links(conn, id, &workspace_id, &project_id, &links)?;
+    }
+    Ok(delta)
+}
+
+/// Refresh the stored links of `id`, a page an unchanged write left as it
+/// was, when the installed extractor now derives a different set from its
+/// stored Markdown (a scanner change since the page was indexed, #3041).
+/// Without an installed extractor nothing happens.
+pub(crate) fn refresh_unchanged(
+    conn: &Connection,
+    id: &PageId,
+    relink: Relinker,
+) -> StoreResult<()> {
+    if let Some(extract) = relink.extractor {
+        refresh_source(conn, id, extract)?;
+    }
+    Ok(())
+}
+
+/// The `backfill_watermarks` row (V104) holding the version of the link
+/// scanner every latest page's stored links were last derived with. The
+/// table maps a name to an integer, which is all a version needs, so the
+/// marker costs no migration.
+const LINK_INDEX_VERSION_KEY: &str = "link_index_scanner_version";
+
+/// The link-scanner version the stored link rows were last repaired to,
+/// `None` on a store that has never recorded one.
+pub(crate) fn link_index_version(conn: &Connection) -> StoreResult<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT max_rowid FROM backfill_watermarks WHERE name = ?1",
+            params![LINK_INDEX_VERSION_KEY],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Record that every latest page's links were derived with scanner `version`.
+pub(crate) fn mark_link_index_version(conn: &Connection, version: i64) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO backfill_watermarks (name, max_rowid) VALUES (?1, ?2) \
+         ON CONFLICT (name) DO UPDATE SET max_rowid = excluded.max_rowid",
+        params![LINK_INDEX_VERSION_KEY, version],
+    )?;
+    Ok(())
+}
+
+/// One batch of the stored-link repair ([`repair_link_index_batch`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LinkRepairBatch {
+    /// Latest pages whose links were re-derived.
+    pub scanned: u64,
+    /// Pages whose stored link rows were replaced.
+    pub changed: u64,
+    /// Link rows removed across the changed pages.
+    pub rows_removed: u64,
+    /// Link rows added across the changed pages.
+    pub rows_added: u64,
+    /// Pages skipped because their stored row could not be read or their
+    /// links could not be rewritten; each is logged.
+    pub failed: u64,
+    /// Where the next batch starts, `None` once the scan reached the end.
+    pub next: Option<LinkRepairCursor>,
+}
+
+/// Opaque resume point of the stored-link repair: the last page id a batch
+/// read, kept as raw bytes so a malformed id cannot stop the walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRepairCursor(Vec<u8>);
+
+/// Re-derive the stored links of up to `limit` latest pages ordered by id,
+/// starting after `after`, in one transaction, rewriting only the pages
+/// whose derived set differs from their stored rows (#3041).
+///
+/// Pages are walked by id rather than rowid: a `VACUUM` between batches can
+/// renumber `pages` rowids, never ids. A page written after the scan passed
+/// its id was indexed by the current scanner, so missing it is harmless.
+/// Each page runs inside its own savepoint, so a page that fails is rolled
+/// back, logged and counted, and the batch goes on.
+///
+/// # Errors
+/// [`StoreError::InvalidState`](crate::StoreError::InvalidState) when no link
+/// extractor is installed (no wiki attached), or the SQL error of the batch.
+pub(crate) fn repair_link_index_batch(
+    conn: &mut Connection,
+    relink: Relinker,
+    after: Option<&LinkRepairCursor>,
+    limit: usize,
+) -> StoreResult<LinkRepairBatch> {
+    let Some(extract) = relink.extractor else {
+        return Err(crate::StoreError::InvalidState(
+            "link index repair needs the wiki's link extractor".into(),
+        ));
+    };
+    let limit = limit.max(1);
+    let tx = conn.transaction()?;
+    let ids: Vec<Vec<u8>> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id FROM pages WHERE is_latest = 1 AND id > ?1 ORDER BY id LIMIT ?2",
+        )?;
+        // An empty blob sorts before every id.
+        let from: &[u8] = after.map_or(&[], |cursor| cursor.0.as_slice());
+        stmt.query_map(
+            params![from, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    };
+    let mut batch = LinkRepairBatch::default();
+    for raw in &ids {
+        batch.scanned += 1;
+        tx.execute_batch("SAVEPOINT link_index_repair_page")?;
+        let outcome = PageId::from_slice(raw)
+            .map_err(Into::into)
+            .and_then(|id| refresh_source(&tx, &id, extract));
+        match outcome {
+            Ok(delta) => {
+                tx.execute_batch("RELEASE link_index_repair_page")?;
+                if delta.changed() {
+                    batch.changed += 1;
+                    batch.rows_removed += delta.removed;
+                    batch.rows_added += delta.added;
+                }
+            }
+            Err(error) => {
+                tx.execute_batch(
+                    "ROLLBACK TO link_index_repair_page; RELEASE link_index_repair_page",
+                )?;
+                batch.failed += 1;
+                let path: Option<String> = tx
+                    .query_row(
+                        "SELECT path FROM pages WHERE id = ?1",
+                        params![raw],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                tracing::warn!(
+                    page = path.as_deref().unwrap_or("?"),
+                    %error,
+                    "link index repair skipped a page; it is retried at the next start"
+                );
+            }
+        }
+    }
+    tx.commit()?;
+    if ids.len() == limit {
+        batch.next = ids.last().cloned().map(LinkRepairCursor);
+    }
+    Ok(batch)
 }
 
 #[cfg(test)]
