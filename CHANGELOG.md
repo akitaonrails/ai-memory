@@ -140,8 +140,9 @@ version in [`docs/changelog/`](docs/changelog/):
   the pre-chain object; the webhook's other frontmatter additions still
   land. The payload sent to webhooks is unchanged. (#3032)
 - Refused moving the reserved `_global` preferences scope across workspaces in
-  `move-project` / `POST /admin/move-project` (and `merge-workspace`, by name
-  or `project_id`, returning `422`), and enforced both the `_global` and private
+  `move-project` / `POST /admin/move-project` (by name or `project_id`,
+  returning `422`) and in `merge-workspace`, which now checks every source
+  project before moving any, and enforced both the `_global` and private
   profile (`_profile.<user id>`) guards inside
   `ai_memory_store::ops::move_project_workspace`
   (`StoreError::InvalidProjectName`, mapped to `422` in `true_move_project`).

@@ -7734,6 +7734,21 @@ async fn handle_move_project(
     }
 }
 
+/// Why a project named `name` may not leave its workspace, or `None` when it
+/// may. `_global` and a private profile (`_profile.<user id>`) are found in
+/// `default` by name, so a move would strand them, and another workspace's
+/// `_global` moved into `default` would become the read-open global scope. A
+/// workspace `_profile` moves with its workspace (#3036).
+fn workspace_pinned_project_error(name: &str) -> Option<&'static str> {
+    if name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        Some("the _global preferences scope stays in the default workspace and cannot be moved")
+    } else if name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+        Some("a private cross-project profile stays in the default workspace and cannot be moved")
+    } else {
+        None
+    }
+}
+
 /// Validate one move request, pick the true-move vs copy-purge path, and
 /// execute it — returning the report as data (or the HTTP error a handler
 /// surfaces verbatim). Shared by `handle_move_project` (one move) and
@@ -7765,30 +7780,19 @@ async fn move_project_core(
         ));
     }
 
-    // `_global` and a private profile (`_profile.<user id>`) are found in
-    // `default` by name; moving either across workspaces would strand it or
-    // promote another workspace's `_global` into the read-open `default/_global`
-    // scope. (A workspace `_profile` may move with its workspace: it lands in,
-    // or merges into, the target's own profile.) Checked on the requested NAME
-    // first so a nonexistent reserved project is refused as 422 rather than
-    // surfacing the lookup's 404.
-    if let Some(name) = req.project.as_deref().map(str::trim) {
-        if name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": "the _global preferences scope stays in the default workspace and cannot be moved"
-                })),
-            ));
-        }
-        if name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": "a private cross-project profile stays in the default workspace and cannot be moved"
-                })),
-            ));
-        }
+    // `_global` and a private profile stay in their workspace. Checked on the
+    // requested NAME first so a nonexistent reserved project is refused as 422
+    // rather than surfacing the lookup's 404.
+    if let Some(error) = req
+        .project
+        .as_deref()
+        .map(str::trim)
+        .and_then(workspace_pinned_project_error)
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": error })),
+        ));
     }
 
     // Resolve the SOURCE without auto-creating — 404 on a typo.
@@ -7806,20 +7810,10 @@ async fn move_project_core(
 
     // Same guard on the RESOLVED name, so the `project_id` path (which has no
     // name to inspect up front) is refused identically.
-    if project_name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+    if let Some(error) = workspace_pinned_project_error(&project_name) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "the _global preferences scope stays in the default workspace and cannot be moved"
-            })),
-        ));
-    }
-    if project_name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a private cross-project profile stays in the default workspace and cannot be moved"
-            })),
+            Json(serde_json::json!({ "error": error })),
         ));
     }
 
@@ -9429,6 +9423,28 @@ async fn handle_merge_workspace(
         Ok(p) => p,
         Err(e) => return internal_err(e.to_string()),
     };
+
+    // `move_project_core` refuses these per project; check them all first so a
+    // refusal leaves the source workspace untouched instead of stopping after
+    // the projects listed before it have already moved (#3036).
+    let pinned = projects.iter().find_map(|p| {
+        workspace_pinned_project_error(&p.project_name).map(|e| (&p.project_name, e))
+    });
+    if let Some((name, error)) = pinned {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": format!(
+                    "merge stopped at project '{name}' in workspace '{}'",
+                    req.from
+                ),
+                "failed_project": name,
+                "reason": error,
+                "projects_merged": [],
+                "source_workspace_deleted": false,
+            })),
+        );
+    }
 
     let actor = actor_ext
         .map(|axum::Extension(a)| a)
@@ -16907,6 +16923,88 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// `merge-workspace` refuses a source holding `_global` or a private
+    /// profile before moving anything (#3036). The ordinary project has the
+    /// newest activity, so it is listed first: without the up-front check it
+    /// would already have moved when the per-project refusal stopped the merge.
+    #[tokio::test]
+    async fn merge_workspace_refuses_pinned_projects_before_moving_any() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let state = admin_state_for_store(&tmp, &store, wiki);
+        let router = admin_router(state);
+
+        for (src, pinned) in [
+            ("src-global", ai_memory_core::GLOBAL_SCOPE_PROJECT),
+            ("src-profile", "_profile.00000000000000000000000000000001"),
+        ] {
+            let src_ws = store.writer.get_or_create_workspace(src).await.unwrap();
+            store
+                .writer
+                .get_or_create_project(src_ws, pinned, None)
+                .await
+                .unwrap();
+            post_write_page(&router, src, "alpha", "notes/a.md", "alpha body").await;
+
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/merge-workspace")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "from": src,
+                                "to": "dst",
+                                "confirm": true,
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{src}");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["failed_project"], pinned);
+            assert_eq!(json["projects_merged"], serde_json::json!([]));
+            assert_eq!(json["source_workspace_deleted"], false);
+
+            for project in ["alpha", pinned] {
+                assert!(
+                    store
+                        .reader
+                        .find_project(src_ws, project.to_string())
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "{src}/{project} must stay in the source workspace"
+                );
+            }
+            if let Some(dst_ws) = store
+                .reader
+                .find_workspace("dst".to_string())
+                .await
+                .unwrap()
+            {
+                assert!(
+                    store
+                        .reader
+                        .find_project(dst_ws, "alpha".to_string())
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "nothing may move before the refusal"
+                );
+            }
+        }
     }
 
     #[tokio::test]
