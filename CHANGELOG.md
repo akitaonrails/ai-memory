@@ -33,6 +33,13 @@ version in [`docs/changelog/`](docs/changelog/):
   label and never infers one. The CLI (`message send --intent`),
   `/messages/send`, `/web` and the TS SDK carry it too. Migration V127.
   (#2986)
+- Added an experimental Android aarch64 (`arm64-v8a`, API 30) release asset,
+  `ai-memory-android-aarch64.tar.gz` with its sha256, for Termux and other
+  bionic userlands where the glibc `linux-aarch64` binary cannot start. The
+  release workflow cross-compiles it with the NDK next to the other targets.
+  It is a manual install: `install.sh` and `ai-memory upgrade` do not select
+  it. (#3009)
+
 - Added `rerank_candidate_chars` (`AI_MEMORY_RERANK_CANDIDATE_CHARS`, `1` to
   `8000`) and `rerank_candidate_window` (`AI_MEMORY_RERANK_CANDIDATE_WINDOW`).
   With them the `llm` and `rerank-api` rerankers judge up to that many

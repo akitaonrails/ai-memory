@@ -673,6 +673,22 @@ ainda tem precedência; consulte
 
 ---
 
+## Android (Termux, experimental)
+
+O release `linux-aarch64` usa a glibc, então não inicia no Android, cujo
+carregador é o bionic. Os releases também publicam
+`ai-memory-android-aarch64.tar.gz`, compilado com o Android NDK para
+`arm64-v8a` (API 30, Android 11 ou mais recente). Baixe-o com o arquivo
+`.sha256` da página do release, confira a soma e extraia-o num diretório
+próprio, como `~/.local/lib/ai-memory` no Termux; o pacote `hooks/` precisa
+ficar ao lado do binário.
+
+O `install.sh` vê o Termux como Linux e escolhe o tarball da glibc, e o
+`ai-memory upgrade` não tem asset para Android, então instale e atualize à mão.
+Esse build só foi verificado ao iniciar (`ai-memory --version`); conexões HTTPS,
+como um provedor de LLM ou o `mcp-bridge` para um servidor remoto, não foram
+testadas nele.
+
 ## Homebrew (macOS e Linux)
 
 A fórmula `akitaonrails/tap` instala o binário da release e as fontes de hook dele
