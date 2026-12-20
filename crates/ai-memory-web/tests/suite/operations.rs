@@ -2131,3 +2131,160 @@ async fn operations_edit_admits_a_trusted_proxy_user_on_an_open_project() {
     assert_eq!(popped.body, "Proxy request.");
     assert_eq!(popped.subject.as_deref(), Some("Proxy subject"));
 }
+
+type Coordinate = (ai_memory_core::WorkspaceId, ai_memory_core::ProjectId);
+
+async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String {
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: from.0,
+            from_project_id: from.1,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: to.0,
+            to_project_id: to.1,
+            to_agent: Some(AgentKind::Codex),
+            subject: Some("queued".into()),
+            body: "do the thing".into(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            evidence: None,
+        })
+        .await
+        .unwrap()
+        .to_string()
+}
+
+/// #3060: admitting a trusted-proxy user to browser mailbox writes must not
+/// make it unrestricted. It stays out of private profiles, mail sent from
+/// one, and the reserved workspace profile, while a database user still needs
+/// a grant on a restricted project and an anonymous caller still signs in.
+#[tokio::test]
+async fn operations_edit_keeps_a_trusted_proxy_user_out_of_private_and_reserved_scopes() {
+    use ai_memory_core::profile::{
+        EffectiveProfileShare, WORKSPACE_PROFILE_PROJECT, user_profile_project,
+    };
+
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    let alice = add_operator(&store, "alice").await;
+    let locked = store
+        .writer
+        .get_or_create_project(ws, "locked", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .set_access_mode(locked, ai_memory_store::AccessMode::Restricted)
+        .await
+        .unwrap();
+    let alice_profile = ai_memory_store::create_profile_scope(
+        &store.reader,
+        &store.writer,
+        EffectiveProfileShare::User,
+        ws,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    let alice_profile = (alice_profile.workspace_id, alice_profile.project_id);
+    let ws_profile = store
+        .writer
+        .get_or_create_project(ws, WORKSPACE_PROFILE_PROJECT, None)
+        .await
+        .unwrap();
+    let app = router(store.reader.clone(), wiki);
+    let status = |request: Request<Body>| {
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let as_alice = |id: &str, action: &str, payload: &Value| {
+        edit(id, action)
+            .extension(AuthLevel::User)
+            .extension(AuthorizedViewer(alice))
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+
+    let scope = json!({"workspace": "team", "project": "app"});
+    let open_mail = insert_mail(&store, (ws, project), (ws, project)).await;
+    for action in ["edit", "save", "release"] {
+        assert_eq!(
+            status(
+                edit(&open_mail, action)
+                    .body(Body::from(scope.to_string()))
+                    .unwrap()
+            )
+            .await,
+            StatusCode::UNAUTHORIZED,
+            "{action}: an anonymous caller must sign in"
+        );
+    }
+
+    let locked_mail = insert_mail(&store, (ws, locked), (ws, locked)).await;
+    let locked_scope = json!({"workspace": "team", "project": "locked"});
+    assert_eq!(
+        status(as_alice(&locked_mail, "edit", &locked_scope)).await,
+        StatusCode::FORBIDDEN,
+        "a database user without a grant cannot hold restricted mail"
+    );
+    store
+        .writer
+        .grant_memory(alice, locked, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(as_alice(&locked_mail, "edit", &locked_scope)).await,
+        StatusCode::OK,
+        "a write grant admits the same database user"
+    );
+
+    let profile_scope = json!({"workspace": "default", "project": user_profile_project(alice)});
+    let ws_profile_scope = json!({"workspace": "team", "project": WORKSPACE_PROFILE_PROJECT});
+    let into_profile = insert_mail(&store, alice_profile, alice_profile).await;
+    let from_profile = insert_mail(&store, alice_profile, (ws, project)).await;
+    let into_ws_profile = insert_mail(&store, (ws, ws_profile), (ws, ws_profile)).await;
+    for (case, id, payload) in [
+        ("a private profile mailbox", &into_profile, &profile_scope),
+        ("mail sent from a private profile", &from_profile, &scope),
+        (
+            "the reserved workspace profile",
+            &into_ws_profile,
+            &ws_profile_scope,
+        ),
+    ] {
+        for action in ["edit", "save", "release"] {
+            assert_eq!(
+                status(as_proxy(edit(id, action), payload)).await,
+                StatusCode::FORBIDDEN,
+                "{action}: a proxy user cannot touch {case}"
+            );
+        }
+    }
+    for ((mailbox_ws, mailbox), pending) in [
+        (alice_profile, 1),
+        ((ws, project), 2),
+        ((ws, ws_profile), 1),
+    ] {
+        assert_eq!(
+            store
+                .reader
+                .pending_message_count(mailbox_ws, mailbox)
+                .await
+                .unwrap(),
+            pending,
+            "the refused requests left the mail queued"
+        );
+    }
+
+    assert_eq!(
+        status(as_proxy(edit(&open_mail, "edit"), &scope)).await,
+        StatusCode::OK,
+        "the same proxy user can still hold mail on the open project"
+    );
+    assert_eq!(
+        status(as_alice(&into_profile, "edit", &profile_scope)).await,
+        StatusCode::OK,
+        "the profile's owner can hold mail in it"
+    );
+}
