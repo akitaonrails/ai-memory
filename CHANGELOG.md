@@ -28,9 +28,11 @@ version in [`docs/changelog/`](docs/changelog/):
   the warning up for good. Each stored triple in the status report now
   carries `latest_count`, its rows on latest pages, and the check counts
   only those. (#3019)
-- Fixed `ai-memory embed --force` leaving stale abstract vectors on disk.
-  It now purges mismatched and superseded vectors for both the body and
-  the abstract within the selected project or workspace. (#672)
+- Purged stale abstract vectors on `ai-memory embed --force`. The forced
+  rebuild removed superseded and provider/model/dimension-mismatched body
+  vectors but left the matching abstract vectors (`[retrieval]
+  abstract_vectors`) on disk; it now applies the same cleanup to both
+  streams within the selected project or workspace. (#3049)
 - Returned the documented JSON error object for invalid query parameters
   and rejected JSON bodies on `/api/v1` routes. Clients can now read
   `error` even when request parsing fails before the handler runs, and the
