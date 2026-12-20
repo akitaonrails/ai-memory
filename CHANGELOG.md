@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Recognized CommonMark ATX H1 headings in `derive_title` and
+  `strip_leading_h1` when they have 1–3 leading spaces, a tab after `#`, or a
+  closing `#` sequence preceded by a space or tab, and skipped empty headings
+  such as `# ###` so `/web` keeps title derivation and H1 deduplication in
+  sync. (#3073)
 - Named the local embedding model download before it happens. `ai-memory setup`
   (terminal, `--plan --json` and `--web`), `ai-memory init` and the macOS menu
   bar app now say which model the next server start downloads, its approximate
