@@ -19,8 +19,15 @@ use crate::http_client::{ServerEndpoint, post_json};
 /// List workstreams that `run --workstream` can select in this checkout.
 pub async fn run(config: &Config, args: WorkstreamsArgs) -> Result<()> {
     let cwd = std::env::current_dir().context("getting managed workstream checkout")?;
-    let (workspace, project) =
-        super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
+    // An explicit ID replaces the project name, even outside a named checkout.
+    let (workspace, project) = if let Some(id) = args.project_id {
+        (
+            super::resolve_workspace(config, args.workspace.as_deref())?,
+            id.to_string(),
+        )
+    } else {
+        super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?
+    };
     let endpoint = ServerEndpoint::for_checkout(config).await?;
     let fingerprints = inspect_repository_fingerprints(&cwd)?;
     let project_id = if args.project_id.is_some() || args.project.is_some() {

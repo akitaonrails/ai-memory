@@ -175,6 +175,9 @@ version in [`docs/changelog/`](docs/changelog/):
   session, although the harness writes the fork under a new id. A fork now
   leaves the id open for the run to resolve, and Claude's or Grok's
   `--session-id` names the fork when given. (#2965)
+- Fixed `ai-memory workstreams --project-id` labeling results with the
+  checkout's project name. The command now shows the requested ID and no
+  longer needs a project name when run from the filesystem root.
 - Retried a transiently refused workstream finish batch once during the hook
   transcript catch-up. A `429`, `5xx` or post-connect timeout on one of the
   512-event batches used to stop the import mid-page and truncate a `Stop` or
