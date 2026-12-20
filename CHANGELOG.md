@@ -575,6 +575,8 @@ version in [`docs/changelog/`](docs/changelog/):
   same project that depend on it, in the same transaction; explicit `./` and
   `/` links and wikilinks are unaffected. A bare target that climbs above the
   project root (`x/../../b.md`) now always resolves beside the page. (#2954)
+- Kept prose starting with an issue reference or hashtag in session-start
+  excerpts. A line such as `#123 fixes a stale status` was skipped as a heading.
 
 ## [3.7.5] - 2026-12-12
 
