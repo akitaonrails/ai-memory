@@ -747,7 +747,8 @@ mod tests {
         a.confirm = true;
         let err = run(&config, a).await.unwrap_err();
         assert!(
-            err.to_string().contains("refusing to purge without naming the project"),
+            err.to_string()
+                .contains("refusing to purge without naming the project"),
             "expected refusal, got: {err}"
         );
     }
