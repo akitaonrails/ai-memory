@@ -1010,7 +1010,7 @@ async fn an_unscoped_write_with_cwd_and_mismatch_pointer_refuses() {
     // Key another actor first so ever_keyed is true; this makes
     // lookup_for return Mismatch (rather than Unset) for a different actor
     // whose identity-only key is absent. write_single (set by set_for below)
-    # ... also makes the shared slot name resolved_project, so the pointer
+    // ... also makes the shared slot name resolved_project, so the pointer
     # "names" resolved_project without keying this actor.
     let other = ActorKey {
         user: Some("user:other".into()),
