@@ -1141,17 +1141,22 @@ mod tests {
             &[],
             Some(ServerReach::Network),
         ));
-        assert_eq!(
-            strings(&argv),
-            ["--network", "--", "/bin/ai-memory"]
-        );
+        assert_eq!(strings(&argv), ["--network", "--", "/bin/ai-memory"]);
     }
 
     #[test]
     fn build_ai_jail_invocation_only_forwards_present_env_names() {
         let exe = Path::new("/bin/ai-memory");
-        let argv =
-            build_ai_jail_invocation(exe, &[], &["CLAUDE_CONFIG_DIR"], false, false, &[], &[], None);
+        let argv = build_ai_jail_invocation(
+            exe,
+            &[],
+            &["CLAUDE_CONFIG_DIR"],
+            false,
+            false,
+            &[],
+            &[],
+            None,
+        );
         assert_eq!(
             strings(&argv),
             [
