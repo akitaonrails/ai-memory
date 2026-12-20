@@ -11616,8 +11616,8 @@ fn reresolve_links_after_session_page_move_in_tx(
     Ok(())
 }
 
-/// Remove embedding rows in a workspace/project scope whose `(provider, model, dim)`
-/// does not match the configured triple, plus rows tied to superseded pages.
+/// Remove body and abstract vectors for superseded pages or a different
+/// provider, model, or dimension. Return the total rows removed in scope.
 pub fn delete_stale_page_embeddings(
     conn: &mut Connection,
     workspace_id: &WorkspaceId,
@@ -11627,53 +11627,39 @@ pub fn delete_stale_page_embeddings(
     dim: u32,
 ) -> StoreResult<u64> {
     let tx = conn.transaction()?;
-    let (n, orphans) = if let Some(project_id) = project_id {
-        let n = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1\
-             ) \
-               AND NOT (provider = ?3 AND model = ?4 AND dim = CAST(?5 AS INTEGER))",
-            params![
-                workspace_id.as_bytes(),
-                project_id.as_bytes(),
-                provider,
-                model,
-                dim
-            ],
-        )?;
-        let orphans = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 0\
-             )",
-            params![workspace_id.as_bytes(), project_id.as_bytes()],
-        )?;
-        (n, orphans)
+    let scope = if project_id.is_some() {
+        "workspace_id = ? AND project_id = ?"
     } else {
-        let n = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND is_latest = 1\
-             ) \
-               AND NOT (provider = ?2 AND model = ?3 AND dim = CAST(?4 AS INTEGER))",
-            params![workspace_id.as_bytes(), provider, model, dim],
-        )?;
-        let orphans = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND is_latest = 0\
-             )",
-            params![workspace_id.as_bytes()],
-        )?;
-        (n, orphans)
+        "workspace_id = ?"
     };
+    let mut removed = 0usize;
+    for table in ["page_embeddings", "page_abstract_embeddings"] {
+        let stale = format!(
+            "DELETE FROM {table} \
+             WHERE page_id IN (SELECT id FROM pages WHERE {scope} AND is_latest = 1) \
+               AND NOT (provider = ? AND model = ? AND dim = CAST(? AS INTEGER))"
+        );
+        let superseded = format!(
+            "DELETE FROM {table} \
+             WHERE page_id IN (SELECT id FROM pages WHERE {scope} AND is_latest = 0)"
+        );
+        let ws = workspace_id.as_bytes();
+        let (mismatched, orphans) = if let Some(project) = project_id {
+            let project = project.as_bytes();
+            (
+                tx.execute(&stale, params![ws, project, provider, model, dim])?,
+                tx.execute(&superseded, params![ws, project])?,
+            )
+        } else {
+            (
+                tx.execute(&stale, params![ws, provider, model, dim])?,
+                tx.execute(&superseded, params![ws])?,
+            )
+        };
+        removed = removed.saturating_add(mismatched).saturating_add(orphans);
+    }
     tx.commit()?;
-    Ok(u64::try_from(n.saturating_add(orphans)).unwrap_or(0))
+    Ok(u64::try_from(removed).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -19052,6 +19038,29 @@ pub(crate) mod tests {
             1536,
         )
         .unwrap();
+        // Mirror both current and superseded versions in the abstract stream.
+        conn.execute(
+            "INSERT INTO page_abstract_embeddings (page_id, vector, provider, model, dim, created_at) \
+             SELECT page_id, vector, provider, model, dim, created_at FROM page_embeddings",
+            [],
+        )
+        .unwrap();
+        let outside = get_or_create_workspace(&mut conn, "outside").unwrap();
+        let sibling = get_or_create_project(&mut conn, &outside, "other", None).unwrap();
+        let foreign = upsert_page(
+            &mut conn,
+            &page(outside, sibling, "d.md", "body d"),
+            crate::relink::NO_RELINK,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO page_abstract_embeddings (page_id, vector, provider, model, dim, created_at) \
+             VALUES (?1, X'00000000', 'old', 'old', 1, 0)",
+            params![foreign.as_bytes()],
+        )
+        .unwrap();
+        let abstract_count =
+            |conn: &Connection| count(conn, "SELECT COUNT(*) FROM page_abstract_embeddings");
         let n = super::delete_stale_page_embeddings(
             &mut conn,
             &ws,
@@ -19061,7 +19070,8 @@ pub(crate) mod tests {
             1536,
         )
         .unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(abstract_count(&conn), 3);
+        assert_eq!(n, 4);
         let remaining: i64 = conn
             .query_row("SELECT COUNT(*) FROM page_embeddings", [], |r| r.get(0))
             .unwrap();
@@ -19084,6 +19094,28 @@ pub(crate) mod tests {
         assert_eq!(
             other_rows, 1,
             "explicit project purge must not touch siblings"
+        );
+
+        let n = super::delete_stale_page_embeddings(
+            &mut conn,
+            &ws,
+            None,
+            "openai",
+            "openai/text-embedding-3-small",
+            1536,
+        )
+        .unwrap();
+        assert_eq!(n, 2, "both stale vectors in the sibling project");
+        assert_eq!(abstract_count(&conn), 2);
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM page_abstract_embeddings WHERE page_id IN (?1, ?2)",
+                params![p2.as_bytes(), foreign.as_bytes()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            2,
+            "keep the current vector and the other workspace's vector"
         );
     }
 

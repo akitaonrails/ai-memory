@@ -4608,7 +4608,7 @@ async fn handle_embed(
                     .delete_stale_page_embeddings(ws, None, provider.clone(), model.clone(), dim)
                     .await
                     .map_err(|e| internal_err(e.to_string()))?;
-                info!(purged, provider = %provider, model = %model, "purged stale page_embeddings before workspace re-embed");
+                info!(purged, provider = %provider, model = %model, "purged stale body and abstract vectors before workspace re-embed");
             }
 
             let summaries = state
@@ -4642,7 +4642,7 @@ async fn handle_embed(
                 .delete_stale_page_embeddings(ws, Some(proj), provider.clone(), model.clone(), dim)
                 .await
                 .map_err(|e| internal_err(e.to_string()))?;
-            info!(purged, provider = %provider, model = %model, "purged stale page_embeddings before project re-embed");
+            info!(purged, provider = %provider, model = %model, "purged stale body and abstract vectors before project re-embed");
         }
         totals = embed_project_pages(&state, &embedder, ws, proj, req.reembed, req.dry_run).await?;
     }
