@@ -3109,6 +3109,13 @@ impl Config {
             figment = figment.merge(Toml::file(&resolved_config_path));
         }
         figment = figment.merge(Env::prefixed("AI_MEMORY_").split("__"));
+        // Figment infers numbers and booleans, but "001" and "true" are
+        // literal routing labels. Leave quoted values to Figment as before.
+        if let Some(raw) = Env::var("AI_MEMORY_MESSAGING__ENVIRONMENT")
+            && let Ok(label) = ai_memory_core::EnvironmentLabel::parse(&raw)
+        {
+            figment = figment.merge(Serialized::default("messaging.environment", label.as_str()));
+        }
         // The environment is read once, here, and passed down as data —
         // never inside `overlay_embedding_prefixes` itself — so that
         // function stays directly testable without mutating process env or
@@ -5724,6 +5731,50 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("messaging.environment"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn messaging_environment_env_preserves_literal_labels() {
+        // Exercise the actual Env provider without changing the test runner's environment.
+        const CHILD: &str = "TEST_EXPECTED_MESSAGING_LABEL";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let cfg = load_with_toml("[messaging]\nenvironment = \"desktop\"\n").unwrap();
+            assert_eq!(
+                cfg.messaging.environment.as_deref(),
+                Some(expected.as_str())
+            );
+            println!("label={expected}");
+            return;
+        }
+
+        const KEY: &str = "AI_MEMORY_MESSAGING__ENVIRONMENT";
+        const MIXED: &str = "AI_MEMORY_messaging__environment";
+        for (key, raw, expected) in [
+            (KEY, "001", "001"),
+            (KEY, "1.2", "1.2"),
+            (KEY, "true", "true"),
+            (KEY, "\"laptop\"", "laptop"),
+            (MIXED, "001", "001"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::messaging_environment_env_preserves_literal_labels",
+                    "--nocapture",
+                ])
+                .env(CHILD, expected)
+                .env_remove(KEY)
+                .env_remove(MIXED)
+                .env(key, raw)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains(&format!("label={expected}")),
+                "{raw}: {output:?}"
+            );
         }
     }
 

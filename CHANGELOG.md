@@ -458,6 +458,9 @@ version in [`docs/changelog/`](docs/changelog/):
   the web renderer uses. Links in nested list items and indented paragraph
   continuations still count. An existing page keeps its old link rows until
   its body next changes. (#3041)
+- Fixed startup failures when `AI_MEMORY_MESSAGING__ENVIRONMENT` held a
+  label such as `001`, `1.2`, or `true`. The CLI now preserves the exact
+  label, including leading zeros, when claiming messages. (#3008, #3050)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
