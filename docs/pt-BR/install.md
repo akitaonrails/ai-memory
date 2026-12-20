@@ -365,6 +365,13 @@ configure ai-memory@ai-memory`:
   onze eventos; reexecute `ai-memory install-hooks --agent claude-code --apply` (ou
   `ai-memory setup`) para adicionar os demais. O `ai-memory upgrade` atualiza os hooks
   da mesma forma.
+  O `install-hooks` consulta `claude --version` antes e deixa o `Interrupt` fora dos
+  hooks de configuração para um Claude Code anterior à 2.1.335, que mostraria um aviso
+  de evento desconhecido a cada abertura; rodá-lo de novo depois de atualizar o Claude
+  Code adiciona o evento, e rodá-lo na versão antiga remove uma entrada `Interrupt` que
+  uma instalação anterior gravou (um hook seu para esse evento continua). Quando não
+  consegue executar o `claude` (dentro do contêiner do wrapper Docker, por exemplo),
+  ele grava o evento. O arquivo de hooks do plugin sempre o lista.
 - O Factory Droid pode instalar este plugin por meio do seu fallback
   do marketplace do Claude. Seus eventos são gravados como `droid`, e quando os hooks de
   `install-hooks --agent droid` entregam o mesmo evento (`~/.factory/hooks.json`, ou

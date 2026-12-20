@@ -28,6 +28,12 @@ version in [`docs/changelog/`](docs/changelog/):
   downloaded; other mirrors still serve `{base}/latest/tag`. (#3061)
 - Preserved explicit empty rows in XLSX imports when worksheets use
   self-closing row tags. (#3069)
+- Stopped `install-hooks --agent claude-code` from wiring the `Interrupt`
+  event for a Claude Code older than 2.1.335, which showed an unknown-event
+  warning dialog at every launch. It now reads `claude --version` first;
+  re-running it after a Claude Code update adds the event, and re-running it
+  on the older version removes the entry an earlier install wrote. When the
+  version cannot be read, the event is still wired. (#3062)
 - Stopped `export-okf` from rewriting wikilinks inside code examples, and
   the link index from recording them as links. Both scanned line by line, so
   they missed an indented code block, a fence inside a blockquote and an
