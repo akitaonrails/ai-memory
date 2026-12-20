@@ -1062,6 +1062,12 @@ fn extract_xlsx_sheet_with_limit(
                 row_cells = Some(0);
                 next_column = 0;
             }
+            Event::Empty(tag) if tag.local_name().as_ref() == "row" => {
+                if row_cells.is_some() {
+                    bail!("nested XLSX row");
+                }
+                push_bounded_with_limit(output, "    \n", max_output_bytes)?;
+            }
             Event::Start(tag) if tag.local_name().as_ref() == "c" => {
                 if cell.is_some() {
                     bail!("nested XLSX cell");
@@ -2426,6 +2432,48 @@ mod tests {
             output,
             "    Item\tCost\tOwner\n    Widget\t\tPat\n    \t44\tChris\n    Near\tFar\n"
         );
+    }
+
+    #[test]
+    fn xlsx_explicit_empty_row_preserves_spacing() {
+        for empty_row in [r#"<row r="2"></row>"#, r#"<row r="2"/>"#] {
+            let sheet = format!(
+                r#"<worksheet><sheetData>
+                    <row r="1"><c r="A1"><v>10</v></c></row>
+                    {empty_row}
+                    <row r="3"><c r="A3"><v>30</v></c></row>
+                </sheetData></worksheet>"#
+            );
+            let mut cells = 0;
+            let mut output = String::new();
+            assert!(extract_xlsx_sheet(&sheet, &[], &mut cells, &mut output).unwrap());
+            assert_eq!(output, "    10\n    \n    30\n", "{empty_row}");
+            assert_eq!(cells, 2, "{empty_row}");
+        }
+    }
+
+    #[test]
+    fn xlsx_explicit_empty_row_respects_nesting_and_output_limit() {
+        for empty_row in ["<row></row>", "<row/>"] {
+            let nested =
+                format!("<worksheet><sheetData><row>{empty_row}</row></sheetData></worksheet>");
+            assert!(
+                extract_xlsx_sheet(&nested, &[], &mut 0, &mut String::new())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nested XLSX row"),
+                "{empty_row}"
+            );
+
+            let sheet = format!("<worksheet><sheetData>{empty_row}</sheetData></worksheet>");
+            assert!(
+                extract_xlsx_sheet_with_limit(&sheet, &[], &mut 0, &mut String::new(), 4)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("4-byte working limit"),
+                "{empty_row}"
+            );
+        }
     }
 
     #[test]
