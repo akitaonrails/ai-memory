@@ -109,6 +109,11 @@ version in [`docs/changelog/`](docs/changelog/):
   now drop a leading ATX heading marker, and an optional closing run of `#`,
   before using a prompt line as the title. `#hashtag` and other non-heading
   lines are unchanged. (#3005)
+- Stopped a prompt that wraps harness scaffolding in a Markdown heading, such
+  as `# <system-reminder>…`, from becoming a session page's title. The
+  scaffolding check ran on the line before its heading marker was removed, so
+  the marker hid the markup and the title kept it. The title now comes from
+  the next usable prompt, as it does without the marker. (#3038)
 - Refused a Windows device name (`aux.md`, `con.md`, `nul.md`, `com1.md`, …)
   while `ai-memory-importer` plans a destination path. The server refuses such
   a page path, but planning accepted it, so a dry run reported success and a

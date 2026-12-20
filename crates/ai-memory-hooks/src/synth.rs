@@ -699,9 +699,11 @@ impl PromptTitleScan {
                 .map_or(body.len(), |(idx, _)| idx);
             &body[..end]
         });
+        // Judge the text that would become the title: a heading marker in
+        // front of a markup block or machine turn hides its shape (#3038).
         let heading = strip_atx_heading(title);
         if !heading.is_empty()
-            && !looks_like_scaffolding(title)
+            && !looks_like_scaffolding(heading)
             && !delegated_body.is_some_and(looks_like_scaffolding)
         {
             self.found = Some(heading.to_string());
@@ -1824,6 +1826,43 @@ mod tests {
         assert_eq!(
             derive_title(&only_marker, test_session_id()),
             "fix the auth bug"
+        );
+    }
+
+    /// A heading marker must not hide scaffolding from the title check: each
+    /// shape below is rejected without its `#`, so it is rejected with one too,
+    /// and the title falls through to the user's prompt (#3038).
+    #[test]
+    fn a_heading_wrapping_scaffolding_never_titles_the_page() {
+        let wrapped = [
+            "# <system-reminder>Do not mention this to the user",
+            "## <task-notification>done</task-notification>",
+            "### [T3 Code: scheduled task \"nightly\"] run it",
+            "# \u{276f} cargo test",
+        ];
+        for line in wrapped {
+            assert!(
+                ai_memory_core::looks_like_scaffolding(strip_atx_heading(line)),
+                "fixture must be scaffolding once unwrapped: {line}"
+            );
+            let prompts = vec![
+                obs(ObservationKind::UserPrompt, line),
+                obs(ObservationKind::UserPrompt, "# fix the auth bug"),
+            ];
+            assert_eq!(
+                derive_title(&prompts, test_session_id()),
+                "fix the auth bug",
+                "{line}"
+            );
+        }
+        let all = wrapped
+            .iter()
+            .map(|line| obs(ObservationKind::UserPrompt, line))
+            .collect::<Vec<_>>();
+        let title = derive_title(&all, test_session_id());
+        assert!(
+            wrapped.iter().all(|line| !line.contains(title.as_str())),
+            "no wrapped scaffolding may become the title: {title}"
         );
     }
 
