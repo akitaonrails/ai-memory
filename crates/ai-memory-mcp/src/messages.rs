@@ -9,7 +9,7 @@
 //! with a grant, and root carries none.
 
 use ai_memory_core::{ActorContext, AgentKind, AuthLevel, AuthorizedViewer, MessageId};
-use ai_memory_core::{ProjectId, WorkspaceId};
+use ai_memory_core::{OwnerFilter, ProjectId, SessionId, WorkspaceId};
 use ai_memory_store::{
     ProjectAccess, ReaderPool, ResolvedScope, ScopeCaller, StoreError, WriterHandle,
     authorize_scope_for_caller, lookup_existing_scope,
@@ -148,6 +148,19 @@ pub(crate) struct ListQuery {
     mailbox: String,
     #[serde(default = "default_limit")]
     limit: usize,
+    /// Inbox only: list just the mail this claimant could pop (#2856).
+    #[serde(default)]
+    claimable_only: bool,
+    /// The receiving harness, with `claimable_only`, as on `/messages/pop`.
+    #[serde(default)]
+    agent: Option<String>,
+    /// The caller's own session, with `claimable_only`, as on `/messages/pop`.
+    #[serde(default)]
+    session_id: Option<String>,
+    /// The declared environment label, with `claimable_only`, as on
+    /// `/messages/pop` (#3008).
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 fn default_box() -> String {
@@ -162,6 +175,7 @@ const fn default_limit() -> usize {
 pub(crate) async fn list(
     State(state): State<MessageState>,
     viewer: Viewer,
+    actor: Actor,
     level: Option<Extension<AuthLevel>>,
     Query(query): Query<ListQuery>,
 ) -> Result<Reply, Reply> {
@@ -186,12 +200,118 @@ pub(crate) async fn list(
             ));
         }
     };
+    let limit = query.limit.clamp(1, 200);
+    if !query.claimable_only {
+        if query.agent.is_some() || query.session_id.is_some() || query.environment.is_some() {
+            return Err(bad_request(
+                "agent, session_id and environment only apply with claimable_only=true",
+            ));
+        }
+        let messages = state
+            .reader
+            .list_messages(ws, proj, mailbox, limit)
+            .await
+            .map_err(|e| internal_err(e.to_string()))?;
+        return Ok((StatusCode::OK, Json(json!({ "messages": messages }))));
+    }
+    if mailbox != ai_memory_core::MessageBox::Inbox {
+        return Err(bad_request("claimable_only applies to the inbox only"));
+    }
+    // The claimant the pop route would use, so the filtered list and the pop
+    // read one rule (#2856).
+    let actor = actor.map(|Extension(actor)| actor);
+    let (claiming_agent, claiming_session) = claimant(
+        &state,
+        ws,
+        proj,
+        query.agent.as_deref(),
+        query.session_id.as_deref(),
+        actor.as_ref(),
+    )
+    .await?;
     let messages = state
         .reader
-        .list_messages(ws, proj, mailbox, query.limit.clamp(1, 200))
+        .list_claimable_messages(
+            ai_memory_core::MessageClaim {
+                workspace_id: ws,
+                project_id: proj,
+                claiming_agent,
+                claiming_session,
+                claiming_environment: declared_environment(query.environment.as_deref())?,
+                claiming_user: None,
+            },
+            limit,
+            None,
+        )
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    Ok((StatusCode::OK, Json(json!({ "messages": messages }))))
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "messages": messages, "claimable_only": true })),
+    ))
+}
+
+fn bad_request(error: &str) -> Reply {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
+}
+
+/// A declared environment label (#3008): blank means none, anything else
+/// must match the [`ai_memory_core::EnvironmentLabel`] grammar.
+fn declared_environment(
+    raw: Option<&str>,
+) -> Result<Option<ai_memory_core::EnvironmentLabel>, Reply> {
+    raw.map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(|e| bad_request(&e)))
+        .transpose()
+}
+
+/// The `to_environment` a sender addresses (#3008). An explicit blank is
+/// refused, not read as shared delivery the way a receiver's blank
+/// declaration is (#3045); omitted or `null` is shared.
+fn addressed_environment(
+    raw: Option<&str>,
+) -> Result<Option<ai_memory_core::EnvironmentLabel>, Reply> {
+    raw.map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(|e| bad_request(&e)))
+        .transpose()
+}
+
+/// The harness and session a message route claims as: the declared session's
+/// harness, else a declared `agent`, else the actor's, else `other`, the order
+/// `memory_message_pop` uses; the session must be visible to the caller in
+/// `(ws, proj)`. Shared by
+/// `/messages/pop` and the `claimable_only` listing.
+async fn claimant(
+    state: &MessageState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    agent: Option<&str>,
+    session_id: Option<&str>,
+    actor: Option<&ActorContext>,
+) -> Result<(AgentKind, Option<SessionId>), Reply> {
+    let declared_agent = agent
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            let agent = AgentKind::from_wire(raw);
+            if agent == AgentKind::Other && raw != "other" {
+                Err(bad_request("unknown receiving agent"))
+            } else {
+                Ok(agent)
+            }
+        })
+        .transpose()?;
+    let session = visible_session(state, ws, proj, session_id, actor, "session_id").await?;
+    let claiming_agent = session
+        .map(|(_, agent)| agent)
+        .or(declared_agent)
+        .or_else(|| {
+            actor
+                .and_then(|actor| actor.agent.as_deref())
+                .map(AgentKind::from_wire)
+        })
+        .unwrap_or(AgentKind::Other);
+    Ok((claiming_agent, session.map(|(session, _)| session)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,7 +326,58 @@ pub(crate) struct SendBody {
     nature: ai_memory_core::MessageNature,
     #[serde(default)]
     evidence: Option<String>,
+    /// What the sender expects of the recipient (#2986); absent leaves the
+    /// message unclassified.
+    #[serde(default)]
+    intent: Option<ai_memory_core::MessageIntent>,
+    /// The one session that may claim the message (#2745). It must be a
+    /// session the caller can see in the recipient project.
+    #[serde(default)]
+    to_session: Option<String>,
+    /// The environment label that alone may claim the message (#3008).
+    #[serde(default)]
+    to_environment: Option<String>,
+    /// Optional expiry (#2857): RFC 3339 or `YYYY-MM-DD`, in the future.
+    #[serde(default)]
+    expires_at: Option<String>,
+    /// Every session of the recipient project may claim it once (#2855).
+    /// Cannot be combined with `to_session`.
+    #[serde(default)]
+    broadcast: bool,
     body: String,
+}
+
+/// The session a message route names, when it names one: it must be visible in
+/// `(ws, proj)` under the caller's owner filter. An unknown session and one the
+/// caller may not see get the same refusal, so the field cannot probe for
+/// session ids.
+async fn visible_session(
+    state: &MessageState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    raw: Option<&str>,
+    actor: Option<&ActorContext>,
+    field: &str,
+) -> Result<Option<(SessionId, AgentKind)>, Reply> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let session = SessionId::from_native(raw);
+    let owner = actor.map_or(OwnerFilter::Unattributed, OwnerFilter::for_actor_context);
+    match state
+        .reader
+        .session_summary_scoped(ws, proj, session, owner)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+    {
+        Some(summary) => Ok(Some((session, AgentKind::from_wire(&summary.agent_kind)))),
+        None => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("{field} is not a registered session you can see in this project")
+            })),
+        )),
+    }
 }
 
 /// `POST /messages/send` and `POST /admin/messages/send`.
@@ -262,7 +433,36 @@ pub(crate) async fn send(
         ));
     }
 
+    let expires_at = req
+        .expires_at
+        .as_deref()
+        .map(|raw| ai_memory_core::parse_message_expires_at(raw, jiff::Timestamp::now()))
+        .transpose()
+        .map_err(|reason| (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))))?
+        .flatten();
+    if req.broadcast
+        && req
+            .to_session
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return Err(bad_request(
+            "broadcast mail goes to every session; drop to_session or broadcast",
+        ));
+    }
+
+    let to_environment = addressed_environment(req.to_environment.as_deref())?;
     let actor = actor.map(|Extension(actor)| actor);
+    let to_session = visible_session(
+        &state,
+        to_ws,
+        to_proj,
+        req.to_session.as_deref(),
+        actor.as_ref(),
+        "to_session",
+    )
+    .await?
+    .map(|(session, _)| session);
     let from_owner_user = owner_stamp(&state, actor.as_ref()).await?;
     let message = ai_memory_core::NewAgentMessage {
         from_workspace_id: from_ws,
@@ -273,10 +473,15 @@ pub(crate) async fn send(
         to_workspace_id: to_ws,
         to_project_id: to_proj,
         to_agent: None,
+        to_session,
+        to_environment: to_environment.clone(),
         subject,
         body,
         nature: req.nature,
         evidence,
+        intent: req.intent,
+        expires_at,
+        broadcast: req.broadcast,
     };
 
     // Admission is asked at the crossing point, the recipient scope.
@@ -291,7 +496,7 @@ pub(crate) async fn send(
         )
         .await
         .map_err(|e| admission_refused("send", e))?;
-    let queued_to_agent = message.to_agent;
+    let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
     let id = state
         .writer
         .insert_message(message)
@@ -300,14 +505,30 @@ pub(crate) async fn send(
     if let Some(mut ctx) = admission {
         state
             .wiki
-            .describe_queued_message(&mut ctx, id, queued_to_agent, from_ws, from_proj)
+            .describe_queued_message(
+                &mut ctx,
+                id,
+                queued_to_agent,
+                queued_to_session,
+                from_ws,
+                from_proj,
+            )
             .await;
         state.wiki.notify_operation_observers(&ctx);
     }
-    Ok((
-        StatusCode::OK,
-        Json(json!({ "message_id": id.to_string() })),
-    ))
+    // Echo only requested delivery options. Older servers accept unknown
+    // fields but queue ordinary mail with no expiry.
+    let mut reply = json!({ "message_id": id.to_string() });
+    if let Some(at) = expires_at {
+        reply["expires_at"] = json!(at.to_string());
+    }
+    if req.broadcast {
+        reply["broadcast"] = json!(true);
+    }
+    if let Some(label) = to_environment {
+        reply["to_environment"] = json!(label.as_str());
+    }
+    Ok((StatusCode::OK, Json(reply)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -318,6 +539,13 @@ pub(crate) struct PopBody {
     project: String,
     #[serde(default)]
     message_id: Option<String>,
+    /// The caller's own session, to receive mail addressed to it (#2745).
+    #[serde(default)]
+    session_id: Option<String>,
+    /// The environment label the caller declares, to receive mail addressed
+    /// to it (#3008). Routing only: it grants nothing.
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 /// `POST /messages/pop` and `POST /admin/messages/pop`: claim one inbox message
@@ -340,34 +568,18 @@ pub(crate) async fn pop(
     )
     .await?;
     let specific_id = parse_message_id(req.message_id.as_deref())?;
-    let declared_agent = req
-        .agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| {
-            let agent = AgentKind::from_wire(raw);
-            if agent == AgentKind::Other && raw != "other" {
-                Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "unknown receiving agent" })),
-                ))
-            } else {
-                Ok(agent)
-            }
-        })
-        .transpose()?;
-
+    let claiming_environment = declared_environment(req.environment.as_deref())?;
     let actor = actor.map(|Extension(actor)| actor);
+    let (claiming_agent, claiming_session) = claimant(
+        &state,
+        ws,
+        proj,
+        req.agent.as_deref(),
+        req.session_id.as_deref(),
+        actor.as_ref(),
+    )
+    .await?;
     let claiming_user = owner_stamp(&state, actor.as_ref()).await?;
-    let claiming_agent = declared_agent
-        .or_else(|| {
-            actor
-                .as_ref()
-                .and_then(|actor| actor.agent.as_deref())
-                .map(AgentKind::from_wire)
-        })
-        .unwrap_or(AgentKind::Other);
     let admission = state
         .wiki
         .authorize_operation(
@@ -384,7 +596,8 @@ pub(crate) async fn pop(
         workspace_id: ws,
         project_id: proj,
         claiming_agent,
-        claiming_session: None,
+        claiming_session,
+        claiming_environment,
         claiming_user,
     };
     match state.writer.pop_message(claim, specific_id).await {
@@ -401,7 +614,8 @@ pub(crate) async fn pop(
             ))
         }
         Ok(None) => Ok((StatusCode::OK, Json(json!({ "message": null })))),
-        Err(e) => Err(internal_err(e.to_string())),
+        // `message_expired` (#2857) is a caller error, like a full inbox.
+        Err(e) => Err(store_err(e)),
     }
 }
 

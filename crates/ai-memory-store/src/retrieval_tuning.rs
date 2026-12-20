@@ -128,6 +128,14 @@ pub struct RetrievalTuning {
     /// while leaving a `tool_result` page retrievable whenever it is the only
     /// or clearly stronger match.
     pub tool_result_weight: f64,
+    /// Minimum cosine similarity a vector-stream hit needs to contribute to
+    /// RRF fusion. `0.0` (the default) keeps the previous behaviour: the
+    /// vector streams have no floor, so once any page has an embedding they
+    /// answer every query. A positive floor drops vector hits below it,
+    /// which matters for precision on queries with no lexical match; it is
+    /// opt-in because the right value is corpus- and model-specific and
+    /// must earn a default on the retrieval eval.
+    pub vector_min_cosine: f64,
 }
 
 impl RetrievalTuning {
@@ -168,6 +176,9 @@ impl Default for RetrievalTuning {
             feedback_demotion: 0.0,
             query_signal_weight: 0.0,
             tool_result_weight: DEFAULT_TOOL_RESULT_WEIGHT,
+            // OFF by default: a floor is corpus- and model-specific and must
+            // earn its default on the retrieval eval.
+            vector_min_cosine: 0.0,
         }
     }
 }

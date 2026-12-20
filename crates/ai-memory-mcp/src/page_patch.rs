@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use ai_memory_core::lower_hex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -646,7 +647,7 @@ fn content_repeats_heading(content: &str, normalized_anchor: &str) -> bool {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {

@@ -284,8 +284,13 @@ export interface PatchPageArgs extends ScopedArgs {
   path: string;
   /** Required latest page version returned by a read or mutation. */
   expectedPageId: string;
-  /** Bounded batch resolved against one base body and committed atomically. */
-  edits: readonly PagePatchEdit[];
+  /**
+   * Bounded batch resolved against one base body and committed atomically.
+   * May be omitted or empty when `pinned` is set.
+   */
+  edits?: readonly PagePatchEdit[];
+  /** Pin (`true`) or unpin (`false`) the page; omit to keep its current pin. */
+  pinned?: boolean;
 }
 
 /** Result of {@link PagesNamespace.patch}. */
@@ -665,9 +670,21 @@ export interface Briefing {
    * `current` was cut off (a quota limit, a crash) or is still running.
    */
   readonly recentSessions: readonly SessionActivity[];
+  /**
+   * Server time each {@link SessionActivity.leaseState} was read against;
+   * present only when {@link BriefingArgs.includeLeaseState} was set.
+   */
+  readonly observedAt: string | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
+
+/**
+ * Lease state of the one managed run (`ai-memory run`) a session belongs to.
+ * A current lease shows only that the run still holds the workstream, never
+ * progress; an expired one alone is no reason to reassign work.
+ */
+export type ManagedRunLeaseState = "current" | "expired" | "finished" | "unknown";
 
 /** One session's newest captured work, from `memory_briefing` or `memory_handoff_list`. */
 export interface SessionActivity {
@@ -685,6 +702,12 @@ export interface SessionActivity {
   readonly handedOff: boolean;
   /** The caller's own session (`memory_briefing` only, when the client forwards its id). */
   readonly current: boolean;
+  /**
+   * Lease state of the session's managed run at {@link Briefing.observedAt}
+   * (`memory_briefing` with `includeLeaseState` only): `current`, `expired`,
+   * `finished`, or `unknown` when no single run can be named.
+   */
+  readonly leaseState: ManagedRunLeaseState | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -697,6 +720,8 @@ export interface BriefingArgs extends ScopedArgs {
   recentSessionsLimit?: number;
   /** Lead with the project's settled rule and decision pages. */
   settledFirst?: boolean;
+  /** Add each recent session's managed-run `leaseState` and the server's `observedAt`. */
+  includeLeaseState?: boolean;
 }
 
 /** Arguments of {@link AiMemoryClient.explore}. */
@@ -888,27 +913,88 @@ export interface Handoff {
   readonly createdAt: string | undefined;
   /** Owning operator key, or `null` for a shared or unattributed handoff. */
   readonly owner: string | null;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Session that claimed the handoff, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
+
+/**
+ * A handoff's lifecycle metadata, as `memory_handoff_list` returns it with
+ * `metadata_only=true`: no summary, questions, steps, files, cwd or owner.
+ */
+export interface HandoffMetadata {
+  /** Handoff id. */
+  readonly id: string;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Harness that wrote it. */
+  readonly fromAgent: string;
+  /** Harness it was addressed to, or `null`. */
+  readonly toAgent: string | null;
+  /** `open`, `accepted` or `expired`. */
+  readonly state: string;
+  /** Creation time. */
+  readonly createdAt: string;
+  /** Harness that claimed it, or `null`. */
+  readonly acceptedBy: string | null;
+  /** When it was claimed, or `null`. */
+  readonly acceptedAt: string | null;
+  /** Session that claimed it, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
+  /** True for a handoff written with `memory_handoff_begin`. */
+  readonly manual: boolean;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Lifecycle states `memory_handoff_list` can select. */
+export type HandoffListState = "open" | "accepted" | "expired" | "all";
 
 /** Arguments of {@link HandoffsNamespace.list}. */
 export interface ListHandoffsArgs extends ScopedArgs {
   /** Root-only recovery: also list other operators' handoffs. */
   anyOwner?: boolean;
-  /** Maximum handoffs (default 50, clamped to 200). */
+  /** Maximum handoffs per page (default 50, clamped to 200). */
   limit?: number;
+  /** Lifecycle state to list (server default `open`). */
+  state?: HandoffListState;
+  /** Keep only handoffs this session claimed (canonical or native id). */
+  acceptedBySession?: string;
+  /** The previous page's `nextAfter`. */
+  after?: string;
 }
+
+/** Arguments of {@link HandoffsNamespace.history}. */
+export type HandoffHistoryArgs = ListHandoffsArgs;
 
 /** Result of {@link HandoffsNamespace.list}. */
 export interface ListHandoffsResult {
-  /** Open handoffs this caller may claim. */
+  /** Handoffs in the selected state (open ones by default). */
   readonly handoffs: readonly Handoff[];
   /**
    * A session that never ended and holds newer work than every open handoff,
    * when there is one: read it before relying on an older handoff.
    */
   readonly newerUnendedSession: SessionActivity | undefined;
+  /** True when older matching rows exist past this page. */
+  readonly hasMore: boolean;
+  /** Cursor for the next page, or `undefined` on the last one. */
+  readonly nextAfter: string | undefined;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Result of {@link HandoffsNamespace.history}. */
+export interface HandoffHistoryResult {
+  /** Lifecycle metadata for each matching handoff. */
+  readonly handoffs: readonly HandoffMetadata[];
+  /** True when older matching rows exist past this page. */
+  readonly hasMore: boolean;
+  /** Cursor for the next page, or `undefined` on the last one. */
+  readonly nextAfter: string | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -985,6 +1071,34 @@ export interface SendMessageArgs {
    */
   toAgent?: string;
   /**
+   * Restrict claiming to this one session, already registered in the
+   * recipient project and visible to you. The server refuses an unknown
+   * session and one you cannot see with the same error. With `toAgent`, the
+   * session must be of that harness. Omit for mail any session may claim.
+   */
+  toSession?: string;
+  /**
+   * Restrict claiming to clients that declare this environment label
+   * (`laptop`, `ci-runner-2`: 1 to 64 lowercase letters, digits, `.`, `_` or
+   * `-`). Routing inside the recipient project, not proof of identity: any
+   * caller allowed to pop the inbox may declare it. Pair it with `expiresAt`.
+   */
+  toEnvironment?: string;
+  /**
+   * Stop delivering the message after this instant: an RFC 3339 timestamp or
+   * a `YYYY-MM-DD` date (the end of that day, UTC), in the future. After it
+   * the message is no longer listed or counted, a pop by id is refused, and
+   * the forget sweep deletes it. Omit for mail that waits until popped.
+   */
+  expiresAt?: string;
+  /**
+   * Let every session of the recipient project (of `toAgent`, when set) pop
+   * the message once, instead of the first pop taking it. It stays pending
+   * until it expires or you cancel it, so pair it with `expiresAt`. Cannot be
+   * combined with `toSession`.
+   */
+  broadcast?: boolean;
+  /**
    * The sending harness (for example `claude-code`), for a client whose
    * session metadata does not record it. Carried as the message's `fromAgent`.
    */
@@ -997,6 +1111,12 @@ export interface SendMessageArgs {
   nature?: "unknown" | "measured" | "reported" | "inferred";
   /** Supporting evidence. Required by the server when `nature` is `measured`. */
   evidence?: string;
+  /**
+   * What you expect of the recipient: `action_requested` (you ask it to do
+   * something) or `information` (a report; no action asked). Omit to leave
+   * the message unclassified.
+   */
+  intent?: "action_requested" | "information";
 }
 
 /**
@@ -1018,6 +1138,16 @@ export interface FieldTruncation {
 export interface SendMessageResult {
   /** Message id. */
   readonly messageId: string;
+  /** The expiry the server stored, as an RFC 3339 instant, or `null` for none. */
+  readonly expiresAt: string | null;
+  /** Whether the server queued the message as broadcast mail. */
+  readonly broadcast: boolean;
+  /**
+   * The environment label the server addressed the message to, or `null`.
+   * `null` after sending `toEnvironment` means an older server queued mail
+   * any environment can pop.
+   */
+  readonly toEnvironment: string | null;
   /**
    * `true` when a size cap cut any of the text you sent; absent when
    * everything fit. The server counts the secret-scrubbed text.
@@ -1041,6 +1171,12 @@ export interface Message {
   readonly nature: "unknown" | "measured" | "reported" | "inferred";
   /** Supporting evidence, or `null`. */
   readonly evidence: UntrustedText | null;
+  /**
+   * What the sender says it expects: `action_requested`, `information`, or
+   * `null` when it did not say. The sender's own claim; the server checks
+   * nothing about it.
+   */
+  readonly intent: "action_requested" | "information" | null;
   /** `pending`, `editing`, `claimed` or `cancelled`. */
   readonly state: string;
   /** Send time. */
@@ -1051,6 +1187,20 @@ export interface Message {
   readonly fromAgent: string | undefined;
   /** The harness the message is addressed to, or `null` for shared project mail. */
   readonly toAgent: string | null;
+  /** The one session that may claim the message, or `null` when any may. */
+  readonly toSession: string | null;
+  /** The environment label that may claim the message, or `null` when any may. */
+  readonly toEnvironment: string | null;
+  /** When the message stops being delivered, or `null` when it does not expire. */
+  readonly expiresAt: string | null;
+  /** Whether every session may pop the message once (broadcast mail). */
+  readonly broadcast: boolean;
+  /**
+   * For broadcast mail listed or popped as a session recorded in the
+   * recipient project: whether that session already popped it. `undefined`
+   * for ordinary mail, or when the server knows no session for the caller.
+   */
+  readonly claimedByCaller: boolean | undefined;
   /** The sending operator key, or `null`. */
   readonly fromOwner: string | null;
   /** The server's decoded JSON. */
@@ -1068,12 +1218,50 @@ export interface ListMessagesArgs extends ScopedArgs {
    * omit it for the first page. An unknown or foreign id yields an empty page.
    */
   afterId?: string;
+  /**
+   * Inbox only: return just the messages this session could claim with
+   * {@link MessagesNamespace.pop} (shared mail, mail for its harness, mail
+   * for its session). The server applies the pop's own rule.
+   */
+  claimableOnly?: boolean;
+  /** With `claimableOnly`: the receiving harness, as on {@link PopMessageArgs.agent}. */
+  agent?: string;
+  /** With `claimableOnly`: your own session id, as on {@link PopMessageArgs.sessionId}. */
+  sessionId?: string;
+  /** With `claimableOnly`: your environment label, as on {@link PopMessageArgs.environment}. */
+  environment?: string;
 }
 
 /** Result of {@link MessagesNamespace.list}. */
 export interface ListMessagesResult {
   /** Pending messages. */
   readonly messages: readonly Message[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Arguments of {@link MessagesNamespace.receipt}. */
+export interface MessageReceiptArgs extends ScopedArgs {
+  /** The exact id of the message you popped. */
+  messageId: string;
+  /** The harness that popped, as on {@link PopMessageArgs.agent}. */
+  agent?: string;
+  /** The session that popped, as on {@link PopMessageArgs.sessionId}. */
+  sessionId?: string;
+}
+
+/** Result of {@link MessagesNamespace.receipt}. */
+export interface MessageReceipt {
+  /** The id that was looked up. */
+  readonly messageId: string;
+  /**
+   * `claimed_by_caller` when this session and operator claimed the message;
+   * `unknown` for every other case (another claimant, still pending,
+   * cancelled, purged, or not in this inbox).
+   */
+  readonly result: "claimed_by_caller" | "unknown";
+  /** When the caller claimed it, for `claimed_by_caller`. */
+  readonly claimedAt: string | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -1088,6 +1276,18 @@ export interface PopMessageArgs extends ScopedArgs {
    * harness can only be claimed by that harness.
    */
   agent?: string;
+  /**
+   * Your own session id, for a client whose requests do not carry it. Mail
+   * addressed to a session can only be claimed by that session; the server
+   * refuses a session you cannot see in this project.
+   */
+  sessionId?: string;
+  /**
+   * The environment label this client declares, to claim mail sent to it
+   * with `toEnvironment`. A declaration, not a credential: it only selects
+   * mail in an inbox you may already pop.
+   */
+  environment?: string;
 }
 
 /** Result of {@link MessagesNamespace.pop}. */
@@ -1287,6 +1487,10 @@ export interface ApiHandoff {
   readonly summary: UntrustedText | undefined;
   /** True when the server withheld the prompt-derived fields. */
   readonly redacted: boolean;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Session that claimed the handoff, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -1315,4 +1519,166 @@ export interface ApiObservationsArgs extends ScopedArgs {
   query?: string;
   /** Per-body cap (200..16384, default 4000). */
   bodyMaxChars?: number;
+}
+
+/** Filters of {@link ApiNamespace.usage} and {@link ApiNamespace.sessionUsage}. */
+export interface ApiUsageArgs extends ScopedArgs {
+  /** Literal substring of response id, model or harness (`calls_q`). */
+  search?: string;
+  /** `tokens` (largest first, the default) or `recent`. */
+  sort?: "tokens" | "recent";
+  /** Keep only responses that carry a signal. */
+  signalsOnly?: boolean;
+  /** Matching responses to skip; pages hold 50. */
+  offset?: number;
+  /** Exact reported model. */
+  model?: string;
+  /** Exact harness, as its wire name. */
+  agent?: string;
+  /** One session's responses (`calls_session`). */
+  session?: string;
+  /** Inclusive UTC lower bound (RFC 3339). */
+  from?: string;
+  /** Exclusive UTC upper bound (RFC 3339). */
+  until?: string;
+  /** Exact native turn id. */
+  turn?: string;
+  /** Exact tool label. */
+  tool?: string;
+}
+
+/** One measured model response from the usage routes. */
+export interface UsageCall {
+  /** Native response id. */
+  readonly callId: string;
+  /** Session that produced it. */
+  readonly sessionId: string;
+  /** Harness wire name. */
+  readonly agent: string;
+  /** Reported model, or the server's unavailable marker. */
+  readonly model: string;
+  /** Every token it used, cache included. */
+  readonly total: number;
+  /** `above_3x_average`, `large_context`, `long_output`, or `null`. */
+  readonly signal: string | null;
+  /** First capture time. */
+  readonly observedAt: string;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Token usage from {@link ApiNamespace.usage} or {@link ApiNamespace.sessionUsage}. */
+export interface UsageReport {
+  /** Every measured response in scope, before the filters. */
+  readonly callCount: number;
+  /** Responses matching the filters, before paging. */
+  readonly matchingCalls: number;
+  /** Tokens across the matching responses. */
+  readonly matchingTokens: number;
+  /** Fresh input across measured responses. */
+  readonly input: number;
+  /** Output across measured responses. */
+  readonly output: number;
+  /** Cache reads across measured responses. */
+  readonly cacheRead: number;
+  /** Cache writes across measured responses. */
+  readonly cacheWrite: number;
+  /** One page of up to 50 responses. */
+  readonly calls: readonly UsageCall[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Arguments of {@link ApiNamespace.retrievals}. */
+export interface ApiRetrievalsArgs extends ScopedArgs {
+  /** Records to skip, newest first. */
+  offset?: number;
+  /** Records per page (clamped to 1..200, default 25). */
+  limit?: number;
+}
+
+/** One recorded retrieval call. */
+export interface RetrievalRecord {
+  /** Record id. */
+  readonly id: string;
+  /** When it was recorded. */
+  readonly createdAt: string;
+  /** Scrubbed query text. */
+  readonly query: UntrustedText;
+  /** Hits returned. */
+  readonly resultCount: number;
+  /** The server's decoded JSON, hits included. */
+  readonly raw: Raw;
+}
+
+/** A page of {@link ApiNamespace.retrievals}. */
+export interface RetrievalHistory {
+  /** Records for the session in this project. */
+  readonly total: number;
+  /** Newest first. */
+  readonly records: readonly RetrievalRecord[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** {@link ApiNamespace.searchExplain}: hits with their ranking details. */
+export interface ApiSearchExplain {
+  /** Hits; each `raw.explain` holds the per-stream ranks on a scoped search. */
+  readonly hits: readonly ApiSearchHit[];
+  /** Retrieval streams that ran. */
+  readonly streamsActive: readonly string[];
+  /** Per-stream wall time in milliseconds, or `null` for a blank query. */
+  readonly timings: Raw | null;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** One managed workstream in {@link ApiNamespace.workstreams}. */
+export interface WorkstreamOverviewEntry {
+  /** Workstream id. */
+  readonly workstreamId: string;
+  /** Workspace name. */
+  readonly workspace: string;
+  /** Project name. */
+  readonly project: string;
+  /** Workstream name. */
+  readonly name: UntrustedText;
+  /** `active`, `interrupted`, `completed` or `empty`. */
+  readonly status: string;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** A page of {@link ApiNamespace.workstreams}. */
+export interface WorkstreamOverview {
+  /** Page number, from 1. */
+  readonly page: number;
+  /** Whether another page follows. */
+  readonly hasNext: boolean;
+  /** Up to 100 workstreams. */
+  readonly workstreams: readonly WorkstreamOverviewEntry[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Pending mail for one project in {@link ApiNamespace.pendingCounts}. */
+export interface PendingProjectCount {
+  /** Workspace name. */
+  readonly workspace: string;
+  /** Project name. */
+  readonly project: string;
+  /** Pending messages. */
+  readonly pending: number;
+}
+
+/** {@link ApiNamespace.pendingCounts}. */
+export interface PendingCounts {
+  /** Pending messages across every listed project. */
+  readonly pending: number;
+  /** Projects with pending mail. */
+  readonly projectCount: number;
+  /** Every readable project with pending mail, most first. */
+  readonly projects: readonly PendingProjectCount[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
 }

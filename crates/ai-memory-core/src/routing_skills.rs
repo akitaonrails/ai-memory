@@ -37,6 +37,9 @@ pub const COPILOT_SKILL_DIR: &str = ".copilot";
 pub const HERMES_SKILL_DIR: &str = ".hermes";
 /// Tencent WorkBuddy Agent Skill directory below a project or home root.
 pub const WORKBUDDY_SKILL_DIR: &str = ".workbuddy";
+/// JetBrains Junie CLI Agent Skill directory below a project or home root,
+/// used when `JUNIE_HOME` does not relocate the user root.
+pub const JUNIE_SKILL_DIR: &str = ".junie";
 /// Google Antigravity's directory below the home root. Its global skills live
 /// in two directories under it, one per product; workspace skills use
 /// [`AGENTS_SKILL_DIR`] (<https://antigravity.google/docs/skills/>).

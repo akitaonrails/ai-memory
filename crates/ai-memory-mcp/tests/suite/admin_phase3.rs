@@ -332,6 +332,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             cwd: Some(std::path::PathBuf::from("/home/user/alpha-repo")),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -369,6 +370,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             cwd: Some(std::path::PathBuf::from("/home/user/beta-repo")),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -462,6 +464,7 @@ async fn reorg_never_targets_a_reserved_scope() {
                 cwd: Some(std::path::PathBuf::from(dir)),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -801,6 +804,92 @@ async fn embed_missing_project_scope_does_not_create_workspace() {
         missing_ws.is_none(),
         "embed must not create a missing workspace"
     );
+}
+
+/// An abstract-only repair is visible in the live report: `embedded` counts
+/// body vectors, so without `abstracts_embedded` the run that wrote the
+/// missing abstract vector reported no work at all (#3042).
+#[tokio::test]
+async fn embed_reports_an_abstract_only_repair() {
+    let tmp = TempDir::new().unwrap();
+    let (mut state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let alpha = store
+        .writer
+        .get_or_create_project(ws, "alpha", None)
+        .await
+        .unwrap();
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: alpha,
+            path: PagePath::new("notes/a.md").unwrap(),
+            frontmatter: serde_json::json!({
+                "title": "A",
+                "tier": "semantic",
+                "abstract": "one-line summary for the abstract stream",
+            }),
+            body: "alpha content".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("A".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    state.embedder = Some(Arc::new(SyntheticEmbedder::new(64)));
+    let embed = |dry_run: bool| {
+        let state = state.clone();
+        async move {
+            let resp = post(
+                state,
+                "/admin/embed",
+                json!({ "workspace": "default", "project": "alpha", "dry_run": dry_run }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        }
+    };
+
+    let first = embed(false).await;
+    assert_eq!(first["embedded"], 1, "{first}");
+    assert_eq!(first["abstracts_embedded"], 1, "{first}");
+
+    // Keep the body vector, drop only the abstract vector.
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    let removed = conn
+        .execute("DELETE FROM page_abstract_embeddings", [])
+        .unwrap();
+    assert_eq!(removed, 1);
+
+    let preview = embed(true).await;
+    assert_eq!(preview["would_embed"], 1, "{preview}");
+    assert_eq!(preview["abstracts_embedded"], 0, "{preview}");
+
+    let repair = embed(false).await;
+    assert_eq!(repair["embedded"], 0, "body vector was current: {repair}");
+    assert_eq!(repair["abstracts_embedded"], 1, "{repair}");
+    assert_eq!(repair["failed"], 0, "{repair}");
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM page_abstract_embeddings", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    let repeat = embed(false).await;
+    assert_eq!(repeat["skipped"], 1, "{repeat}");
+    assert_eq!(repeat["abstracts_embedded"], 0, "{repeat}");
 }
 
 #[tokio::test]
@@ -1325,6 +1414,7 @@ async fn check_session_restore(source: &str, case: SessionRestoreCase) {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

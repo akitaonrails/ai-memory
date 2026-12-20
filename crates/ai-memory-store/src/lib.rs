@@ -48,7 +48,7 @@ mod workstream;
 mod writer;
 
 pub use fts_query::{FtsStopwords, prepare_fts5_query};
-pub use relink::LinkExtractor;
+pub use relink::{LinkExtractor, LinkRepairBatch, LinkRepairCursor};
 
 pub use api_credentials::{AuthenticatedApiUser, generate_api_key, preview_for as api_key_preview};
 pub use auto_improve::{
@@ -83,12 +83,12 @@ pub use ops::{
     DeleteWorkspaceSummary, EmbedOutcome, EmbeddingWrite, EntityBackfillSummary,
     HookSessionAdmission, IdentityResolution, IdleEndAction, IdleEndCandidate, IdleEndResult,
     IngestObservationOutcome, LifecycleOnlyEndOutcome, MAX_PENDING_INBOX_MESSAGES,
-    MergeProjectPage, MergeProjectSummary, MoveSessionSummary, MoveSummary,
-    ObservationPruneOutcome, OkfMigratedPage, PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition,
-    PageWindowBackfillSummary, PagesMode, ProjectAliasWriteResolution, PurgeMode,
-    PurgeSessionSummary, PurgeSummary, ReorgSummary, RepairSessionTimesSummary,
-    RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason, SkippedSessionTimes,
-    StaleAfterRepair, backfill_entity_index, backfill_page_windows,
+    MergeProjectPage, MergeProjectSummary, MessagePurgeProject, MessagePurgeScope,
+    MessagePurgeSummary, MoveSessionSummary, MoveSummary, ObservationPruneOutcome, OkfMigratedPage,
+    PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition, PageWindowBackfillSummary, PagesMode,
+    ProjectAliasWriteResolution, PurgeMode, PurgeSessionSummary, PurgeSummary, ReorgSummary,
+    RepairSessionTimesSummary, RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason,
+    SkippedSessionTimes, StaleAfterRepair, backfill_entity_index, backfill_page_windows,
     backfill_page_windows_in_batches, purge_session, record_embed_failure,
 };
 pub use profile::{
@@ -112,9 +112,10 @@ pub use reader::{
     BriefingSnapshot, ClientActivity, ContaminationFinding, ContaminationReport,
     ContaminationSummary, ContradictionEdge, CrossProjectEdge, DecayCandidate, DecayTombstone,
     DerivedIndexStatus, EmbeddingTripleCount, FTS_HIGHLIGHT_END, FTS_HIGHLIGHT_START,
-    FeedbackFinding, FileSessionRef, GraphVia, HealthDetail, HealthPage, HybridSearch,
-    HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry, InterruptedSessionCandidate,
-    LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary, ObservationHit, ObservationOrder,
+    FeedbackFinding, FileSessionRef, GraphVia, HandoffListPage, HealthDetail, HealthPage,
+    HybridSearch, HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry,
+    InterruptedSessionCandidate, LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary,
+    MANAGED_RUN_LEASE_CANDIDATES_MAX, ManagedRunLeaseState, ObservationHit, ObservationOrder,
     ObservationPage, ObservationPageResult, ObservationProjectionTotals, ObservationRecord,
     OpenSession, PAGE_KINDS, PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor,
     PageFilter, PageHit, PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary,
@@ -131,7 +132,9 @@ pub use reader::{
     UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
     f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
 };
-pub use retrieval_criteria::{MAX_RESULT_LIMIT, RetrievalCriteria};
+pub use retrieval_criteria::{
+    MAX_QUERY_SCOPES, MAX_RESULT_LIMIT, ParsedExtraScopes, RetrievalCriteria, parse_extra_scopes,
+};
 pub use retrieval_history::{
     DEFAULT_RETRIEVAL_HISTORY_RETENTION, NewRetrievalHistory, NewRetrievalHistoryHit,
     RETRIEVAL_HISTORY_QUERY_MAX_CHARS, RetrievalHistoryHitRow, RetrievalHistoryPage,
@@ -146,8 +149,8 @@ pub use scope::{
     create_profile_scope_for_caller, lookup_existing_scope, lookup_existing_scope_guarded,
     lookup_existing_scope_guarded_for_caller, lookup_existing_workspace, lookup_global_scope,
     lookup_profile_scope, lookup_project_id_guarded, lookup_project_id_guarded_for_caller,
-    resolve_many_existing_scopes, resolve_many_existing_scopes_guarded,
-    resolve_many_existing_scopes_guarded_for_caller,
+    resolve_extra_read_scopes_for_caller, resolve_many_existing_scopes,
+    resolve_many_existing_scopes_guarded, resolve_many_existing_scopes_guarded_for_caller,
 };
 pub use session_consolidation::{
     SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, TRANSPORT_RECOVERY_MAX_ATTEMPTS,
@@ -164,7 +167,7 @@ pub use workstream::{
     StoredManagedRunStatus, StoredWorkstreamSummary, WorkstreamOperationalStatus,
     WorkstreamSelection, WorkstreamSelector,
 };
-pub use writer::{StartupContextAcceptance, WriterHandle};
+pub use writer::{LinkRepairSummary, StartupContextAcceptance, WriterHandle};
 
 /// Filename used inside the data dir's `db/` subdirectory.
 pub const DB_FILENAME: &str = "memory.sqlite";
@@ -1282,6 +1285,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2276,6 +2280,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2674,6 +2679,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -3316,6 +3322,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4183,6 +4190,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4248,6 +4256,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4321,6 +4330,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4420,6 +4430,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -4666,6 +4677,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -4713,6 +4725,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4825,6 +4838,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4969,6 +4983,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5172,6 +5187,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5325,6 +5341,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5358,6 +5375,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5435,6 +5453,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5512,6 +5531,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5541,6 +5561,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5586,6 +5607,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5635,6 +5657,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5701,6 +5724,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5794,6 +5818,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6520,6 +6545,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6629,6 +6655,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6733,6 +6760,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6795,6 +6823,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6937,6 +6966,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -7090,6 +7120,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -9777,6 +9808,7 @@ mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

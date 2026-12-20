@@ -129,6 +129,7 @@ impl Fixture {
                 cwd: None,
                 actor_user: owner.map(|name| IdentityKey::User(name.into()).storage_key()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -877,6 +878,46 @@ async fn session_timeline_pages_a_500_observation_session() {
         p95 < std::time::Duration::from_secs(2),
         "session page render p95 {p95:?}: {timings:?}"
     );
+}
+
+/// The observation scrubber must leave the independently paged response
+/// list alone, including on the plain GET form without JavaScript.
+#[tokio::test]
+async fn session_scrubber_keeps_response_filters_and_page() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let session = f.session(scope, None, &[("step", "body"); 5]).await;
+    let web = f.web();
+    let base = format!("/w/default/app/s/{session}?offset=2&limit=1");
+    let filters =
+        "&calls_q=a%26b%2B%23%22&calls_sort=recent&calls_tool=read%3Dfile&calls_offset=50";
+    let (status, html) = get(&web, &format!("{base}{filters}&calls_other=ignored")).await;
+    assert_eq!(status, StatusCode::OK);
+    let scrubber = html
+        .split_once("id=\"scrubber\"")
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
+    let suffix = filters.replace('&', "&amp;");
+    for offset in [0, 1, 3, 4] {
+        assert!(
+            scrubber.contains(&format!("?offset={offset}&amp;limit=1{suffix}\"")),
+            "{scrubber}"
+        );
+    }
+    assert!(html.contains(&format!("?at=3&amp;limit=1{suffix}#obs-3\"")));
+    assert!(scrubber.contains("name=\"calls_q\" value=\"a&amp;b+#&quot;\""));
+    assert!(scrubber.contains("name=\"calls_sort\" value=\"recent\""));
+    assert!(scrubber.contains("name=\"calls_tool\" value=\"read=file\""));
+    assert!(scrubber.contains("name=\"calls_offset\" value=\"50\""));
+    assert!(!scrubber.contains("calls_other"));
+
+    let (status, plain) = get(&web, &base).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(plain.contains("?offset=3&amp;limit=1\""));
+    assert!(plain.contains("?at=3&amp;limit=1#obs-3\""));
 }
 
 /// "Guilty until proven": a raw session id from another project or another

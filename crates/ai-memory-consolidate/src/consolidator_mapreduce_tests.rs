@@ -223,6 +223,7 @@ async fn chunked_fixture(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

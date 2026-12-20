@@ -51,6 +51,7 @@ async fn begin(store: &Store, ws: WorkspaceId, proj: ProjectId, owner: Option<&s
             // Qualified identity storage key, as the hook ingress stores it.
             actor_user: owner.map(|u| format!("user:{u}")),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

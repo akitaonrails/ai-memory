@@ -113,13 +113,21 @@ vários hooks antes que todas as respostas apareçam. Sinais de contexto amplo, 
 acima da média são dicas de investigação, não falhas confirmadas ou
 custos monetários. Veja [uso do painel](usage.md#investigar-o-uso-de-tokens-no-painel).
 
-A tabela Sessions do agente exibe o nome da thread ao lado do ID curto quando disponível. No
-fim de um turno, o hook nativo do Codex verifica os últimos 64 KiB do seu índice de sessões em
-busca do nome mais recente da thread. Outros adaptadores podem enviar
+A tabela Sessions do agente exibe o nome da thread ao lado do ID curto quando disponível,
+e as páginas geradas da wiki em `sessions/<id>.md` preferem esse nome do escopo
+para seu título e cabeçalho `# ` inicial tanto na síntese por regras quanto na
+consolidação de sessão por LLM, permitindo encontrar a sessão pelo nome exibido
+no cliente na busca de memória. No fim de um turno, o hook nativo do Codex
+verifica os últimos 64 KiB do seu índice de sessões em busca do nome mais
+recente da thread. Outros adaptadores podem enviar
 `"_ai_memory_session_name": {"name": "Fix webhook retries", "updated_at": "2026-01-02T12:00:00Z"}`
-em um evento existente com o timestamp RFC 3339 original; nomes omitidos ou revisões mais antigas
-mantêm o rótulo armazenado, e mover a sessão para outro projeto ou espaço de trabalho limpa o rótulo
-do escopo anterior.
+em um evento existente com o timestamp RFC 3339 original; nomes omitidos ou
+revisões mais antigas mantêm o rótulo armazenado, enquanto uma revisão mais nova
+atualiza também o título de uma página `sessions/<id>.md` já gerada preservando
+o texto compilado por LLM e as citações, sem alterar páginas curadas pelo agente
+(`consolidated_by: "agent"`). Sessões sem nome explícito mantêm as regras
+baseadas nos prompts, e mover a sessão para outro projeto ou espaço de trabalho
+limpa o rótulo do escopo anterior.
 
 ## Temas e navegação responsiva
 
@@ -135,6 +143,35 @@ a aba selecionada para compartilhamento, recarregamentos e avançar/voltar do na
 Home ou End enquanto focado nas abas para navegar pelo teclado. "Inbox" e
 "Link graph" abrem suas próprias páginas. As abas quebram linha no celular sem ocultar
 destinos fora da tela.
+
+## Diagramas Mermaid nas páginas da wiki
+
+Abra uma página existente no navegador integrado ou adicione um bloco
+`mermaid` à página. Este exemplo desenha um fluxograma.
+
+```mermaid
+flowchart LR
+  Agent --> Memory
+  Memory --> SQLite
+  Memory --> Wiki
+```
+
+O servidor gera imagens estáticas localmente com `mermaid-rs-renderer`.
+A visualização funciona sem JavaScript, serviços externos ou migração.
+Expanda **Ver código Mermaid** para copiar o código. O download da página
+preserva o Markdown original.
+
+O navegador aceita um subconjunto da sintaxe Mermaid para fluxogramas e
+diagramas de sequência, classes e estados. Blocos
+incompatíveis, erros de sintaxe detectados, estilos personalizados, diretivas de inicialização e
+nós clicáveis aparecem como código. Diagramas com texto fora do ASCII (letras
+acentuadas, por exemplo) também aparecem como código, porque medir esse texto
+faria o renderizador ler as fontes do sistema e gravar um cache de fontes a
+cada visualização. Isso também acontece quando as duas
+vagas de renderização estão ocupadas. Cada página tenta desenhar até oito
+diagramas. Cada um pode ter até 8 KiB de código, 128 linhas, 32 caracteres
+`&`, 64 nós, 96 arestas e 12 subgrafos. O SVG pode ter até 8192 pixels
+em cada eixo e 256 KiB.
 
 ## Caixa de entrada de agentes e mensagens direcionadas
 
@@ -269,6 +306,9 @@ compatíveis com `min_relevance`.
 A reclassificação por LLM é uma opção ativada separadamente por meio de `AI_MEMORY_RERANKER=llm` e exige
 um provedor de LLM compatível e configurado.
 `AI_MEMORY_RERANKER=decisions-choice` usa o OpenAI Decisions diretamente com `OPENAI_API_KEY` e um `llm_model` explícito, sem provedor generativo; suas probabilidades são relativas ao conjunto de candidatos, então deixe `min_relevance` indefinido.
+Uma tabela `[rerank_endpoint]` faz a chamada passar por um gateway nomeado, só com a credencial que a tabela nomeia.
+`AI_MEMORY_RERANKER=gemini-decisions` chama a Gemini Decisions API do Google (`POST /v1beta/decisions`, `gemini-decision-1`) com `GEMINI_API_KEY` ou `GOOGLE_API_KEY` (ou um gateway explícito `[rerank_endpoint]`), sem provedor generativo; suas pontuações `score` normalizadas em `[0, 1]` por candidato funcionam com `min_relevance`.
+`AI_MEMORY_RERANKER=rerank-api` envia uma requisição `/rerank` no formato da Cohere (Cohere, Jina, vLLM, OpenRouter) à URL, ao modelo e com a credencial que `[rerank_endpoint]` nomeia; suas pontuações normalizadas em `[0, 1]` funcionam com `min_relevance`.
 
 Verifique: use explicações de consultas e diagnósticos para inspecionar os streams ativos
 de classificação. Mantenha provedor/modelo/dimensão alinhados com os embeddings armazenados; vetores

@@ -20,7 +20,7 @@ RPM, macOS menu bar app). This page covers everything else:
 - [macOS menu bar app](#macos-menu-bar-app)
   (self-contained `.app` + LaunchAgent)
 - [Configuring other agent CLIs](#configuring-other-agent-clis)
-  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, WorkBuddy, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed, and MCP-only recipes for Warp, Kilo Code, Goose and OpenHuman)
+  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, WorkBuddy, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed, and MCP-only recipes for Warp, Kilo Code, Goose and OpenHuman)
 - [Installing hooks without docker](#installing-hooks-without-docker)
   (curl-based installer)
 - [Running ai-memory without docker](#running-ai-memory-without-docker)
@@ -341,7 +341,10 @@ configure ai-memory@ai-memory`:
   those win: the plugin skips every event they deliver, so nothing is
   captured twice. Only a hook with an empty or `*` matcher counts; one you
   narrowed to some tools leaves the plugin capturing the others. `ai-memory doctor` reports the double install and which
-  copy to remove. While the plugin is enabled, `ai-memory setup` and
+  copy to remove, and flags settings hooks that predate per-event timeouts:
+  without one, a starved host can hold a tool call for the harness's
+  600-second default. Re-run `ai-memory install-hooks --agent claude-code
+  --apply` to add them. While the plugin is enabled, `ai-memory setup` and
   `ai-memory run` stop writing Claude's settings hooks, MCP entry and
   skills; run `ai-memory install-hooks --agent claude-code --apply` (or
   `install-mcp`, `install-skills`) to add them anyway. Each settings hook
@@ -535,6 +538,30 @@ up hook-command changes. `setup-agent` and `backup-agents` only know the
 user-level file. Claude Code only; other agents keep their user-level hook
 files.
 
+**SDK/ACP hosts (OpenBot, ACP launchers).** A desktop host that starts Claude
+Code as a child process with `--setting-sources=project,local` (or any value
+that excludes `user`), or through the `CLAUDE_AGENT_SDK_*` environment,
+deliberately does not load the user-level `~/.claude/settings.json` or the
+plugin, so a user-scope `install-hooks --apply` and the `ai-memory@ai-memory`
+plugin never fire for those sessions — `ai-memory doctor` shows the harness
+running here with zero captured sessions. Hooks declared at project scope do
+fire under those flags. Install them into the folder the host launches the
+agent from, which may not be your current directory, by naming the settings
+file directly:
+
+```bash
+ai-memory install-hooks --agent claude-code --apply \
+    --config-file <launch-dir>/.claude/settings.local.json
+```
+
+`--config-file` merges the ai-memory hooks into that file, preserving other
+keys and foreign hooks, idempotently, and `uninstall --only hooks --apply
+--config-file <same-path>` removes them again. Add a `.ai-memory.toml` marker
+next to it (`workspace = "<ws>"`, `project = "<proj>"`) so the session
+attributes to the right project. The SessionStart briefing and handoff are then
+injected and the session is captured. `doctor` prints this same guidance under
+an uncaptured Claude Code row.
+
 Common client-side errors:
 
 | Symptom | Cause | Fix |
@@ -676,6 +703,22 @@ take precedence; see
 [the marker-file reference](marker-file.md#install-wide-default-no-marker).
 
 ---
+
+## Android (Termux, experimental)
+
+The `linux-aarch64` release links glibc, so it does not start on Android,
+whose loader is bionic. Releases also publish
+`ai-memory-android-aarch64.tar.gz`, built with the Android NDK for
+`arm64-v8a` (API level 30, Android 11 or newer). Download it and its
+`.sha256` file from the release page, check the sum, and extract it into a
+directory of its own, such as `~/.local/lib/ai-memory` in Termux; the `hooks/`
+bundle has to stay beside the binary.
+
+`install.sh` sees Termux as Linux and picks the glibc tarball, and
+`ai-memory upgrade` has no Android asset, so install and upgrade by hand. This
+build is only checked to start (`ai-memory --version`); HTTPS connections, such
+as an LLM provider or `mcp-bridge` to a remote server, have not been tested on
+it.
 
 ## Homebrew (macOS and Linux)
 
@@ -1892,6 +1935,79 @@ native transcript backfill are not claimed because Qoder does not document a
 stable transcript-store contract. See [the detailed MCP and hook
 notes](mcp-install.md#qoder).
 
+### MiniMax Code
+
+MiniMax Code (`mcode`, alias `minimax-code`) keeps its user `mcp.json` and its
+local plugins in its data directory, `$MINIMAX_DATA_DIR` or `~/.minimax`.
+Install MCP, hooks and skills together:
+
+```bash
+ai-memory install-mcp --client mcode --apply \
+    --server-url "https://memory.example/mcp" \
+    --auth-token "$TOKEN"
+ai-memory install-hooks --agent mcode --apply \
+    --server-url "https://memory.example" \
+    --auth-token "$TOKEN"
+ai-memory install-skills --scope global --agent agents
+```
+
+The MCP entry is Claude Code's shape (`type: "http"`, `url`, optional
+`headers`) under the root `mcpServers` map of `<data dir>/mcp.json`. The TUI,
+`mcode exec` and `mcode acp` all read that file. A token-file install writes a
+stdio `ai-memory mcp-bridge --no-session-id` entry instead, so the bearer never
+enters `mcp.json`. mcode forwards no lifecycle session id to MCP, so pass
+explicit `workspace` and `project` on project-scoped calls.
+
+The hooks are a local plugin. `--apply` writes
+`<data dir>/plugins/ai-memory/.claude-plugin/plugin.json` (the manifest) and
+merges ai-memory's entries into `hooks/hooks.json` next to it, keeping any
+other hook in that file. When a re-run changes either file, the previous copy
+goes to `backups/mcode-plugin/` under ai-memory's own data dir, not into the
+plugin, so `uninstall` can still remove the whole directory. mcode discovers and enables a local plugin on its own,
+with no `mcode plugin enable` step, and loads its hooks in the TUI,
+`mcode exec` and `mcode acp`. `mcode plugin list` shows it as
+`ai-memory@local`. Each entry runs the native
+`ai-memory hook --event … --agent mcode` command with an empty matcher and a
+10-second `timeout`; mcode drops a handler whose timeout is not a whole number
+from 1 to 10. Nine events are wired: `SessionStart`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`, `SessionEnd`,
+`SubagentStart` and `SubagentStop`. A hook runs with a cleared environment, so
+the bearer reaches it from the token file under the data dir, never from the
+shell.
+
+mcode sends Claude Code-shaped payloads. It renames `bash`, `read`, `write`,
+`edit` and `task` to `Bash`, `Read`, `Write`, `Edit` and `Agent` when the input
+fits Claude Code's schema and keeps its own lowercase name otherwise (`read`
+and `write` take `path`). Capture exclusions read both spellings, plus `grep`
+and `glob`. Under an active `[capture] ignore_paths`, `task_output` and
+`run_code` are metadata-only, since either can return a file the policy hides.
+The TUI and `mcode exec` default to Programmatic Tool Calling, where the model
+writes a `run_code` program that calls the other tools. mcode then fires
+`PreToolUse` for `run_code` and `PreToolUse`/`PostToolUse` for every call the
+program makes, under Claude Code's names, so the exclusions apply to each of
+those calls too.
+
+The `SessionStart` hook prints the prior session's handoff, which mcode adds to
+the session. With nothing to deliver, `SessionStart` and `UserPromptSubmit`
+print nothing. When a payload omits `cwd`, the hook falls back only to mcode's
+`MINIMAX_PROJECT_DIR`.
+
+**mcode fires `SessionEnd` only when a session is archived, or after it has
+idled for 30 minutes in a process that is still running.** A `mcode exec` run
+and an ACP `session/close` end without it. Close a finished session with
+`ai-memory finalize-session --agent mcode`, which writes the summary page and
+hands the baton to the next session.
+
+mcode reads `CLAUDE.md` and then `AGENTS.md`, and loads Agent Skills from the
+shared `~/.agents/skills` and `.agents/skills`. `ai-memory setup` wires mcode
+when its data directory exists, `backup-agents` preserves `mcp.json`,
+`plugins/` and shared assets, and `ai-memory uninstall` removes the MCP entry
+and deletes `<data dir>/plugins/ai-memory` when owned exclusively by ai-memory
+(or strips only ai-memory's hook entries when shared with third-party hooks).
+There is no `ai-memory run mcode` adapter and no transcript backfill. Start a
+new mcode session after installing so it loads the plugin. See [the MiniMax Code
+MCP and hook details](mcp-install.md#minimax-code).
+
 ### Kiro CLI
 
 Kiro CLI has one MCP surface and two incompatible lifecycle-hook formats.
@@ -2294,6 +2410,33 @@ CodeBuddy's hook documentation and the payloads reported on v2.164 to
 v2.167; the maintainers have not yet run it end to end. Start a new
 CodeBuddy session after installing so it loads the hooks.
 
+### Junie CLI
+
+JetBrains Junie CLI (`junie`, alias `junie-cli`) honors `JUNIE_HOME` (default
+`~/.junie`). Hooks live in `$JUNIE_HOME/config.json` (Junie ignores
+project-local `.junie/config.json` hooks by default for safety), MCP servers
+live in `$JUNIE_HOME/mcp/mcp.json` (`url` + optional `headers` with `"type"`
+omitted for HTTP), and Agent Skills install to `$JUNIE_HOME/skills` (global) or
+`.junie/skills` (project):
+
+```bash
+ai-memory setup --agents junie
+# or individually:
+ai-memory install-hooks --agent junie --apply
+ai-memory install-mcp --client junie --apply
+ai-memory install-skills --scope global --agent junie
+```
+
+Because Junie runs `SessionStart` in the background and ignores its stdout,
+ai-memory injects pending handoffs, once-per-session project briefs, and
+`reload context` recaps via `UserPromptSubmit`
+(`hookSpecificOutput.additionalContext`) in interactive TUI sessions; in headless
+(`--task` or a positional task) or ACP runs, call `memory_handoff_accept` over MCP. Edits to
+`$JUNIE_HOME/config.json` reload automatically. Managed workstreams
+(`ai-memory run junie`), session token usage extraction, `uninstall`, and
+`backup-agents`/`restore-agents` are supported. See
+[`mcp-install.md#junie-cli`](mcp-install.md#junie-cli).
+
 ### WorkBuddy
 
 WorkBuddy (`workbuddy`), Tencent's coding agent, reads lifecycle hooks from
@@ -2366,10 +2509,17 @@ ai-memory install-hooks --agent hermes --server-url "http://homelab:49374"
 Hermes splits each configured `command` with `shlex.split` and runs it with
 **no shell**, passing the event JSON on stdin, so the generated entry invokes
 the native `ai-memory hook` command directly (the same exec-form shape Zero and
-ZCode use) and there is no script bundle to stage. ai-memory never writes the
-file, `--apply` included: the Hermes `config.yaml` is YAML you also edit, and
-Hermes gates user hooks behind its own acceptance prompt (`hooks_auto_accept`).
-Paste the block, let Hermes accept it, and restart Hermes and its gateway.
+ZCode use) and there is no script bundle to stage. Paste the block or add
+`--apply` to the command above to install the hooks directly. Approve them
+in Hermes and restart Hermes and its gateway.
+
+Both installers accept `--apply` and an optional `--config-file` for a
+specific profile. They add missing entries, keep existing commands first
+and back up an existing file before replacing it. Running the same command
+again leaves the file alone. Neither command changes hook approvals.
+If an ai-memory entry differs or the YAML layout cannot be merged safely,
+run without `--apply` and review the preview. Remove old entries by hand
+when changing the server or uninstalling.
 
 Hermes runs a hook only when its exact `(event, command)` pair is in that
 home's `shell-hooks-allowlist.json`, or when `hooks_auto_accept`,
@@ -2460,7 +2610,7 @@ a rewritten JSON `cwd`.
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.
 When it is installed in `$HERMES_HOME/plugins/ai-memory`, `install-hooks` and
-`setup-agent` print only the two tool events, so prompts are not captured twice
+`setup-agent` generate only the two tool events, so prompts are not captured twice
 and the handoff is not claimed twice. If you install the plugin later, delete
 the four lifecycle entries. The check only asks whether that directory exists
 where the command runs: a plugin disabled with `hermes plugins disable` but
@@ -2469,7 +2619,8 @@ under a profile's `HERMES_HOME` is seen only when the command runs with that
 `HERMES_HOME`. Adjust the pasted block by hand in either case.
 
 For MCP, `ai-memory install-mcp --client hermes` prints an `mcp_servers:` entry
-for the same file (see [mcp-install.md](mcp-install.md#hermes-agent)). Hermes
+for the same file. Add `--apply` to install it
+(see [mcp-install.md](mcp-install.md#hermes-agent)). Hermes
 does not read MCP server instructions, so also install the skills:
 `ai-memory install-skills --scope global --agent hermes` writes them to the
 Hermes home's `skills/` (`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on
@@ -2525,22 +2676,22 @@ volumes:
   hermes-home:
 ```
 
-Run `install-hooks --apply` (which persists `/opt/data/ai-memory-client/auth-token`
-with mode `0600` for both hooks and `mcp-bridge`, so the printed `hooks:` block
-omits `--auth-token` and Hermes's sanitized MCP environment still authenticates),
-`install-mcp`, and `install-skills` as the `hermes` user inside the container so
-the generated commands record `/usr/local/bin/ai-memory` and
-`http://ai-memory:49374`:
+Run these commands as the `hermes` user inside the container. This records
+the container's binary path and server URL in `/opt/data/config.yaml`.
+Run the hooks installer first so it stores the shared credential in
+`/opt/data/ai-memory-client/auth-token` with mode `0600`. The MCP bridge
+can read that file even when Hermes filters its environment.
 
 ```bash
 docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
-docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes --apply
 docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
 ```
 
-Paste the printed `hooks:` and `mcp_servers:` blocks into `/opt/data/config.yaml`
-and approve the hooks once (`hermes --accept-hooks chat` or
-`HERMES_ACCEPT_HOOKS=1`).
+Approve the hooks once in the same profile by starting an interactive
+Hermes session inside the container, then restart the gateway. To preview
+the YAML without changing the file, omit `--apply` from `install-hooks`
+or `install-mcp`.
 
 **Remote-server scope and `ignore_paths` trade-offs in containers:**
 
@@ -3002,7 +3153,7 @@ docker run --rm akitaonrails/ai-memory:latest \
     --server-url "http://homelab:49374/mcp"
 ```
 
-Cursor, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code, and OpenClaw support both
+Cursor, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code, and OpenClaw support both
 `install-mcp` and `install-hooks`. Grok's `install-mcp --client grok` writes
 `$GROK_HOME/config.toml` (default `~/.grok/config.toml`); its hooks live under
 `$GROK_HOME/hooks` (default `~/.grok/hooks`). `install-hooks --agent grok`
@@ -3397,7 +3548,7 @@ ai-memory works in three intensity tiers:
 | **+ GitHub Copilot** | Same LLM features using a GitHub Copilot subscription | `AI_MEMORY_LLM_PROVIDER=copilot` + `ai-memory auth login copilot` or `COPILOT_GITHUB_TOKEN` | Uses your Copilot subscription |
 | **+ Cursor subscription** | Same LLM features using the logged-in Cursor Agent CLI. Read-only `--mode ask`; does not pass `--yolo` | `AI_MEMORY_LLM_PROVIDER=cursor` + `agent` on `PATH` (or `AI_MEMORY_CURSOR_AGENT`) | Uses your Cursor subscription |
 | **+ Google Cloud credits** | Same LLM features with Gemini through Vertex AI, billed to a Google Cloud project so Cloud credits pay for it | `AI_MEMORY_LLM_PROVIDER=vertex` + `gcloud auth application-default login` (or `GOOGLE_APPLICATION_CREDENTIALS`) + `GOOGLE_CLOUD_PROJECT` | Billed to your Google Cloud project |
-| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions) | One provider call per eligible query, at most four concurrently |
+| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=gemini-decisions` + `GEMINI_API_KEY`/`GOOGLE_API_KEY` (direct Gemini Decisions `gemini-decision-1`, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=rerank-api` + `[rerank_endpoint]` (Cohere-style `/rerank`) | One provider call per eligible query, at most four concurrently |
 | **+ Hybrid retrieval** | Adds vector cosine similarity to FTS5 + entity + graph RRF. Better recall on paraphrased queries | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `OPENAI_API_KEY` (or `EMBEDDING_API_KEY`) | ~$0.0001 / page on backfill |
 
 ### Recommended models (chosen as defaults)
@@ -3663,7 +3814,13 @@ accept those fields (Haiku 4.5 omits them because it rejects them, while Haiku
 5.5 receives them; Fable 5 / Mythos 5 / Mythos Preview / Opus 5.5 omit
 `thinking: disabled` because those models reject it, and Sonnet 5.5, which
 rejects it too, receives `thinking: between_tools` for `none`). `ultra` and `persistent` clamp to `max` on OpenAI-style
-hosts. Gemini and Copilot ignore the key.
+hosts. Gemini and Vertex map the key to `generationConfig.thinkingConfig`:
+`thinkingLevel` on Gemini 3 and Gemini 4 models (clamped to each model's
+published levels, e.g. `LOW`/`MEDIUM`/`HIGH`/`XHIGH` on `gemini-4-hydrogen` and
+`gemini-4-neon`, omitting `MINIMAL` where unsupported) and `thinkingBudget` on
+Gemini 2.5 models (`0` for `none` on Flash/Flash-Lite, `1024`/`8192`/`24576`
+otherwise); leaving it unset preserves `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
+non-lite and omits `thinkingConfig` elsewhere. Copilot and Cursor ignore the key.
 
 [Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) uses the
 same provider; no Atlas-specific ai-memory provider is needed. Pass its API key
@@ -4009,7 +4166,7 @@ docker run --rm akitaonrails/ai-memory:latest --help     # full subcommand tree
 | `auth enable [--no-mcp]` | native binary or host wrapper | Give an existing install without auth a root bearer token in `auth-tokens/default` and re-render its hook and MCP wiring to read it; `--no-mcp` leaves the MCP registrations alone. Idempotent. |
 | `project init` | native binary, in the checkout | Ask for `workspace` and `project` and write them to a new `.ai-memory.toml` marker at the worktree root; the defaults keep the scope the checkout already resolves to, and an existing marker is never overwritten. Needs a terminal. |
 | `recover [--json]` | host wrapper or native binary | After a server outage, drain the local hook spool, replay degraded-run transcripts through the backfill path, and finish managed runs whose transcript import failed. Safe to re-run; `--json` prints the report as JSON. |
-| `run [harness] [args...]` | host wrapper or native binary | Opt into one managed cross-harness workstream; omit the harness to resume the newest usable local session, or name Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, or GitHub Copilot CLI explicitly; exact `--yolo` and `--fresh` flags are wrapper-owned and other native arguments pass through |
+| `run [harness] [args...]` | host wrapper or native binary | Opt into one managed cross-harness workstream; omit the harness to resume the newest usable local session, or name Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, Gemini CLI, or Qwen Code explicitly; exact `--yolo` and `--fresh` flags are wrapper-owned and other native arguments pass through |
 | `show [--json]` | host wrapper or native binary | Choose a client-local checkout and installed managed harness, or return structured discovery data without launching; remote servers never provide checkout paths |
 | `continue [--workspace NAME]` | host wrapper or native binary | From any directory, revalidate and resume the newest client-local managed checkout; accepts `--yolo` and `--fresh` but no harness-native arguments |
 | `resume [--all] [--workspace NAME] [--search TERM] [--limit N]` | host wrapper or native binary | Interactively choose from all workstreams in the current checkout (no default cutoff), or with `--all` from every valid client-local linked checkout; type to search names, Up/Down selects, Left/Right cycles `auto` plus installed harnesses, Enter launches, and Escape clears the search or cancels; an explicit limit caps initial search results; accepts `--yolo` and `--fresh` |
@@ -4695,3 +4852,82 @@ write to `~/.local/share/ai-memory/hooks/`.
   every client in the [README Support Matrix](../README.md#support-matrix)
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) - what's actually
   running inside ai-memory
+
+## Disconnect one relocated Claude profile
+
+On macOS and Linux, `disconnect-profile` removes standalone wiring from one
+exclusive, relocated `CLAUDE_CONFIG_DIR`. It does not invoke `uninstall`, load
+server configuration, stop services, revoke credentials, or delete memory data.
+Close the selected profile's sessions and pause other configuration writers first.
+The result describes persisted wiring for future sessions; already running hooks
+and MCP connections are not revoked. Accounts and organizations sharing one
+configuration directory cannot be disconnected independently with this command.
+
+```sh
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json \
+  --apply --yes --expected-plan-digest <plan_digest>
+```
+
+The preview writes nothing. The required digest binds the root identity, selected
+paths, file identities and contents, and MCP endpoint. Apply refuses a changed
+plan. Use `--mcp-url` for the endpoint originally installed in this profile; its
+default is `http://127.0.0.1:49374/mcp`. The scoped recognizer accepts only the
+generated POSIX command forms, including quoted paths and portable `$HOME`
+paths, and refuses echoed signatures, comments and shell compounds without
+changing the profile. It removes native and legacy hooks in `settings.json`,
+matching MCP entries in the profile's `.claude.json`, the managed block in
+`CLAUDE.md`, and managed `skills/*/SKILL.md` files whose frontmatter names the
+skill and is immediately followed by its ownership marker. A marker quoted in a
+body or code fence does not establish ownership, and instruction markers inside
+Markdown code or HTML examples are also refused. This metadata layout also
+supports the v3.5.1 skill assets. Unrelated entries and files remain, and so do
+empty skill directories. Project-local wiring is outside this scope.
+
+This first implementation refuses plugin layouts, the default `.claude` directory
+(which can use MCP configuration outside its root), any selected root named
+`.claude`, symlinked roots or ancestors, symlinked managed paths, hardlinked managed
+files, unmarked skill files and unsupported platforms. Paths must be absolute;
+use their actual path, not a symlink alias such as macOS `/tmp`. A directory is
+the isolation unit, not an account, login, tenant, or cloud permission. Multiple
+names for the same physical directory do not create independent profiles.
+
+The JSON report has `schema_version: 1`, `action: "disconnect-profile"`,
+`agent: "claude-code"`, `scope.config_dir` (the supplied spelling), `plan_digest`,
+`operations` (relative `path` and `kind`), `completed`, `reason`, and `recovery_dir`.
+Preview returns `planned` or `noop`. Apply exits zero only for `applied` or `noop`;
+`rejected` and `partial` exit nonzero. All statuses use the `status` field. A new
+preview after a completed disconnect returns `noop` with a fresh digest. Reusing
+an old digest is refused even when the changes were made by an earlier apply.
+Missing command support or a rejected preview is not permission to use global
+uninstall as a fallback.
+
+### Concurrency and recovery
+
+A persistent private lock serializes participating disconnect commands. It does
+not lock out Claude, installers or editors that ignore that lock. Every operation
+uses directory-relative descriptors, checks observed drift, and retains the
+version displaced by the atomic operation. Rewrites use atomic exchange; removals
+rename into the private recovery directory without replacing another file. A
+concurrent edit detected after the exchange produces `partial`; the displaced
+version is retained, never blindly swapped back over a second writer. A directory
+renamed after its last check can still receive an operation through its pinned
+descriptor. These checks do not promise an atomic transaction across files or
+protection against an adversary with the same filesystem permissions.
+
+Before changing wiring, apply creates `.ai-memory-disconnect-<id>/` with mode
+`0700`, a private manifest, and per-file recovery entries. The manifest maps each
+relative path to its recovery filename and the original and replacement SHA-256.
+A rewrite's recovery entry contains the staged replacement before exchange and
+the displaced original after exchange: compare its hash with the manifest before
+restoring anything. An unrecognized hash means concurrent content was preserved.
+A removal's entry holds the displaced file. Never restore blindly over a newer
+configuration. The report contains no configuration contents; recovery files can
+contain sensitive settings and must stay private.
+
+After an interrupted or partial operation, inspect the report and private
+manifest. Resolve concurrent edits manually, then run a fresh preview and confirm
+its new digest to finish remaining wiring. Completed per-file changes need not be
+undone to retry. Recovery directories and the coordination lock are retained;
+remove recovery directories only after verifying the result and keeping any
+version you need. Existing installs require no migration or new receipt.

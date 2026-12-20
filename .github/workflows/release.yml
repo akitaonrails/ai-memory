@@ -1,7 +1,8 @@
 name: release
 
 # Triggered when a version tag is pushed, e.g. git push origin v0.3.2.
-# Builds native Linux/macOS release tarballs plus the Windows zip, creates the
+# Builds native Linux/macOS release tarballs, an Android aarch64 tarball for
+# Termux, and the Windows zip, creates the
 # GitHub Release, and pushes the Docker image to Docker Hub with both the
 # version tag and `latest` when Docker Hub credentials are configured. Docker
 # images reuse the native Linux release artifacts instead of recompiling in
@@ -116,6 +117,13 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release -p ai-memory-cli
 
+      # The importer must match the server version, so ship it as a release
+      # asset next to the server archive — a cron/timer host no longer needs a
+      # Rust toolchain just to follow upgrades (#2671). Its own workspace lives
+      # under companions/ and builds into its own target directory.
+      - name: Build importer binary
+        run: cargo build --locked --release --manifest-path companions/ai-memory-importer/Cargo.toml
+
       - name: Create release tarball
         env:
           RELEASE_ARTIFACT: ${{ matrix.artifact }}
@@ -138,12 +146,92 @@ jobs:
           COPYFILE_DISABLE=1 tar -C "dist/$artifact" -czf "$artifact.tar.gz" .
           sha256sum "$artifact.tar.gz" > "$artifact.tar.gz.sha256"
 
+      - name: Create importer tarball
+        env:
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          importer="ai-memory-importer-linux-${RELEASE_ARCH}"
+          mkdir -p "dist/$importer"
+          cp companions/ai-memory-importer/target/release/ai-memory-importer \
+            "dist/$importer/ai-memory-importer"
+          cp LICENSE "dist/$importer/LICENSE"
+          cp companions/ai-memory-importer/README.md "dist/$importer/README.md"
+          COPYFILE_DISABLE=1 tar -C "dist/$importer" -czf "$importer.tar.gz" .
+          sha256sum "$importer.tar.gz" > "$importer.tar.gz.sha256"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: |
             ${{ matrix.artifact }}.tar.gz
             ${{ matrix.artifact }}.tar.gz.sha256
+            ai-memory-importer-linux-${{ matrix.arch }}.tar.gz
+            ai-memory-importer-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  # Android aarch64 (arm64-v8a) for Termux and other bionic userlands: the
+  # linux-aarch64 tarball links glibc, whose loader Android does not have.
+  # The NDK is preinstalled on GitHub's ubuntu runners.
+  android:
+    name: android aarch64 binary
+    needs: validate-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs what rust-toolchain.toml names, with the rustup the runner ships.
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: android-aarch64
+
+      - name: Build release binary
+        env:
+          ANDROID_API: '30'
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            ndk="$(find "${ANDROID_SDK_ROOT:?}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -1)"
+          fi
+          [ -d "$ndk" ] || { echo "Android NDK not found" >&2; exit 1; }
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          cc="$toolchain/bin/aarch64-linux-android${ANDROID_API}-clang"
+          [ -x "$cc" ] || { echo "missing $cc" >&2; exit 1; }
+          export CC_aarch64_linux_android="$cc"
+          export CXX_aarch64_linux_android="$toolchain/bin/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR_aarch64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc"
+          cargo build --locked --release -p ai-memory-cli --target aarch64-linux-android
+
+      - name: Create release tarball
+        run: |
+          set -euo pipefail
+          artifact=ai-memory-android-aarch64
+          mkdir -p "dist/$artifact"
+          cp target/aarch64-linux-android/release/ai-memory "dist/$artifact/ai-memory"
+          cp -a hooks "dist/$artifact/hooks"
+          mkdir -p "dist/$artifact/crates/ai-memory-cli/templates"
+          cp crates/ai-memory-cli/templates/config.default.toml \
+            "dist/$artifact/crates/ai-memory-cli/templates/config.default.toml"
+          mkdir -p "dist/$artifact/docs"
+          cp README.md LICENSE "dist/$artifact/"
+          cp docs/install.md "dist/$artifact/docs/install.md"
+          COPYFILE_DISABLE=1 tar -C "dist/$artifact" -czf "$artifact.tar.gz" .
+          sha256sum "$artifact.tar.gz" > "$artifact.tar.gz.sha256"
+
+      # github-release downloads every ai-memory-* artifact into the release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-memory-android-aarch64
+          path: |
+            ai-memory-android-aarch64.tar.gz
+            ai-memory-android-aarch64.tar.gz.sha256
 
   macos:
     name: macos ${{ matrix.arch }} binary
@@ -173,6 +261,11 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release -p ai-memory-cli
 
+      # Prebuilt importer asset next to the macOS server archive, matching the
+      # server version so a timer host needs no Rust toolchain (#2671).
+      - name: Build importer binary
+        run: cargo build --locked --release --manifest-path companions/ai-memory-importer/Cargo.toml
+
       # Mirrors the Linux tarball, swapping the Linux-only service assets
       # (packaging/systemd|sysusers|tmpfiles|env) for the macOS-only
       # packaging/launchd agent. macOS users get the binary, hooks bundle,
@@ -199,9 +292,24 @@ jobs:
           COPYFILE_DISABLE=1 tar -C "dist/$artifact" -czf "$artifact.tar.gz" .
           shasum -a 256 "$artifact.tar.gz" > "$artifact.tar.gz.sha256"
 
+      - name: Create importer tarball
+        env:
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          importer="ai-memory-importer-macos-${RELEASE_ARCH}"
+          mkdir -p "dist/$importer"
+          cp companions/ai-memory-importer/target/release/ai-memory-importer \
+            "dist/$importer/ai-memory-importer"
+          cp LICENSE "dist/$importer/LICENSE"
+          cp companions/ai-memory-importer/README.md "dist/$importer/README.md"
+          COPYFILE_DISABLE=1 tar -C "dist/$importer" -czf "$importer.tar.gz" .
+          shasum -a 256 "$importer.tar.gz" > "$importer.tar.gz.sha256"
+
       - name: Smoke test release tarball
         env:
           RELEASE_ARTIFACT: ${{ matrix.artifact }}
+          RELEASE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           artifact="$RELEASE_ARTIFACT"
@@ -221,6 +329,12 @@ jobs:
             test -e "$smoke/$path" || { echo "macOS release tarball missing $path" >&2; exit 1; }
           done
           grep -Eq "^[0-9a-f]{64}  $artifact\.tar\.gz$" "$artifact.tar.gz.sha256"
+          importer="ai-memory-importer-macos-${RELEASE_ARCH}"
+          smoke_importer="dist/smoke-$importer"
+          mkdir -p "$smoke_importer"
+          tar -xzf "$importer.tar.gz" -C "$smoke_importer"
+          "$smoke_importer/ai-memory-importer" --version
+          grep -Eq "^[0-9a-f]{64}  $importer\.tar\.gz$" "$importer.tar.gz.sha256"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -228,6 +342,8 @@ jobs:
           path: |
             ${{ matrix.artifact }}.tar.gz
             ${{ matrix.artifact }}.tar.gz.sha256
+            ai-memory-importer-macos-${{ matrix.arch }}.tar.gz
+            ai-memory-importer-macos-${{ matrix.arch }}.tar.gz.sha256
 
   windows:
     name: windows x86_64 binary
@@ -397,7 +513,7 @@ jobs:
           target: runtime-prebuilt-amd64
           platforms: linux/amd64
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
-          provenance: false
+          provenance: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/ai-memory
 
       - name: Export amd64 digest
@@ -459,7 +575,7 @@ jobs:
           target: runtime-prebuilt-arm64
           platforms: linux/arm64
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
-          provenance: false
+          provenance: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/ai-memory
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -536,7 +652,7 @@ jobs:
 
   github-release:
     name: github release
-    needs: [binary, macos, windows, rpm, validate-version]
+    needs: [binary, android, macos, windows, rpm, validate-version]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -621,6 +737,8 @@ jobs:
           echo "" >> body.md
           echo "# macOS aarch64/x86_64 (no toolchain): download the matching ai-memory-macos-<arch>.tar.gz below," >> body.md
           echo "# extract it, and follow the bundled docs/macos.md." >> body.md
+          echo "" >> body.md
+          echo "# Android aarch64 (Termux, experimental): download ai-memory-android-aarch64.tar.gz below and extract it." >> body.md
           echo "" >> body.md
           echo "# Windows x86_64, no admin (PowerShell): checksum-verified release under %LOCALAPPDATA%\\Programs, then one-step setup" >> body.md
           echo "\$env:AI_MEMORY_VERSION='${{ needs.validate-version.outputs.version }}'; irm https://github.com/akitaonrails/ai-memory/releases/download/${GITHUB_REF_NAME}/install.ps1 | iex" >> body.md

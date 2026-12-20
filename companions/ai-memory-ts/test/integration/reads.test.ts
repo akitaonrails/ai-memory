@@ -156,6 +156,25 @@ describe("api namespace", () => {
     assert.equal(observed.total, 1);
     await assert.rejects(memory.api.page("notes/missing.md"), NotFoundError);
   });
+
+  it("dashboard data: usage, retrievals, search trace, workstreams, inbox counts", async () => {
+    const usage = await memory.api.usage();
+    assert.ok(usage.callCount >= 0);
+    assert.ok(Array.isArray(usage.calls));
+    const sessionUsage = await memory.api.sessionUsage(sessionId);
+    assert.equal(sessionUsage.raw["session_id"], sessionId);
+    const history = await memory.api.retrievals(sessionId);
+    assert.ok(history.total >= 0);
+    const trace = await memory.api.searchExplain({ query: "alpha" });
+    assert.equal(trace.hits[0]?.path, "notes/a.md");
+    assert.ok(trace.streamsActive.includes("fts"));
+    assert.equal(typeof trace.hits[0]?.raw["explain"], "object");
+    const overview = await memory.api.workstreams();
+    assert.equal(overview.page, 1);
+    const counts = await memory.api.pendingCounts();
+    assert.equal(counts.projectCount, counts.projects.length);
+    await assert.rejects(memory.api.sessionUsage("0198f0a2-0000-7000-8000-000000000000"), NotFoundError);
+  });
 });
 
 describe("servers in other modes", () => {

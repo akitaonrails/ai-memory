@@ -28,6 +28,8 @@
 //! - `POST /admin/purge-project`  — delete a project's rows and wiki files
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
+//! - `POST /admin/messages/purge` — delete finished (claimed or cancelled)
+//!   agent messages older than a cutoff; a preview unless `confirm` is set.
 //! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
@@ -778,6 +780,7 @@ pub fn admin_router_with_token_tool_retention(
         .route("/admin/messages/send", post(crate::messages::send))
         .route("/admin/messages/pop", post(crate::messages::pop))
         .route("/admin/messages/cancel", post(crate::messages::cancel))
+        .route("/admin/messages/purge", post(handle_purge_messages))
         .route("/admin/pending-writes", get(handle_pending_writes_list))
         .route(
             "/admin/pending-writes/{id}",
@@ -3049,6 +3052,7 @@ async fn handle_auto_improve(
         min_session_duration_secs: req.min_session_duration_secs,
         min_confidence: req.min_confidence,
         max_input_tokens: req.max_input_tokens,
+        max_output_tokens: state.auto_improve_review_config.max_output_tokens,
         max_proposals_per_run: req.max_proposals_per_run,
         include_raw_fallback: req.include_raw_fallback,
         // Server-owned like the eval policy: the admin body cannot widen what
@@ -3859,6 +3863,93 @@ async fn handle_expire_handoffs(
     }
 }
 
+/// `POST /admin/messages/purge` request body.
+#[derive(Deserialize)]
+struct PurgeMessagesRequest {
+    /// Purge messages that finished (were claimed or cancelled) at least this
+    /// many days ago. Required, at least 1.
+    older_than_days: u32,
+    /// Limit the purge to messages sent from or to this workspace.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// With `workspace`, limit it to messages sent from or to this project.
+    #[serde(default)]
+    project: Option<String>,
+    /// Without `confirm: true` the server only reports what would go.
+    #[serde(default)]
+    confirm: bool,
+    /// Explicit preview override: `dry_run: true` always wins over `confirm: true`.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/messages/purge` — delete claimed and cancelled agent messages
+/// that finished at least `older_than_days` ago (#2694).
+///
+/// Pending and editing messages are never touched. Without `confirm` (or when
+/// `dry_run` is `true`, which always wins over `confirm`) this is a preview
+/// that deletes nothing. Either way the reply names every project the messages
+/// were sent from or to, with how many each would keep: a project left with
+/// none no longer has mail holding it back from the scheduled empty-project
+/// cleanup.
+async fn handle_purge_messages(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<PurgeMessagesRequest>,
+) -> impl IntoResponse {
+    if req.older_than_days == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "older_than_days must be at least 1" })),
+        );
+    }
+    let scope = match (req.workspace.as_deref(), req.project.as_deref()) {
+        (None, None) => ai_memory_store::MessagePurgeScope::All,
+        (Some(workspace), None) => match lookup_ws_no_create(&state, workspace).await {
+            Ok(ws) => ai_memory_store::MessagePurgeScope::Workspace(ws),
+            Err(e) => return e,
+        },
+        (Some(workspace), Some(project)) => {
+            match lookup_ws_proj_no_create(&state, workspace, project).await {
+                Ok((ws, proj)) => ai_memory_store::MessagePurgeScope::Project(ws, proj),
+                Err(e) => return e,
+            }
+        }
+        (None, Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "project requires workspace" })),
+            );
+        }
+    };
+    // Saturating like the other `*_days` windows here: a span past the
+    // timestamp range is "older than anything", not a wrapped future cutoff.
+    let cutoff_us = jiff::Timestamp::now()
+        .as_microsecond()
+        .saturating_sub(i64::from(req.older_than_days).saturating_mul(US_PER_DAY));
+    let dry_run = req.dry_run || !req.confirm;
+    let mode = if dry_run {
+        ai_memory_store::PurgeMode::Preview
+    } else {
+        ai_memory_store::PurgeMode::Commit
+    };
+    match state
+        .writer
+        .purge_finished_messages(scope, cutoff_us, mode)
+        .await
+    {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "dry_run": dry_run,
+                "older_than_days": req.older_than_days,
+                "removed": summary.removed,
+                "projects": summary.projects,
+            })),
+        ),
+        Err(e) => internal_err(e.to_string()),
+    }
+}
+
 /// List one side of a project's cross-project mailbox (V64): `box=inbox`
 /// (default) is mail addressed to it, `box=outbox` is mail it has sent and
 /// can still cancel. Oldest first, capped at `limit`. See
@@ -4522,8 +4613,12 @@ struct EmbedRequest {
 /// Summary response from `POST /admin/embed`.
 #[derive(Debug, Serialize)]
 pub struct EmbedReport {
-    /// Pages that were actually embedded (zero in dry-run).
+    /// Pages whose body vector was written (zero in dry-run).
     pub embedded: usize,
+    /// Frontmatter `abstract:` vectors written into the L0 abstract stream
+    /// (zero in dry-run). Counted apart from `embedded`, so a page that only
+    /// needed its abstract vector still shows the work done (#3042).
+    pub abstracts_embedded: usize,
     /// Pages skipped because a matching embedding already existed.
     pub skipped: usize,
     /// Pages that failed to embed (read error or provider error).
@@ -4608,7 +4703,7 @@ async fn handle_embed(
                     .delete_stale_page_embeddings(ws, None, provider.clone(), model.clone(), dim)
                     .await
                     .map_err(|e| internal_err(e.to_string()))?;
-                info!(purged, provider = %provider, model = %model, "purged stale page_embeddings before workspace re-embed");
+                info!(purged, provider = %provider, model = %model, "purged stale body and abstract vectors before workspace re-embed");
             }
 
             let summaries = state
@@ -4642,13 +4737,14 @@ async fn handle_embed(
                 .delete_stale_page_embeddings(ws, Some(proj), provider.clone(), model.clone(), dim)
                 .await
                 .map_err(|e| internal_err(e.to_string()))?;
-            info!(purged, provider = %provider, model = %model, "purged stale page_embeddings before project re-embed");
+            info!(purged, provider = %provider, model = %model, "purged stale body and abstract vectors before project re-embed");
         }
         totals = embed_project_pages(&state, &embedder, ws, proj, req.reembed, req.dry_run).await?;
     }
 
     let report = EmbedReport {
         embedded: totals.embedded,
+        abstracts_embedded: totals.abstracts_embedded,
         skipped: totals.skipped,
         failed: totals.failed,
         would_embed: totals.would_embed,
@@ -7119,6 +7215,28 @@ async fn handle_merge_project(
         .map(|axum::Extension(actor)| actor)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
     let result: Result<MergeProjectReport, MoveErr> = async {
+        let reserved_scope_err = |label: &str, name: &str| -> MoveErr {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "reserved scope '{name}' cannot be used as the {label} of a project merge"
+                    )
+                })),
+            )
+        };
+        // Refuse reserved names before lookup so a missing `_global` or
+        // `_profile*` scope returns 422 rather than 404.
+        if let Some(name) = req.from.as_deref().map(str::trim)
+            && ai_memory_core::profile::is_reserved_scope_project(name)
+        {
+            return Err(reserved_scope_err("source", name));
+        }
+        if let Some(name) = req.into.as_deref().map(str::trim)
+            && ai_memory_core::profile::is_reserved_scope_project(name)
+        {
+            return Err(reserved_scope_err("target", name));
+        }
         let (source_ws, source, source_name) = resolve_target_for_admin(
             &state,
             &req.workspace,
@@ -7133,6 +7251,12 @@ async fn handle_merge_project(
             req.into_project_id.as_deref(),
         )
         .await?;
+        if ai_memory_core::profile::is_reserved_scope_project(&source_name) {
+            return Err(reserved_scope_err("source", &source_name));
+        }
+        if ai_memory_core::profile::is_reserved_scope_project(&target_name) {
+            return Err(reserved_scope_err("target", &target_name));
+        }
         if source_ws != target_ws {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -7177,6 +7301,10 @@ async fn handle_merge_project(
                             "error": "project pages changed while the merge was committing"
                         })),
                     ),
+                    WikiError::Store(StoreError::InvalidProjectName(msg)) => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({"error": msg})),
+                    ),
                     WikiError::Store(StoreError::ManagedRunActive { .. })
                     | WikiError::Store(StoreError::ProjectSessionsOpen { .. })
                     | WikiError::Store(StoreError::Duplicate(_))
@@ -7193,6 +7321,10 @@ async fn handle_merge_project(
                 .merge_project(source_ws, source, target, store_pages, false)
                 .await
                 .map_err(|error| match error {
+                    StoreError::InvalidProjectName(msg) => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({"error": msg})),
+                    ),
                     StoreError::ManagedRunActive { .. }
                     | StoreError::ProjectSessionsOpen { .. }
                     | StoreError::Duplicate(_)
@@ -7463,6 +7595,12 @@ async fn true_move_project(
         .await
     {
         Ok(s) => s,
+        Err(WikiError::Store(StoreError::InvalidProjectName(msg))) => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": msg })),
+            ));
+        }
         Err(WikiError::Store(StoreError::NotFound(msg))) => {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -7692,6 +7830,21 @@ async fn handle_move_project(
     }
 }
 
+/// Why a project named `name` may not leave its workspace, or `None` when it
+/// may. `_global` and a private profile (`_profile.<user id>`) are found in
+/// `default` by name, so a move would strand them, and another workspace's
+/// `_global` moved into `default` would become the read-open global scope. A
+/// workspace `_profile` moves with its workspace (#3036).
+fn workspace_pinned_project_error(name: &str) -> Option<&'static str> {
+    if name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        Some("the _global preferences scope stays in the default workspace and cannot be moved")
+    } else if name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+        Some("a private cross-project profile stays in the default workspace and cannot be moved")
+    } else {
+        None
+    }
+}
+
 /// Validate one move request, pick the true-move vs copy-purge path, and
 /// execute it — returning the report as data (or the HTTP error a handler
 /// surfaces verbatim). Shared by `handle_move_project` (one move) and
@@ -7723,19 +7876,18 @@ async fn move_project_core(
         ));
     }
 
-    // A private profile is found as `default/_profile.<user id>`; moving it to
-    // another workspace would orphan it. (A workspace `_profile` may move with
-    // its workspace: it lands in, or merges into, the target's own profile.)
-    // Checked on the requested NAME first so a nonexistent profile project is
-    // still refused as 422 rather than surfacing the lookup's 404.
-    if let Some(name) = req.project.as_deref()
-        && name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX)
+    // `_global` and a private profile stay in their workspace. Checked on the
+    // requested NAME first so a nonexistent reserved project is refused as 422
+    // rather than surfacing the lookup's 404.
+    if let Some(error) = req
+        .project
+        .as_deref()
+        .map(str::trim)
+        .and_then(workspace_pinned_project_error)
     {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a private cross-project profile stays in the default workspace and cannot be moved"
-            })),
+            Json(serde_json::json!({ "error": error })),
         ));
     }
 
@@ -7754,12 +7906,10 @@ async fn move_project_core(
 
     // Same guard on the RESOLVED name, so the `project_id` path (which has no
     // name to inspect up front) is refused identically.
-    if project_name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+    if let Some(error) = workspace_pinned_project_error(&project_name) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a private cross-project profile stays in the default workspace and cannot be moved"
-            })),
+            Json(serde_json::json!({ "error": error })),
         ));
     }
 
@@ -9370,6 +9520,28 @@ async fn handle_merge_workspace(
         Err(e) => return internal_err(e.to_string()),
     };
 
+    // `move_project_core` refuses these per project; check them all first so a
+    // refusal leaves the source workspace untouched instead of stopping after
+    // the projects listed before it have already moved (#3036).
+    let pinned = projects.iter().find_map(|p| {
+        workspace_pinned_project_error(&p.project_name).map(|e| (&p.project_name, e))
+    });
+    if let Some((name, error)) = pinned {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": format!(
+                    "merge stopped at project '{name}' in workspace '{}'",
+                    req.from
+                ),
+                "failed_project": name,
+                "reason": error,
+                "projects_merged": [],
+                "source_workspace_deleted": false,
+            })),
+        );
+    }
+
     let actor = actor_ext
         .map(|axum::Extension(a)| a)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
@@ -9488,6 +9660,13 @@ struct WritePageAdminRequest {
     /// Pin the page so the decay sweep skips it.
     #[serde(default)]
     pinned: bool,
+    /// Reviewed text to keep from redaction in this write only (#2704). Each
+    /// entry works like a `[sanitize].allowlist` entry. Always requires root
+    /// authentication; an invalid entry, or one that reduces no redactions in
+    /// the page, refuses the write. Only this operator route takes it:
+    /// `memory_write_page` and the hook ingress have no such field.
+    #[serde(default)]
+    allow_text: Vec<String>,
 }
 
 fn default_write_tier() -> String {
@@ -9507,6 +9686,45 @@ struct WritePageResponse {
     /// Non-fatal committed promotion manifest/checkpoint failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest_warning: Option<ai_memory_core::repository_identity::ManifestWarning>,
+    /// Redactions `allow_text` kept, by kind. Present whenever the request
+    /// carried `allow_text`, so a client can tell an older server that
+    /// ignored the field from one that applied it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_redactions: Option<Vec<KeptRedaction>>,
+}
+
+/// One redaction kind a `write-page` exemption kept, with how many.
+#[derive(Serialize)]
+struct KeptRedaction {
+    kind: &'static str,
+    count: usize,
+}
+
+/// Every string a write-page request has the wiki sanitize, for the
+/// exemption report: body, title, kind, tags and metadata values.
+fn write_page_texts<'a>(
+    body: &'a str,
+    title: Option<&'a str>,
+    kind: Option<&'a str>,
+    tags: &'a [String],
+    metadata: &'a serde_json::Map<String, serde_json::Value>,
+) -> Vec<&'a str> {
+    fn strings<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+            _ => {}
+        }
+    }
+    let mut texts = vec![body];
+    texts.extend(title);
+    texts.extend(kind);
+    texts.extend(tags.iter().map(String::as_str));
+    metadata
+        .values()
+        .for_each(|value| strings(value, &mut texts));
+    texts
 }
 
 async fn handle_write_page(
@@ -9517,6 +9735,21 @@ async fn handle_write_page(
     headers: HeaderMap,
     Json(req): Json<WritePageAdminRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !req.allow_text.is_empty() {
+        let level = level_ext
+            .as_ref()
+            .map(|axum::Extension(level)| *level)
+            .unwrap_or(ai_memory_core::AuthLevel::Anonymous);
+        level
+            .authorize(ai_memory_core::Capability::RedactionExemption, true)
+            .map_err(|e| {
+                (
+                    authz_status(e),
+                    Json(serde_json::json!({ "error": e.message() })),
+                )
+            })?;
+    }
+
     let metadata = req.metadata.into_frontmatter().map_err(|e| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -9555,6 +9788,41 @@ async fn handle_write_page(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+
+    // A reviewed exemption from redaction, for this write only (#2704).
+    // Checked before the scope exists, so a refused value creates nothing.
+    // Raw `allow_text` entries are never written to tracing logs.
+    let exemption = if req.allow_text.is_empty() {
+        None
+    } else {
+        let allow_text = ai_memory_core::validate_allow_text(&req.allow_text).map_err(|err| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": err.message() })),
+            )
+        })?;
+        let texts = write_page_texts(
+            &req.body,
+            req.title.as_deref(),
+            req.kind.as_deref(),
+            &req.tags,
+            &metadata,
+        );
+        let sanitizer = state.wiki.sanitizer();
+        let report = sanitizer.exemption_report(&allow_text, &texts);
+        if !report.unmatched.is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "allow_text keeps no redaction in this page: {}",
+                        report.unmatched.join(", ")
+                    )
+                })),
+            ));
+        }
+        Some((sanitizer.with_extra_allowlist(&allow_text), report.kept))
+    };
 
     let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
     let (ws, proj) = target.scope.as_tuple();
@@ -9605,8 +9873,17 @@ async fn handle_write_page(
         None
     };
 
-    let page_id = state
-        .wiki
+    // The exemption rides on a copy of the wiki that shares its locks, writer
+    // and git checkout; `state.wiki` keeps sanitizing every other write.
+    let exempt_wiki;
+    let wiki = match &exemption {
+        Some((sanitizer, _)) => {
+            exempt_wiki = state.wiki.clone().with_sanitizer(sanitizer.clone());
+            &exempt_wiki
+        }
+        None => &state.wiki,
+    };
+    let page_id = wiki
         .write_page(WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -9626,16 +9903,31 @@ async fn handle_write_page(
         .map_err(|e| {
             with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
         })?;
-    let checkpoint = checkpoint_or_warn(
-        &state.wiki,
-        format!(
-            "write-page {}/{}: {}",
-            req.workspace,
-            req.project,
-            path.as_str()
-        ),
-    )
-    .await;
+    let kept_redactions = exemption.map(|(_, kept)| {
+        kept.into_iter()
+            .map(|(kind, count)| KeptRedaction { kind, count })
+            .collect::<Vec<_>>()
+    });
+    let mut message = format!(
+        "write-page {}/{}: {}",
+        req.workspace,
+        req.project,
+        path.as_str()
+    );
+    // Page history records that reviewed text skipped redaction, so a later
+    // reader knows it was kept on purpose rather than missed.
+    if let Some(kept) = &kept_redactions {
+        let kinds: Vec<String> = kept
+            .iter()
+            .map(|k| format!("{} x{}", k.kind, k.count))
+            .collect();
+        if kinds.is_empty() {
+            message.push_str(" (--allow-text)");
+        } else {
+            message.push_str(&format!(" (--allow-text kept: {})", kinds.join(", ")));
+        }
+    }
+    let checkpoint = checkpoint_or_warn(&state.wiki, message).await;
 
     Ok((
         StatusCode::OK,
@@ -9645,6 +9937,7 @@ async fn handle_write_page(
                 path: path.to_string(),
                 checkpoint,
                 manifest_warning,
+                kept_redactions,
             })
             .unwrap_or_else(|_| serde_json::json!({})),
         ),
@@ -11040,6 +11333,7 @@ mod tests {
             ("POST", "/admin/messages/send"),
             ("POST", "/admin/messages/pop"),
             ("POST", "/admin/messages/cancel"),
+            ("POST", "/admin/messages/purge"),
         ] {
             let request = Request::builder()
                 .method(method)
@@ -11083,10 +11377,15 @@ mod tests {
                     to_workspace_id: ws,
                     to_project_id: recipient,
                     to_agent: None,
+                    to_session: None,
                     subject: None,
                     body: "fixture".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
+                    to_environment: None,
                     evidence: None,
+                    expires_at: None,
+                    broadcast: false,
                 })
                 .await
                 .unwrap();
@@ -11645,6 +11944,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11661,6 +11961,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(IdentityKey::User(owner.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11887,6 +12188,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11904,6 +12206,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: Some(IdentityKey::User(user.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -12104,6 +12407,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -14138,6 +14442,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14300,6 +14605,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14446,6 +14752,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14570,6 +14877,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14676,6 +14984,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14835,6 +15144,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14930,6 +15240,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -16849,6 +17160,88 @@ mod tests {
         );
     }
 
+    /// `merge-workspace` refuses a source holding `_global` or a private
+    /// profile before moving anything (#3036). The ordinary project has the
+    /// newest activity, so it is listed first: without the up-front check it
+    /// would already have moved when the per-project refusal stopped the merge.
+    #[tokio::test]
+    async fn merge_workspace_refuses_pinned_projects_before_moving_any() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let state = admin_state_for_store(&tmp, &store, wiki);
+        let router = admin_router(state);
+
+        for (src, pinned) in [
+            ("src-global", ai_memory_core::GLOBAL_SCOPE_PROJECT),
+            ("src-profile", "_profile.00000000000000000000000000000001"),
+        ] {
+            let src_ws = store.writer.get_or_create_workspace(src).await.unwrap();
+            store
+                .writer
+                .get_or_create_project(src_ws, pinned, None)
+                .await
+                .unwrap();
+            post_write_page(&router, src, "alpha", "notes/a.md", "alpha body").await;
+
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/merge-workspace")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "from": src,
+                                "to": "dst",
+                                "confirm": true,
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{src}");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["failed_project"], pinned);
+            assert_eq!(json["projects_merged"], serde_json::json!([]));
+            assert_eq!(json["source_workspace_deleted"], false);
+
+            for project in ["alpha", pinned] {
+                assert!(
+                    store
+                        .reader
+                        .find_project(src_ws, project.to_string())
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "{src}/{project} must stay in the source workspace"
+                );
+            }
+            if let Some(dst_ws) = store
+                .reader
+                .find_workspace("dst".to_string())
+                .await
+                .unwrap()
+            {
+                assert!(
+                    store
+                        .reader
+                        .find_project(dst_ws, "alpha".to_string())
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "nothing may move before the refusal"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn merge_workspace_requires_confirm() {
         let tmp = TempDir::new().unwrap();
@@ -17254,6 +17647,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -17569,6 +17963,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

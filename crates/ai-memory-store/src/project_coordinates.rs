@@ -538,6 +538,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -570,10 +571,15 @@ mod tests {
                     to_workspace_id: ws,
                     to_project_id: to,
                     to_agent: None,
+                    to_session: None,
                     subject: None,
                     body: "Keep this message and its provenance".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
+                    to_environment: None,
                     evidence: None,
+                    expires_at: None,
+                    broadcast: false,
                 };
                 let unrelated =
                     crate::ops::insert_message(&mut conn, &message(owner, peer)).unwrap();
@@ -652,6 +658,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();

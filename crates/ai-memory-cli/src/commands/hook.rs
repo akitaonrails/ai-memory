@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, ManagedRunId, SessionId};
+use ai_memory_core::{AgentKind, ManagedRunId, SessionId, lower_hex};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::{
     CaptureDecision, CaptureDisposition, CaptureMode, CapturePolicy, CaptureSource, FILE_FIELD_KEY,
@@ -75,6 +75,10 @@ const SESSION_ORIGIN_ENV: &str = "AI_MEMORY_SESSION_ORIGIN";
 /// Per-execution opt-out of the automatic handoff (#1951): a falsy value
 /// (`off`, `0`, `false`, `no`) keeps this session from leaving a baton.
 const AUTO_HANDOFF_ENV: &str = "AI_MEMORY_AUTO_HANDOFF";
+/// Conversation lineage a launcher declares (#2702) when one folder hosts
+/// several concurrent conversations. Inherited execution context, like
+/// `AI_MEMORY_RUN_ID`; only a key `SessionLineage::parse` accepts is forwarded.
+const LINEAGE_ENV: &str = "AI_MEMORY_LINEAGE";
 /// Backlog size at which `post-tool-use` does a mid-session catch-up drain, so a
 /// light session pays only a `read_dir`. Override via the env var above.
 const DEFAULT_INCREMENTAL_THRESHOLD: usize = 32;
@@ -195,6 +199,12 @@ fn compute_session_usage(
         AgentKind::AntigravityCli => {
             let session_id = session_id?;
             super::session_usage::read_antigravity_usage(data_dir, session_id)
+        }
+        AgentKind::Junie => {
+            let session_id = session_id?;
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, session_id)?;
+            super::session_usage::extract_junie_usage(&events)
         }
         _ => None,
     }
@@ -344,6 +354,11 @@ fn compute_backfill_usage(
         }
         AgentKind::AntigravityCli => {
             super::session_usage::read_antigravity_usage(data_dir, old_session_id)
+        }
+        AgentKind::Junie => {
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, old_session_id)?;
+            super::session_usage::extract_junie_usage(&events)
         }
         _ => None,
     }
@@ -530,10 +545,9 @@ fn briefed_marker_path(
 fn briefed_session_key(agent: &str, session_id: Option<&str>, cwd: Option<&str>) -> String {
     session_id.map_or_else(
         || {
-            format!(
-                "{:x}",
-                Sha256::digest(format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes())
-            )
+            lower_hex(Sha256::digest(
+                format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes(),
+            ))
         },
         sanitize_briefed_key,
     )
@@ -1018,7 +1032,10 @@ fn payload_has_session_id(raw: &serde_json::Value) -> bool {
 /// shares one stable id. Agents whose payloads always carry an id never touch
 /// this path.
 fn agent_needs_session_id_state(agent_kind: AgentKind) -> bool {
-    matches!(agent_kind, AgentKind::Devin | AgentKind::Zcode)
+    matches!(
+        agent_kind,
+        AgentKind::Devin | AgentKind::Zcode | AgentKind::Junie
+    )
 }
 
 fn session_id_query_suffix(
@@ -1029,7 +1046,19 @@ fn session_id_query_suffix(
     session_id_pin: Option<&str>,
 ) -> String {
     let agent_kind = AgentKind::from_wire(agent);
-    if !agent_needs_session_id_state(agent_kind) || payload_has_session_id(raw) {
+    if !agent_needs_session_id_state(agent_kind) {
+        return String::new();
+    }
+    if payload_has_session_id(raw) {
+        // Junie sends `session_id` on `SessionStart` and `UserPromptSubmit`,
+        // while subsequent tool/stop/end events may omit it. Persist the
+        // native id whenever a payload carries one so later events without one
+        // stay correlated to the same session.
+        if agent_kind == AgentKind::Junie
+            && let (_, Some(native_id)) = canonical_context_for_agent(agent_kind, raw)
+        {
+            store_session_id(data_dir, agent_kind, &native_id);
+        }
         return String::new();
     }
     if let Some(session_id) = session_id_pin {
@@ -1094,6 +1123,14 @@ fn resolve_hook_cwd_with(
         extract_cwd(raw)
             .or_else(|| env_lookup(QODER_PROJECT_DIR_ENV))
             .filter(|s| !s.trim().is_empty())
+    } else if agent_kind == AgentKind::MinimaxCode {
+        // MiniMax Code exports `MINIMAX_PROJECT_DIR` into plugin hook
+        // subprocesses (`@minimax-ai/code` 0.8.3); its process cwd is never
+        // used as a fallback.
+        let mut env_lookup = env_lookup;
+        extract_cwd(raw)
+            .or_else(|| env_lookup(MINIMAX_PROJECT_DIR_ENV))
+            .filter(|s| !s.trim().is_empty())
     } else {
         extract_cwd(raw).filter(|s| !s.trim().is_empty())
     }
@@ -1107,6 +1144,9 @@ const QWEN_PROJECT_DIR_ENV: &str = "QWEN_PROJECT_DIR";
 
 /// The project directory Qoder exports to hook subprocesses.
 const QODER_PROJECT_DIR_ENV: &str = "QODER_PROJECT_DIR";
+
+/// The project directory MiniMax Code exports to plugin hook subprocesses.
+const MINIMAX_PROJECT_DIR_ENV: &str = "MINIMAX_PROJECT_DIR";
 
 fn cwd_query_suffix(
     agent: &str,
@@ -1240,6 +1280,33 @@ fn session_origin_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<S
         .map_or_else(String::new, |origin| {
             format!("&session_origin={}", url_encode(origin.as_str()))
         })
+}
+
+/// `&lineage=<key>` when the launcher set a valid `AI_MEMORY_LINEAGE` (#2702).
+/// An invalid value is never sent: the hook writes one bounded line to
+/// `diagnostics` (the value itself is not echoed) and carries on, so a typo
+/// costs the lineage, never the event.
+fn lineage_query_suffix_with(
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
+    diagnostics: &mut impl std::io::Write,
+) -> String {
+    // Unset and blank both mean "no lineage", silently.
+    let Some(raw) = env_lookup(LINEAGE_ENV).filter(|raw| !raw.trim().is_empty()) else {
+        return String::new();
+    };
+    match ai_memory_core::SessionLineage::parse(&raw) {
+        Some(lineage) => format!("&lineage={}", url_encode(lineage.as_str())),
+        None => {
+            let _ = writeln!(
+                diagnostics,
+                "ai-memory hook: ignoring {LINEAGE_ENV} ({} bytes): use 1-{} characters of \
+                 A-Z a-z 0-9 . _ : -",
+                raw.len(),
+                ai_memory_core::SessionLineage::MAX_LEN
+            );
+            String::new()
+        }
+    }
 }
 
 /// `&auto_handoff=0` when `AI_MEMORY_AUTO_HANDOFF` turns the automatic
@@ -1453,7 +1520,7 @@ fn antigravity_prompt_ingest_key(
         || format!("offset:{}", prompt.line_offset),
         |step| format!("step:{step}"),
     );
-    let text = format!("{:x}", Sha256::digest(prompt.text.as_bytes()));
+    let text = lower_hex(Sha256::digest(prompt.text.as_bytes()));
     let created_at = prompt.created_at.as_deref().unwrap_or("");
     let mut hasher = Sha256::new();
     for part in [
@@ -1466,7 +1533,7 @@ fn antigravity_prompt_ingest_key(
         hasher.update(part.len().to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = lower_hex(hasher.finalize());
     format!("agy_{}", &digest[..60])
 }
 
@@ -1519,7 +1586,7 @@ fn native_tool_ingest_key(
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(lower_hex(hasher.finalize()))
 }
 
 /// Recovered Antigravity prompts (and optional turn-final reply) ready to
@@ -1748,10 +1815,13 @@ fn write_success_response<W: std::io::Write>(
     agent: AgentKind,
     event: HookEvent,
 ) -> std::io::Result<()> {
-    if agent == AgentKind::KiroCli {
+    if matches!(agent, AgentKind::KiroCli | AgentKind::Junie) {
         // Kiro adds successful SessionStart/UserPromptSubmit stdout to model
-        // context, and v2/v3 Stop parse stdout for a block decision. Capture-only
-        // hooks therefore stay silent unless SessionStart has real context.
+        // context, and v2/v3 Stop parse stdout for a block decision. Junie
+        // treats empty stdout as valid on every hook event and injects
+        // non-empty UserPromptSubmit/PreToolUse/PostToolUse/Stop stdout as
+        // context. Capture-only hooks therefore stay silent unless real
+        // context is emitted.
         Ok(())
     } else if matches!(
         agent,
@@ -1761,11 +1831,13 @@ fn write_success_response<W: std::io::Write>(
             | AgentKind::IbmBob
             | AgentKind::QwenCode
             | AgentKind::Qoder
+            | AgentKind::MinimaxCode
     ) && matches!(event, HookEvent::SessionStart | HookEvent::UserPrompt)
     {
         // Muse and IBM Bob add SessionStart and UserPromptSubmit stdout to the
         // turn as context, CodeBuddy and WorkBuddy append exit-0 stdout of both
-        // to the session, and Qwen Code injects both as tagged model context, so a
+        // to the session, and Qwen Code injects both as tagged model context,
+        // and MiniMax Code reads both as additional context, so a
         // capture-only reply stays empty rather than put `{}` in front of the
         // model on every prompt.
         Ok(())
@@ -2863,7 +2935,13 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let managed_qs = managed_run_query_suffix_with(runtime_lookup);
+    // The lineage rides with the managed-run id: every request this
+    // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
+    let managed_qs = format!(
+        "{}{}",
+        managed_run_query_suffix_with(runtime_lookup),
+        lineage_query_suffix_with(runtime_lookup, &mut std::io::stderr()),
+    );
     let session_origin_qs = session_origin_query_suffix_with(runtime_lookup);
     let auto_handoff_qs = auto_handoff_query_suffix_with(runtime_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
@@ -3419,7 +3497,11 @@ where
         }
         mark_briefed(&profile_path);
         if let Some(handoff) = handoff {
-            writeln!(stdout, "{handoff}")?;
+            if agent_kind == AgentKind::Junie {
+                writeln!(stdout, "{}", user_prompt_context_envelope(&handoff))?;
+            } else {
+                writeln!(stdout, "{handoff}")?;
+            }
         }
         // Never print the usual `{}` here: kimi injects any non-empty stdout
         // into the turn verbatim, so an envelope would become user-visible
@@ -4514,6 +4596,54 @@ mod tests {
     }
 
     #[test]
+    fn lineage_env_forwards_only_a_valid_key() {
+        let lookup = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == LINEAGE_ENV)
+                    .then_some(value)
+                    .flatten()
+                    .map(str::to_owned)
+            }
+        };
+        for (raw, wire) in [
+            ("orca:bot-7.chat_42", "&lineage=orca%3Abot-7.chat_42"),
+            (" conv-1 ", "&lineage=conv-1"),
+        ] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(Some(raw)), &mut diagnostics),
+                wire,
+                "{raw:?}"
+            );
+            assert!(diagnostics.is_empty());
+        }
+        for unset in [None, Some(""), Some("   ")] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(unset), &mut diagnostics),
+                ""
+            );
+            assert!(
+                diagnostics.is_empty(),
+                "an unset or blank lineage is silent"
+            );
+        }
+        let too_long: &'static str = Box::leak("a".repeat(129).into_boxed_str());
+        for bad in ["has space", "semi;colon", "slash/x", "ünï", too_long] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(Some(bad)), &mut diagnostics),
+                "",
+                "{bad:?}"
+            );
+            let text = String::from_utf8(diagnostics).unwrap();
+            assert_eq!(text.lines().count(), 1, "{bad:?}: {text}");
+            assert!(text.contains(LINEAGE_ENV));
+            assert!(!text.contains(bad), "the value is not echoed: {text}");
+        }
+    }
+
+    #[test]
     fn read_capped_stdin_stops_at_the_cap() {
         let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
         let read = read_capped_stdin(std::io::Cursor::new(oversized));
@@ -5007,6 +5137,21 @@ mod tests {
             (AgentKind::Qoder, HookEvent::SessionStart, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::UserPrompt, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::PostToolUse, b"{}\n".as_slice()),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::SessionStart,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::UserPrompt,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
         ] {
             let mut output = Vec::new();
             write_success_response(&mut output, agent, event).unwrap();
@@ -5356,6 +5501,12 @@ mod tests {
             ("workbuddy", "session-start", serde_json::json!({})),
             ("ibm-bob", "session-start", serde_json::json!({})),
             ("qwen-code", "session-start", serde_json::json!({})),
+            ("mcode", "session-start", serde_json::json!({})),
+            (
+                "junie",
+                "user-prompt-submit",
+                serde_json::json!({"prompt": "continue"}),
+            ),
             ("claude-code", "session-start", serde_json::json!({})),
             ("codex", "session-start", serde_json::json!({})),
             (
@@ -5887,6 +6038,66 @@ mod tests {
         assert_eq!(
             resolve_hook_cwd_with("qoder", &with_cwd, project_dir, process).as_deref(),
             Some("payload-project")
+        );
+    }
+
+    #[test]
+    fn mcode_missing_cwd_uses_minimax_project_dir_only() {
+        let bare = serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"});
+        let project_dir =
+            |name: &str| (name == "MINIMAX_PROJECT_DIR").then(|| "env-project".to_owned());
+        let process = || Some(PathBuf::from("process-project"));
+
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, project_dir, process).as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, |_| None, process),
+            None
+        );
+        let with_cwd =
+            serde_json::json!({"hook_event_name": "SessionStart", "cwd": "payload-project"});
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &with_cwd, project_dir, process).as_deref(),
+            Some("payload-project")
+        );
+        // Another agent never reads MiniMax Code's variable.
+        assert_eq!(
+            resolve_hook_cwd_with("claude-code", &bare, project_dir, process),
+            None
+        );
+    }
+
+    /// Junie runs `$JUNIE_HOME/config.json` hooks from the config directory and
+    /// documents `project_path` and `cwd` only "when the session provides
+    /// them" (<https://junie.jetbrains.com/docs/junie-cli-hooks.html>). A
+    /// payload without either must stay cwd-less, so the server keeps it on its
+    /// session, instead of routing it by the hook process's directory or
+    /// another harness's variable.
+    #[test]
+    fn junie_missing_project_path_and_cwd_uses_no_fallback() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"}
+        });
+        let cwd = resolve_hook_cwd_with(
+            "junie",
+            &raw,
+            |name| (name == "DEVIN_PROJECT_DIR").then(|| "env-project".into()),
+            || Some(PathBuf::from("/home/u/.junie")),
+        );
+        assert_eq!(cwd, None);
+
+        let with_project = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": "/home/u/.junie",
+            "project_path": "/repo"
+        });
+        assert_eq!(
+            resolve_hook_cwd_with("junie", &with_project, |_| None, || None).as_deref(),
+            Some("/repo")
         );
     }
 
@@ -12929,10 +13140,9 @@ mod tests {
         assert_eq!(stdout, b"AMWS-HANDOFF-DELTA\n");
         let first = first_request(&mut requests).await.unwrap();
         assert!(first.contains("&briefing=true"), "{first}");
-        let expected_key = format!(
-            "{:x}",
-            Sha256::digest(format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes())
-        );
+        let expected_key = lower_hex(Sha256::digest(
+            format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes(),
+        ));
         assert!(data_dir.join("briefed").join(expected_key).is_file());
 
         let mut stdout = Vec::new();

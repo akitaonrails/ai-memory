@@ -599,8 +599,15 @@ does not resolve fails the command before anything is sent, and
 `AI_MEMORY_SERVER_URL` still picks the server for one command.
 
 The writer verifies both latest-page sets under the transaction. It refuses if
-the source has an open session or an unexpired active managed-run lease. A
-same-path collision produces a new version whose body is the target body, a
+the source has an open session or an unexpired active managed-run lease.
+Reserved scopes (`_global`, `_profile`, `_profile.<user id>`) are refused as
+either source or target with `422` (dry run and `--confirm`, by name or by
+project id), so a merge cannot expose a `restricted` project or promote project
+grants onto a read-open shared scope, move a private profile into an ordinary
+project reachable by workspace grants, or strand shared preferences or profile
+entries.
+
+A same-path collision produces a new version whose body is the target body, a
 `<!-- ai-memory:merged-from workspace/source -->` marker, and the source body.
 The target frontmatter wins; `expires_at`/`stale_after` survive only when both
 sides were expiring. Its trust class (#2164) is the less trusted of the two
@@ -643,6 +650,16 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Moves a project into a **different** workspace. Unlike `rename-project`
 (a same-workspace column update), this crosses the workspace boundary.
+
+The `_global` preferences scope and private profiles (`_profile.<user id>`)
+cannot be moved across workspaces: `POST /admin/move-project` refuses both
+(by name or `project_id`) with `422`, and
+`ai_memory_store::ops::move_project_workspace` refuses both with
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` checks every
+source project first and refuses with `422` before moving anything when the
+source workspace holds either. A workspace `_profile` remains movable with its
+workspace.
+
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:
 
@@ -1067,6 +1084,22 @@ in the selected workspace and project, in bounded batches using
 (`session_usage`) remain intact. A dry run (`--dry-run` / `dry_run=true`)
 reports matching tool references in `token_call_tools_prunable` without deleting
 anything.
+
+### Expired inbox mail (`forget-sweep`)
+
+An inbox message sent with `expires_at` (#2857) stops being delivered at that
+instant. The forget sweep of the recipient project then deletes it while it is
+still pending, and reports how many in `expired_messages`; a dry run counts them
+without deleting. Claimed, cancelled and held messages are not touched: claimed
+and cancelled mail stays until `ai-memory message purge` removes it. This pass
+is always on, and changes nothing for mail sent without an expiry.
+
+Broadcast mail (#2855) stays pending after sessions claim it, so the sweep
+deletes it once it has expired however many sessions popped it, and its
+per-session receipts (`agent_message_receipts`) go with it. A receipt also
+leaves with its session (`purge-session`) and with its message under
+`message purge` and `purge-project`; `merge-project` carries receipts along
+with their messages.
 
 ### `backfill-session-summaries`
 
@@ -1673,6 +1706,70 @@ with the scope's first page, so a project that first appears while the server is
 running is rebuildable from that moment on, with no restart required. The startup
 backfill still runs on every boot and repairs manifests for scopes already in
 SQLite, including scopes created by older releases.
+
+#### Staged rebuild: a failed reindex is safe to retry (#2658)
+
+`reindex` writes workspace and project rows before it reads the pages, so a
+single page that fails to parse used to leave those rows committed in the live
+database. The clean-store guard then refused the retry (`refusing to reindex
+into a non-empty SQLite store (workspaces=1, projects=1)`) even after the
+operator fixed the offending file, and the only recovery was a second, clean
+data directory.
+
+The rebuild is now **staged**: it builds into a throwaway database in a
+`.reindex-staging-<pid>` directory beside `db/` (same filesystem), reading the
+markdown from the real `wiki/`, and the finished database is published into
+`db/` with a single rename only after the whole rebuild succeeds. This is the
+"publish the SQLite output only on success" option from the issue, and it
+follows the atomic-write invariant the rest of the wiki already uses.
+
+Two properties make this correct and the simplest safe choice. First, the
+clean-store guard runs first and requires **every** table empty, not just
+pages, so a rebuild only ever starts from an empty store and nothing it writes
+is irreplaceable. Second, because the live `db/` is never written until the
+staged rebuild is complete, a failed run leaves it exactly as the guard found
+it — empty — so a corrected retry starts clean with no manual cleanup. A failed
+run also removes its staging directory; a staging directory left by a hard kill
+is inert clutter that the next run clears, never a block on retry. The
+alternative the issue raised — keeping a named failed-rebuild artifact and an
+explicit discard flag — would add operator surface and a new disk state for no
+gain over a rebuild that simply never dirties the live store.
+
+### Link index repair at startup
+
+The link index stores the links each page's Markdown yields, and a write
+whose content matches the latest version is not re-indexed. So when the link
+scanner changes what it records, pages nobody edits would keep the rows the
+old scanner wrote. Before #3041 the scanner read wikilinks inside indented code
+blocks, fences inside blockquotes and inline code spans that cross a line break
+as links, and those rows showed up as extra backlinks and graph edges.
+
+`serve` repairs this once per scanner version, in the background, right after
+startup. It walks the latest version of every page in every workspace and
+project, `_global` and profile scopes included, re-derives the page's links
+from the body and frontmatter stored in SQLite, and replaces that page's link
+rows only when they differ. Each batch of pages is one writer transaction, so
+live writes interleave with it. Page rows, versions, supersession chains,
+files and wiki git history are not touched. The log records the outcome:
+`link index repair completed` with the pages scanned and changed and the rows
+removed and added.
+
+The scanner version is recorded in the `backfill_watermarks` table
+(`link_index_scanner_version`) only after a pass reaches the last page with no
+page failing. A pass cut short by a shutdown or a crash records nothing, and
+neither does one that skipped a page it could not read (logged as a warning
+naming the page). The next start then scans again from the beginning; pages
+already repaired cost a read and no write. A store with no pages records the
+version without work, and once it is recorded later starts skip the scan.
+Measured on a synthetic store: 5,000 pages took 0.3 s with every page changed
+and 0.06 s with none, 50,000 pages took 3 s and 0.6 s, and a write queued
+behind a batch waited at most 12 ms.
+
+To repair one page by hand, reindex it: save its file (the watcher picks it
+up) or let the reconcile pass read it. A reindex whose file matches the latest
+version writes no new version but still refreshes that page's link rows.
+`ai-memory reindex` rebuilds every link row, since it only runs into a clean
+database.
 
 ### Map-reduce consolidation (opt-in)
 

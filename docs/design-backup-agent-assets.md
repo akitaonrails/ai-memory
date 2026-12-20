@@ -26,6 +26,8 @@ Before these commands were added:
 | **Antigravity CLI (`agy`) / Gemini** | `~/.gemini/settings.json`<br>`~/.gemini/config/mcp_config.json`<br>`antigravity-cli/mcp_config.json` | Antigravity: `~/.gemini/config/skills/`, `~/.gemini/antigravity-cli/skills/`, `.agents/skills/`<br>Gemini: `~/.gemini/skills/`, `.gemini/skills/` | `antigravity-cli/plugins/`<br>`~/.gemini/plugins/` | `GEMINI.md`<br>`AGENTS.md`<br>`rules/` |
 | **Qwen Code** | `~/.qwen/settings.json` | `~/.qwen/skills/`<br>`~/.agents/skills/` | — | `QWEN.md`<br>`AGENTS.md` |
 | **Qoder** | `~/.qoder/settings.json` | `~/.agents/skills/` | — | `AGENTS.md` |
+| **MiniMax Code (`mcode`)** | `$MINIMAX_DATA_DIR/mcp.json` (default `~/.minimax/mcp.json`) | `~/.agents/skills/`<br>`.agents/skills/` | `$MINIMAX_DATA_DIR/plugins/` (default `~/.minimax/plugins/`) | `CLAUDE.md`<br>`AGENTS.md` |
+| **Junie CLI** | `$JUNIE_HOME/config.json`<br>`$JUNIE_HOME/mcp/mcp.json` | `$JUNIE_HOME/skills/`<br>`.junie/skills/` | `.junie/rules/` | `$JUNIE_HOME/AGENTS.md`<br>`.junie/AGENTS.md` |
 | **Cursor IDE** | `~/.cursor/mcp.json`<br>`.cursor/mcp.json` | — | VS Code / Cursor extensions | `.cursorrules`<br>`.cursor/rules/` |
 | **OpenCode (v1 / v2)** | `opencode.json`<br>`opencode.jsonc`<br>`~/.config/opencode/opencode.json` | `~/.config/opencode/skills/` | `~/.config/opencode/plugins/` | `AGENTS.md` |
 | **Devin CLI** | `~/.config/devin/config.json`<br>`~/.config/devin/mcp_config.json` | `~/.config/devin/skills/`<br>`.devin/skills/` | — | Devin instructions |
@@ -62,12 +64,13 @@ The active `config.toml` includes hook definitions and provider settings.
 The default redaction scrubs recognized credentials while preserving valid
 TOML. The separate Kimi Code `credentials/` directory stays outside the archive.
 
-Grok files listed under `~/.grok` use `GROK_HOME` when set, and Kiro CLI
-files listed under `~/.kiro` use `KIRO_HOME`, the same homes `install-mcp`,
+Grok files listed under `~/.grok` use `GROK_HOME` when set, Kiro CLI
+files listed under `~/.kiro` use `KIRO_HOME`, and Qwen Code files listed
+under `~/.qwen` use `QWEN_HOME`, the same homes `install-mcp`,
 `install-skills` and `install-hooks` write to. Archives keep portable
-`.grok/` and `.kiro/` paths, so global entries restore into the receiving
-machine's Grok or Kiro home. Project-scoped `.grok/` entries stay under the
-project.
+`.grok/`, `.kiro/` and `.qwen/` paths, so global entries restore into the
+receiving machine's Grok, Kiro or Qwen Code home. Project-scoped `.grok/`
+entries stay under the project.
 
 Devin files listed under `~/.config/devin` live in `%APPDATA%\devin` on
 Windows, as

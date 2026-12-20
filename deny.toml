@@ -27,6 +27,15 @@ ignore = [
     # vulnerability is demonstrated — this is a maintenance advisory only.
     # Revisit when the SDK/schema dependencies drop or replace chrono upstream.
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2026-0192: `ttf-parser` is flagged unmaintained, with no patched
+    # release. It reaches us through `mermaid-rs-renderer` (and its `fontdb`),
+    # which the web UI uses to render Mermaid diagrams (#2908). The renderer
+    # only loads and parses system fonts for text its built-in ASCII metrics
+    # cannot measure; ai-memory-web renders a diagram only when its source is
+    # ASCII and skips `erDiagram`, so that path is not reached
+    # (`rendering_writes_no_font_cache` fails if it is). This is a maintenance
+    # advisory only. Revisit when the renderer drops or replaces ttf-parser.
+    "RUSTSEC-2026-0192",
 ]
 
 [licenses]

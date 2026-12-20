@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 use ai_memory_core::AgentKind;
 use ai_memory_hooks::CaptureDisposition;
 use ai_memory_workstream::{
-    ManagedHarness, build_launch_plan, list_native_sessions, native_memory_dir,
+    LaunchRoots, ManagedHarness, build_launch_plan_with_env_lookup, list_native_sessions,
+    native_memory_dir,
 };
 
 use super::show::terminal_text;
@@ -63,6 +64,8 @@ pub(crate) const SCANNED_HARNESSES: &[ManagedHarness] = &[
     ManagedHarness::Antigravity,
     ManagedHarness::Copilot,
     ManagedHarness::Gemini,
+    ManagedHarness::Qwen,
+    ManagedHarness::Junie,
 ];
 
 /// Cap the per-harness enumeration. A project with more local sessions than
@@ -251,6 +254,10 @@ struct PluginReport {
     settings_mcp: Option<PathBuf>,
     /// A Claude Code setting that stops plugin hooks from running.
     hooks_disabled_by: Option<&'static str>,
+    /// Claude Code events whose installed ai-memory handler carries no
+    /// timeout, so the harness's 600-second default applies (#2621).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hooks_without_timeout: Vec<String>,
     /// Codex: whether Codex will run the plugin's hooks.
     hook_trust: Option<super::codex_hook_trust::CodexHookTrust>,
 }
@@ -333,15 +340,39 @@ pub(crate) fn build_rows(
 /// Read-only. A harness whose store is unreadable, absent, or unsupported
 /// simply contributes nothing — the command never invents a gap it cannot see.
 pub(crate) async fn scan_local(home: &Path, cwd: &Path, since_days: u32) -> Vec<LocalScan> {
-    scan_local_with(home, cwd, since_days, relocated_session_dir).await
+    scan_local_with(home, cwd, since_days, |harness| {
+        relocated_session_dir(harness, home, cwd)
+    })
+    .await
 }
 
 /// Where `harness` keeps its sessions when the environment relocates its home
 /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, …), via the same
 /// launch-plan resolver `ai-memory run` uses. `None` means the default
 /// `$HOME`-relative store.
-pub(crate) fn relocated_session_dir(harness: ManagedHarness) -> Option<PathBuf> {
-    build_launch_plan(harness, None, Vec::new(), None)
+pub(crate) fn relocated_session_dir(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    relocated_session_dir_at(harness, home, cwd, |name: &str| std::env::var_os(name))
+}
+
+/// [`relocated_session_dir`] with the environment passed in.
+///
+/// Qwen Code also moves its store through settings files read against the
+/// checkout, and resolves `~` and relative paths in its variables, so it gets
+/// the launch roots `run` passes; without them doctor and backfill would look
+/// somewhere `run` does not. Every other adapter keeps its environment-only
+/// resolution here.
+fn relocated_session_dir_at(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString> + Copy,
+) -> Option<PathBuf> {
+    let roots = (harness == ManagedHarness::Qwen).then_some(LaunchRoots { home, cwd });
+    build_launch_plan_with_env_lookup(harness, None, Vec::new(), None, env, roots)
         .ok()
         .and_then(|plan| plan.session_dir)
 }
@@ -438,7 +469,7 @@ fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
     };
     let mut reports = Vec::new();
     for &harness in HARNESSES_WITH_KNOWN_NATIVE_MEMORY {
-        let session_dir = relocated_session_dir(harness);
+        let session_dir = relocated_session_dir(harness, home, &repo_root);
         let Some(memory_dir) = native_memory_dir(harness, home, &repo_root, session_dir.as_deref())
         else {
             continue;
@@ -892,6 +923,7 @@ async fn plugin_reports(
             installed_skills: None,
             settings_mcp: None,
             hooks_disabled_by: None,
+            hooks_without_timeout: Vec::new(),
             hook_trust: None,
             plugin,
         };
@@ -912,6 +944,11 @@ async fn plugin_reports(
                     .join(".claude.json");
                 report.settings_mcp = json_mcp_entry(&mcp).then_some(mcp);
                 report.hooks_disabled_by = claude_hooks_disabled_by(&user);
+                report.hooks_without_timeout = report
+                    .settings_hooks
+                    .as_deref()
+                    .map(claude_events_without_timeout)
+                    .unwrap_or_default();
             }
             PluginHarness::Codex => {
                 let codex = super::agent_plugins::codex_home(home, env);
@@ -982,6 +1019,57 @@ fn claude_hooks_disabled_by(settings: &Path) -> Option<&'static str> {
     }
 }
 
+/// Claude Code events whose installed ai-memory handler carries no timeout.
+///
+/// `install-hooks` writes a per-event timeout (issue #2621). An install made
+/// before that fix leaves every event on the harness's 600-second default,
+/// which is invisible from inside the app: capture still works, just late.
+/// Empty when the file is unreadable, holds no ai-memory hooks, or every
+/// handler is already bounded.
+fn claude_events_without_timeout(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(hooks) = doc.get("hooks").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut unbounded = Vec::new();
+    for (event, groups) in hooks {
+        let Some(groups) = groups.as_array() else {
+            continue;
+        };
+        let mut ours = false;
+        let mut bounded = true;
+        for group in groups {
+            let Some(handlers) = group.get("hooks").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for handler in handlers {
+                if !super::install_hooks::is_ai_memory_hook_entry(handler) {
+                    continue;
+                }
+                ours = true;
+                if handler
+                    .get("timeout")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_none()
+                {
+                    bounded = false;
+                }
+            }
+        }
+        if ours && !bounded {
+            unbounded.push(event.clone());
+        }
+    }
+    unbounded.sort();
+    unbounded.dedup();
+    unbounded
+}
+
 /// Human lines for the installed plugins; empty without any.
 fn render_plugins(i18n: &ai_memory_core::i18n::Localizer, plugins: &[PluginReport]) -> String {
     use super::agent_plugins::{PLUGIN_ID, PluginHarness};
@@ -1030,6 +1118,22 @@ fn render_plugins(i18n: &ai_memory_core::i18n::Localizer, plugins: &[PluginRepor
                 PluginHarness::Codex => "Codex runs both, so each event is captured twice",
             };
             out.push_str(&i18n.format("cli-doctor-agent-also-has-ai-memory-settings-file-hooks-in-consequence-keep-one-remove", &[("value0", agent.to_string()), ("value1", format!("{}", path.display())), ("value2", consequence.to_string()), ("value3", uninstall_line(plugin.harness).to_string())]));
+            if !report.hooks_without_timeout.is_empty() {
+                out.push_str(&i18n.format(
+                    "cli-doctor-hook-events-have-no-bounded-timeout-in-value1-run-value2-to-add-one",
+                    &[
+                        ("value0", report.hooks_without_timeout.join(", ")),
+                        ("value1", format!("{}", path.display())),
+                        (
+                            "value2",
+                            format!(
+                                "ai-memory install-hooks --agent {} --apply",
+                                agent
+                            ),
+                        ),
+                    ],
+                ));
+            }
         }
         if let Some(path) = &report.installed_skills {
             out.push_str(&i18n.format("cli-doctor-the-ai-memory-routing-skills-are-installed-in-as-well-as-in-the-plugin-so-ag", &[("value0", format!("{}", path.display())), ("value1", agent.to_string())]));
@@ -1385,6 +1489,30 @@ mod tests {
         assert!(text.contains("ignores every MCP server"), "{text}");
         assert!(text.contains("schema_version"), "{text}");
         assert!(text.contains("not wired"), "{text}");
+    }
+
+    /// Settings hooks written before per-event timeouts have none, and the
+    /// harness default can hold a tool call for minutes (#2621). Only our
+    /// entries count; a third-party handler without a timeout is its own
+    /// decision, and a bounded entry is silent.
+    #[test]
+    fn doctor_reports_claude_hooks_without_a_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"hooks":{
+                "PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"/bin/ai-memory hook --event pre-tool-use --agent claude-code --server-url http://h"}]}],
+                "SessionEnd":[{"matcher":"","hooks":[{"type":"command","command":"/bin/ai-memory hook --event session-end --agent claude-code --server-url http://h","timeout":15}]}],
+                "Stop":[{"matcher":"","hooks":[{"type":"command","command":"/bin/notify-send done"}]}]
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_events_without_timeout(&path),
+            vec!["PreToolUse".to_string()]
+        );
+        assert!(claude_events_without_timeout(&tmp.path().join("missing.json")).is_empty());
     }
 
     /// Doctor reports the plugin and every way the same harness is wired
@@ -1891,6 +2019,25 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_uncaptured_hint_points_sdk_hosts_at_a_project_scope_install() {
+        // #2670: when a Claude Code agent ran here but captured nothing, the
+        // doctor hint names the SDK/ACP-host cause (`--setting-sources` without
+        // `user`) and the project-scope install that fixes it.
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        let hint = i18n.text(
+            "cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources",
+        );
+        assert!(
+            hint.contains("--setting-sources"),
+            "hint must name the launch-flag cause: {hint}"
+        );
+        assert!(
+            hint.contains("--config-file") && hint.contains("settings.local.json"),
+            "hint must name the project-scope install: {hint}"
+        );
+    }
+
+    #[test]
     fn uncaptured_rows_sort_first() {
         let local = vec![
             scan(AgentKind::ClaudeCode, 3, 1),
@@ -1968,6 +2115,112 @@ mod tests {
         let empty_home = tempfile::tempdir().unwrap();
         let none = scan_local_with(empty_home.path(), cwd.path(), 0, |_| None).await;
         assert!(none.is_empty(), "no stores should mean no scans: {none:?}");
+    }
+
+    /// `doctor` and `backfill` must find a Qwen Code store wherever `run`
+    /// does: moved by `advanced.runtimeOutputDir` in the user settings, or by
+    /// a `~`-relative `QWEN_HOME`. Neither is visible from the environment
+    /// alone, so both need the launch roots.
+    #[tokio::test]
+    async fn qwen_store_relocations_reach_doctor_and_backfill() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let session_id = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let plant = |store: &Path| {
+            let chats = store.join("projects").join("fixture").join("chats");
+            std::fs::create_dir_all(&chats).unwrap();
+            let record = serde_json::json!({
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": session_id,
+                "timestamp": "2026-12-08T00:21:56.803Z",
+                "cwd": cwd,
+                "type": "user",
+                "message": {"role": "user", "parts": [{"text": "hello"}]},
+            });
+            std::fs::write(
+                chats.join(format!("{session_id}.jsonl")),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        };
+        // No machine-wide Qwen settings may leak into the fixture.
+        let missing = root.join("no-system-settings.json");
+        let base_env = vec![
+            (
+                "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+                missing.clone().into_os_string(),
+            ),
+            ("QWEN_CODE_SYSTEM_DEFAULTS_PATH", missing.into_os_string()),
+        ];
+
+        let settings_store = home.join("qwen-runtime");
+        plant(&settings_store);
+        std::fs::create_dir_all(home.join(".qwen")).unwrap();
+        std::fs::write(
+            home.join(".qwen/settings.json"),
+            "{\n  // moved by the user\n  \"advanced\": {\"runtimeOutputDir\": \"~/qwen-runtime\"}\n}\n",
+        )
+        .unwrap();
+
+        let mut qwen_home_env = base_env.clone();
+        qwen_home_env.push(("QWEN_HOME", "~/relocated-qwen".into()));
+        let qwen_home_store = home.join("relocated-qwen");
+
+        for (vars, store) in [
+            (&base_env, &settings_store),
+            (&qwen_home_env, &qwen_home_store),
+        ] {
+            if store == &qwen_home_store {
+                std::fs::remove_dir_all(&settings_store).unwrap();
+                plant(&qwen_home_store);
+            }
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            };
+            let session_dir_for = |harness| relocated_session_dir_at(harness, &home, &cwd, env);
+            assert_eq!(
+                session_dir_for(ManagedHarness::Qwen),
+                Some(store.join("projects")),
+                "the doctor/backfill lookup must resolve {}",
+                store.display()
+            );
+
+            let scans = scan_local_with(&home, &cwd, 0, session_dir_for).await;
+            let qwen = scans
+                .iter()
+                .find(|scan| scan.agent == AgentKind::QwenCode)
+                .unwrap_or_else(|| panic!("doctor must see {}: {scans:?}", store.display()));
+            assert_eq!(qwen.total, 1);
+
+            let (listed, _) = super::super::backfill::collect_local_sessions_with(
+                &home,
+                &cwd,
+                None,
+                session_dir_for,
+            )
+            .await;
+            assert!(
+                listed
+                    .iter()
+                    .any(|s| s.harness == ManagedHarness::Qwen
+                        && s.native_session_id == session_id),
+                "backfill must list the session in {}",
+                store.display()
+            );
+
+            // Control: the unmoved default store holds nothing for this checkout.
+            let unmoved = scan_local_with(&home, &cwd, 0, |_| None).await;
+            assert!(
+                unmoved.iter().all(|scan| scan.agent != AgentKind::QwenCode),
+                "{unmoved:?}"
+            );
+        }
     }
 
     /// Plants a Claude Code session (for `cwd`) with a sibling `memory/`

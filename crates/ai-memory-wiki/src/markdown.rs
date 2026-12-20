@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, LinkTarget, PagePath};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{WikiError, WikiResult};
@@ -208,8 +209,8 @@ impl CodeFence {
 /// workspace), and ordinary markdown links such as
 /// `[label](../decisions/foo.md#anchor)`.
 /// External URLs, anchors, images, and non-markdown assets are ignored, and
-/// so is anything inside a fenced block or an inline code span, which the
-/// page shows as code rather than as a link.
+/// so is anything the page shows as code rather than as a link: fenced and
+/// indented code blocks and inline code spans, as [`code_ranges`] finds them.
 /// Returned values are normalised to wiki-root-relative [`LinkTarget`]s.
 ///
 /// An ordinary link resolves as [`resolve_markdown_link_path`] reads it,
@@ -227,17 +228,9 @@ fn extract_links_with_pages(
     page_exists: &dyn Fn(&PagePath) -> bool,
 ) -> Vec<LinkTarget> {
     let mut out: BTreeSet<LinkKey> = BTreeSet::new();
-    let mut fence: Option<CodeFence> = None;
-
-    for line in body.lines() {
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            continue;
-        }
-        let line = blank_inline_code(line);
-        extract_wikilinks(&line, page_path, &mut out);
-        extract_markdown_links(&line, page_path, page_exists, &mut out);
+    for line in blank_code(body).lines() {
+        extract_wikilinks(line, page_path, &mut out);
+        extract_markdown_links(line, page_path, page_exists, &mut out);
     }
 
     out.into_iter()
@@ -252,76 +245,118 @@ fn extract_links_with_pages(
         .collect()
 }
 
-/// `line` with each inline code span, backticks included, replaced by
-/// spaces. The web renderer shows `` `[[notes/x]]` `` as code, so indexing
-/// it minted a backlink the source page never offers and, for a
-/// `[[project:path]]` example, a broken-link lint finding. Blanking rather
-/// than cutting keeps a link whose label is code (`` [`foo`](foo.md) ``)
-/// intact. A run of backticks opens a span only a run of the same length
-/// closes (CommonMark 6.1); with no closer on the line it is literal text.
-/// A span that continues onto the next line is not seen, as the line-based
-/// fence check above does not see an indented code block either.
-fn blank_inline_code(line: &str) -> std::borrow::Cow<'_, str> {
-    let spans = inline_code_spans(line);
-    if spans.is_empty() {
-        return std::borrow::Cow::Borrowed(line);
+/// The CommonMark extensions the wiki's Markdown is read with. The web
+/// renderer parses with these too, so the code [`code_ranges`] finds is the
+/// code a reader sees.
+#[must_use]
+pub fn markdown_options() -> Options {
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_FOOTNOTES);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_SMART_PUNCTUATION);
+    opts
+}
+
+/// What a [`literal_ranges`] range holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Literal {
+    /// A fenced or indented code block, or an inline code span.
+    Code,
+    /// A raw HTML block.
+    Html,
+}
+
+/// Byte ranges of `body` a renderer shows verbatim (fenced and indented
+/// code blocks, inline code spans, raw HTML blocks), as the CommonMark
+/// parser reads them, in document order and without overlap.
+///
+/// A parser rather than a line scan decides, because what is code depends
+/// on context a line cannot see: four spaces open a code block after a
+/// blank line but continue a paragraph or nest a list item, a fence can sit
+/// inside a blockquote, and an inline span can cross a line break (#3041).
+#[must_use]
+pub fn literal_ranges(body: &str) -> Vec<(Range<usize>, Literal)> {
+    let mut ranges: Vec<(Range<usize>, Literal)> = Vec::new();
+    for (event, range) in Parser::new_ext(body, markdown_options()).into_offset_iter() {
+        let kind = match event {
+            Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => Literal::Code,
+            Event::Start(Tag::HtmlBlock) => Literal::Html,
+            _ => continue,
+        };
+        if ranges
+            .last()
+            .is_none_or(|(last, _)| range.start >= last.end)
+        {
+            ranges.push((range, kind));
+        }
     }
-    let mut out = String::with_capacity(line.len());
+    ranges
+}
+
+/// The [`Literal::Code`] ranges of `body`. Links are neither indexed nor
+/// rewritten inside them: the page shows them as code, so indexing one
+/// minted a backlink the page never offers, and rewriting one on export
+/// changed the example a reader copies. Raw HTML blocks keep the treatment
+/// they have always had here.
+fn code_ranges(body: &str) -> Vec<Range<usize>> {
+    literal_ranges(body)
+        .into_iter()
+        .filter(|(_, kind)| *kind == Literal::Code)
+        .map(|(range, _)| range)
+        .collect()
+}
+
+/// `body` with every code range blanked to spaces, line breaks kept, so
+/// a line-based link scan never sees code. Blanking rather than cutting
+/// keeps a link whose label is code (`` [`foo`](foo.md) ``) intact.
+fn blank_code(body: &str) -> std::borrow::Cow<'_, str> {
+    let ranges = code_ranges(body);
+    if ranges.is_empty() {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
     let mut copied = 0;
-    for span in spans {
-        out.push_str(&line[copied..span.start]);
-        out.extend(std::iter::repeat_n(' ', line[span.clone()].chars().count()));
-        copied = span.end;
+    for range in ranges {
+        out.push_str(&body[copied..range.start]);
+        out.extend(
+            body[range.clone()]
+                .chars()
+                .map(|c| if matches!(c, '\n' | '\r') { c } else { ' ' }),
+        );
+        copied = range.end;
     }
-    out.push_str(&line[copied..]);
+    out.push_str(&body[copied..]);
     std::borrow::Cow::Owned(out)
 }
 
-/// Byte ranges of inline code spans in `line`, in document order and
-/// without overlap. A run of `open` backticks opens a span; only a run of
-/// the same length closes it (CommonMark 6.1). A run with no matching
-/// closer on the line is literal text, not a span. Shared by
-/// [`blank_inline_code`] (link extraction) and the wikilink-to-Markdown
-/// rewriter so both treat "what the renderer shows as code" identically.
-fn inline_code_spans(line: &str) -> Vec<Range<usize>> {
-    if !line.contains('`') {
-        return Vec::new();
-    }
-    let bytes = line.as_bytes();
-    let run_at = |i: usize| bytes[i..].iter().take_while(|&&b| b == b'`').count();
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'`' {
-            i += 1;
-            continue;
+/// Copy `body` into `out`, copying code verbatim and handing everything
+/// else to `text` one line at a time (each piece keeps its line ending), so
+/// an unterminated `[[` never pairs with a `]]` on a later line or across a
+/// code span. Shared by every wikilink rewriter so they agree with
+/// [`extract_links`] about what counts as code.
+fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str, &mut String)) {
+    let mut pos = 0;
+    for range in code_ranges(body) {
+        for piece in body[pos..range.start].split_inclusive('\n') {
+            text(piece, out);
         }
-        let open = run_at(i);
-        let mut j = i + open;
-        let close = loop {
-            if j >= bytes.len() {
-                break None;
-            }
-            if bytes[j] == b'`' {
-                let run = run_at(j);
-                if run == open {
-                    break Some(j + run);
-                }
-                j += run;
-            } else {
-                j += 1;
-            }
-        };
-        match close {
-            Some(end) => {
-                spans.push(i..end);
-                i = end;
-            }
-            None => i += open,
-        }
+        out.push_str(&body[range.clone()]);
+        pos = range.end;
     }
-    spans
+    for piece in body[pos..].split_inclusive('\n') {
+        text(piece, out);
+    }
 }
+
+/// Version of what [`extract_all_links`] records for a page. Raise it with
+/// any change that makes an unchanged page yield a different link set: the
+/// server's startup repair ([`crate::Wiki::repair_link_index`]) then
+/// re-derives every stored page's links once. Stores that never recorded a
+/// version were indexed by the line scanner before #3041 (version 1 is the
+/// CommonMark code ranges).
+pub const LINK_SCANNER_VERSION: i64 = 1;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
@@ -486,9 +521,9 @@ fn split_scope(target: &str) -> LinkKey {
 /// Links to a different project or workspace remain literal `[[...]]` text.
 /// This runs only on the exported copy.
 ///
-/// Skips fenced code blocks and inline code spans exactly like
-/// [`extract_links`] does, reusing the same fence/inline-code detection so
-/// the two never disagree about what counts as code. Malformed or empty
+/// Skips code exactly like [`extract_links`] does, reusing the same
+/// [`code_ranges`] so the two never disagree about what counts as code.
+/// Malformed or empty
 /// targets are left untouched, mirroring [`extract_links`]'s own leniency;
 /// this never panics on any body content.
 #[must_use]
@@ -498,19 +533,9 @@ pub fn rewrite_local_wikilinks(
     own_scope: (&str, &str),
 ) -> String {
     let mut out = String::with_capacity(body.len() + 64);
-    let mut fence: Option<CodeFence> = None;
-    for raw_line in body.split_inclusive('\n') {
-        let (line, terminator) = split_line_terminator(raw_line);
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            out.push_str(line);
-            out.push_str(terminator);
-            continue;
-        }
-        rewrite_wikilinks_in_line(line, page_path, own_scope, &mut out);
-        out.push_str(terminator);
-    }
+    rewrite_outside_code(body, &mut out, |text, out| {
+        rewrite_wikilinks_in_segment(text, page_path, own_scope, out);
+    });
     out
 }
 
@@ -524,22 +549,6 @@ fn split_line_terminator(raw: &str) -> (&str, &str) {
     } else {
         (raw, "")
     }
-}
-
-fn rewrite_wikilinks_in_line(
-    line: &str,
-    page_path: &PagePath,
-    own_scope: (&str, &str),
-    out: &mut String,
-) {
-    let code_spans = inline_code_spans(line);
-    let mut pos = 0;
-    for span in &code_spans {
-        rewrite_wikilinks_in_segment(&line[pos..span.start], page_path, own_scope, out);
-        out.push_str(&line[span.clone()]);
-        pos = span.end;
-    }
-    rewrite_wikilinks_in_segment(&line[pos..], page_path, own_scope, out);
 }
 
 fn rewrite_wikilinks_in_segment(
@@ -585,8 +594,8 @@ fn rewrite_wikilinks_in_segment(
 /// `(workspace, project, path)` key appears in `delink` with its plain label
 /// text: the `|label` when one is present, otherwise the raw target text.
 /// Every other wikilink — resolved cross-scope links and all same-project
-/// links included — is copied byte-identically, and fenced code blocks /
-/// inline code spans are skipped exactly as [`extract_links`] skips them, so
+/// links included — is copied byte-identically, and code is skipped
+/// exactly as [`extract_links`] skips it, so
 /// an example `[[project:path]]` shown as code is never rewritten.
 ///
 /// The consolidation apply path uses this to strip cross-scope links the
@@ -604,26 +613,9 @@ pub fn delink_wikilinks(
         return body.to_string();
     }
     let mut out = String::with_capacity(body.len());
-    let mut fence: Option<CodeFence> = None;
-    for raw_line in body.split_inclusive('\n') {
-        let (line, terminator) = split_line_terminator(raw_line);
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            out.push_str(line);
-            out.push_str(terminator);
-            continue;
-        }
-        let code_spans = inline_code_spans(line);
-        let mut pos = 0;
-        for span in &code_spans {
-            delink_wikilinks_in_segment(&line[pos..span.start], page_path, delink, &mut out);
-            out.push_str(&line[span.clone()]);
-            pos = span.end;
-        }
-        delink_wikilinks_in_segment(&line[pos..], page_path, delink, &mut out);
-        out.push_str(terminator);
-    }
+    rewrite_outside_code(body, &mut out, |text, out| {
+        delink_wikilinks_in_segment(text, page_path, delink, out);
+    });
     out
 }
 
@@ -688,8 +680,8 @@ pub fn normalize_wikilink_path(raw: &str) -> Option<PagePath> {
 
 /// Rewrite `body`'s same-project wikilinks whose normalised path is a key
 /// in `redirects`, replacing only the path and keeping each link's query,
-/// fragment and `|label`. Scope-qualified links, fenced code blocks and inline
-/// code spans are copied byte-identically, exactly as [`delink_wikilinks`]
+/// fragment and `|label`. Scope-qualified links and code are copied
+/// byte-identically, exactly as [`delink_wikilinks`]
 /// treats them, and so is every link whose target is not in the map.
 ///
 /// The consolidation batch path uses this to repoint sibling links at a
@@ -731,38 +723,9 @@ fn rewrite_wikilinks_with(
         return body.to_string();
     }
     let mut out = String::with_capacity(body.len());
-    let mut fence: Option<CodeFence> = None;
-    for raw_line in body.split_inclusive('\n') {
-        let (line, terminator) = split_line_terminator(raw_line);
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            out.push_str(line);
-            out.push_str(terminator);
-            continue;
-        }
-        let code_spans = inline_code_spans(line);
-        let mut pos = 0;
-        for span in &code_spans {
-            rewrite_wikilink_targets_in_segment(
-                &line[pos..span.start],
-                page_path,
-                redirects,
-                label_from_target,
-                &mut out,
-            );
-            out.push_str(&line[span.clone()]);
-            pos = span.end;
-        }
-        rewrite_wikilink_targets_in_segment(
-            &line[pos..],
-            page_path,
-            redirects,
-            label_from_target,
-            &mut out,
-        );
-        out.push_str(terminator);
-    }
+    rewrite_outside_code(body, &mut out, |text, out| {
+        rewrite_wikilink_targets_in_segment(text, page_path, redirects, label_from_target, out);
+    });
     out
 }
 
@@ -1965,6 +1928,43 @@ mod tests {
         }
     }
 
+    /// Quoted scalars whose continuation lines sit at or left of the key's
+    /// indentation, or behind a tab. libyaml (serde_yaml 0.9) read them as
+    /// below; serde-saphyr 1.x refused the page, 3.x reads them again.
+    #[test]
+    fn under_indented_quoted_continuations_read_as_serde_yaml_did() {
+        use serde_json::json;
+        let cases = [
+            ("k: \"under\nindent\"", json!({ "k": "under indent" })),
+            ("k: 'a\n b'", json!({ "k": "a b" })),
+            ("k: \"a\n\tb\"", json!({ "k": "a b" })),
+            ("a:\n  b: \"x\n   y\"", json!({ "a": { "b": "x y" } })),
+            ("l:\n- 'a\nb'", json!({ "l": ["a b"] })),
+        ];
+        for (yaml, expected) in cases {
+            assert_eq!(frontmatter_of(yaml), expected, "{yaml:?}");
+        }
+    }
+
+    /// serde-saphyr 3 writes the blank lines of a block scalar without
+    /// indentation, and gives a block whose first line starts with a tab an
+    /// explicit indentation indicator. Both read back to the same value.
+    #[test]
+    fn emitted_block_scalars_round_trip() {
+        for text in ["multi\n\nblank", "multi\n\n\nblanks", "\ttab first\nx"] {
+            let md = Markdown {
+                frontmatter: serde_json::json!({ "k": text }),
+                body: "body\n".into(),
+            };
+            let emitted = emit(&md).unwrap();
+            assert!(
+                !emitted.lines().any(|line| line.ends_with(' ')),
+                "{emitted:?}"
+            );
+            assert_eq!(parse(&emitted).unwrap(), md, "{emitted:?}");
+        }
+    }
+
     #[test]
     fn last_block_scalar_drops_its_final_newline_as_serde_yaml_did() {
         // The fence drops the newline before `---`, so the YAML ends without
@@ -2393,6 +2393,104 @@ mod tests {
                 (None, "notes/kept.md"),
             ]
         );
+    }
+
+    /// #3041: the body from the report. Code a line scan cannot see (an
+    /// indented block, a fence inside a blockquote, an inline span across a
+    /// line break) must be neither indexed nor rewritten, while a nested list
+    /// item and an indented paragraph continuation stay prose. Every link
+    /// consumer reads code the same way.
+    const CODE_FORMS_BODY: &str = "# Markdown literals\n\
+        \n\
+        Keep [[notes/live]].\n\
+        \n\
+        \x20   code [[notes/indented]]\n\
+        \n\
+        > ~~~text\n\
+        > [[notes/quoted]]\n\
+        > ~~~\n\
+        \n\
+        Here is `spanning\n\
+        [[notes/multiline]]\n\
+        more` code.\n\
+        \n\
+        `[[notes/inline]]`\n\
+        \n\
+        ~~~text\n\
+        [[notes/fenced]]\n\
+        ~~~\n\
+        \n\
+        * Item\n\
+        \x20   * [[notes/list]]\n\
+        \n\
+        Paragraph\n\
+        \x20   with [[notes/continuation]] on an indented line.\n";
+
+    const CODE_FORMS_PROSE: [&str; 3] = ["notes/live", "notes/list", "notes/continuation"];
+    const CODE_FORMS_CODE: [&str; 5] = [
+        "notes/indented",
+        "notes/quoted",
+        "notes/multiline",
+        "notes/inline",
+        "notes/fenced",
+    ];
+
+    #[test]
+    fn links_inside_any_code_form_are_not_indexed() {
+        let page = PagePath::new("guides/sample.md").unwrap();
+        let mut indexed: Vec<String> = extract_links(CODE_FORMS_BODY, &page)
+            .into_iter()
+            .map(|link| link.path.as_str().to_owned())
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(
+            indexed,
+            ["notes/continuation.md", "notes/list.md", "notes/live.md"]
+        );
+    }
+
+    #[test]
+    fn wikilink_rewriters_leave_every_code_form_verbatim() {
+        let page = PagePath::new("guides/sample.md").unwrap();
+        let exported = rewrite_local_wikilinks(CODE_FORMS_BODY, &page, ("w", "p"));
+        let mut expected = CODE_FORMS_BODY.to_owned();
+        for target in CODE_FORMS_PROSE {
+            expected = expected.replace(
+                &format!("[[{target}]]"),
+                &format!("[{target}](../{target}.md)"),
+            );
+        }
+        assert_eq!(exported, expected);
+        for target in CODE_FORMS_CODE {
+            assert!(exported.contains(&format!("[[{target}]]")), "{target}");
+        }
+
+        let delink: BTreeSet<_> = CODE_FORMS_PROSE
+            .iter()
+            .chain(&CODE_FORMS_CODE)
+            .map(|target| (None, None, format!("{target}.md")))
+            .collect();
+        let mut expected = CODE_FORMS_BODY.to_owned();
+        for target in CODE_FORMS_PROSE {
+            expected = expected.replace(&format!("[[{target}]]"), target);
+        }
+        assert_eq!(delink_wikilinks(CODE_FORMS_BODY, &page, &delink), expected);
+
+        let redirects: BTreeMap<_, _> = CODE_FORMS_PROSE
+            .iter()
+            .chain(&CODE_FORMS_CODE)
+            .map(|target| (format!("{target}.md"), format!("moved/{target}.md")))
+            .collect();
+        let retargeted = rewrite_wikilink_targets(CODE_FORMS_BODY, &page, &redirects);
+        for target in CODE_FORMS_PROSE {
+            assert!(
+                retargeted.contains(&format!("[[moved/{target}.md]]")),
+                "{target}"
+            );
+        }
+        for target in CODE_FORMS_CODE {
+            assert!(retargeted.contains(&format!("[[{target}]]")), "{target}");
+        }
     }
 
     #[test]

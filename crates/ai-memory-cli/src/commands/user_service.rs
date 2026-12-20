@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
+use ai_memory_core::lower_hex;
 use anyhow::{Context as _, Result, bail};
 
 /// The systemd user unit template the AUR and RPM packages ship.
@@ -266,7 +267,7 @@ fn identity_line(manager: ServiceManager, digest: &str) -> String {
 
 fn sha256_hex(text: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    lower_hex(Sha256::digest(text.as_bytes()))
 }
 
 /// Insert the identity line: first in a systemd unit, right after the XML

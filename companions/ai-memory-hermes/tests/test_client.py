@@ -1,0 +1,112 @@
+import httpx
+import pytest
+
+from ai_memory_hermes.client import AiMemoryClient
+
+
+def make_client(handler, **kwargs):
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, base_url="http://server")
+    return AiMemoryClient(
+        "http://server",
+        workspace=kwargs.get("workspace", "ws"),
+        project=kwargs.get("project", "proj"),
+        http_client=http,
+    )
+
+
+def test_search_sends_scope_and_parses_hits():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = request.url
+        assert request.url.path == "/api/v1/search"
+        return httpx.Response(
+            200,
+            json=[
+                {"title": "Deploy", "path": "notes/d.md", "kind": "note",
+                 "snippet": "the <mark>staging</mark> token", "rank": -0.03},
+            ],
+        )
+
+    client = make_client(handler)
+    hits = client.search("staging token", limit=3)
+    assert seen["url"].params["q"] == "staging token"
+    assert seen["url"].params["workspace"] == "ws"
+    assert seen["url"].params["project"] == "proj"
+    assert seen["url"].params["limit"] == "3"
+    assert hits[0]["path"] == "notes/d.md"
+
+
+def test_recall_text_strips_marks_and_caps_length():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"title": "Deploy", "path": "notes/d.md",
+                 "snippet": "the <mark>staging</mark> token lives in Vault"},
+            ],
+        )
+
+    client = make_client(handler)
+    text = client.recall_text("staging", max_chars=1000)
+    assert "<mark>" not in text and "</mark>" not in text
+    assert "Deploy (notes/d.md): the staging token lives in Vault" in text
+
+    capped = client.recall_text("staging", max_chars=10)
+    assert len(capped) == 10
+
+
+def test_empty_query_skips_request():
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("should not be called for an empty query")
+
+    client = make_client(handler)
+    assert client.search("   ") == []
+
+
+def test_search_failure_degrades_to_empty():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="boom")
+
+    client = make_client(handler)
+    assert client.search("x") == []
+
+
+def test_briefing_uses_scoped_path():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        return httpx.Response(200, json={"pending_handoff_count": 2, "rules": []})
+
+    client = make_client(handler)
+    data = client.briefing(limit=5)
+    assert seen["path"] == "/api/v1/workspaces/ws/projects/proj/briefing"
+    assert data["pending_handoff_count"] == 2
+
+
+def test_capture_posts_event_and_scope():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["params"] = dict(request.url.params)
+        seen["body"] = request.read().decode()
+        return httpx.Response(202)
+
+    client = make_client(handler)
+    ok = client.capture("user-prompt", session_id="sid-1", body={"prompt": "hello"})
+    assert ok is True
+    assert seen["path"] == "/hook"
+    assert seen["params"]["event"] == "user-prompt"
+    assert seen["params"]["agent"] == "hermes"
+    assert seen["params"]["session_id"] == "sid-1"
+    assert seen["params"]["workspace"] == "ws"
+    assert '"prompt"' in seen["body"]
+
+
+@pytest.mark.parametrize("status", [409, 429, 400, 500])
+def test_capture_rejection_is_dropped_not_raised(status):
+    client = make_client(lambda request: httpx.Response(status))
+    assert client.capture("session-start", session_id="s") is False

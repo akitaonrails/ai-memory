@@ -404,6 +404,10 @@ async fn mailbox(
                     .filter(|subject| !subject.trim().is_empty())
                     .unwrap_or_else(|| i18n.text("web-untitled-message")),
                 nature: entry.message.nature.as_str(),
+                intent: entry
+                    .message
+                    .intent
+                    .map(ai_memory_core::MessageIntent::as_str),
                 sender,
                 sender_href,
                 snippet: snippet(&entry.message.body),
