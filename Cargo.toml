@@ -63,6 +63,9 @@ fluent-bundle = "0.16"
 unic-langid = "0.9"
 fluent-syntax = "0.12"
 askama = { version = "0.12", default-features = false, features = ["humansize", "num-traits", "urlencode"] }
+# CommonMark parser: the web renderer and the wiki's link scanner read code
+# the same way.
+pulldown-cmark = { version = "0.12", default-features = false }
 
 # Error handling.
 anyhow = "1"

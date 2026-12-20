@@ -450,6 +450,14 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed registration of the Hermes memory provider and restored prompt
   capture and prefetch on the Hermes worker. Queued prompts keep their
   original session ID when Hermes switches sessions. (#2183, #3027)
+- Stopped `export-okf` from rewriting wikilinks inside code examples, and
+  the link index from recording them as links. Both scanned line by line, so
+  they missed an indented code block, a fence inside a blockquote and an
+  inline code span that crosses a line break, while the web page showed all
+  three as code. They now take code ranges from the same CommonMark parser
+  the web renderer uses. Links in nested list items and indented paragraph
+  continuations still count. An existing page keeps its old link rows until
+  its body next changes. (#3041)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
@@ -465,6 +473,14 @@ version in [`docs/changelog/`](docs/changelog/):
   the warning up for good. Each stored triple in the status report now
   carries `latest_count`, its rows on latest pages, and the check counts
   only those. (#3019)
+- Purged stale abstract vectors on `ai-memory embed --force`. The forced
+  rebuild removed superseded and provider/model/dimension-mismatched body
+  vectors but left the matching abstract vectors (`[retrieval]
+  abstract_vectors`) on disk; it now applies the same cleanup to both
+  streams within the selected project or workspace. (#3049)
+- Kept the session dashboard's response filters, sort order, and response
+  page when paging or jumping through observations, following an observation
+  link, or using the keyboard to cross a page boundary. (#3047)
 - Returned the documented JSON error object for invalid query parameters
   and rejected JSON bodies on `/api/v1` routes. Clients can now read
   `error` even when request parsing fails before the handler runs, and the
@@ -561,6 +577,16 @@ version in [`docs/changelog/`](docs/changelog/):
   `_profile.<user id>` guard and preventing global preference stranding or
   exposing a `restricted` project through the read-open `default/_global` rule.
   (#3017)
+- Refused merging reserved scopes (`_global`, `_profile`, and
+  `_profile.<user id>`) as either source or target in `merge-project` /
+  `POST /admin/merge-project` (`422`, dry run and `--confirm`, by name or by
+  project id) and in `ai_memory_store::ops::merge_project`
+  (`StoreError::InvalidProjectName`). Merging onto `_global` or `_profile`
+  flipped `access_mode` while leaving reads open and copied project `write`
+  grants onto the shared scope; merging `_profile.<user id>` into an ordinary
+  project moved private pages out of the `_profile.%` exclusion; and merging
+  a shared scope into another project stranded its preferences or profile.
+  (#3034)
 - Extended `ai-memory-wikisync sync`'s refusal of lossy imports to a
   non-string `type` or `title`. A server page with `type: [Decision, ADR]` or
   `title: 2026` still exported, but an import after a body-only edit replaced
@@ -600,12 +626,20 @@ version in [`docs/changelog/`](docs/changelog/):
   now drop a leading ATX heading marker, and an optional closing run of `#`,
   before using a prompt line as the title. `#hashtag` and other non-heading
   lines are unchanged. (#3005)
+- Stopped a prompt that wraps harness scaffolding in a Markdown heading, such
+  as `# <system-reminder>…`, from becoming a session page's title. The
+  scaffolding check ran on the line before its heading marker was removed, so
+  the marker hid the markup and the title kept it. The title now comes from
+  the next usable prompt, as it does without the marker. (#3038)
 - Refused a Windows device name (`aux.md`, `con.md`, `nul.md`, `com1.md`, …)
   while `ai-memory-importer` plans a destination path. The server refuses such
   a page path, but planning accepted it, so a dry run reported success and a
   live OMC import stopped partway with `HTTP 422`, leaving a half-written
   manifest and pages that a rerun could only replace with `--overwrite`.
   (#2976)
+- Kept bold, italic, and underline tags out of imported SubRip captions
+  regardless of case. `ai-memory-importer document` now extracts the same
+  words from `<B>Warning</B>` and `<b>Warning</b>`. (#3043)
 - Ended an SRT or WebVTT cue at a separator line that holds only spaces or a
   tab. `ai-memory-importer document` split cues on empty lines only, so such
   a line merged two cues and the next cue's number and timing line were
@@ -620,6 +654,19 @@ version in [`docs/changelog/`](docs/changelog/):
   batch and auto-improve approval writes, and a non-object mutation keeps
   the pre-chain object; the webhook's other frontmatter additions still
   land. The payload sent to webhooks is unchanged. (#3032)
+- Refused moving the reserved `_global` preferences scope across workspaces in
+  `move-project` / `POST /admin/move-project` (by name or `project_id`,
+  returning `422`) and in `merge-workspace`, which now checks every source
+  project before moving any, and enforced both the `_global` and private
+  profile (`_profile.<user id>`) guards inside
+  `ai_memory_store::ops::move_project_workspace`
+  (`StoreError::InvalidProjectName`, mapped to `422` in `true_move_project`).
+  Moving `default/_global` stranded global preferences and profile entries,
+  while moving another workspace's `_global` into `default` promoted it into
+  the read-open `default/_global` scope. A workspace `_profile` remains
+  movable with its workspace. (#3036)
+- Corrected the messaging guide to show how a `message_send` observer can
+  use `ctx.message_id` to pop the message that triggered the event. (#3044)
 - Matched regional language tags to their catalog. Only `en`, `en-US`,
   `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
   `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
@@ -666,6 +713,9 @@ version in [`docs/changelog/`](docs/changelog/):
   session, although the harness writes the fork under a new id. A fork now
   leaves the id open for the run to resolve, and Claude's or Grok's
   `--session-id` names the fork when given. (#2965)
+- Fixed `ai-memory workstreams --project-id` labeling results with the
+  checkout's project name. The command now shows the requested ID and no
+  longer needs a project name when run from the filesystem root. (#3046)
 - Retried a transiently refused workstream finish batch once during the hook
   transcript catch-up. A `429`, `5xx` or post-connect timeout on one of the
   512-event batches used to stop the import mid-page and truncate a `Stop` or
@@ -908,6 +958,8 @@ version in [`docs/changelog/`](docs/changelog/):
   an unedited page repairs examples rewritten by earlier versions. (#2748, #2861)
 - Preserved positional tabs in DOCX imports so values separated by a
   `w:ptab` in Word no longer run together in the extracted text. (#2911)
+- Stopped `ai-memory-importer document` from repeating text boxes in DOCX
+  and PPTX files that store both a modern drawing and a compatibility fallback. (#3048)
 - Fixed `list-projects` listing every workspace when `--workspace` was
   empty or contained only whitespace. Omit the flag to list all
   workspaces. (#1774, #2879)

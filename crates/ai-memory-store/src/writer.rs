@@ -2758,7 +2758,7 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Remove embedding rows in a workspace/project scope whose triple does not match the configured provider/model/dim.
+    /// Remove stale body and abstract vectors in scope, including superseded pages.
     ///
     /// Used when re-embedding after a model migration (e.g. Gemini → OpenRouter).
     ///

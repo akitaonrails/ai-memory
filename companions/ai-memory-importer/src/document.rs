@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
-use quick_xml::name::ResolveResult;
+use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::NsReader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -1346,6 +1346,11 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
 
 fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
+    // SubRip also accepts uppercase emphasis tags. Match the whole tag
+    // so comparisons like `A < B > C` survive.
+    if !webvtt && matches!(value, "B" | "I" | "U") {
+        return true;
+    }
     // SubRip uses font tags for text styling and allows HTML-like attributes.
     // Match the complete tag name so literal text such as `<font-size>` stays.
     if !webvtt
@@ -1435,15 +1440,57 @@ fn read_zip_entry<R: Read + std::io::Seek>(
     })?))
 }
 
+fn is_markup_compatibility(reader: &NsReader<&[u8]>, name: QName<'_>) -> Result<bool> {
+    let (ResolveResult::Bound(namespace), _) = reader.resolver().resolve_element(name) else {
+        return Ok(false);
+    };
+    let uri = quick_xml::escape::unescape(namespace.as_ref())
+        .context("decode Office markup compatibility namespace")?;
+    Ok(uri == "http://schemas.openxmlformats.org/markup-compatibility/2006")
+}
+
 fn xml_text(xml: &str) -> Result<String> {
-    let mut reader = XmlReader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut output = String::new();
     let mut text_depth = 0_usize;
     let mut skipped_depth = 0_usize;
+    // A text box can appear twice, as a modern drawing and its legacy fallback.
+    // Keep the first branch with text in each (possibly nested) block. A
+    // picture or paragraph separators alone must not hide a readable fallback.
+    let mut alternatives = Vec::new();
+    let mut last_text_end = 0;
     loop {
-        match reader.read_event().context("parse Office XML")? {
+        let before = output.len();
+        let event = reader.read_event().context("parse Office XML")?;
+        match event {
             Event::Start(_) if skipped_depth > 0 => skipped_depth += 1,
+            Event::End(_) if skipped_depth > 0 => skipped_depth -= 1,
+            Event::Start(tag)
+                if tag.local_name().as_ref() == "AlternateContent"
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                alternatives.push(output.len());
+            }
+            Event::End(tag)
+                if tag.local_name().as_ref() == "AlternateContent"
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                alternatives.pop();
+            }
+            Event::Start(ref tag) | Event::Empty(ref tag)
+                if skipped_depth == 0
+                    && matches!(tag.local_name().as_ref(), "Choice" | "Fallback")
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                if let Some(&start) = alternatives.last() {
+                    if last_text_end <= start {
+                        output.truncate(start);
+                    } else if matches!(event, Event::Start(_)) {
+                        skipped_depth = 1;
+                    }
+                }
+            }
             // These tab lists define paragraph layout, not tab characters:
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tabs
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.tabstoplist
@@ -1457,7 +1504,6 @@ fn xml_text(xml: &str) -> Result<String> {
             {
                 skipped_depth = 1;
             }
-            Event::End(_) if skipped_depth > 0 => skipped_depth -= 1,
             Event::Start(tag) if tag.local_name().as_ref() == "t" => text_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "t" => {
                 text_depth = text_depth.saturating_sub(1);
@@ -1495,6 +1541,10 @@ fn xml_text(xml: &str) -> Result<String> {
             },
             Event::Eof => break,
             _ => {}
+        }
+        if !alternatives.is_empty() && output.len() > before && !output[before..].trim().is_empty()
+        {
+            last_text_end = output.len();
         }
     }
     Ok(normalize_text(&output))
@@ -1888,6 +1938,93 @@ mod tests {
             "{:?}",
             plan.body
         );
+    }
+
+    #[test]
+    fn docx_alternate_content_keeps_one_copy_per_text_box() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("boxes.docx");
+        let text_box = r#"<mc:AlternateContent>
+            <mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent>
+                <w:p><w:r><w:t>Order &amp; delivery</w:t></w:r></w:p>
+            </w:txbxContent></wps:txbx></w:drawing></mc:Choice>
+            <mc:Fallback><w:pict><v:textbox><w:txbxContent>
+                <w:p><w:r><w:t>Order &amp; delivery</w:t></w:r></w:p>
+            </w:txbxContent></v:textbox></w:pict></mc:Fallback>
+        </mc:AlternateContent>"#;
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                xmlns:v="urn:schemas-microsoft-com:vml">
+                <w:body><w:p><w:r>{text_box}{text_box}</w:r></w:p></w:body>
+            </w:document>"#
+        );
+        write_zip(&file, &[("word/document.xml", &xml)]);
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert_eq!(plan.body.matches("Order & delivery").count(), 2);
+    }
+
+    #[test]
+    fn office_alternate_content_prefers_the_first_branch_with_text() {
+        let xml = r#"<p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:m="http://schemas.openxmlformats.org/markup-compatibility/200&#54;">
+            <m:AlternateContent>
+                <m:Choice Requires="p"><p:pic/></m:Choice>
+                <m:Fallback><a:p><a:r><a:t>Caption</a:t></a:r></a:p></m:Fallback>
+            </m:AlternateContent>
+            <m:AlternateContent>
+                <m:Choice Requires="p"><a:p><a:r><a:t>Label</a:t></a:r></a:p></m:Choice>
+                <m:Choice Requires="a"><a:p><a:r><a:t>Other</a:t></a:r></a:p></m:Choice>
+                <m:Fallback><a:p><a:r><a:t>Old</a:t></a:r></a:p></m:Fallback>
+            </m:AlternateContent>
+            <a:p><a:r><a:t>Label</a:t></a:r></a:p>
+        </p:sp>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Caption\nLabel\nLabel");
+        let unrelated = xml.replace("markup-compatibility", "custom");
+        assert_eq!(
+            xml_text(&unrelated).unwrap(),
+            "Caption\nLabel\nOther\nOld\nLabel"
+        );
+    }
+
+    #[test]
+    fn office_empty_fallback_drops_picture_only_paragraph_separators() {
+        for fallback in ["<mc:Fallback></mc:Fallback>", "<mc:Fallback/>"] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+                    <w:p><w:r><w:t>Before</w:t></w:r></w:p>
+                    <mc:AlternateContent>
+                        <mc:Choice Requires="w"><w:p><w:r><w:drawing/></w:r></w:p></mc:Choice>
+                        {fallback}
+                    </mc:AlternateContent>
+                    <w:p><w:r><w:t>After</w:t></w:r></w:p>
+                </w:document>"#
+            );
+            assert_eq!(xml_text(&xml).unwrap(), "Before\nAfter", "{fallback}");
+        }
+    }
+
+    #[test]
+    fn office_alternate_content_selects_nested_branches_independently() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+            <mc:AlternateContent>
+                <mc:Choice Requires="w">
+                    <w:p><w:r><w:t>Outer</w:t></w:r></w:p>
+                    <mc:AlternateContent>
+                        <mc:Choice Requires="w">
+                            <w:p><w:del><w:r><w:delText>Gone</w:delText></w:r></w:del></w:p>
+                        </mc:Choice>
+                        <mc:Fallback><w:p><w:r><w:t>Inner</w:t></w:r></w:p></mc:Fallback>
+                    </mc:AlternateContent>
+                </mc:Choice>
+                <mc:Fallback><w:p><w:r><w:t>Old</w:t></w:r></w:p></mc:Fallback>
+            </mc:AlternateContent>
+        </w:document>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Outer\nInner");
     }
 
     #[test]
@@ -2681,6 +2818,19 @@ mod tests {
             extract_transcript(input, false).unwrap().trim(),
             "AT&amp;T &lt;b&gt;literal&lt;/b&gt; &#65;"
         );
+    }
+
+    #[test]
+    fn subrip_matches_emphasis_tags_case_insensitively() {
+        let cue = "<B>WARNING</b> <i>Recheck</I> <U>today</U>. <Button> <I-tag> 1 < 2";
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{cue}\n");
+        assert_eq!(
+            extract_transcript(input.as_bytes(), false).unwrap().trim(),
+            "WARNING Recheck today. <Button> <I-tag> 1 < 2"
+        );
+        let comparisons = "A < B > C. A < I > C. A < U > C.";
+        assert_eq!(clean_transcript_markup(comparisons, false), comparisons);
+        assert_eq!(clean_transcript_markup("<B>Text</B>", true), "<B>Text</B>");
     }
 
     #[test]

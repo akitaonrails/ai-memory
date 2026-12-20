@@ -599,8 +599,15 @@ does not resolve fails the command before anything is sent, and
 `AI_MEMORY_SERVER_URL` still picks the server for one command.
 
 The writer verifies both latest-page sets under the transaction. It refuses if
-the source has an open session or an unexpired active managed-run lease. A
-same-path collision produces a new version whose body is the target body, a
+the source has an open session or an unexpired active managed-run lease.
+Reserved scopes (`_global`, `_profile`, `_profile.<user id>`) are refused as
+either source or target with `422` (dry run and `--confirm`, by name or by
+project id), so a merge cannot expose a `restricted` project or promote project
+grants onto a read-open shared scope, move a private profile into an ordinary
+project reachable by workspace grants, or strand shared preferences or profile
+entries.
+
+A same-path collision produces a new version whose body is the target body, a
 `<!-- ai-memory:merged-from workspace/source -->` marker, and the source body.
 The target frontmatter wins; `expires_at`/`stale_after` survive only when both
 sides were expiring. Its trust class (#2164) is the less trusted of the two
@@ -643,6 +650,16 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Moves a project into a **different** workspace. Unlike `rename-project`
 (a same-workspace column update), this crosses the workspace boundary.
+
+The `_global` preferences scope and private profiles (`_profile.<user id>`)
+cannot be moved across workspaces: `POST /admin/move-project` refuses both
+(by name or `project_id`) with `422`, and
+`ai_memory_store::ops::move_project_workspace` refuses both with
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` checks every
+source project first and refuses with `422` before moving anything when the
+source workspace holds either. A workspace `_profile` remains movable with its
+workspace.
+
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:
 

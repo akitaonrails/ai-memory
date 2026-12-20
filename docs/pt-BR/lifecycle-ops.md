@@ -600,8 +600,15 @@ perfil que não resolve falha o comando antes de qualquer envio, e
 `AI_MEMORY_SERVER_URL` continua selecionando o servidor para um único comando.
 
 O escritor verifica ambos os conjuntos de páginas mais recentes sob a transação. Ele recusa se
-a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Uma
-colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
+a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Escopos reservados (`_global`, `_profile`, `_profile.<user id>`) são recusados
+como origem ou destino com `422` (simulação e `--confirm`, por nome ou por id
+do projeto), para que uma mesclagem não exponha um projeto `restricted` nem
+promova concessões de projeto para um escopo compartilhado aberto à leitura,
+não mova um perfil privado para um projeto comum alcançável por concessões de
+espaço de trabalho e não deixe preferências ou entradas de perfil
+compartilhadas órfãs.
+
+Uma colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
 marcador `<!-- ai-memory:merged-from workspace/source -->` e o corpo de origem.
 O frontmatter de destino prevalece; `expires_at`/`stale_after` sobrevivem apenas quando ambos
 os lados estavam expirando. Sua classe de confiança (#2164) é a menos confiável dos dois lados,
@@ -645,6 +652,16 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Move um projeto para um espaço de trabalho **diferente**. Diferente de `rename-project`
 (uma atualização de coluna no mesmo espaço de trabalho), este cruza o limite do espaço de trabalho.
+
+O escopo de preferências `_global` e perfis privados (`_profile.<user id>`)
+não podem ser movidos entre espaços de trabalho: `POST /admin/move-project`
+recusa ambos (por nome ou `project_id`) com `422`, e
+`ai_memory_store::ops::move_project_workspace` recusa ambos com
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` verifica todos
+os projetos de origem antes e recusa com `422`, sem mover nada, quando o espaço
+de trabalho de origem contém algum deles. Um `_profile` de espaço de trabalho
+continua podendo ser movido com seu espaço de trabalho.
+
 O destino decide qual das duas estratégias é executada, relatada como
 `moved_via` na resposta:
 

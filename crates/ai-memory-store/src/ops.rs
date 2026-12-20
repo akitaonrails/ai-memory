@@ -10756,6 +10756,10 @@ pub struct MergeProjectSummary {
 /// UPDATE violate `UNIQUE (workspace_id, name)` and the whole transaction
 /// rolls back — the caller must detect that merge case and route it through
 /// copy+purge instead.
+///
+/// The `_global` preferences scope and private profiles (`_profile.<user id>`)
+/// are refused with [`StoreError::InvalidProjectName`]; a workspace `_profile`
+/// remains movable (#3036).
 pub fn move_project_workspace(
     conn: &mut Connection,
     project_id: &ProjectId,
@@ -10767,6 +10771,30 @@ pub fn move_project_workspace(
     let pid = project_id.as_bytes();
     let from = from_workspace.as_bytes();
     let to = to_workspace.as_bytes();
+
+    let name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM projects WHERE id = ?1 AND workspace_id = ?2",
+            params![&pid[..], &from[..]],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let name = name.ok_or_else(|| {
+        StoreError::NotFound(format!(
+            "project {project_id} not found in source workspace {from_workspace}"
+        ))
+    })?;
+    if name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        return Err(StoreError::InvalidProjectName(format!(
+            "the {name} preferences scope stays in the default workspace and cannot be moved"
+        )));
+    }
+    if name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+        return Err(StoreError::InvalidProjectName(
+            "a private cross-project profile stays in the default workspace and cannot be moved"
+                .into(),
+        ));
+    }
 
     // Re-stamp child tables first (they carry the denormalized workspace_id),
     // then the project row last. Order is irrelevant inside the transaction,
@@ -10936,6 +10964,9 @@ pub fn move_project_workspace(
 /// Edges keep their rows, but a target named by path or project name can now
 /// reach a different page, so those are re-resolved as a clean reindex would
 /// resolve them (#2727).
+///
+/// Reserved scopes (`_global`, `_profile`, and `_profile.<user id>`) are
+/// refused as either source or target (#3034).
 pub fn merge_project(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
@@ -10955,14 +10986,21 @@ pub fn merge_project(
     let src = source_project.as_bytes();
     let dst = target_project.as_bytes();
     for (id, label) in [(src, "source"), (dst, "target")] {
-        let present: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND workspace_id = ?2)",
-            params![id, ws],
-            |row| row.get(0),
-        )?;
-        if !present {
-            return Err(StoreError::NotFound(format!(
+        let name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM projects WHERE id = ?1 AND workspace_id = ?2",
+                params![id, ws],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let name = name.ok_or_else(|| {
+            StoreError::NotFound(format!(
                 "{label} project does not exist in workspace {workspace_id}"
+            ))
+        })?;
+        if ai_memory_core::profile::is_reserved_scope_project(&name) {
+            return Err(StoreError::InvalidProjectName(format!(
+                "reserved scope '{name}' cannot be used as the {label} of a project merge"
             )));
         }
     }
@@ -12079,8 +12117,8 @@ fn reresolve_links_after_session_page_move_in_tx(
     Ok(())
 }
 
-/// Remove embedding rows in a workspace/project scope whose `(provider, model, dim)`
-/// does not match the configured triple, plus rows tied to superseded pages.
+/// Remove body and abstract vectors for superseded pages or a different
+/// provider, model, or dimension. Return the total rows removed in scope.
 pub fn delete_stale_page_embeddings(
     conn: &mut Connection,
     workspace_id: &WorkspaceId,
@@ -12090,53 +12128,39 @@ pub fn delete_stale_page_embeddings(
     dim: u32,
 ) -> StoreResult<u64> {
     let tx = conn.transaction()?;
-    let (n, orphans) = if let Some(project_id) = project_id {
-        let n = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1\
-             ) \
-               AND NOT (provider = ?3 AND model = ?4 AND dim = CAST(?5 AS INTEGER))",
-            params![
-                workspace_id.as_bytes(),
-                project_id.as_bytes(),
-                provider,
-                model,
-                dim
-            ],
-        )?;
-        let orphans = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 0\
-             )",
-            params![workspace_id.as_bytes(), project_id.as_bytes()],
-        )?;
-        (n, orphans)
+    let scope = if project_id.is_some() {
+        "workspace_id = ? AND project_id = ?"
     } else {
-        let n = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND is_latest = 1\
-             ) \
-               AND NOT (provider = ?2 AND model = ?3 AND dim = CAST(?4 AS INTEGER))",
-            params![workspace_id.as_bytes(), provider, model, dim],
-        )?;
-        let orphans = tx.execute(
-            "DELETE FROM page_embeddings \
-             WHERE page_id IN (\
-                SELECT id FROM pages \
-                WHERE workspace_id = ?1 AND is_latest = 0\
-             )",
-            params![workspace_id.as_bytes()],
-        )?;
-        (n, orphans)
+        "workspace_id = ?"
     };
+    let mut removed = 0usize;
+    for table in ["page_embeddings", "page_abstract_embeddings"] {
+        let stale = format!(
+            "DELETE FROM {table} \
+             WHERE page_id IN (SELECT id FROM pages WHERE {scope} AND is_latest = 1) \
+               AND NOT (provider = ? AND model = ? AND dim = CAST(? AS INTEGER))"
+        );
+        let superseded = format!(
+            "DELETE FROM {table} \
+             WHERE page_id IN (SELECT id FROM pages WHERE {scope} AND is_latest = 0)"
+        );
+        let ws = workspace_id.as_bytes();
+        let (mismatched, orphans) = if let Some(project) = project_id {
+            let project = project.as_bytes();
+            (
+                tx.execute(&stale, params![ws, project, provider, model, dim])?,
+                tx.execute(&superseded, params![ws, project])?,
+            )
+        } else {
+            (
+                tx.execute(&stale, params![ws, provider, model, dim])?,
+                tx.execute(&superseded, params![ws])?,
+            )
+        };
+        removed = removed.saturating_add(mismatched).saturating_add(orphans);
+    }
     tx.commit()?;
-    Ok(u64::try_from(n.saturating_add(orphans)).unwrap_or(0))
+    Ok(u64::try_from(removed).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -19704,6 +19728,29 @@ pub(crate) mod tests {
             1536,
         )
         .unwrap();
+        // Mirror both current and superseded versions in the abstract stream.
+        conn.execute(
+            "INSERT INTO page_abstract_embeddings (page_id, vector, provider, model, dim, created_at) \
+             SELECT page_id, vector, provider, model, dim, created_at FROM page_embeddings",
+            [],
+        )
+        .unwrap();
+        let outside = get_or_create_workspace(&mut conn, "outside").unwrap();
+        let sibling = get_or_create_project(&mut conn, &outside, "other", None).unwrap();
+        let foreign = upsert_page(
+            &mut conn,
+            &page(outside, sibling, "d.md", "body d"),
+            crate::relink::NO_RELINK,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO page_abstract_embeddings (page_id, vector, provider, model, dim, created_at) \
+             VALUES (?1, X'00000000', 'old', 'old', 1, 0)",
+            params![foreign.as_bytes()],
+        )
+        .unwrap();
+        let abstract_count =
+            |conn: &Connection| count(conn, "SELECT COUNT(*) FROM page_abstract_embeddings");
         let n = super::delete_stale_page_embeddings(
             &mut conn,
             &ws,
@@ -19713,7 +19760,8 @@ pub(crate) mod tests {
             1536,
         )
         .unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(abstract_count(&conn), 3);
+        assert_eq!(n, 4);
         let remaining: i64 = conn
             .query_row("SELECT COUNT(*) FROM page_embeddings", [], |r| r.get(0))
             .unwrap();
@@ -19736,6 +19784,28 @@ pub(crate) mod tests {
         assert_eq!(
             other_rows, 1,
             "explicit project purge must not touch siblings"
+        );
+
+        let n = super::delete_stale_page_embeddings(
+            &mut conn,
+            &ws,
+            None,
+            "openai",
+            "openai/text-embedding-3-small",
+            1536,
+        )
+        .unwrap();
+        assert_eq!(n, 2, "both stale vectors in the sibling project");
+        assert_eq!(abstract_count(&conn), 2);
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM page_abstract_embeddings WHERE page_id IN (?1, ?2)",
+                params![p2.as_bytes(), foreign.as_bytes()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            2,
+            "keep the current vector and the other workspace's vector"
         );
     }
 
@@ -20148,6 +20218,69 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(src_pages, 1, "rollback must preserve source pages");
+    }
+
+    #[test]
+    fn move_project_workspace_refuses_global_and_private_profiles() {
+        let (_tmp, mut conn, src_ws, _proj) = fresh_db();
+        let dst_ws = get_or_create_workspace(&mut conn, "elsewhere").unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let global = get_or_create_project(
+            &mut conn,
+            &src_ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        let (other_global, _) = get_or_create_project_as(
+            &mut conn,
+            &other_ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+            None,
+            crate::AccessMode::Restricted,
+        )
+        .unwrap();
+        let private_profile = get_or_create_project(
+            &mut conn,
+            &src_ws,
+            "_profile.00000000000000000000000000000001",
+            None,
+        )
+        .unwrap();
+        let ws_profile = get_or_create_project(
+            &mut conn,
+            &src_ws,
+            ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+            None,
+        )
+        .unwrap();
+
+        for (project, from, to) in [
+            (global, src_ws, dst_ws),
+            (other_global, other_ws, dst_ws),
+            (private_profile, src_ws, dst_ws),
+        ] {
+            let err = move_project_workspace(&mut conn, &project, &from, &to)
+                .expect_err("reserved scope move must be refused");
+            assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+        }
+
+        let ws_of = |conn: &Connection, id: &ProjectId| -> Vec<u8> {
+            conn.query_row(
+                "SELECT workspace_id FROM projects WHERE id = ?1",
+                params![id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ws_of(&conn, &global), src_ws.as_bytes().as_slice());
+        assert_eq!(ws_of(&conn, &other_global), other_ws.as_bytes().as_slice());
+        assert_eq!(ws_of(&conn, &private_profile), src_ws.as_bytes().as_slice());
+
+        // Control: a workspace `_profile` remains movable with its workspace.
+        move_project_workspace(&mut conn, &ws_profile, &src_ws, &dst_ws).unwrap();
+        assert_eq!(ws_of(&conn, &ws_profile), dst_ws.as_bytes().as_slice());
     }
 
     /// A true move re-resolves project-only cross-project edges so the live
@@ -20705,6 +20838,101 @@ pub(crate) mod tests {
             1,
             "a foreign target must move nothing"
         );
+    }
+
+    #[test]
+    fn merge_project_refuses_reserved_scopes() {
+        let (_tmp, mut conn, ws, source) = fresh_db();
+        let target = get_or_create_project(&mut conn, &ws, "target", None).unwrap();
+        let (restricted, _) = get_or_create_project_as(
+            &mut conn,
+            &ws,
+            "secret-team",
+            None,
+            None,
+            crate::AccessMode::Restricted,
+        )
+        .unwrap();
+        let global =
+            get_or_create_project(&mut conn, &ws, ai_memory_core::GLOBAL_SCOPE_PROJECT, None)
+                .unwrap();
+        let ws_profile = get_or_create_project(
+            &mut conn,
+            &ws,
+            ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+            None,
+        )
+        .unwrap();
+        let user_profile = get_or_create_project(
+            &mut conn,
+            &ws,
+            "_profile.00000000000000000000000000000001",
+            None,
+        )
+        .unwrap();
+
+        let reserved = [global, ws_profile, user_profile];
+        for scope in reserved {
+            for ordinary in [source, restricted] {
+                for commit in [false, true] {
+                    for (from, into) in [(scope, ordinary), (ordinary, scope)] {
+                        let err = merge_project(
+                            &mut conn,
+                            ws,
+                            from,
+                            into,
+                            &[],
+                            commit,
+                            crate::relink::NO_RELINK,
+                        )
+                        .expect_err("merging a reserved scope must be refused");
+                        assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+                    }
+                }
+            }
+        }
+        let err = merge_project(
+            &mut conn,
+            ws,
+            global,
+            ws_profile,
+            &[],
+            true,
+            crate::relink::NO_RELINK,
+        )
+        .expect_err("merging two reserved scopes must be refused");
+        assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
+
+        for id in [source, target, restricted, global, ws_profile, user_profile] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM projects WHERE id = ?1",
+                    params![id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "refused merge must keep every project row");
+        }
+        let global_mode: String = conn
+            .query_row(
+                "SELECT access_mode FROM projects WHERE id = ?1",
+                params![global.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(global_mode, "open");
+
+        // Control: ordinary projects in the same workspace still merge.
+        merge_project(
+            &mut conn,
+            ws,
+            source,
+            target,
+            &[],
+            true,
+            crate::relink::NO_RELINK,
+        )
+        .unwrap();
     }
 
     #[test]

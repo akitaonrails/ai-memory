@@ -871,6 +871,11 @@ stays `to_page_id = NULL` and is repointed by
 `refresh_incoming_links_for_path` when that page later lands, both within
 one project and across projects.
 
+A link written inside code is not an edge. The extractor and the
+`export-okf` wikilink rewriter take code ranges (fenced and indented code
+blocks, inline code spans) from the same CommonMark parser the web renderer
+uses, so they skip exactly what a reader sees as code.
+
 Because `to_page_id` is a global id and `ReaderPool::page_links` joins by
 id without a project filter, a resolved cross-project link surfaces as a
 backlink on its target with no extra work; `RelatedPage` carries the source's

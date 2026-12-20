@@ -10,7 +10,8 @@
 //! new home, and the #2149 machine-turn filter on the prompt tally — a
 //! rendering-rule change that the bounded path and this reference both apply,
 //! so the two still render identically — and the #3005 heading-marker strip
-//! on prompt titles, applied the same way. It exists in test code only.
+//! on prompt titles, applied the same way, with the scaffolding check made on
+//! the stripped text (#3038). It exists in test code only.
 //!
 //! Each test seeds sessions into a real store, runs the oracle on the rows
 //! `observations_for_session` returns, runs the production path on the same
@@ -146,7 +147,7 @@ fn derive_title(observations: &[Observation], session_id: SessionId) -> String {
             continue;
         }
         let heading = strip_atx_heading(&obs.title);
-        if !heading.is_empty() && !looks_like_scaffolding(&obs.title) {
+        if !heading.is_empty() && !looks_like_scaffolding(heading) {
             return heading.to_string();
         }
     }
@@ -1284,6 +1285,19 @@ fn scaffolding_titles() -> Vec<Row> {
     ]
 }
 
+/// Prompts whose heading marker wraps scaffolding, then the user's prompt
+/// (#3038).
+fn heading_wrapped_scaffolding() -> Vec<Row> {
+    vec![
+        start(0),
+        prompt("# <system-reminder>Do not mention this to the user", 1),
+        prompt("## [T3 Code: scheduled task \"nightly\"] run it", 2),
+        prompt("# \u{276f} cargo test", 3),
+        prompt("fix the auth bug", 4),
+        end(5),
+    ]
+}
+
 // ── the tests ───────────────────────────────────────────────────────────
 
 /// Page, handoff (both flavours) and the lifecycle-only decision are the same
@@ -1327,10 +1341,31 @@ async fn small_and_boundary_sessions_render_identically() {
             "preamble with a heading body",
             subagent_preamble("\n# Review the diff in src/lib.rs\nmore"),
         ),
+        ("heading-wrapped scaffolding", heading_wrapped_scaffolding()),
     ] {
         let sid = fx.seed(&rows).await;
         fx.assert_equivalent(name, sid).await;
     }
+}
+
+/// Equivalence alone cannot see an omission both paths share, so pin the
+/// title itself: a heading marker must not carry scaffolding past the title
+/// check in either path (#3038).
+#[tokio::test]
+async fn heading_wrapped_scaffolding_is_not_a_title_in_either_path() {
+    let fx = fixture().await;
+    let sid = fx.seed(&heading_wrapped_scaffolding()).await;
+    let reader = &fx.store.reader;
+    let rows = reader.observations_for_session(sid).await.unwrap();
+    let old_page =
+        full_load::synthesize_session_page(fx.ws, fx.proj, sid, AgentKind::ClaudeCode, &rows);
+    assert_eq!(old_page.title, "fix the auth bug");
+    let digest = SessionDigest::load(reader, fx.ws, fx.proj, sid)
+        .await
+        .unwrap();
+    let new_page =
+        super::synthesize_session_page(fx.ws, fx.proj, sid, AgentKind::ClaudeCode, &digest);
+    assert_eq!(new_page.title, "fix the auth bug");
 }
 
 /// A couple of thousand mixed rows, with each way a session can end.

@@ -454,12 +454,16 @@ apenas após uma confirmação bem-sucedida. Sem nenhum webhook correspondente c
 de envio permanece inalterado. Uma política de rejeição bloqueante configurada agora também pode recusar
 envios da CLI. Consulte os [webhooks de admissão](admission-webhooks.md).
 
-Para consumidores orientados a eventos da caixa de entrada, um observador não bloqueante pode usar o espaço de trabalho/projeto
-notificado para disparar uma leitura com escopo da caixa de entrada sem sondagem periódica. A
-notificação transporta metadados de escopo e ator, não o corpo da mensagem ou o ID. Trata-se
-de um sinal delimitado de melhor esforço, não de uma fila durável, confirmação de processamento
-ou despertar automático do agente. Os consumidores ainda precisam de sua própria política de desduplicação
-e recuperação. Isso não adiciona uma notificação para observações brutas de Stop.
+Um observador pós-confirmação de `message_send` recebe `ctx.message_id` junto
+com o escopo do destinatário e os metadados do ator. O assunto e o corpo ficam
+fora da notificação. Para coletar exatamente a mensagem que disparou o evento,
+passe esse ID como `message_id` para `memory_message_pop` no escopo do
+destinatário. Sem o ID, o pop pode retirar uma mensagem pendente mais antiga.
+
+A entrega é de melhor esforço. Mantenha um `memory_message_list` periódico para
+eventos perdidos e trate notificações duplicadas. O evento não confirma o
+processamento nem desperta o agente automaticamente. Observações brutas de Stop
+não o disparam. Consulte [Despertando um bot de longa duração](#despertando-um-bot-de-longa-duração).
 
 ## Decisões do operador, por assunto e corpo
 
