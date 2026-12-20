@@ -3,6 +3,7 @@
 //! no extra binary; a new file must be declared below.
 
 mod escaped_json_secret;
+mod heading_scaffolding_title;
 mod idle_end;
 mod powershell_codex_tool_cwd;
 mod powershell_home;

@@ -146,7 +146,10 @@ fn derive_title(observations: &[Observation], session_id: SessionId) -> String {
             continue;
         }
         let heading = strip_atx_heading(&obs.title);
-        if !heading.is_empty() && !looks_like_scaffolding(&obs.title) {
+        if !heading.is_empty()
+            && !looks_like_scaffolding(&obs.title)
+            && !looks_like_scaffolding(heading)
+        {
             return heading.to_string();
         }
     }

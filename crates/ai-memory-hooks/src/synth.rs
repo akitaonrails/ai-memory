@@ -702,6 +702,7 @@ impl PromptTitleScan {
         let heading = strip_atx_heading(title);
         if !heading.is_empty()
             && !looks_like_scaffolding(title)
+            && !looks_like_scaffolding(heading)
             && !delegated_body.is_some_and(looks_like_scaffolding)
         {
             self.found = Some(heading.to_string());

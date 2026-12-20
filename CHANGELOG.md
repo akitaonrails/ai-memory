@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped a prompt whose `#` heading wraps harness scaffolding (for example
+  `# <system-reminder>…`) from becoming the session page title; the scaffolding
+  check now also runs on the heading content, so the title falls through to the
+  next usable prompt (#3038).
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
