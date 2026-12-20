@@ -594,6 +594,26 @@ async fn environment_addressed_mail_is_routed_but_never_authorizes_over_http() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
 
+    // An explicit blank is refused too, not queued as shared mail (#3045).
+    for blank in ["", "   "] {
+        let (status, error) = f
+            .post(alice, "/messages/send", addressed("open-b", blank))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {error}");
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+    // Control: `null` is shared delivery, claimable without a label.
+    let mut shared = send_body("open-a", "open-b");
+    shared["to_environment"] = Value::Null;
+    let (status, sent) = f.post(alice, "/messages/send", shared).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert!(
+        sent.get("to_environment").is_none_or(Value::is_null),
+        "{sent}"
+    );
+    let (_, popped) = f.post(alice, "/messages/pop", scope("open-b")).await;
+    assert_eq!(popped["message"]["id"], sent["message_id"], "{popped}");
+
     let (status, sent) = f
         .post(alice, "/messages/send", addressed("open-b", "laptop"))
         .await;

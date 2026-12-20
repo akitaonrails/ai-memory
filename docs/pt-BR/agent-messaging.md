@@ -142,7 +142,8 @@ enderece-o a um rótulo de ambiente:
   `--to-environment`, `/messages/send` `to_environment`). Um rótulo tem de 1 a
   64 caracteres: letras minúsculas, dígitos, `.`, `_` e `-`, começando por
   letra ou dígito (`laptop`, `ci-runner-2`, `build.eu`). Qualquer outra coisa é
-  recusada e nada entra na fila.
+  recusada e nada entra na fila, inclusive um rótulo vazio ou só com espaços.
+  Omita o campo (ou envie `null`) para correio compartilhado.
 - O cliente receptor declara o seu rótulo com `environment` em
   `memory_message_pop`, e em `memory_message_list` com `claimable_only: true`
   (`/messages/pop` e `GET /messages` aceitam o mesmo campo). Só uma

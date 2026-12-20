@@ -266,6 +266,16 @@ fn declared_environment(
         .transpose()
 }
 
+/// The `to_environment` a sender addresses (#3008). An explicit blank is
+/// refused, not read as shared delivery the way a receiver's blank
+/// declaration is (#3045); omitted or `null` is shared.
+fn addressed_environment(
+    raw: Option<&str>,
+) -> Result<Option<ai_memory_core::EnvironmentLabel>, Reply> {
+    raw.map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(|e| bad_request(&e)))
+        .transpose()
+}
+
 /// The harness and session a message route claims as: the declared session's
 /// harness, else a declared `agent`, else the actor's, else `other`, the order
 /// `memory_message_pop` uses; the session must be visible to the caller in
@@ -441,7 +451,7 @@ pub(crate) async fn send(
         ));
     }
 
-    let to_environment = declared_environment(req.to_environment.as_deref())?;
+    let to_environment = addressed_environment(req.to_environment.as_deref())?;
     let actor = actor.map(|Extension(actor)| actor);
     let to_session = visible_session(
         &state,
