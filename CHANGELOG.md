@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `abstracts_embedded` to the `ai-memory embed` / `POST /admin/embed`
+  report: the number of frontmatter `abstract:` vectors written. `embedded`
+  counts body vectors only, so a live run that repaired just a missing
+  abstract vector used to report zero work. (#3042)
 - Added environment-addressed inbox mail. `memory_message_send` takes an
   optional `to_environment` label (`[a-z0-9][a-z0-9._-]{0,63}`, for example
   `laptop`), and only a `memory_message_pop` or `claimable_only` listing that
