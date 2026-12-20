@@ -692,6 +692,7 @@ diag-parsing-latest-release-json = parsing latest release JSON
 diag-latest-release-json-missing-tag-name = latest release JSON missing tag_name
 diag-fetching-latest-tag = fetching latest tag
 diag-latest-tag-endpoint-returned-empty-body = latest tag endpoint returned empty body
+diag-release-base-url-is-on-github-but-not-a-releases-page = release_base_url { $base } is on github.com but is not a repository's releases page; use https://github.com/<owner>/<repo>/releases
 diag-checksum-line-missing-hash = checksum line missing hash
 diag-checksum-line-has-invalid-sha256-hash = checksum line has invalid sha256 hash: { $hash }
 diag-checksum-sidecar-names-expected = checksum sidecar names { $name }, expected { $expected_filename }
