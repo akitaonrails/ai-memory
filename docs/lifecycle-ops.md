@@ -1691,6 +1691,42 @@ running is rebuildable from that moment on, with no restart required. The startu
 backfill still runs on every boot and repairs manifests for scopes already in
 SQLite, including scopes created by older releases.
 
+### Link index repair at startup
+
+The link index stores the links each page's Markdown yields, and a write
+whose content matches the latest version is not re-indexed. So when the link
+scanner changes what it records, pages nobody edits would keep the rows the
+old scanner wrote. Before #3041 the scanner read wikilinks inside indented code
+blocks, fences inside blockquotes and inline code spans that cross a line break
+as links, and those rows showed up as extra backlinks and graph edges.
+
+`serve` repairs this once per scanner version, in the background, right after
+startup. It walks the latest version of every page in every workspace and
+project, `_global` and profile scopes included, re-derives the page's links
+from the body and frontmatter stored in SQLite, and replaces that page's link
+rows only when they differ. Each batch of pages is one writer transaction, so
+live writes interleave with it. Page rows, versions, supersession chains,
+files and wiki git history are not touched. The log records the outcome:
+`link index repair completed` with the pages scanned and changed and the rows
+removed and added.
+
+The scanner version is recorded in the `backfill_watermarks` table
+(`link_index_scanner_version`) only after a pass reaches the last page with no
+page failing. A pass cut short by a shutdown or a crash records nothing, and
+neither does one that skipped a page it could not read (logged as a warning
+naming the page). The next start then scans again from the beginning; pages
+already repaired cost a read and no write. A store with no pages records the
+version without work, and once it is recorded later starts skip the scan.
+Measured on a synthetic store: 5,000 pages took 0.3 s with every page changed
+and 0.06 s with none, 50,000 pages took 3 s and 0.6 s, and a write queued
+behind a batch waited at most 12 ms.
+
+To repair one page by hand, reindex it: save its file (the watcher picks it
+up) or let the reconcile pass read it. A reindex whose file matches the latest
+version writes no new version but still refreshes that page's link rows.
+`ai-memory reindex` rebuilds every link row, since it only runs into a clean
+database.
+
 ### Map-reduce consolidation (opt-in)
 
 `[consolidation] chunk_input_tokens` (env
