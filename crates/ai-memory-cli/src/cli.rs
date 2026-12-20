@@ -3373,6 +3373,8 @@ pub enum LlmProviderChoice {
     Gemini,
     /// Google Gemini through Vertex AI (Google Cloud billing, `gcloud` credentials).
     Vertex,
+    /// Amazon Bedrock Converse API (`AWS_BEARER_TOKEN_BEDROCK` + `AWS_REGION`).
+    Bedrock,
     /// OpenAI-compatible local (Ollama, vLLM, LM Studio).
     OpenaiCompat,
     /// OpenAI ChatGPT/Codex OAuth backend.

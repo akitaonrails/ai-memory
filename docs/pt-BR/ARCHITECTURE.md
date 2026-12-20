@@ -1741,9 +1741,10 @@ ou adicionar um sinal de ranking.
 **Variáveis de ambiente do provedor de LLM** (opcional):
 ```
 AI_MEMORY_LLM_PROVIDER     anthropic | anthropic-oauth | openai | openai-oauth | codex | copilot |
-                           cursor | gemini | openai-compat | opencode | vertex
+                           cursor | gemini | openai-compat | opencode | vertex | bedrock
 AI_MEMORY_LLM_MODEL        optional when the provider has a default; e.g. claude-haiku-4-5, gpt-5.4-mini
-ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / LLM_API_KEY
+ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / LLM_API_KEY / AWS_BEARER_TOKEN_BEDROCK
+AWS_REGION / AWS_DEFAULT_REGION  bedrock only: the bedrock-runtime region
 AI_MEMORY_LLM_API_KEY_FILE openai-compat only: read the key from this file instead of
                            LLM_API_KEY (`llm_api_key_file`); re-read once after a 401,
                            so a rotated token reaches a running server
@@ -1853,7 +1854,7 @@ api_key_env = "GEMINI_API_KEY"
 ```
 
 `api_key_env` é obrigatório para qualquer provedor que necessite de chave de API
-(`anthropic`, `openai`, `gemini`, `opencode`; opcional para `openai-compat`,
+(`anthropic`, `openai`, `gemini`, `opencode`, `bedrock`; opcional para `openai-compat`,
 que pode rodar sem chave). Ele nunca é herdado da variável de ambiente fixa própria
 do primário, de modo que uma contingência não pode parecer configurada enquanto
 na verdade não resolve nenhuma credencial. É opcional apenas para um provedor com fonte

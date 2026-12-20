@@ -172,7 +172,8 @@ log_level = "info"
 # independently. Top-level keys have `AI_MEMORY_` environment equivalents.
 #   llm_provider = "anthropic"   # or openai | gemini | openai-compat |
 #                                # openai-oauth | anthropic-oauth | codex |
-#                                # copilot | opencode | cursor | vertex
+#                                # copilot | opencode | cursor | vertex |
+#                                # bedrock
 #   llm_model    = "..."         # provider-specific model override
 #   llm_base_url = "..."         # endpoint override; required for openai-compat
 

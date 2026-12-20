@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added the `bedrock` LLM provider: Amazon Bedrock's Converse API, so usage is
+  billed to an AWS account and AWS credits pay for it. It authenticates with a
+  Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`, sent as a bearer token, so no
+  AWS SDK or SigV4 signing is involved and no dependency was added.
+  `AWS_REGION` (else `AWS_DEFAULT_REGION`) picks the `bedrock-runtime` host,
+  and `llm_base_url` overrides it for a FIPS or VPC endpoint. The default
+  model is GPT-6 Luna through its global inference profile
+  (`global.openai.gpt-6-luna`); any Converse model or inference profile works
+  as `AI_MEMORY_LLM_MODEL`. The sanitizer now
+  also redacts `AWS_BEARER_TOKEN_BEDROCK=` assignments, which the generic
+  `*_TOKEN` rule missed because the name ends in `_BEDROCK`. (#3066)
 - Added `abstracts_embedded` to the `ai-memory embed` / `POST /admin/embed`
   report: the number of frontmatter `abstract:` vectors written. `embedded`
   counts body vectors only, so a live run that repaired just a missing

@@ -58,6 +58,7 @@ Recommended defaults:
 | `copilot` | `gpt-5.5` | GitHub Copilot Chat backend via `ai-memory auth login copilot` or `COPILOT_GITHUB_TOKEN`; requires a Copilot subscription. |
 | `gemini` | `gemini-3.5-flash` | Google-hosted option with a generous free tier. |
 | `vertex` | `gemini-3.5-flash` | The same Gemini models through Vertex AI, billed to a Google Cloud project (Cloud credits apply). Uses `gcloud` Application Default Credentials; no API key. |
+| `bedrock` | `global.openai.gpt-6-luna` | Any Bedrock chat model through the Converse API, billed to an AWS account (AWS credits apply). Uses a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK` and `AWS_REGION`; no AWS SDK. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go or Zen via `OPENCODE_API_KEY`. Go is the default endpoint; `AI_MEMORY_LLM_BASE_URL` selects Zen. Set `AI_MEMORY_LLM_MODEL` to an id the chosen endpoint serves. |
 | `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Infer, Nodecode, Atlara, Ollama, vLLM, LM Studio, and other compatible endpoints. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | no default (recommended: `anthropic/claude-haiku-4.5`) | Hosted access to a large model catalogue through one key. See [OpenRouter](#openrouter) below and the empirical comparison in [`llm-provider-comparison.md`](llm-provider-comparison.md). |
@@ -136,6 +137,55 @@ gcloud auth application-default login
 export GOOGLE_CLOUD_PROJECT=my-project
 export AI_MEMORY_LLM_PROVIDER=vertex
 ai-memory llm-test --provider vertex --model gemini-3.5-flash --prompt "Reply with OK"
+```
+
+`bedrock` calls Amazon Bedrock's
+[Converse API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+on `bedrock-runtime`, the one request shape that works for every chat model
+Bedrock serves. Usage is billed to the AWS account the key belongs to, so AWS
+credits pay for it. It authenticates with a
+[Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html)
+in `AWS_BEARER_TOKEN_BEDROCK`, the variable the AWS SDKs read, sent as
+`Authorization: Bearer`. Access keys, profiles and SigV4 signing are not
+supported. A short-term key lasts at most 12 hours and works only in the
+region it was created in. A long-term key lasts until the expiry you set.
+API keys are available only in
+[some regions](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-supported.html).
+
+- `AWS_REGION`, else `AWS_DEFAULT_REGION`, picks the host,
+  `https://bedrock-runtime.<region>.amazonaws.com`. There is no default
+  region: the build fails with a message naming `AWS_REGION`.
+- `AI_MEMORY_LLM_BASE_URL` (`llm_base_url`) replaces that host, for a FIPS
+  endpoint (`https://bedrock-runtime-fips.us-east-1.amazonaws.com`) or a VPC
+  interface endpoint.
+- `AI_MEMORY_LLM_MODEL` defaults to `global.openai.gpt-6-luna`, GPT-6 Luna
+  through its global cross-region inference profile: OpenAI's low-cost model
+  for high-volume work ($0.10 / $0.50 per million input / output tokens on
+  global inference), callable from every commercial region. GovCloud has no
+  global profile, so set a `us-gov.` model there. Any model id
+  (`amazon.nova-lite-v1:0`), inference profile
+  (`global.anthropic.claude-haiku-5-5`, `us.…`, `eu.…`) or inference-profile ARN
+  that serves Converse works instead. The
+  [model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html)
+  lists each model's ids and APIs. The IAM identity behind the key needs
+  `bedrock:InvokeModel` on the profile, and, for the OpenAI models, on the
+  account's default project (`arn:aws:bedrock:<region>:<account>:project/default`).
+
+Structured output uses a single `result` tool. Claude and Nova get
+`toolChoice` forced onto it. Converse rejects a forced choice from every other
+model, so those models keep `auto` and may answer with the JSON as text, which
+is parsed the same way. Claude models that reject a non-default `temperature`
+or a forced tool on the Anthropic API get the same treatment here.
+`AI_MEMORY_LLM_REASONING_EFFORT` is not sent, and embeddings are unchanged:
+`bedrock` covers the chat provider only. In `[[llm_fallbacks]]`, `bedrock`
+takes its key from `api_key_env` like `anthropic`, and its host from
+`base_url`, else the region.
+
+```bash
+export AWS_BEARER_TOKEN_BEDROCK=...        # Bedrock console > API keys
+export AWS_REGION=us-east-1
+export AI_MEMORY_LLM_PROVIDER=bedrock
+ai-memory llm-test --provider bedrock --model global.openai.gpt-6-luna --prompt "Reply with OK"
 ```
 
 Both `gemini` and `vertex` honour `AI_MEMORY_LLM_REASONING_EFFORT`

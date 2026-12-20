@@ -3,6 +3,7 @@
 //! no extra binary; a new file must be declared below.
 
 mod anthropic_provider;
+mod bedrock_provider;
 mod copilot_embedder;
 mod copilot_provider;
 mod cursor_provider;

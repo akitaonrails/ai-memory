@@ -33,7 +33,10 @@ pub async fn run(config: &Config, args: LlmTestArgs) -> Result<()> {
             .model
             .context(i18n.text("cli-llm-test-model-is-required-unless-server-is-passed"))?,
         auth: config.provider_auth(provider, api_key_override),
-        base_url: args.base_url.or_else(|| config.llm_test_base_url(provider)),
+        base_url: match args.base_url {
+            Some(url) => Some(url),
+            None => config.llm_test_base_url(provider)?,
+        },
         compat_strict: config.llm_compat_strict,
         compat_disable_thinking: config.llm_compat_disable_thinking,
         compat_stream: config.llm_compat_stream,
@@ -144,6 +147,7 @@ impl From<LlmProviderChoice> for ProviderChoice {
             LlmProviderChoice::Openai => Self::OpenAi,
             LlmProviderChoice::Gemini => Self::Gemini,
             LlmProviderChoice::Vertex => Self::Vertex,
+            LlmProviderChoice::Bedrock => Self::Bedrock,
             LlmProviderChoice::OpenaiCompat => Self::OpenAiCompat,
             LlmProviderChoice::OpenaiOauth => Self::OpenAiOAuth,
             LlmProviderChoice::Codex => Self::Codex,
@@ -190,6 +194,14 @@ mod tests {
         assert_eq!(
             ProviderChoice::from(LlmProviderChoice::AnthropicOauth),
             ProviderChoice::AnthropicOAuth
+        );
+    }
+
+    #[test]
+    fn bedrock_choice_maps_to_runtime_provider() {
+        assert_eq!(
+            ProviderChoice::from(LlmProviderChoice::Bedrock),
+            ProviderChoice::Bedrock
         );
     }
 

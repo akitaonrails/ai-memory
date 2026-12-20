@@ -58,6 +58,7 @@ Padrões recomendados:
 | `copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat via `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN`; requer uma assinatura do Copilot. |
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
 | `vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini via Vertex AI, faturados em um projeto do Google Cloud (créditos do Cloud são aceitos). Usa Application Default Credentials do `gcloud`; sem chave de API. |
+| `bedrock` | `global.openai.gpt-6-luna` | Qualquer modelo de chat do Bedrock pela Converse API, faturado em uma conta AWS (créditos da AWS são aceitos). Usa uma chave de API do Bedrock em `AWS_BEARER_TOKEN_BEDROCK` e `AWS_REGION`; sem AWS SDK. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
 | `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Infer, Nodecode, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
@@ -138,6 +139,54 @@ gcloud auth application-default login
 export GOOGLE_CLOUD_PROJECT=my-project
 export AI_MEMORY_LLM_PROVIDER=vertex
 ai-memory llm-test --provider vertex --model gemini-3.5-flash --prompt "Reply with OK"
+```
+
+`bedrock` chama a
+[Converse API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+do Amazon Bedrock em `bedrock-runtime`, o formato de requisição que funciona
+para todos os modelos de chat que o Bedrock oferece. O consumo é faturado na
+conta AWS dona da chave, então créditos da AWS cobrem o uso. A autenticação é
+uma [chave de API do Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html)
+em `AWS_BEARER_TOKEN_BEDROCK`, a variável que os SDKs da AWS leem, enviada como
+`Authorization: Bearer`. Chaves de acesso, perfis e assinatura SigV4 não são
+aceitos. Uma chave de curto prazo dura no máximo 12 horas e só funciona na
+região em que foi criada; uma de longo prazo dura até a expiração definida.
+Chaves de API só existem em
+[algumas regiões](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-supported.html).
+
+- `AWS_REGION`, senão `AWS_DEFAULT_REGION`, escolhe o host,
+  `https://bedrock-runtime.<região>.amazonaws.com`. Não há região padrão: a
+  construção do provedor falha com uma mensagem que cita `AWS_REGION`.
+- `AI_MEMORY_LLM_BASE_URL` (`llm_base_url`) substitui esse host, para um
+  endpoint FIPS (`https://bedrock-runtime-fips.us-east-1.amazonaws.com`) ou um
+  endpoint de interface de VPC.
+- `AI_MEMORY_LLM_MODEL` usa por padrão `global.openai.gpt-6-luna`, o GPT-6 Luna
+  pelo perfil de inferência global entre regiões: o modelo de baixo custo da
+  OpenAI para trabalho de alto volume, disponível em todas as regiões
+  comerciais. O GovCloud não tem perfil global, então use um modelo `us-gov.`
+  lá. Qualquer id de modelo (`amazon.nova-lite-v1:0`), perfil de inferência
+  (`global.anthropic.claude-haiku-5-5`, `us.…`, `eu.…`) ou ARN de perfil de
+  inferência que atenda a Converse também funciona. O
+  [cartão do modelo](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html)
+  lista os ids e as APIs de cada modelo. A identidade IAM por trás da chave
+  precisa de `bedrock:InvokeModel` no perfil e, para os modelos da OpenAI, no
+  projeto padrão da conta (`arn:aws:bedrock:<região>:<conta>:project/default`).
+
+A saída estruturada usa uma única ferramenta `result`. Claude e Nova recebem
+`toolChoice` forçado nela. A Converse rejeita a escolha forçada em todos os
+outros modelos, então eles ficam em `auto` e podem responder com o JSON em
+texto, que é interpretado da mesma forma. Modelos Claude que rejeitam
+`temperature` diferente do padrão ou uma ferramenta forçada na API da
+Anthropic recebem o mesmo tratamento aqui. `AI_MEMORY_LLM_REASONING_EFFORT` não
+é enviado, e os embeddings não mudam: `bedrock` cobre apenas o provedor de
+chat. Em `[[llm_fallbacks]]`, `bedrock` lê a chave de `api_key_env` como
+`anthropic`, e o host de `base_url`, senão da região.
+
+```bash
+export AWS_BEARER_TOKEN_BEDROCK=...        # Console do Bedrock > API keys
+export AWS_REGION=us-east-1
+export AI_MEMORY_LLM_PROVIDER=bedrock
+ai-memory llm-test --provider bedrock --model global.openai.gpt-6-luna --prompt "Reply with OK"
 ```
 
 Tanto `gemini` quanto `vertex` respeitam `AI_MEMORY_LLM_REASONING_EFFORT`
