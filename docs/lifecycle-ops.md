@@ -599,8 +599,15 @@ does not resolve fails the command before anything is sent, and
 `AI_MEMORY_SERVER_URL` still picks the server for one command.
 
 The writer verifies both latest-page sets under the transaction. It refuses if
-the source has an open session or an unexpired active managed-run lease. A
-same-path collision produces a new version whose body is the target body, a
+the source has an open session or an unexpired active managed-run lease.
+Reserved scopes (`_global`, `_profile`, `_profile.<user id>`) are refused as
+either source or target with `422` (dry run and `--confirm`, by name or by
+project id), so a merge cannot expose a `restricted` project or promote project
+grants onto a read-open shared scope, move a private profile into an ordinary
+project reachable by workspace grants, or strand shared preferences or profile
+entries.
+
+A same-path collision produces a new version whose body is the target body, a
 `<!-- ai-memory:merged-from workspace/source -->` marker, and the source body.
 The target frontmatter wins; `expires_at`/`stale_after` survive only when both
 sides were expiring. Its trust class (#2164) is the less trusted of the two

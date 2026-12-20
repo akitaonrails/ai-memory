@@ -7119,6 +7119,28 @@ async fn handle_merge_project(
         .map(|axum::Extension(actor)| actor)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
     let result: Result<MergeProjectReport, MoveErr> = async {
+        let reserved_scope_err = |label: &str, name: &str| -> MoveErr {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "reserved scope '{name}' cannot be used as the {label} of a project merge"
+                    )
+                })),
+            )
+        };
+        // Refuse reserved names before lookup so a missing `_global` or
+        // `_profile*` scope returns 422 rather than 404.
+        if let Some(name) = req.from.as_deref().map(str::trim)
+            && ai_memory_core::profile::is_reserved_scope_project(name)
+        {
+            return Err(reserved_scope_err("source", name));
+        }
+        if let Some(name) = req.into.as_deref().map(str::trim)
+            && ai_memory_core::profile::is_reserved_scope_project(name)
+        {
+            return Err(reserved_scope_err("target", name));
+        }
         let (source_ws, source, source_name) = resolve_target_for_admin(
             &state,
             &req.workspace,
@@ -7133,6 +7155,12 @@ async fn handle_merge_project(
             req.into_project_id.as_deref(),
         )
         .await?;
+        if ai_memory_core::profile::is_reserved_scope_project(&source_name) {
+            return Err(reserved_scope_err("source", &source_name));
+        }
+        if ai_memory_core::profile::is_reserved_scope_project(&target_name) {
+            return Err(reserved_scope_err("target", &target_name));
+        }
         if source_ws != target_ws {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -7177,6 +7205,10 @@ async fn handle_merge_project(
                             "error": "project pages changed while the merge was committing"
                         })),
                     ),
+                    WikiError::Store(StoreError::InvalidProjectName(msg)) => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({"error": msg})),
+                    ),
                     WikiError::Store(StoreError::ManagedRunActive { .. })
                     | WikiError::Store(StoreError::ProjectSessionsOpen { .. })
                     | WikiError::Store(StoreError::Duplicate(_))
@@ -7193,6 +7225,10 @@ async fn handle_merge_project(
                 .merge_project(source_ws, source, target, store_pages, false)
                 .await
                 .map_err(|error| match error {
+                    StoreError::InvalidProjectName(msg) => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({"error": msg})),
+                    ),
                     StoreError::ManagedRunActive { .. }
                     | StoreError::ProjectSessionsOpen { .. }
                     | StoreError::Duplicate(_)
