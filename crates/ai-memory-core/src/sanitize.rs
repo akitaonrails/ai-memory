@@ -2869,6 +2869,96 @@ mod tests {
         assert_eq!(out, "[REDACTED:env_secret]\"\nPORT=5432");
     }
 
+    /// Single-quoted `env_secret` assignments previously fell through to `\S+`,
+    /// leaking everything after the first space and consuming trailing fields
+    /// of compact single-quoted dicts (#3071).
+    #[test]
+    fn scrubs_single_quoted_env_secret_values() {
+        // Low-entropy fake fixtures so secret scanners see no credential-shaped literal.
+        let s = s();
+        for (input, expected) in [
+            (
+                "OPENAI_API_KEY='first word second word'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "{'OPENAI_API_KEY':'fakeval0123','host':'example.com'}",
+                "{'[REDACTED:env_secret]','host':'example.com'}",
+            ),
+            (
+                "STRIPE_SECRET='first word second word'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "{'STRIPE_SECRET':'fakeval0123','port':5432}",
+                "{'[REDACTED:env_secret]','port':5432}",
+            ),
+            (
+                "DB_PASSWORD='correct horse battery'\nPORT=5432",
+                "[REDACTED:env_secret]'\nPORT=5432",
+            ),
+            (
+                "GPG_PASSPHRASE='first word second word'\nPORT=5432",
+                "[REDACTED:env_secret]'\nPORT=5432",
+            ),
+            (
+                "{'RELEASE_SIGNING_KEY':'fakeval0123','host':'example.com'}",
+                "{'[REDACTED:env_secret]','host':'example.com'}",
+            ),
+            (
+                "secret_key_base = 'first word second word'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "{'secret_key_base':'fakeval0123','port':4000}",
+                "{'[REDACTED:env_secret]','port':4000}",
+            ),
+            (
+                "OPENAI_API_KEY='abc\\'def ghi'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "OPENAI_API_KEY='abc'\\''def ghi'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "OPENAI_API_KEY='abc'\\''def'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            ("OPENAI_API_KEY='abc'SECRETTAIL", "[REDACTED:env_secret]"),
+            (
+                "OPENAI_API_KEY='abc'SECRETTAIL'more",
+                "[REDACTED:env_secret]",
+            ),
+        ] {
+            assert_eq!(s.scrub(input), expected, "{input}");
+        }
+        // Inside compact JSON, single-quoted values stop before the closing
+        // quote and keep the outer JSON valid.
+        for (raw, secret, kept) in [
+            (
+                r#"{"stdout":"OPENAI_API_KEY='first word second word'\nPORT=3000","stderr":"","interrupted":false}"#,
+                "second word",
+                r"\nPORT=3000",
+            ),
+            (
+                r#"{"stdout":"{'OPENAI_API_KEY':'fakeval0123','host':'db'}","stderr":"","interrupted":false}"#,
+                "fakeval0123",
+                "'host':'db'",
+            ),
+        ] {
+            let out = s.scrub(raw);
+            assert!(
+                out.contains("[REDACTED:env_secret]'") && !out.contains(secret),
+                "secret must be redacted: {raw} -> {out}"
+            );
+            assert!(out.contains(kept), "{raw} -> {out}");
+            let parsed: serde_json::Value = serde_json::from_str(&out)
+                .unwrap_or_else(|e| panic!("redaction broke the JSON ({e}): {raw} -> {out}"));
+            assert_eq!(parsed["interrupted"], false, "{raw} -> {out}");
+        }
+    }
+
     /// Plain text with a literal escape (a dotenv multi-line value, a shell
     /// string with `\"`) reads differently through the decoded view, where
     /// the escape ends the value early. The view only ever widens a
