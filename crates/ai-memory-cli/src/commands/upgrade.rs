@@ -463,7 +463,7 @@ async fn resolve_tag(fetcher: &ReqwestFetcher, base: &str, pinned: Option<&str>)
     if let Some(pinned) = pinned {
         return normalize_pinned_tag(pinned);
     }
-    match latest_tag_source(base) {
+    match latest_tag_source(base)? {
         LatestTagSource::GithubApi(api) => fetch_github_latest_tag(fetcher, &api).await,
         LatestTagSource::Text(url) => fetch_text_latest_tag(fetcher, &url).await,
     }
@@ -478,11 +478,31 @@ enum LatestTagSource {
     Text(String),
 }
 
-fn latest_tag_source(base: &str) -> LatestTagSource {
-    if base.contains("github.com") {
-        return LatestTagSource::GithubApi(github_latest_release_api(RELEASE_OWNER_REPO));
+/// A `github.com` base asks the API of the repository it names, so a fork's
+/// releases page resolves the fork's latest tag; any other base serves
+/// `{base}/latest/tag` (#3061).
+fn latest_tag_source(base: &str) -> Result<LatestTagSource> {
+    let github = reqwest::Url::parse(base)
+        .ok()
+        .filter(|url| matches!(url.host_str(), Some("github.com" | "www.github.com")));
+    let Some(url) = github else {
+        return Ok(LatestTagSource::Text(format!("{base}/latest/tag")));
+    };
+    let segments: Vec<&str> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        [owner, repo, "releases"] => Ok(LatestTagSource::GithubApi(github_latest_release_api(
+            &format!("{owner}/{repo}"),
+        ))),
+        _ => bail!(
+            "release_base_url {base} is on github.com but is not a repository's \
+             releases page; use https://github.com/<owner>/<repo>/releases"
+        ),
     }
-    LatestTagSource::Text(format!("{base}/latest/tag"))
 }
 
 fn github_latest_release_api(owner_repo: &str) -> String {
@@ -2630,6 +2650,58 @@ mod tests {
         let base = format!("http://{addr}/releases");
         let tag = resolve_tag(&fetcher, &base, None).await?;
         assert_eq!(tag, "v9.9.9");
+        Ok(())
+    }
+
+    #[test]
+    fn latest_tag_source_follows_the_configured_release_base() -> Result<()> {
+        let default = release_base_url(&Config::default());
+        let api = |repo: &str| {
+            LatestTagSource::GithubApi(format!(
+                "https://api.github.com/repos/{repo}/releases/latest"
+            ))
+        };
+        for (base, expected) in [
+            (default.as_str(), api("akitaonrails/ai-memory")),
+            (
+                "https://github.com/acme/ai-memory/releases",
+                api("acme/ai-memory"),
+            ),
+            (
+                "https://mirror.example/github.com/akitaonrails/ai-memory/releases",
+                LatestTagSource::Text(
+                    "https://mirror.example/github.com/akitaonrails/ai-memory/releases/latest/tag"
+                        .into(),
+                ),
+            ),
+            (
+                "http://127.0.0.1:9/releases",
+                LatestTagSource::Text("http://127.0.0.1:9/releases/latest/tag".into()),
+            ),
+        ] {
+            assert_eq!(latest_tag_source(base)?, expected, "{base}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_tag_refuses_a_github_base_that_names_no_releases_page() -> Result<()> {
+        let fetcher = ReqwestFetcher::new()?;
+        for base in [
+            "https://github.com/acme",
+            "https://github.com/acme/ai-memory",
+            "https://github.com/acme/ai-memory/tags",
+        ] {
+            let Err(error) = resolve_tag(&fetcher, base, None).await else {
+                bail!("{base} resolved a tag");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("https://github.com/<owner>/<repo>/releases"),
+                "{base}: {error}"
+            );
+        }
         Ok(())
     }
 
