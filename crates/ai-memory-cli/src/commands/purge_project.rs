@@ -244,12 +244,17 @@ pub async fn run(config: &Config, args: PurgeProjectArgs) -> Result<()> {
     }
 
     let endpoint = ServerEndpoint::for_checkout(config).await?;
-    // The name was derived, not typed: say so before the irreparable step, and
-    // name the exact command that would have been unambiguous (#1642).
+    // The name was derived, not typed: refuse the destructive step rather than
+    // warn (#1642). A `--confirm` typed from the wrong checkout must not purge
+    // that directory's project; the operator must name it explicitly.
     if args.project.is_none() && args.project_id.is_none() {
         eprintln!(
             "{}",
             derived_target_warning(&workspace, &target_flag, &target_label, &args)
+        );
+        bail!(
+            "refusing to purge without naming the project: \
+             pass --project or --project-id, or run without --confirm to preview"
         );
     }
     let report: serde_json::Value = post_json(
@@ -712,11 +717,39 @@ mod tests {
             ..Config::default()
         };
         let mut a = args();
-        a.project = None;
+        a.project = Some("scratch".to_owned());
         a.workspace = None;
         a.confirm = true;
         run(&config, a).await.unwrap();
         assert_eq!(*hits.lock().await, 1, "the confirmed purge must be sent");
+    }
+
+    /// Refusing `--confirm` without naming the project protects against a
+    /// mistyped `--confirm` from the wrong checkout (#1642).
+    #[test]
+    async fn a_confirmed_purge_without_a_named_target_refuses() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let checkout = tmp.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join(".ai-memory.toml"), "project = \"scratch\"\n").unwrap();
+        let (url, _hits) = spawn_counting_server().await;
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: url,
+            runtime_env: crate::config::RuntimeEnv::with_host_cwd_for_tests(
+                checkout.to_str().unwrap(),
+            ),
+            ..Config::default()
+        };
+        let mut a = args();
+        a.project = None;
+        a.workspace = None;
+        a.confirm = true;
+        let err = run(&config, a).await.unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to purge without naming the project"),
+            "expected refusal, got: {err}"
+        );
     }
 
     /// Serves the purge report and counts the requests that reached it.
