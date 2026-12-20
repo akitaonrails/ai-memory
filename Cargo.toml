@@ -63,9 +63,6 @@ fluent-bundle = "0.16"
 unic-langid = "0.9"
 fluent-syntax = "0.12"
 askama = { version = "0.12", default-features = false, features = ["humansize", "num-traits", "urlencode"] }
-# CommonMark parser: the web renderer and the wiki's link scanner read code
-# the same way.
-pulldown-cmark = { version = "0.12", default-features = false }
 
 # Error handling.
 anyhow = "1"
@@ -190,7 +187,8 @@ icu_normalizer = "2"
 unicode_categories = "0.1"
 # Shell-word splitting of hook command lines.
 shlex = "1.3"
-# Markdown parsing; the web crate adds the `html` feature.
+# CommonMark parser: the web renderer and the wiki's link scanner read code
+# the same way; the web crate adds the `html` feature.
 pulldown-cmark = { version = "0.13", default-features = false }
 # Server-side Mermaid renderer for /web wiki pages. `default-features = false`
 # drops its CLI and the PNG backend (resvg), which loads system fonts.
