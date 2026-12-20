@@ -977,6 +977,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `list-projects` listing every workspace when `--workspace` was
   empty or contained only whitespace. Omit the flag to list all
   workspaces. (#1774, #2879)
+- Made `ai-memory-eval` benchmark reports name the CPU on macOS and Windows,
+  where the hardware line read `unknown cpu`. The thread count still reflects
+  the CPUs the run was allowed to use. (#3057)
 - Stopped `ai-memory-eval retrieval` from writing an empty report or panicking
   in A/B mode when the selection leaves no questions to score. (#2914)
 - Kept project dashboard filters, sort order, and pagination when switching

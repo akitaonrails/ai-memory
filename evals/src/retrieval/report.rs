@@ -196,16 +196,34 @@ pub fn commit_sha() -> String {
 }
 
 pub fn hardware() -> String {
-    // Cross-platform CPU reporting so published benchmark numbers are auditable
-    // on Windows/macOS CI as well as Linux (the previous /proc/cpuinfo parse
-    // fell back to "unknown cpu" on those platforms).
-    let sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::everything());
-    let model = sys
-        .cpus()
-        .first()
-        .map(|cpu| cpu.brand().to_string())
-        .unwrap_or_else(|| "unknown cpu".into());
-    let threads = sys.cpus().len();
+    // sysinfo reads the CPU brand on Linux, macOS and Windows alike; the old
+    // /proc/cpuinfo parse printed "unknown cpu" on every non-Linux host. Only
+    // the CPU list is refreshed: enumerating processes or memory here would
+    // cost a full system scan for one provenance line.
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
+    )
+    .ok();
+    // available_parallelism honours CPU affinity and cgroup quotas, which is
+    // what a benchmark run inside a container or under taskset actually got.
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    hardware_line(
+        sys.as_ref()
+            .and_then(|sys| sys.cpus().first())
+            .map(sysinfo::Cpu::brand),
+        threads,
+    )
+}
+
+/// Formats the provenance line. A missing or blank brand (some aarch64 Linux
+/// kernels expose none) reads as `unknown cpu` rather than an empty name.
+fn hardware_line(brand: Option<&str>, threads: usize) -> String {
+    let model = brand
+        .map(str::trim)
+        .filter(|brand| !brand.is_empty())
+        .unwrap_or("unknown cpu");
     format!("{model} ({threads} threads)")
 }
 
@@ -503,6 +521,35 @@ pub fn ab_to_markdown(r: &AbReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_line_names_a_blank_or_missing_brand_unknown() {
+        assert_eq!(
+            hardware_line(Some("  AMD Ryzen 9 7950X  "), 32),
+            "AMD Ryzen 9 7950X (32 threads)"
+        );
+        assert_eq!(hardware_line(Some("   "), 8), "unknown cpu (8 threads)");
+        assert_eq!(hardware_line(None, 0), "unknown cpu (0 threads)");
+    }
+
+    #[test]
+    fn hardware_counts_the_threads_this_process_may_use() {
+        let threads = std::thread::available_parallelism().unwrap().get();
+        assert!(hardware().ends_with(&format!(" ({threads} threads)")));
+    }
+
+    // The /proc/cpuinfo parse this replaced printed "unknown cpu" on every
+    // macOS and Windows host; these platforms always expose a CPU brand.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn hardware_names_the_cpu_on_platforms_that_expose_a_brand() {
+        let line = hardware();
+        assert!(!line.starts_with("unknown cpu"), "{line}");
+    }
 
     fn slice(questions: usize, hit5: f64, recall5: f64, recall_all5: f64) -> SliceMetrics {
         SliceMetrics {
