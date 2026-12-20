@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ai_memory_llm::{
-    AuthRequirement, CURSOR_DEFAULT_MODEL, Candidate, CredentialSource, CursorAuth, EmbedderChoice,
-    EmbedderConfig, ExtraHeaders, FallbackLlmProvider, LlmError, LlmProvider, LlmProviders,
-    LlmResult, LlmWorkload, OPENCODE_DEFAULT_MODEL, ProviderAuth, ProviderChoice, ProviderConfig,
-    ReasoningEffort, build_provider, cursor_executable,
+    AuthRequirement, BEDROCK_DEFAULT_MODEL, CURSOR_DEFAULT_MODEL, Candidate, CredentialSource,
+    CursorAuth, EmbedderChoice, EmbedderConfig, ExtraHeaders, FallbackLlmProvider, LlmError,
+    LlmProvider, LlmProviders, LlmResult, LlmWorkload, OPENCODE_DEFAULT_MODEL, ProviderAuth,
+    ProviderChoice, ProviderConfig, ReasoningEffort, build_provider, cursor_executable,
 };
 use anyhow::{Context, Result};
 use figment::{
@@ -3841,14 +3841,7 @@ impl Config {
                 }
                 ProviderChoice::OpenCode => OPENCODE_DEFAULT_MODEL.to_string(),
                 ProviderChoice::Cursor => CURSOR_DEFAULT_MODEL.to_string(),
-                ProviderChoice::Bedrock => {
-                    return Err(LlmError::NotConfigured(
-                        "AI_MEMORY_LLM_MODEL must be set explicitly for bedrock: which \
-                         models and inference profiles (us.…, eu.…, global.…) an account \
-                         can call depends on its region and model access"
-                            .into(),
-                    ));
-                }
+                ProviderChoice::Bedrock => BEDROCK_DEFAULT_MODEL.to_string(),
             },
         };
         let base_url = self.provider_endpoint(provider, base_url)?;
@@ -10478,7 +10471,7 @@ input_token_safety_margin = {margin}
     fn bedrock_config(runtime_env: RuntimeEnv) -> Config {
         Config {
             llm_provider: Some("bedrock".into()),
-            llm_model: Some("us.anthropic.claude-haiku-4-5-20251001-v1:0".into()),
+            llm_model: Some("global.anthropic.claude-haiku-5-5".into()),
             runtime_env: RuntimeEnv {
                 aws_bearer_token_bedrock: Some(SecretString::from("bedrock-key")),
                 ..runtime_env
@@ -10580,10 +10573,8 @@ input_token_safety_margin = {margin}
         assert!(error.contains("AWS_REGION"), "{error}");
     }
 
-    /// Model access and the inference-profile prefix (`us.`, `eu.`,
-    /// `global.`) differ per account and region, so there is no safe default.
     #[test]
-    fn bedrock_requires_an_explicit_model() {
+    fn bedrock_defaults_to_gpt_6_luna_through_the_global_profile() {
         let cfg = Config {
             llm_model: None,
             ..bedrock_config(RuntimeEnv {
@@ -10592,9 +10583,10 @@ input_token_safety_margin = {margin}
             })
         };
 
-        let error = cfg.llm_provider_config().unwrap_err().to_string();
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
 
-        assert!(error.contains("AI_MEMORY_LLM_MODEL"), "{error}");
+        assert_eq!(provider.model, "global.openai.gpt-6-luna");
+        assert_eq!(provider.model, BEDROCK_DEFAULT_MODEL);
     }
 
     #[test]

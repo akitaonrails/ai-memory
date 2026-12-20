@@ -127,7 +127,9 @@ pub use auth::{
     AuthRequirement, CodexAuth, CopilotAuth, Credential, CredentialSource, CursorAuth,
     ProviderAuth, VertexAuth,
 };
-pub use bedrock::{BedrockProvider, bedrock_runtime_base_url};
+pub use bedrock::{
+    BedrockProvider, DEFAULT_MODEL as BEDROCK_DEFAULT_MODEL, bedrock_runtime_base_url,
+};
 pub use codex::CodexProvider;
 pub use copilot::{
     COPILOT_DEFAULT_EMBED_DIM, COPILOT_DEFAULT_EMBED_MODEL, COPILOT_INTEGRATION_ID,

@@ -23,6 +23,15 @@ use crate::types::{
     ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, StructuredResponse, Usage,
 };
 
+/// Model used when `AI_MEMORY_LLM_MODEL` is unset: GPT-6 Luna through its
+/// global cross-region inference profile, OpenAI's low-cost model for
+/// high-volume work, at $0.10 / $0.50 per million input / output tokens. It
+/// serves Converse on `bedrock-runtime` only through an inference profile, and
+/// the global one is callable from every commercial region; GovCloud needs an
+/// explicit `us-gov.` model.
+/// <https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html>
+pub const DEFAULT_MODEL: &str = "global.openai.gpt-6-luna";
+
 /// Name of the single tool the structured path asks the model to call.
 const RESULT_TOOL: &str = "result";
 
@@ -67,7 +76,7 @@ pub struct BedrockProvider {
 
 impl BedrockProvider {
     /// Construct a provider for `model` (a model id, inference profile id
-    /// such as `us.anthropic.claude-haiku-4-5-20251001-v1:0`, or ARN) on the
+    /// such as `global.anthropic.claude-haiku-5-5`, or ARN) on the
     /// `bedrock-runtime` endpoint at `base_url`.
     ///
     /// # Errors
@@ -464,12 +473,12 @@ mod tests {
             url.path(),
             "/model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile%2Fabc123/converse"
         );
-        let url = provider("us.anthropic.claude-haiku-4-5-20251001-v1:0")
+        let url = provider("global.anthropic.claude-haiku-5-5")
             .converse_url()
             .unwrap();
         assert_eq!(
             url.path(),
-            "/model/us.anthropic.claude-haiku-4-5-20251001-v1:0/converse"
+            "/model/global.anthropic.claude-haiku-5-5/converse"
         );
     }
 
@@ -489,6 +498,7 @@ mod tests {
 
     #[test]
     fn tool_choice_is_forced_only_where_converse_accepts_it() {
+        assert!(provider("global.anthropic.claude-haiku-5-5").forces_result_tool());
         assert!(provider("us.anthropic.claude-haiku-4-5-20251001-v1:0").forces_result_tool());
         assert!(provider("amazon.nova-pro-v1:0").forces_result_tool());
         assert!(provider("us.amazon.nova-2-lite-v1:0").forces_result_tool());
@@ -497,6 +507,7 @@ mod tests {
         // Converse rejects `toolChoice.tool` from everyone else.
         assert!(!provider("meta.llama4-maverick-17b-instruct-v1:0").forces_result_tool());
         assert!(!provider("mistral.mistral-large-2407-v1:0").forces_result_tool());
+        assert!(!provider(DEFAULT_MODEL).forces_result_tool());
     }
 
     #[test]
