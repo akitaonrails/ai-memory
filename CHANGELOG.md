@@ -34,6 +34,16 @@ version in [`docs/changelog/`](docs/changelog/):
   re-running it after a Claude Code update adds the event, and re-running it
   on the older version removes the entry an earlier install wrote. When the
   version cannot be read, the event is still wired. (#3062)
+- Made the OpenCode V2 plugin's compaction request reuse the prompt cache.
+  OpenCode sends that request with the whole conversation so it can read the
+  agent loop's cache, but it runs only the `compaction` hook on it, so the
+  handoff, recap and post-compaction anchor the `context` hook adds to
+  `system` were missing, and the session-id note was a `system` part the
+  agent-loop requests never had. Either difference changed the cached prefix,
+  so every root-session compaction wrote the conversation to the cache again.
+  The compaction hook now repeats the parts the latest `context` request
+  added, in the same order, and sends the note as a message after the
+  conversation. (#3063)
 - Stopped `export-okf` from rewriting wikilinks inside code examples, and
   the link index from recording them as links. Both scanned line by line, so
   they missed an indented code block, a fence inside a blockquote and an
