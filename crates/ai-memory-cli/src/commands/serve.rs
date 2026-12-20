@@ -1697,7 +1697,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     // it can tell an idle box from a busy one and cancel a run on the operator's
     // return.
     let activity_clock = server.activity_clock();
-    let maintenance_tasks = start_maintenance_scheduler(
+    let mut maintenance_tasks = start_maintenance_scheduler(
         config.maintenance.clone(),
         config.auto_improve.clone(),
         store.reader.clone(),
@@ -1718,6 +1718,13 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         cancel.child_token(),
     )
     .await;
+    // One-time repair of link rows an older link scanner recorded (#3041).
+    // Not maintenance: it runs whatever `[maintenance]` says, in the
+    // background so startup never waits on a large wiki, one writer
+    // transaction per batch so live writes interleave. Joined and cancelled
+    // with the maintenance jobs at shutdown; a pass cut short records
+    // nothing and runs again at the next start.
+    maintenance_tasks.push(spawn_link_index_repair(wiki.clone(), cancel.child_token()));
 
     match args.transport {
         TransportKind::Stdio => {
@@ -2533,6 +2540,42 @@ async fn close_store_within(store: &Store, grace: Duration) -> bool {
         return false;
     }
     true
+}
+
+/// Run [`Wiki::repair_link_index`] once in the background and log what it
+/// did. A failure is logged, never fatal: the stored links stay as they
+/// were and the next start tries again.
+fn spawn_link_index_repair(wiki: Wiki, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        match wiki.repair_link_index(|| cancel.is_cancelled()).await {
+            Ok(summary) if summary.already_current => {}
+            Ok(summary) if summary.recorded => info!(
+                scanned = summary.scanned,
+                changed = summary.changed,
+                rows_removed = summary.rows_removed,
+                rows_added = summary.rows_added,
+                elapsed_ms = started.elapsed().as_millis(),
+                version = ai_memory_wiki::LINK_SCANNER_VERSION,
+                "link index repair completed"
+            ),
+            Ok(summary) if summary.cancelled => info!(
+                scanned = summary.scanned,
+                changed = summary.changed,
+                "link index repair stopped by shutdown; it resumes at the next start"
+            ),
+            Ok(summary) => tracing::warn!(
+                scanned = summary.scanned,
+                changed = summary.changed,
+                rows_removed = summary.rows_removed,
+                rows_added = summary.rows_added,
+                failed = summary.failed,
+                "link index repair skipped pages it could not read; it runs again at the next start"
+            ),
+            Err(_) if cancel.is_cancelled() => {}
+            Err(e) => tracing::warn!(error = %e, "link index repair failed (non-fatal)"),
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8462,6 +8505,40 @@ mod tests {
     async fn session_end_worker_requeues_a_rate_limited_provider() {
         session_end_worker_settles_as(ConsolidationFailure::RateLimited, QueueOutcome::Requeued, 3)
             .await;
+    }
+
+    /// Serve's startup task records the link-scanner version once the
+    /// repair finishes, and a shutdown before it starts records nothing so
+    /// the next start runs it (#3041).
+    #[tokio::test]
+    async fn startup_link_index_repair_records_the_version_unless_cancelled() {
+        let (_tmp, store, wiki, ws, first, _second) = two_project_wiki().await;
+        write_test_page(&wiki, ws, first, "notes/a.md", "a", Tier::Semantic).await;
+        let current = |store: &Store| {
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .repair_link_index(ai_memory_wiki::LINK_SCANNER_VERSION, 1, || true)
+                    .await
+                    .unwrap()
+                    .already_current
+            }
+        };
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        spawn_link_index_repair(wiki.clone(), cancelled)
+            .await
+            .unwrap();
+        assert!(!current(&store).await, "a cancelled pass records nothing");
+
+        spawn_link_index_repair(wiki.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            current(&store).await,
+            "the finished pass records the version"
+        );
     }
 
     async fn two_project_wiki() -> (TempDir, Store, Wiki, WorkspaceId, ProjectId, ProjectId) {

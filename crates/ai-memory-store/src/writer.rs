@@ -787,6 +787,21 @@ pub(crate) enum WriteCmd {
     RepairDateOnlyStaleAfter {
         reply: oneshot::Sender<StoreResult<ops::StaleAfterRepair>>,
     },
+    /// The link-scanner version the stored link rows were repaired to.
+    LinkIndexVersion {
+        reply: oneshot::Sender<StoreResult<Option<i64>>>,
+    },
+    /// Re-derive one batch of latest pages' stored links (#3041).
+    RepairLinkIndexBatch {
+        after: Option<crate::relink::LinkRepairCursor>,
+        limit: usize,
+        reply: oneshot::Sender<StoreResult<crate::relink::LinkRepairBatch>>,
+    },
+    /// Record the link-scanner version every latest page was repaired to.
+    MarkLinkIndexVersion {
+        version: i64,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     /// Read-only count of latest rows still lacking OKF conformance.
     OkfNonconformantCount {
         reply: oneshot::Sender<StoreResult<u64>>,
@@ -3597,6 +3612,79 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Bring every latest page's stored link rows up to link-scanner
+    /// `version` once (#3041).
+    ///
+    /// Does nothing when the store already records `version` or a newer one.
+    /// Otherwise walks the latest pages of every workspace and project in
+    /// batches of `batch` pages, one writer command and one transaction per
+    /// batch so other writes interleave, re-deriving each page's links from
+    /// its stored Markdown with the installed extractor and rewriting only
+    /// those that differ. Page rows, versions and every other table stay as
+    /// they are. The version is recorded only after a pass that reached the
+    /// end with no failed page; a pass cut short (`cancelled` returned true,
+    /// a crash, a failed page) leaves it unrecorded, and the next call scans
+    /// again from the start. Pages already repaired then cost a read and no
+    /// write, so the repair converges without a persisted cursor. A store
+    /// with no latest page records the version without work.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down,
+    /// [`StoreError::InvalidState`] when no wiki installed its link
+    /// extractor, or the SQL error of a batch.
+    pub async fn repair_link_index(
+        &self,
+        version: i64,
+        batch: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> StoreResult<LinkRepairSummary> {
+        let mut summary = LinkRepairSummary::default();
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::LinkIndexVersion { reply: tx }).await?;
+        if rx
+            .await
+            .map_err(|_| StoreError::WriterClosed)??
+            .is_some_and(|stored| stored >= version)
+        {
+            summary.already_current = true;
+            return Ok(summary);
+        }
+        let mut after = None;
+        loop {
+            if cancelled() {
+                summary.cancelled = true;
+                return Ok(summary);
+            }
+            let (tx, rx) = oneshot::channel();
+            self.send(WriteCmd::RepairLinkIndexBatch {
+                after: after.take(),
+                limit: batch,
+                reply: tx,
+            })
+            .await?;
+            let done = rx.await.map_err(|_| StoreError::WriterClosed)??;
+            summary.batches += 1;
+            summary.scanned += done.scanned;
+            summary.changed += done.changed;
+            summary.rows_removed += done.rows_removed;
+            summary.rows_added += done.rows_added;
+            summary.failed += done.failed;
+            match done.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        if summary.failed > 0 {
+            return Ok(summary);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::MarkLinkIndexVersion { version, reply: tx })
+            .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)??;
+        summary.recorded = true;
+        Ok(summary)
+    }
+
     /// Count latest page rows still lacking OKF conformance (read-only).
     ///
     /// # Errors
@@ -6197,6 +6285,27 @@ fn worker_loop(
                 let result = ops::repair_date_only_stale_after(&mut conn);
                 send_or_warn(reply, result, "repair_date_only_stale_after");
             }
+            WriteCmd::LinkIndexVersion { reply } => {
+                let result = crate::relink::link_index_version(&conn);
+                send_or_warn(reply, result, "link_index_version");
+            }
+            WriteCmd::RepairLinkIndexBatch {
+                after,
+                limit,
+                reply,
+            } => {
+                let result = crate::relink::repair_link_index_batch(
+                    &mut conn,
+                    relink,
+                    after.as_ref(),
+                    limit,
+                );
+                send_or_warn(reply, result, "repair_link_index_batch");
+            }
+            WriteCmd::MarkLinkIndexVersion { version, reply } => {
+                let result = crate::relink::mark_link_index_version(&conn, version);
+                send_or_warn(reply, result, "mark_link_index_version");
+            }
             WriteCmd::OkfNonconformantCount { reply } => {
                 let result = ops::okf_nonconformant_latest_pages(&conn);
                 send_or_warn(reply, result, "okf_nonconformant_count");
@@ -6908,6 +7017,29 @@ fn apply_wiki_file_fingerprint_delta_tx(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// What [`WriterHandle::repair_link_index`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinkRepairSummary {
+    /// The store already recorded this scanner version; nothing was read.
+    pub already_current: bool,
+    /// Writer commands (one transaction each) the pass took.
+    pub batches: u64,
+    /// Latest pages whose links were re-derived.
+    pub scanned: u64,
+    /// Pages whose stored link rows were replaced.
+    pub changed: u64,
+    /// Link rows removed across the changed pages.
+    pub rows_removed: u64,
+    /// Link rows added across the changed pages.
+    pub rows_added: u64,
+    /// Pages skipped on an error; any keeps the version unrecorded.
+    pub failed: u64,
+    /// The pass stopped early because the caller asked it to.
+    pub cancelled: bool,
+    /// The pass finished and recorded the version.
+    pub recorded: bool,
 }
 
 #[cfg(test)]

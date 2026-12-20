@@ -350,6 +350,14 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
     }
 }
 
+/// Version of what [`extract_all_links`] records for a page. Raise it with
+/// any change that makes an unchanged page yield a different link set: the
+/// server's startup repair ([`crate::Wiki::repair_link_index`]) then
+/// re-derives every stored page's links once. Stores that never recorded a
+/// version were indexed by the line scanner before #3041 (version 1 is the
+/// CommonMark code ranges).
+pub const LINK_SCANNER_VERSION: i64 = 1;
+
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
 /// new writer cannot forget the typed half. `page_exists` tells whether a
