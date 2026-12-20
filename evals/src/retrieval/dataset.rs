@@ -63,7 +63,7 @@ pub const VARIANT_CODING_V1: DatasetVariant = DatasetVariant {
     name: "coding_v1",
     default_path: "evals/fixtures/retrieval/coding-v1.json",
     url: None,
-    sha256: "af3382663a3e4e969c8bcfa744b3a794de86cb5932393a88bea16f014193d467",
+    sha256: "E9E265A783FD9B5C6E023ED44BF41042B0E3327A3F90ADEBB234929EF12ED269",
 };
 
 /// One chat turn inside a haystack session.
@@ -221,7 +221,7 @@ mod tests {
         let questions = load(&path, &VARIANT_CODING_V1).unwrap();
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(questions.len(), 4);
+        assert_eq!(questions.len(), 5);
         let mut question_ids = HashSet::new();
         for (q, labels) in questions.iter().zip(raw.as_array().unwrap()) {
             assert!(question_ids.insert(&q.question_id));

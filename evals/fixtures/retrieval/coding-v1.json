@@ -664,5 +664,130 @@
       "coding-long-session-wrong-header",
       "coding-long-session-format"
     ]
+  },
+  {
+    "question_id": "coding-concurrency-supersession",
+    "question_type": "coding-concurrency",
+    "question": "Which page version wins when two operators write the same path concurrently, and can a handed-off session claim a baton already held by another session?",
+    "answer": "Concurrent writes to one path supersede rather than destroy: the last write wins but the superseded version stays reachable through its page history. A handoff baton is claimed exactly once via two independent open-state guards, so a session already bound to another agent is refused with 409.",
+    "question_date": "2026/10/24 (Sat) 12:00",
+    "haystack_dates": [
+      "2026/10/01 09:00",
+      "2026/10/02 09:00",
+      "2026/10/03 09:00",
+      "2026/10/04 09:00",
+      "2026/10/05 09:00",
+      "2026/10/06 09:00",
+      "2026/10/07 09:00",
+      "2026/10/08 09:00",
+      "2026/10/09 09:00",
+      "2026/10/10 09:00",
+      "2026/10/11 09:00",
+      "2026/10/12 09:00"
+    ],
+    "haystack_session_ids": [
+      "coding-concurrency-session-a",
+      "coding-concurrency-session-b",
+      "coding-concurrency-session-c",
+      "coding-concurrency-handoff-holder",
+      "coding-concurrency-handoff-claimant",
+      "coding-concurrency-control-1",
+      "coding-concurrency-control-2",
+      "coding-concurrency-control-3",
+      "coding-concurrency-control-4",
+      "coding-concurrency-control-5",
+      "coding-concurrency-control-6",
+      "coding-concurrency-control-7"
+    ],
+    "haystack_sessions": [
+      [
+        {
+          "role": "user",
+          "content": "Decisions/0001.md: chose SQLite for the derived index. First write of the page."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Decisions/0001.md: operator B rewrites the same page to choose the single-writer actor instead. This supersedes the first write."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Decisions/0001.md: operator C appends a note that readers use a separate read-only pool. Supersedes operator B's version."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "SessionStart hands off the cross-agent baton to operator A's new session."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "SessionStart attempts to claim the same baton that operator A's session already holds; the second claim is refused."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Control: logging keeps request identifiers and removes authorization headers."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Control: the test suite uses temporary databases and cleans up directories after each run."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Control: documentation navigation needs a link to the migration guide."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Control: web asset cache uses content hashes; stylesheet generated during development."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Control: release checklist requires platform builds and verified archive checksums."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Control: metrics endpoint exports bounded counters; no paths or user identifiers in label values."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Control: configuration loads once at startup; environment overrides apply before validation."
+        }
+      ]
+    ],
+    "answer_session_ids": [
+      "coding-concurrency-session-c",
+      "coding-concurrency-handoff-holder"
+    ],
+    "incorrect_session_ids": [
+      "coding-concurrency-session-a",
+      "coding-concurrency-session-b",
+      "coding-concurrency-handoff-claimant",
+      "coding-concurrency-control-1",
+      "coding-concurrency-control-2",
+      "coding-concurrency-control-3",
+      "coding-concurrency-control-4",
+      "coding-concurrency-control-5",
+      "coding-concurrency-control-6",
+      "coding-concurrency-control-7"
+    ]
   }
 ]
