@@ -5714,6 +5714,71 @@ mod tests {
         assert!(ai_memory_core::okf::is_conformant(&parsed.frontmatter));
     }
 
+    /// #3041: the stored link index skips the code forms a line scan cannot
+    /// see, so an example in an indented block, a quoted fence or a
+    /// multi-line inline span adds no backlink to the page it names.
+    #[tokio::test]
+    async fn the_link_index_skips_links_written_inside_code() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "p", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        for name in [
+            "live",
+            "indented",
+            "quoted",
+            "multiline",
+            "inline",
+            "fenced",
+            "list",
+            "continuation",
+        ] {
+            wiki.write_page(req(
+                ws,
+                proj,
+                &format!("notes/{name}.md"),
+                name,
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let body = "Keep [[notes/live]].\n\n    code [[notes/indented]]\n\n\
+                    > ~~~text\n> [[notes/quoted]]\n> ~~~\n\n\
+                    Here is `spanning\n[[notes/multiline]]\nmore` code.\n\n\
+                    `[[notes/inline]]`\n\n~~~text\n[[notes/fenced]]\n~~~\n\n\
+                    * Item\n    * [[notes/list]]\n\n\
+                    Paragraph\n    with [[notes/continuation]] on an indented line.\n";
+        wiki.write_page(req(
+            ws,
+            proj,
+            "guides/sample.md",
+            body,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let mut links: Vec<String> = store
+            .reader
+            .page_links(ws, proj, "guides/sample.md".into(), None)
+            .await
+            .unwrap()
+            .links
+            .into_iter()
+            .map(|link| link.path)
+            .collect();
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            ["notes/continuation.md", "notes/list.md", "notes/live.md"]
+        );
+    }
+
     /// A `[[project:path]]` written as inline code is an example, not a
     /// dependency: the page shows it as code. Indexing it made lint report a
     /// broken cross-project link on a page that has none.

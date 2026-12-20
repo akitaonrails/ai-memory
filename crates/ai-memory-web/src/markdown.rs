@@ -130,17 +130,12 @@ pub struct OutlineEntry {
     pub id: String,
 }
 
-/// The GFM-ish parser options the page renders with. The wikilink
-/// preprocessor parses with the same ones, so it skips exactly the code
-/// the renderer will show as code.
+/// The GFM-ish parser options the page renders with. The wiki crate owns
+/// them: its link index and export rewriter, and the wikilink preprocessor
+/// here, parse with the same ones, so all skip exactly the code the
+/// renderer will show as code.
 fn options() -> Options {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_FOOTNOTES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
-    opts.insert(Options::ENABLE_SMART_PUNCTUATION);
-    opts
+    ai_memory_wiki::markdown_options()
 }
 
 /// Rewrite a relative in-wiki link target (a page like `concepts/foo.md`
@@ -245,19 +240,13 @@ fn preprocess_wikilinks(body: &str, workspace: &str, project: &str) -> String {
 
 /// Byte ranges of `body` the renderer shows verbatim (fenced and indented
 /// code blocks, inline-code spans, raw HTML blocks) as its parser reads
-/// them, in document order and without overlap.
+/// them, in document order and without overlap. The wiki's link index and
+/// export rewriter read code from the same scan (#3041).
 fn literal_ranges(body: &str) -> Vec<Range<usize>> {
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (event, range) in Parser::new_ext(body, options()).into_offset_iter() {
-        if matches!(
-            event,
-            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) | Event::Code(_)
-        ) && ranges.last().is_none_or(|last| range.start >= last.end)
-        {
-            ranges.push(range);
-        }
-    }
-    ranges
+    ai_memory_wiki::literal_ranges(body)
+        .into_iter()
+        .map(|(range, _)| range)
+        .collect()
 }
 
 /// Rewrite the wikilinks of a run of non-code text one line at a time, so
@@ -1402,6 +1391,44 @@ mod tests {
             !html.contains(r#"href="w/default/scratch/p/notes/foo.md""#),
             "must NOT linkify inside indented code: {html}"
         );
+    }
+
+    /// #3041: the page links exactly what the engine indexes. The body from
+    /// the report mixes code a line scan cannot see with indented prose; the
+    /// renderer and `extract_links` must agree on every wikilink in it.
+    #[test]
+    fn rendered_links_match_the_engine_link_index() {
+        let body = "Keep [[notes/live]].\n\n    code [[notes/indented]]\n\n\
+                    > ~~~text\n> [[notes/quoted]]\n> ~~~\n\n\
+                    Here is `spanning\n[[notes/multiline]]\nmore` code.\n\n\
+                    `[[notes/inline]]`\n\n~~~text\n[[notes/fenced]]\n~~~\n\n\
+                    * Item\n    * [[notes/list]]\n\n\
+                    Paragraph\n    with [[notes/continuation]] on an indented line.\n";
+        let html = render(body, "default", "scratch");
+        let page = ai_memory_core::PagePath::new("guides/sample.md").unwrap();
+        let indexed: Vec<String> = ai_memory_wiki::extract_links(body, &page)
+            .into_iter()
+            .map(|link| link.path.as_str().to_owned())
+            .collect();
+        for name in [
+            "live",
+            "indented",
+            "quoted",
+            "multiline",
+            "inline",
+            "fenced",
+            "list",
+            "continuation",
+        ] {
+            let target = format!("notes/{name}.md");
+            let linked = html.contains(&format!(r#"href="w/default/scratch/p/{target}""#));
+            assert_eq!(
+                linked,
+                indexed.contains(&target),
+                "{target}: rendered link and index disagree in {html}"
+            );
+        }
+        assert_eq!(indexed.len(), 3, "{indexed:?}");
     }
 
     /// Four spaces of indent make a code block only where CommonMark says

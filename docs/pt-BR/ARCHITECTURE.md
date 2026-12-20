@@ -803,6 +803,12 @@ permanece com `to_page_id = NULL` e é reapontado por
 `refresh_incoming_links_for_path` quando essa página for criada posteriormente, tanto dentro
 de um projeto quanto entre projetos.
 
+Um link escrito dentro de código não é uma aresta. O extrator e o
+reescritor de wikilinks do `export-okf` obtêm os trechos de código (blocos
+cercados e indentados, trechos de código inline) do mesmo analisador
+CommonMark que o renderizador web usa, então ignoram exatamente o que o leitor
+vê como código.
+
 Como `to_page_id` é um id global e `ReaderPool::page_links` faz o join por
 id sem filtro de projeto, um link resolvido entre projetos aparece como um
 backlink no seu destino sem trabalho extra; `RelatedPage` carrega o `workspace` /
