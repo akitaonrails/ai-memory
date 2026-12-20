@@ -355,8 +355,9 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
 /// server's startup repair ([`crate::Wiki::repair_link_index`]) then
 /// re-derives every stored page's links once. Stores that never recorded a
 /// version were indexed by the line scanner before #3041 (version 1 is the
-/// CommonMark code ranges).
-pub const LINK_SCANNER_VERSION: i64 = 1;
+/// CommonMark code ranges; version 2 decodes character references in a
+/// Markdown link destination, #3070).
+pub const LINK_SCANNER_VERSION: i64 = 2;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
@@ -973,9 +974,9 @@ fn extract_markdown_links(
                 {
                     let end = pos + target_end + 2;
                     if !image {
-                        let destination = markdown_link_destination(raw, &line[pos..end]);
-                        if let Some(path) =
-                            clean_link_target(&destination, false).and_then(|target| {
+                        if let Some(path) = markdown_link_destination(raw, &line[pos..end])
+                            .and_then(|destination| clean_link_target(&destination, false))
+                            .and_then(|target| {
                                 resolve_markdown_link_path(page_path, &target, page_exists)
                             })
                         {
@@ -992,7 +993,11 @@ fn extract_markdown_links(
     }
 }
 
-fn markdown_link_destination<'a>(raw: &'a str, suffix: &str) -> std::borrow::Cow<'a, str> {
+/// The destination of one inline link, with character references decoded as
+/// the web renderer decodes them. A reference that decodes to a control
+/// character names no page, as an encoded control byte does in
+/// [`decode_markdown_destination_path`], so it yields `None`.
+fn markdown_link_destination<'a>(raw: &'a str, suffix: &str) -> Option<std::borrow::Cow<'a, str>> {
     if raw.contains('&') {
         // Match the renderer's entity decoding while keeping legacy bare-space links.
         let inline = format!("[link]{suffix}");
@@ -1000,11 +1005,12 @@ fn markdown_link_destination<'a>(raw: &'a str, suffix: &str) -> std::borrow::Cow
             if let Event::Start(Tag::Link { dest_url, .. }) = event
                 && range == (0..inline.len())
             {
-                return std::borrow::Cow::Owned(dest_url.into_string());
+                return (!dest_url.chars().any(char::is_control))
+                    .then(|| std::borrow::Cow::Owned(dest_url.into_string()));
             }
         }
     }
-    std::borrow::Cow::Borrowed(raw)
+    Some(std::borrow::Cow::Borrowed(raw))
 }
 
 /// Longest destination (title included) worth scanning. A page path cannot
@@ -2912,6 +2918,20 @@ mod tests {
             ("[legacy](notes/r&amp; d.md)", "notes/r&amp; d.md"),
         ] {
             assert_eq!(linked(body), [path], "{body}");
+        }
+    }
+
+    #[test]
+    fn extract_links_refuses_character_references_to_control_characters() {
+        // The percent spellings are refused already; a reference is no way
+        // around that. The plain link on the same line is the control.
+        for body in [
+            "[a](notes/a&#10;b.md) [ok](notes/ok.md)",
+            "[a](notes/a&#x9;b.md) [ok](notes/ok.md)",
+            "[a](notes/a&#127;b.md) [ok](notes/ok.md)",
+            "[a](notes/a%0Ab.md) [ok](notes/ok.md)",
+        ] {
+            assert_eq!(linked(body), ["notes/ok.md"], "{body}");
         }
     }
 
