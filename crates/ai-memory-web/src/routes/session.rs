@@ -154,7 +154,19 @@ pub(crate) async fn handler(
             created_relative: i18n.relative(&record.created_at),
         })
         .collect();
-    let page_href = |offset: usize| format!("{base}?offset={offset}&limit={limit}");
+    // The two pagers are independent. Carry only active response controls
+    // across timeline navigation, leaving unfiltered observation URLs short.
+    let mut response_fields = query.usage.page_fields(query.usage.calls_offset);
+    response_fields.retain(|(key, value)| {
+        !value.is_empty()
+            && !matches!(
+                (*key, value.as_str()),
+                ("calls_offset", "0") | ("calls_sort", "tokens") | ("calls_signal", "all")
+            )
+    });
+    let response_suffix = crate::operations::response_suffix(&response_fields);
+    let page_href =
+        |offset: usize| format!("{base}?offset={offset}&limit={limit}{response_suffix}");
     let last_offset = total_usize.saturating_sub(1) / limit * limit;
     let calls_query = match query.usage.store_query() {
         Ok(query) => query,
@@ -225,6 +237,8 @@ pub(crate) async fn handler(
         } else {
             String::new()
         },
+        response_fields,
+        response_suffix,
         jump_value: offset + 1,
         observations: rows,
     };
