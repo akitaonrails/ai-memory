@@ -2287,4 +2287,44 @@ async fn operations_edit_keeps_a_trusted_proxy_user_out_of_private_and_reserved_
         StatusCode::OK,
         "the profile's owner can hold mail in it"
     );
+
+    // The composer shares the gate: a proxy user cannot send from or into a
+    // private profile either, while the open project stays reachable.
+    let profile_project = user_profile_project(alice);
+    let mut from_private = body();
+    from_private["from_workspace"] = json!("default");
+    from_private["from_project"] = json!(profile_project);
+    let mut into_private = body();
+    into_private["to_workspace"] = json!("default");
+    into_private["to_project"] = json!(profile_project);
+    for (case, payload) in [
+        ("from a private profile", &from_private),
+        ("into a private profile", &into_private),
+    ] {
+        assert_eq!(
+            status(as_proxy(send(), payload)).await,
+            StatusCode::FORBIDDEN,
+            "a proxy user cannot compose {case}"
+        );
+    }
+    assert_eq!(
+        status(as_proxy(send(), &body())).await,
+        StatusCode::CREATED,
+        "the same proxy user can compose on the open project"
+    );
+
+    // Root keeps its unrestricted mailbox access on a restricted project it
+    // holds no grant for.
+    let root_locked = insert_mail(&store, (ws, locked), (ws, locked)).await;
+    assert_eq!(
+        status(
+            edit(&root_locked, "edit")
+                .extension(AuthLevel::Root)
+                .body(Body::from(locked_scope.to_string()))
+                .unwrap()
+        )
+        .await,
+        StatusCode::OK,
+        "root holds restricted mail without a grant"
+    );
 }
