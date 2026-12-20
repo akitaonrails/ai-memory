@@ -13,6 +13,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added environment-addressed inbox mail. `memory_message_send` takes an
+  optional `to_environment` label (`[a-z0-9][a-z0-9._-]{0,63}`, for example
+  `laptop`), and only a `memory_message_pop` or `claimable_only` listing that
+  declares the same `environment` claims or offers the message. The CLI
+  declares the machine's new `[messaging] environment` key
+  (`AI_MEMORY_MESSAGING__ENVIRONMENT`) unless `--environment` is given, and
+  `message send --to-environment` refuses to report success when the server
+  did not confirm the address. `/messages/*`, `/web` and the TS SDK carry the
+  fields. The label is routing inside a project the caller may already pop,
+  not proof of identity, and every existing claim guard still applies.
+  Session-start notices do not count environment mail. Migration V128.
+  (#3008)
 - Added an optional `intent` to `memory_message_send`: `action_requested`
   when the sender asks the recipient to do something, `information` when it
   only reports. Any other value is refused. `memory_message_list` and

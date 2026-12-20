@@ -399,6 +399,7 @@ export function message(value: unknown, where: string): Message {
     fromAgent: optStr(o, "from_agent", where),
     toAgent: nullableStr(o, "to_agent", where),
     toSession: nullableStr(o, "to_session", where),
+    toEnvironment: nullableStr(o, "to_environment", where),
     expiresAt: nullableStr(o, "expires_at", where),
     broadcast: flag(o, "broadcast"),
     claimedByCaller:

@@ -933,8 +933,14 @@ brief_on_project_change = false
 # refuses sends until it drains. `memory_briefing` reports `inbox_capacity`
 # with a warning from 80% full. This is the server config, not the
 # `[messaging]` table of a project's `.ai-memory.toml`.
+# environment is client side: the label this machine declares when
+# `ai-memory message pop` and `message list --claimable-only` run without
+# `--environment`, so it receives mail sent `to_environment` that label
+# (`[a-z0-9][a-z0-9._-]{0,63}`). It is routing, not identity, and the server
+# never reads it.
 # [messaging]
 # inbox_capacity = 256
+#   environment = "laptop"
 
 # Session-start unfinished-session recovery. deliver_on_session_start true
 # (the default) renders the bounded recovery snapshot and its backfill marker.

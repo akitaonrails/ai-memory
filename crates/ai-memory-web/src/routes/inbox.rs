@@ -239,6 +239,7 @@ pub(crate) async fn handler(
                     .map(|a| agent_label(a).to_owned())
                     .unwrap_or_else(|| i18n.text("web-any-project-agent")),
                 session: m.to_session.map(|s| s.to_string()).unwrap_or_default(),
+                environment: m.to_environment.map(String::from).unwrap_or_default(),
                 expires: m.expires_at.map(|at| at.to_string()).unwrap_or_default(),
                 broadcast: m.broadcast,
                 intent: m
@@ -485,6 +486,7 @@ pub(crate) async fn send(
         body: input.body.trim().to_owned(),
         nature: ai_memory_core::MessageNature::Unknown,
         intent: None,
+        to_environment: None,
         evidence: None,
         expires_at: None,
         broadcast: false,

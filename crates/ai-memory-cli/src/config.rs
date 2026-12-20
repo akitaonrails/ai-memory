@@ -2218,12 +2218,18 @@ pub struct MessagingSettings {
     /// never removes mail: an inbox over the new capacity refuses sends until
     /// it drains below it.
     pub inbox_capacity: u64,
+    /// Client side (#3008): the environment label this machine declares
+    /// when `ai-memory message pop` and `message list --claimable-only` run
+    /// without `--environment`, so it receives mail sent `to_environment`
+    /// that label. Routing, not identity; the server never reads it.
+    pub environment: Option<String>,
 }
 
 impl Default for MessagingSettings {
     fn default() -> Self {
         Self {
             inbox_capacity: ai_memory_core::DEFAULT_INBOX_CAPACITY,
+            environment: None,
         }
     }
 }
@@ -3242,6 +3248,10 @@ impl Config {
                 ai_memory_core::INBOX_CAPACITY_CEILING,
                 config.messaging.inbox_capacity
             );
+        }
+        if let Some(label) = config.messaging.environment.as_deref() {
+            ai_memory_core::EnvironmentLabel::parse(label)
+                .map_err(|reason| anyhow::anyhow!("messaging.environment: {reason}"))?;
         }
         if config.profile.max_output_tokens == 0 {
             anyhow::bail!("profile.max_output_tokens must be at least 1");
@@ -5702,6 +5712,19 @@ mod tests {
             cfg.llm_max_background_per_project,
             ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT
         );
+    }
+
+    #[test]
+    fn messaging_environment_is_optional_and_validated_at_load() {
+        assert_eq!(load_with_toml("").unwrap().messaging.environment, None);
+        let cfg = load_with_toml("[messaging]\nenvironment = \"laptop\"\n").unwrap();
+        assert_eq!(cfg.messaging.environment.as_deref(), Some("laptop"));
+        for bad in ["Laptop", "has space", ""] {
+            let err = load_with_toml(&format!("[messaging]\nenvironment = \"{bad}\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("messaging.environment"), "{bad}: {err}");
+        }
     }
 
     #[test]

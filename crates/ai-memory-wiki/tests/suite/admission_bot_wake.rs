@@ -555,6 +555,7 @@ fn mail(f: &MailFixture, to_agent: Option<AgentKind>) -> NewAgentMessage {
         body: "please deploy the hotfix".into(),
         nature: MessageNature::Unknown,
         intent: None,
+        to_environment: None,
         evidence: None,
         expires_at: None,
         broadcast: false,

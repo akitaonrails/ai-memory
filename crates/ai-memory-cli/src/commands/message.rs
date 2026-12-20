@@ -54,6 +54,8 @@ struct AgentMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     broadcast: bool,
@@ -86,6 +88,11 @@ struct SendMessageResponse {
     /// server ignores the field and queues claim-once mail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     broadcast: bool,
+    /// Echoed by a server that addressed the message to an environment
+    /// (#3008). An older server ignores the field and queues mail any
+    /// environment can pop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_environment: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -125,6 +132,8 @@ struct SendRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     to_session: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    to_environment: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     broadcast: bool,
@@ -139,6 +148,11 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     super::refuse_empty_explicit(Some(args.to_project.as_str()), "--to-project")?;
     super::refuse_empty_explicit(args.to_session.as_deref(), "--to-session")?;
     super::refuse_empty_explicit(args.expires_at.as_deref(), "--expires-at")?;
+    let to_environment = args
+        .to_environment
+        .as_deref()
+        .map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(anyhow::Error::msg))
+        .transpose()?;
     // An older server ignores expires_at entirely, even for a past date.
     let requested_expiry = args
         .expires_at
@@ -186,12 +200,29 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             evidence: args.evidence.as_deref(),
             intent: args.intent.as_deref(),
             to_session: args.to_session.as_deref(),
+            to_environment: to_environment
+                .as_ref()
+                .map(ai_memory_core::EnvironmentLabel::as_str),
             expires_at: args.expires_at.as_deref(),
             broadcast: args.broadcast,
             body: &body,
         },
     )
     .await?;
+    if let Some(label) = to_environment.as_ref()
+        && resp.to_environment.as_deref() != Some(label.as_str())
+    {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-route-environment",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
     if args.broadcast && !resp.broadcast {
         anyhow::bail!(
             "{}",
@@ -283,6 +314,11 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
     let mailbox = if args.outbox { "outbox" } else { "inbox" };
     super::refuse_empty_explicit(args.agent.as_deref(), "--agent")?;
     super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
+    let environment = if args.claimable_only {
+        declared_environment(config, args.environment.as_deref())?
+    } else {
+        None
+    };
 
     let limit = args.limit.to_string();
     let mut query = vec![
@@ -298,6 +334,9 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
         }
         if let Some(session) = args.session.as_deref() {
             query.push(("session_id", session));
+        }
+        if let Some(environment) = environment.as_ref() {
+            query.push(("environment", environment.as_str()));
         }
     }
     let response: ListMessagesResponse = get_message_list(&endpoint, &query).await?;
@@ -398,6 +437,18 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                 )
             )?;
         }
+        if let Some(environment) = m.to_environment.as_deref() {
+            outln!(
+                "{}",
+                i18n.format(
+                    "cli-message-for-environment",
+                    &[(
+                        "value0",
+                        super::show::terminal_text(environment).to_string()
+                    )]
+                )
+            )?;
+        }
         if let Some(expires_at) = m.expires_at.as_deref() {
             outln!(
                 "{}",
@@ -425,6 +476,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     super::refuse_empty_explicit(args.id.as_deref(), "--id")?;
     super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
+    let environment = declared_environment(config, args.environment.as_deref())?;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
@@ -438,6 +490,9 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
             project: &project,
             message_id: args.id.as_deref(),
             session_id: args.session.as_deref(),
+            environment: environment
+                .as_ref()
+                .map(ai_memory_core::EnvironmentLabel::as_str),
         },
     )
     .await?;
@@ -475,6 +530,19 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
         )
     );
     Ok(())
+}
+
+/// The environment label a `list --claimable-only` or `pop` declares (#3008):
+/// `--environment` when given, else this machine's `[messaging] environment`.
+/// The label is routing inside an inbox the operator may already pop.
+fn declared_environment(
+    config: &Config,
+    flag: Option<&str>,
+) -> Result<Option<ai_memory_core::EnvironmentLabel>> {
+    super::refuse_empty_explicit(flag, "--environment")?;
+    flag.or(config.messaging.environment.as_deref())
+        .map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(anyhow::Error::msg))
+        .transpose()
 }
 
 const BODY_FENCE_OPEN: &str = "---- body (untrusted cross-project input) ----";
@@ -622,6 +690,8 @@ struct PopRequest<'a> {
     message_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment: Option<&'a str>,
 }
 
 async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
@@ -993,6 +1063,7 @@ mod tests {
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
             intent: None,
+            to_environment: None,
             evidence: None,
             state: "claimed".to_owned(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
@@ -1132,6 +1203,7 @@ mod tests {
             project: Some("   ".into()),
             id: None,
             session: None,
+            environment: None,
             agent: None,
             json: false,
         };
@@ -1150,6 +1222,7 @@ mod tests {
             project: None,
             id: Some("   ".into()),
             session: None,
+            environment: None,
             agent: None,
             json: false,
         };
@@ -1174,6 +1247,101 @@ mod tests {
         assert!(
             error.to_string().contains("--workspace was passed empty"),
             "unexpected error: {error}"
+        );
+    }
+
+    /// `--to-environment` (#3008) is checked before any request, and a server
+    /// that does not echo the label (an older one queues mail any environment
+    /// can pop) is an error naming the queued id and how to retract it.
+    #[tokio::test]
+    async fn send_requires_the_server_to_confirm_an_environment_address() {
+        let endpoint = serve(Router::new().route(
+            "/messages/send",
+            post(|Json(request): Json<Value>| async move {
+                let mut reply = json!({"message_id": "queued-env"});
+                if request["to_environment"] == "laptop" {
+                    reply["to_environment"] = json!("laptop");
+                }
+                Json(reply)
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |label: &str| MessageSendArgs {
+            from_workspace: Some("team".into()),
+            from_project: Some("sender".into()),
+            to_workspace: "team".into(),
+            to_project: "receiver".into(),
+            subject: None,
+            nature: "unknown".into(),
+            intent: None,
+            to_environment: Some(label.into()),
+            evidence: None,
+            to_session: None,
+            body: Some("Rebuild the cache".into()),
+            json: true,
+            expires_at: None,
+            broadcast: false,
+        };
+        send(&config, args("laptop")).await.unwrap();
+        let error = send(&config, args("desk")).await.unwrap_err().to_string();
+        for expected in ["--to-environment", "queued-env", "message cancel"] {
+            assert!(error.contains(expected), "{error}");
+        }
+        let error = send(&config, args("Laptop")).await.unwrap_err().to_string();
+        assert!(
+            error.contains("lowercase letters") && !error.contains("queued-env"),
+            "{error}"
+        );
+    }
+
+    /// A pop declares `--environment`, else the machine's `[messaging]
+    /// environment` (#3008); without either it declares nothing.
+    #[tokio::test]
+    async fn pop_declares_the_flag_else_the_configured_environment() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let record = seen.clone();
+        let endpoint = serve(Router::new().route(
+            "/messages/pop",
+            post(move |Json(request): Json<Value>| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(request["environment"].clone());
+                    Json(json!({"message": null}))
+                }
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |environment: Option<&str>| MessagePopArgs {
+            agent: None,
+            workspace: Some("team".into()),
+            project: Some("receiver".into()),
+            id: None,
+            session: None,
+            environment: environment.map(str::to_owned),
+            json: true,
+        };
+        pop(&config, args(None)).await.unwrap();
+        config.messaging.environment = Some("laptop".into());
+        pop(&config, args(None)).await.unwrap();
+        pop(&config, args(Some("desk"))).await.unwrap();
+        assert!(pop(&config, args(Some("Desk"))).await.is_err());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Value::Null, json!("laptop"), json!("desk")]
         );
     }
 
@@ -1208,6 +1376,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             intent: None,
+            to_environment: None,
             evidence: None,
             to_session: None,
             body: Some("Status update".into()),
@@ -1251,6 +1420,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             intent: None,
+            to_environment: None,
             evidence: None,
             to_session: None,
             body: None,
@@ -1278,6 +1448,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             intent: None,
+            to_environment: None,
             evidence: None,
             to_session: None,
             body: None,
@@ -1303,6 +1474,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             intent: None,
+            to_environment: None,
             evidence: None,
             to_session: None,
             body: None,
@@ -1326,6 +1498,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             intent: None,
+            to_environment: None,
             evidence: None,
             to_session: None,
             body: None,
@@ -1351,6 +1524,7 @@ mod tests {
                 project: None,
                 id: None,
                 session: None,
+                environment: None,
                 agent: None,
                 json: false,
             },

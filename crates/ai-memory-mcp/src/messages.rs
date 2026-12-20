@@ -157,6 +157,10 @@ pub(crate) struct ListQuery {
     /// The caller's own session, with `claimable_only`, as on `/messages/pop`.
     #[serde(default)]
     session_id: Option<String>,
+    /// The declared environment label, with `claimable_only`, as on
+    /// `/messages/pop` (#3008).
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 fn default_box() -> String {
@@ -198,9 +202,9 @@ pub(crate) async fn list(
     };
     let limit = query.limit.clamp(1, 200);
     if !query.claimable_only {
-        if query.agent.is_some() || query.session_id.is_some() {
+        if query.agent.is_some() || query.session_id.is_some() || query.environment.is_some() {
             return Err(bad_request(
-                "agent and session_id only apply with claimable_only=true",
+                "agent, session_id and environment only apply with claimable_only=true",
             ));
         }
         let messages = state
@@ -233,6 +237,7 @@ pub(crate) async fn list(
                 project_id: proj,
                 claiming_agent,
                 claiming_session,
+                claiming_environment: declared_environment(query.environment.as_deref())?,
                 claiming_user: None,
             },
             limit,
@@ -248,6 +253,17 @@ pub(crate) async fn list(
 
 fn bad_request(error: &str) -> Reply {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
+}
+
+/// A declared environment label (#3008): blank means none, anything else
+/// must match the [`ai_memory_core::EnvironmentLabel`] grammar.
+fn declared_environment(
+    raw: Option<&str>,
+) -> Result<Option<ai_memory_core::EnvironmentLabel>, Reply> {
+    raw.map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(|e| bad_request(&e)))
+        .transpose()
 }
 
 /// The harness and session a message route claims as: the declared session's
@@ -308,6 +324,9 @@ pub(crate) struct SendBody {
     /// session the caller can see in the recipient project.
     #[serde(default)]
     to_session: Option<String>,
+    /// The environment label that alone may claim the message (#3008).
+    #[serde(default)]
+    to_environment: Option<String>,
     /// Optional expiry (#2857): RFC 3339 or `YYYY-MM-DD`, in the future.
     #[serde(default)]
     expires_at: Option<String>,
@@ -422,6 +441,7 @@ pub(crate) async fn send(
         ));
     }
 
+    let to_environment = declared_environment(req.to_environment.as_deref())?;
     let actor = actor.map(|Extension(actor)| actor);
     let to_session = visible_session(
         &state,
@@ -444,6 +464,7 @@ pub(crate) async fn send(
         to_project_id: to_proj,
         to_agent: None,
         to_session,
+        to_environment: to_environment.clone(),
         subject,
         body,
         nature: req.nature,
@@ -494,6 +515,9 @@ pub(crate) async fn send(
     if req.broadcast {
         reply["broadcast"] = json!(true);
     }
+    if let Some(label) = to_environment {
+        reply["to_environment"] = json!(label.as_str());
+    }
     Ok((StatusCode::OK, Json(reply)))
 }
 
@@ -508,6 +532,10 @@ pub(crate) struct PopBody {
     /// The caller's own session, to receive mail addressed to it (#2745).
     #[serde(default)]
     session_id: Option<String>,
+    /// The environment label the caller declares, to receive mail addressed
+    /// to it (#3008). Routing only: it grants nothing.
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 /// `POST /messages/pop` and `POST /admin/messages/pop`: claim one inbox message
@@ -530,6 +558,7 @@ pub(crate) async fn pop(
     )
     .await?;
     let specific_id = parse_message_id(req.message_id.as_deref())?;
+    let claiming_environment = declared_environment(req.environment.as_deref())?;
     let actor = actor.map(|Extension(actor)| actor);
     let (claiming_agent, claiming_session) = claimant(
         &state,
@@ -558,6 +587,7 @@ pub(crate) async fn pop(
         project_id: proj,
         claiming_agent,
         claiming_session,
+        claiming_environment,
         claiming_user,
     };
     match state.writer.pop_message(claim, specific_id).await {

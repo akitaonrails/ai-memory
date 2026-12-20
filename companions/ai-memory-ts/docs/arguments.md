@@ -197,6 +197,7 @@ Methods: `messages.send`
 | `to_project` | `toProject` |
 | `to_agent` | `toAgent` |
 | `to_session` | `toSession` |
+| `to_environment` | `toEnvironment` |
 | `expires_at` | `expiresAt` |
 | `broadcast` | `broadcast` |
 | `from_workspace` | `fromWorkspace` |
@@ -223,6 +224,7 @@ Methods: `messages.list`, `messages.receipt`
 | `receipt_for` | `receiptFor` |
 | `agent` | `agent` |
 | `session_id` | `sessionId` |
+| `environment` | `environment` |
 
 ## `memory_message_pop`
 
@@ -235,6 +237,7 @@ Methods: `messages.pop`
 | `message_id` | `messageId` |
 | `agent` | `agent` |
 | `session_id` | `sessionId` |
+| `environment` | `environment` |
 
 ## `memory_message_cancel`
 

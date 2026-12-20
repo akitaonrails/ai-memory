@@ -797,6 +797,7 @@ export class MessagesNamespace {
     const from = this.#core.scope(a.from, `${where} from`);
     requireText(a.body, "body", where);
     if (a.expiresAt !== undefined) requireText(a.expiresAt, "expiresAt", where);
+    if (a.toEnvironment !== undefined) requireText(a.toEnvironment, "toEnvironment", where);
     if (a.broadcast === true && a.toSession !== undefined) {
       throw new ArgumentError(`${where}: broadcast cannot be combined with toSession`);
     }
@@ -807,6 +808,7 @@ export class MessagesNamespace {
         to_project: to.project,
         to_agent: a.toAgent,
         to_session: a.toSession,
+        to_environment: a.toEnvironment,
         expires_at: a.expiresAt,
         broadcast: a.broadcast === true ? true : undefined,
         from_workspace: from.workspace,
@@ -826,6 +828,7 @@ export class MessagesNamespace {
       messageId: str(o, "message_id", "memory_message_send"),
       expiresAt: nullableStr(o, "expires_at", "memory_message_send"),
       broadcast: flag(o, "broadcast"),
+      toEnvironment: nullableStr(o, "to_environment", "memory_message_send"),
       ...truncation(o),
       raw: o,
     };
@@ -842,8 +845,12 @@ export class MessagesNamespace {
     if (a.afterId !== undefined) requireText(a.afterId, "afterId", where);
     if (a.agent !== undefined) requireText(a.agent, "agent", where);
     if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
-    if (a.claimableOnly !== true && (a.agent !== undefined || a.sessionId !== undefined)) {
-      throw new ArgumentError(`${where}: agent and sessionId need claimableOnly`);
+    if (a.environment !== undefined) requireText(a.environment, "environment", where);
+    if (
+      a.claimableOnly !== true &&
+      (a.agent !== undefined || a.sessionId !== undefined || a.environment !== undefined)
+    ) {
+      throw new ArgumentError(`${where}: agent, sessionId and environment need claimableOnly`);
     }
     if (a.claimableOnly === true && a.box === "outbox") {
       throw new ArgumentError(`${where}: claimableOnly applies to the inbox only`);
@@ -858,6 +865,7 @@ export class MessagesNamespace {
         claimable_only: a.claimableOnly === true ? true : undefined,
         agent: a.agent,
         session_id: a.sessionId,
+        environment: a.environment,
       }),
       false,
       options,
@@ -914,6 +922,7 @@ export class MessagesNamespace {
     if (a.messageId !== undefined) requireText(a.messageId, "messageId", where);
     if (a.agent !== undefined) requireText(a.agent, "agent", where);
     if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    if (a.environment !== undefined) requireText(a.environment, "environment", where);
     const decoded = await this.#core.invoke(
       "memory_message_pop",
       wire({
@@ -921,6 +930,7 @@ export class MessagesNamespace {
         message_id: a.messageId,
         agent: a.agent,
         session_id: a.sessionId,
+        environment: a.environment,
       }),
       true,
       options,

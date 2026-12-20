@@ -64,9 +64,9 @@ de 12 ferramentas):
 
 | Ferramenta | Papel |
 |---|---|
-| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez; o opcional `intent` diz se o remetente pede uma ação ou só relata algo. O mesmo projeto é um destinatário válido. |
+| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `to_environment` a clientes que declarem esse rótulo de ambiente; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez; o opcional `intent` diz se o remetente pede uma ação ou só relata algo. O mesmo projeto é um destinatário válido. |
 | `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. `receipt_for` confere se esta sessão reivindicou uma mensagem depois de perder a resposta do pop. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
-| `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
+| `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão; qualquer cliente passa `environment` para receber mensagens endereçadas ao seu rótulo de ambiente. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
 **No Kimi (projeto A), enviando:**
@@ -128,6 +128,67 @@ Mensagens enviadas antes da 3.8 não têm sessão de destino e são reivindicada
 exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
 apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
 ela nunca vira mensagem compartilhada.
+
+### Endereçando um ambiente
+
+`to_agent` nomeia um harness e `to_session` nomeia uma sessão viva. Nenhum dos
+dois nomeia uma máquina: duas máquinas rodando Codex podem reivindicar
+mensagens `to_agent: codex`, e um id de sessão deixa de valer quando a sessão
+reinicia. Quando um pedido só faz sentido numa máquina ou configuração
+("reconstrua o cache no laptop", "rode isto de novo na máquina com GPU"),
+enderece-o a um rótulo de ambiente:
+
+- O remetente define `to_environment` em `memory_message_send` (CLI
+  `--to-environment`, `/messages/send` `to_environment`). Um rótulo tem de 1 a
+  64 caracteres: letras minúsculas, dígitos, `.`, `_` e `-`, começando por
+  letra ou dígito (`laptop`, `ci-runner-2`, `build.eu`). Qualquer outra coisa é
+  recusada e nada entra na fila.
+- O cliente receptor declara o seu rótulo com `environment` em
+  `memory_message_pop`, e em `memory_message_list` com `claimable_only: true`
+  (`/messages/pop` e `GET /messages` aceitam o mesmo campo). Só uma
+  reivindicação que declare o mesmo rótulo leva a mensagem, pela fila ou por
+  `message_id`. Uma reivindicação sem rótulo, ou com outro, nunca a vê e recebe
+  o mesmo resultado vazio de qualquer mensagem que não pode reivindicar.
+- A CLI lê o rótulo da configuração da própria máquina, então `ai-memory
+  message pop` e `message list --claimable-only` o declaram sem opção:
+
+  ```toml
+  [messaging]
+  environment = "laptop"
+  ```
+
+  (`AI_MEMORY_MESSAGING__ENVIRONMENT=laptop` também funciona.) `--environment`
+  substitui o valor numa chamada. O servidor nunca lê essa chave. Um cliente
+  MCP passa `environment` por conta própria, por exemplo a partir de um arquivo
+  de instruções local da máquina, como um `CLAUDE.md` do usuário, já que os
+  arquivos do repositório são compartilhados por toda máquina que o clona.
+- Combina com os outros endereços. Com `to_agent`, a reivindicação precisa ser
+  desse harness nesse ambiente; com `to_session`, dessa sessão declarando esse
+  rótulo; com `broadcast`, cada sessão que declara o rótulo a retira uma vez.
+- As listagens trazem `to_environment` (null para mensagens que qualquer
+  ambiente pode reivindicar). `/web` e `message list` o mostram.
+
+O rótulo faz roteamento dentro do projeto e não prova identidade nenhuma.
+Como `to_agent`, ele escolhe qual dos chamadores que já podem retirar
+mensagens de uma caixa leva a mensagem. Qualquer chamador com acesso de escrita ao projeto destinatário pode
+declarar qualquer rótulo, e o servidor não tem como verificar onde um cliente
+roda. O rótulo também nunca amplia o acesso: um chamador sem a permissão do
+projeto é recusado antes de o rótulo ser olhado, um chamador de outro projeto
+não reivindica a mensagem mesmo com o rótulo certo, e dois chamadores que
+declaram o mesmo rótulo ainda reivindicam uma mensagem de uso único uma só vez.
+Não use um rótulo como credencial, nem como registro de qual máquina leu uma
+mensagem.
+
+Nada avisa o remetente de que um rótulo está em uso, então uma mensagem para
+um rótulo que nenhum cliente declara espera até o remetente cancelá-la ou ela
+expirar: combine `to_environment` com `expires_at`. Os avisos de caixa de
+entrada no início e no meio da sessão não declaram ambiente, então deixam as
+mensagens endereçadas a um ambiente fora da contagem; liste com
+`claimable_only` e `environment` para vê-las. A CLI confere se o servidor
+devolveu `to_environment` no envio. Um servidor antigo ignora o campo e
+enfileira uma mensagem que qualquer ambiente pode retirar, então a CLI sai com
+um erro que nomeia a mensagem enfileirada e o comando `message cancel` que a
+retrata. Mensagens enviadas antes da 3.8 não têm endereço de ambiente.
 
 ### Listando só o que você pode reivindicar
 
@@ -356,6 +417,9 @@ ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \
     --to-session <session-id> "Rebase your branch on main."
 ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --to-environment laptop --expires-at 2026-12-31 "Rebuild the local cache."
+ai-memory message pop --environment laptop          # or set [messaging] environment
 ai-memory message send --to-workspace default --to-project project-b \
     --expires-at 2026-12-31 "Congelem as promoções até o release sair."
 ai-memory message send --to-workspace default --to-project project-b \
@@ -636,6 +700,9 @@ O design impõe isso em vários níveis:
   contrabandear credenciais entre projetos nem sobrecarregar o contexto do destinatário.
 - **O isolamento é mantido:** leituras da caixa de entrada são indexadas pela coordenada do destinatário,
   caixa de saída/cancelamento pela coordenada do remetente.
+- **Endereços roteiam, não autorizam.** `to_agent`, `to_session` e
+  `to_environment` restringem qual chamador permitido leva uma mensagem. Um
+  rótulo de ambiente é declarado pelo chamador e nunca verificado.
 
 Em um servidor compartilhado/multiusuário, o envio requer a capacidade normal de escrita, e
 cada mensagem registra quem a enviou para fins de auditoria. A CLI e as ferramentas MCP

@@ -62,9 +62,9 @@ profile):
 
 | Tool | Role |
 |---|---|
-| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once; optional `intent` says whether the sender asks for action or only reports. The same project is a valid recipient. |
+| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `to_environment` to clients that declare that environment label; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once; optional `intent` says whether the sender asks for action or only reports. The same project is a valid recipient. |
 | `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. `receipt_for` checks whether this session claimed one message after a lost pop response. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
-| `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
+| `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session; any client passes `environment` to receive mail addressed to its environment label. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
 **In Kimi (project A), sending:**
@@ -126,6 +126,68 @@ Messages sent before 3.8 have no session address and are claimed exactly as
 before. A message addressed to a session that is later deleted stays queued
 and unclaimable until its sender cancels it; it never falls back to shared
 mail.
+
+### Addressing an environment
+
+`to_agent` names a harness and `to_session` names one live session. Neither
+names a machine: two machines running Codex can both claim `to_agent: codex`
+mail, and a session id stops working when the session restarts. When a request
+only makes sense on one machine or setup ("rebuild the cache on the laptop",
+"rerun this on the GPU box"), address it to an environment label instead:
+
+- The sender sets `to_environment` on `memory_message_send` (CLI
+  `--to-environment`, `/messages/send` `to_environment`). A label is 1 to 64
+  characters: lowercase letters, digits, `.`, `_` and `-`, starting with a
+  letter or digit (`laptop`, `ci-runner-2`, `build.eu`). Anything else is
+  refused and nothing is queued.
+- A receiving client declares its label with `environment` on
+  `memory_message_pop`, and on `memory_message_list` with
+  `claimable_only: true` (`/messages/pop` and `GET /messages` take the same
+  field). Only a claim that declares the same label takes the message, by
+  queue or by `message_id`. A claim that declares no label, or another one,
+  never sees it and gets the same empty result as for any mail it cannot
+  claim.
+- The CLI reads the label from the machine's own config, so `ai-memory
+  message pop` and `message list --claimable-only` declare it without a flag:
+
+  ```toml
+  [messaging]
+  environment = "laptop"
+  ```
+
+  (`AI_MEMORY_MESSAGING__ENVIRONMENT=laptop` works too.) `--environment`
+  overrides it for one call. The server never reads this key. An MCP client
+  passes `environment` itself, for example from a machine-local instruction
+  file such as a user-level `CLAUDE.md`, since a repository's own files are
+  shared by every machine that checks it out.
+- It combines with the other addresses. With `to_agent` the claim must be
+  that harness in that environment; with `to_session`, that session declaring
+  that label; with `broadcast`, every session that declares the label pops it
+  once.
+- Listings return `to_environment` (null for mail any environment may claim).
+  `/web` and `message list` name it.
+
+The label is routing inside the project and proves nothing about identity.
+Like `to_agent`, it picks which of the callers already allowed to pop an
+inbox takes a message. Any
+caller with write access to the recipient project can declare any label, and
+the server cannot check where a client runs. A label never widens access
+either: a caller without the project grant is refused before the label is
+looked at, a caller in another project cannot claim the message even with the
+right label, and two callers that declare the same label still claim
+claim-once mail exactly once. Do not use a label as a credential, or as a
+record of which machine read a message.
+
+A sender cannot tell whether any client declares a label, so a message for a
+label nobody declares waits until its sender cancels it or it expires: pair
+`to_environment` with `expires_at`. The session-start and mid-session inbox
+notices do not declare an environment, so they leave environment-addressed
+mail out of their count; list with `claimable_only` and `environment` to see
+it. The CLI checks that the server echoed `to_environment` on send. An older
+server ignores the field and queues mail any environment can pop, so the CLI
+then exits with an error naming the queued message and the `message cancel`
+command that retracts it. Messages sent before 3.8 have no environment
+address.
 
 ### Listing only the mail you can claim
 
@@ -375,6 +437,9 @@ ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \
     --to-session <session-id> "Rebase your branch on main."
 ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --to-environment laptop --expires-at 2026-12-31 "Rebuild the local cache."
+ai-memory message pop --environment laptop          # or set [messaging] environment
 ai-memory message send --to-workspace default --to-project project-b \
     --expires-at 2026-12-31 "Freeze promotions until the release lands."
 ai-memory message send --to-workspace default --to-project project-b \
@@ -670,6 +735,9 @@ The design enforces this on several levels:
   smuggle credentials cross-project or flood the recipient's context.
 - **Isolation holds:** inbox reads are keyed by the recipient coordinate,
   outbox/cancel by the sender coordinate.
+- **Addresses route, they do not authorize.** `to_agent`, `to_session` and
+  `to_environment` narrow which permitted caller takes a message. An
+  environment label is declared by the caller and never verified.
 
 On a shared/multi-user server, sending requires the normal write capability, and
 each message records who sent it for audit. The CLI and the MCP tools apply the
