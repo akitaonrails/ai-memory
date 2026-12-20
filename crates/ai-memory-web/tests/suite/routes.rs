@@ -3669,6 +3669,54 @@ async fn api_search_validates_scope_before_answering_an_empty_query() {
 }
 
 #[tokio::test]
+async fn api_extractor_errors_use_the_json_error_envelope() {
+    let (_tmp, store, wiki) = setup().await;
+    let app =
+        api_router(store.reader.clone(), wiki).layer(axum::extract::DefaultBodyLimit::max(24));
+    let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+    let post = |content_type: &str, body: &'static str| {
+        Request::post("/search")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for (request, status) in [
+        (
+            get("/workspaces/team/projects/app/sessions?limit=abc"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            get("/workspaces/team/overview?limit=1&limit=2"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (post("application/json", "{"), StatusCode::BAD_REQUEST),
+        (
+            post("application/json", r#"{"limit":"bad"}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (post("text/plain", "{}"), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (
+            post("application/json", r#"{"q":"too long for this request"}"#),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let uri = request.uri().clone();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{uri}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "{uri}"
+        );
+        let json = json_body(response).await;
+        assert!(
+            json["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "{uri}: {json}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn api_search_rejects_non_integer_limit() {
     let (_tmp, store, wiki) = setup().await;
 

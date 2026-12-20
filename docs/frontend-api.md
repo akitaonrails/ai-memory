@@ -149,6 +149,9 @@ with one of these statuses:
 | `401 Unauthorized` | human session or machine Bearer is missing, expired, revoked, or invalid. |
 | `403 Forbidden` | Host header not in allowlist; cookie mutation lacks valid CSRF; password change is pending; or the authenticated authority lacks the requested capability. |
 | `404 Not Found` | workspace, project, or page doesn't exist; page file missing on disk; or a session id that is not visible in that project for the caller. |
+| `413 Payload Too Large` | The JSON request body exceeds the configured body limit. |
+| `415 Unsupported Media Type` | A JSON request is missing a JSON content type. |
+| `422 Unprocessable Entity` | The JSON is well formed but a field has the wrong type. |
 | `429 Too Many Requests` | login/recovery rate limit or bounded password-KDF queue is saturated. |
 | `500 Internal Server Error` | reader pool / SQLite failure. Body is always a fixed generic error; the underlying cause is logged server-side rather than returned, so it cannot leak paths or configuration to a browser. |
 

@@ -1003,6 +1003,62 @@ MAC_AUTH=$(
 assert_eq "auth header follows the macOS state directory" \
     "$MAC_HOME/Library/Application Support/ai-memory/auth-header" "$MAC_AUTH"
 
+# SECURITY.md promises the data dir is 0700 independent of umask. The shell
+# bundle creates it with `mkdir -p` like the native writer's
+# `create_private_dir`, so every missing directory it creates is made under
+# umask 077: a caller's permissive umask must not leave the spool, the
+# briefing markers or the session-id bridge traversable by other accounts.
+# An existing directory belongs to the operator and keeps its mode.
+PRIVATE_BIN="$TMP/private-bin"
+mkdir -p "$PRIVATE_BIN"
+PRIVATE_REAL_MKDIR=$(command -v mkdir)
+PRIVATE_UMASK_LOG="$TMP/private-mkdir.umask"
+: >"$PRIVATE_UMASK_LOG"
+cat >"$PRIVATE_BIN/mkdir" <<EOF
+#!/bin/sh
+printf '%s\\n' "\$(umask)" >>"$PRIVATE_UMASK_LOG"
+exec "$PRIVATE_REAL_MKDIR" "\$@"
+EOF
+chmod +x "$PRIVATE_BIN/mkdir"
+PRIVATE_DATA="$TMP/private-state"
+(
+    umask 022
+    AI_MEMORY_DATA_DIR="$PRIVATE_DATA"
+    PATH="$PRIVATE_BIN:$PATH"
+    export AI_MEMORY_DATA_DIR PATH
+    ai_memory_spool_event 'http://127.0.0.1:1/hook?event=stop&agent=cursor' '{"e":"private"}'
+    ai_memory_mark_briefed "$PRIVATE_DATA/briefed/k1"
+    ai_memory_session_id_qs stoptest session-start '{}' >/dev/null
+)
+assert_eq "spool, briefed and hook-state dirs are created under umask 077" "0" \
+    "$(grep -cv '^0*77$' "$PRIVATE_UMASK_LOG" 2>/dev/null || true)"
+assert_eq "every creation site used the private mkdir" "3" \
+    "$(wc -l <"$PRIVATE_UMASK_LOG" | tr -d ' ')"
+assert_eq "briefing marker written inside the private state dir" "1" \
+    "$([ -f "$PRIVATE_DATA/briefed/k1" ] && printf 1 || printf 0)"
+PRIVATE_EXISTING="$TMP/private-existing"
+mkdir -p "$PRIVATE_EXISTING"
+chmod 755 "$PRIVATE_EXISTING"
+(
+    umask 022
+    AI_MEMORY_DATA_DIR="$PRIVATE_EXISTING"
+    export AI_MEMORY_DATA_DIR
+    ai_memory_spool_event 'http://127.0.0.1:1/hook?event=stop&agent=cursor' '{"e":"existing"}'
+)
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        assert_eq "a new spool state dir is owner-only" "drwx------" \
+            "$(ls -ld "$PRIVATE_DATA" | cut -c1-10)"
+        assert_eq "its briefing and session-id dirs are owner-only" "drwx------ drwx------" \
+            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')"
+        assert_eq "an existing widened state dir keeps its mode" "drwxr-xr-x" \
+            "$(ls -ld "$PRIVATE_EXISTING" | cut -c1-10)"
+        assert_eq "its spool dir is still owner-only" "drwx------" \
+            "$(ls -ld "$PRIVATE_EXISTING/hook-spool" | cut -c1-10)"
+        ;;
+esac
+
 # The spool dir follows the data dir, which the harness pins inside $TMP.
 AI_MEMORY_DATA_DIR="$TMP/spool-data"
 export AI_MEMORY_DATA_DIR
