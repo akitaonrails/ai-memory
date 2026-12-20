@@ -37,6 +37,11 @@ version in [`docs/changelog/`](docs/changelog/):
   upgrade, in every project; pages whose links are already right are not
   written, and an interrupted pass resumes at the next start. Reindexing an
   unchanged page now refreshes its link rows too. (#3041)
+- Decoded character references in Markdown link destinations when indexing
+  wiki backlinks, so `[R&D](notes/r&amp;d.md)` now counts as a backlink to
+  the `notes/r&d.md` page the web renderer opens. Pages written before the
+  upgrade get their link rows corrected by the same one-time background
+  repair at the next `serve` start. (#3070)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
