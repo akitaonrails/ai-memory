@@ -495,14 +495,26 @@ fn latest_tag_source(base: &str) -> Result<LatestTagSource> {
         .filter(|segment| !segment.is_empty())
         .collect();
     match segments.as_slice() {
-        [owner, repo, "releases"] => Ok(LatestTagSource::GithubApi(github_latest_release_api(
-            &format!("{owner}/{repo}"),
-        ))),
+        [owner, repo, "releases"] if is_github_name(owner) && is_github_name(repo) => Ok(
+            LatestTagSource::GithubApi(github_latest_release_api(&format!("{owner}/{repo}"))),
+        ),
         _ => bail!(
             "release_base_url {base} is on github.com but is not a repository's \
              releases page; use https://github.com/<owner>/<repo>/releases"
         ),
     }
+}
+
+/// GitHub owner and repository names are ASCII letters, digits, `-`, `_`
+/// and `.`; anything else (percent-encoding, `..`) is not a repository the
+/// API path may name.
+fn is_github_name(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn github_latest_release_api(owner_repo: &str) -> String {
@@ -2691,6 +2703,9 @@ mod tests {
             "https://github.com/acme",
             "https://github.com/acme/ai-memory",
             "https://github.com/acme/ai-memory/tags",
+            "https://github.com/acme%2Fother/ai-memory/releases",
+            "https://github.com/acme/ai%3Fmemory/releases",
+            "https://github.com/acme/ai-memory/releases/latest",
         ] {
             let Err(error) = resolve_tag(&fetcher, base, None).await else {
                 bail!("{base} resolved a tag");
