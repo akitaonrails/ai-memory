@@ -436,6 +436,15 @@ version in [`docs/changelog/`](docs/changelog/):
   count against the output limit, so unset the key or raise the output limit
   if structured calls come back truncated. (#2835)
 
+- The `ai-memory-durable-pages` skill no longer pins every architectural
+  decision it records. It pins one only when the user asks or when the
+  decision is a standing rule for every session, and a superseded decision is
+  rewritten without its pin. Pinned pages go into every session's starting
+  context, which a project with many decisions filled with them. Run
+  `ai-memory install-skills` (or update the plugin) to get the new skill.
+  Decisions pinned before stay pinned until `memory_patch_page` with
+  `pinned: false` unpins them. (#2959)
+
 ### Fixed
 
 - Fixed registration of the Hermes memory provider and restored prompt
