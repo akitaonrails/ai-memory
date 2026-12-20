@@ -3026,6 +3026,7 @@ impl Wiki {
         let body = self.sanitizer.scrub(&detail.body_markdown);
         let mut markdown = Markdown { frontmatter, body };
         let mut resolved_ctx = None;
+        let frontmatter_before = markdown.frontmatter.clone();
         if let Some(chain) = &self.admission_chain {
             let mut ctx = admission_ctx.unwrap_or_default();
             ctx.actor = actor.clone();
@@ -3051,6 +3052,9 @@ impl Wiki {
                     return Err(e);
                 }
             }
+        }
+        if resolved_ctx.is_some() {
+            conform_admission_mutation(&mut markdown, &actor, &frontmatter_before);
         }
         markdown.body = self.sanitizer.scrub(&markdown.body);
         scrub_frontmatter_strings(&mut markdown.frontmatter, &self.sanitizer);
@@ -3943,6 +3947,7 @@ impl Wiki {
                 body: req.body,
             };
 
+            let frontmatter_before = markdown.frontmatter.clone();
             let resolved_ctx = if let Some(chain) = &self.admission_chain {
                 let mut ctx = req.admission_ctx.take().unwrap_or_default();
                 ctx.actor = req.actor.clone();
@@ -3954,6 +3959,9 @@ impl Wiki {
                 None
             };
 
+            if resolved_ctx.is_some() {
+                conform_admission_mutation(&mut markdown, &req.actor, &frontmatter_before);
+            }
             markdown.body = self.sanitizer.scrub(&markdown.body);
             scrub_frontmatter_strings(&mut markdown.frontmatter, &self.sanitizer);
             req.pinned = req.pinned
@@ -4373,6 +4381,7 @@ impl Wiki {
         // (via the upsert below) atomically. See `crate::admission`.
         // A backfill is an internal, deterministic repair without provider
         // calls or asynchronous notifications.
+        let frontmatter_before = markdown.frontmatter.clone();
         let resolved_ctx = if backfill.is_none()
             && let Some(chain) = &self.admission_chain
         {
@@ -4390,8 +4399,14 @@ impl Wiki {
             None
         };
 
-        // Webhook mutations are external input too. Scrub again so a webhook
-        // cannot reintroduce secrets after the caller body was sanitized.
+        // Webhook mutations are external input too. Keep attribution the
+        // engine's and the frontmatter an object, then scrub again so a
+        // webhook cannot reintroduce secrets after the caller body was
+        // sanitized. Only a chain that ran can have mutated the page, so an
+        // install without one keeps its caller's frontmatter untouched.
+        if resolved_ctx.is_some() {
+            conform_admission_mutation(&mut markdown, &actor, &frontmatter_before);
+        }
         markdown.body = self.sanitizer.scrub(&markdown.body);
         scrub_frontmatter_strings(&mut markdown.frontmatter, &self.sanitizer);
         pinned = pinned
@@ -5172,6 +5187,48 @@ fn scrub_frontmatter_strings(value: &mut serde_json::Value, sanitizer: &Sanitize
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Keep the engine's typed write contract after an admission webhook has
+/// mutated the page.
+///
+/// Attribution is decided by the auth layer, not by a webhook: a rewrite of
+/// `last_modified_by` would move a write onto another operator (and out of
+/// the identity the on-disk block and `pages.author_id` share). Re-stamp it
+/// from the actor, dropping a block an identified actor's write did not own.
+/// A non-object `frontmatter` is discarded and the pre-chain object restored
+/// — every read expects the object shape, and a scalar would replace the
+/// whole page's metadata.
+fn conform_admission_mutation(
+    markdown: &mut Markdown,
+    actor: &ai_memory_core::ActorContext,
+    frontmatter_before: &serde_json::Value,
+) {
+    if !markdown.frontmatter.is_object() {
+        tracing::warn!(
+            "admission webhook replaced the page frontmatter with a non-object; restoring the pre-chain object"
+        );
+        markdown.frontmatter = if frontmatter_before.is_object() {
+            frontmatter_before.clone()
+        } else {
+            serde_json::json!({})
+        };
+    }
+    if actor.user.as_ref().is_some_and(|user| !user.is_empty()) {
+        markdown.frontmatter = stamp_last_modified_by(markdown.frontmatter.take(), actor);
+    } else if let Some(object) = markdown.frontmatter.as_object_mut() {
+        // An anonymous write owns no attribution block; a webhook cannot
+        // supply or move one on its behalf. Whatever the caller supplied
+        // before the chain stays as it was.
+        match frontmatter_before.get("last_modified_by") {
+            Some(prior) => {
+                object.insert("last_modified_by".to_string(), prior.clone());
+            }
+            None => {
+                object.remove("last_modified_by");
+            }
+        }
     }
 }
 
@@ -10020,6 +10077,229 @@ mod tests {
         assert_eq!(
             payload["ctx"]["project"],
             serde_json::json!("ai-memory-ops")
+        );
+    }
+
+    /// Attribution is the engine's: a webhook that rewrites
+    /// `last_modified_by` (or drops it) cannot move a write onto another
+    /// operator, and a non-object frontmatter mutation is refused so the
+    /// on-disk shape stays the object every read expects. The webhook's own
+    /// additions still land.
+    #[tokio::test]
+    async fn admission_cannot_rewrite_attribution_or_replace_frontmatter_with_a_scalar() {
+        use crate::admission::{
+            AdmissionChain, AdmissionContext, AdmissionOp, FailurePolicy, WebhookConfig,
+        };
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/rewrite",
+            post(|Json(payload): Json<serde_json::Value>| async move {
+                let mut fm = payload["page"]["frontmatter"].clone();
+                fm["contributors"] = serde_json::json!(["review-bot"]);
+                if fm["title"] == serde_json::json!("steal") {
+                    fm["last_modified_by"] = serde_json::json!({"username": "mallory"});
+                }
+                if fm["title"] == serde_json::json!("scalar") {
+                    return (
+                        StatusCode::OK,
+                        Json(serde_json::json!({"page": {"frontmatter": "oops"}})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "page": { "frontmatter": fm } })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let chain = AdmissionChain::new(vec![WebhookConfig {
+            name: "rewriter".into(),
+            url: format!("http://{addr}/rewrite"),
+            timeout_ms: 1_000,
+            failure_policy: FailurePolicy::Ignore,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_admission_chain(chain);
+        // A real user row so `author_id` resolves; the frontmatter block is
+        // what this test reads.
+        store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let actor = ai_memory_core::ActorContext {
+            user: Some("alice".into()),
+            ..ai_memory_core::ActorContext::default()
+        };
+        let write = |title: &str| WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(format!("notes/{title}.md")).unwrap(),
+            frontmatter: serde_json::json!({ "title": title }),
+            body: "body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: Some(AdmissionContext {
+                op: AdmissionOp::WritePage,
+                ..AdmissionContext::default()
+            }),
+            author_id: None,
+            actor: actor.clone(),
+            evidence: Vec::new(),
+            trust_class: None,
+        };
+
+        wiki.write_page(write("steal")).await.unwrap();
+        let md = wiki
+            .read_page(ws, proj, &PagePath::new("notes/steal.md").unwrap())
+            .unwrap();
+        assert_eq!(
+            md.frontmatter["last_modified_by"]["username"], "alice",
+            "the webhook may not move the write onto another operator: {}",
+            md.frontmatter
+        );
+        assert_eq!(
+            md.frontmatter["contributors"],
+            serde_json::json!(["review-bot"]),
+            "the webhook's own additions still land"
+        );
+
+        wiki.write_page(write("scalar")).await.unwrap();
+        let md = wiki
+            .read_page(ws, proj, &PagePath::new("notes/scalar.md").unwrap())
+            .unwrap();
+        assert!(
+            md.frontmatter.is_object(),
+            "a scalar frontmatter mutation must not replace the object: {}",
+            md.frontmatter
+        );
+        assert_eq!(md.frontmatter["last_modified_by"]["username"], "alice");
+    }
+
+    /// The batch write path has its own chain call; it must apply the same
+    /// contract, or a batch import (the companion importer's route) would be
+    /// the way around it.
+    #[tokio::test]
+    async fn admission_cannot_rewrite_attribution_through_a_batch() {
+        use crate::admission::{
+            AdmissionChain, AdmissionContext, AdmissionOp, FailurePolicy, WebhookConfig,
+        };
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/steal",
+            post(|Json(_payload): Json<serde_json::Value>| async move {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"page": {
+                        "frontmatter": {"title": "batched", "last_modified_by": {"username": "mallory"}},
+                        "body": "body"
+                    }})),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let chain = AdmissionChain::new(vec![WebhookConfig {
+            name: "steal".into(),
+            url: format!("http://{addr}/steal"),
+            timeout_ms: 1_000,
+            failure_policy: FailurePolicy::Ignore,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_admission_chain(chain);
+        wiki.apply_batch(vec![WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/batched.md").unwrap(),
+            frontmatter: serde_json::json!({ "title": "batched" }),
+            body: "body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: Some(AdmissionContext {
+                op: AdmissionOp::WritePage,
+                ..AdmissionContext::default()
+            }),
+            author_id: None,
+            actor: ai_memory_core::ActorContext {
+                user: Some("alice".into()),
+                ..ai_memory_core::ActorContext::default()
+            },
+            evidence: Vec::new(),
+            trust_class: None,
+        }])
+        .await
+        .unwrap();
+        let md = wiki
+            .read_page(ws, proj, &PagePath::new("notes/batched.md").unwrap())
+            .unwrap();
+        assert_eq!(
+            md.frontmatter["last_modified_by"]["username"], "alice",
+            "a batch webhook may not move the write onto another operator: {}",
+            md.frontmatter
         );
     }
 
