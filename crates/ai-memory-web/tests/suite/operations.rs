@@ -2217,10 +2217,15 @@ async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String 
             to_workspace_id: to.0,
             to_project_id: to.1,
             to_agent: Some(AgentKind::Codex),
+            to_session: None,
+            to_environment: None,
             subject: Some("queued".into()),
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
+            intent: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap()
