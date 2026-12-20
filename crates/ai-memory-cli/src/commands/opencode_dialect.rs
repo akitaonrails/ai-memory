@@ -65,59 +65,7 @@ fn resolve_generic_with_timeout(
             program.to_string_lossy()
         )
     })?;
-    let mut command = Command::new(&resolved);
-    env.apply_to_std(&mut command);
-    command
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = spawn_retrying_busy(&mut command)
-        .with_context(|| format!("probing OpenCode executable {}", resolved.display()))?;
-    let stdout = read_bounded(child.stdout.take());
-    let stderr = read_bounded(child.stderr.take());
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("waiting for OpenCode version probe {}", resolved.display()))?
-        {
-            break status;
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(timeout_error(&resolved, timeout));
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let remaining = timeout.saturating_sub(started.elapsed());
-    let stdout = stdout
-        .recv_timeout(remaining)
-        .map_err(|_| timeout_error(&resolved, timeout))??;
-    let remaining = timeout.saturating_sub(started.elapsed());
-    let stderr = stderr
-        .recv_timeout(remaining)
-        .map_err(|_| timeout_error(&resolved, timeout))??;
-    if stdout.len() > MAX_VERSION_OUTPUT as usize || stderr.len() > MAX_VERSION_OUTPUT as usize {
-        bail!("OpenCode version probe returned more than {MAX_VERSION_OUTPUT} bytes");
-    }
-    if !status.success() {
-        bail!(
-            "OpenCode version probe `{}` --version failed with {status}: {}",
-            resolved.display(),
-            String::from_utf8_lossy(&stderr).trim()
-        );
-    }
-    let stdout = std::str::from_utf8(&stdout).context("OpenCode version output was not UTF-8")?;
-    let stderr =
-        std::str::from_utf8(&stderr).context("OpenCode version error output was not UTF-8")?;
-    let output = match (stdout.trim(), stderr.trim()) {
-        ("", "") => bail!("OpenCode version probe returned no output"),
-        (stdout, "") => stdout.to_string(),
-        ("", stderr) => stderr.to_string(),
-        (stdout, stderr) => format!("{stdout}\n{stderr}"),
-    };
+    let output = probe_version_output("OpenCode", &resolved, env, timeout)?;
     let dialect = OpenCodeDialect::parse_version_output(&output).with_context(|| {
         format!(
             "could not determine the OpenCode major from `{}` --version output {:?}; expected a semantic version with major 1 or 2",
@@ -129,6 +77,72 @@ fn resolve_generic_with_timeout(
         dialect,
         executable: resolved,
     })
+}
+
+/// Run `<resolved> --version` in the effective child environment and return
+/// its trimmed output (stdout, stderr, or both), bounded in time and size.
+/// `label` names the harness in errors.
+pub(crate) fn probe_version_output(
+    label: &str,
+    resolved: &std::path::Path,
+    env: &EffectiveChildEnv,
+    timeout: Duration,
+) -> Result<String> {
+    let mut command = Command::new(resolved);
+    env.apply_to_std(&mut command);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn_retrying_busy(&mut command)
+        .with_context(|| format!("probing {label} executable {}", resolved.display()))?;
+    let stdout = read_bounded(child.stdout.take());
+    let stderr = read_bounded(child.stderr.take());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for {label} version probe {}", resolved.display()))?
+        {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(timeout_error(label, resolved, timeout));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let stdout = stdout
+        .recv_timeout(remaining)
+        .map_err(|_| timeout_error(label, resolved, timeout))??;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let stderr = stderr
+        .recv_timeout(remaining)
+        .map_err(|_| timeout_error(label, resolved, timeout))??;
+    if stdout.len() > MAX_VERSION_OUTPUT as usize || stderr.len() > MAX_VERSION_OUTPUT as usize {
+        bail!("{label} version probe returned more than {MAX_VERSION_OUTPUT} bytes");
+    }
+    if !status.success() {
+        bail!(
+            "{label} version probe `{}` --version failed with {status}: {}",
+            resolved.display(),
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    let stdout = std::str::from_utf8(&stdout)
+        .with_context(|| format!("{label} version output was not UTF-8"))?;
+    let stderr = std::str::from_utf8(&stderr)
+        .with_context(|| format!("{label} version error output was not UTF-8"))?;
+    let output = match (stdout.trim(), stderr.trim()) {
+        ("", "") => bail!("{label} version probe returned no output"),
+        (stdout, "") => stdout.to_string(),
+        ("", stderr) => stderr.to_string(),
+        (stdout, stderr) => format!("{stdout}\n{stderr}"),
+    };
+    Ok(output)
 }
 
 /// Retry a probe while an updater or a just-finished write still owns the
@@ -149,7 +163,7 @@ fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<std::process::C
     }
 }
 
-fn timeout_error(program: &std::path::Path, timeout: Duration) -> anyhow::Error {
+fn timeout_error(label: &str, program: &std::path::Path, timeout: Duration) -> anyhow::Error {
     let mut rerun = super::render_shared::native_shell_quote(
         &super::path_util::strip_windows_verbatim_prefix(&program.to_string_lossy()),
     );
@@ -159,7 +173,7 @@ fn timeout_error(program: &std::path::Path, timeout: Duration) -> anyhow::Error 
         rerun.insert_str(0, "& ");
     }
     anyhow!(
-        "OpenCode version probe timed out after {} seconds for {}; run `{} --version` and verify it exits promptly",
+        "{label} version probe timed out after {} seconds for {}; run `{} --version` and verify it exits promptly",
         timeout.as_secs_f64(),
         program.display(),
         rerun
@@ -197,7 +211,7 @@ mod tests {
     #[test]
     fn the_timeout_hint_is_a_pasteable_command() {
         let program = std::path::Path::new(r"C:\Users\Ana Maria\AppData\Roaming\npm\opencode.cmd");
-        let error = timeout_error(program, Duration::from_secs(5)).to_string();
+        let error = timeout_error("OpenCode", program, Duration::from_secs(5)).to_string();
         let call = if cfg!(windows) { "& " } else { "" };
         assert!(
             error.contains(&format!(
