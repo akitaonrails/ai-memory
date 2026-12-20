@@ -99,6 +99,7 @@ pub mod openai;
 pub mod openai_compat;
 pub mod openai_oauth;
 pub mod opencode;
+pub mod owner_only;
 pub mod provider;
 pub mod reranker;
 pub mod routes;
