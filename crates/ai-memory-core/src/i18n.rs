@@ -91,7 +91,7 @@ impl Language {
             let name = parts.next().unwrap_or_default().trim();
             let weight = parts.try_fold(1.0_f32, |_, part| {
                 let (key, value) = part.trim().split_once('=')?;
-                if key != "q" {
+                if !key.eq_ignore_ascii_case("q") {
                     return None;
                 }
                 value
@@ -733,6 +733,7 @@ mod tests {
         for (header, expected) in [
             ("pt-BR, en;q=0.8", Language::PortugueseBrazil),
             ("en;q=0.9,pt-BR;q=1", Language::PortugueseBrazil),
+            ("pt-BR;Q=0.9,en;q=0.5", Language::PortugueseBrazil),
             ("pt;q=0.5,en;q=0.5", Language::PortugueseBrazil),
             ("pt-BR;q=0,en;q=0.1", Language::English),
             ("fr,pt-BR;q=0.8", Language::PortugueseBrazil),
