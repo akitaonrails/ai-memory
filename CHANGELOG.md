@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Allowed trusted-proxy users to compose, hold, save and release pending mail
+  from the `/web` inbox. A caller asserted by `actor_proxy_bearer_token` has no
+  database user, so the browser write path answered 403 even though
+  `/messages/send` accepted the same caller. The inbox now authorizes it as a
+  proxy user on both mailbox coordinates, which keeps it out of private
+  `_profile.<user id>` scopes and reserved profile writes. (#3060)
 - Stopped `export-okf` from rewriting wikilinks inside code examples, and
   the link index from recording them as links. Both scanned line by line, so
   they missed an indented code block, a fence inside a blockquote and an

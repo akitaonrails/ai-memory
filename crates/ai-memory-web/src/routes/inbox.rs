@@ -10,7 +10,7 @@ use ai_memory_core::{
     ProjectId,
 };
 use ai_memory_store::{
-    ProjectAccess, ScopeResolutionError, lookup_existing_scope_guarded,
+    ProjectAccess, ScopeCaller, ScopeResolutionError, lookup_existing_scope_guarded_for_caller,
     lookup_project_id_guarded_for_caller,
 };
 use askama::Template;
@@ -325,7 +325,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 
 /// What a browser write needs after the checks every write shares.
 struct BrowserWriter {
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ScopeCaller,
     distinguishes: bool,
 }
 
@@ -376,12 +376,8 @@ async fn authorize_browser_write(
     {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    let viewer = viewer.map(|v| v.0.user());
-    if level == AuthLevel::User && viewer.is_none() {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
     Ok(BrowserWriter {
-        viewer,
+        caller: ScopeCaller::from_auth(Some(level), viewer.map(|v| v.0)),
         distinguishes,
     })
 }
@@ -395,17 +391,17 @@ pub(crate) async fn send(
     Json(input): Json<ComposeMessage>,
 ) -> Response {
     let BrowserWriter {
-        viewer,
+        caller,
         distinguishes,
     } = match authorize_browser_write(&state, viewer, level, &headers).await {
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let source = match lookup_existing_scope_guarded(
+    let source = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.from_workspace,
         &input.from_project,
-        viewer,
+        caller,
         ProjectAccess::Write,
     )
     .await
@@ -413,11 +409,11 @@ pub(crate) async fn send(
         Ok(s) => s,
         Err(e) => return super::page::refusal_response(&e),
     };
-    let target = match lookup_existing_scope_guarded(
+    let target = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.to_workspace,
         &input.to_project,
-        viewer,
+        caller,
         ProjectAccess::Write,
     )
     .await
@@ -523,11 +519,11 @@ async fn editable_message(
     let id = raw_id
         .parse::<ai_memory_core::MessageId>()
         .map_err(|_| error(StatusCode::BAD_REQUEST, "That is not a message id."))?;
-    let target = lookup_existing_scope_guarded(
+    let target = lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.workspace,
         &input.project,
-        writer.viewer,
+        writer.caller,
         ProjectAccess::Write,
     )
     .await
@@ -545,7 +541,7 @@ async fn editable_message(
         })?;
     let visible = state
         .reader
-        .list_projects_with_stats(writer.viewer)
+        .list_projects_with_stats(writer.caller)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     let Some(origin) = visible.into_iter().find(|p| {
@@ -557,11 +553,11 @@ async fn editable_message(
             "You cannot edit mail sent from a project you cannot write to.",
         ));
     };
-    lookup_existing_scope_guarded(
+    lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &origin.workspace_name,
         &origin.project_name,
-        writer.viewer,
+        writer.caller,
         ProjectAccess::Write,
     )
     .await
