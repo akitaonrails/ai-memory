@@ -117,7 +117,7 @@ version in [`docs/changelog/`](docs/changelog/):
   (#2976)
 - Kept bold, italic, and underline tags out of imported SubRip captions
   regardless of case. `ai-memory-importer document` now extracts the same
-  words from `<B>Warning</B>` and `<b>Warning</b>`.
+  words from `<B>Warning</B>` and `<b>Warning</b>`. (#3043)
 - Ended an SRT or WebVTT cue at a separator line that holds only spaces or a
   tab. `ai-memory-importer document` split cues on empty lines only, so such
   a line merged two cues and the next cue's number and timing line were
