@@ -234,6 +234,8 @@ at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.
 Cells without an explicit address occupy the next column, starting at A in
 each row.
+An explicit empty row separates filled rows whether its XML tag is paired or
+self-closing.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
 part alongside numbered worksheet parts.
 

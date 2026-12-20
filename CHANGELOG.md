@@ -13,6 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Preserved explicit empty rows in XLSX imports when worksheets use
+  self-closing row tags.
 - Stopped `export-okf` from rewriting wikilinks inside code examples, and
   the link index from recording them as links. Both scanned line by line, so
   they missed an indented code block, a fence inside a blockquote and an
