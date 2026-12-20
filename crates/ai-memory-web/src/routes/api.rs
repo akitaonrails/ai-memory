@@ -1377,8 +1377,8 @@ async fn project_overview_handler(
 const SESSION_LIST_MAX_LIMIT: usize = 100;
 pub(crate) const SESSION_OBSERVATIONS_MAX_LIMIT: usize = 200;
 pub(crate) const SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS: usize = 4_000;
-const SESSION_OBSERVATIONS_MIN_BODY_CHARS: usize = 200;
-const SESSION_OBSERVATIONS_MAX_BODY_CHARS: usize = 16_384;
+pub(crate) const SESSION_OBSERVATIONS_MIN_BODY_CHARS: usize = 200;
+pub(crate) const SESSION_OBSERVATIONS_MAX_BODY_CHARS: usize = 16_384;
 
 async fn sessions_handler(
     State(state): State<Arc<WebState>>,

@@ -40,6 +40,9 @@ pub(crate) struct SessionQuery {
     /// holds it.
     #[serde(default, deserialize_with = "blank_as_none")]
     pub at: Option<usize>,
+    /// Per-body character cap, clamped like the API's `body_max_chars`.
+    #[serde(default, deserialize_with = "blank_as_none")]
+    pub body_max_chars: Option<usize>,
     #[serde(flatten)]
     pub usage: crate::operations::UsageQuery,
 }
@@ -104,6 +107,13 @@ pub(crate) async fn handler(
         .limit
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, SESSION_OBSERVATIONS_MAX_LIMIT);
+    let body_max_chars = query
+        .body_max_chars
+        .unwrap_or(SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS)
+        .clamp(
+            super::api::SESSION_OBSERVATIONS_MIN_BODY_CHARS,
+            super::api::SESSION_OBSERVATIONS_MAX_BODY_CHARS,
+        );
     let total = session.observation_count;
     let offset = match query.at {
         Some(at) => {
@@ -149,7 +159,7 @@ pub(crate) async fn handler(
             position: offset + i + 1,
             kind: record.kind,
             title: record.title,
-            body: cap_body(&record.body, SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS),
+            body: cap_body(&record.body, body_max_chars),
             created_at: record.created_at.clone(),
             created_relative: i18n.relative(&record.created_at),
         })
