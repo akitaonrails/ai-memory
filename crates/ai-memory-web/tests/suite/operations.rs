@@ -2056,3 +2056,78 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         .unwrap();
     assert_eq!(popped.body, "Edited request.");
 }
+
+fn as_proxy(builder: axum::http::request::Builder, payload: &Value) -> Request<Body> {
+    builder
+        .extension(AuthLevel::User)
+        .extension(ActorContext {
+            user: Some("carol-proxied".into()),
+            ..ActorContext::default()
+        })
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
+async fn add_operator(store: &Store, username: &str) -> ai_memory_core::UserId {
+    store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: username.into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+}
+
+/// #3060: a trusted-proxy user (`AuthLevel::User` without a database user,
+/// `ScopeCaller::ProxyUser`) can compose, hold, rewrite and release mail on an
+/// ordinary project from the browser, as it can through `/messages/send`.
+#[tokio::test]
+async fn operations_edit_admits_a_trusted_proxy_user_on_an_open_project() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    add_operator(&store, "alice").await;
+    let app = router(store.reader.clone(), wiki);
+
+    let sent = app
+        .clone()
+        .oneshot(as_proxy(send(), &body()))
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::CREATED);
+    let sent: Value = serde_json::from_str(&text(sent).await).unwrap();
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    let scope = json!({"workspace": "team", "project": "app"});
+    let mut edited = scope.clone();
+    edited["subject"] = json!("Proxy subject");
+    edited["body"] = json!("Proxy request.");
+    for (action, payload) in [
+        ("edit", &scope),
+        ("save", &edited),
+        ("edit", &scope),
+        ("release", &scope),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(as_proxy(edit(&id, action), payload))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "{action}"
+        );
+    }
+    let popped = store
+        .writer
+        .pop_message(codex_claim(ws, project), Some(id.parse().unwrap()))
+        .await
+        .unwrap()
+        .expect("the released message is back in the queue");
+    assert_eq!(popped.body, "Proxy request.");
+    assert_eq!(popped.subject.as_deref(), Some("Proxy subject"));
+}

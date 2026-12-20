@@ -376,12 +376,8 @@ async fn authorize_browser_write(
     {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    let caller = ScopeCaller::from_auth(Some(level), viewer.map(|v| v.0));
-    if caller == ScopeCaller::ProxyUser {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
     Ok(BrowserWriter {
-        caller,
+        caller: ScopeCaller::from_auth(Some(level), viewer.map(|v| v.0)),
         distinguishes,
     })
 }
