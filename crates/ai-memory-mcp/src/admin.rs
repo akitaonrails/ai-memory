@@ -4613,8 +4613,12 @@ struct EmbedRequest {
 /// Summary response from `POST /admin/embed`.
 #[derive(Debug, Serialize)]
 pub struct EmbedReport {
-    /// Pages that were actually embedded (zero in dry-run).
+    /// Pages whose body vector was written (zero in dry-run).
     pub embedded: usize,
+    /// Frontmatter `abstract:` vectors written into the L0 abstract stream
+    /// (zero in dry-run). Counted apart from `embedded`, so a page that only
+    /// needed its abstract vector still shows the work done (#3042).
+    pub abstracts_embedded: usize,
     /// Pages skipped because a matching embedding already existed.
     pub skipped: usize,
     /// Pages that failed to embed (read error or provider error).
@@ -4740,6 +4744,7 @@ async fn handle_embed(
 
     let report = EmbedReport {
         embedded: totals.embedded,
+        abstracts_embedded: totals.abstracts_embedded,
         skipped: totals.skipped,
         failed: totals.failed,
         would_embed: totals.would_embed,

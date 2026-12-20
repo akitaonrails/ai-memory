@@ -147,6 +147,12 @@ triggers the same mismatch guard, because the stored `model` identity differs. R
 `ai-memory embed --force` to re-embed a project immediately under the new
 model (or wait for scheduled backfill).
 
+The live `ai-memory embed` report counts body vectors written in
+`embedded` and frontmatter `abstract:` vectors written in
+`abstracts_embedded`, so a page that needed only its abstract vector shows
+up in the second count alone. A dry run's `would_embed` counts pages that
+need either vector.
+
 Existing installs keep their configured provider; `local` is opt-in.
 Fresh-install defaults are decided by benchmark numbers.
 `docs/benchmarks/` has the zero-LLM vs local-embeddings
