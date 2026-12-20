@@ -809,6 +809,19 @@ cercados e indentados, trechos de código inline) do mesmo analisador
 CommonMark que o renderizador web usa, então ignoram exatamente o que o leitor
 vê como código.
 
+As linhas de link seguem o leitor que as gravou, e uma página inalterada não é
+reindexada. `ai_memory_wiki::LINK_SCANNER_VERSION` identifica o que o extrator
+registra; o `serve` a compara com a versão guardada em `backfill_watermarks`
+e, quando o banco está atrasado, deriva de novo uma única vez, em segundo
+plano, os links de cada página mais recente a partir do Markdown guardado,
+regravando só as páginas cujo conjunto mudou
+(`WriterHandle::repair_link_index`, uma transação do escritor por lote). A
+versão só é registrada depois de uma passada completa sem página com falha,
+então uma passada interrompida roda de novo na próxima inicialização. Uma
+reindexação de um arquivo inalterado também atualiza os links daquela página.
+Veja
+[lifecycle-ops.md](lifecycle-ops.md#reparo-do-índice-de-links-na-inicialização).
+
 Como `to_page_id` é um id global e `ReaderPool::page_links` faz o join por
 id sem filtro de projeto, um link resolvido entre projetos aparece como um
 backlink no seu destino sem trabalho extra; `RelatedPage` carrega o `workspace` /

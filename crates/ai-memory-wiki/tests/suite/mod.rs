@@ -6,5 +6,6 @@ mod admission;
 mod admission_bot_wake;
 mod auto_improve_admission;
 mod ledger_files;
+mod link_index_repair;
 mod trust_class;
 mod wiki_git_ledgers;
