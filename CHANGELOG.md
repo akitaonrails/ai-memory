@@ -417,6 +417,8 @@ version in [`docs/changelog/`](docs/changelog/):
   an unedited page repairs examples rewritten by earlier versions. (#2748, #2861)
 - Preserved positional tabs in DOCX imports so values separated by a
   `w:ptab` in Word no longer run together in the extracted text. (#2911)
+- Stopped `ai-memory-importer document` from repeating text boxes in DOCX
+  and PPTX files that store both a modern drawing and a compatibility fallback.
 - Fixed `list-projects` listing every workspace when `--workspace` was
   empty or contained only whitespace. Omit the flag to list all
   workspaces. (#1774, #2879)
