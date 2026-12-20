@@ -447,6 +447,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `memory_message_send` and `/messages/send` accepting an empty or
+  whitespace-only `to_environment` and queuing the message as shared mail
+  any client could claim. An explicit blank label is now refused and nothing
+  is queued; an omitted or `null` field still sends shared mail. (#3045)
 - Fixed registration of the Hermes memory provider and restored prompt
   capture and prefetch on the Hermes worker. Queued prompts keep their
   original session ID when Hermes switches sessions. (#2183, #3027)

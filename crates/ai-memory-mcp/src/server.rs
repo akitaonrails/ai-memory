@@ -2017,6 +2017,20 @@ fn declared_environment(
         .transpose()
 }
 
+/// Parse the `to_environment` a sender addresses (#3008). Unlike a receiver's
+/// declaration, an explicit blank is refused rather than read as shared
+/// delivery (#3045): a sender interpolating an unset machine name would
+/// otherwise queue mail any machine could claim. Omitted or `null` is shared.
+fn addressed_environment(
+    raw: Option<&str>,
+) -> Result<Option<ai_memory_core::EnvironmentLabel>, McpError> {
+    raw.map(|raw| {
+        ai_memory_core::EnvironmentLabel::parse(raw)
+            .map_err(|reason| McpError::invalid_params(format!("to_environment: {reason}"), None))
+    })
+    .transpose()
+}
+
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 struct MessageSendArgs {
     /// Recipient workspace. REQUIRED — names the other project's inbox to
@@ -9245,8 +9259,7 @@ impl AiMemoryServer {
                 None,
             ));
         }
-        let to_environment =
-            declared_environment(args.to_environment.as_deref(), "to_environment")?;
+        let to_environment = addressed_environment(args.to_environment.as_deref())?;
         let sender = crate::actor::actor_from_parts(&parts);
         let to_session = self
             .addressed_session(

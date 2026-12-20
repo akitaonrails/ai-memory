@@ -139,7 +139,8 @@ only makes sense on one machine or setup ("rebuild the cache on the laptop",
   `--to-environment`, `/messages/send` `to_environment`). A label is 1 to 64
   characters: lowercase letters, digits, `.`, `_` and `-`, starting with a
   letter or digit (`laptop`, `ci-runner-2`, `build.eu`). Anything else is
-  refused and nothing is queued.
+  refused and nothing is queued, including an empty or whitespace-only
+  label. Omit the field (or send `null`) for shared mail.
 - A receiving client declares its label with `environment` on
   `memory_message_pop`, and on `memory_message_list` with
   `claimable_only: true` (`/messages/pop` and `GET /messages` take the same

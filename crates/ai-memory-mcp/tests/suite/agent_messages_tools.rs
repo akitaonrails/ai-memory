@@ -591,6 +591,53 @@ async fn measured_evidence_within_char_budget_and_truncation_marker_survive() {
     );
 }
 
+/// An explicitly supplied blank `to_environment` is refused on send with
+/// nothing queued (#3045), so an unset machine name interpolated by a sender
+/// cannot turn addressed mail into shared mail any client may claim. Control:
+/// omitted and `null` still queue shared mail a pop without a label claims.
+#[tokio::test]
+async fn blank_to_environment_is_refused_on_send_and_null_stays_shared() {
+    let h = harness().await;
+    for blank in ["", "   "] {
+        let refused = call_rpc(
+            &h.router,
+            "memory_message_send",
+            json!({
+                "from_workspace": WS, "from_project": A,
+                "to_workspace": WS, "to_project": B,
+                "body": "x", "to_environment": blank,
+            }),
+        )
+        .await;
+        assert!(
+            refused
+                .to_string()
+                .contains("to_environment: invalid environment label"),
+            "{blank:?}: {refused}"
+        );
+    }
+    assert!(list(&h.router, B, "inbox").await.is_empty());
+
+    for shared in [None, Some(Value::Null)] {
+        let mut args = json!({
+            "from_workspace": WS, "from_project": A,
+            "to_workspace": WS, "to_project": B, "body": "shared",
+        });
+        if let Some(value) = shared {
+            args["to_environment"] = value;
+        }
+        let sent = call(&h.router, "memory_message_send", args).await;
+        assert!(sent["to_environment"].is_null(), "{sent}");
+        let popped = call(
+            &h.router,
+            "memory_message_pop",
+            json!({ "workspace": WS, "project": B }),
+        )
+        .await;
+        assert_eq!(popped["message"]["id"], sent["message_id"], "{popped}");
+    }
+}
+
 /// `to_environment` (#3008) routes inside the recipient inbox: a pop that
 /// declares no `environment`, or another one, gets nothing by queue or by id,
 /// and `claimable_only` leaves the message out for it; a pop naming another
