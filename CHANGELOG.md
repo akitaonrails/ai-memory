@@ -439,8 +439,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - The `ai-memory-durable-pages` skill no longer pins every architectural
   decision it records. It pins one only when the user asks or when the
   decision is a standing rule for every session, and a superseded decision is
-  rewritten without its pin. Pinned pages go into every session's starting
-  context, which a project with many decisions filled with them. Run
+  rewritten without its pin. Every pinned page loads into each session's
+  starting context, so a project with many decisions filled it. Run
   `ai-memory install-skills` (or update the plugin) to get the new skill.
   Decisions pinned before stay pinned until `memory_patch_page` with
   `pinned: false` unpins them. (#2959)
