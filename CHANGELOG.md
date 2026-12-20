@@ -21,6 +21,9 @@ version in [`docs/changelog/`](docs/changelog/):
   the web renderer uses. Links in nested list items and indented paragraph
   continuations still count. An existing page keeps its old link rows until
   its body next changes. (#3041)
+- Decoded character references in Markdown link destinations when indexing
+  wiki backlinks. Existing link targets refresh when the page is rewritten
+  or reindexed.
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the

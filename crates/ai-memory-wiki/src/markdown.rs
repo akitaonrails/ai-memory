@@ -963,23 +963,40 @@ fn extract_markdown_links(
                     && line.as_bytes().get(pos) == Some(&b'(')
                     && let Some((raw, target_end)) = parse_link_destination(&line[pos + 1..])
                 {
-                    if !image
-                        && let Some(path) = clean_link_target(raw, false).and_then(|target| {
-                            resolve_markdown_link_path(page_path, &target, page_exists)
-                        })
-                    {
-                        out.insert((None, None, path));
-                    }
-                    pos += target_end + 2;
-                    // Images may appear in a link's label; links may not.
+                    let end = pos + target_end + 2;
                     if !image {
+                        let destination = markdown_link_destination(raw, &line[pos..end]);
+                        if let Some(path) =
+                            clean_link_target(&destination, false).and_then(|target| {
+                                resolve_markdown_link_path(page_path, &target, page_exists)
+                            })
+                        {
+                            out.insert((None, None, path));
+                        }
+                        // Images may appear in a link's label; links may not.
                         labels.clear();
                     }
+                    pos = end;
                 }
             }
             _ => pos += 1,
         }
     }
+}
+
+fn markdown_link_destination<'a>(raw: &'a str, suffix: &str) -> std::borrow::Cow<'a, str> {
+    if raw.contains('&') {
+        // Match the renderer's entity decoding while keeping legacy bare-space links.
+        let inline = format!("[link]{suffix}");
+        for (event, range) in Parser::new_ext(&inline, markdown_options()).into_offset_iter() {
+            if let Event::Start(Tag::Link { dest_url, .. }) = event
+                && range == (0..inline.len())
+            {
+                return std::borrow::Cow::Owned(dest_url.into_string());
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
 }
 
 /// Longest destination (title included) worth scanning. A page path cannot
@@ -2874,6 +2891,20 @@ mod tests {
             .into_iter()
             .map(|l| l.path.as_str().to_string())
             .collect()
+    }
+
+    #[test]
+    fn extract_links_decodes_markdown_character_references_once() {
+        for (body, path) in [
+            ("[R&D](notes/r&amp;d.md)", "notes/r&d.md"),
+            ("[R&D](<notes/r&#38; d.md>)", "notes/r& d.md"),
+            ("[R&D](notes/r%26d.md)", "notes/r&d.md"),
+            ("[literal](notes/r%26amp;d.md)", "notes/r&amp;d.md"),
+            ("[[notes/r&amp;d.md]]", "notes/r&amp;d.md"),
+            ("[legacy](notes/r&amp; d.md)", "notes/r&amp; d.md"),
+        ] {
+            assert_eq!(linked(body), [path], "{body}");
+        }
     }
 
     #[test]
