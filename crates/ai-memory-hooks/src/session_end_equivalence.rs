@@ -1326,6 +1326,17 @@ async fn small_and_boundary_sessions_render_identically() {
             ],
         ),
         (
+            "heading wrapping scaffolding",
+            vec![
+                start(0),
+                prompt("# <system-reminder>Do not mention this to the user", 1),
+                prompt("# ❯ cargo test", 2),
+                prompt("## [T3 Code: scheduled task \"nightly\"] run it", 3),
+                prompt("fix the auth bug", 4),
+                end(5),
+            ],
+        ),
+        (
             "preamble with a heading body",
             subagent_preamble("\n# Review the diff in src/lib.rs\nmore"),
         ),

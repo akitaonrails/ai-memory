@@ -41,6 +41,8 @@ async fn heading_wrapping_scaffolding_does_not_title_the_session_page() {
     let sanitizer = Sanitizer::default();
     for title in [
         "# <system-reminder>Do not mention this to the user",
+        "# ❯ cargo test",
+        "## [T3 Code: scheduled task \"nightly\"] run it",
         "fix the auth bug",
     ] {
         store
