@@ -33,6 +33,9 @@ async-trait.workspace = true
 # Admission webhook chain (sync HTTP calls before page persistence).
 reqwest.workspace = true
 futures-util.workspace = true
+# Finds the code the web renderer shows verbatim, so links inside it are
+# neither indexed nor rewritten on export.
+pulldown-cmark.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
