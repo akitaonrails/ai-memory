@@ -23,7 +23,7 @@ version in [`docs/changelog/`](docs/changelog/):
   its body next changes. (#3041)
 - Decoded character references in Markdown link destinations when indexing
   wiki backlinks. Existing link targets refresh when the page is rewritten
-  or reindexed.
+  or reindexed. (#3070)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
