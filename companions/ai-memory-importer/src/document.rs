@@ -1340,6 +1340,11 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
 
 fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
+    // SubRip also accepts uppercase emphasis tags. Match the whole tag
+    // so comparisons like `A < B > C` survive.
+    if !webvtt && matches!(value, "B" | "I" | "U") {
+        return true;
+    }
     // SubRip uses font tags for text styling and allows HTML-like attributes.
     // Match the complete tag name so literal text such as `<font-size>` stays.
     if !webvtt
@@ -2674,6 +2679,19 @@ mod tests {
             extract_transcript(input, false).unwrap().trim(),
             "AT&amp;T &lt;b&gt;literal&lt;/b&gt; &#65;"
         );
+    }
+
+    #[test]
+    fn subrip_matches_emphasis_tags_case_insensitively() {
+        let cue = "<B>WARNING</b> <i>Recheck</I> <U>today</U>. <Button> <I-tag> 1 < 2";
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{cue}\n");
+        assert_eq!(
+            extract_transcript(input.as_bytes(), false).unwrap().trim(),
+            "WARNING Recheck today. <Button> <I-tag> 1 < 2"
+        );
+        let comparisons = "A < B > C. A < I > C. A < U > C.";
+        assert_eq!(clean_transcript_markup(comparisons, false), comparisons);
+        assert_eq!(clean_transcript_markup("<B>Text</B>", true), "<B>Text</B>");
     }
 
     #[test]
