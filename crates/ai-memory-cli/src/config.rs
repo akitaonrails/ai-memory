@@ -1061,6 +1061,9 @@ pub struct RuntimeEnv {
     appdata: Option<PathBuf>,
     google_cloud_project: Option<String>,
     google_cloud_location: Option<String>,
+    aws_bearer_token_bedrock: Option<SecretString>,
+    aws_region: Option<String>,
+    aws_default_region: Option<String>,
     hook_spool_max_attempts: Option<String>,
     run_require_server: Option<String>,
 }
@@ -1131,6 +1134,11 @@ impl RuntimeEnv {
             appdata: env_path("APPDATA"),
             google_cloud_project: env_string("GOOGLE_CLOUD_PROJECT"),
             google_cloud_location: env_string("GOOGLE_CLOUD_LOCATION"),
+            // The names the AWS SDKs and CLI read, so a shell already set up
+            // for Bedrock needs nothing ai-memory-specific.
+            aws_bearer_token_bedrock: env_secret("AWS_BEARER_TOKEN_BEDROCK"),
+            aws_region: env_string("AWS_REGION"),
+            aws_default_region: env_string("AWS_DEFAULT_REGION"),
             hook_spool_max_attempts: std::env::var("AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS").ok(),
             // A flat env var (not `AI_MEMORY_RUN__REQUIRE_SERVER`, which
             // figment's `__` split would map onto `run.require_server`) so it
@@ -3794,7 +3802,7 @@ impl Config {
         let provider = provider_choice_from_str(provider_raw).ok_or_else(|| {
             LlmError::NotConfigured(format!(
                 "AI_MEMORY_LLM_PROVIDER={provider_raw} is not one of \
-                 anthropic|openai|gemini|vertex|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
+                 anthropic|openai|gemini|vertex|bedrock|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
             ))
         })?;
         self.make_provider_config(
@@ -3833,8 +3841,17 @@ impl Config {
                 }
                 ProviderChoice::OpenCode => OPENCODE_DEFAULT_MODEL.to_string(),
                 ProviderChoice::Cursor => CURSOR_DEFAULT_MODEL.to_string(),
+                ProviderChoice::Bedrock => {
+                    return Err(LlmError::NotConfigured(
+                        "AI_MEMORY_LLM_MODEL must be set explicitly for bedrock: which \
+                         models and inference profiles (us.…, eu.…, global.…) an account \
+                         can call depends on its region and model access"
+                            .into(),
+                    ));
+                }
             },
         };
+        let base_url = self.provider_endpoint(provider, base_url)?;
         Ok(ProviderConfig {
             provider,
             model,
@@ -3931,7 +3948,7 @@ impl Config {
         let provider = provider_choice_from_str(provider_raw).ok_or_else(|| {
             LlmError::NotConfigured(format!(
                 "{path}.provider={provider_raw} is not one of \
-                 anthropic|openai|gemini|vertex|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
+                 anthropic|openai|gemini|vertex|bedrock|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
             ))
         })?;
         let model = non_empty(Some(profile.model.as_str()))
@@ -4429,6 +4446,7 @@ impl Config {
             ProviderChoice::OpenCode => self.runtime_env.opencode_api_key.clone(),
             ProviderChoice::Cursor => None,
             ProviderChoice::Vertex => None,
+            ProviderChoice::Bedrock => self.runtime_env.aws_bearer_token_bedrock.clone(),
         }
     }
 
@@ -4649,9 +4667,31 @@ impl Config {
     /// [`Self::provider_config`] does, so `llm-test` exercises the endpoint
     /// `serve` will use — including an `opencode` override onto Zen, and the
     /// same refusal to inherit an ambient `LLM_BASE_URL`.
-    #[must_use]
-    pub fn llm_test_base_url(&self, provider: ProviderChoice) -> Option<String> {
-        self.resolve_base_url(provider)
+    ///
+    /// # Errors
+    /// Returns [`LlmError::NotConfigured`] when `bedrock` would build its
+    /// endpoint from an `AWS_REGION` that is not a region name.
+    pub fn llm_test_base_url(&self, provider: ProviderChoice) -> LlmResult<Option<String>> {
+        self.provider_endpoint(provider, self.resolve_base_url(provider))
+    }
+
+    /// The endpoint a provider gets when no base URL was configured for it.
+    /// Only `bedrock` has one to derive: its host names the AWS region, read
+    /// from `AWS_REGION`, else `AWS_DEFAULT_REGION`, as the AWS SDKs do. An
+    /// explicit base URL (a FIPS or VPC endpoint) wins over the region.
+    fn provider_endpoint(
+        &self,
+        provider: ProviderChoice,
+        base_url: Option<String>,
+    ) -> LlmResult<Option<String>> {
+        if provider != ProviderChoice::Bedrock || base_url.is_some() {
+            return Ok(base_url);
+        }
+        let env = &self.runtime_env;
+        non_empty(env.aws_region.as_deref())
+            .or_else(|| non_empty(env.aws_default_region.as_deref()))
+            .map(ai_memory_llm::bedrock_runtime_base_url)
+            .transpose()
     }
 }
 
@@ -4713,6 +4753,7 @@ fn provider_choice_from_str(raw: &str) -> Option<ProviderChoice> {
         "opencode" | "opencode-zen" | "opencode_zen" => ProviderChoice::OpenCode,
         "cursor" => ProviderChoice::Cursor,
         "vertex" | "vertex-ai" | "vertex_ai" => ProviderChoice::Vertex,
+        "bedrock" | "aws-bedrock" | "aws_bedrock" | "amazon-bedrock" => ProviderChoice::Bedrock,
         _ => return None,
     })
 }
@@ -10434,6 +10475,159 @@ input_token_safety_margin = {margin}
         assert_eq!(provider.auth.source(), CredentialSource::TokenFile);
     }
 
+    fn bedrock_config(runtime_env: RuntimeEnv) -> Config {
+        Config {
+            llm_provider: Some("bedrock".into()),
+            llm_model: Some("us.anthropic.claude-haiku-4-5-20251001-v1:0".into()),
+            runtime_env: RuntimeEnv {
+                aws_bearer_token_bedrock: Some(SecretString::from("bedrock-key")),
+                ..runtime_env
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn bedrock_provider_reads_its_key_and_region_from_the_aws_env() {
+        let cfg = bedrock_config(RuntimeEnv {
+            aws_region: Some("eu-central-1".into()),
+            aws_default_region: Some("us-west-2".into()),
+            ..RuntimeEnv::default()
+        });
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+
+        assert_eq!(provider.provider, ProviderChoice::Bedrock);
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://bedrock-runtime.eu-central-1.amazonaws.com"),
+            "AWS_REGION wins over AWS_DEFAULT_REGION, as in the AWS SDKs"
+        );
+        assert_eq!(
+            provider.auth.require_api_key().unwrap().expose_secret(),
+            "bedrock-key"
+        );
+        assert_eq!(
+            provider.auth.source(),
+            CredentialSource::Environment {
+                name: "AWS_BEARER_TOKEN_BEDROCK"
+            }
+        );
+    }
+
+    #[test]
+    fn bedrock_provider_falls_back_to_aws_default_region() {
+        let cfg = bedrock_config(RuntimeEnv {
+            aws_default_region: Some("us-west-2".into()),
+            ..RuntimeEnv::default()
+        });
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://bedrock-runtime.us-west-2.amazonaws.com")
+        );
+    }
+
+    /// A FIPS, VPC or other private endpoint is set as a base URL, which wins
+    /// over the region.
+    #[test]
+    fn an_explicit_base_url_wins_over_the_bedrock_region() {
+        let cfg = Config {
+            llm_base_url: Some("https://bedrock-runtime-fips.us-east-1.amazonaws.com".into()),
+            ..bedrock_config(RuntimeEnv {
+                aws_region: Some("eu-central-1".into()),
+                ..RuntimeEnv::default()
+            })
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://bedrock-runtime-fips.us-east-1.amazonaws.com")
+        );
+    }
+
+    /// The region is spliced into the host the key is sent to.
+    #[test]
+    fn a_bedrock_region_that_is_not_a_region_name_is_refused() {
+        let cfg = bedrock_config(RuntimeEnv {
+            aws_region: Some("evil.example/x#".into()),
+            ..RuntimeEnv::default()
+        });
+
+        let error = cfg.llm_provider_config().unwrap_err().to_string();
+
+        assert!(error.contains("not a region name"), "{error}");
+        assert!(
+            cfg.llm_test_base_url(ProviderChoice::Bedrock).is_err(),
+            "llm-test resolves the endpoint the same way"
+        );
+    }
+
+    #[test]
+    fn bedrock_without_a_region_fails_when_the_provider_is_built() {
+        let cfg = bedrock_config(RuntimeEnv::default());
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(provider.base_url, None);
+        let error = match build_provider(provider) {
+            Ok(_) => panic!("bedrock must not build without a region"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("AWS_REGION"), "{error}");
+    }
+
+    /// Model access and the inference-profile prefix (`us.`, `eu.`,
+    /// `global.`) differ per account and region, so there is no safe default.
+    #[test]
+    fn bedrock_requires_an_explicit_model() {
+        let cfg = Config {
+            llm_model: None,
+            ..bedrock_config(RuntimeEnv {
+                aws_region: Some("us-east-1".into()),
+                ..RuntimeEnv::default()
+            })
+        };
+
+        let error = cfg.llm_provider_config().unwrap_err().to_string();
+
+        assert!(error.contains("AI_MEMORY_LLM_MODEL"), "{error}");
+    }
+
+    #[test]
+    fn a_bedrock_fallback_takes_its_key_from_api_key_env_and_its_host_from_the_region() {
+        let cfg = Config {
+            runtime_env: RuntimeEnv {
+                aws_region: Some("ap-northeast-1".into()),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+        let profile = FallbackProfile {
+            provider: "aws-bedrock".into(),
+            model: "amazon.nova-lite-v1:0".into(),
+            api_key_env: Some("BEDROCK_FALLBACK_KEY".into()),
+            ..FallbackProfile::default()
+        };
+
+        let provider_cfg = cfg
+            .fallback_provider_config(0, &profile, Some(SecretString::from("fallback-key")))
+            .unwrap();
+
+        assert_eq!(provider_cfg.provider, ProviderChoice::Bedrock);
+        assert_eq!(
+            provider_cfg.base_url.as_deref(),
+            Some("https://bedrock-runtime.ap-northeast-1.amazonaws.com")
+        );
+        assert_eq!(
+            provider_cfg.auth.require_api_key().unwrap().expose_secret(),
+            "fallback-key"
+        );
+    }
+
     #[test]
     fn gcloud_adc_file_follows_cloudsdk_config_then_the_platform_default() {
         let file = "application_default_credentials.json";
@@ -11837,9 +12031,10 @@ fn llm_test_base_url_resolves_per_provider_like_serve_does() {
         },
         ..Config::default()
     };
-    assert_eq!(cfg.llm_test_base_url(ProviderChoice::Gemini), None);
+    assert_eq!(cfg.llm_test_base_url(ProviderChoice::Gemini).unwrap(), None);
     assert_eq!(
         cfg.llm_test_base_url(ProviderChoice::OpenAiCompat)
+            .unwrap()
             .as_deref(),
         Some("http://localhost:11434")
     );

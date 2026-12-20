@@ -26,6 +26,9 @@
 //!   Draft-2020-12 keywords stripped before send).
 //! * **Vertex**: the same Gemini request through Vertex AI, with an OAuth
 //!   token from Google Application Default Credentials instead of an API key.
+//! * **Bedrock**: the Converse API with a single `result` tool, forced through
+//!   `toolChoice` on the models that accept it (Claude, Nova) and left on
+//!   `auto` elsewhere, where the JSON may come back as text.
 //! * **Cursor**: the logged-in `agent` CLI in `--mode ask`. No HTTP client
 //!   and no copied token; `--yolo` is never passed and the child gets an
 //!   allowlisted environment because the prompt is captured session text.
@@ -77,6 +80,7 @@ pub const OPENROUTER_X_TITLE: &str = "ai-memory";
 
 pub mod anthropic;
 pub mod auth;
+pub mod bedrock;
 pub mod codex;
 pub mod copilot;
 pub mod cursor_agent;
@@ -123,6 +127,7 @@ pub use auth::{
     AuthRequirement, CodexAuth, CopilotAuth, Credential, CredentialSource, CursorAuth,
     ProviderAuth, VertexAuth,
 };
+pub use bedrock::{BedrockProvider, bedrock_runtime_base_url};
 pub use codex::CodexProvider;
 pub use copilot::{
     COPILOT_DEFAULT_EMBED_DIM, COPILOT_DEFAULT_EMBED_MODEL, COPILOT_INTEGRATION_ID,

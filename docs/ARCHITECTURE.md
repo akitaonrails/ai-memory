@@ -1788,9 +1788,10 @@ stopwords or adding a ranking signal.
 **LLM provider env** (opt-in):
 ```
 AI_MEMORY_LLM_PROVIDER     anthropic | anthropic-oauth | openai | openai-oauth | codex | copilot |
-                           cursor | gemini | openai-compat | opencode | vertex
+                           cursor | gemini | openai-compat | opencode | vertex | bedrock
 AI_MEMORY_LLM_MODEL        optional when the provider has a default; e.g. claude-haiku-4-5, gpt-5.4-mini
-ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / LLM_API_KEY
+ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / LLM_API_KEY / AWS_BEARER_TOKEN_BEDROCK
+AWS_REGION / AWS_DEFAULT_REGION  bedrock only: the bedrock-runtime region
 AI_MEMORY_LLM_API_KEY_FILE openai-compat only: read the key from this file instead of
                            LLM_API_KEY (`llm_api_key_file`); re-read once after a 401,
                            so a rotated token reaches a running server
@@ -1901,7 +1902,7 @@ api_key_env = "GEMINI_API_KEY"
 ```
 
 `api_key_env` is required for any provider that needs an API key
-(`anthropic`, `openai`, `gemini`, `opencode`; optional for `openai-compat`,
+(`anthropic`, `openai`, `gemini`, `opencode`, `bedrock`; optional for `openai-compat`,
 which may run keyless). It is never inherited from the primary's own
 fixed env var, so a fallback cannot look configured while actually
 resolving no credential. It is optional only for a provider with a native

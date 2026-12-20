@@ -9,6 +9,7 @@ use std::time::Duration;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::AnthropicProvider;
+use crate::BedrockProvider;
 use crate::CodexProvider;
 use crate::CopilotEmbedder;
 use crate::CopilotProvider;
@@ -53,6 +54,8 @@ pub enum ProviderChoice {
     /// Google Gemini through Vertex AI, billed to a Google Cloud project and
     /// authenticated with Application Default Credentials.
     Vertex,
+    /// Amazon Bedrock Converse API, authenticated with a Bedrock API key.
+    Bedrock,
 }
 
 impl ProviderChoice {
@@ -71,6 +74,7 @@ impl ProviderChoice {
             Self::OpenCode => "opencode",
             Self::Cursor => "cursor",
             Self::Vertex => "vertex",
+            Self::Bedrock => "bedrock",
         }
     }
 
@@ -99,6 +103,9 @@ impl ProviderChoice {
             },
             Self::Cursor => AuthRequirement::CursorCli,
             Self::Vertex => AuthRequirement::GoogleAdc,
+            Self::Bedrock => AuthRequirement::RequiredApiKey {
+                env_var: "AWS_BEARER_TOKEN_BEDROCK",
+            },
         }
     }
 
@@ -158,7 +165,7 @@ pub struct ProviderConfig {
     /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
     /// `generationConfig.thinkingConfig`). `None` leaves the provider default
     /// (for Gemini / Vertex: `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
-    /// non-lite, omitted elsewhere). Copilot and Cursor ignore it.
+    /// non-lite, omitted elsewhere). Copilot, Cursor and Bedrock ignore it.
     pub reasoning_effort: Option<crate::ReasoningEffort>,
     /// Operator-supplied HTTP headers sent on every chat request. Gateways
     /// that require a caller-identifying header (OpenCode asks for
@@ -514,6 +521,21 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
                     .with_extra_headers(extra_headers),
             ))
         }
+        ProviderChoice::Bedrock => {
+            let key = config.auth.require_api_key()?;
+            // The config layer turns AWS_REGION into the runtime host; a bare
+            // ProviderConfig without one has nowhere to send the key.
+            let base = config.base_url.ok_or_else(|| {
+                LlmError::NotConfigured(
+                    "bedrock needs a region: set AWS_REGION (or AWS_DEFAULT_REGION)".into(),
+                )
+            })?;
+            Ok(Arc::new(
+                BedrockProvider::new(key, config.model, base)?
+                    .with_timeout_secs(timeout)
+                    .with_extra_headers(extra_headers),
+            ))
+        }
         ProviderChoice::OpenAiCompat => {
             let base = config
                 .base_url
@@ -658,6 +680,7 @@ mod tests {
             ProviderChoice::Codex,
             ProviderChoice::Cursor,
             ProviderChoice::Vertex,
+            ProviderChoice::Bedrock,
         ] {
             assert!(
                 !choice.endpoint_is_operator_chosen(),
@@ -720,6 +743,57 @@ mod tests {
             ProviderChoice::Vertex.auth_requirement(),
             AuthRequirement::GoogleAdc
         );
+        assert_eq!(ProviderChoice::Bedrock.name(), "bedrock");
+        assert_eq!(
+            ProviderChoice::Bedrock.auth_requirement(),
+            AuthRequirement::RequiredApiKey {
+                env_var: "AWS_BEARER_TOKEN_BEDROCK"
+            }
+        );
+    }
+
+    fn bedrock_config(api_key: Option<&str>, base_url: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            provider: ProviderChoice::Bedrock,
+            model: "amazon.nova-lite-v1:0".into(),
+            auth: ProviderAuth::required_api_key_from_env(
+                "AWS_BEARER_TOKEN_BEDROCK",
+                api_key.map(|key| SecretString::from(key.to_string())),
+            ),
+            base_url: base_url.map(str::to_string),
+            compat_strict: false,
+            compat_disable_thinking: false,
+            compat_stream: None,
+            request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
+            reasoning_effort: None,
+            extra_headers: crate::ExtraHeaders::default(),
+            request_metadata_headers: false,
+        }
+    }
+
+    #[test]
+    fn bedrock_without_a_key_or_a_region_fails_before_any_request() {
+        let no_key = build_provider(bedrock_config(
+            None,
+            Some("https://bedrock-runtime.us-east-1.amazonaws.com"),
+        ));
+        assert!(
+            matches!(no_key, Err(LlmError::NotConfigured(ref msg)) if msg.contains("AWS_BEARER_TOKEN_BEDROCK")),
+            "{:?}",
+            no_key.err()
+        );
+        let no_region = build_provider(bedrock_config(Some("k"), None));
+        assert!(
+            matches!(no_region, Err(LlmError::NotConfigured(ref msg)) if msg.contains("AWS_REGION")),
+            "{:?}",
+            no_region.err()
+        );
+        let provider = build_provider(bedrock_config(
+            Some("k"),
+            Some("https://bedrock-runtime.us-east-1.amazonaws.com"),
+        ))
+        .unwrap();
+        assert_eq!(provider.name(), "bedrock");
     }
 
     #[test]

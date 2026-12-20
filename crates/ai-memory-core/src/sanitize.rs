@@ -779,7 +779,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // closing quote (`"abc"tail`, shell concatenation) stays part of the
     // value; a JSON delimiter after the quote ends it.
     (
-        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY|AWS_BEARER_TOKEN_BEDROCK)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Generic env-var catch-all: any *_KEY / *_TOKEN / *_SECRET /
@@ -1689,6 +1689,28 @@ mod tests {
             s().scrub(&format!("secret_key_base = '{secret}'")),
             "[REDACTED:env_secret]"
         );
+    }
+
+    /// `AWS_BEARER_TOKEN_BEDROCK` ends in `_BEDROCK`, outside every suffix the
+    /// generic env rule accepts, so a Bedrock API key exported in a shell
+    /// reached storage verbatim.
+    #[test]
+    fn scrubs_the_bedrock_api_key_variable() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "FAKEbedrock0000".repeat(6);
+        for input in [
+            format!("AWS_BEARER_TOKEN_BEDROCK={secret}"),
+            format!("export AWS_BEARER_TOKEN_BEDROCK={secret}"),
+            format!("$env:AWS_BEARER_TOKEN_BEDROCK = \"{secret}\""),
+            format!(r#"{{"AWS_BEARER_TOKEN_BEDROCK":"{secret}"}}"#),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(&secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:env_secret]"), "{input} -> {out}");
+        }
+        // The control: naming the variable without a value stays readable.
+        let keep = "set AWS_BEARER_TOKEN_BEDROCK before running llm-test";
+        assert_eq!(s().scrub(keep), keep);
     }
 
     /// The control: the name with no value assigned stays readable, and so
