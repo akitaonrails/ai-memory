@@ -68,8 +68,9 @@ The builtin wiki also serves `GET {web_slug}/w/{workspace}/{project}/h/{*path}`
 `GET {web_slug}/w/{workspace}/{project}/s/{session_id}` (a session's
 observations in capture order, a page at a time, through the same readers,
 visibility rule and caps as §4.11 and §4.12; `offset`, `limit` clamped
-`1..=200`, default `50`, and `at` to jump to the page holding a 1-based
-position). Both follow the same per-project read rule as the page view.
+`1..=200`, default `50`, `at` to jump to the page holding a 1-based
+position, and `body_max_chars` clamped `200..=16384`, default `4000`, as in
+§4.12; a page that cut a body short links to itself at `16384`). Both follow the same per-project read rule as the page view.
 The builtin wiki also serves `GET {web_slug}/graph` (the HTML twin of
 §4.9: a circular SVG of projects plus a table of page-level edges) and
 `GET {web_slug}/w/{workspace}/{project}/graph` (the HTML twin of §4.9.1).

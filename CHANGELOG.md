@@ -24,6 +24,11 @@ version in [`docs/changelog/`](docs/changelog/):
   as `AI_MEMORY_LLM_MODEL`. The sanitizer now
   also redacts `AWS_BEARER_TOKEN_BEDROCK=` assignments, which the generic
   `*_TOKEN` rule missed because the name ends in `_BEDROCK`. (#3066)
+- Added a **Show full observation bodies** link to the web session timeline.
+  It appears when a page cuts an observation body at the default 4000
+  characters and reloads the page at the 16384-character maximum. The timeline
+  also accepts `body_max_chars` with the same bounds as the API, and paging
+  keeps it. (#3056)
 - Added `abstracts_embedded` to the `ai-memory embed` / `POST /admin/embed`
   report: the number of frontmatter `abstract:` vectors written. `embedded`
   counts body vectors only, so a live run that repaired just a missing
