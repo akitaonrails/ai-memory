@@ -1007,7 +1007,7 @@ ai_memory_ignore_paths_for_marker() {
     # Grab everything after `ignore_paths = [` up to the matching `]`.
     ai_memory_strip_utf8_bom <"$marker" \
         | LC_ALL=C awk '
-            BEGIN { in_arr = 0; buf = "" }
+            BEGIN { in_arr = 0; buf = ""; in_section = 0 }
             /^[[:space:]]*\[capture\]/ { in_section = 1; next }
             /^\[/ { in_section = 0 }
             in_section && /ignore_paths[[:space:]]*=/ {
@@ -1017,6 +1017,16 @@ ai_memory_ignore_paths_for_marker() {
                 if (line ~ /\[/) { in_arr = 1; buf = line }
                 else if (in_arr) { buf = buf " " line }
                 if (in_arr && line ~ /\]/) {
+                    gsub(/.*\[/, "", buf)
+                    gsub(/\].*/, "", buf)
+                    print buf
+                    in_arr = 0; buf = ""
+                }
+                next
+            }
+            in_arr {
+                buf = buf " " $0
+                if ($0 ~ /\]/) {
                     gsub(/.*\[/, "", buf)
                     gsub(/\].*/, "", buf)
                     print buf
