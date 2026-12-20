@@ -80,7 +80,7 @@ async function until(predicate, message) {
 const root = process.cwd();
 const info = (id, parentID) => ({ id, title: id, location: { directory: root }, parentID });
 const records = new Map([["root-a", info("root-a")], ["root-b", { ...info("root-b"), location: { directory: root + "/beta" } }],
-  ["child", info("child", "root-a")], ["root-slow", info("root-slow")], ["root-c", info("root-c")]]);
+  ["child", info("child", "root-a")], ["root-slow", info("root-slow")], ["root-c", info("root-c")], ["root-r", info("root-r")]]);
 const a = host(root, records);
 const b = host(root + "/beta", records);
 const disposeA = await plugin.setup(a.ctx);
@@ -137,14 +137,34 @@ try {
   const checkpointParts = (summary) => [{ role: "user", content: [{ type: "text", text: `<conversation-checkpoint>\n<summary>\n${summary}\n</summary>\n</conversation-checkpoint>` }] }];
   a.emit({ type: "session.compaction.started", data: { sessionID: "root-a", reason: "auto" } });
   await until(() => requests.some((r) => r.url.searchParams.get("event") === "pre-compact"), "compaction start captured");
-  const summaryRequest = { sessionID: "root-a", system: [] };
+  // #3063: the compaction request shares the agent loop's cached prefix, so
+  // its `system` carries exactly the parts the latest `context` request got,
+  // and the note rides as a message after the conversation.
+  const conversation = [{ role: "user", content: [{ type: "text", text: "remember alpha" }] }];
+  const summaryRequest = { sessionID: "root-a", system: [], messages: [...conversation] };
   await a.hooks.get("session.compaction")(summaryRequest);
-  assert.equal(summaryRequest.system.length, 1);
-  assert.equal(summaryRequest.system[0].type, "text");
-  assert.ok(summaryRequest.system[0].text.includes("(root-a)"), summaryRequest.system[0].text);
-  const childSummary = { sessionID: "child", system: [] };
+  assert.deepEqual(summaryRequest.system, next.system, "compaction system must match the agent loop's");
+  assert.equal(summaryRequest.messages.length, conversation.length + 1);
+  assert.deepEqual(summaryRequest.messages.slice(0, conversation.length), conversation, "the conversation prefix is untouched");
+  const note = summaryRequest.messages.at(-1);
+  assert.equal(note.role, "user");
+  assert.equal(note.content[0].type, "text");
+  assert.ok(note.content[0].text.includes("(root-a)"), note.content[0].text);
+  const childSummary = { sessionID: "child", system: [], messages: [] };
   await a.hooks.get("session.compaction")(childSummary);
-  assert.equal(childSummary.system.length, 0, "a subagent compaction gets no note");
+  assert.equal(childSummary.system.length, 0, "a subagent compaction gets no system parts");
+  assert.equal(childSummary.messages.length, 0, "a subagent compaction gets no note");
+  // The recap the agent loop carried stays in the compaction request even
+  // though `session.compaction.started` drops it before that request runs.
+  await a.hooks.get("session.prompt")({ sessionID: "root-r", messageID: "r1", prompt: { text: "reload context" } });
+  const recapCall = { sessionID: "root-r", system: [], messages: [] };
+  await a.hooks.get("session.context")(recapCall);
+  assert.equal(recapCall.system.length, 2, "handoff and recap ride the agent loop");
+  a.emit({ type: "session.compaction.started", data: { sessionID: "root-r", reason: "auto" } });
+  await until(() => requests.some((r) => r.url.searchParams.get("event") === "pre-compact" && r.payload.sessionID === "root-r"), "root-r compaction start captured");
+  const recapSummary = { sessionID: "root-r", system: [], messages: [] };
+  await a.hooks.get("session.compaction")(recapSummary);
+  assert.deepEqual(recapSummary.system, recapCall.system, "the recap survives into the compaction request");
   a.emit({ type: "session.compaction.ended", data: { sessionID: "root-a", reason: "auto", text: "summary" } });
   a.emit({ type: "session.compaction.ended", data: { sessionID: "child", reason: "auto", text: "summary" } });
   // No wait: OpenCode runs the next model request without waiting for the

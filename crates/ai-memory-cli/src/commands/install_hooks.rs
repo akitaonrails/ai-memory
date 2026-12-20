@@ -5020,6 +5020,11 @@ const OPENCODE2_BINDING: &str = r#"
     // SHA-256 digest of the compaction checkpoint each root session's anchor
     // was armed for.
     const anchorCheckpoints = new Map<SessionID, string>();
+    // The text parts the latest `context` request of each root session added
+    // to `system`. OpenCode builds the compaction request from the same base
+    // `system` but runs only the `compaction` hook on it, so the compaction
+    // hook repeats these parts to keep the cached prefix (#3063).
+    const contextSystem = new Map<SessionID, string[]>();
     const SESSION_MARKER_CAP = 512;
     // Stops listening on unload. Deliveries keep `hookAbort` until the queued
     // events have had their drain budget.
@@ -5186,6 +5191,7 @@ const OPENCODE2_BINDING: &str = r#"
       recapFetches.delete(id);
       anchorFetches.delete(id);
       anchorCheckpoints.delete(id);
+      contextSystem.delete(id);
     }
 
     // After a compaction OpenCode opens the history with the checkpoint, a
@@ -5399,12 +5405,15 @@ const OPENCODE2_BINDING: &str = r#"
         // model requests stop re-asking the server.
         if (failures < HANDOFF_MAX_ATTEMPTS) handoffFetches.delete(id);
       }
+      const added: string[] = [];
       if (handoff) {
         event.system.push({ type: "text", text: handoff });
+        added.push(handoff);
       }
       const recap = await recapFetches.get(id);
       if (recap) {
         event.system.push({ type: "text", text: recap });
+        added.push(recap);
       }
       // Armed from the checkpoint in this request, not on
       // `session.compaction.ended`: OpenCode runs the first request after a
@@ -5419,15 +5428,32 @@ const OPENCODE2_BINDING: &str = r#"
       const anchor = await anchorFetches.get(id);
       if (anchor) {
         event.system.push({ type: "text", text: anchor });
+        added.push(anchor);
       }
+      contextSystem.set(id, added);
     });
-    // The compaction request's own system parts: one line so the summary
-    // keeps the session id. It adds no heading, so the template's `##`
-    // sections stay as the compaction agent writes them.
+    // OpenCode sends the compaction request with the whole conversation so it
+    // reads the agent loop's prompt cache, which matches on the prefix, and
+    // `system` comes first. It runs only this hook on that request
+    // (https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/session/model-request.ts,
+    // `requests.compaction`; https://opencode.ai/docs/compaction/#how-it-works),
+    // so it repeats the parts the latest `context` request added, in the same
+    // order, and appends the session-id note as a message after the
+    // conversation instead of a `system` part. OpenCode appends its summary
+    // prompt after the hook (`session/compaction.ts`, `summarize`). The note
+    // adds no heading, so the template's `##` sections stay as the compaction
+    // agent writes them (#3063).
     const compactionRegistration = await ctx.session.hook("compaction", async (event) => {
       const session = await ensureSession(event.sessionID);
-      if (!session || session.parentID || !recordsSession(session.location.directory)) return;
-      event.system.push({ type: "text", text: compactionNote(event.sessionID) });
+      if (!session || session.parentID) return;
+      for (const text of contextSystem.get(event.sessionID) ?? []) {
+        event.system.push({ type: "text", text });
+      }
+      if (!recordsSession(session.location.directory)) return;
+      event.messages.push({
+        role: "user",
+        content: [{ type: "text", text: compactionNote(event.sessionID) }],
+      } as (typeof event.messages)[number]);
     });
     const beforeRegistration = await ctx.tool.hook("execute.before", async (event) => {
       const session = await ensureSession(event.sessionID);
@@ -15759,9 +15785,15 @@ model = "gpt-5"
         assert!(!plugin.contains("anchorFetches.delete(event.data.sessionID);"));
         assert!(plugin.contains("event.system.push({ type: \"text\", text: anchor });"));
         assert!(plugin.contains("ctx.session.hook(\"compaction\""));
-        assert!(plugin.contains(
+        assert!(!plugin.contains(
             "event.system.push({ type: \"text\", text: compactionNote(event.sessionID) });"
         ));
+        assert!(
+            plugin
+                .contains("content: [{ type: \"text\", text: compactionNote(event.sessionID) }],")
+        );
+        assert!(plugin.contains("for (const text of contextSystem.get(event.sessionID) ?? []) {"));
+        assert!(plugin.contains("contextSystem.delete(id);"));
         assert!(plugin.contains("compactionRegistration,"));
         assert!(!plugin.contains("experimental."));
     }
