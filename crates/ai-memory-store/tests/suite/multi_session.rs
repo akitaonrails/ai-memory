@@ -955,6 +955,109 @@ async fn an_unscoped_write_with_cwd_lands_in_the_cwds_project_not_a_stale_pointe
     );
 }
 
+/// #564 + #2680 combined: when the actor's coordinate resolves to nothing
+/// (Mismatch) but its cwd matches a project, the write must still refuse with
+/// AmbiguousUnscopedWrite rather than landing in the cwd-matched project. The
+/// Mismatch guard precedes the cwd short-circuit precisely to prevent writing
+/// into a project the actor's own pointer no longer names.
+#[tokio::test]
+async fn an_unscoped_write_with_cwd_and_mismatch_pointer_refuses() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+    use ai_memory_core::{ActiveProject, ActiveProjectMode, ActorKey};
+    use ai_memory_store::{ScopeResolutionError, ScopeResolver};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store
+        .writer
+        .get_or_create_workspace("acme".to_string())
+        .await
+        .unwrap();
+    let make = |ident: &'static str, name: &'static str, repo: &'static str| {
+        let writer = store.writer.clone();
+        async move {
+            writer
+                .resolve_project_by_identity(
+                    ws,
+                    RepositoryIdentity {
+                        identity: ident.into(),
+                        source: IdentitySource::GitRemote,
+                    },
+                    IdentityStyle::HostPath,
+                    name,
+                    Some(repo.into()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    // The pointer names resolved_project, but the testing actor's own
+    // coordinate does not resolve to it (Mismatch). A cwd that matches
+    // resolved_project must not be writable by that actor.
+    let resolved_project = make("github.com/acme/resolved", "resolved", "/work/resolved").await;
+    let _stale = make("github.com/acme/stale", "stale", "/work/stale").await;
+
+    let active = ActiveProject::with_config(
+        ActiveProjectMode::PerActor,
+        Duration::from_secs(60),
+        ai_memory_core::DEFAULT_MAX_ENTRIES,
+    );
+
+    // Key another actor first so ever_keyed is true; this makes
+    // lookup_for return Mismatch (rather than Unset) for a different actor
+    // whose identity-only key is absent. write_single (set by set_for below)
+    # ... also makes the shared slot name resolved_project, so the pointer
+    # "names" resolved_project without keying this actor.
+    let other = ActorKey {
+        user: Some("user:other".into()),
+        session_id: Some("sess:other".into()),
+    };
+    active.set_for(&other, ws, resolved_project, false);
+
+    // This actor carries a user but no session id, and its identity-only key
+    // was never keyed, so lookup_for returns Mismatch once ever_keyed is set.
+    // Do NOT call set_for for this actor: that would key its coordinate and
+    // make lookup_for return Resolved instead of Mismatch.
+    let actor = ActorKey {
+        user: Some("user:mismatch".into()),
+        session_id: None,
+    };
+
+    let resolver = || {
+        ScopeResolver::new(&store.reader, ws, resolved_project)
+            .with_writer(&store.writer)
+            .with_active_project(&active)
+    };
+
+    // Control: without a cwd, lookup_for returns Mismatch, so the write
+    // already refuses (behaviour the Mismatch guard already provides).
+    let pointer_only = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        pointer_only,
+        ScopeResolutionError::AmbiguousUnscopedWrite,
+        "without a cwd the Mismatch coordinate already refuses"
+    );
+
+    // cwd matches resolved_project, but the actor's coordinate is Mismatch:
+    // refuse rather than landing in it (this is the new guard).
+    let err = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, Some("/work/resolved/src"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ScopeResolutionError::AmbiguousUnscopedWrite,
+        "a cwd match must not override a Mismatch coordinate"
+    );
+}
+
 /// #2680 fail-closed: a `cwd` that resolves to two distinct scopes (the same
 /// path checked out as a project in two workspaces) must refuse rather than
 /// silently pick one, so the unscoped-write cwd path can never cross a project

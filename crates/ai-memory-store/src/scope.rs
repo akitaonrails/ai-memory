@@ -1436,6 +1436,15 @@ impl<'a> ScopeResolver<'a> {
             // to an existing project by repo_path prefix, so an unscoped write
             // lands in the project the cwd belongs to rather than the pointer's
             // (possibly stale) one. Only the repo_path match is trusted.
+            //
+            // #564 gate first: a caller carrying a coordinate that resolves to
+            // nothing (Mismatch) is not asking for the server default — refusing
+            // here prevents writing into the cwd-matched project when the actor's
+            // own pointer names a project that no longer exists. Only after the
+            // Mismatch refusal does the cwd match apply.
+            if let Some(ActiveProjectLookup::Mismatch) = self.active_project.map(|a| a.lookup_for(actor)) {
+                return Err(ScopeResolutionError::AmbiguousUnscopedWrite);
+            }
             if let Some(cwd) = trimmed_opt(cwd)
                 && let Some(scope) = self.resolve_existing_scope_from_cwd(cwd, actor).await?
             {
