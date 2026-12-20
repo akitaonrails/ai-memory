@@ -600,6 +600,9 @@ version in [`docs/changelog/`](docs/changelog/):
   project root (`x/../../b.md`) now always resolves beside the page. (#2954)
 - Honored uppercase `Q` in `Accept-Language` weights so a higher-priority
   language is selected the same way as with lowercase `q`. (#3068)
+- Kept prose starting with an issue reference or hashtag in session-start
+  excerpts. A line such as `#123 fixes a stale status` was skipped as a heading.
+  (#3059)
 
 ## [3.7.5] - 2026-12-12
 
