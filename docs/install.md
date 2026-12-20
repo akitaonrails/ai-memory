@@ -4538,7 +4538,10 @@ Files; download the zip manually), and in-container binaries (upgrade the
 host wrapper/image instead). Windows aarch64 has no release asset yet. For
 mirrors or hermetic tests, set `AI_MEMORY_RELEASE_BASE_URL` (or
 `release_base_url` in config.toml) to a Releases-compatible base that serves
-`{base}/latest/tag` and `{base}/download/<tag>/<asset>` (+ `.sha256`). That
+`{base}/latest/tag` and `{base}/download/<tag>/<asset>` (+ `.sha256`). A
+`https://github.com/<owner>/<repo>/releases` base, such as a fork's, reads
+its latest tag from that repository's GitHub API instead of
+`{base}/latest/tag`; any other `github.com` URL is refused. That
 override is a trust boundary: archive and checksum are fetched from the same
 base, so the `.sha256` only proves the base served a consistent pair, not that
 the binary is genuine. Point it only at origins you control. Prefer an

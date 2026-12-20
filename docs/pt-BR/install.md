@@ -4486,7 +4486,10 @@ Programas; baixe o zip manualmente) e binários dentro de contêineres (atualize
 wrapper/imagem do host em vez disso). O Windows aarch64 ainda não possui um asset de release. Para
 espelhos ou testes herméticos, defina `AI_MEMORY_RELEASE_BASE_URL` (ou
 `release_base_url` em config.toml) para uma base compatível com Releases que sirva
-`{base}/latest/tag` e `{base}/download/<tag>/<asset>` (+ `.sha256`). Essa
+`{base}/latest/tag` e `{base}/download/<tag>/<asset>` (+ `.sha256`). Uma base
+`https://github.com/<owner>/<repo>/releases`, como a de um fork, lê a tag mais
+recente na API do GitHub desse repositório em vez de `{base}/latest/tag`;
+qualquer outra URL do `github.com` é recusada. Essa
 sobreposição é uma fronteira de confiança: o arquivo compactado e o checksum são buscados da mesma
 base, portanto o `.sha256` apenas comprova que a base serviu um par consistente, não que
 o binário seja genuíno. Aponte apenas para origens que você controla. Prefira uma

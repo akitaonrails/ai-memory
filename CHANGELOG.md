@@ -19,6 +19,13 @@ version in [`docs/changelog/`](docs/changelog/):
   `/messages/send` accepted the same caller. The inbox now authorizes it as a
   proxy user on both mailbox coordinates, which keeps it out of private
   `_profile.<user id>` scopes and reserved profile writes. (#3060)
+- Resolved the latest release for `ai-memory upgrade` from the repository a
+  `github.com` `release_base_url` names, such as a fork's releases page. Any
+  base containing `github.com` used to ask the upstream
+  `akitaonrails/ai-memory` API, so a fork reported upstream's tag and then
+  tried to download it from the fork. A `github.com` URL that is not a
+  `<owner>/<repo>/releases` page is now refused before anything is
+  downloaded; other mirrors still serve `{base}/latest/tag`. (#3061)
 - Stopped `export-okf` from rewriting wikilinks inside code examples, and
   the link index from recording them as links. Both scanned line by line, so
   they missed an indented code block, a fence inside a blockquote and an
