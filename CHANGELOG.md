@@ -576,7 +576,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `/` links and wikilinks are unaffected. A bare target that climbs above the
   project root (`x/../../b.md`) now always resolves beside the page. (#2954)
 - Honored uppercase `Q` in `Accept-Language` weights so a higher-priority
-  language is selected the same way as with lowercase `q`.
+  language is selected the same way as with lowercase `q`. (#3068)
 
 ## [3.7.5] - 2026-12-12
 
