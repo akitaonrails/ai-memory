@@ -160,8 +160,7 @@ API keys are available only in
   interface endpoint.
 - `AI_MEMORY_LLM_MODEL` defaults to `global.openai.gpt-6-luna`, GPT-6 Luna
   through its global cross-region inference profile: OpenAI's low-cost model
-  for high-volume work ($0.10 / $0.50 per million input / output tokens on
-  global inference), callable from every commercial region. GovCloud has no
+  for high-volume work, callable from every commercial region. GovCloud has no
   global profile, so set a `us-gov.` model there. Any model id
   (`amazon.nova-lite-v1:0`), inference profile
   (`global.anthropic.claude-haiku-5-5`, `us.…`, `eu.…`) or inference-profile ARN

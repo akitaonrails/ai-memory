@@ -25,10 +25,9 @@ use crate::types::{
 
 /// Model used when `AI_MEMORY_LLM_MODEL` is unset: GPT-6 Luna through its
 /// global cross-region inference profile, OpenAI's low-cost model for
-/// high-volume work, at $0.10 / $0.50 per million input / output tokens. It
-/// serves Converse on `bedrock-runtime` only through an inference profile, and
-/// the global one is callable from every commercial region; GovCloud needs an
-/// explicit `us-gov.` model.
+/// high-volume work. It serves Converse on `bedrock-runtime` only through an
+/// inference profile, and the global one is callable from every commercial
+/// region; GovCloud needs an explicit `us-gov.` model.
 /// <https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html>
 pub const DEFAULT_MODEL: &str = "global.openai.gpt-6-luna";
 
