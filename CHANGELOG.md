@@ -22,7 +22,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `AI_MEMORY_LLM_MODEL` is required: which models and inference profiles an
   account can call depends on its region and model access. The sanitizer now
   also redacts `AWS_BEARER_TOKEN_BEDROCK=` assignments, which the generic
-  `*_TOKEN` rule missed because the name ends in `_BEDROCK`. (#PR)
+  `*_TOKEN` rule missed because the name ends in `_BEDROCK`. (#3066)
 - Added `abstracts_embedded` to the `ai-memory embed` / `POST /admin/embed`
   report: the number of frontmatter `abstract:` vectors written. `embedded`
   counts body vectors only, so a live run that repaired just a missing
