@@ -129,6 +129,8 @@ version in [`docs/changelog/`](docs/changelog/):
   batch and auto-improve approval writes, and a non-object mutation keeps
   the pre-chain object; the webhook's other frontmatter additions still
   land. The payload sent to webhooks is unchanged. (#3032)
+- Corrected the messaging guide to show how a `message_send` observer can
+  use `ctx.message_id` to pop the message that triggered the event. (#2009)
 - Matched regional language tags to their catalog. Only `en`, `en-US`,
   `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
   `en-AU` or `en-CA` in `Accept-Language` and a header that preferred
