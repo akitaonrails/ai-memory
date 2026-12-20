@@ -21,8 +21,11 @@ version in [`docs/changelog/`](docs/changelog/):
   inline code span that crosses a line break, while the web page showed all
   three as code. They now take code ranges from the same CommonMark parser
   the web renderer uses. Links in nested list items and indented paragraph
-  continuations still count. An existing page keeps its old link rows until
-  its body next changes. (#3041)
+  continuations still count. Link rows an older build stored for code are
+  removed once, in the background, at the first `serve` start after the
+  upgrade, in every project; pages whose links are already right are not
+  written, and an interrupted pass resumes at the next start. Reindexing an
+  unchanged page now refreshes its link rows too. (#3041)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the

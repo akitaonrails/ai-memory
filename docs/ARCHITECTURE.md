@@ -858,6 +858,17 @@ A link written inside code is not an edge. The extractor and the
 blocks, inline code spans) from the same CommonMark parser the web renderer
 uses, so they skip exactly what a reader sees as code.
 
+Link rows follow the scanner that wrote them, and an unchanged page is not
+re-indexed. `ai_memory_wiki::LINK_SCANNER_VERSION` names what the extractor
+records; `serve` compares it with the version stored in `backfill_watermarks`
+and, when the store is behind, re-derives every latest page's links from its
+stored Markdown once in the background, rewriting only the pages whose set
+changed (`WriterHandle::repair_link_index`, one writer transaction per batch).
+The version is recorded only after a complete pass with no failed page, so an
+interrupted pass runs again at the next start. A reindex of an unchanged file
+also refreshes that page's links. See
+[lifecycle-ops.md](lifecycle-ops.md#link-index-repair-at-startup).
+
 Because `to_page_id` is a global id and `ReaderPool::page_links` joins by
 id without a project filter, a resolved cross-project link surfaces as a
 backlink on its target with no extra work; `RelatedPage` carries the source's
