@@ -199,7 +199,7 @@ pub fn hardware() -> String {
     // Cross-platform CPU reporting so published benchmark numbers are auditable
     // on Windows/macOS CI as well as Linux (the previous /proc/cpuinfo parse
     // fell back to "unknown cpu" on those platforms).
-    let sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::new().cpu());
+    let sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::everything());
     let model = sys
         .cpus()
         .first()
