@@ -696,6 +696,7 @@ diag-parsing-latest-release-json = analisando o JSON da versão mais recente
 diag-latest-release-json-missing-tag-name = o JSON da versão mais recente não contém tag_name
 diag-fetching-latest-tag = buscando a tag mais recente
 diag-latest-tag-endpoint-returned-empty-body = o endpoint da tag mais recente retornou corpo vazio
+diag-release-base-url-is-on-github-but-not-a-releases-page = release_base_url { $base } está no github.com mas não é a página de versões de um repositório; use https://github.com/<owner>/<repo>/releases
 diag-checksum-line-missing-hash = a linha de checksum não contém hash
 diag-checksum-line-has-invalid-sha256-hash = a linha de checksum tem um hash sha256 inválido: { $hash }
 diag-checksum-sidecar-names-expected = o arquivo de checksum aponta para { $name }, esperado { $expected_filename }
