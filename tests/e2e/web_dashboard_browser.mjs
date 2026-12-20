@@ -469,9 +469,16 @@ async function main() {
       await tab('agents');await tab('tokens');
       await cdp.reload();assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7);
       assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
-      await cdp.goto(href+'/s/'+sid+'?calls_q=unique-tiny-model','#token-usage');
+      await cdp.goto(href+'/s/'+sid+'?limit=1&calls_q=unique-tiny-model','#token-usage');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1);
       assert(await cdp.evaluate('document.querySelector("[data-call-row]").textContent.includes("tiny-newest")'));
+      await cdp.evaluate(`document.getElementById('call-filter').value='bulk-model';document.getElementById('call-query').requestSubmit()`);
+      await until(()=>cdp.evaluate('!!document.querySelector("[data-call-page]")'),'Session search did not return response pages');
+      await cdp.evaluate('document.querySelector("[data-call-page]").click()');
+      await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===6'),'Second filtered response page did not load');
+      await cdp.evaluate('document.querySelector("#scrubber [rel=next]").click()');
+      await until(()=>cdp.evaluate('document.readyState==="complete"&&!!document.getElementById("obs-2")'),'Timeline did not advance');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),6,'Paging observations reset the live response search or page');
     },
     async 'contextual-investigation'() {
       const sid=crypto.randomUUID(),href=base+'/web/w/investigation/app';

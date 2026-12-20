@@ -33,6 +33,9 @@ version in [`docs/changelog/`](docs/changelog/):
   vectors but left the matching abstract vectors (`[retrieval]
   abstract_vectors`) on disk; it now applies the same cleanup to both
   streams within the selected project or workspace. (#3049)
+- Kept the session dashboard's response filters, sort order, and response
+  page when paging or jumping through observations, following an observation
+  link, or using the keyboard to cross a page boundary. (#3047)
 - Returned the documented JSON error object for invalid query parameters
   and rejected JSON bodies on `/api/v1` routes. Clients can now read
   `error` even when request parsing fails before the handler runs, and the
