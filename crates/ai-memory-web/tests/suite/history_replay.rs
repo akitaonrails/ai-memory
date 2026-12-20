@@ -920,6 +920,76 @@ async fn session_scrubber_keeps_response_filters_and_page() {
     assert!(plain.contains("?at=3&amp;limit=1#obs-3\""));
 }
 
+/// The timeline caps each body at 4000 characters by default, like the API.
+/// A page that cut a body short links to itself at the API's maximum cap, and
+/// the chosen cap survives paging, the jump form and the per-observation links
+/// (#3056).
+#[tokio::test]
+async fn session_timeline_body_cap_is_adjustable_and_carried() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let long = format!("{}TAIL-MARKER", "word ".repeat(1_200));
+    assert_eq!(long.chars().count(), 6_011);
+    let session = f
+        .session(scope, None, &[("long", long.as_str()), ("short", "brief")])
+        .await;
+    let web = f.web();
+    let base = format!("/w/default/app/s/{session}");
+
+    // Default cap: the body is cut and the page offers the full view.
+    let (status, html) = get(&web, &format!("{base}?limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains("[body truncated; 2011 chars omitted]"),
+        "{html}"
+    );
+    assert!(!html.contains("TAIL-MARKER"));
+    assert!(
+        html.contains("id=\"full-bodies\" href=\"w/default/app/s/"),
+        "{html}"
+    );
+    assert!(html.contains("?offset=0&amp;limit=1&amp;body_max_chars=16384\""));
+    assert!(html.contains("Show full observation bodies"));
+    // Default URLs stay short.
+    assert!(html.contains("?offset=1&amp;limit=1\""), "next link");
+    assert!(!html.contains("name=\"body_max_chars\""));
+
+    // The maximum cap shows the whole body and drops the offer.
+    let (status, html) = get(&web, &format!("{base}?limit=1&body_max_chars=16384")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("TAIL-MARKER") && !html.contains("body truncated"));
+    assert!(!html.contains("id=\"full-bodies\""), "{html}");
+    let scrubber = html
+        .split_once("id=\"scrubber\"")
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
+    assert!(
+        scrubber.contains("?offset=1&amp;limit=1&amp;body_max_chars=16384\""),
+        "{scrubber}"
+    );
+    assert!(scrubber.contains("name=\"body_max_chars\" value=\"16384\""));
+    assert!(html.contains("?at=1&amp;limit=1&amp;body_max_chars=16384#obs-1\""));
+
+    // Out-of-range caps clamp to the API's bounds; a blank one is the default.
+    let (_, html) = get(&web, &format!("{base}?limit=1&body_max_chars=5")).await;
+    assert!(
+        html.contains("[body truncated; 5811 chars omitted]"),
+        "{html}"
+    );
+    let (_, html) = get(&web, &format!("{base}?limit=1&body_max_chars=999999")).await;
+    assert!(html.contains("TAIL-MARKER"));
+    let (status, html) = get(&web, &format!("{base}?limit=1&body_max_chars=")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("[body truncated; 2011 chars omitted]"));
+
+    // A page with nothing cut short offers no full view.
+    let (_, html) = get(&web, &format!("{base}?offset=1&limit=1")).await;
+    assert!(html.contains("brief") && !html.contains("id=\"full-bodies\""));
+}
+
 /// "Guilty until proven": a raw session id from another project or another
 /// workspace reads as not found under the home project, and so does an owned
 /// session for a different operator. Controls: the home session, and the

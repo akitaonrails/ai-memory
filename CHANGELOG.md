@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added a **Show full observation bodies** link to the web session timeline.
+  It appears when a page cuts an observation body at the default 4000
+  characters and reloads the page at the 16384-character maximum. The timeline
+  also accepts `body_max_chars` with the same bounds as the API, and paging
+  keeps it. (#3056)
 - Added `abstracts_embedded` to the `ai-memory embed` / `POST /admin/embed`
   report: the number of frontmatter `abstract:` vectors written. `embedded`
   counts body vectors only, so a live run that repaired just a missing

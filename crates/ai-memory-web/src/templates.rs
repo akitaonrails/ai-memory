@@ -744,7 +744,7 @@ pub(crate) struct SessionObservationRow {
     pub kind: String,
     /// Observation title.
     pub title: String,
-    /// Body, capped like the API's default `body_max_chars`.
+    /// Body, capped at the request's `body_max_chars` (default 4000).
     pub body: String,
     /// ISO-8601 capture instant.
     pub created_at: String,
@@ -799,6 +799,9 @@ pub(crate) struct SessionView {
     pub response_suffix: String,
     /// Prefilled value of the jump field.
     pub jump_value: usize,
+    /// This page again at the largest body cap, or empty when no body on it
+    /// was cut short (#3056).
+    pub full_bodies_href: String,
     /// This page's observations.
     pub observations: Vec<SessionObservationRow>,
 }

@@ -981,7 +981,9 @@ lista sessões recentes, e cada uma abre uma linha do tempo
 (`/web/w/<ws>/<proj>/s/<session-id>`) que pagina através das observações
 capturadas da sessão em ordem, com links primeiro/anterior/próximo/último, um campo de salto
 e, quando o JavaScript é executado, um controle deslizante e as teclas `j`/`k` para avançar uma observação
-de cada vez. Observações são mostradas em texto simples. Em páginas
+de cada vez. Observações são mostradas em texto simples, cada corpo cortado em 4000
+caracteres; quando uma página cortou algum, **Mostrar o corpo completo das observações**
+a recarrega com o máximo de 16384 caracteres, e a paginação mantém essa escolha. Em páginas
 renderizadas, `[[wiki links]]` tornam-se links clicáveis para a página de destino.
 `[[path]]`, `[[path|label]]`, `[[project:path]]`,
 `[[workspace/project:path]]` e `[[_global:path]]` são todos aceitos

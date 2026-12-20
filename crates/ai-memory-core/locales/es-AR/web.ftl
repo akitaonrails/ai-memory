@@ -546,6 +546,7 @@ web-last = Última »
 web-jump-to = Ir a
 web-scrub-through-the-session = Recorrer la sesión
 web-go = Ir
+web-show-full-observation-bodies = Mostrar el cuerpo completo de las observaciones
 web-no-observations-on-this-page = No hay observaciones en esta página.
 web-workstreams-ai-memory = Workstreams — ai-memory
 web-managed-workstreams = Workstreams gestionados

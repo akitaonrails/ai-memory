@@ -18,7 +18,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use super::api::{
-    SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS, SESSION_OBSERVATIONS_MAX_LIMIT, cap_body,
+    SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS, SESSION_OBSERVATIONS_MAX_BODY_CHARS,
+    SESSION_OBSERVATIONS_MAX_LIMIT, SESSION_OBSERVATIONS_MIN_BODY_CHARS, cap_body,
     session_owner_filter_for,
 };
 use crate::state::WebState;
@@ -40,7 +41,9 @@ pub(crate) struct SessionQuery {
     /// holds it.
     #[serde(default, deserialize_with = "blank_as_none")]
     pub at: Option<usize>,
-    /// Per-body character cap, clamped like the API's `body_max_chars`.
+    /// Per-body character cap, clamped like the API's `body_max_chars`
+    /// (#3056). The default keeps the 4000-character view; the "show full
+    /// bodies" link asks for the maximum.
     #[serde(default, deserialize_with = "blank_as_none")]
     pub body_max_chars: Option<usize>,
     #[serde(flatten)]
@@ -111,8 +114,8 @@ pub(crate) async fn handler(
         .body_max_chars
         .unwrap_or(SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS)
         .clamp(
-            super::api::SESSION_OBSERVATIONS_MIN_BODY_CHARS,
-            super::api::SESSION_OBSERVATIONS_MAX_BODY_CHARS,
+            SESSION_OBSERVATIONS_MIN_BODY_CHARS,
+            SESSION_OBSERVATIONS_MAX_BODY_CHARS,
         );
     let total = session.observation_count;
     let offset = match query.at {
@@ -151,17 +154,21 @@ pub(crate) async fn handler(
     let total = page.total;
     let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
     let shown = page.records.len();
+    let mut any_truncated = false;
     let rows: Vec<SessionObservationRow> = page
         .records
         .into_iter()
         .enumerate()
-        .map(|(i, record)| SessionObservationRow {
-            position: offset + i + 1,
-            kind: record.kind,
-            title: record.title,
-            body: cap_body(&record.body, body_max_chars),
-            created_at: record.created_at.clone(),
-            created_relative: i18n.relative(&record.created_at),
+        .map(|(i, record)| {
+            any_truncated |= record.body.chars().count() > body_max_chars;
+            SessionObservationRow {
+                position: offset + i + 1,
+                kind: record.kind,
+                title: record.title,
+                body: cap_body(&record.body, body_max_chars),
+                created_at: record.created_at.clone(),
+                created_relative: i18n.relative(&record.created_at),
+            }
         })
         .collect();
     // The two pagers are independent. Carry only active response controls
@@ -174,7 +181,34 @@ pub(crate) async fn handler(
                 ("calls_offset", "0") | ("calls_sort", "tokens") | ("calls_signal", "all")
             )
     });
+    // A non-default body cap rides along with the response controls so the
+    // pager, the jump form and the per-observation links keep it.
+    let body_suffix = if body_max_chars == SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS {
+        String::new()
+    } else {
+        response_fields.push(("body_max_chars", body_max_chars.to_string()));
+        format!("&body_max_chars={body_max_chars}")
+    };
     let response_suffix = crate::operations::response_suffix(&response_fields);
+    // Offered only when this page cut a body short and a larger cap exists.
+    let full_bodies_href = if any_truncated && body_max_chars < SESSION_OBSERVATIONS_MAX_BODY_CHARS
+    {
+        let mut fields: Vec<(&str, String)> = response_fields
+            .iter()
+            .filter(|(key, _)| *key != "body_max_chars")
+            .cloned()
+            .collect();
+        fields.push((
+            "body_max_chars",
+            SESSION_OBSERVATIONS_MAX_BODY_CHARS.to_string(),
+        ));
+        format!(
+            "{base}?offset={offset}&limit={limit}{}",
+            crate::operations::response_suffix(&fields)
+        )
+    } else {
+        String::new()
+    };
     let page_href =
         |offset: usize| format!("{base}?offset={offset}&limit={limit}{response_suffix}");
     let last_offset = total_usize.saturating_sub(1) / limit * limit;
@@ -202,7 +236,7 @@ pub(crate) async fn handler(
         &workspace,
         &project,
         &query.usage,
-        &format!("{base}?offset={offset}&limit={limit}"),
+        &format!("{base}?offset={offset}&limit={limit}{body_suffix}"),
     );
     token_usage.observation_offset = offset;
     token_usage.observation_limit = limit;
@@ -250,6 +284,7 @@ pub(crate) async fn handler(
         response_fields,
         response_suffix,
         jump_value: offset + 1,
+        full_bodies_href,
         observations: rows,
     };
     match view.render() {

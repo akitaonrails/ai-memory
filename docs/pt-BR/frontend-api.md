@@ -66,8 +66,9 @@ A wiki embutida também serve `GET {web_slug}/w/{workspace}/{project}/h/{*path}`
 `GET {web_slug}/w/{workspace}/{project}/s/{session_id}` (as observações de uma
 sessão em ordem de captura, uma página por vez, através dos mesmos leitores,
 regra de visibilidade e limites de §4.11 e §4.12; `offset`, `limit` limitados
-a `1..=200`, padrão `50`, e `at` para pular para a página contendo a posição
-com base 1). Ambos seguem a mesma regra de leitura por projeto da visualização de página.
+a `1..=200`, padrão `50`, `at` para pular para a página contendo a posição
+com base 1, e `body_max_chars` limitado a `200..=16384`, padrão `4000`, como em
+§4.12; uma página que cortou um corpo oferece um link para ela mesma com `16384`). Ambos seguem a mesma regra de leitura por projeto da visualização de página.
 A wiki embutida também serve `GET {web_slug}/graph` (o par em HTML de
 §4.9: um SVG circular de projetos mais uma tabela de arestas no nível de página) e
 `GET {web_slug}/w/{workspace}/{project}/graph` (o par em HTML de §4.9.1).

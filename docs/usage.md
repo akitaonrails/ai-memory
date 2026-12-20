@@ -975,7 +975,9 @@ lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
 captured observations in order, with first/prev/next/last links, a jump field
 and, when JavaScript runs, a slider and `j`/`k` keys to step one observation
-at a time. Observations are shown as plain text. In rendered
+at a time. Observations are shown as plain text, each body cut at 4000
+characters; when a page cut one short, **Show full observation bodies**
+reloads it with the 16384-character maximum and paging keeps that choice. In rendered
 pages, `[[wiki links]]` become clickable links to the target page.
 `[[path]]`, `[[path|label]]`, `[[project:path]]`,
 `[[workspace/project:path]]`, and `[[_global:path]]` are all supported
