@@ -43,6 +43,7 @@ pub mod bootstrap;
 pub mod call;
 pub mod check_diff;
 pub mod checkpoints;
+pub(crate) mod claude_version;
 pub mod codex_hook_trust;
 pub mod commit;
 pub mod compact;

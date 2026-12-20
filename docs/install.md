@@ -371,6 +371,14 @@ configure ai-memory@ai-memory`:
   these fixes has nine, ten or eleven events; re-run `ai-memory install-hooks
   --agent claude-code --apply` (or `ai-memory setup`) to add the rest.
   `ai-memory upgrade` refreshes the hooks the same way.
+  `install-hooks` asks `claude --version` first and leaves `Interrupt` out of
+  the settings hooks for a Claude Code older than 2.1.335, which would show
+  an unknown-event warning at every launch; re-running it after a Claude Code
+  update adds the event, and re-running it on the older version removes an
+  `Interrupt` entry an earlier install wrote (a hook of your own for that
+  event stays). When it cannot run `claude` (inside the Docker wrapper's
+  container, say), it wires the event. The plugin's hook file always lists
+  it.
 - Factory Droid can install this plugin through its Claude marketplace
   fallback. Its events are recorded as `droid`, and when `install-hooks
   --agent droid` hooks deliver the same event (`~/.factory/hooks.json`, or
@@ -4695,7 +4703,10 @@ Files; download the zip manually), and in-container binaries (upgrade the
 host wrapper/image instead). Windows aarch64 has no release asset yet. For
 mirrors or hermetic tests, set `AI_MEMORY_RELEASE_BASE_URL` (or
 `release_base_url` in config.toml) to a Releases-compatible base that serves
-`{base}/latest/tag` and `{base}/download/<tag>/<asset>` (+ `.sha256`). That
+`{base}/latest/tag` and `{base}/download/<tag>/<asset>` (+ `.sha256`). A
+`https://github.com/<owner>/<repo>/releases` base, such as a fork's, reads
+its latest tag from that repository's GitHub API instead of
+`{base}/latest/tag`; any other `github.com` URL is refused. That
 override is a trust boundary: archive and checksum are fetched from the same
 base, so the `.sha256` only proves the base served a consistent pair, not that
 the binary is genuine. Point it only at origins you control. Prefer an

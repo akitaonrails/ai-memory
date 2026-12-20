@@ -48,7 +48,8 @@ use crate::commands::path_util::strip_windows_verbatim_prefix;
 /// it in `reason` (<https://code.claude.com/docs/en/changelog>, v2.1.335). It
 /// reuses the stop script the same way, and the server reads both from the
 /// payload. A Claude Code older than v2.1.335 ignores an event it does not
-/// know with a settings warning, as it does for `StopFailure`.
+/// know with a settings warning at every launch, so `install-hooks` leaves
+/// `Interrupt` out for one (`claude_version`, #3062).
 ///
 /// Adding a hook event means updating this list AND adding the matching `.sh`
 /// and `.ps1` files under `hooks/claude-code/` (a reused script like

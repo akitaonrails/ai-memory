@@ -1032,6 +1032,13 @@ fn run_with_hook_connection(
         (agent, None) => super::opencode_dialect::resolve_agent(agent, &child_env)?,
         (agent, Some(_)) => agent,
     };
+    // #3062: a Claude Code older than the `Interrupt` event warns about it in
+    // a dialog at every launch, so ask the installed `claude` first.
+    let claude_interrupt = if args.agent == AgentChoice::ClaudeCode {
+        claude_interrupt_hook(i18n, &child_env)
+    } else {
+        true
+    };
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
     let inferred = if preserved_hook_url.is_none() && (needs_inferred_url || needs_inferred_token) {
@@ -1311,6 +1318,7 @@ fn run_with_hook_connection(
                     auth,
                     &config.data_dir,
                     &args,
+                    claude_interrupt,
                 )
             }
             AgentChoice::Codex => {
@@ -1661,6 +1669,7 @@ fn run_with_hook_connection(
                 ClaudeCaptureScope {
                     assistant: args.capture_assistant,
                     prompts: install_claude_prompt_capture(&args),
+                    interrupt: claude_interrupt,
                 },
             )
         }
@@ -2961,6 +2970,43 @@ fn prompt_capture_options_allowed(agent: AgentChoice) -> bool {
     agent == AgentChoice::ClaudeCode
 }
 
+/// Drop `Interrupt` from a rendered Claude Code payload when the installed
+/// Claude Code predates it (#3062).
+fn configure_claude_interrupt(
+    mut payload: serde_json::Value,
+    interrupt: bool,
+) -> serde_json::Value {
+    if !interrupt
+        && let Some(hooks) = payload
+            .get_mut("hooks")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        hooks.remove(super::claude_version::INTERRUPT_EVENT);
+    }
+    payload
+}
+
+/// Whether to wire Claude Code's `Interrupt` event, saying so when the
+/// installed Claude Code is too old for it.
+fn claude_interrupt_hook(
+    i18n: &ai_memory_core::i18n::Localizer,
+    env: &super::run::EffectiveChildEnv,
+) -> bool {
+    match super::claude_version::interrupt_hook(env) {
+        super::claude_version::InterruptHook::Install => true,
+        super::claude_version::InterruptHook::Skip { version } => {
+            eprintln!(
+                "{}",
+                i18n.format(
+                    "cli-install-hooks-claude-interrupt-skipped",
+                    &[("value0", version)]
+                )
+            );
+            false
+        }
+    }
+}
+
 fn configure_claude_prompt_capture(
     mut payload: serde_json::Value,
     capture_prompts: bool,
@@ -2985,9 +3031,12 @@ fn apply_to_claude_code_settings(
     auth_token: Option<&str>,
     data_dir: &Path,
     args: &InstallHooksArgs,
+    interrupt: bool,
 ) -> Result<()> {
     let staged = stage_hook_scripts(i18n, hooks_dir, "claude-code", data_dir)?;
-    apply_to_claude_code_settings_with_staged(&staged, server_url, auth_token, data_dir, args)
+    apply_to_claude_code_settings_with_staged(
+        &staged, server_url, auth_token, data_dir, args, interrupt,
+    )
 }
 
 #[cfg(test)]
@@ -3000,22 +3049,49 @@ fn apply_to_claude_code_settings_in(
     staging_data_local: &Path,
     args: &InstallHooksArgs,
 ) -> Result<()> {
+    apply_to_claude_code_settings_in_with_interrupt(
+        i18n,
+        hooks_dir,
+        server_url,
+        auth_token,
+        data_dir,
+        staging_data_local,
+        args,
+        true,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn apply_to_claude_code_settings_in_with_interrupt(
+    i18n: &ai_memory_core::i18n::Localizer,
+    hooks_dir: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    staging_data_local: &Path,
+    args: &InstallHooksArgs,
+    interrupt: bool,
+) -> Result<()> {
     let staged = stage_hook_scripts_in(i18n, hooks_dir, "claude-code", staging_data_local)?;
     let command_dir = staged_command_dir(&staged, "claude-code");
     let capture_prompts = install_claude_prompt_capture(args);
-    let payload = configure_claude_prompt_capture(
-        crate::commands::render_shared::build_claude_code_script_payload_for_test(
-            &command_dir,
-            server_url,
-            auth_token,
-            Some(data_dir),
-            args.project_strategy.and_then(ProjectStrategyArg::baked),
-            args.capture_assistant,
-            args.absolute_paths,
+    let payload = configure_claude_interrupt(
+        configure_claude_prompt_capture(
+            crate::commands::render_shared::build_claude_code_script_payload_for_test(
+                &command_dir,
+                server_url,
+                auth_token,
+                Some(data_dir),
+                args.project_strategy.and_then(ProjectStrategyArg::baked),
+                args.capture_assistant,
+                args.absolute_paths,
+            ),
+            capture_prompts,
         ),
-        capture_prompts,
+        interrupt,
     );
-    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts)
+    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts, interrupt)
 }
 
 fn apply_to_claude_code_settings_with_staged(
@@ -3024,22 +3100,26 @@ fn apply_to_claude_code_settings_with_staged(
     auth_token: Option<&str>,
     data_dir: &Path,
     args: &InstallHooksArgs,
+    interrupt: bool,
 ) -> Result<()> {
     let command_dir = staged_command_dir(staged, "claude-code");
     let capture_prompts = install_claude_prompt_capture(args);
-    let payload = configure_claude_prompt_capture(
-        build_claude_code_payload_with_data_dir(
-            &command_dir,
-            server_url,
-            auth_token,
-            Some(data_dir),
-            args.project_strategy.and_then(ProjectStrategyArg::baked),
-            args.capture_assistant,
-            args.absolute_paths,
+    let payload = configure_claude_interrupt(
+        configure_claude_prompt_capture(
+            build_claude_code_payload_with_data_dir(
+                &command_dir,
+                server_url,
+                auth_token,
+                Some(data_dir),
+                args.project_strategy.and_then(ProjectStrategyArg::baked),
+                args.capture_assistant,
+                args.absolute_paths,
+            ),
+            capture_prompts,
         ),
-        capture_prompts,
+        interrupt,
     );
-    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts)
+    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts, interrupt)
 }
 
 fn apply_to_claude_code_settings_with_payload(
@@ -3047,6 +3127,7 @@ fn apply_to_claude_code_settings_with_payload(
     args: &InstallHooksArgs,
     data_dir: &Path,
     capture_prompts: bool,
+    interrupt: bool,
 ) -> Result<()> {
     let path = claude_settings_target(args)?;
     let our_hooks = payload
@@ -3073,6 +3154,12 @@ fn apply_to_claude_code_settings_with_payload(
             }
             if !capture_prompts {
                 remove_ai_memory_event_hooks(hooks, CLAUDE_PROMPT_EVENT);
+            }
+            // An install written before #3062 wired `Interrupt` whatever the
+            // Claude Code version: drop only ai-memory's entry, so the next
+            // run after a Claude Code update adds it back.
+            if !interrupt {
+                remove_ai_memory_event_hooks(hooks, super::claude_version::INTERRUPT_EVENT);
             }
             Ok(())
         })
@@ -5151,6 +5238,11 @@ const OPENCODE2_BINDING: &str = r#"
     // SHA-256 digest of the compaction checkpoint each root session's anchor
     // was armed for.
     const anchorCheckpoints = new Map<SessionID, string>();
+    // The text parts the latest `context` request of each root session added
+    // to `system`. OpenCode builds the compaction request from the same base
+    // `system` but runs only the `compaction` hook on it, so the compaction
+    // hook repeats these parts to keep the cached prefix (#3063).
+    const contextSystem = new Map<SessionID, string[]>();
     const SESSION_MARKER_CAP = 512;
     // Stops listening on unload. Deliveries keep `hookAbort` until the queued
     // events have had their drain budget.
@@ -5317,6 +5409,7 @@ const OPENCODE2_BINDING: &str = r#"
       recapFetches.delete(id);
       anchorFetches.delete(id);
       anchorCheckpoints.delete(id);
+      contextSystem.delete(id);
     }
 
     // After a compaction OpenCode opens the history with the checkpoint, a
@@ -5530,12 +5623,15 @@ const OPENCODE2_BINDING: &str = r#"
         // model requests stop re-asking the server.
         if (failures < HANDOFF_MAX_ATTEMPTS) handoffFetches.delete(id);
       }
+      const added: string[] = [];
       if (handoff) {
         event.system.push({ type: "text", text: handoff });
+        added.push(handoff);
       }
       const recap = await recapFetches.get(id);
       if (recap) {
         event.system.push({ type: "text", text: recap });
+        added.push(recap);
       }
       // Armed from the checkpoint in this request, not on
       // `session.compaction.ended`: OpenCode runs the first request after a
@@ -5550,15 +5646,32 @@ const OPENCODE2_BINDING: &str = r#"
       const anchor = await anchorFetches.get(id);
       if (anchor) {
         event.system.push({ type: "text", text: anchor });
+        added.push(anchor);
       }
+      contextSystem.set(id, added);
     });
-    // The compaction request's own system parts: one line so the summary
-    // keeps the session id. It adds no heading, so the template's `##`
-    // sections stay as the compaction agent writes them.
+    // OpenCode sends the compaction request with the whole conversation so it
+    // reads the agent loop's prompt cache, which matches on the prefix, and
+    // `system` comes first. It runs only this hook on that request
+    // (https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/session/model-request.ts,
+    // `requests.compaction`; https://opencode.ai/docs/compaction/#how-it-works),
+    // so it repeats the parts the latest `context` request added, in the same
+    // order, and appends the session-id note as a message after the
+    // conversation instead of a `system` part. OpenCode appends its summary
+    // prompt after the hook (`session/compaction.ts`, `summarize`). The note
+    // adds no heading, so the template's `##` sections stay as the compaction
+    // agent writes them (#3063).
     const compactionRegistration = await ctx.session.hook("compaction", async (event) => {
       const session = await ensureSession(event.sessionID);
-      if (!session || session.parentID || !recordsSession(session.location.directory)) return;
-      event.system.push({ type: "text", text: compactionNote(event.sessionID) });
+      if (!session || session.parentID) return;
+      for (const text of contextSystem.get(event.sessionID) ?? []) {
+        event.system.push({ type: "text", text });
+      }
+      if (!recordsSession(session.location.directory)) return;
+      event.messages.push({
+        role: "user",
+        content: [{ type: "text", text: compactionNote(event.sessionID) }],
+      } as (typeof event.messages)[number]);
     });
     const beforeRegistration = await ctx.tool.hook("execute.before", async (event) => {
       const session = await ensureSession(event.sessionID);
@@ -8542,6 +8655,9 @@ struct ClaudeCaptureScope {
     /// Include the `UserPromptSubmit` hook. When false the entry is omitted
     /// entirely, so the agent never emits prompt text at all.
     prompts: bool,
+    /// Include the `Interrupt` hook; false for a Claude Code older than
+    /// v2.1.335, which does not know the event (#3062).
+    interrupt: bool,
 }
 
 /// The settings file a Claude Code preview is rendered for, and the scope that
@@ -8569,6 +8685,7 @@ fn render_claude_code(
     let ClaudeCaptureScope {
         assistant: capture_assistant,
         prompts: capture_prompts,
+        interrupt,
     } = capture;
     // A preview never persists the bearer (#552), so it would land inline in
     // the snippet — and project scope tells the operator to paste that snippet
@@ -8580,7 +8697,9 @@ fn render_claude_code(
     // that exists only on the host's filesystem — bailing would
     // sabotage the docker-only flow `setup-agent` enables.
     for (event, script) in super::render_shared::CLAUDE_CODE_EVENTS {
-        if !capture_prompts && event == CLAUDE_PROMPT_EVENT {
+        if (!capture_prompts && event == CLAUDE_PROMPT_EVENT)
+            || (!interrupt && event == super::claude_version::INTERRUPT_EVENT)
+        {
             continue;
         }
         let script = hook_script_for_claude_code(script);
@@ -8595,17 +8714,20 @@ fn render_claude_code(
             );
         }
     }
-    let payload = configure_claude_prompt_capture(
-        build_claude_code_payload_with_data_dir(
-            hooks_dir,
-            server_url,
-            auth_token,
-            Some(data_dir),
-            project_strategy,
-            capture_assistant,
-            absolute_paths,
+    let payload = configure_claude_interrupt(
+        configure_claude_prompt_capture(
+            build_claude_code_payload_with_data_dir(
+                hooks_dir,
+                server_url,
+                auth_token,
+                Some(data_dir),
+                project_strategy,
+                capture_assistant,
+                absolute_paths,
+            ),
+            capture_prompts,
         ),
-        capture_prompts,
+        interrupt,
     );
     let serialized =
         serde_json::to_string_pretty(&payload).context("serializing claude code hook config")?;
@@ -16302,9 +16424,15 @@ model = "gpt-5"
         assert!(!plugin.contains("anchorFetches.delete(event.data.sessionID);"));
         assert!(plugin.contains("event.system.push({ type: \"text\", text: anchor });"));
         assert!(plugin.contains("ctx.session.hook(\"compaction\""));
-        assert!(plugin.contains(
+        assert!(!plugin.contains(
             "event.system.push({ type: \"text\", text: compactionNote(event.sessionID) });"
         ));
+        assert!(
+            plugin
+                .contains("content: [{ type: \"text\", text: compactionNote(event.sessionID) }],")
+        );
+        assert!(plugin.contains("for (const text of contextSystem.get(event.sessionID) ?? []) {"));
+        assert!(plugin.contains("contextSystem.delete(id);"));
         assert!(plugin.contains("compactionRegistration,"));
         assert!(!plugin.contains("experimental."));
     }
@@ -21111,6 +21239,145 @@ command = "AI_MEMORY_HOOK_URL=http://old:1 /old/ai-memory/hooks/kimi-code/sessio
 
     /// The test-only Claude Code wrapper must stage scripts under its injected
     /// data-local root and wire that stable path into the generated config.
+    fn claude_interrupt_commands(settings: &Path) -> Vec<String> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+        parsed
+            .pointer("/hooks/Interrupt")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group.get("hooks").and_then(serde_json::Value::as_array))
+            .flatten()
+            .filter_map(|hook| hook.get("command").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// #3062 upgrade path: an install written before the version check wired
+    /// `Interrupt` for every Claude Code. Re-applying for one that predates
+    /// the event removes ai-memory's entry and keeps the user's own; the
+    /// apply after a Claude Code update adds ai-memory's back.
+    #[test]
+    fn claude_apply_for_a_claude_code_without_interrupt_drops_only_our_entry() {
+        let hooks_tmp = TempDir::new().unwrap();
+        stub_scripts(
+            hooks_tmp.path(),
+            &[
+                "session-start.sh",
+                "session-end.sh",
+                "user-prompt-submit.sh",
+                "pre-tool-use.sh",
+                "post-tool-use.sh",
+                "pre-compact.sh",
+                "stop.sh",
+            ],
+        );
+        let config_tmp = TempDir::new().unwrap();
+        let settings = config_tmp.path().join("settings.json");
+        let staging_tmp = TempDir::new().unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::ClaudeCode,
+            hooks_dir: Some(hooks_tmp.path().to_path_buf()),
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(settings.clone()),
+            ..default_hook_args()
+        };
+        let apply = |interrupt: bool| {
+            apply_to_claude_code_settings_in_with_interrupt(
+                &ai_memory_core::i18n::Localizer::default(),
+                hooks_tmp.path(),
+                "http://127.0.0.1:49374",
+                None,
+                config_tmp.path(),
+                staging_tmp.path(),
+                &args,
+                interrupt,
+            )
+            .unwrap();
+        };
+
+        // What an older ai-memory left: its own Interrupt entry, next to one
+        // the user wired by hand.
+        apply(true);
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        parsed["hooks"]["Interrupt"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "hooks": [{"type": "command", "command": "/usr/local/bin/my-interrupt"}]
+            }));
+        std::fs::write(&settings, serde_json::to_string_pretty(&parsed).unwrap()).unwrap();
+        assert_eq!(claude_interrupt_commands(&settings).len(), 2, "fixture");
+
+        apply(false);
+        assert_eq!(
+            claude_interrupt_commands(&settings),
+            ["/usr/local/bin/my-interrupt"]
+        );
+        let written = std::fs::read_to_string(&settings).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+        for event in ["Stop", "StopFailure", "SessionEnd"] {
+            assert!(
+                parsed.pointer(&format!("/hooks/{event}/0")).is_some(),
+                "{event}: {written}"
+            );
+        }
+
+        apply(true);
+        let commands = claude_interrupt_commands(&settings);
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands.iter().any(|c| c.contains("stop")), "{commands:?}");
+    }
+
+    /// #3062 end to end: `install-hooks` asks the `claude` on the captured
+    /// `PATH` and wires `Interrupt` only for v2.1.335 and later.
+    #[cfg(unix)]
+    #[test]
+    fn claude_apply_wires_interrupt_by_the_installed_claude_code_version() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (printed, wired) in [
+            ("2.1.332 (Claude Code)", false),
+            ("2.1.335 (Claude Code)", true),
+        ] {
+            let home = TempDir::new().unwrap();
+            let bin = TempDir::new().unwrap();
+            let claude = bin.path().join("claude");
+            std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s\\n' '{printed}'\n")).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let cfg_dir = TempDir::new().unwrap();
+            let settings = cfg_dir.path().join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let mut config =
+                crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+            config.runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+                "PATH",
+                bin.path().to_str().unwrap(),
+            )]);
+            let args = InstallHooksArgs {
+                agent: AgentChoice::ClaudeCode,
+                server_url: Some("http://127.0.0.1:49374".to_string()),
+                config_file: Some(settings.clone()),
+                hooks_dir: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks"),
+                ),
+                ..default_hook_args()
+            };
+
+            run(&config, args).expect("apply should succeed");
+
+            let written = std::fs::read_to_string(&settings).unwrap();
+            assert_eq!(
+                !claude_interrupt_commands(&settings).is_empty(),
+                wired,
+                "{printed}: {written}"
+            );
+            assert!(written.contains("\"Stop\""), "{printed}: {written}");
+        }
+    }
+
     #[test]
     fn claude_code_apply_stages_into_injected_dir() {
         let hooks_tmp = TempDir::new().unwrap();

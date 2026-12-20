@@ -458,6 +458,37 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed registration of the Hermes memory provider and restored prompt
   capture and prefetch on the Hermes worker. Queued prompts keep their
   original session ID when Hermes switches sessions. (#2183, #3027)
+- Allowed trusted-proxy users to compose, hold, save and release pending mail
+  from the `/web` inbox. A caller asserted by `actor_proxy_bearer_token` has no
+  database user, so the browser write path answered 403 even though
+  `/messages/send` accepted the same caller. The inbox now authorizes it as a
+  proxy user on both mailbox coordinates, which keeps it out of private
+  `_profile.<user id>` scopes and reserved profile writes. (#3060)
+- Resolved the latest release for `ai-memory upgrade` from the repository a
+  `github.com` `release_base_url` names, such as a fork's releases page. Any
+  base containing `github.com` used to ask the upstream
+  `akitaonrails/ai-memory` API, so a fork reported upstream's tag and then
+  tried to download it from the fork. A `github.com` URL that is not a
+  `<owner>/<repo>/releases` page is now refused before anything is
+  downloaded; other mirrors still serve `{base}/latest/tag`. (#3061)
+- Preserved explicit empty rows in XLSX imports when worksheets use
+  self-closing row tags. (#3069)
+- Stopped `install-hooks --agent claude-code` from wiring the `Interrupt`
+  event for a Claude Code older than 2.1.335, which showed an unknown-event
+  warning dialog at every launch. It now reads `claude --version` first;
+  re-running it after a Claude Code update adds the event, and re-running it
+  on the older version removes the entry an earlier install wrote. When the
+  version cannot be read, the event is still wired. (#3062)
+- Made the OpenCode V2 plugin's compaction request reuse the prompt cache.
+  OpenCode sends that request with the whole conversation so it can read the
+  agent loop's cache, but it runs only the `compaction` hook on it, so the
+  handoff, recap and post-compaction anchor the `context` hook adds to
+  `system` were missing, and the session-id note was a `system` part the
+  agent-loop requests never had. Either difference changed the cached prefix,
+  so every root-session compaction wrote the conversation to the cache again.
+  The compaction hook now repeats the parts the latest `context` request
+  added, in the same order, and sends the note as a message after the
+  conversation. (#3063)
 - Stopped `export-okf` from rewriting wikilinks inside code examples, and
   the link index from recording them as links. Both scanned line by line, so
   they missed an indented code block, a fence inside a blockquote and an
@@ -472,6 +503,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed startup failures when `AI_MEMORY_MESSAGING__ENVIRONMENT` held a
   label such as `001`, `1.2`, or `true`. The CLI now preserves the exact
   label, including leading zeros, when claiming messages. (#3008, #3050)
+- Decoded character references in Markdown link destinations when indexing
+  wiki backlinks, so `[R&D](notes/r&amp;d.md)` now counts as a backlink to
+  the `notes/r&d.md` page the web renderer opens. Pages written before the
+  upgrade get their link rows corrected by the same one-time background
+  repair at the next `serve` start. (#3070)
 - Redacted quoted `auth_header` and bare `token` values containing
   non-whitespace symbols (`@`, `#`, `$`, `!`, `;`, etc.) through their closing
   quote instead of skipping them or truncating at the symbol and leaving the
@@ -1080,6 +1116,11 @@ version in [`docs/changelog/`](docs/changelog/):
   same project that depend on it, in the same transaction; explicit `./` and
   `/` links and wikilinks are unaffected. A bare target that climbs above the
   project root (`x/../../b.md`) now always resolves beside the page. (#2954)
+- Honored uppercase `Q` in `Accept-Language` weights so a higher-priority
+  language is selected the same way as with lowercase `q`. (#3068)
+- Kept prose starting with an issue reference or hashtag in session-start
+  excerpts. A line such as `#123 fixes a stale status` was skipped as a heading.
+  (#3059)
 
 - Wiki pages whose frontmatter continues a quoted value on a line indented
   no further than its key, or behind a tab (`title: "first` then `second"`),

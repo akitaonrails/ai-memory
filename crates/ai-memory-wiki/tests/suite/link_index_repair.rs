@@ -480,6 +480,69 @@ async fn a_fresh_store_records_the_version_without_work() {
     );
 }
 
+/// A store a version-1 scanner already repaired is scanned again after a
+/// scanner change (#3070): that scanner recorded a Markdown link
+/// destination's character references verbatim, so `[R&D](notes/r&amp;d.md)`
+/// pointed at `notes/r&amp;d.md` instead of the `notes/r&d.md` the web
+/// renderer opens. The repair rewrites that row and records the new version.
+#[tokio::test]
+async fn a_scanner_version_bump_repairs_a_store_an_older_version_recorded() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let wiki = Wiki::new(tmp.path(), store.writer.clone())
+        .unwrap()
+        .with_store_reader(store.reader.clone());
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "alpha", None)
+        .await
+        .unwrap();
+    wiki.write_page(request(
+        ws,
+        proj,
+        "index.md",
+        "See [R&D](notes/r&amp;d.md) and [[notes/plain]].\n",
+    ))
+    .await
+    .unwrap();
+
+    let conn = open(&store);
+    let id = latest_id(&conn, ws, proj, "index.md");
+    assert_eq!(
+        targets_of(&conn, &id),
+        ["notes/plain.md", "notes/r&d.md"],
+        "the current scanner decodes the reference"
+    );
+    // Leave the rows the version-1 scanner stored, and its recorded version.
+    conn.execute(
+        "UPDATE links SET to_path = 'notes/r&amp;d.md' WHERE from_page_id = ?1 \
+         AND to_path = 'notes/r&d.md'",
+        params![id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO backfill_watermarks (name, max_rowid) \
+         VALUES ('link_index_scanner_version', 1) \
+         ON CONFLICT (name) DO UPDATE SET max_rowid = excluded.max_rowid",
+        [],
+    )
+    .unwrap();
+
+    let summary = wiki.repair_link_index(|| false).await.unwrap();
+
+    assert!(!summary.already_current, "{summary:?}");
+    assert!(summary.recorded, "{summary:?}");
+    assert_eq!(summary.changed, 1, "{summary:?}");
+    assert_eq!(targets_of(&conn, &id), ["notes/plain.md", "notes/r&d.md"]);
+    assert_eq!(recorded_version(&conn), Some(LINK_SCANNER_VERSION));
+    const { assert!(LINK_SCANNER_VERSION > 1) };
+}
+
 /// The manual path: reindexing a page whose file is unchanged writes no new
 /// version but brings its stored links up to the current scanner.
 #[tokio::test]
