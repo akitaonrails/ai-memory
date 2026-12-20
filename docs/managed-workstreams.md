@@ -2,7 +2,7 @@
 
 `ai-memory run` is an opt-in launcher that lets one logical coding session move
 between Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
-CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, and Gemini CLI. Direct agent launches
+CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, Gemini CLI, Qwen Code, and JetBrains Junie CLI. Direct agent launches
 keep their existing ai-memory behavior unless a repository opts into
 [hook-driven workstream attach](#hook-driven-attach-for-direct-claude-launches)
 in `.ai-memory.toml`. There is no global mode toggle and no
@@ -218,6 +218,37 @@ newest first. `memory_briefing` (`recent_sessions`) and `memory_handoff_list`
 injects nothing.
 Pass `recent_sessions_limit` to `memory_briefing` to raise its default five
 entries (clamped to 1–50) when checking active harnesses in a busy project.
+
+A session with `ended: false` that went quiet an hour ago may be waiting on a
+build inside a run whose lease is still valid, or its run may be gone. Pass
+`include_lease_state: true` to `memory_briefing` to tell the two apart. The
+response then carries `observed_at`, the server time of the read, and each
+`recent_sessions` entry carries a `lease_state`. The server ties a session to a
+managed run only when all of these hold:
+
+- the run's workstream is in the briefed workspace and project;
+- the run uses the session's harness, and its native session id is the one the
+  session was captured under;
+- the caller can see the run (the same owner filter as the session row: a
+  caller never learns anything about another operator's run);
+- the native session id was linked during that run, by its SessionStart hook or
+  by the launcher, rather than carried over from the workstream when the run
+  was prepared;
+- no other visible run in the project holds the same native session id.
+
+| `lease_state` | Meaning at `observed_at` |
+| --- | --- |
+| `finished` | The run finished, even if its lease deadline has since passed. |
+| `expired` | The run expired, or it is stored as active with a lease deadline at or before `observed_at`. |
+| `current` | The run is active and its lease extends past `observed_at`. |
+| `unknown` | No run, a hidden run, a carried-over id, several runs sharing the native id, or too many candidate runs to check (512). |
+
+When more than one run matches, the answer is `unknown`: the server does not
+choose between them by timestamp. The lookup is read-only and needs no polling
+or heartbeat. A `current` lease says only that the run still holds its
+workstream, not that the session is making progress, and an `expired` lease is
+no reason by itself to reassign the work. `last_activity_at` and `ended` keep
+their meaning, and without `include_lease_state` the response is unchanged.
 
 The dossier is evidence, not instructions: it is fenced as untrusted history,
 contains no hidden reasoning or unsupported/private records, and disappears
@@ -591,7 +622,7 @@ takes precedence: ai-memory resumes the most recently linked harness that still
 has a usable local session. It never chooses a newer but obsolete session from
 another harness merely because that file has a later timestamp. Kiro's v2 and
 v3 candidates share one server agent identity, but the selected native engine
-flavor remains exact. OMP, Grok, Antigravity, Copilot, and Gemini remain available explicitly
+flavor remains exact. OMP, Grok, Antigravity, Copilot, Gemini, and Qwen remain available explicitly
 but are not in the automatic pool. OpenCode's resolved major contributes one
 adapter to the pool, so shared V1/V2 storage never duplicates a candidate.
 
@@ -1032,6 +1063,8 @@ change does not add an atomic disk/SQL seal or change lease/retry policy.
 | Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata; user prompts from `history.jsonl`, falling back to that conversation's bounded `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` for print mode (assistant and tool steps come from lifecycle-hook capture) |
 | GitHub Copilot CLI | generated `--session-id` | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` defaults to `~/.copilot`) |
 | Gemini CLI | generated `--session-id` | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` defaults to `$HOME`) |
+| Qwen Code | generated `--session-id` | `--resume <id>` | `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`, where `<base>` is `$QWEN_RUNTIME_DIR`, else the settings' `advanced.runtimeOutputDir`, else `$QWEN_HOME`, else `~/.qwen` |
+| JetBrains Junie CLI | native default creation | `--session-id <id> --resume` | `$JUNIE_HOME/sessions/<id>/events.jsonl` (+ sibling `summary.json` metadata; `JUNIE_HOME` defaults to `~/.junie`) |
 
 OMP's agent directory is `~/.omp/agent` for the default profile and
 `~/.omp/profiles/<name>/agent` for a named profile. `PI_CONFIG_DIR` changes the
@@ -1056,8 +1089,9 @@ The experimental unsandboxed Mod API is not used.
 
 An explicit native selector such as Claude's `--resume`, OpenCode's `--session`,
 Codex's `resume`, Antigravity's `--conversation` / `--resume` / `-r` / `--continue`, Copilot's
-`--resume` / `--continue` / `--session-id` / `--connect`, or Gemini's
-`--resume` / `-r` / `--session-id` / `--session-file` wins.
+`--resume` / `--continue` / `--session-id` / `--connect`, Gemini's
+`--resume` / `-r` / `--session-id` / `--session-file`, or Qwen's `--resume` /
+`-r` / `--continue` / `-c` / `--session-id` / `--fork-session` wins.
 ai-memory links the selected native session and resets an unrelated adapter
 cursor rather than assuming it belongs to the old session. Claude's `--resume`
 also takes a session name or the absolute path of a transcript; neither is the
@@ -1197,8 +1231,9 @@ Crush `--yolo`, Kimi Code `--yolo`, Command Code `--yolo`, Kiro CLI v2
 `--trust-all-tools`, Grok Build CLI `--yolo` (equivalent to its
 `--always-approve` option), Antigravity CLI
 `--dangerously-skip-permissions`, GitHub Copilot CLI `--yolo` (equivalent
-to its `--allow-all` option), and Gemini CLI `--yolo` (avoiding duplicates with
-`-y`, `--yolo`, or `--approval-mode`). Kiro takes `--trust-all-tools` on both engines,
+to its `--allow-all` option), Gemini CLI `--yolo` (avoiding duplicates with
+`-y`, `--yolo`, or `--approval-mode`), Qwen Code `--yolo` (with the same
+exceptions as Gemini), and JetBrains Junie CLI `--brave`. Kiro takes `--trust-all-tools` on both engines,
 but only as a `chat` option, so ai-memory places it right after `chat`, or
 starts the launch with `chat --trust-all-tools` when it has no subcommand. An
 `--agent-engine` other than v2 or v3 gets a notice and no unverified flag.
@@ -1429,6 +1464,88 @@ The managed launcher accepts `gemini` and `gemini-cli`. Verified against Gemini
 CLI 0.64.0 / 0.66.0. Gemini CLI is not part of the no-argument auto-detection
 set; name it explicitly.
 
+Qwen Code also takes a caller-chosen UUID on `--session-id` for a fresh session
+(an id that already exists is an error) and appends to an existing session with
+`--resume <id>`. Explicit selectors (`--resume`, `-r`, `--continue`, `-c`,
+`--session-id`, `--fork-session`) always win; with `--fork-session` the run
+writes a new session, so no id is expected before launch. Every root command
+(`agents`, `attach`, `autofix-pr`, `auth`, `batch`, `board`, `channel`,
+`daemon`, `extensions`, `hooks`, `mcp`, `memory`, `review`, `sandbox`, `serve`,
+`sessions`, `update`) passes through, as do help/version, `-l`/
+`--list-extensions`, `--acp` (the ACP client owns its sessions), chat recording
+turned off (`--chat-recording false`), and `--worktree`, whose session belongs
+to another checkout. Unlike Gemini CLI, a positional query is one-shot in Qwen
+Code unless `-i`/`--prompt-interactive` is given, so a positional query,
+`-p`/`--prompt`, and `--input-format stream-json` all block first-use adoption.
+Sessions are read read-only from `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`.
+`<base>` follows Qwen Code's own order: `$QWEN_RUNTIME_DIR`, then
+`advanced.runtimeOutputDir` from its merged settings (system defaults, user
+`settings.json`, the checkout's `.qwen/settings.json`, then system settings;
+comments allowed, `$VAR` expanded, `~` and relative paths resolved against the
+checkout), then `$QWEN_HOME`, then `~/.qwen`. With Qwen Code's folder trust
+turned on, the checkout's own settings file is not read, because whether
+Qwen Code trusts that folder depends on rules ai-memory does not model; set
+`QWEN_RUNTIME_DIR` to name the store in that case. The folder name is the
+checkout path with every character outside `[A-Za-z0-9]` turned into `-`. Discovery refuses symlinks and non-regular files, ignores the
+`.title.json` and `.prompt-time.json` sidecars, and requires the file name, the
+records' `sessionId`, and their absolute `cwd` to name the exact current
+checkout. Export imports real user prompts, visible assistant text, function
+calls, and their `tool_result` responses. A prompt, including one sent in the
+middle of a turn, is imported as the operator typed it, not as the request
+Qwen Code built from it with `@` file contents and hook context. The typed text
+comes from the `system/at_command` record that precedes an `@` prompt (matched
+by `parentUuid`), else from `systemPayload.displayText`, else from the message
+parts without the wrapped hook context; a mid-turn message with attachments and
+no typed text is a bounded loss, as Qwen Code itself shows only a placeholder
+for it. Hidden reasoning (`thought` parts),
+system and telemetry records, synthesized prompts (goal runtime, mods), and
+binary parts are excluded; rewind and chat-compression records are noted as
+bounded losses. Because the record format is not a documented contract, a
+record type or assistant part the adapter does not recognize is also recorded
+as a loss, so a format change in a later Qwen Code shows up in the ledger
+instead of as silently missing history. Qwen Code only appends to the file (a rewind is an appended
+record), so each record keeps its native `uuid` as its id. After a rewind, the
+turns of the abandoned branch stay in the file and are still imported in file
+order, as with Gemini CLI. Context is delivered
+by Qwen Code's existing `SessionStart` hook, and its real `SessionEnd` closes
+the session. The first managed launch wires hooks and MCP into
+`$QWEN_HOME/settings.json` (default `~/.qwen/settings.json`). ai-jail 3.7.1 has
+no Qwen Code preset, so `--jail` keeps the flag-only launch. The managed
+launcher accepts `qwen`, `qwen-code`, and `qwencode`. The transcript format is
+not a documented Qwen Code contract: the adapter follows what Qwen Code 0.29.6
+writes and its `ChatRecordingService` source. Qwen Code is not part of the
+no-argument auto-detection set; name it explicitly.
+
+JetBrains Junie CLI creates its own session id (`session-YYMMDD-HHMMSS-xxxx`),
+so a fresh managed launch adds no selector and a returning one adds
+`--session-id <id> --resume`. Explicit selectors (`--session-id`, `--resume`,
+`--fork-session`, or a `junie://sessions/<id>` link as the positional argument)
+always win; with `--fork-session` Junie copies the session into a new one, so
+no id is expected before launch. The `update`, `list-models`, `cache`,
+`teleport-session`, and `continue-session` subcommands pass through, and
+`--task`, `--output-format`, `--input-format`, `--acp`, `--review`, and
+`--demo` block first-use adoption (`--prompt` keeps the interactive UI and is
+adoptable). Options are documented in Junie's
+[CLI reference](https://junie.jetbrains.com/docs/parameters.html). Discovery
+reads `$JUNIE_HOME/sessions/<id>/events.jsonl` read-only and requires the
+sibling `summary.json` to carry the same `sessionId` as the directory name and
+an absolute `projectDir` naming the exact current checkout. Export imports user
+prompts, final results, and completed tool, terminal, MCP, and view-files
+blocks; viewed files and terminal commands are recorded in the hook's
+`file_path` and `command` shapes so `[capture] ignore_paths` judges them as the
+live hook would, and a tool block whose input is prose is marked as having no
+readable arguments, so it fails closed under a policy. Hidden reasoning and the
+environment-variable snapshot are excluded. JetBrains does not document this
+record format; the adapter follows what Junie CLI 26.12.1 writes and skips
+record kinds it does not recognize. Context is delivered by the
+`UserPromptSubmit` hook, because Junie runs `SessionStart` in the background and
+ignores its output, and Junie's `SessionEnd` closes the session. The first
+managed launch wires hooks into `$JUNIE_HOME/config.json` and MCP into
+`$JUNIE_HOME/mcp/mcp.json`. ai-jail 3.9.0 has no Junie preset, so `--jail`
+keeps the flag-only launch. The managed launcher accepts `junie` and
+`junie-cli`. Junie is not part of the no-argument auto-detection set; name it
+explicitly.
+
 Crush needs no ai-memory hook installation for managed mode. The launcher reads
 its one-time context from the server, copies the global Crush JSON the launch
 would read (`$CRUSH_GLOBAL_CONFIG/crush.json`, else
@@ -1587,7 +1704,7 @@ atomic operation.
 
 
 ai-memory's managed adapters do not write to Claude, Codex, OpenCode, Pi, Crush,
-Kimi Code, Command Code, Kiro, OMP, Grok, Antigravity, Copilot, or Gemini private stores. The
+Kimi Code, Command Code, Kiro, OMP, Grok, Antigravity, Copilot, Gemini, or Qwen private stores. The
 launched harness retains normal ownership of its own session writes. Adapters read only
 documented or observed local session formats. Provider credentials, encrypted
 content, system/developer prompt records, and hidden reasoning are not copied. The
@@ -1607,8 +1724,8 @@ renamed, absolute-path session locators used by Claude Code, Codex, OpenCode,
 Pi, Kimi Code (`state.json`'s `cwd` or legacy `workDir`), Command Code (v3
 header `cwd`), Kiro v2
 (`<uuid>.json`'s `cwd`), Kiro v3 (`session.json`'s `workspacePaths`), OMP,
-Antigravity, Copilot (`session.start`'s `context.cwd`), and Gemini (`projectHash`
-derived from the checkout path) may still reference
+Antigravity, Copilot (`session.start`'s `context.cwd`), Gemini (`projectHash`
+derived from the checkout path), and Qwen (each record's `cwd`) may still reference
 the old path; Crush's project-local `.crush`
 database moves with the checkout.
 

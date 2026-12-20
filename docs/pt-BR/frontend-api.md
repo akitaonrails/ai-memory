@@ -338,11 +338,52 @@ Regras:
   servidor tem um embedder), streams de grafo e observação fundidos por RRF, o
   ajuste de autoridade delimitado (incluindo o rebaixamento padrão `trust_weight` em
   páginas `tool_result` via `[retrieval] tool_result_weight = 0.85`) e o
-  reclassificador opcional (`local` `hs-rerank-1`, `llm` ou `decisions-choice`). A mesma consulta
+  reclassificador opcional (`local` `hs-rerank-1`, `llm`, `decisions-choice`, `gemini-decisions` ou `rerank-api`). A mesma consulta
   retorna a mesma ordem que `memory_query`; `rank` é a pontuação fundida negada
   e ajustada por autoridade. Vários `scopes` são mesclados pela melhor classificação por
   página.
 - `rank`: **menor é melhor** em ambos os modos.
+
+#### Busca com o rastro de recuperação
+
+```http
+GET  /api/v1/search/explain?q=karpathy&workspace=default&project=ai-memory
+POST /api/v1/search/explain
+```
+
+A mesma requisição, regras de escopo, filtros e ranqueamento de `/api/v1/search`,
+com o rastro que a página `/web/search?explain=1` mostra. A resposta é um objeto,
+não um array puro:
+
+```json
+{
+  "hits": [
+    {
+      "workspace": "default",
+      "project": "ai-memory",
+      "path": "concepts/karpathy-wiki.md",
+      "title": "Karpathy LLM Wiki pattern",
+      "kind": "concept",
+      "snippet": "Andrej <mark>Karpathy</mark>'s LLM wiki design …",
+      "rank": -0.032,
+      "explain": {
+        "fts_rank": 1, "fts_score": -8.4, "entity_rank": 2,
+        "rrf": { "fts": 0.0164, "vector": 0.0, "graph": 0.0, "entity": 0.0161 },
+        "fused": 0.0325
+      }
+    }
+  ],
+  "streams_active": ["fts", "entity", "graph", "observation"],
+  "timings": { "fts_ms": 0.4, "entity_ms": 0.2, "graph_ms": 0.1, "observation_ms": 0.3 }
+}
+```
+
+`explain` traz as posições e pontuações por stream do `explain=true` de
+`memory_query` (`SearchExplain`) e só aparece numa busca com escopo. A busca
+global é só FTS5, então informa `streams_active: ["fts"]`, um tempo `fts_ms` e
+nenhum `explain` por resultado. Um `q` vazio retorna
+`{"hits": [], "streams_active": [], "timings": null}` depois das verificações
+de escopo. A resposta de `/api/v1/search` sem o rastro não muda.
 
 ### 4.6 Recentes
 
@@ -479,6 +520,7 @@ chamador autenticado mas inominável hoje. O braço de redação é um piso
     {
       "id": "01930…",
       "agent": "claude-code",
+      "from_session_id": "5f0c…",
       "at": "2026-07-28T12:00:00Z",
       "state": "accepted",
       "summary": "…",
@@ -488,11 +530,19 @@ chamador autenticado mas inominável hoje. O braço de redação é um piso
       "files_touched": [],
       "owner": "user:alice",
       "accepted_by": "user:alice",
+      "accepted_by_agent": "codex",
+      "accepted_by_session": "9a71…",
       "accepted_at": "2026-07-28T13:00:00Z"
     }
   ]
 }
 ```
+
+Cada linha também traz os ids de sessão (#2733): `from_session_id` é a sessão
+que escreveu o handoff e `accepted_by_session` a sessão que o reivindicou, cada
+um o UUID canônico e `null` quando nenhum foi registrado (nunca preenchido a
+partir do agente, operador, cwd ou horário). `accepted_by_agent` é o harness que
+o reivindicou; `accepted_by` continua sendo o operador.
 
 Reúne o que um frontend geralmente precisa em sua visualização inicial em uma única viagem de ida e volta.
 
@@ -828,6 +878,167 @@ Os corpos são textos de página não confiáveis; renderize-os escapados.
 `author` é omitido para uma gravação não atribuída. `status` é `same`, `changed`
 ou `too_large`; `from` é `null` quando `to` não substituiu nada neste caminho.
 
+### 4.14 Uso de tokens
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/usage?calls_sort=recent&calls_offset=50
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/usage
+```
+
+A aba Tokens da página do projeto e o painel de uso da página da sessão, em
+JSON: totais de cobertura e uma página de até 50 respostas medidas. Os filtros
+são os do painel: `calls_q` (substring literal do id da resposta, do modelo ou
+do harness, até 256 caracteres), `calls_sort` (`tokens`, o padrão, ou
+`recent`), `calls_signal` (`all` ou `signals`), `calls_offset`, `calls_model`,
+`calls_agent` (um nome de `AgentKind`), `calls_session` (um id de sessão),
+`calls_from` / `calls_until` (RFC 3339 ou `YYYY-MM-DD[THH:MM[:SS]]`, UTC, com
+`from` antes de `until`), `calls_turn` e `calls_tool`. Um valor inválido
+retorna `400`.
+
+As sessões passam pelo filtro de dono como na §4.11: um usuário vê as respostas
+das próprias sessões e das compartilhadas, o root vê as de todos os operadores.
+A rota da sessão aplica antes o mesmo predicado de visibilidade da §4.12, então
+uma sessão que não deixou nada no projeto, ou que pertence a outro operador,
+retorna `404`. Nunca vai para cache (`no-store`).
+
+```json
+{
+  "workspace": "default",
+  "project": "app",
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "call_count": 12,
+  "input": 48210, "output": 9120, "cache_read": 310000, "cache_write": 21000,
+  "matching_calls": 12,
+  "matching_tokens": 388330,
+  "offset": 0,
+  "page_size": 50,
+  "calls": [
+    {
+      "call_id": "resp_01",
+      "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+      "agent": "codex",
+      "model": "gpt-5",
+      "input": 1200, "output": 900, "cache_read": 104000, "cache_write": 0,
+      "total": 106100,
+      "observed_at": "2026-12-18T10:02:11.000Z",
+      "response_at": null,
+      "turn_id": "turn-7",
+      "response_id": null,
+      "signal": "large_context",
+      "tools": [{ "id": "call_9", "name": "shell", "relation": "requested", "is_error": null }]
+    }
+  ]
+}
+```
+
+O `session_id` no nível de cima só aparece na rota da sessão. `signal` é a
+coluna Sinal do painel: `above_3x_average` (mais que o triplo da resposta
+média, quando há cinco ou mais medidas), `large_context` (100.000 tokens de
+contexto ou mais), `long_output` (20.000 tokens de saída ou mais) ou `null`. As
+ferramentas trazem só nomes e ids, nunca a entrada ou a saída delas.
+
+### 4.15 Recuperações da sessão
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/retrievals?offset=0&limit=25
+```
+
+O histórico opcional de recuperações da sessão (`[retrieval] record_history`), do mais
+novo para o mais antigo, como `/web/w/{workspace}/{project}/s/{id}/retrievals`
+mostra. A visibilidade da sessão segue a §4.12 (`404` para uma sessão de outro
+operador ou que nunca passou por este projeto). `limit` limitado a `1..=200`,
+padrão `25`; um offset além do fim devolve `records` vazio com o `total` real.
+O texto da consulta foi saneado na captura e continua não confiável. Nunca vai
+para cache (`no-store`).
+
+```json
+{
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "total": 1,
+  "offset": 0,
+  "limit": 25,
+  "records": [
+    {
+      "id": "0198f0b1-…",
+      "created_at": "2026-12-18T10:05:00Z",
+      "query": "token rotation",
+      "scope_kind": "project",
+      "source": "fts,entity",
+      "result_limit": 10,
+      "min_relevance": null,
+      "filters": null,
+      "duration_us": 4200,
+      "result_count": 1,
+      "notice": null,
+      "hits": [
+        { "position": 0, "page_path": "notes/rotation.md", "page_version": null, "relevance": 0.73, "explanation": null }
+      ]
+    }
+  ]
+}
+```
+
+### 4.16 Workstreams gerenciados (só root)
+
+```http
+GET /api/v1/workstreams?page=1
+```
+
+A visão de `/web/workstreams`: workstreams gerenciados de todos os escopos, 100
+por página, trabalho ativo e interrompido primeiro. Como cruza escopos, só o
+root tem acesso quando o servidor distingue operadores (`401` para anônimo,
+`403` para qualquer outro chamador); uma instalação de operador único é
+admitida. As linhas trazem só o estado do ciclo de vida, nunca caminhos de
+checkout, fingerprints, donos de lease, ids de sessão nativa ou texto de
+transcrição. Nunca vai para cache (`no-store`).
+
+```json
+{
+  "page": 1,
+  "has_next": false,
+  "workstreams": [
+    {
+      "workstream_id": "0198…",
+      "workspace": "default",
+      "project": "app",
+      "name": "billing refactor",
+      "status": "active",
+      "latest_run_id": "0198…",
+      "latest_agent": "codex",
+      "event_count": 42,
+      "linked_harnesses": ["codex", "claude-code"],
+      "last_active_at": "2026-12-18T10:00:00Z",
+      "latest_started_at": "2026-12-18T09:00:00Z",
+      "latest_ended_at": null
+    }
+  ]
+}
+```
+
+`status` é `active`, `interrupted`, `completed` ou `empty`.
+
+### 4.17 Contagem de mensagens pendentes
+
+```http
+GET /api/v1/inbox/pending-counts
+```
+
+Mensagens de agente pendentes por projeto que o chamador pode ler, com mais
+pendências primeiro. O selo da navegação (`/web/inbox/notifications`) lista os
+cinco primeiros; esta rota lista todos. Só contagens e nomes, nunca assunto ou
+corpo. Nunca vai para cache (`no-store`).
+
+```json
+{
+  "pending": 3,
+  "project_count": 2,
+  "projects": [
+    { "workspace": "default", "project": "app", "pending": 2 },
+    { "workspace": "default", "project": "docs", "pending": 1 }
+  ]
+}
+```
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,
@@ -1014,6 +1225,7 @@ Leia estes:
 | | Local |
 |---|---|
 | Registro de rotas + corpos dos handlers | `crates/ai-memory-web/src/routes/api.rs` |
+| JSON do painel (uso, recuperações, workstreams, contagem de mensagens) | `crates/ai-memory-web/src/routes/api_dashboard.rs` |
 | Structs de resposta (`PageHit`, `WorkspaceSummary`, `BriefingSnapshot`, `HealthPage`, `SessionSummary`, `ObservationRecord`, …) | `crates/ai-memory-store/src/reader.rs` |
 | Listagem de sessões + leitores de observações por sessão (`sessions_for_scope`, `session_summary_scoped`, `session_observations_scoped`) | `crates/ai-memory-store/src/reader.rs` |
 | Leitores do histórico de páginas (`page_versions`, `page_version_body`) e o diff limitado | `crates/ai-memory-store/src/reader.rs`, `crates/ai-memory-web/src/diff.rs` |

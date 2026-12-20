@@ -25,18 +25,26 @@ outbox).
 - **Claim-once queue.** A message is `pending` until a session in the recipient
   project pops it (→ `claimed`, exactly once) or the sender cancels it
   (→ `cancelled`). A second pop of the same message returns nothing.
-  Claimed and cancelled messages remain for audit. Scheduled empty-project
-  cleanup preserves both the sender and recipient while any message remains;
-  an explicit project or workspace purge still removes its messages.
+  Claimed and cancelled messages remain for audit until an operator removes
+  them with `ai-memory message purge` (below). Scheduled empty-project cleanup
+  preserves both the sender and recipient while any message remains; an
+  explicit project or workspace purge still removes its messages.
 - **Fail closed on an unknown recipient.** The recipient project must already
   exist (an agent must have run there at least once). A typo is rejected, not
   turned into a dead inbox nobody reads.
-- **Bounded.** Each recipient inbox holds at most 256 pending messages,
-  counting any held for editing; a full inbox rejects new sends.
+- **Bounded.** Each recipient inbox holds at most 256 pending messages by
+  default, counting any held for editing; a full inbox rejects new sends. See
+  [Inbox capacity](#inbox-capacity) to change the bound.
 - **Epistemic provenance.** A sender may classify a claim as `measured`,
   `reported`, `inferred`, or `unknown` (the compatibility default). A measured
   claim is refused unless it includes non-empty supporting `evidence`; both
   fields are scrubbed, bounded, and shown by inbox list and pop responses.
+- **Declared intent.** A sender may also say what it expects of the
+  recipient: `intent: "action_requested"` (do something) or
+  `intent: "information"` (a report, no action asked). Any other value is
+  refused. A message sent without it stays unclassified and lists as
+  `intent: null`; messages queued before 3.8 read that way too. The server
+  stores and returns the field and never guesses it.
 
 A wiki page is not a message. Agents send through `memory_message_send`, and
 people can use the web composer described below. Writing a page into the target
@@ -54,9 +62,9 @@ profile):
 
 | Tool | Role |
 |---|---|
-| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness. The same project is a valid recipient. |
-| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. |
-| `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). |
+| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `to_environment` to clients that declare that environment label; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once; optional `intent` says whether the sender asks for action or only reports. The same project is a valid recipient. |
+| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. `receipt_for` checks whether this session claimed one message after a lost pop response. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
+| `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session; any client passes `environment` to receive mail addressed to its environment label. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
 **In Kimi (project A), sending:**
@@ -72,6 +80,13 @@ states a direct measurement, also send `nature: "measured"` and evidence such
 as the command, query, `file:line`, or source message id. Relayed claims should
 remain `reported` unless the sender measures them again.
 
+Set `intent` when the recipient should know at a glance whether to act:
+"please rerun the tests" goes as `action_requested`, "the tests passed" as
+`information`. It is the sender's own label, so a recipient that sorts or
+filters on it is trusting the sender, the same as with the body. The CLI takes
+it as `--intent`, `/messages/send` as `intent`, and the TS SDK as `intent`;
+`/web` and `message list` show it next to `nature`.
+
 Set `to_agent` to a registered harness such as `codex` when only that harness
 may claim the message; the recipient project must have a session recorded for
 it. Omit `to_agent` for shared project mail. The MCP tool accepts the sender's
@@ -79,6 +94,239 @@ own project as the recipient too. Static MCP clients can set `from_agent` when
 the caller's session does not record its harness; a recorded session takes
 precedence, but only one that belongs to the sending project (and, on a
 multi-user server, to the calling operator). Any other session id is ignored.
+
+### Addressing one session
+
+`to_agent` picks a harness, but two sessions of the same harness can work in
+one project, for example two Codex sessions on separate branches coordinated
+by a Claude Code session. Set `to_session` to one session id to make that
+session the only one that can claim the message:
+
+- The session must already be registered in the recipient project and be
+  visible to you: on a multi-user server, a session of yours or one with no
+  recorded operator. A session that does not exist, one in another project
+  and another operator's session get the same refusal (`to_session is not a
+  registered session you can see in the recipient project`), and nothing is
+  queued. The refusal does not tell you which of those it was, so `to_session`
+  cannot be used to find out what session ids exist.
+- With `to_agent` as well, the session must be of that harness.
+- Only that session can pop the message, by queue or by `message_id`. A
+  session-aware client pops as its own session without passing anything, and
+  naming a different `session_id` is refused. A static client passes its own
+  session id as `session_id`; the server accepts it only for a session the
+  caller can see in that project. A pop with no session claims only mail
+  addressed to no session.
+- `memory_message_list` returns `to_session` (null for mail any session may
+  claim), so a session can tell which pending mail is its own.
+- The session-start and mid-session inbox notices count only mail the
+  receiving session can claim: shared mail, mail for its harness, and mail
+  addressed to it.
+
+Messages sent before 3.8 have no session address and are claimed exactly as
+before. A message addressed to a session that is later deleted stays queued
+and unclaimable until its sender cancels it; it never falls back to shared
+mail.
+
+### Addressing an environment
+
+`to_agent` names a harness and `to_session` names one live session. Neither
+names a machine: two machines running Codex can both claim `to_agent: codex`
+mail, and a session id stops working when the session restarts. When a request
+only makes sense on one machine or setup ("rebuild the cache on the laptop",
+"rerun this on the GPU box"), address it to an environment label instead:
+
+- The sender sets `to_environment` on `memory_message_send` (CLI
+  `--to-environment`, `/messages/send` `to_environment`). A label is 1 to 64
+  characters: lowercase letters, digits, `.`, `_` and `-`, starting with a
+  letter or digit (`laptop`, `ci-runner-2`, `build.eu`). Anything else is
+  refused and nothing is queued, including an empty or whitespace-only
+  label. Omit the field (or send `null`) for shared mail.
+- A receiving client declares its label with `environment` on
+  `memory_message_pop`, and on `memory_message_list` with
+  `claimable_only: true` (`/messages/pop` and `GET /messages` take the same
+  field). Only a claim that declares the same label takes the message, by
+  queue or by `message_id`. A claim that declares no label, or another one,
+  never sees it and gets the same empty result as for any mail it cannot
+  claim.
+- The CLI reads the label from the machine's own config, so `ai-memory
+  message pop` and `message list --claimable-only` declare it without a flag:
+
+  ```toml
+  [messaging]
+  environment = "laptop"
+  ```
+
+  (`AI_MEMORY_MESSAGING__ENVIRONMENT=laptop` works too.) `--environment`
+  overrides it for one call. The server never reads this key. An MCP client
+  passes `environment` itself, for example from a machine-local instruction
+  file such as a user-level `CLAUDE.md`, since a repository's own files are
+  shared by every machine that checks it out.
+- It combines with the other addresses. With `to_agent` the claim must be
+  that harness in that environment; with `to_session`, that session declaring
+  that label; with `broadcast`, every session that declares the label pops it
+  once.
+- Listings return `to_environment` (null for mail any environment may claim).
+  `/web` and `message list` name it.
+
+The label is routing inside the project and proves nothing about identity.
+Like `to_agent`, it picks which of the callers already allowed to pop an
+inbox takes a message. Any
+caller with write access to the recipient project can declare any label, and
+the server cannot check where a client runs. A label never widens access
+either: a caller without the project grant is refused before the label is
+looked at, a caller in another project cannot claim the message even with the
+right label, and two callers that declare the same label still claim
+claim-once mail exactly once. Do not use a label as a credential, or as a
+record of which machine read a message.
+
+A sender cannot tell whether any client declares a label, so a message for a
+label nobody declares waits until its sender cancels it or it expires: pair
+`to_environment` with `expires_at`. The session-start and mid-session inbox
+notices do not declare an environment, so they leave environment-addressed
+mail out of their count; list with `claimable_only` and `environment` to see
+it. The CLI checks that the server echoed `to_environment` on send. An older
+server ignores the field and queues mail any environment can pop, so the CLI
+then exits with an error naming the queued message and the `message cancel`
+command that retracts it. Messages sent before 3.8 have no environment
+address.
+
+### Listing only the mail you can claim
+
+`memory_message_list` shows the whole inbox, including mail addressed to other
+harnesses and sessions. When several sessions share one project inbox, pass
+`claimable_only: true` (CLI `message list --claimable-only`, `GET /messages`
+`claimable_only=true`) to see only what the calling session could pop: shared
+mail, mail for its harness and mail for its session, without expired mail.
+
+The server decides with the same claimant and the same claim rule as
+`memory_message_pop`, so the filtered list never offers a message the pop would
+refuse. A session-aware client is filtered as its own session. A static client
+passes `agent` and `session_id` as it would on a pop (CLI `--agent`,
+`--session`); a `session_id` naming another session of a session-aware caller,
+or a session the caller cannot see, is refused the same way the pop refuses it.
+The filter applies to the inbox only. The response carries `claimable_only:
+true` when the filter ran; the CLI refuses an answer without it, which is what
+an older server that ignores the parameter returns.
+
+### Checking your own claim after a lost response
+
+A pop can commit on the server and still lose its response on the way back,
+through a timeout or a dropped connection. The message is gone from the queue
+and a second pop by its id returns nothing, so the session cannot tell
+whether it won the claim or lost a race to a sibling session. Popping again
+without the id would claim unrelated mail.
+
+Ask instead, with the exact id you popped:
+
+```json
+{ "workspace": "default", "project": "project-b", "receipt_for": "<message-id>" }
+```
+
+on `memory_message_list` (TS SDK `messages.receipt`). The answer is one of:
+
+```json
+{ "receipt": { "message_id": "<id>", "result": "claimed_by_caller", "claimed_at": "2026-12-19T10:00:00Z" } }
+{ "receipt": { "message_id": "<id>", "result": "unknown" } }
+```
+
+- `claimed_by_caller` means your session claimed it, as the same operator
+  (on a multi-user server, the same credential identity). For a broadcast it
+  means your session already popped it once.
+- `unknown` covers every other case: another session claimed it, it is
+  still pending, it was cancelled, expired or purged, the id does not exist,
+  or it belongs to another project's inbox. All of them get the same answer, so
+  the lookup reveals nothing about mail you did not claim.
+- The lookup is read-only. It claims nothing, never returns the body, and
+  never falls back to another message. If you lost the only copy of the body,
+  the receipt cannot restore it.
+
+The claimant is the one `memory_message_pop` uses. A session-aware client is
+its own hook session. A static client passes `session_id` (and `agent` if
+needed) exactly as on the pop; a pop that named no session has no receipt to
+find. Name the inbox with `workspace` and `project`: like a pop, a receipt
+lookup refuses a scope the server would have guessed. It needs read access to
+the project, so a caller whose access was revoked gets a refusal, not a
+receipt.
+
+A session id is the strongest identity the claim records. Within one
+operator, a static client can name any of that operator's sessions in the
+project, which is the same reach it has on `memory_message_pop`. Another
+operator cannot read your receipt even by naming your session.
+
+### Expiring mail
+
+Many messages are status notices that go stale within hours ("main is now
+`<sha>`", "the review finished"). Set `expires_at` on `memory_message_send`
+(CLI `--expires-at`, `/messages/send` `expires_at`) to end delivery at a given
+instant. It takes the same values as a page's `expires_at`: an RFC 3339
+instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. The value
+must be in the future; a past or unparseable one is refused and nothing is
+queued.
+
+From that instant the message:
+
+- is left out of `memory_message_list` (inbox and outbox), the CLI listing,
+  the `/web` project cards and pending view, `memory_briefing`'s
+  `pending_message_count`, and the session-start and mid-session inbox
+  notices;
+- is skipped by a queue pop, and a pop by `message_id` is refused with
+  `message_expired` (HTTP 409 on `/messages/pop`). That reason is given only to
+  a caller that could otherwise have claimed the message, so it says nothing
+  about mail addressed to another harness or session;
+- no longer counts against the inbox capacity;
+- is deleted by the next forget sweep of the recipient project, whose report
+  counts it as `expired_messages`. A dry run counts without deleting.
+  Cancelling by ID or clearing the outbox skips mail that has already
+  expired. Messages claimed or cancelled before expiry remain in history
+  until `message purge` removes them.
+
+Listings return each message's `expires_at` (null when it does not expire).
+Messages sent before 3.8 have no expiry and wait as before.
+
+An older server can accept a send while ignoring `--expires-at`. The CLI
+rejects past or malformed dates before sending. For a valid deadline it
+checks the `expires_at` instant returned by `/messages/send` at the queue's
+microsecond precision. If the server does not confirm it, the CLI exits
+with an error and prints the queued message ID. The message may still be
+delivered. Use `ai-memory message cancel --id <id>` in the sending project
+before resending.
+
+### Broadcast mail
+
+Ordinary mail is claimed once: the first session to pop it takes it from
+everyone else. Some notices are for every session working in a project ("the
+API moved to v2", "main is frozen until the release lands"). Set `broadcast:
+true` on `memory_message_send` (CLI `--broadcast`, `/messages/send`
+`broadcast`) and each session of the recipient project can pop the message
+once.
+
+- **Who receives it.** Every session of the recipient project, or with
+  `to_agent` every session of that harness there. `to_session` cannot be
+  combined with `broadcast` and is refused: mail for one session is ordinary
+  addressed mail.
+- **Claiming it.** A pop records a receipt for the claiming session instead of
+  taking the message. The same session never gets it twice, by queue or by
+  `message_id`, even when two of its pops race. A pop that names no session
+  (a static client that passes no `session_id`) cannot claim a broadcast,
+  because there is no session to record the receipt for.
+- **How long it lasts.** A broadcast stays pending until it expires or its
+  sender cancels it. Popping does not finish it, so pair it with `expires_at`.
+  A cancel or the expiry ends it for every session at once, including those
+  that never popped it. The forget sweep deletes it once expired, and `message
+  purge` once cancelled; its receipts go with it.
+- **What listings show.** Each message carries `broadcast`. When the caller
+  is a session recorded in the project, broadcast mail also carries
+  `claimed_by_caller`, true once that session popped it. `claimable_only`, the
+  inbox notices and the CLI's queue pop leave out a broadcast the session
+  already popped. `/web` and the CLI label broadcast mail.
+
+Receipts belong to a message and to a session and leave with either, so a
+project purge, a session purge and the finished-mail purge leave no orphans.
+Merging one project into another carries its broadcasts and their receipts,
+so a session that popped one before the merge does not get it again. The send
+result echoes `broadcast: true`; the CLI checks for it and, when an older
+server ignored the flag and queued ordinary mail, names the queued message
+and the `message cancel` command to retract it.
 
 **In Claude (project B), receiving:**
 
@@ -100,6 +348,40 @@ For pop and cancel, omit `message_id` to use that default. An explicitly empty
 or whitespace-only id is refused without claiming or cancelling any message.
 A valid UUID may have surrounding whitespace. The HTTP/admin endpoints apply
 the same rule, and the CLI refuses an empty `--id` before sending a request.
+
+### Inbox capacity
+
+Every project inbox holds at most 256 messages unless the server's operator
+changes it in `config.toml`:
+
+```toml
+[messaging]
+inbox_capacity = 1024
+```
+
+The value must be between 1 and 4096; the server refuses to start with
+anything else. It applies to every project inbox on the server. The count is
+the one a send is checked against: pending messages, plus messages held for
+editing in `/web`, whoever they are addressed to. Expired mail does not count,
+and neither does mail that was claimed or cancelled, which stays in history
+until `message purge` removes it. The capacity check and the insert run in the
+same writer transaction, so two racing sends cannot overfill an inbox.
+
+Lowering the capacity never removes mail. An inbox that already holds more
+than the new capacity refuses new sends until popping, cancelling or expiry
+brings it below the bound. A refused send queues nothing and names the count
+and the capacity.
+
+`memory_briefing` reports the inbox's usage so an agent sees trouble coming
+before a send fails:
+
+```json
+"inbox_capacity": { "used": 212, "limit": 256, "warning": "near_full" }
+```
+
+`warning` is `null` below 80%, `near_full` from 80%, `almost_full` from 95%,
+and `full` once a send would be refused. `used` counts mail for every harness
+and session, and held mail, so it can be larger than `pending_message_count`.
 
 ### Naming the project: pop, cancel, and send refuse a guess
 
@@ -143,16 +425,45 @@ ai-memory message send --to-workspace default --to-project project-b \
 ai-memory message send --to-workspace default --to-project project-b \
     --nature measured --evidence "tests/export.rs:42 (100/100 runs)" \
     "The export retry test passed 100 times."
+ai-memory message send --to-workspace default --to-project project-b \
+    --intent action_requested "Rerun the export suite on main."
 # body may also be piped on stdin:
 echo "…request…" | ai-memory message send --to-workspace default --to-project project-b
 
 ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
+ai-memory message list --claimable-only --session <your-session-id>
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
+ai-memory message send --to-workspace default --to-project project-b \
+    --to-session <session-id> "Rebase your branch on main."
+ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --to-environment laptop --expires-at 2026-12-31 "Rebuild the local cache."
+ai-memory message pop --environment laptop          # or set [messaging] environment
+ai-memory message send --to-workspace default --to-project project-b \
+    --expires-at 2026-12-31 "Freeze promotions until the release lands."
+ai-memory message send --to-workspace default --to-project project-b \
+    --broadcast --expires-at 2026-12-31 "The API moved to v2."
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
+
+ai-memory message purge --older-than-days 30            # preview, every project
+ai-memory message purge --older-than-days 30 --confirm  # delete
+ai-memory message purge --older-than-days 30 --workspace default --project project-b
 ```
+
+`message purge` deletes claimed and cancelled messages that finished at least
+`--older-than-days` days ago, on the whole server or, with `--workspace` (and
+`--project`), only mail sent from or to that scope. Pending messages and
+messages being edited are never removed. A claimed message finished when it was
+claimed, a cancelled one when it was cancelled; a message cancelled before
+3.8 recorded no cancellation time, so its creation time is used instead.
+Without `--confirm` the command deletes nothing and lists, per project, how many
+messages it would remove and how many stay. A project marked "last message"
+has no mail left after the purge, so its mail no longer keeps it out of the
+scheduled empty-project cleanup. The command uses the root-only
+`POST /admin/messages/purge` route.
 
 The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
@@ -175,12 +486,16 @@ only after a successful commit. With no matching webhook configured, send
 behavior is unchanged. A configured blocking reject policy can now refuse CLI
 sends too. See [admission webhooks](admission-webhooks.md).
 
-For event-driven inbox consumers, a nonblocking observer can use the notified
-workspace/project to trigger a scoped inbox read without periodic polling. The
-notification carries scope and actor metadata, not the message body or ID. It
-is a bounded, best-effort signal, not a durable queue, processing acknowledgment,
-or automatic agent wakeup. Consumers still need their own deduplication and
-recovery policy. This does not add a notification for raw Stop observations.
+A post-commit `message_send` observer receives `ctx.message_id` along with
+the recipient scope and actor metadata. The subject and body stay out of
+the notification. To collect exactly the message that triggered the event,
+pass that ID as `message_id` to `memory_message_pop` in the recipient scope.
+Omitting the ID can pop an older pending message instead.
+
+Delivery is best effort. Keep a periodic `memory_message_list` for missed
+events and handle duplicate notifications. The event does not acknowledge
+processing or automatically wake an agent. Raw Stop observations do not
+trigger it. See [Waking a long-running bot](#waking-a-long-running-bot).
 
 ## Operator decisions, by subject and body
 
@@ -341,7 +656,8 @@ The poll is the caller's own loop, with its own backoff. An observer webhook
 on `message_send` can wake a companion: the notification carries the recipient
 scope and the actor, and the companion then lists that inbox. It is the
 best-effort signal described above, not a queue and not a wakeup for the
-orchestrator. Each inbox still holds at most 256 pending messages.
+orchestrator. Each inbox still holds at most `[messaging] inbox_capacity`
+pending messages (256 by default).
 
 ## In the web UI
 
@@ -372,7 +688,9 @@ not show the field.
 The destination harness is stored as `to_agent`. A matching agent claims the
 message with `memory_message_pop`, passing `agent: "codex"` for example when
 session metadata does not identify the harness, or with
-`ai-memory message pop --agent codex`. Both claim guards enforce the target,
+`ai-memory message pop --agent codex`. When the caller's session is known,
+its recorded harness claims and a declared `agent` is ignored, over MCP and
+the HTTP routes alike. Both claim guards enforce the target,
 including a pop by explicit message id. Shared messages from existing MCP and
 CLI senders keep `to_agent: null` and claim as before. The harness selector
 routes a request inside an authorized project. It is not a per-person
@@ -389,13 +707,16 @@ project that holds the mailbox and to the project the message came from, the
 same access that sending it needed. Held messages show as Editing. A banner above the list counts them and links
 to them; Continue editing and Discard changes work from any tab. Closing an
 editor tab leaves the message held outside the queue until someone saves or
-discards it. A held message still counts toward the inbox's 256-message limit. The legacy GET-only login cannot
-edit.
+discards it. A held message counts toward the inbox's capacity until it
+expires. Expiry prevents new edits. If a message expires during an edit,
+you can still save or discard it. The next forget sweep can then remove it.
+The legacy GET-only login cannot edit.
 
 Queuing a message does not start or wake an agent, or authorize it to follow
 the request. The recipient checks its inbox independently and evaluates the
 request under the same untrusted-input rules as other cross-project mail. Session-start notices count
-only shared mail and mail addressed to the receiving harness.
+only shared mail and mail addressed to the receiving harness or session.
+Mail addressed to one session shows which session can collect it.
 
 A message belongs to its project's mailbox. Readers of that project can read
 it, and a sender or recipient project the viewer cannot read is shown without
@@ -419,6 +740,9 @@ The design enforces this on several levels:
   smuggle credentials cross-project or flood the recipient's context.
 - **Isolation holds:** inbox reads are keyed by the recipient coordinate,
   outbox/cancel by the sender coordinate.
+- **Addresses route, they do not authorize.** `to_agent`, `to_session` and
+  `to_environment` narrow which permitted caller takes a message. An
+  environment label is declared by the caller and never verified.
 
 On a shared/multi-user server, sending requires the normal write capability, and
 each message records who sent it for audit. The CLI and the MCP tools apply the

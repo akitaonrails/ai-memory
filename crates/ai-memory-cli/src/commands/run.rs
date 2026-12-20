@@ -646,6 +646,8 @@ const fn run_harness_choice(harness: ManagedHarness) -> RunHarnessChoice {
         ManagedHarness::Antigravity => RunHarnessChoice::Antigravity,
         ManagedHarness::Copilot => RunHarnessChoice::Copilot,
         ManagedHarness::Gemini => RunHarnessChoice::Gemini,
+        ManagedHarness::Qwen => RunHarnessChoice::Qwen,
+        ManagedHarness::Junie => RunHarnessChoice::Junie,
     }
 }
 
@@ -2860,11 +2862,13 @@ impl ChildSignalListeners {
 fn send_signal_to_pid(pid: u32, signal: sysinfo::Signal) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(pid);
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
-        ProcessRefreshKind::new(),
+        ProcessRefreshKind::nothing(),
     );
     system
         .process(pid)
@@ -3591,8 +3595,9 @@ fn read_jail_checklist(
 }
 
 /// The one-line account of what the jailed re-run enables, grouped the way
-/// the risk differs: credentials the agent can use, host capabilities, the
-/// user's own `no-X` entries, and — for an explicit selection — the visible
+/// the risk differs: credentials the agent can use, host capabilities,
+/// restrictions switched on, the user's own `no-X` entries, and — for an
+/// explicit selection — the visible
 /// rows it left out (forced off, summarized rather than spelled out) — and
 /// whether the project `.ai-jail` supplies the rest.
 fn jail_summary(
@@ -3613,6 +3618,7 @@ fn jail_summary(
     for (heading, kind) in [
         ("credentials", JailToggleKind::Credential),
         ("capabilities", JailToggleKind::Capability),
+        ("restrictions", JailToggleKind::Restriction),
     ] {
         let names = labels(kind);
         if !names.is_empty() {
@@ -5297,27 +5303,8 @@ fn effective_store(
     } else {
         cwd.join(root)
     };
-    std::fs::canonicalize(&absolute).unwrap_or_else(|_| canonical_prefix(&clean_path(&absolute)))
-}
-
-/// Canonicalize the deepest existing ancestor and keep the missing tail, so a
-/// store that does not exist yet still compares equal to the same directory
-/// once it does (on macOS, `/var` vs `/private/var`).
-fn canonical_prefix(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut existing = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
+    std::fs::canonicalize(&absolute)
+        .unwrap_or_else(|_| path_util::canonical_prefix(&clean_path(&absolute)))
 }
 
 fn remember_session_store(
@@ -5721,6 +5708,8 @@ fn previous_harness_candidates(agent: AgentKind) -> &'static [ManagedHarness] {
         AgentKind::AntigravityCli => &[ManagedHarness::Antigravity],
         AgentKind::CopilotCli => &[ManagedHarness::Copilot],
         AgentKind::GeminiCli => &[ManagedHarness::Gemini],
+        AgentKind::QwenCode => &[ManagedHarness::Qwen],
+        AgentKind::Junie => &[ManagedHarness::Junie],
         _ => &[],
     }
 }
@@ -7098,6 +7087,7 @@ fn nonempty_session(value: &str) -> Option<String> {
 
 fn lease_owner() -> String {
     let host = sysinfo::System::host_name()
+        .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|value| !value.trim().is_empty());
     lease_owner_label(host.as_deref(), std::process::id())
@@ -7165,6 +7155,8 @@ const fn managed_harness(choice: RunHarnessChoice) -> ManagedHarness {
         RunHarnessChoice::Antigravity => ManagedHarness::Antigravity,
         RunHarnessChoice::Copilot => ManagedHarness::Copilot,
         RunHarnessChoice::Gemini => ManagedHarness::Gemini,
+        RunHarnessChoice::Qwen => ManagedHarness::Qwen,
+        RunHarnessChoice::Junie => ManagedHarness::Junie,
     }
 }
 
@@ -7191,6 +7183,8 @@ const fn managed_harness_from_agent(agent: AgentKind) -> Option<ManagedHarness> 
         AgentKind::AntigravityCli => Some(ManagedHarness::Antigravity),
         AgentKind::CopilotCli => Some(ManagedHarness::Copilot),
         AgentKind::GeminiCli => Some(ManagedHarness::Gemini),
+        AgentKind::QwenCode => Some(ManagedHarness::Qwen),
+        AgentKind::Junie => Some(ManagedHarness::Junie),
         _ => None,
     }
 }
@@ -7216,6 +7210,8 @@ pub(crate) fn harness_from_journal_name(name: &str) -> Option<ManagedHarness> {
         "antigravity" => Some(ManagedHarness::Antigravity),
         "copilot" => Some(ManagedHarness::Copilot),
         "gemini" => Some(ManagedHarness::Gemini),
+        "qwen" => Some(ManagedHarness::Qwen),
+        "junie" => Some(ManagedHarness::Junie),
         _ => None,
     }
 }
@@ -7275,6 +7271,8 @@ mod tests {
         ManagedHarness::Antigravity,
         ManagedHarness::Copilot,
         ManagedHarness::Gemini,
+        ManagedHarness::Qwen,
+        ManagedHarness::Junie,
     ];
 
     /// The exact spelling `append_journal_entry` records for each harness,
@@ -7299,6 +7297,8 @@ mod tests {
             ManagedHarness::Antigravity => "antigravity",
             ManagedHarness::Copilot => "copilot",
             ManagedHarness::Gemini => "gemini",
+            ManagedHarness::Qwen => "qwen",
+            ManagedHarness::Junie => "junie",
         }
     }
 
@@ -8388,6 +8388,15 @@ mod tests {
             jail_summary(&[implied_off("docker")], false, &[]),
             "ai-memory: re-running inside ai-jail (everything else in the checklist off)"
         );
+        assert_eq!(
+            jail_summary(
+                &[choice("gpu", true), choice("protect-git-metadata", true)],
+                false,
+                &[]
+            ),
+            "ai-memory: re-running inside ai-jail (capabilities: GPU devices; \
+             restrictions: Git metadata protection)"
+        );
     }
 
     #[test]
@@ -8567,7 +8576,7 @@ mod tests {
         let name = "re\u{1b}]52;c;cHduZWQ=\u{7}search\u{1b}[2J\u{202e}";
         let id = "new\u{1b}[31mest";
         let has_control = |text: &str| text.contains(['\u{1b}', '\u{7}', '\u{202e}']);
-        for language in [Language::English, Language::PortugueseBrazil] {
+        for &language in Language::ALL {
             let i18n = Localizer::new(language);
             let mut output = Vec::new();
             choose_after_run(
@@ -10536,6 +10545,68 @@ mod tests {
     }
 
     #[test]
+    fn qwen_aliases_select_the_managed_adapter() {
+        for name in ["qwen", "qwen-code", "qwencode"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("-m"),
+                OsStr::new("qwen3"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Qwen, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Qwen);
+            assert_eq!(run_harness_choice(ManagedHarness::Qwen), choice);
+            assert_eq!(
+                args.native_args,
+                ["-m", "qwen3"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::QwenCode),
+            Some(ManagedHarness::Qwen)
+        );
+        assert_eq!(
+            previous_harness_candidates(AgentKind::QwenCode),
+            [ManagedHarness::Qwen]
+        );
+    }
+
+    #[test]
+    fn junie_aliases_select_the_managed_adapter() {
+        for name in ["junie", "junie-cli"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("--model"),
+                OsStr::new("sonnet"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Junie, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Junie);
+            assert_eq!(run_harness_choice(ManagedHarness::Junie), choice);
+            assert_eq!(
+                args.native_args,
+                ["--model", "sonnet"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::Junie),
+            Some(ManagedHarness::Junie)
+        );
+    }
+
+    #[test]
     fn command_code_aliases_select_the_managed_adapter() {
         for name in ["command-code", "commandcode", "cmdc", "cmd"] {
             let cli = Cli::try_parse_from([
@@ -11818,10 +11889,7 @@ mod tests {
             captured_args.display().to_string(),
         )];
 
-        for (index, language) in [Language::English, Language::PortugueseBrazil]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, &language) in Language::ALL.iter().enumerate() {
             config.language = language;
             config.i18n = Localizer::new(language);
             let error =
@@ -11848,10 +11916,12 @@ mod tests {
                 let report = crate::localization::failure_report(
                     &crate::localization::localize_failure(error, language),
                 );
-                assert!(
-                    report.contains("Outro serviço pode estar usando"),
-                    "{report}"
-                );
+                let localized = match language {
+                    Language::PortugueseBrazil => "Outro serviço pode estar usando",
+                    Language::SpanishArgentina => "Puede que otro servicio esté usando",
+                    Language::English => unreachable!("English is checked above"),
+                };
+                assert!(report.contains(localized), "{report}");
                 assert!(report.contains("405 Method Not Allowed"), "{report}");
                 assert!(!report.contains("Another service may"), "{report}");
                 assert!(!report.contains("<html>foreign</html>"), "{report}");

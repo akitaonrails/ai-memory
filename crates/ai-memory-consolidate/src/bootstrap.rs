@@ -1245,7 +1245,7 @@ fn parse_since_to_epoch(since: &str) -> Option<i64> {
 
     // YYYY-MM-DD fallback.
     if let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", &lower)
-        && let Ok(zoned) = date.to_zoned(jiff::tz::TimeZone::UTC)
+        && let Ok(zoned) = date.to_zoned_datetime(jiff::tz::TimeZone::UTC)
     {
         return Some(zoned.timestamp().as_second());
     }

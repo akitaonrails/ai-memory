@@ -108,7 +108,10 @@ fn verify_tailwind_checksum(path: &Path) {
             path.display()
         )
     });
-    let got = format!("{:x}", Sha256::digest(&bytes));
+    let got: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if got != expected {
         let _ = std::fs::remove_file(path);
         panic!(

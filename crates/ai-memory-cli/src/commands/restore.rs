@@ -1028,7 +1028,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(bytes);
-        format!("{:x}", hasher.finalize())
+        ai_memory_core::lower_hex(hasher.finalize())
     }
 
     /// Whether the `tar` on PATH is GNU tar with sparse support, so the

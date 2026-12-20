@@ -462,14 +462,15 @@ impl Wiki {
                 Vec::new(),
             )
             .await?;
-        let (to_agent, from_ws, from_proj) = (
+        let (to_agent, to_session, from_ws, from_proj) = (
             message.to_agent,
+            message.to_session,
             message.from_workspace_id,
             message.from_project_id,
         );
         let id = self.writer.insert_message(message).await?;
         if let Some(mut ctx) = admission {
-            self.describe_queued_message(&mut ctx, id, to_agent, from_ws, from_proj)
+            self.describe_queued_message(&mut ctx, id, to_agent, to_session, from_ws, from_proj)
                 .await;
             self.notify_operation_observers(&ctx);
         }
@@ -548,6 +549,7 @@ impl Wiki {
                     &mut ctx,
                     id,
                     message.to_agent,
+                    message.to_session,
                     message.origin.from_workspace_id,
                     message.origin.from_project_id,
                 )
@@ -559,7 +561,7 @@ impl Wiki {
     }
 
     /// Tell `message_send` observers which message was queued: its id, the
-    /// harness it is addressed to and the sender's names. Never its text, which
+    /// harness and session it is addressed to and the sender's names. Never its text, which
     /// reaches an agent only through a deliberate pop. Every path that queues a
     /// message calls this between the commit and
     /// [`Self::notify_operation_observers`], so a bot woken by the webhook gets
@@ -569,11 +571,13 @@ impl Wiki {
         ctx: &mut AdmissionContext,
         id: ai_memory_core::MessageId,
         to_agent: Option<ai_memory_core::AgentKind>,
+        to_session: Option<ai_memory_core::SessionId>,
         from_workspace_id: WorkspaceId,
         from_project_id: ProjectId,
     ) {
         ctx.message_id = Some(id.to_string());
         ctx.to_agent = to_agent;
+        ctx.to_session = to_session;
         if let Some(reader) = &self.store_reader {
             if let Ok(Some(name)) = reader.workspace_name_by_id(from_workspace_id).await {
                 ctx.from_workspace = Some(name);
@@ -3815,6 +3819,34 @@ impl Wiki {
         Ok(written)
     }
 
+    /// Pages the stored-link repair re-derives per writer transaction.
+    const LINK_REPAIR_BATCH: usize = 256;
+
+    /// Bring the stored link rows of every page, in every workspace and
+    /// project, up to [`crate::LINK_SCANNER_VERSION`] once (#3041): a page
+    /// indexed by an older scanner keeps the rows that scanner recorded
+    /// until its body changes, since an unchanged write is not re-indexed.
+    /// See [`ai_memory_store::WriterHandle::repair_link_index`] for the
+    /// batching, the recorded version and how an interrupted pass resumes.
+    /// Only link rows change; files, page rows and git history do not.
+    /// `cancelled` is polled between batches.
+    ///
+    /// # Errors
+    /// Returns [`WikiError`] for a store error.
+    pub async fn repair_link_index(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> WikiResult<ai_memory_store::LinkRepairSummary> {
+        Ok(self
+            .writer
+            .repair_link_index(
+                crate::LINK_SCANNER_VERSION,
+                Self::LINK_REPAIR_BATCH,
+                cancelled,
+            )
+            .await?)
+    }
+
     /// Repair the OKF `stale_after` that builds before this one copied
     /// verbatim from a date-only `expires_at` (docs/okf.md): the index rows
     /// in place through the writer, then each page's file, body and
@@ -5325,6 +5357,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5712,6 +5745,71 @@ mod tests {
                 .ends_with('Z')
         );
         assert!(ai_memory_core::okf::is_conformant(&parsed.frontmatter));
+    }
+
+    /// #3041: the stored link index skips the code forms a line scan cannot
+    /// see, so an example in an indented block, a quoted fence or a
+    /// multi-line inline span adds no backlink to the page it names.
+    #[tokio::test]
+    async fn the_link_index_skips_links_written_inside_code() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "p", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        for name in [
+            "live",
+            "indented",
+            "quoted",
+            "multiline",
+            "inline",
+            "fenced",
+            "list",
+            "continuation",
+        ] {
+            wiki.write_page(req(
+                ws,
+                proj,
+                &format!("notes/{name}.md"),
+                name,
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let body = "Keep [[notes/live]].\n\n    code [[notes/indented]]\n\n\
+                    > ~~~text\n> [[notes/quoted]]\n> ~~~\n\n\
+                    Here is `spanning\n[[notes/multiline]]\nmore` code.\n\n\
+                    `[[notes/inline]]`\n\n~~~text\n[[notes/fenced]]\n~~~\n\n\
+                    * Item\n    * [[notes/list]]\n\n\
+                    Paragraph\n    with [[notes/continuation]] on an indented line.\n";
+        wiki.write_page(req(
+            ws,
+            proj,
+            "guides/sample.md",
+            body,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let mut links: Vec<String> = store
+            .reader
+            .page_links(ws, proj, "guides/sample.md".into(), None)
+            .await
+            .unwrap()
+            .links
+            .into_iter()
+            .map(|link| link.path)
+            .collect();
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            ["notes/continuation.md", "notes/list.md", "notes/live.md"]
+        );
     }
 
     /// A `[[project:path]]` written as inline code is an example, not a
@@ -12504,6 +12602,7 @@ mod tests {
                 cwd: Some("/repo/src".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -12742,6 +12841,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:purge-owner".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -13016,6 +13116,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

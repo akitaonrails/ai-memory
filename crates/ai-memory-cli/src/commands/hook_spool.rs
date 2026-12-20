@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ai_memory_core::lower_hex;
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 
@@ -1080,7 +1081,7 @@ fn recovery_interval_key(journal_id: &str) -> std::io::Result<String> {
         ));
     }
     use sha2::{Digest as _, Sha256};
-    Ok(format!("{:x}", Sha256::digest(journal_id.as_bytes())))
+    Ok(lower_hex(Sha256::digest(journal_id.as_bytes())))
 }
 
 fn recovery_coordinate_key(
@@ -1105,7 +1106,7 @@ fn recovery_coordinate_key(
         hasher.update(value.len().to_be_bytes());
         hasher.update(value.as_bytes());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(hasher.finalize()))
 }
 
 #[allow(clippy::too_many_arguments)]

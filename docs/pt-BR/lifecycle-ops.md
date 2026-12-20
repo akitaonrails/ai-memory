@@ -600,8 +600,15 @@ perfil que não resolve falha o comando antes de qualquer envio, e
 `AI_MEMORY_SERVER_URL` continua selecionando o servidor para um único comando.
 
 O escritor verifica ambos os conjuntos de páginas mais recentes sob a transação. Ele recusa se
-a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Uma
-colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
+a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Escopos reservados (`_global`, `_profile`, `_profile.<user id>`) são recusados
+como origem ou destino com `422` (simulação e `--confirm`, por nome ou por id
+do projeto), para que uma mesclagem não exponha um projeto `restricted` nem
+promova concessões de projeto para um escopo compartilhado aberto à leitura,
+não mova um perfil privado para um projeto comum alcançável por concessões de
+espaço de trabalho e não deixe preferências ou entradas de perfil
+compartilhadas órfãs.
+
+Uma colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
 marcador `<!-- ai-memory:merged-from workspace/source -->` e o corpo de origem.
 O frontmatter de destino prevalece; `expires_at`/`stale_after` sobrevivem apenas quando ambos
 os lados estavam expirando. Sua classe de confiança (#2164) é a menos confiável dos dois lados,
@@ -645,6 +652,16 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Move um projeto para um espaço de trabalho **diferente**. Diferente de `rename-project`
 (uma atualização de coluna no mesmo espaço de trabalho), este cruza o limite do espaço de trabalho.
+
+O escopo de preferências `_global` e perfis privados (`_profile.<user id>`)
+não podem ser movidos entre espaços de trabalho: `POST /admin/move-project`
+recusa ambos (por nome ou `project_id`) com `422`, e
+`ai_memory_store::ops::move_project_workspace` recusa ambos com
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` verifica todos
+os projetos de origem antes e recusa com `422`, sem mover nada, quando o espaço
+de trabalho de origem contém algum deles. Um `_profile` de espaço de trabalho
+continua podendo ser movido com seu espaço de trabalho.
+
 O destino decide qual das duas estratégias é executada, relatada como
 `moved_via` na resposta:
 
@@ -1054,6 +1071,23 @@ limitados usando `observation_prune_batch`. As chamadas (`token_calls`) e os
 totais de uso da sessão (`session_usage`) permanecem intactos. Uma execução de
 simulação (`--dry-run` / `dry_run=true`) relata as referências correspondentes em
 `token_call_tools_prunable` sem excluir nada.
+
+### Mensagens expiradas na caixa de entrada (`forget-sweep`)
+
+Uma mensagem enviada com `expires_at` (#2857) deixa de ser entregue nesse
+instante. A varredura de esquecimento do projeto destinatário então a apaga
+enquanto ainda está pendente e informa quantas em `expired_messages`; um dry run
+as conta sem apagar. Mensagens reivindicadas, canceladas ou em edição não são
+tocadas: as reivindicadas e canceladas ficam até `ai-memory message purge`
+removê-las. Esta etapa está sempre ligada e não muda nada para mensagens
+enviadas sem expiração.
+
+Uma transmissão (#2855) continua pendente depois que sessões a reivindicam,
+então a varredura a apaga quando expira, não importa quantas sessões a
+retiraram, e os recibos por sessão (`agent_message_receipts`) vão junto. Um
+recibo também sai com sua sessão (`purge-session`) e com sua mensagem no
+`message purge` e no `purge-project`; o `merge-project` leva os recibos junto
+com as mensagens.
 
 ### `backfill-session-summaries`
 
@@ -1647,6 +1681,77 @@ com a primeira página do escopo, de modo que um projeto que apareça pela prime
 em execução é reconstruível a partir desse momento, sem necessidade de reinicialização. O backfill
 de inicialização ainda é executado a cada boot e repara manifestos para escopos
 já presentes no SQLite, incluindo escopos criados por versões anteriores.
+
+#### Reconstrução encenada: um reindex que falha é seguro para repetir (#2658)
+
+O `reindex` grava as linhas de espaço de trabalho e de projeto antes de ler as
+páginas, então uma única página que falhe ao ser interpretada deixava essas
+linhas gravadas no banco de dados ativo. A verificação de banco limpo então
+recusava a nova tentativa (`refusing to reindex into a non-empty SQLite store
+(workspaces=1, projects=1)`) mesmo depois de o operador corrigir o arquivo
+problemático, e a única recuperação era um segundo diretório de dados limpo.
+
+A reconstrução agora é **encenada**: ela é montada em um banco de dados
+descartável em um diretório `.reindex-staging-<pid>` ao lado de `db/` (mesmo
+sistema de arquivos), lendo o markdown do `wiki/` real, e o banco de dados
+concluído é publicado em `db/` com um único rename apenas depois que toda a
+reconstrução tiver sucesso. Esta é a opção de "publicar a saída SQLite somente
+em caso de sucesso" levantada na issue, e segue o invariante de escrita atômica
+que o resto do wiki já usa.
+
+Duas propriedades tornam isso correto e a escolha segura mais simples. Primeira,
+a verificação de banco limpo roda antes e exige **todas** as tabelas vazias, não
+apenas as páginas, então uma reconstrução só começa de um banco vazio e nada que
+ela grave é insubstituível. Segunda, como o `db/` ativo nunca é gravado até a
+reconstrução encenada terminar, uma execução que falha o deixa exatamente como a
+verificação o encontrou — vazio — então uma nova tentativa corrigida começa
+limpa, sem limpeza manual. Uma execução que falha também remove seu diretório de
+staging; um diretório de staging deixado por um encerramento abrupto é lixo
+inerte que a próxima execução remove, nunca um bloqueio para a nova tentativa. A
+alternativa levantada pela issue — manter um artefato de reconstrução falha
+identificado e um sinalizador explícito para descartá-lo — acrescentaria
+superfície para o operador e um novo estado em disco sem ganho sobre uma
+reconstrução que simplesmente nunca suja o banco ativo.
+
+### Reparo do índice de links na inicialização
+
+O índice de links guarda os links que o Markdown de cada página produz, e uma
+gravação cujo conteúdo é igual ao da versão mais recente não é reindexada.
+Então, quando o leitor de links muda o que registra, as páginas que ninguém
+edita manteriam as linhas que o leitor antigo gravou. Antes do #3041, o leitor
+tratava como links os wikilinks dentro de blocos de código indentados, de
+blocos cercados dentro de citações e de trechos de código inline que cruzam uma
+quebra de linha, e essas linhas apareciam como backlinks e arestas do grafo a
+mais.
+
+O `serve` corrige isso uma vez por versão do leitor, em segundo plano, logo
+depois da inicialização. Ele percorre a versão mais recente de cada página em
+todos os workspaces e projetos, incluindo `_global` e os escopos de perfil,
+deriva de novo os links da página a partir do corpo e do frontmatter guardados
+no SQLite e substitui as linhas de link dessa página só quando elas diferem.
+Cada lote de páginas é uma transação do escritor, então as gravações em
+andamento se intercalam com ele. Linhas de página, versões, cadeias de
+substituição, arquivos e o histórico git da wiki não são tocados. O log
+registra o resultado: `link index repair completed`, com as páginas lidas e
+alteradas e as linhas removidas e adicionadas.
+
+A versão do leitor fica registrada na tabela `backfill_watermarks`
+(`link_index_scanner_version`) só depois que uma passada chega à última página
+sem nenhuma falha. Uma passada interrompida por um desligamento ou uma queda
+não registra nada, e o mesmo vale para uma que pulou uma página que não
+conseguiu ler (registrada como aviso com o nome da página). A próxima
+inicialização então lê tudo de novo desde o começo; as páginas já corrigidas
+custam uma leitura e nenhuma gravação. Um banco sem páginas registra a versão
+sem trabalho, e depois de registrada as próximas inicializações pulam a
+leitura. Medido em um banco sintético: 5.000 páginas levaram 0,3 s com todas
+alteradas e 0,06 s com nenhuma, 50.000 páginas levaram 3 s e 0,6 s, e uma
+gravação na fila atrás de um lote esperou no máximo 12 ms.
+
+Para corrigir uma página manualmente, reindexe-a: salve o arquivo (o observador
+o detecta) ou deixe a passada de reconciliação lê-lo. Uma reindexação cujo
+arquivo é igual à versão mais recente não grava versão nova, mas ainda atualiza
+as linhas de link daquela página. O `ai-memory reindex` reconstrói todas as
+linhas de link, já que só roda sobre um banco de dados limpo.
 
 ### Consolidação map-reduce (opcional)
 

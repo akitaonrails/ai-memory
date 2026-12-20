@@ -636,3 +636,90 @@ async fn loopback_bypasses_inherited_http_proxy() {
     assert_eq!(requests.len(), 1);
     assert!(!requests[0].headers.contains_key("authorization"));
 }
+
+const GATEWAY_SENTINEL: &str = "SYNTHETIC_GATEWAY_CREDENTIAL_SENTINEL";
+
+fn gateway_auth(key: Option<&str>) -> ProviderAuth {
+    ProviderAuth::optional_api_key_from_env(
+        "rerank_endpoint.api_key_env",
+        key.map(|key| SecretString::from(key.to_owned())),
+    )
+}
+
+/// #2765: an explicit gateway gets its configured path, only the credential
+/// named for it, and may resolve the requested alias to another model.
+#[tokio::test]
+async fn explicit_gateway_uses_its_path_and_named_credential_and_accepts_resolved_model() {
+    let server = MockServer::start().await;
+    let mut body = choice();
+    body["model"] = json!("gpt-6-luna-2026-11-01");
+    Mock::given(method("POST"))
+        .and(path("/gateway/openai/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let adapter = DecisionsReranker::gateway(
+        gateway_auth(Some(GATEWAY_SENTINEL)),
+        "gpt-6-luna",
+        &format!("{}/gateway/openai/decisions", server.uri()),
+    )
+    .unwrap();
+    let scores = adapter.rerank("q", &candidates()).await.unwrap();
+    assert_eq!(scores.len(), 2);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("authorization").unwrap(),
+        &format!("Bearer {GATEWAY_SENTINEL}")
+    );
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(sent["model"], "gpt-6-luna");
+}
+
+/// Adversarial: the default (non-gateway) path keeps the strict model check
+/// and still never sends OPENAI_API_KEY to a loopback test origin.
+#[tokio::test]
+async fn default_path_keeps_the_strict_model_check_and_withholds_the_key() {
+    let server = MockServer::start().await;
+    let mut body = choice();
+    body["model"] = json!("gpt-6-luna-2026-11-01");
+    mount(&server, body).await;
+    assert!(reranker(&server).rerank("q", &candidates()).await.is_err());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.get("authorization").is_none());
+}
+
+/// Adversarial: a plain-http non-loopback gateway, a hostname spelling of
+/// loopback, userinfo, query or fragment is refused before transport, and a
+/// remote gateway without its own named credential is refused rather than
+/// sent unauthenticated or with another provider's key.
+#[tokio::test]
+async fn unsafe_gateway_destinations_are_refused_before_transport() {
+    let server = MockServer::start().await;
+    mount(&server, choice()).await;
+    let port = server.address().port();
+    for endpoint in [
+        format!("http://localhost:{port}/v1/decisions"),
+        "http://192.0.2.1/v1/decisions".to_owned(),
+        "http://gateway.example/v1/decisions".to_owned(),
+        format!("http://user:pass@127.0.0.1:{port}/v1/decisions"),
+        format!("http://127.0.0.1:{port}/v1/decisions?key=x"),
+        format!("http://127.0.0.1:{port}/v1/decisions#x"),
+    ] {
+        assert!(
+            DecisionsReranker::gateway(gateway_auth(Some(GATEWAY_SENTINEL)), "m", &endpoint)
+                .is_err(),
+            "{endpoint}"
+        );
+    }
+    assert!(
+        DecisionsReranker::gateway(
+            gateway_auth(None),
+            "m",
+            "https://gateway.example/v1/decisions"
+        )
+        .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

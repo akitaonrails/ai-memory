@@ -54,8 +54,10 @@ For keyword search without model files, set `embedding_provider = "none"` in
   search, or provider-based embeddings. Skip this and use the `local`
   embedding provider (below) to stay fully offline.
 - **`capture_assistant`** and **`AI_MEMORY_RERANKER=llm`** or
-  **`AI_MEMORY_RERANKER=decisions-choice`** (direct to OpenAI), all off by
-  default; see `DATA_HANDLING.md`. Opt-in **`AI_MEMORY_RERANKER=local`**
+  **`AI_MEMORY_RERANKER=decisions-choice`** (direct to OpenAI) or
+  **`AI_MEMORY_RERANKER=gemini-decisions`** (direct to Google Gemini Decisions) or
+  **`AI_MEMORY_RERANKER=rerank-api`** (to the configured `[rerank_endpoint]`),
+  all off by default; see `DATA_HANDLING.md`. Opt-in **`AI_MEMORY_RERANKER=local`**
   (alias `hs-rerank-1`) sends no queries or snippets off-host and only fetches
   its pinned model bundle once unless pre-seeded below.
 

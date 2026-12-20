@@ -12,7 +12,7 @@ use std::process::Stdio;
 fn sha256_file(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+    ai_memory_core::lower_hex(Sha256::digest(std::fs::read(path).unwrap()))
 }
 
 fn repo_root() -> PathBuf {
@@ -788,7 +788,10 @@ fn docker_publish_jobs_use_prebuilt_binaries() {
     assert!(release.contains("artifact: ai-memory-linux-aarch64"));
     assert!(release.contains("artifact: ai-memory-macos-aarch64"));
     assert!(release.contains("artifact: ai-memory-macos-x86_64"));
-    assert!(release.contains("needs: [binary, macos, windows, rpm, validate-version]"));
+    assert!(release.contains("needs: [binary, android, macos, windows, rpm, validate-version]"));
+    // The Android tarball reaches the release through the same ai-memory-*
+    // artifact download as the other targets, not a second workflow.
+    assert!(release.contains("name: ai-memory-android-aarch64"));
     assert!(release.contains("target: runtime-prebuilt-amd64"));
     assert!(release.contains("target: runtime-prebuilt-arm64"));
 
@@ -1051,12 +1054,14 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1080,11 +1085,13 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "PI_CODING_AGENT_DIR",
     ];
     let expected_name_only_relocation_vars = [
@@ -1099,12 +1106,14 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -2433,12 +2442,14 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("HERMES_DATA_DIR_SUFFIX")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
+        .env_remove("MINIMAX_DATA_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
@@ -4650,6 +4661,7 @@ mod slow {
             ("COPILOT_HOME", "/home/alice/.config/copilot"),
             ("GEMINI_CLI_HOME", "/home/alice/.config/gemini"),
             ("GROK_HOME", "/home/alice/.config/grok"),
+            ("JUNIE_HOME", "/home/alice/.config/junie"),
             ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),
@@ -4698,6 +4710,7 @@ mod slow {
             ("HERMES_DATA_DIR_SUFFIX", "-work"),
             ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
             ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
+            ("MINIMAX_DATA_DIR", "/home/alice/.minimax-work"),
             ("OMP_PROFILE", "work"),
             ("PI_PROFILE", "work"),
             ("PI_CODING_AGENT_DIR", "/home/alice/.pi-agent"),
@@ -5370,6 +5383,10 @@ mod slow {
         let resolved_home_path = std::path::Path::new(&resolved_home);
 
         let prime_dir = resolved_home_path.join(".prime-work").display().to_string();
+        let minimax_dir = resolved_home_path
+            .join(".minimax-work")
+            .display()
+            .to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -5406,6 +5423,7 @@ mod slow {
                 .env_remove("HERMES_DATA_DIR_SUFFIX")
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
+                .env_remove("MINIMAX_DATA_DIR")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -5428,6 +5446,7 @@ mod slow {
         let mapped_args = run_ps1(&[
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
+            ("MINIMAX_DATA_DIR", &minimax_dir),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -5437,6 +5456,10 @@ mod slow {
         assert!(
             mapped_args.contains("PRIME_AGENT_CODING_AGENT_DIR=/host-home/.prime-work"),
             "expected $HOME subpath mapped to /host-home/.prime-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
+            "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -5471,6 +5494,7 @@ mod slow {
         for name in [
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
+            "MINIMAX_DATA_DIR",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {

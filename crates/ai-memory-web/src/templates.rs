@@ -139,6 +139,8 @@ pub(crate) fn agent_label(kind: ai_memory_core::AgentKind) -> &'static str {
         AgentKind::Cline => "Cline",
         AgentKind::QwenCode => "Qwen Code",
         AgentKind::Qoder => "Qoder",
+        AgentKind::MinimaxCode => "MiniMax Code",
+        AgentKind::Junie => "Junie",
         AgentKind::Other => "Other",
     }
 }
@@ -336,6 +338,8 @@ pub(crate) struct MailboxRow {
     pub subject: String,
     /// Epistemic classification supplied by the sender.
     pub nature: &'static str,
+    /// What the sender expects of the recipient (#2986), when it said.
+    pub intent: Option<&'static str>,
     /// `workspace/project` of the sender, or a neutral label when the viewer
     /// may not read it.
     pub sender: String,
@@ -592,6 +596,8 @@ pub(crate) struct PageView {
     pub supersedes_href: String,
     /// Rendered markdown body (HTML, trusted).
     pub body_html: String,
+    /// Markdown source of the body, for the copy and download actions.
+    pub markdown: String,
     /// Link to this page's version history.
     pub history_href: String,
     /// h2/h3 headings of the body, empty with fewer than two.
@@ -788,6 +794,9 @@ pub(crate) struct SessionView {
     pub next_href: String,
     /// Link to the last page, or empty on it.
     pub last_href: String,
+    /// Response controls as raw form fields and as an encoded URL suffix.
+    pub response_fields: Vec<(&'static str, String)>,
+    pub response_suffix: String,
     /// Prefilled value of the jump field.
     pub jump_value: usize,
     /// This page's observations.

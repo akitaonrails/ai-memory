@@ -5,6 +5,14 @@ running ai-memory server. This crate is deliberately isolated from the root
 workspace: its `Cargo.toml` has its own `[workspace]`, uses only crates.io
 dependencies, and is not included in root `cargo test --workspace`.
 
+Prebuilt `ai-memory-importer-<platform>.tar.gz` archives (with `.sha256`
+checksums) ship next to the server archives in each GitHub release for Linux
+(`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`), so a cron/timer host no
+longer needs a Rust toolchain to follow upgrades. The importer must match the
+server version — use the archive from the same release tag. Build from source
+with `cargo build --release --manifest-path companions/ai-memory-importer/Cargo.toml`
+only on platforms without a prebuilt asset.
+
 ## Supported sources
 
 ### OMC wiki directory
@@ -48,6 +56,19 @@ hook payloads. Product-specific OpenBot, ChatGPT, Claude Desktop, Markdown, or
 other SQLite/export adapters intentionally stay outside this repository; they
 only need to emit the generic envelope (for example, piping `sqlite3` / `jq`
 output into `--file -` on a periodic timer for hookless desktop harnesses).
+
+A message may also carry an optional `author`, the participant who wrote it
+(for example `"author": "Ana Souza"` on a `user` message in a group chat). It
+is a single line of at most 128 bytes with no control characters or Unicode
+line/paragraph separators, and it goes through the same local scrub as the
+content. The importer writes it as an `<author>: ` prefix on the message text,
+so the stored observation and its title read
+`Ana Souza: What evidence supports this claim?`. The author is display text
+only: it is not an ai-memory user, not an auth principal, and not a page's
+`author_id`. The prefix counts toward the message's size cap. A message
+without `author` is sent exactly as before, so its ingest key is unchanged;
+adding, changing or removing an author on an existing message gives that
+message a new key, and a re-import stores it again.
 
 The importer replays the conversation through ai-memory's public hook pipeline:
 one `session-start`, the ordered messages, and one `session-end`. User messages
@@ -223,6 +244,10 @@ DOCX carriage returns and formatted PPTX breaks. Both ordinary and
 positional DOCX tabs become tab characters. Paired XML start/end tags and
 self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
+When a DOCX or PPTX file stores several versions of a text box in
+`mc:AlternateContent`, the importer keeps the first version with text.
+This avoids duplicate paragraphs and preserves the fallback text when
+the first version is a picture.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
 A blank cell that the workbook omitted stays in its column when the gap is
@@ -281,8 +306,13 @@ character references retain their original spelling.
   sync their contents, and atomically replace the previous manifest. Choose a
   manifest path separate from every imported source page, source file, and
   mapping file.
-- Auth comes only from `AI_MEMORY_AUTH_TOKEN`; there is intentionally no CLI
-  token argument.
+- The bearer token resolves, first non-empty winning: `AI_MEMORY_AUTH_TOKEN`,
+  then `--auth-token-file <PATH>`, then `<--data-dir>/auth-tokens/default` (the
+  CLI's stored root credential). A timer host that already ran `ai-memory init`
+  / `auth enable` can point `--data-dir` at its install instead of exporting the
+  token by hand. The token value itself is never a CLI argument. An explicit
+  `--auth-token-file` that is missing or empty is an error; an absent default
+  data-dir token simply falls through to an anonymous request.
 - External conversations are fully parsed, schema-checked, bounded, and
   sanitized before any manifest or HTTP request is created. Unknown fields,
   roles, and malformed or control-character timestamps fail closed. Limits are
@@ -302,13 +332,14 @@ character references retain their original spelling.
 - Stable session IDs derive from `(workspace, project, source, session_id)`.
   Each replay event has a deterministic `ingest_key` over
   `(session_id, index, role, sanitized_content)` (excluding `occurred_at` and
-  `ended_at`). The server deduplicates unchanged events for 30 days from the
-  first acceptance of each event. Replays do not renew that window. A rerun
-  after an event key expires can create duplicate observations in the same
-  session, including when the envelope appends messages. While the prefix keys
-  are retained, new messages rotate the terminal `session-end` key so the
-  server runs `ReEnd` to refresh the session summary and supersede any prior
-  unclaimed auto-handoff.
+  `ended_at`). The importer sends `ingest_retain=1`, so the server keeps each
+  event's key for the imported session's lifetime instead of sweeping it on the
+  ordinary 30-day key TTL. A timer may rerun the same source indefinitely:
+  unchanged events stay deduplicated and only new messages are written. Keys
+  written by an older importer are upgraded to retained in place on the first
+  re-import, so upgrading does not re-duplicate the transcript. New messages
+  rotate the terminal `session-end` key so the server runs `ReEnd` to refresh
+  the session summary and supersede any prior unclaimed auto-handoff.
 - A live conversation import delivers ordered `/hook/batch` chunks of up to 256
   events with `session-end` last (`--no-handoff` appends `auto_handoff=0` when
   automatic handoffs are unwanted). If the server accepts only a prefix, the
@@ -418,6 +449,11 @@ Options:
 - `--server-url URL`: ai-memory server URL; defaults to
   `http://127.0.0.1:49374`, or `AI_MEMORY_SERVER_URL` when set. A URL path is
   treated as the base path.
+- `--auth-token-file PATH`: read the bearer from this file instead of
+  `AI_MEMORY_AUTH_TOKEN`.
+- `--data-dir PATH`: ai-memory data directory; its `auth-tokens/default` file
+  is used when no token is given another way. These two flags are shared by
+  every import subcommand.
 - `--create-destination`: allow `/admin/write-page` to auto-create the
   workspace/project after the read preflight fails.
 - `--overwrite`: replace existing destination pages.
@@ -482,7 +518,10 @@ The envelope's `project` and the CLI's `--workspace` are both explicit, and
 `--manifest-out <path>` remains required with `--apply` even when reading JSON
 from `--file -`. The destination must already exist unless `--create-destination`
 is passed. Pass `--no-handoff` to suppress automatic SessionEnd handoff creation
-for historical backfills.
+for historical backfills. Pass `--no-consolidate` (`consolidate=0`) on a timer
+that re-imports a growing conversation so the server does not requeue LLM
+consolidation of the whole session on every run; run once without it to
+consolidate the final transcript.
 
 ## agentmemory usage
 

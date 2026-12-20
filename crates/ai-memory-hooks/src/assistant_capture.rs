@@ -85,7 +85,8 @@ pub fn assistant_message_field(agent: AgentKind, event: HookEvent) -> Option<&'s
             | AgentKind::Codex
             | AgentKind::OpenCode
             | AgentKind::Pi
-            | AgentKind::AntigravityCli,
+            | AgentKind::AntigravityCli
+            | AgentKind::Junie,
             HookEvent::Stop,
         ) => Some("last_assistant_message"),
         _ => None,
@@ -309,6 +310,7 @@ mod tests {
                         | AgentKind::OpenCode
                         | AgentKind::Pi
                         | AgentKind::AntigravityCli
+                        | AgentKind::Junie
                 ) && event == HookEvent::Stop;
                 assert_eq!(
                     assistant_message_field(agent, event).is_some(),

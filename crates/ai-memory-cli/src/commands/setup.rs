@@ -192,6 +192,7 @@ fn skills_for(agent: AgentChoice) -> InstallSkillsAgent {
         AgentChoice::Hermes => InstallSkillsAgent::Hermes,
         AgentChoice::AntigravityCli => InstallSkillsAgent::Antigravity,
         AgentChoice::WorkBuddy => InstallSkillsAgent::WorkBuddy,
+        AgentChoice::Junie => InstallSkillsAgent::Junie,
         _ => InstallSkillsAgent::Agents,
     }
 }
@@ -254,11 +255,14 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
         if let Some(dir) = ibm_bob_detected(&home) {
             found.push((AgentChoice::IbmBob, Found::ConfigDir(dir)));
         }
-        if let Some(dir) = qwen_code_detected(&home) {
+        if let Some(dir) = qwen_code_detected(&home, &env) {
             found.push((AgentChoice::QwenCode, Found::ConfigDir(dir)));
         }
         if let Some(dir) = qoder_detected(&home) {
             found.push((AgentChoice::Qoder, Found::ConfigDir(dir)));
+        }
+        if let Some(dir) = mcode_detected(&home, &env) {
+            found.push((AgentChoice::Mcode, Found::ConfigDir(dir)));
         }
         found
             .into_iter()
@@ -452,16 +456,28 @@ fn ibm_bob_detected(home: &Path) -> Option<PathBuf> {
     Some(home.join(".bob")).filter(|dir| dir.is_dir())
 }
 
-/// Qwen Code's directory, `~/.qwen`, when it exists. Qwen has no
-/// native-session adapter, so setup finds it by that directory rather than
-/// by [`detect_agents`].
-fn qwen_code_detected(home: &Path) -> Option<PathBuf> {
-    Some(home.join(".qwen")).filter(|dir| dir.is_dir())
+/// Qwen Code's directory, `$QWEN_HOME` or `~/.qwen`, when it exists: the
+/// directory `install-hooks` and `install-mcp` write to. Setup finds Qwen by
+/// it rather than by [`detect_agents`].
+fn qwen_code_detected(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    Some(install_mcp::qwen_home_at(home, env("QWEN_HOME"))).filter(|dir| dir.is_dir())
 }
 
 /// Qoder's shared CLI/IDE configuration directory, `~/.qoder`, when present.
 fn qoder_detected(home: &Path) -> Option<PathBuf> {
     Some(home.join(".qoder")).filter(|dir| dir.is_dir())
+}
+
+/// MiniMax Code's data directory (`$MINIMAX_DATA_DIR`, otherwise
+/// `~/.minimax`), when it exists. mcode has no native-session adapter, so
+/// setup finds it by the directory `install-hooks` and `install-mcp` write
+/// into rather than by [`detect_agents`].
+fn mcode_detected(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    Some(install_mcp::minimax_data_dir_at(
+        home,
+        env(install_mcp::MINIMAX_DATA_DIR_ENV),
+    ))
+    .filter(|dir| dir.is_dir())
 }
 
 /// The binary path the service unit runs. A package manager's versioned
@@ -685,10 +701,7 @@ fn confirm(i18n: &ai_memory_core::i18n::Localizer, agents: usize) -> Result<Answ
 /// a number outside the plan, so a typo never wires an agent nobody chose.
 fn parse_answer(answer: &str, agents: usize) -> Result<Answer> {
     let answer = answer.trim();
-    if matches!(
-        answer,
-        "y" | "Y" | "yes" | "YES" | "Yes" | "s" | "S" | "sim" | "SIM" | "Sim"
-    ) {
+    if crate::localization::is_affirmative(answer) {
         return Ok(Answer::All);
     }
     let numbers: Vec<&str> = answer
@@ -1344,12 +1357,39 @@ mod tests {
     }
 
     #[test]
+    fn mcode_is_detected_in_its_data_dir_and_wires_hooks_mcp_and_shared_skills() {
+        let home = tempfile::tempdir().unwrap();
+        let unset = |_: &str| None;
+        assert_eq!(mcode_detected(home.path(), &unset), None);
+        std::fs::create_dir_all(home.path().join(".minimax")).unwrap();
+        assert_eq!(
+            mcode_detected(home.path(), &unset),
+            Some(home.path().join(".minimax"))
+        );
+        // A relocated data dir is where install-hooks and install-mcp write,
+        // so setup looks there and ignores a stale ~/.minimax beside it.
+        let relocated = home.path().join("elsewhere");
+        let relocated_env = relocated.clone().into_os_string();
+        let env = move |name: &str| (name == "MINIMAX_DATA_DIR").then(|| relocated_env.clone());
+        assert_eq!(mcode_detected(home.path(), &env), None);
+        std::fs::create_dir_all(&relocated).unwrap();
+        assert_eq!(mcode_detected(home.path(), &env), Some(relocated));
+        // mcode reads ~/.agents/skills by default.
+        assert_eq!(skills_for(AgentChoice::Mcode), InstallSkillsAgent::Agents);
+        assert_eq!(
+            AgentPlan::new(AgentChoice::Mcode, None).mcp,
+            Some(McpClient::Mcode)
+        );
+    }
+
+    #[test]
     fn qwen_code_is_detected_and_wires_hooks_mcp_and_shared_skills() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(qwen_code_detected(home.path()), None);
+        let unset = |_: &str| None;
+        assert_eq!(qwen_code_detected(home.path(), &unset), None);
         std::fs::create_dir_all(home.path().join(".qwen")).unwrap();
         assert_eq!(
-            qwen_code_detected(home.path()),
+            qwen_code_detected(home.path(), &unset),
             Some(home.path().join(".qwen"))
         );
         assert_eq!(
@@ -1359,6 +1399,23 @@ mod tests {
         assert_eq!(
             AgentPlan::new(AgentChoice::QwenCode, None).mcp,
             Some(McpClient::QwenCode)
+        );
+    }
+
+    /// Setup looks where `install-hooks` and `install-mcp` write: a relocated
+    /// `QWEN_HOME` is detected, and a stale `~/.qwen` beside it is not used.
+    #[test]
+    fn qwen_code_detection_follows_qwen_home() {
+        let home = tempfile::tempdir().unwrap();
+        let relocated = home.path().join("custom qwen");
+        let env = |name: &str| (name == "QWEN_HOME").then(|| relocated.clone().into_os_string());
+        assert_eq!(qwen_code_detected(home.path(), &env), None);
+        std::fs::create_dir_all(home.path().join(".qwen")).unwrap();
+        assert_eq!(qwen_code_detected(home.path(), &env), None);
+        std::fs::create_dir_all(&relocated).unwrap();
+        assert_eq!(
+            qwen_code_detected(home.path(), &env),
+            Some(relocated.clone())
         );
     }
 
@@ -1683,6 +1740,13 @@ mod tests {
     fn the_prompt_answer_picks_all_some_or_none_of_the_agents() {
         assert_eq!(parse_answer("y\n", 3).unwrap(), Answer::All);
         assert_eq!(parse_answer("Yes", 1).unwrap(), Answer::All);
+        for spanish in ["s", "si", "Sí", "SÍ\n"] {
+            assert_eq!(
+                parse_answer(spanish, 2).unwrap(),
+                Answer::All,
+                "{spanish:?}"
+            );
+        }
         assert_eq!(
             parse_answer("3, 1 3\n", 3).unwrap(),
             Answer::Only(vec![1, 3])
@@ -2222,5 +2286,25 @@ mod tests {
             );
             assert_eq!(unit.path.exists(), existing);
         }
+    }
+
+    #[test]
+    fn detect_agents_discovers_junie_via_sessions_and_maps_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join(".junie/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let found = detect_agents(tmp.path(), &|_| None, &|_| None);
+        assert!(
+            found.iter().any(|(agent, evidence)| {
+                *agent == AgentChoice::Junie
+                    && matches!(evidence, Found::SessionStore(p) if p == &sessions)
+            }),
+            "expected Junie session store detection, got {found:?}"
+        );
+        assert_eq!(skills_for(AgentChoice::Junie), InstallSkillsAgent::Junie);
+        let plan = AgentPlan::new(AgentChoice::Junie, None);
+        assert_eq!(plan.mcp, Some(McpClient::Junie));
+        assert_eq!(plan.skills, InstallSkillsAgent::Junie);
     }
 }

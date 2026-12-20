@@ -334,6 +334,61 @@ pub(crate) const QWEN_CODE_EVENTS: [(&str, &str); 11] = [
     ("SubagentStop", "subagent-stop.sh"),
 ];
 
+/// MiniMax Code lifecycle events ai-memory hooks, as declared in the
+/// `hooks/hooks.json` of the local plugin `install-hooks --agent mcode`
+/// writes. Each pair is `(event-name-in-hooks.json, native hook-event script
+/// stem)`; mcode has no script bundle, so the `.sh` name only carries the
+/// event token the native command is rendered with.
+///
+/// mcode 0.8.3 accepts Claude Code's vocabulary in a `.claude-plugin`
+/// package (`SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`,
+/// `PermissionRequest`, `PostToolUse`, `SubagentStart`, `SubagentStop`,
+/// `Stop`, `PreCompact`, `PostCompact`; `@minimax-ai/code`
+/// `chunks/chunk-THW4GV6G.js`). `PermissionRequest` carries nothing to
+/// remember and `PostCompact` has no native hook event, so neither is wired.
+/// Subagent events arrive under the parent session's id, as Claude Code's
+/// do. `SessionEnd` fires when a session is archived or after 30 idle
+/// minutes in a process that is still running, so a short-lived run closes
+/// with `ai-memory finalize-session --agent mcode`.
+pub(crate) const MCODE_EVENTS: [(&str, &str); 9] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+    ("SubagentStart", "subagent-start.sh"),
+    ("SubagentStop", "subagent-stop.sh"),
+];
+
+/// JetBrains Junie CLI lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-$JUNIE_HOME/config.json, native hook-event script stem)`;
+/// Junie has no script bundle, so the `.sh` name only carries the event token
+/// the native command is rendered with.
+///
+/// Junie CLI documents `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+/// `PostToolUse`, `Stop`, `StopFailure`, and `SessionEnd` (plus `ModelResolve`
+/// and `PermissionRequest`, which do not carry memory data). `StopFailure`
+/// follows Claude Code's wire protocol and maps to `stop`. Junie fires no
+/// `PreCompact` event, though `SessionStart` fires with `source: "compact"`.
+pub(crate) const JUNIE_EVENTS: [(&str, &str); 7] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("Stop", "stop.sh"),
+    ("StopFailure", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
+/// Seconds MiniMax Code waits for one ai-memory hook. mcode reads a
+/// handler's `timeout` as whole seconds from 1 to 10 and rejects any other
+/// value as `HOOK_SCHEMA_INVALID`, dropping the handler; without one it
+/// waits 5 (mcode 0.8.3). The ceiling leaves `SessionStart` room to fetch a
+/// handoff, which a killed hook would claim without delivering.
+pub(crate) const MCODE_HOOK_TIMEOUT_SECS: u64 = 10;
+
 /// Seconds Muse waits for one ai-memory hook. Muse reads `timeout` in
 /// seconds, like the Claude Code plugins it loads. The capture POST is
 /// fire-and-forget; `SessionStart` also fetches a handoff.
@@ -1398,9 +1453,8 @@ pub(crate) const HERMES_HOOK_TIMEOUT_SECONDS: u64 = 20;
 /// `KEY=value script` prefix every shell-run harness gets would be parsed as
 /// extra argv entries. The native platform already emits the argv form
 /// (`<exe> [--data-dir …] hook --event … --agent hermes --server-url …`), and
-/// the YAML single-quote keeps any POSIX quoting inside it intact. ai-memory
-/// deliberately does not write the file: it is YAML the installer would have
-/// to splice, and Hermes gates user hooks behind its own acceptance prompt.
+/// the YAML single-quote keeps any POSIX quoting inside it intact. Both
+/// preview and apply leave approval to Hermes.
 #[must_use]
 pub(crate) fn build_hermes_hooks_yaml(
     server_url: &str,
@@ -1609,6 +1663,52 @@ pub(crate) fn build_muse_hooks_payload(
     payload
 }
 
+/// `{"hooks": <event map>}` for MiniMax Code: the `hooks/hooks.json` of the
+/// local `ai-memory` plugin under `$MINIMAX_DATA_DIR/plugins`, in Claude
+/// Code's nested shape with an empty matcher (every tool, every
+/// `SessionStart` source). A `.claude-plugin` package makes mcode run each
+/// `command` with the Claude Code-shaped event JSON on stdin and only a
+/// short allowlist of the environment (`PATH`, `HOME`, `LANG`, `TERM`,
+/// `SHELL`, `USER`, `TMPDIR`, ...), so every entry invokes the native
+/// `ai-memory hook` command with its server, data dir and agent baked in;
+/// there is no script bundle. Each handler carries
+/// [`MCODE_HOOK_TIMEOUT_SECS`].
+pub(crate) fn build_mcode_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    absolute_paths: bool,
+) -> Value {
+    let mut payload = build_hook_payload_for_platform(
+        &MCODE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "mcode",
+            data_dir,
+            project_strategy,
+        )
+        .with_absolute_paths(absolute_paths),
+    );
+    if let Some(events) = payload.get_mut("hooks").and_then(Value::as_object_mut) {
+        for groups in events.values_mut().filter_map(Value::as_array_mut) {
+            for handler in groups
+                .iter_mut()
+                .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                handler.insert("timeout".into(), Value::from(MCODE_HOOK_TIMEOUT_SECS));
+            }
+        }
+    }
+    payload
+}
+
 /// `{"hooks": <event map>}` for Tencent CodeBuddy Code (#1299). The `hooks`
 /// key of `~/.codebuddy/settings.json` holds Claude Code's nested shape
 /// (`"Event": [{"matcher": "", "hooks": [{"type": "command", "command": …}]}]`).
@@ -1740,6 +1840,34 @@ pub(crate) fn build_qwen_code_hooks_payload(
             data_dir,
             project_strategy,
         ),
+    )
+}
+
+/// `{"hooks": <event map>}` for JetBrains Junie CLI's `$JUNIE_HOME/config.json`
+/// (default `~/.junie/config.json`). Junie uses Claude Code's nested shape
+/// without `matcher` (`UserPromptSubmit` and `Stop` do not support `matcher`,
+/// and omitting it matches every value on the other events). Every entry runs
+/// ai-memory's native `hook` command directly; there is no script bundle.
+pub(crate) fn build_junie_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    capture_assistant: bool,
+) -> Value {
+    build_hook_payload_for_platform(
+        &JUNIE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::NestedWithoutMatcher,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "junie",
+            data_dir,
+            project_strategy,
+        )
+        .with_capture_assistant(capture_assistant),
     )
 }
 
@@ -7381,7 +7509,7 @@ $payload = [Console]::In.ReadToEnd()
 
     /// The 13 shell agents, each through the builder `install-hooks` calls.
     #[cfg(unix)]
-    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 13] {
+    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 14] {
         [
             row("claude-code", |data: &Path| {
                 payload_commands(&build_claude_code_payload_with_data_dir(
@@ -7504,6 +7632,15 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                ))
+            }),
+            row("mcode", |data: &Path| {
+                payload_commands(&build_mcode_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
                 ))
             }),
         ]
