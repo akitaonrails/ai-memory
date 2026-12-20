@@ -1030,6 +1030,10 @@ async fn checkpoints_list_and_restore_page_round_trip() {
         .unwrap();
     state.wiki.commit_all("new checkpoint").unwrap().unwrap();
 
+    let resp = get(state.clone(), "/admin/checkpoints?limit=0").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!([]));
+
     let resp = get(state.clone(), "/admin/checkpoints?limit=5").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let checkpoints = body_json(resp).await;

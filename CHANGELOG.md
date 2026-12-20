@@ -112,6 +112,8 @@ version in [`docs/changelog/`](docs/changelog/):
   defines a filter driver is refused. The fallback read path also stopped
   passing a caller revision to `git show` where it could be parsed as an
   option. (#3031)
+- Made `ai-memory checkpoints --limit 0` return an empty list even when
+  checkpoints exist.
 - Kept a profile statement that pins the workspace or project to one value
   out of the global profile. `Always pass workspace: "sandbox" and
   project: "lesson-lab"` seen in two projects became a default for every

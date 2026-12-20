@@ -4751,7 +4751,7 @@ async fn handle_checkpoints(
     State(state): State<Arc<AdminState>>,
     Query(query): Query<CheckpointListQuery>,
 ) -> impl IntoResponse {
-    let limit = query.limit.clamp(1, 100);
+    let limit = query.limit.min(100);
     match state.wiki.recent_checkpoints(limit) {
         Ok(checkpoints) => {
             let checkpoints: Vec<CheckpointResponse> = checkpoints
