@@ -161,6 +161,8 @@ version in [`docs/changelog/`](docs/changelog/):
   while moving another workspace's `_global` into `default` promoted it into
   the read-open `default/_global` scope. A workspace `_profile` remains
   movable with its workspace. (#3036)
+- Corrected the messaging guide to show how a `message_send` observer can
+  use `ctx.message_id` to pop the message that triggered the event. (#3044)
 - Matched regional language tags to their catalog. Only `en`, `en-US`,
   `en-GB`, `pt` and `pt-BR` were recognized, so the web interface skipped
   `en-AU` or `en-CA` in `Accept-Language` and a header that preferred

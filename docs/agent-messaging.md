@@ -175,12 +175,16 @@ only after a successful commit. With no matching webhook configured, send
 behavior is unchanged. A configured blocking reject policy can now refuse CLI
 sends too. See [admission webhooks](admission-webhooks.md).
 
-For event-driven inbox consumers, a nonblocking observer can use the notified
-workspace/project to trigger a scoped inbox read without periodic polling. The
-notification carries scope and actor metadata, not the message body or ID. It
-is a bounded, best-effort signal, not a durable queue, processing acknowledgment,
-or automatic agent wakeup. Consumers still need their own deduplication and
-recovery policy. This does not add a notification for raw Stop observations.
+A post-commit `message_send` observer receives `ctx.message_id` along with
+the recipient scope and actor metadata. The subject and body stay out of
+the notification. To collect exactly the message that triggered the event,
+pass that ID as `message_id` to `memory_message_pop` in the recipient scope.
+Omitting the ID can pop an older pending message instead.
+
+Delivery is best effort. Keep a periodic `memory_message_list` for missed
+events and handle duplicate notifications. The event does not acknowledge
+processing or automatically wake an agent. Raw Stop observations do not
+trigger it. See [Waking a long-running bot](#waking-a-long-running-bot).
 
 ## Operator decisions, by subject and body
 
