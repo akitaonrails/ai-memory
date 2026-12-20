@@ -463,10 +463,30 @@ async fn resolve_tag(fetcher: &ReqwestFetcher, base: &str, pinned: Option<&str>)
     if let Some(pinned) = pinned {
         return normalize_pinned_tag(pinned);
     }
-    if base.contains("github.com") {
-        return fetch_github_latest_tag(fetcher).await;
+    match latest_tag_source(base) {
+        LatestTagSource::GithubApi(api) => fetch_github_latest_tag(fetcher, &api).await,
+        LatestTagSource::Text(url) => fetch_text_latest_tag(fetcher, &url).await,
     }
-    fetch_text_latest_tag(fetcher, base).await
+}
+
+/// Where `upgrade` reads the latest release tag for a release base.
+#[derive(Debug, PartialEq, Eq)]
+enum LatestTagSource {
+    /// The GitHub REST API's latest-release JSON.
+    GithubApi(String),
+    /// A plain-text `{base}/latest/tag` endpoint.
+    Text(String),
+}
+
+fn latest_tag_source(base: &str) -> LatestTagSource {
+    if base.contains("github.com") {
+        return LatestTagSource::GithubApi(github_latest_release_api(RELEASE_OWNER_REPO));
+    }
+    LatestTagSource::Text(format!("{base}/latest/tag"))
+}
+
+fn github_latest_release_api(owner_repo: &str) -> String {
+    format!("https://api.github.com/repos/{owner_repo}/releases/latest")
 }
 
 fn normalize_pinned_tag(pinned: &str) -> Result<String> {
@@ -481,10 +501,9 @@ fn normalize_pinned_tag(pinned: &str) -> Result<String> {
     })
 }
 
-async fn fetch_github_latest_tag(fetcher: &ReqwestFetcher) -> Result<String> {
-    let api = format!("https://api.github.com/repos/{RELEASE_OWNER_REPO}/releases/latest");
+async fn fetch_github_latest_tag(fetcher: &ReqwestFetcher, api: &str) -> Result<String> {
     let body = fetcher
-        .get_text(&api)
+        .get_text(api)
         .await
         .context("fetching latest release")?;
     let json: serde_json::Value =
@@ -496,11 +515,9 @@ async fn fetch_github_latest_tag(fetcher: &ReqwestFetcher) -> Result<String> {
     Ok(tag.to_string())
 }
 
-async fn fetch_text_latest_tag(fetcher: &ReqwestFetcher, base: &str) -> Result<String> {
-    // Prefer the GitHub API when talking to github.com; for a test base URL
-    // fall back to a `{base}/latest/tag` text endpoint.
+async fn fetch_text_latest_tag(fetcher: &ReqwestFetcher, url: &str) -> Result<String> {
     let tag = fetcher
-        .get_text(&format!("{base}/latest/tag"))
+        .get_text(url)
         .await
         .context("fetching latest tag")?
         .trim()
