@@ -522,6 +522,12 @@
           "null"
         ]
       },
+      "environment": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "limit": {
         "type": [
           "integer",
@@ -558,6 +564,12 @@
   "memory_message_pop": {
     "properties": {
       "agent": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "environment": {
         "type": [
           "null",
           "string"
@@ -631,6 +643,16 @@
           "string"
         ]
       },
+      "intent": {
+        "enum": [
+          "action_requested",
+          "information"
+        ],
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "nature": {
         "enum": [
           "inferred",
@@ -647,6 +669,12 @@
         ]
       },
       "to_agent": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "to_environment": {
         "type": [
           "null",
           "string"

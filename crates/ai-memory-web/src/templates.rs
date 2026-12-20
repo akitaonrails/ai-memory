@@ -338,6 +338,8 @@ pub(crate) struct MailboxRow {
     pub subject: String,
     /// Epistemic classification supplied by the sender.
     pub nature: &'static str,
+    /// What the sender expects of the recipient (#2986), when it said.
+    pub intent: Option<&'static str>,
     /// `workspace/project` of the sender, or a neutral label when the viewer
     /// may not read it.
     pub sender: String,

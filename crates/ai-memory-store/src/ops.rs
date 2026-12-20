@@ -7481,7 +7481,7 @@ fn bound_message_evidence(value: &str) -> String {
 pub(crate) fn row_to_agent_message(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<StoreResult<ai_memory_core::AgentMessage>> {
-    use ai_memory_core::{AgentMessage, MessageNature, MessageOrigin, MessageState};
+    use ai_memory_core::{AgentMessage, MessageIntent, MessageNature, MessageOrigin, MessageState};
     let id_bytes: Vec<u8> = row.get(0)?;
     let from_ws: Vec<u8> = row.get(1)?;
     let from_pj: Vec<u8> = row.get(2)?;
@@ -7508,6 +7508,14 @@ pub(crate) fn row_to_agent_message(
                 .get::<_, Option<Vec<u8>>>(15)?
                 .map(|bytes| SessionId::from_slice(&bytes))
                 .transpose()?,
+            to_environment: row
+                .get::<_, Option<String>>(19)?
+                .map(|raw| {
+                    ai_memory_core::EnvironmentLabel::parse(&raw).map_err(|e| {
+                        StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(e))
+                    })
+                })
+                .transpose()?,
             origin: MessageOrigin {
                 from_workspace_id: WorkspaceId::from_slice(&from_ws)?,
                 from_project_id: ProjectId::from_slice(&from_pj)?,
@@ -7522,6 +7530,11 @@ pub(crate) fn row_to_agent_message(
                 .parse::<MessageNature>()
                 .map_err(StoreError::from)?,
             evidence,
+            intent: row
+                .get::<_, Option<String>>(18)?
+                .map(|s| s.parse::<MessageIntent>())
+                .transpose()
+                .map_err(StoreError::from)?,
             state: state.parse::<MessageState>().map_err(StoreError::from)?,
             created_at: jiff::Timestamp::from_microsecond(created_us).map_err(|e| {
                 StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(format!(
@@ -7554,15 +7567,16 @@ pub(crate) fn row_to_agent_message(
 /// The stable column list backing [`row_to_agent_message`].
 pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id, from_agent, \
      from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, claimed_at, \
-     nature, evidence, to_agent, to_session_id, expires_at, broadcast";
+     nature, evidence, to_agent, to_session_id, expires_at, broadcast, intent, to_environment";
 
 /// How many columns [`MESSAGE_COLUMNS`] selects: the index of a column
 /// appended after it.
-pub(crate) const MESSAGE_COLUMN_COUNT: usize = 18;
+pub(crate) const MESSAGE_COLUMN_COUNT: usize = 20;
 
 /// The mail a claimant may claim, as a `WHERE` fragment over an unaliased
 /// `agent_messages`. It binds `:agent` (the claiming harness), `:session` (the
-/// claiming session, or NULL) and `:now` (microseconds).
+/// claiming session, or NULL), `:environment` (the declared environment
+/// label, or NULL) and `:now` (microseconds).
 ///
 /// This is the one definition of "claimable": the three pop guards, the inbox
 /// notice count and `memory_message_list`'s claimable view all read it, so a
@@ -7570,11 +7584,14 @@ pub(crate) const MESSAGE_COLUMN_COUNT: usize = 18;
 /// mail (#2745) needs that session, which NULL never equals, so a claim
 /// without a session sees unaddressed mail only. Expired mail (#2857) is
 /// claimable by nobody. Broadcast mail (#2855) needs a session too, and only
-/// one that has no receipt for it yet.
+/// one that has no receipt for it yet. Environment-addressed mail (#3008)
+/// needs a claimant declaring that label; NULL never equals one, so a claim
+/// that declares none takes only mail addressed to no environment.
 pub(crate) const CLAIMABLE_MESSAGE_PREDICATE: &str = "state = 'pending' \
      AND (expires_at IS NULL OR expires_at > :now) \
      AND (to_agent IS NULL OR to_agent = :agent) \
      AND (to_session_id IS NULL OR to_session_id = :session) \
+     AND (to_environment IS NULL OR to_environment = :environment) \
      AND (broadcast = 0 OR (:session IS NOT NULL AND NOT EXISTS ( \
           SELECT 1 FROM agent_message_receipts r \
           WHERE r.message_id = agent_messages.id AND r.session_id = :session)))";
@@ -7685,9 +7702,10 @@ pub fn insert_message_with_capacity(
         "INSERT INTO agent_messages ( \
              id, from_workspace_id, from_project_id, from_agent, from_session_id, \
              from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, \
-             nature, evidence, to_agent, to_session_id, expires_at, broadcast \
+             nature, evidence, to_agent, to_session_id, expires_at, broadcast, intent, \
+             to_environment \
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, \
-                   ?16, ?17)",
+                   ?16, ?17, ?18, ?19)",
         params![
             id.as_bytes(),
             m.from_workspace_id.as_bytes(),
@@ -7706,6 +7724,10 @@ pub fn insert_message_with_capacity(
             m.to_session.as_ref().map(|s| &s.as_bytes()[..]),
             expires_at,
             i64::from(m.broadcast),
+            m.intent.map(ai_memory_core::MessageIntent::as_str),
+            m.to_environment
+                .as_ref()
+                .map(ai_memory_core::EnvironmentLabel::as_str),
         ],
     )?;
     // Audit records the lifecycle event under the recipient scope (the crossing
@@ -7753,6 +7775,10 @@ pub(crate) fn pop_message_in_transaction(
     let ws = claim.workspace_id.as_bytes();
     let proj = claim.project_id.as_bytes();
     let agent = claim.claiming_agent.as_str();
+    let environment = claim
+        .claiming_environment
+        .as_ref()
+        .map(ai_memory_core::EnvironmentLabel::as_str);
     // Choose the target: an explicit id, or the oldest pending in this inbox.
     let target: Option<MessageId> = match specific_id {
         Some(id) => Some(id),
@@ -7766,6 +7792,7 @@ pub(crate) fn pop_message_in_transaction(
                 ),
                 rusqlite::named_params! {
                     ":ws": ws, ":proj": proj, ":agent": agent, ":session": session, ":now": now,
+                    ":environment": environment,
                 },
                 |row| row.get::<_, Vec<u8>>(0),
             )
@@ -7787,7 +7814,7 @@ pub(crate) fn pop_message_in_transaction(
             ),
             rusqlite::named_params! {
                 ":id": target.as_bytes(), ":ws": ws, ":proj": proj, ":agent": agent,
-                ":session": session, ":now": now,
+                ":session": session, ":now": now, ":environment": environment,
             },
             |row| Ok(row.get::<_, i64>(0)? != 0),
         )
@@ -7808,6 +7835,7 @@ pub(crate) fn pop_message_in_transaction(
                     rusqlite::named_params! {
                         ":id": target.as_bytes(), ":ws": ws, ":proj": proj, ":agent": agent,
                         ":session": session, ":now": i64::MIN, ":cutoff": now,
+                        ":environment": environment,
                     },
                     |_| Ok(()),
                 )
@@ -7844,6 +7872,7 @@ pub(crate) fn pop_message_in_transaction(
                 ":id": target.as_bytes(),
                 ":ws": ws,
                 ":proj": proj,
+                ":environment": environment,
             },
         )?
     } else {
@@ -7863,6 +7892,7 @@ pub(crate) fn pop_message_in_transaction(
                 ":id": target.as_bytes(),
                 ":ws": ws,
                 ":proj": proj,
+                ":environment": environment,
             },
         )?
     };
@@ -22435,6 +22465,8 @@ pub(crate) mod tests {
                         subject: Some("Retained message".into()),
                         body: "Keep the request and its history".into(),
                         nature: ai_memory_core::MessageNature::Unknown,
+                        intent: None,
+                        to_environment: None,
                         evidence: None,
                         to_agent: None,
                         to_session: None,
@@ -22452,6 +22484,7 @@ pub(crate) mod tests {
                                 project_id: to,
                                 claiming_agent: AgentKind::Codex,
                                 claiming_session: None,
+                                claiming_environment: None,
                                 claiming_user: None,
                             },
                             Some(id),

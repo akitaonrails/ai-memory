@@ -1078,6 +1078,13 @@ export interface SendMessageArgs {
    */
   toSession?: string;
   /**
+   * Restrict claiming to clients that declare this environment label
+   * (`laptop`, `ci-runner-2`: 1 to 64 lowercase letters, digits, `.`, `_` or
+   * `-`). Routing inside the recipient project, not proof of identity: any
+   * caller allowed to pop the inbox may declare it. Pair it with `expiresAt`.
+   */
+  toEnvironment?: string;
+  /**
    * Stop delivering the message after this instant: an RFC 3339 timestamp or
    * a `YYYY-MM-DD` date (the end of that day, UTC), in the future. After it
    * the message is no longer listed or counted, a pop by id is refused, and
@@ -1104,6 +1111,12 @@ export interface SendMessageArgs {
   nature?: "unknown" | "measured" | "reported" | "inferred";
   /** Supporting evidence. Required by the server when `nature` is `measured`. */
   evidence?: string;
+  /**
+   * What you expect of the recipient: `action_requested` (you ask it to do
+   * something) or `information` (a report; no action asked). Omit to leave
+   * the message unclassified.
+   */
+  intent?: "action_requested" | "information";
 }
 
 /**
@@ -1130,6 +1143,12 @@ export interface SendMessageResult {
   /** Whether the server queued the message as broadcast mail. */
   readonly broadcast: boolean;
   /**
+   * The environment label the server addressed the message to, or `null`.
+   * `null` after sending `toEnvironment` means an older server queued mail
+   * any environment can pop.
+   */
+  readonly toEnvironment: string | null;
+  /**
    * `true` when a size cap cut any of the text you sent; absent when
    * everything fit. The server counts the secret-scrubbed text.
    */
@@ -1152,6 +1171,12 @@ export interface Message {
   readonly nature: "unknown" | "measured" | "reported" | "inferred";
   /** Supporting evidence, or `null`. */
   readonly evidence: UntrustedText | null;
+  /**
+   * What the sender says it expects: `action_requested`, `information`, or
+   * `null` when it did not say. The sender's own claim; the server checks
+   * nothing about it.
+   */
+  readonly intent: "action_requested" | "information" | null;
   /** `pending`, `editing`, `claimed` or `cancelled`. */
   readonly state: string;
   /** Send time. */
@@ -1164,6 +1189,8 @@ export interface Message {
   readonly toAgent: string | null;
   /** The one session that may claim the message, or `null` when any may. */
   readonly toSession: string | null;
+  /** The environment label that may claim the message, or `null` when any may. */
+  readonly toEnvironment: string | null;
   /** When the message stops being delivered, or `null` when it does not expire. */
   readonly expiresAt: string | null;
   /** Whether every session may pop the message once (broadcast mail). */
@@ -1201,6 +1228,8 @@ export interface ListMessagesArgs extends ScopedArgs {
   agent?: string;
   /** With `claimableOnly`: your own session id, as on {@link PopMessageArgs.sessionId}. */
   sessionId?: string;
+  /** With `claimableOnly`: your environment label, as on {@link PopMessageArgs.environment}. */
+  environment?: string;
 }
 
 /** Result of {@link MessagesNamespace.list}. */
@@ -1253,6 +1282,12 @@ export interface PopMessageArgs extends ScopedArgs {
    * refuses a session you cannot see in this project.
    */
   sessionId?: string;
+  /**
+   * The environment label this client declares, to claim mail sent to it
+   * with `toEnvironment`. A declaration, not a credential: it only selects
+   * mail in an inbox you may already pop.
+   */
+  environment?: string;
 }
 
 /** Result of {@link MessagesNamespace.pop}. */

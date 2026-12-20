@@ -160,6 +160,7 @@ await memory.messages.send({
   body: "The retry test passed 100 times.",
   nature: "measured",
   evidence: "tests/retry.test.ts (100/100 runs)",
+  intent: "information",
 });
 const { message } = await memory.messages.pop({ scope: { workspace: "acme", project: "infra" } });
 ```

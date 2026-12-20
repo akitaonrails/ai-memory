@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 126);
+        assert_eq!(version, 128);
         run(&mut conn).unwrap();
     }
 
@@ -483,6 +483,95 @@ mod tests {
             })
             .unwrap();
         assert_eq!((state.as_str(), expires_at), ("pending", None));
+    }
+
+    /// V127 adds `intent` without classifying existing mail: a message queued
+    /// before the upgrade reads NULL (unclassified), and the CHECK refuses a
+    /// value outside the two declared intents (#2986).
+    #[test]
+    fn v127_leaves_existing_messages_unclassified_and_checks_intent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 126).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,nature)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'reported');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (state, nature, intent): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT state, nature, intent FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), nature.as_deref(), intent),
+            ("pending", Some("reported"), None)
+        );
+        for (value, accepted) in [
+            ("action_requested", true),
+            ("information", true),
+            ("urgent", false),
+        ] {
+            let result = conn.execute(
+                "UPDATE agent_messages SET intent = ?1",
+                rusqlite::params![value],
+            );
+            assert_eq!(result.is_ok(), accepted, "{value}");
+        }
+    }
+
+    /// V128 adds `to_environment` without addressing existing mail: a message
+    /// queued before the upgrade keeps NULL and stays claimable as before,
+    /// and the CHECK refuses a label outside the documented grammar (#3008).
+    #[test]
+    fn v128_leaves_existing_messages_unaddressed_and_checks_the_label() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 127).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,to_agent)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'codex');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (state, to_agent, to_environment): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT state, to_agent, to_environment FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), to_agent.as_deref(), to_environment),
+            ("pending", Some("codex"), None)
+        );
+        let long = "a".repeat(65);
+        for (value, accepted) in [
+            ("laptop", true),
+            ("ci-runner-2.eu_x", true),
+            ("Laptop", false),
+            ("-lead", false),
+            ("", false),
+            ("has space", false),
+            (long.as_str(), false),
+        ] {
+            let result = conn.execute(
+                "UPDATE agent_messages SET to_environment = ?1",
+                rusqlite::params![value],
+            );
+            assert_eq!(result.is_ok(), accepted, "{value:?}");
+        }
     }
 
     /// V125 leaves existing mail claim-once: a message queued before the

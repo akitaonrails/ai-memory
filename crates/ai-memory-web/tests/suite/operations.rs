@@ -710,6 +710,7 @@ async fn operations_pending_mail_is_filtered_before_history_pagination() {
                         project_id: project,
                         claiming_agent: AgentKind::Codex,
                         claiming_session: None,
+                        claiming_environment: None,
                         claiming_user: None,
                     },
                     Some(row["message_id"].as_str().unwrap().parse().unwrap()),
@@ -1605,6 +1606,7 @@ fn codex_claim(
         project_id: project,
         claiming_agent: AgentKind::Codex,
         claiming_session: None,
+        claiming_environment: None,
         claiming_user: None,
     }
 }
@@ -1989,6 +1991,8 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             subject: Some("from the source project".into()),
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
             expires_at: None,
             broadcast: false,

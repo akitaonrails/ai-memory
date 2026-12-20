@@ -9,8 +9,8 @@
 //! recipient inbox is bounded so a flood cannot exhaust its context/storage.
 
 use ai_memory_core::{
-    AgentKind, MessageBox, MessageClaim, MessageNature, MessageState, NewAgentMessage, ProjectId,
-    SessionId, WorkspaceId,
+    AgentKind, MessageBox, MessageClaim, MessageIntent, MessageNature, MessageState,
+    NewAgentMessage, ProjectId, SessionId, WorkspaceId,
 };
 use ai_memory_store::{MAX_PENDING_INBOX_MESSAGES, MessagePurgeScope, PurgeMode, Store};
 
@@ -112,6 +112,53 @@ async fn pre_tag_rows_read_as_unknown_without_evidence() {
     assert_eq!(listed[0].evidence, None);
 }
 
+/// A sender-declared intent (#2986) is stored as sent and comes back on the
+/// listing and the pop; a message sent without one, or written before V127,
+/// stays unclassified (`None`) instead of being given a default.
+#[tokio::test]
+async fn sender_declared_intent_round_trips_and_absent_stays_unclassified() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+
+    let mut ask = message(a, b, "please rerun the tests");
+    ask.intent = Some(MessageIntent::ActionRequested);
+    let ask_id = store.writer.insert_message(ask).await.unwrap();
+    let mut report = message(a, b, "tests passed");
+    report.intent = Some(MessageIntent::Information);
+    let report_id = store.writer.insert_message(report).await.unwrap();
+    let silent_id = store
+        .writer
+        .insert_message(message(a, b, "no intent given"))
+        .await
+        .unwrap();
+
+    let listed = store
+        .reader
+        .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    let intent_of = |id| listed.iter().find(|m| m.id == id).unwrap().intent;
+    assert_eq!(intent_of(ask_id), Some(MessageIntent::ActionRequested));
+    assert_eq!(intent_of(report_id), Some(MessageIntent::Information));
+    assert_eq!(intent_of(silent_id), None);
+    let wire = serde_json::to_value(listed.iter().find(|m| m.id == silent_id).unwrap()).unwrap();
+    assert_eq!(wire["intent"], serde_json::Value::Null, "{wire}");
+
+    let popped = store
+        .writer
+        .pop_message(claim(b), Some(ask_id))
+        .await
+        .unwrap()
+        .expect("the action request pops");
+    assert_eq!(popped.intent, Some(MessageIntent::ActionRequested));
+    assert_eq!(
+        serde_json::to_value(&popped).unwrap()["intent"],
+        "action_requested"
+    );
+}
+
 fn message(
     from: (WorkspaceId, ProjectId),
     to: (WorkspaceId, ProjectId),
@@ -130,6 +177,8 @@ fn message(
         subject: Some("need a thing".into()),
         body: body.into(),
         nature: ai_memory_core::MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
         expires_at: None,
         broadcast: false,
@@ -142,6 +191,7 @@ fn claim(to: (WorkspaceId, ProjectId)) -> MessageClaim {
         project_id: to.1,
         claiming_agent: AgentKind::Other,
         claiming_session: None,
+        claiming_environment: None,
         claiming_user: None,
     }
 }
@@ -2138,6 +2188,7 @@ fn as_session(to: (WorkspaceId, ProjectId), agent: AgentKind, session: SessionId
     MessageClaim {
         claiming_agent: agent,
         claiming_session: Some(session),
+        claiming_environment: None,
         ..claim(to)
     }
 }
@@ -2795,4 +2846,219 @@ async fn only_the_claiming_session_and_operator_read_a_claim_receipt() {
         store.reader.pending_message_count(b.0, b.1).await.unwrap(),
         2
     );
+}
+
+fn label(raw: &str) -> ai_memory_core::EnvironmentLabel {
+    ai_memory_core::EnvironmentLabel::parse(raw).unwrap()
+}
+
+fn in_environment(to: (WorkspaceId, ProjectId), environment: Option<&str>) -> MessageClaim {
+    MessageClaim {
+        claiming_environment: environment.map(label),
+        ..claim(to)
+    }
+}
+
+/// Mail addressed to an environment label (#3008) is claimed only by a
+/// caller declaring that label: a claim that declares none or another label
+/// gets nothing by queue or by id, and neither its claimable listing nor the
+/// notice count offers the message. Controls: shared mail still reaches
+/// those callers, the plain listing shows the address, and the declaring
+/// caller claims it once.
+#[tokio::test]
+async fn environment_addressed_mail_is_claimed_only_by_a_caller_declaring_that_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let mut addressed = message(a, b, "for the laptop");
+    addressed.to_environment = Some(label("laptop"));
+    let id = store.writer.insert_message(addressed).await.unwrap();
+
+    for wrong in [None, Some("desk"), Some("laptop2")] {
+        let c = in_environment(b, wrong);
+        assert!(
+            store
+                .writer
+                .pop_message(c.clone(), Some(id))
+                .await
+                .unwrap()
+                .is_none(),
+            "{wrong:?} popped laptop mail by id"
+        );
+        assert!(
+            store
+                .writer
+                .pop_message(c.clone(), None)
+                .await
+                .unwrap()
+                .is_none(),
+            "{wrong:?} popped laptop mail by queue"
+        );
+        assert!(
+            store
+                .reader
+                .list_claimable_messages(c, 50, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{wrong:?} was offered laptop mail"
+        );
+    }
+    assert_eq!(
+        store
+            .reader
+            .pending_messages_for_agent(b.0, b.1, AgentKind::Other, None)
+            .await
+            .unwrap(),
+        0,
+        "the notice count declares no environment"
+    );
+    let listed = store
+        .reader
+        .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].to_environment.as_ref().map(|l| l.as_str()),
+        Some("laptop")
+    );
+
+    // Control: shared mail reaches a caller that declares nothing.
+    let shared = store
+        .writer
+        .insert_message(message(a, b, "for anyone"))
+        .await
+        .unwrap();
+    let popped = store
+        .writer
+        .pop_message(in_environment(b, None), None)
+        .await
+        .unwrap()
+        .expect("shared mail pops without a label");
+    assert_eq!(popped.id, shared);
+
+    // Control: the declaring caller sees and claims it, exactly once.
+    let laptop = in_environment(b, Some("laptop"));
+    let offered = store
+        .reader
+        .list_claimable_messages(laptop.clone(), 50, None)
+        .await
+        .unwrap();
+    assert_eq!(offered.iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
+    let popped = store
+        .writer
+        .pop_message(laptop.clone(), None)
+        .await
+        .unwrap()
+        .expect("the laptop claims its mail");
+    assert_eq!(popped.id, id);
+    assert_eq!(popped.state, MessageState::Claimed);
+    assert!(
+        store
+            .writer
+            .pop_message(laptop, Some(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The label is routing, not a key: declaring the right label from another
+/// project's inbox claims nothing, by id or by queue, and the message stays
+/// pending for its own project (#3008). Control: the recipient project's
+/// caller with the label claims it.
+#[tokio::test]
+async fn another_projects_caller_cannot_claim_environment_mail_even_with_the_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let other_ws = project(&store, "elsewhere", "receiver").await;
+    let mut addressed = message(a, b, "for the laptop");
+    addressed.to_environment = Some(label("laptop"));
+    let id = store.writer.insert_message(addressed).await.unwrap();
+
+    for foreign in [a, other_ws] {
+        let c = in_environment(foreign, Some("laptop"));
+        assert!(
+            store
+                .writer
+                .pop_message(c.clone(), Some(id))
+                .await
+                .unwrap()
+                .is_none(),
+            "a foreign inbox claimed laptop mail by id"
+        );
+        assert!(
+            store
+                .writer
+                .pop_message(c.clone(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .reader
+                .list_claimable_messages(c, 50, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        store
+            .reader
+            .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the message stays pending for its own inbox"
+    );
+    let popped = store
+        .writer
+        .pop_message(in_environment(b, Some("laptop")), Some(id))
+        .await
+        .unwrap()
+        .expect("control: the recipient's laptop claims it");
+    assert_eq!(popped.id, id);
+}
+
+/// Two callers declaring the same label race for one claim-once message
+/// (#3008, invariant #16): by id and by queue, exactly one wins, and the
+/// message is claimed once.
+#[tokio::test]
+async fn two_callers_declaring_the_same_environment_claim_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let laptop = in_environment(b, Some("laptop"));
+    for by_id in [true, false] {
+        let mut addressed = message(a, b, "for the laptop");
+        addressed.to_environment = Some(label("laptop"));
+        let id = store.writer.insert_message(addressed).await.unwrap();
+        let target = by_id.then_some(id);
+        let (left, right) = tokio::join!(
+            store.writer.pop_message(laptop.clone(), target),
+            store.writer.pop_message(laptop.clone(), target),
+        );
+        let winners: Vec<_> = [left.unwrap(), right.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(winners.len(), 1, "by_id={by_id}: exactly one claim");
+        assert_eq!(winners[0].id, id);
+        assert!(
+            store
+                .writer
+                .pop_message(laptop.clone(), Some(id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

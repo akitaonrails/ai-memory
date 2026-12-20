@@ -888,9 +888,15 @@ pub struct MessageSendArgs {
     /// Supporting evidence. Required by the server for `--nature measured`.
     #[arg(long)]
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient. Omitted leaves the message unclassified.
+    #[arg(long, value_parser = ["action_requested", "information"])]
+    pub intent: Option<String>,
     /// Only this session of the recipient project may collect the message.
     #[arg(long)]
     pub to_session: Option<String>,
+    /// Only a client declaring this environment label may collect the message (routing, not identity).
+    #[arg(long)]
+    pub to_environment: Option<String>,
     /// Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD).
     #[arg(long)]
     pub expires_at: Option<String>,
@@ -934,6 +940,9 @@ pub struct MessageListArgs {
     /// With `--claimable-only`: your own session id.
     #[arg(long, requires = "claimable_only")]
     pub session: Option<String>,
+    /// With `--claimable-only`: the environment label you declare (defaults to `[messaging] environment`).
+    #[arg(long, requires = "claimable_only")]
+    pub environment: Option<String>,
     /// Emit JSON instead of the human listing.
     #[arg(long)]
     pub json: bool,
@@ -957,6 +966,9 @@ pub struct MessagePopArgs {
     /// Receive mail addressed to this session (your own session id).
     #[arg(long)]
     pub session: Option<String>,
+    /// Receive mail addressed to this environment label (defaults to `[messaging] environment`).
+    #[arg(long)]
+    pub environment: Option<String>,
     /// Emit JSON instead of the human rendering.
     #[arg(long)]
     pub json: bool,

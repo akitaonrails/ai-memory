@@ -201,6 +201,71 @@ async fn measured_send_requires_evidence_but_inferred_does_not() {
     assert_eq!(inbox[0]["evidence"], Value::Null);
 }
 
+/// `intent` (#2986) is the sender's declaration: the two values round-trip
+/// through list and pop, an omitted one reads `null`, and anything else is
+/// refused with nothing queued.
+#[tokio::test]
+async fn sender_declared_intent_round_trips_and_unknown_values_are_refused() {
+    let h = harness().await;
+    let refused = call_rpc(
+        &h.router,
+        "memory_message_send",
+        json!({
+            "from_workspace": WS,
+            "from_project": A,
+            "to_workspace": WS,
+            "to_project": B,
+            "body": "maybe do this",
+            "intent": "urgent",
+        }),
+    )
+    .await;
+    let refusal = refused.to_string();
+    assert!(
+        refusal.contains("action_requested") && refusal.contains("information"),
+        "the refusal must name the accepted values: {refused}"
+    );
+    assert!(list(&h.router, B, "inbox").await.is_empty());
+
+    for (body, intent) in [
+        ("please rerun the tests", json!("action_requested")),
+        ("tests passed", json!("information")),
+    ] {
+        call(
+            &h.router,
+            "memory_message_send",
+            json!({
+                "from_workspace": WS,
+                "from_project": A,
+                "to_workspace": WS,
+                "to_project": B,
+                "body": body,
+                "intent": intent,
+            }),
+        )
+        .await;
+    }
+    send(&h.router, "plain", "no intent").await;
+
+    let inbox = list(&h.router, B, "inbox").await;
+    let intents: Vec<&Value> = inbox.iter().map(|m| &m["intent"]).collect();
+    assert_eq!(
+        intents,
+        [
+            &json!("action_requested"),
+            &json!("information"),
+            &Value::Null
+        ]
+    );
+    let popped = call(
+        &h.router,
+        "memory_message_pop",
+        json!({ "workspace": WS, "project": B }),
+    )
+    .await;
+    assert_eq!(popped["message"]["intent"], "action_requested");
+}
+
 /// The messages array from a `memory_message_list` for `workspace/project`.
 async fn list(router: &Router, project: &str, mailbox: &str) -> Vec<Value> {
     let listed = call(
@@ -524,4 +589,124 @@ async fn measured_evidence_within_char_budget_and_truncation_marker_survive() {
         stored_oversized["evidence"].as_str(),
         Some(expected.as_str())
     );
+}
+
+/// `to_environment` (#3008) routes inside the recipient inbox: a pop that
+/// declares no `environment`, or another one, gets nothing by queue or by id,
+/// and `claimable_only` leaves the message out for it; a pop naming another
+/// project's inbox with the right label gets nothing either. A malformed
+/// label is refused on send and on pop, with nothing queued. Controls: the
+/// plain listing shows the address, and a pop declaring the label claims the
+/// message exactly once.
+#[tokio::test]
+async fn environment_addressed_mail_pops_only_for_the_declared_label() {
+    let h = harness().await;
+    for bad in ["Laptop", "has space", "-x"] {
+        let refused = call_rpc(
+            &h.router,
+            "memory_message_send",
+            json!({
+                "from_workspace": WS, "from_project": A,
+                "to_workspace": WS, "to_project": B,
+                "body": "x", "to_environment": bad,
+            }),
+        )
+        .await;
+        assert!(
+            refused.to_string().contains("lowercase letters"),
+            "{bad}: {refused}"
+        );
+    }
+    assert!(list(&h.router, B, "inbox").await.is_empty());
+
+    let sent = call(
+        &h.router,
+        "memory_message_send",
+        json!({
+            "from_workspace": WS, "from_project": A,
+            "to_workspace": WS, "to_project": B,
+            "body": "rebuild the cache on the laptop", "to_environment": "laptop",
+        }),
+    )
+    .await;
+    assert_eq!(sent["to_environment"], "laptop");
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    let inbox = list(&h.router, B, "inbox").await;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0]["to_environment"], "laptop");
+
+    let refused = call_rpc(
+        &h.router,
+        "memory_message_pop",
+        json!({ "workspace": WS, "project": B, "environment": "LAPTOP" }),
+    )
+    .await;
+    assert!(
+        refused.to_string().contains("lowercase letters"),
+        "{refused}"
+    );
+
+    for environment in [Value::Null, json!("desk")] {
+        for by_id in [Value::Null, json!(id)] {
+            let mut args = json!({ "workspace": WS, "project": B });
+            if !environment.is_null() {
+                args["environment"] = environment.clone();
+            }
+            if !by_id.is_null() {
+                args["message_id"] = by_id.clone();
+            }
+            let popped = call(&h.router, "memory_message_pop", args).await;
+            assert!(
+                popped["message"].is_null(),
+                "{environment} / {by_id} claimed laptop mail: {popped}"
+            );
+        }
+        let mut args = json!({ "workspace": WS, "project": B, "claimable_only": true });
+        if !environment.is_null() {
+            args["environment"] = environment.clone();
+        }
+        let view = call(&h.router, "memory_message_list", args).await;
+        assert_eq!(view["messages"], json!([]), "{environment}: {view}");
+    }
+    // Another project's inbox, the right label, the exact id: nothing.
+    let foreign = call(
+        &h.router,
+        "memory_message_pop",
+        json!({ "workspace": WS, "project": C, "environment": "laptop", "message_id": id }),
+    )
+    .await;
+    assert!(foreign["message"].is_null(), "{foreign}");
+    let refused = call_rpc(
+        &h.router,
+        "memory_message_list",
+        json!({ "workspace": WS, "project": B, "environment": "laptop" }),
+    )
+    .await;
+    assert!(
+        refused.to_string().contains("claimable_only"),
+        "environment without claimable_only must be refused: {refused}"
+    );
+
+    let view = call(
+        &h.router,
+        "memory_message_list",
+        json!({ "workspace": WS, "project": B, "claimable_only": true, "environment": "laptop" }),
+    )
+    .await;
+    assert_eq!(view["messages"][0]["id"], json!(id));
+    let popped = call(
+        &h.router,
+        "memory_message_pop",
+        json!({ "workspace": WS, "project": B, "environment": "laptop" }),
+    )
+    .await;
+    assert_eq!(popped["message"]["id"], json!(id));
+    assert_eq!(popped["message"]["to_environment"], "laptop");
+    let again = call(
+        &h.router,
+        "memory_message_pop",
+        json!({ "workspace": WS, "project": B, "environment": "laptop", "message_id": id }),
+    )
+    .await;
+    assert!(again["message"].is_null(), "claimed exactly once: {again}");
 }

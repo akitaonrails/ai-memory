@@ -153,6 +153,114 @@ impl std::str::FromStr for MessageNature {
     }
 }
 
+/// What the sender expects the recipient to do with a message (#2986).
+///
+/// Declared by the sender, never inferred: a message sent without it stays
+/// unclassified (`None` on the wire as `null`). The server stores and returns
+/// it and makes no decision on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageIntent {
+    /// The sender asks the recipient to do something.
+    ActionRequested,
+    /// The sender reports something; no action is asked for.
+    Information,
+}
+
+impl MessageIntent {
+    /// Canonical wire and storage string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ActionRequested => "action_requested",
+            Self::Information => "information",
+        }
+    }
+}
+
+impl std::str::FromStr for MessageIntent {
+    type Err = crate::MemoryError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "action_requested" => Ok(Self::ActionRequested),
+            "information" => Ok(Self::Information),
+            other => Err(crate::MemoryError::MalformedRecord(format!(
+                "unknown message intent: {other} (expected action_requested or information)"
+            ))),
+        }
+    }
+}
+
+/// Longest accepted [`EnvironmentLabel`], in bytes (#3008).
+pub const ENVIRONMENT_LABEL_MAX_LEN: usize = 64;
+
+/// A declared environment label (#3008): a short name an operator gives one
+/// machine or setup (`laptop`, `ci-runner-2`, `build.eu`), used to address a
+/// message to the clients that declare it.
+///
+/// It is ROUTING inside a project the caller is already authorized for, the
+/// way `to_agent` is: any caller allowed to pop from the inbox may declare
+/// any label, so it never proves where a client runs and never widens or
+/// replaces a grant. The grammar is `[a-z0-9][a-z0-9._-]{0,63}`, checked once
+/// by [`EnvironmentLabel::parse`]; surrounding whitespace is trimmed and
+/// nothing else is normalized, so `Laptop` is refused rather than folded.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EnvironmentLabel(String);
+
+impl EnvironmentLabel {
+    /// Validate `raw` as a label.
+    ///
+    /// # Errors
+    /// A human-readable reason naming the grammar when `raw` does not match.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let label = raw.trim();
+        let mut bytes = label.bytes();
+        let valid = label.len() <= ENVIRONMENT_LABEL_MAX_LEN
+            && bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bytes.all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            });
+        if valid {
+            Ok(Self(label.to_owned()))
+        } else {
+            Err(format!(
+                "invalid environment label {label:?}: use 1 to {ENVIRONMENT_LABEL_MAX_LEN} \
+                 lowercase letters, digits, '.', '_' or '-', starting with a letter or digit"
+            ))
+        }
+    }
+
+    /// The label as stored and sent on the wire.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for EnvironmentLabel {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl From<EnvironmentLabel> for String {
+    fn from(label: EnvironmentLabel) -> Self {
+        label.0
+    }
+}
+
+impl std::fmt::Display for EnvironmentLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl MessageState {
     /// Canonical wire string.
     #[must_use]
@@ -219,6 +327,10 @@ pub struct NewAgentMessage {
     /// project and visible to the sender before queueing it.
     #[serde(default)]
     pub to_session: Option<SessionId>,
+    /// Optional environment recipient (#3008): only a claim that declares
+    /// this label may take the message. Routing, not identity.
+    #[serde(default)]
+    pub to_environment: Option<EnvironmentLabel>,
     /// Optional one-line subject.
     pub subject: Option<String>,
     /// The message body (the request for the recipient agent).
@@ -227,6 +339,9 @@ pub struct NewAgentMessage {
     pub nature: MessageNature,
     /// Bounded supporting evidence. Required for [`MessageNature::Measured`].
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient, when it said (#2986).
+    #[serde(default)]
+    pub intent: Option<MessageIntent>,
     /// Optional instant after which the message is no longer delivered
     /// (#2857): hidden from listings and notices, refused by pop, and deleted
     /// by the forget sweep. `None` keeps it pending until popped or
@@ -280,6 +395,11 @@ pub struct MessageClaim {
     /// no session, or to this one, can be claimed; `None` claims unaddressed
     /// mail only.
     pub claiming_session: Option<SessionId>,
+    /// Environment label the claimant declares (#3008). Only mail addressed
+    /// to no environment, or to this one, can be claimed. Declared by the
+    /// caller and never verified: it narrows what a claim takes, it does not
+    /// authorize anything.
+    pub claiming_environment: Option<EnvironmentLabel>,
     /// Operator popping it, in [`crate::IdentityKey::storage_key`] form
     /// (attribution only).
     pub claiming_user: Option<String>,
@@ -314,6 +434,9 @@ pub struct AgentMessage {
     /// Session recipient, or `None` when any session (of `to_agent`, if set)
     /// may claim the message.
     pub to_session: Option<SessionId>,
+    /// Environment recipient (#3008), or `None` when any environment may
+    /// claim the message.
+    pub to_environment: Option<EnvironmentLabel>,
     /// Sender-side provenance (untrusted, but structured — judge before acting).
     #[serde(flatten)]
     pub origin: MessageOrigin,
@@ -326,6 +449,9 @@ pub struct AgentMessage {
     pub nature: MessageNature,
     /// Supporting evidence supplied by the sender, when any.
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient (#2986), or `None` when the
+    /// sender did not say.
+    pub intent: Option<MessageIntent>,
     /// Current state.
     pub state: MessageState,
     /// Creation timestamp.
@@ -377,6 +503,48 @@ mod tests {
                 "{refused} must be refused"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod environment_label_tests {
+    use super::EnvironmentLabel;
+
+    #[test]
+    fn labels_follow_the_documented_grammar() {
+        for ok in [
+            "laptop",
+            "ci-runner-2",
+            "build.eu",
+            "a",
+            "0_x",
+            &"a".repeat(64),
+        ] {
+            assert_eq!(EnvironmentLabel::parse(ok).unwrap().as_str(), ok);
+        }
+        assert_eq!(
+            EnvironmentLabel::parse("  desk \n").unwrap().as_str(),
+            "desk"
+        );
+        for bad in [
+            "",
+            "   ",
+            "Laptop",
+            "-lead",
+            ".lead",
+            "has space",
+            "slash/y",
+            "é",
+            &"a".repeat(65),
+        ] {
+            let err = EnvironmentLabel::parse(bad).unwrap_err();
+            assert!(err.contains("lowercase letters"), "{bad:?}: {err}");
+        }
+        assert!(serde_json::from_str::<EnvironmentLabel>("\"UPPER\"").is_err());
+        assert_eq!(
+            serde_json::to_string(&EnvironmentLabel::parse("desk").unwrap()).unwrap(),
+            "\"desk\""
+        );
     }
 }
 

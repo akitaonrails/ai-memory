@@ -797,6 +797,7 @@ diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs tiene que
 diag-rerank-overfetch-must-be-between = rerank_overfetch tiene que estar entre 1 y 3 (se recibió { $value0 }); AI_MEMORY_RERANK_OVERFETCH es la cantidad de candidatos puntuados por resultado pedido
 diag-rerank-candidate-chars-must-be-between = rerank_candidate_chars tiene que estar entre 1 y { $max } (se recibió { $value0 }); AI_MEMORY_RERANK_CANDIDATE_CHARS define el presupuesto del cuerpo para el reranker
 diag-messaging-inbox-capacity-must-be-between = messaging.inbox_capacity tiene que estar entre 1 y { $max }, se recibió { $value0 }
+diag-messaging-environment-invalid = messaging.environment: { $value0 }
 diag-rerank-candidate-window-requires-chars = rerank_candidate_window requiere rerank_candidate_chars; definí AI_MEMORY_RERANK_CANDIDATE_CHARS junto con AI_MEMORY_RERANK_CANDIDATE_WINDOW
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs tiene que ser al menos 1 segundo (se recibió { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS se lee en segundos
 diag-parsing-ai-memory-llm-headers-llm-headers = analizando AI_MEMORY_LLM_HEADERS / llm_headers

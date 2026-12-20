@@ -28,6 +28,8 @@ fn notice(
         subject: None,
         body: "main moved".into(),
         nature: MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
         expires_at: expires.then(|| jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
         broadcast: false,

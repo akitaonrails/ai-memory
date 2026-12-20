@@ -340,6 +340,7 @@ Defined by `EntropyFilterConfig` in `ai-memory-consolidate`. A skipped page is l
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
 | `inbox_capacity` | `256` | `AI_MEMORY_MESSAGING__INBOX_CAPACITY` | Pending or held messages one project inbox may hold before new sends are refused, from 1 to 4096, for every project on the server. Lowering it keeps existing mail. `memory_briefing` reports usage as `inbox_capacity`. Unrelated to a project marker's `[messaging]` table. |
+| `environment` | unset | `AI_MEMORY_MESSAGING__ENVIRONMENT` | Client side: the environment label (`[a-z0-9][a-z0-9._-]{0,63}`) that `ai-memory message pop` and `message list --claimable-only` declare when `--environment` is not given, to receive mail sent `to_environment` that label. Routing inside an inbox the caller may already pop, not identity; the server never reads it. |
 
 ## `[recovery]`
 

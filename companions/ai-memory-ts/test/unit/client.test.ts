@@ -805,6 +805,7 @@ describe("messages", () => {
       subject: "hi",
       nature: "measured",
       evidence: "tests/export.test.ts:42",
+      intent: "information",
     });
     assert.deepEqual(server.lastArgs(), {
       to_workspace: "demo",
@@ -819,12 +820,31 @@ describe("messages", () => {
       subject: "hi",
       nature: "measured",
       evidence: "tests/export.test.ts:42",
+      intent: "information",
     });
     assert.equal(sent.messageId, payloads.MESSAGE_ID);
     assert.equal(sent.expiresAt, "2026-12-31T23:59:59.999999Z");
     assert.equal(sent.broadcast, false);
     assert.equal(sent.truncated, undefined);
     assert.equal(sent.truncatedFields, undefined);
+  });
+
+  it("routes to an environment label and declares one on list and pop", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      to_environment: "laptop",
+    }));
+    const sent = await memory.messages.send({ to: OTHER, toEnvironment: "laptop", body: "b" });
+    assert.equal(server.lastArgs()?.["to_environment"], "laptop");
+    assert.equal(sent.toEnvironment, "laptop");
+    server.tools.set("memory_message_pop", () => ({
+      message: { ...payloads.messageRow, to_environment: "laptop", state: "claimed" },
+    }));
+    const popped = await memory.messages.pop({ environment: "laptop" });
+    assert.equal(server.lastArgs()?.["environment"], "laptop");
+    assert.equal(popped.message?.toEnvironment, "laptop");
+    await assert.rejects(memory.messages.list({ environment: "laptop" }), /claimableOnly/);
   });
 
   it("send decodes the truncation report", async () => {
@@ -854,8 +874,10 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.body, "please do X");
     assert.equal(listed.messages[0]?.nature, "reported");
     assert.equal(listed.messages[0]?.evidence, "source message 42");
+    assert.equal(listed.messages[0]?.intent, "action_requested");
     assert.equal(listed.messages[0]?.toAgent, null);
     assert.equal(listed.messages[0]?.toSession, null);
+    assert.equal(listed.messages[0]?.toEnvironment, null);
     assert.equal(listed.messages[0]?.expiresAt, null);
     assert.equal(listed.messages[0]?.broadcast, false);
     assert.equal(listed.messages[0]?.claimedByCaller, undefined);
@@ -1344,12 +1366,14 @@ describe("wire names", () => {
         subject: "s",
         nature: "measured",
         evidence: "test:1",
+        intent: "action_requested",
       }),
       memory.messages.send({ to: OTHER, from: SCOPE, broadcast: true, body: "b" }),
+      memory.messages.send({ to: OTHER, from: SCOPE, toEnvironment: "laptop", body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
-      memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s" }),
+      memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s", environment: "laptop" }),
       memory.messages.receipt({ messageId: "m", agent: "codex", sessionId: "s" }),
-      memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
+      memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s", environment: "laptop" }),
       memory.messages.cancel({ messageId: "m" }),
     ];
     await Promise.allSettled(calls);

@@ -6640,6 +6640,8 @@ async fn send_mail(
             subject: Some(subject.to_owned()),
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
             expires_at: None,
             broadcast: false,
@@ -6718,6 +6720,8 @@ async fn web_inbox_marks_broadcast_mail() {
             subject: Some("Everyone".to_owned()),
             body: "all sessions".to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
             expires_at: None,
             broadcast: true,
@@ -6726,6 +6730,119 @@ async fn web_inbox_marks_broadcast_mail() {
         .unwrap();
     let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
     assert_eq!(body.matches(note).count(), 1, "{body}");
+}
+
+/// The inbox page shows a sender-declared intent (#2986) and nothing for
+/// mail sent without one.
+#[tokio::test]
+async fn web_inbox_shows_the_senders_declared_intent() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(&store, (ws, sender), (ws, recipient), "Plain", "no intent").await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Sender intent:"), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: Some("Rerun".to_owned()),
+            body: "please rerun the tests".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: Some(ai_memory_core::MessageIntent::ActionRequested),
+            to_environment: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: false,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(
+        body.matches("Sender intent: action_requested").count(),
+        1,
+        "{body}"
+    );
+}
+
+/// The inbox page names the environment that alone may collect a message
+/// (#3008) and says nothing for mail any environment may collect.
+#[tokio::test]
+async fn web_inbox_names_the_addressed_environment() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(&store, (ws, sender), (ws, recipient), "Plain", "anyone").await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Only environment"), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            to_environment: Some(ai_memory_core::EnvironmentLabel::parse("laptop").unwrap()),
+            subject: Some("Cache".to_owned()),
+            body: "rebuild the cache".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: false,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(
+        body.matches("Only environment laptop can collect it")
+            .count(),
+        1,
+        "{body}"
+    );
 }
 
 /// The mailbox shows a project only mail addressed TO it, escapes the

@@ -11194,7 +11194,11 @@ impl ReaderPool {
             MessageBox::Inbox,
             limit,
             after,
-            Some((claim.claiming_agent, claim.claiming_session)),
+            Some((
+                claim.claiming_agent,
+                claim.claiming_session,
+                claim.claiming_environment,
+            )),
             claim.claiming_session,
         )
         .await
@@ -11271,7 +11275,11 @@ impl ReaderPool {
         mailbox: MessageBox,
         limit: usize,
         after: Option<MessageId>,
-        claimant: Option<(AgentKind, Option<SessionId>)>,
+        claimant: Option<(
+            AgentKind,
+            Option<SessionId>,
+            Option<ai_memory_core::EnvironmentLabel>,
+        )>,
         viewer: Option<SessionId>,
     ) -> StoreResult<Vec<AgentMessage>> {
         let limit = limit.clamp(1, 200);
@@ -11317,11 +11325,17 @@ impl ReaderPool {
             if let Some(after) = after.as_ref() {
                 binds.push((":after", after));
             }
-            let agent = claimant.map(|(agent, _)| agent.as_str());
-            let session = claimant.and_then(|(_, session)| session.map(|s| *s.as_bytes()));
+            let agent = claimant.as_ref().map(|(agent, _, _)| agent.as_str());
+            let session = claimant
+                .as_ref()
+                .and_then(|(_, session, _)| session.map(|s| *s.as_bytes()));
+            let environment = claimant.as_ref().and_then(|(_, _, environment)| {
+                environment.as_ref().map(|e| e.as_str().to_owned())
+            });
             if claimant.is_some() {
                 binds.push((":agent", &agent));
                 binds.push((":session", &session));
+                binds.push((":environment", &environment));
             }
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(binds.as_slice(), |row| {

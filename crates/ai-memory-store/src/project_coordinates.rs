@@ -575,6 +575,8 @@ mod tests {
                     subject: None,
                     body: "Keep this message and its provenance".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
+                    to_environment: None,
                     evidence: None,
                     expires_at: None,
                     broadcast: false,

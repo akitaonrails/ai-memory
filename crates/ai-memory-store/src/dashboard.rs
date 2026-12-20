@@ -129,7 +129,8 @@ impl ReaderPool {
     /// Pending mail this harness and session could claim, without claiming:
     /// shared mail, mail addressed to `agent`, and mail addressed to `session`
     /// (#2745). Mail addressed to another session is not counted; without a
-    /// session only unaddressed mail is. Expired mail is not counted (#2857).
+    /// session only unaddressed mail is. Expired mail is not counted (#2857),
+    /// and neither is mail addressed to an environment (#3008).
     /// The count reads the pop's own claim predicate.
     pub async fn pending_messages_for_agent(
         &self,
@@ -150,6 +151,9 @@ impl ReaderPool {
                     ":proj": project.as_bytes(),
                     ":agent": agent.as_str(),
                     ":session": session.as_ref().map(|s| &s.as_bytes()[..]),
+                    // The notice callers declare no environment (#3008), so
+                    // environment-addressed mail is not counted for them.
+                    ":environment": None::<&str>,
                     ":now": jiff::Timestamp::now().as_microsecond(),
                 },
                 |r| r.get(0),

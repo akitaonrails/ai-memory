@@ -165,6 +165,8 @@ impl Fixture {
                 subject: None,
                 body: "mail-body-sentinel".into(),
                 nature: MessageNature::Unknown,
+                intent: None,
+                to_environment: None,
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
@@ -545,6 +547,104 @@ async fn message_expiry_is_validated_listed_and_refused_over_http() {
     );
 }
 
+/// `POST /messages/send` takes `intent` (#2986) like `nature`: a declared
+/// value is listed and popped back, and an unknown one is refused with
+/// nothing queued.
+#[tokio::test]
+async fn sender_declared_intent_is_validated_listed_and_popped_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    let with_intent = |intent: &str| {
+        let mut body = send_body("open-a", "open-b");
+        body["intent"] = json!(intent);
+        body
+    };
+    let (status, error) = f.post(alice, "/messages/send", with_intent("urgent")).await;
+    assert!(status.is_client_error(), "{status}: {error}");
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+
+    let (status, sent) = f
+        .post(alice, "/messages/send", with_intent("information"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(inbox["messages"][0]["intent"], "information");
+    let (_, popped) = f.post(alice, "/messages/pop", scope("open-b")).await;
+    assert_eq!(popped["message"]["intent"], "information");
+}
+
+/// `to_environment` over HTTP (#3008): echoed on send so an older server's
+/// silent drop is detectable; a malformed label is refused with nothing
+/// queued; a pop without the label or with another gets nothing; an ungranted
+/// user declaring the right label cannot pop a restricted inbox's message
+/// even by id. Controls: the declaring caller claims it once, and root claims
+/// the restricted one with the label.
+#[tokio::test]
+async fn environment_addressed_mail_is_routed_but_never_authorizes_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    let addressed = |to: &str, label: &str| {
+        let mut body = send_body("open-a", to);
+        body["to_environment"] = json!(label);
+        body
+    };
+    let (status, error) = f
+        .post(alice, "/messages/send", addressed("open-b", "Laptop"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+
+    let (status, sent) = f
+        .post(alice, "/messages/send", addressed("open-b", "laptop"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["to_environment"], "laptop");
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    for environment in [None, Some("desk")] {
+        let mut body = scope("open-b");
+        body["message_id"] = json!(id);
+        if let Some(environment) = environment {
+            body["environment"] = json!(environment);
+        }
+        let (status, popped) = f.post(alice, "/messages/pop", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(popped["message"].is_null(), "{environment:?}: {popped}");
+    }
+    let mut body = scope("open-b");
+    body["environment"] = json!("laptop");
+    let (_, popped) = f.post(alice, "/messages/pop", body.clone()).await;
+    assert_eq!(popped["message"]["id"], json!(id));
+    assert_eq!(popped["message"]["to_environment"], "laptop");
+    let (_, again) = f.post(alice, "/messages/pop", body).await;
+    assert!(again["message"].is_null(), "claimed once: {again}");
+
+    // A restricted inbox: the label is no way past the missing grant.
+    let (status, sent) = f
+        .post(Some(ROOT), "/messages/send", addressed("secret", "laptop"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let secret_id = sent["message_id"].as_str().unwrap().to_owned();
+    let (status, body) = f
+        .post(
+            alice,
+            "/messages/pop",
+            json!({ "workspace": "w", "project": "secret",
+                    "message_id": secret_id, "environment": "laptop" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(f.pending(f.secret, MessageBox::Inbox).await, 1);
+    let (status, popped) = f
+        .post(
+            Some(ROOT),
+            "/messages/pop",
+            json!({ "workspace": "w", "project": "secret", "environment": "laptop" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(popped["message"]["id"], json!(secret_id));
+}
+
 /// `GET /messages?claimable_only=true` (#2856) filters with the pop's own
 /// claimant: without a session only unaddressed mail is listed, a visible
 /// `session_id` adds its mail, a hidden one is refused, and the response says
@@ -715,6 +815,8 @@ async fn a_named_session_claims_as_its_recorded_harness() {
                 subject: None,
                 body: body.into(),
                 nature: MessageNature::Unknown,
+                intent: None,
+                to_environment: None,
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
