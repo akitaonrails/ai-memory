@@ -13,11 +13,21 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Recognized CommonMark ATX H1 headings in `derive_title` and
-  `strip_leading_h1` when they have 1–3 leading spaces, a tab after `#`, or a
-  closing `#` sequence preceded by a space or tab, and skipped empty headings
-  such as `# ###` so `/web` keeps title derivation and H1 deduplication in
-  sync. (#3073)
+- Redacted single-quoted secrets whole. `DB_PASSWORD='two words'` lost only its
+  first word and stored the rest, and a compact Python or Node dict lost every
+  field after the secret. A value now ends at its closing quote, `\'`, `'\''`
+  and text glued to the quote included, also when the command is stored inside
+  JSON. (#3071)
+- Refused `from: "default"` in `POST /admin/merge-workspace` with `422`, as
+  `/admin/rename-workspace` already did. When `default` held no `_global` or
+  private profile yet, the merge moved its projects out and deleted and
+  tombstoned it, although hook capture and profiles find it by that name.
+  Merging another workspace into `default` still works. (#3074)
+- Read page titles from every CommonMark `#` heading: with 1-3 leading spaces,
+  a tab after the `#`, or closing `#`s (`# Title ###`), which used to end up in
+  the title. An empty heading such as `# ###` is skipped. `/web`, the duplicate
+  page check and the importer read titles the same way, and a page indexed
+  under the older title still shows its heading once. (#3073)
 - Named the local embedding model download before it happens. `ai-memory setup`
   (terminal, `--plan --json` and `--web`), `ai-memory init` and the macOS menu
   bar app now say which model the next server start downloads, its approximate
@@ -94,12 +104,6 @@ version in [`docs/changelog/`](docs/changelog/):
   tail in clear. Brackets and braces remain excluded so template placeholders
   (`${VAR}`, `{{VAR}}`) and lone Tier-2 redaction markers keep their form.
   (#3015)
-- Handled single-quoted values in all four `env_secret` sanitizer rules,
-  matching their double-quoted branch. Single-quoted values with spaces
-  (including `\'` and POSIX `'\''` escapes) are now redacted through the
-  closing quote instead of leaking everything after the first space, and
-  compact single-quoted dicts keep trailing fields instead of being
-  over-redacted. (#3071)
 - Stopped the `/web` health page from counting vectors on superseded page
   versions as stale. Vector search reads only latest pages, but the
   `stale_vectors` check summed every row in `page_embeddings`, so after a
@@ -117,11 +121,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept the session dashboard's response filters, sort order, and response
   page when paging or jumping through observations, following an observation
   link, or using the keyboard to cross a page boundary. (#3047)
-- Refused `from: "default"` in `POST /admin/merge-workspace` with `422`,
-  matching `/admin/rename-workspace` (#2811). When `default` held no
-  `_global` or private profile yet, merging it moved its projects out and
-  deleted and tombstoned `default`; merging another workspace into `default`
-  still works. (#3074)
 - Returned the documented JSON error object for invalid query parameters
   and rejected JSON bodies on `/api/v1` routes. Clients can now read
   `error` even when request parsing fails before the handler runs, and the
