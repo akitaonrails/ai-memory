@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added a top-five context token estimate to retrieval benchmark reports and
+  A/B comparisons, based on the titles and snippets of the first five results.
+  (#2755)
+
 - Added the `bedrock` LLM provider: Amazon Bedrock's Converse API, so usage is
   billed to an AWS account and AWS credits pay for it. It authenticates with a
   Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`, sent as a bearer token, so no
