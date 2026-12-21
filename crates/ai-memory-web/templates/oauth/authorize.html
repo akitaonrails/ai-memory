@@ -4,8 +4,8 @@
 <body class="management min-h-screen"><main class="max-w-md mx-auto px-6 py-8" id="main-content">
 <img src="{{ root }}/oauth/static/logo.png" class="h-10 w-10" alt="">
 <h1 class="text-3xl font-semibold text-text mt-4">{{ i18n.text("web-oauth-heading") }}</h1>
-{% match client_name %}{% when Some with (name) %}<p class="mt-3">{{ i18n.one("web-oauth-client-name", name) }}</p>
-<p class="management-muted text-sm mt-1">{{ client_host }}</p>{% when None %}<p class="mt-3">{{ i18n.one("web-oauth-client", client_host) }}</p>{% endmatch %}
+<p class="mt-3">{{ i18n.one("web-oauth-client", client_host) }}</p>
+{% match client_name %}{% when Some with (name) %}<p class="management-muted text-sm mt-1">{{ i18n.one("web-oauth-client-name", name) }}</p>{% when None %}{% endmatch %}
 <p class="management-muted text-sm mt-1">{{ i18n.one("web-oauth-redirect", redirect_host) }}</p>
 {% if loopback %}<p class="callout mt-4" data-hue="amber">{{ i18n.text("web-oauth-loopback-warning") }}</p>{% endif %}
 <p class="mt-4">{{ i18n.text("web-oauth-grant") }}</p>

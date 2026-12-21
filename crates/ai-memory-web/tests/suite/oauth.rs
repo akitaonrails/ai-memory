@@ -166,7 +166,19 @@ async fn the_authorize_page_renders_in_every_language() {
         let response = page(&engine).oneshot(get_request(language)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{language}");
         let html = text(response).await;
-        assert!(html.contains("claude.ai"), "{language}: client host");
+        let localizer = ai_memory_core::i18n::Localizer::new(language.parse().unwrap());
+        let host_sentence = localizer.one("web-oauth-client", "claude.ai");
+        assert!(
+            html.contains(&host_sentence),
+            "{language}: client host sentence"
+        );
+        // The declared name is a secondary, self-declared line, and the
+        // verified host sentence never carries it.
+        assert!(
+            html.contains(&localizer.one("web-oauth-client-name", "Claude")),
+            "{language}: self-declared name line"
+        );
+        assert!(!host_sentence.contains("Claude"), "{language}");
         assert!(html.contains("callback.example"), "{language}: return host");
         assert_eq!(
             html.matches("<form").count(),
