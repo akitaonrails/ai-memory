@@ -126,27 +126,34 @@ raised into Hermes's turn loop).
 
 ## Packaging and install
 
-Directory layout Hermes expects:
-
 ```
 companions/ai-memory-hermes/
-  __init__.py        # MemoryProvider implementation + register(ctx)
+  ai_memory_hermes/  # MemoryProvider, HTTP client, scope resolution, register(ctx)
   plugin.yaml        # name, version, description, hooks, python_dependencies
   pyproject.toml     # entry point hermes_agent.memory_providers, httpx dep
-  README.md          # usage + credit to the community plugin as prior art
-  cli.py             # optional: `hermes ai-memory <subcommand>` diagnostics
+  README.md          # usage, release steps, credit to the community plugin
   tests/
 ```
 
-Install into a container with no custom image:
+The distribution is `ai-memory-hermes` on PyPI, available once the first release
+is published. Install it into the Python environment that runs Hermes, then run
+`hermes memory setup`:
 
 ```
-docker exec hermes hermes plugins install <path-or-package>
-docker exec -it hermes hermes memory setup
+python -m pip install ai-memory-hermes
 ```
 
-or declare it as a catalog/user plugin under `/opt/data/plugins/`. Only HTTP
-reaches out from the Hermes container to the ai-memory container.
+Until then, `python -m pip install ./companions/ai-memory-hermes` installs it
+from the source tree. Hermes finds it through the
+`hermes_agent.memory_providers` entry point. Only HTTP reaches out from the
+Hermes container to the ai-memory container.
+
+The plugin is versioned and released on its own.
+`.github/workflows/hermes-publish.yml` runs only by manual dispatch from `main`.
+A build job without an OIDC token lints, tests, builds and checks the packages;
+a second job, behind the `pypi` environment's required reviewer, exchanges its
+OIDC token for a short-lived PyPI credential and uploads that artifact. The
+steps are in the [README](../companions/ai-memory-hermes/README.md#release-maintainers).
 
 ## Testing
 

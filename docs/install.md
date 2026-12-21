@@ -2629,6 +2629,12 @@ If a wrapper knows a better directory for such a session, set `TERMINAL_CWD`
 to that absolute path **only for the hook subprocess**. It takes precedence
 over a rewritten JSON `cwd`, but not over a directory Hermes recorded.
 
+When Hermes runs in a container without the `ai-memory` binary, use the
+first-party [memory-provider plugin](../companions/ai-memory-hermes/README.md)
+instead of these hooks. It needs only HTTP access to the server, and is
+installed from this repository until its first PyPI release. Run one of the two,
+because together they capture each prompt twice.
+
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.
 When it is installed in `$HERMES_HOME/plugins/ai-memory`, `install-hooks` and

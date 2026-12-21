@@ -307,8 +307,10 @@ version in [`docs/changelog/`](docs/changelog/):
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session
   brief over the read-only `/api/v1` API, turn and lifecycle capture over
-  `POST /hook`. Its one dependency is `httpx`. Install the plugin from the
-  source tree with `python -m pip install ./companions/ai-memory-hermes`. A
+  `POST /hook`. Its one dependency is `httpx`. Install the plugin with
+  `python -m pip install ai-memory-hermes` once its first release is on PyPI,
+  and until then from the source tree with
+  `python -m pip install ./companions/ai-memory-hermes`. A
   session uses the project the native hooks use for the same checkout: explicit
   settings, then `.ai-memory.toml` and home routes, then the git remote
   (`acme-api`), then the folder name. Builds installed from the source tree

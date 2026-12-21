@@ -11,21 +11,29 @@ speaks only ai-memory's public surfaces (`httpx` is its one dependency):
 - recall and the session brief over the read-only `/api/v1` REST API;
 - turn and lifecycle capture over `POST /hook`.
 
-See `docs/design-hermes-memory-provider-plugin.md` in the ai-memory repository
-for the full design, the hook-to-endpoint mapping, and the version-skew contract.
+The [design note](https://github.com/akitaonrails/ai-memory/blob/main/docs/design-hermes-memory-provider-plugin.md)
+has the hook-to-endpoint mapping and the version-skew contract.
 
 ## Install
 
-In the Python environment that runs Hermes, install the plugin from the root
-of the [ai-memory source tree](https://github.com/akitaonrails/ai-memory).
+Install the plugin in the Python environment that runs Hermes. Once
+[`ai-memory-hermes`](https://pypi.org/project/ai-memory-hermes/) is published on
+PyPI:
+
+```bash
+python -m pip install ai-memory-hermes
+```
+
+Until then, or to run a change that is not released, install it from the root of
+the [ai-memory source tree](https://github.com/akitaonrails/ai-memory):
 
 ```bash
 python -m pip install ./companions/ai-memory-hermes
 ```
 
-Hermes discovers the provider through the `hermes_agent.memory_providers` entry
-point. Or drop this directory into Hermes's plugin path; `plugin.yaml` and the
-package `register` entry point both work.
+Hermes finds the provider through the `hermes_agent.memory_providers` entry
+point. Use either this plugin or the lifecycle hooks `ai-memory install-hooks
+--agent hermes` generates: with both, each prompt is captured twice.
 
 ## Configure
 
@@ -123,6 +131,34 @@ cases the other clients share, in `crates/ai-memory-core/fixtures/`. The
 integration tests start a real server when `AI_MEMORY_BIN` points at one, compare
 the project the plugin picks with the native hook's, and are skipped otherwise.
 
+## Release (maintainers)
+
+The plugin has its own version and its own release, separate from the server's.
+`.github/workflows/hermes-publish.yml` builds it and uploads it to PyPI with
+trusted publishing, so no PyPI token is stored anywhere.
+
+Once, before the first upload:
+
+1. On GitHub, create the environment `pypi` (Settings, Environments). Add a
+   required reviewer, and under "Deployment branches and tags" allow only `main`.
+2. On PyPI, add a pending publisher (Account settings, Publishing) with project
+   `ai-memory-hermes`, owner `akitaonrails`, repository `ai-memory`, workflow
+   `hermes-publish.yml` and environment `pypi`. A pending publisher does not
+   reserve the name; the first upload does.
+
+For each release:
+
+1. Set the new version in `pyproject.toml` and `plugin.yaml`, run `uv lock`, and
+   merge that to `main`.
+2. Dispatch the workflow from `main` with that version:
+   `gh workflow run hermes-publish.yml --ref main -f version=X.Y.Z`.
+3. Read the build job's log, which lists the contents of both packages, then
+   approve the `pypi` deployment.
+
+The workflow refuses another branch, a version that differs from
+`pyproject.toml`, and a version already on PyPI. PyPI never accepts the same
+version twice: after a bad release, yank it there and publish a new one.
+
 ## License
 
-MIT, matching Hermes.
+MIT. See [LICENSE](https://github.com/akitaonrails/ai-memory/blob/main/LICENSE).

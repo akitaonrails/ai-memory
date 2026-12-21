@@ -2537,6 +2537,12 @@ diretório do processo e, sob `capture_mode = allowlist`, é capturado apenas se
 esse diretório contiver um marcador. Consulte [marker-file.md](marker-file.md) para as
 regras de roteamento.
 
+Quando o Hermes roda em um contêiner sem o binário `ai-memory`, use o
+[plugin provedor de memória](../../companions/ai-memory-hermes/README.md) do próprio
+projeto em vez destes hooks. Ele precisa apenas de acesso HTTP ao servidor e é instalado
+a partir deste repositório até a primeira versão no PyPI. Use um dos dois, porque juntos
+eles capturam cada prompt duas vezes.
+
 O provedor de memória da comunidade [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 também envia prompts e encerramentos de sessão e assume o handoff.
 Quando ele está instalado em `$HERMES_HOME/plugins/ai-memory`, `install-hooks` e

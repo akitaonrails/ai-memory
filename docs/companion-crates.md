@@ -561,6 +561,12 @@ ruff check . && pytest                                 # unit (stub transport)
 AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration
 ```
 
+It will be on PyPI as `ai-memory-hermes`, with its own version; until the first
+upload it installs from the source tree. `.github/workflows/hermes-publish.yml`
+publishes it by manual dispatch from `main`, with trusted publishing and a
+required reviewer. The one-time setup and the release steps are in the README's
+[Release section](../companions/ai-memory-hermes/README.md#release-maintainers).
+
 The design, hook-to-endpoint mapping and version-skew contract are in
 [design-hermes-memory-provider-plugin.md](design-hermes-memory-provider-plugin.md);
 usage is in the package [README](../companions/ai-memory-hermes/README.md).

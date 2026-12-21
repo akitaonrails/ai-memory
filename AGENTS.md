@@ -388,7 +388,9 @@ covers the same tests, slower, no tiers.
   pinned by the committed `uv.lock` (`uv run --locked --extra dev ...`; refresh
   it with `uv lock --upgrade`). It is Python with one
   dependency (`httpx`); nothing in the core workspace or the server
-  distribution depends on it.
+  distribution depends on it. It has its own version and is published to PyPI
+  separately, by dispatching `.github/workflows/hermes-publish.yml` from `main`
+  (steps in the plugin's README; publishing needs the user's explicit approval).
 
 ### Platform notes
 
