@@ -173,6 +173,7 @@ pub fn recover_root(
         id
     };
     web_sessions::revoke_user_sessions(&tx, id, None)?;
+    crate::oauth::revoke_password_grants(&tx, id, now)?;
     set_bootstrap_completed(&tx, true)?;
     tx.commit()?;
     Ok(id)
@@ -203,6 +204,7 @@ pub fn reset_human_password(
         return Ok(false);
     }
     web_sessions::revoke_user_sessions(&tx, user_id, None)?;
+    crate::oauth::revoke_password_grants(&tx, user_id, Timestamp::now().as_microsecond())?;
     tx.commit()?;
     Ok(true)
 }
@@ -255,6 +257,7 @@ pub fn change_password(
         params![new_password_hash, user_id.as_bytes()],
     )?;
     web_sessions::revoke_user_sessions(&tx, user_id, Some(session_id))?;
+    crate::oauth::revoke_password_grants(&tx, user_id, now)?;
     if !web_sessions::rotate_web_session_secrets(&tx, session_id, new_session_hash, new_csrf_hash)?
     {
         return Err(StoreError::InvalidState(
@@ -312,8 +315,10 @@ pub fn issue_web_session(
     Ok(session)
 }
 
-/// Enable or disable human login. Disable revokes sessions. Never touches
-/// API credentials. Refuses to disable the last recoverable root.
+/// Enable or disable human login. Disable revokes sessions and the user's
+/// OAuth password connections (re-enabling does not bring them back). Never
+/// touches API credentials or the OAuth connections signed in with a key.
+/// Refuses to disable the last recoverable root.
 ///
 /// # Errors
 /// Last-root invariant / not found / SQL.
@@ -343,6 +348,7 @@ pub fn set_user_disabled(
     };
     if disabled {
         web_sessions::revoke_user_sessions(&tx, user_id, None)?;
+        crate::oauth::revoke_password_grants(&tx, user_id, now)?;
     }
     tx.commit()?;
     Ok(rows > 0)

@@ -6686,7 +6686,7 @@ fn worker_loop(
                 reply,
             } => {
                 let result = api_credentials::rotate_api_credential(
-                    &conn,
+                    &mut conn,
                     id,
                     &new_token_hash,
                     preview.as_deref(),
@@ -6745,7 +6745,7 @@ fn worker_loop(
                 send_or_warn(reply, result, "touch_oauth_grant");
             }
             WriteCmd::RevokeApiCredential { id, reply } => {
-                let result = api_credentials::revoke_api_credential(&conn, id);
+                let result = api_credentials::revoke_api_credential(&mut conn, id);
                 send_or_warn(reply, result, "revoke_api_credential");
             }
             WriteCmd::TouchApiCredential { id, reply } => {

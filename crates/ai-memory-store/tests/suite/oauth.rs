@@ -280,9 +280,9 @@ async fn exchange_refuses_a_wrong_verifier_binding_or_expired_code() {
         } else {
             assert_eq!(outcome, ExchangeOutcome::Rejected, "{name}");
         }
-        if name == "verifier" {
+        if !matches!(name, "expired" | "control") {
             // A refused attempt does not burn the code: the right verifier
-            // still redeems it.
+            // and binding still redeem it.
             let (pair, _) = tokens();
             let again = f
                 .store
@@ -492,5 +492,384 @@ async fn a_code_replayed_after_expiry_still_revokes_its_grant() {
         .await
         .unwrap();
     assert_eq!(outcome, ExchangeOutcome::Replayed);
-    assert!(!lookup(&f, first.access).await);
+    // The prune already dropped the (expired) access token, so a failed lookup
+    // proves nothing; the grant row itself must carry the revocation.
+    let revoked: Option<i64> = raw(&f)
+        .query_row("SELECT revoked_at FROM oauth_grants", [], |r| r.get(0))
+        .unwrap();
+    assert!(revoked.is_some(), "late replay must revoke the grant");
+}
+
+fn insert_web_session(f: &Fixture) -> uuid::Uuid {
+    let id = uuid::Uuid::now_v7();
+    raw(f)
+        .execute(
+            "INSERT INTO web_sessions \
+             (id, session_hash, user_id, csrf_hash, created_at, last_used_at, expires_at) \
+             VALUES (?1, randomblob(32), ?2, randomblob(32), 1, 1, ?3)",
+            params![
+                id.as_bytes().as_slice(),
+                f.user_id.as_bytes().as_slice(),
+                i64::MAX / 2
+            ],
+        )
+        .unwrap();
+    id
+}
+
+fn user_phc(f: &Fixture) -> String {
+    raw(f)
+        .query_row("SELECT password_hash FROM users", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PasswordEvent {
+    Change,
+    Reset,
+    Disable,
+}
+
+async fn run_password_event(f: &Fixture, event: PasswordEvent) {
+    match event {
+        PasswordEvent::Change => {
+            let session = insert_web_session(f);
+            f.store
+                .writer
+                .change_password(
+                    f.user_id,
+                    user_phc(f),
+                    "$argon2id$new".into(),
+                    session,
+                    hash_session_secret("new-session"),
+                    hash_session_secret("new-csrf"),
+                )
+                .await
+                .unwrap();
+        }
+        PasswordEvent::Reset => {
+            assert!(
+                f.store
+                    .writer
+                    .reset_human_password(f.user_id, "$argon2id$new".into(), false)
+                    .await
+                    .unwrap()
+            );
+        }
+        PasswordEvent::Disable => {
+            // The fixture user is a plain user, so the last-root guard does not apply.
+            assert!(
+                f.store
+                    .writer
+                    .set_user_disabled(f.user_id, true)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+}
+
+const PASSWORD_EVENTS: [PasswordEvent; 3] = [
+    PasswordEvent::Change,
+    PasswordEvent::Reset,
+    PasswordEvent::Disable,
+];
+
+#[tokio::test]
+async fn password_change_reset_and_disable_end_password_grants_only() {
+    for event in PASSWORD_EVENTS {
+        let f = fixture().await;
+        let (_, by_password) = connect(&f, OAuthSignIn::Password).await;
+        let (_, by_key) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
+        assert!(lookup(&f, by_password.access).await, "{event:?}");
+        run_password_event(&f, event).await;
+        assert!(!lookup(&f, by_password.access).await, "{event:?}");
+        assert!(lookup(&f, by_key.access).await, "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn revoking_or_rotating_a_key_ends_its_grants_only() {
+    for rotate in [false, true] {
+        let f = fixture().await;
+        let (_, by_password) = connect(&f, OAuthSignIn::Password).await;
+        let (_, by_key) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
+        if rotate {
+            let new_hash = hash_token(
+                &generate_api_key().unwrap(),
+                &TokenPepper::new("test-pepper-1234567890abcdef"),
+            );
+            assert!(
+                f.store
+                    .writer
+                    .rotate_api_credential(f.credential_id, new_hash, None)
+                    .await
+                    .unwrap()
+            );
+        } else {
+            assert!(
+                f.store
+                    .writer
+                    .revoke_api_credential(f.credential_id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(!lookup(&f, by_key.access).await, "rotate={rotate}");
+        assert!(lookup(&f, by_password.access).await, "rotate={rotate}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_grant_survives_disabling_its_user_like_the_key() {
+    let f = fixture().await;
+    let key_hash: [u8; TOKEN_HASH_LEN] = raw(&f)
+        .query_row("SELECT token_hash FROM api_credentials", [], |r| {
+            r.get::<_, Vec<u8>>(0).map(|v| v.try_into().unwrap())
+        })
+        .unwrap();
+    let (_, by_password) = connect(&f, OAuthSignIn::Password).await;
+    let (_, by_key) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
+    f.store
+        .writer
+        .set_user_disabled(f.user_id, true)
+        .await
+        .unwrap();
+    assert!(lookup(&f, by_key.access).await);
+    // Control: the `aim_` key itself still authenticates a disabled user.
+    assert!(
+        f.store
+            .reader
+            .find_active_user_by_token_hash(key_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    f.store
+        .writer
+        .set_user_disabled(f.user_id, false)
+        .await
+        .unwrap();
+    assert!(!lookup(&f, by_password.access).await);
+    assert!(lookup(&f, by_key.access).await);
+}
+
+#[tokio::test]
+async fn recovering_root_ends_roots_password_grants() {
+    let f = fixture().await;
+    let phc = ai_memory_store::password::hash_password("another-password-1".into())
+        .await
+        .unwrap();
+    let root = f
+        .store
+        .writer
+        .recover_root("rooty".into(), None, None, phc.clone())
+        .await
+        .unwrap();
+    let code = |sign_in| NewAuthorizationCode {
+        user_id: root,
+        ..new_code(&f, sign_in)
+    };
+    let hash = code_hash();
+    f.store
+        .writer
+        .insert_oauth_code(hash, code(OAuthSignIn::Password))
+        .await
+        .unwrap();
+    let (pair, t) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .exchange_oauth_code(hash, binding(), VERIFIER.into(), pair)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExchangeOutcome::Issued { .. }));
+    assert!(lookup(&f, t.access).await);
+    f.store
+        .writer
+        .recover_root("rooty".into(), None, None, phc)
+        .await
+        .unwrap();
+    assert!(!lookup(&f, t.access).await);
+}
+
+async fn insert_and_exchange(f: &Fixture, hash: [u8; TOKEN_HASH_LEN]) -> ExchangeOutcome {
+    let (pair, _) = tokens();
+    f.store
+        .writer
+        .exchange_oauth_code(hash, binding(), VERIFIER.into(), pair)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_code_issued_before_a_password_change_cannot_be_exchanged_after_it() {
+    for event in PASSWORD_EVENTS {
+        let f = fixture().await;
+        let password_code = code_hash();
+        let key_code = code_hash();
+        for (hash, sign_in) in [
+            (password_code, OAuthSignIn::Password),
+            (key_code, OAuthSignIn::ApiKey(f.credential_id)),
+        ] {
+            f.store
+                .writer
+                .insert_oauth_code(hash, new_code(&f, sign_in))
+                .await
+                .unwrap();
+        }
+        run_password_event(&f, event).await;
+        assert_eq!(
+            insert_and_exchange(&f, password_code).await,
+            ExchangeOutcome::Rejected,
+            "{event:?}"
+        );
+        // Control: the key code follows its key, not the password.
+        assert!(
+            matches!(
+                insert_and_exchange(&f, key_code).await,
+                ExchangeOutcome::Issued { .. }
+            ),
+            "{event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_code_issued_before_a_key_rotation_cannot_be_exchanged_after_it() {
+    for rotate in [true, false] {
+        let f = fixture().await;
+        let password_code = code_hash();
+        let key_code = code_hash();
+        for (hash, sign_in) in [
+            (password_code, OAuthSignIn::Password),
+            (key_code, OAuthSignIn::ApiKey(f.credential_id)),
+        ] {
+            f.store
+                .writer
+                .insert_oauth_code(hash, new_code(&f, sign_in))
+                .await
+                .unwrap();
+        }
+        if rotate {
+            let new_hash = hash_token(
+                &generate_api_key().unwrap(),
+                &TokenPepper::new("test-pepper-1234567890abcdef"),
+            );
+            f.store
+                .writer
+                .rotate_api_credential(f.credential_id, new_hash, None)
+                .await
+                .unwrap();
+        } else {
+            f.store
+                .writer
+                .revoke_api_credential(f.credential_id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            insert_and_exchange(&f, key_code).await,
+            ExchangeOutcome::Rejected,
+            "rotate={rotate}"
+        );
+        assert!(
+            matches!(
+                insert_and_exchange(&f, password_code).await,
+                ExchangeOutcome::Issued { .. }
+            ),
+            "rotate={rotate}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refresh_is_rejected_when_the_sign_in_credential_is_no_longer_live() {
+    let f = fixture().await;
+    let (_, t) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
+    // Control: live key, refresh works (and gives a fresh refresh token).
+    let (pair, second) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .refresh_oauth_tokens(t.refresh, binding().client_id, RESOURCE.into(), pair)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, RefreshOutcome::Issued { .. }));
+    raw(&f)
+        .execute("UPDATE api_credentials SET expires_at = 5", [])
+        .unwrap();
+    let (pair, _) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .refresh_oauth_tokens(second.refresh, binding().client_id, RESOURCE.into(), pair)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RefreshOutcome::Rejected);
+    // Rejected, not revoked.
+    let revoked: Option<i64> = raw(&f)
+        .query_row("SELECT revoked_at FROM oauth_grants", [], |r| r.get(0))
+        .unwrap();
+    assert!(revoked.is_none());
+}
+
+#[tokio::test]
+async fn an_expired_refresh_token_is_rejected() {
+    let f = fixture().await;
+    let (_, t) = connect(&f, OAuthSignIn::Password).await;
+    raw(&f)
+        .execute(
+            "UPDATE oauth_tokens SET expires_at = 5 WHERE kind = 'refresh'",
+            [],
+        )
+        .unwrap();
+    let (pair, _) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .refresh_oauth_tokens(t.refresh, binding().client_id, RESOURCE.into(), pair)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RefreshOutcome::Rejected);
+}
+
+#[tokio::test]
+async fn an_access_token_presented_as_refresh_is_rejected() {
+    let f = fixture().await;
+    let (_, t) = connect(&f, OAuthSignIn::Password).await;
+    let (pair, _) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .refresh_oauth_tokens(t.access, binding().client_id, RESOURCE.into(), pair)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RefreshOutcome::Rejected);
+}
+
+#[tokio::test]
+async fn an_unknown_code_is_rejected() {
+    let f = fixture().await;
+    assert_eq!(
+        insert_and_exchange(&f, code_hash()).await,
+        ExchangeOutcome::Rejected
+    );
+}
+
+#[tokio::test]
+async fn issued_tokens_carry_their_ttls() {
+    let f = fixture().await;
+    connect(&f, OAuthSignIn::Password).await;
+    let conn = raw(&f);
+    let ttl = |kind: &str| -> i64 {
+        conn.query_row(
+            "SELECT expires_at - created_at FROM oauth_tokens WHERE kind = ?1",
+            [kind],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(ttl("access"), ACCESS_TOKEN_TTL_SECS * 1_000_000);
+    assert_eq!(ttl("refresh"), REFRESH_TOKEN_TTL_MICROS);
 }

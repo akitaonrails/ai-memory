@@ -162,6 +162,9 @@ fn prune_expired(conn: &Connection, now: i64) -> StoreResult<()> {
         "DELETE FROM oauth_codes WHERE used_at IS NULL AND expires_at < ?1",
         [now],
     )?;
+    // Unlike a used code, an expired refresh token (used or not) can no longer
+    // mint anything, and keeping every rotated token would grow the table on
+    // each refresh.
     conn.execute("DELETE FROM oauth_tokens WHERE expires_at < ?1", [now])?;
     Ok(())
 }
@@ -349,6 +352,7 @@ struct RefreshRow {
     resource: String,
     scope: String,
     revoked_at: Option<i64>,
+    sign_in_live: bool,
 }
 
 /// Rotate a refresh token: mark the presented one used and store a new pair.
@@ -368,10 +372,17 @@ pub(crate) fn refresh_tokens(
     let row = tx
         .query_row(
             "SELECT t.grant_id, t.used_at, t.expires_at, g.client_id, g.resource, g.scope, \
-                    g.revoked_at \
-             FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id \
+                    g.revoked_at, \
+                    ((g.method = 'password' AND u.disabled_at IS NULL) \
+                     OR (g.method = 'api_key' AND c.id IS NOT NULL AND c.user_id = g.user_id \
+                         AND c.revoked_at IS NULL \
+                         AND (c.expires_at IS NULL OR c.expires_at > ?2))) \
+             FROM oauth_tokens t \
+             JOIN oauth_grants g ON g.id = t.grant_id \
+             JOIN users u ON u.id = g.user_id \
+             LEFT JOIN api_credentials c ON c.id = g.api_credential_id \
              WHERE t.token_hash = ?1 AND t.kind = 'refresh'",
-            [refresh_hash.as_slice()],
+            params![refresh_hash.as_slice(), now],
             |r| {
                 Ok(RefreshRow {
                     grant_id: r.get(0)?,
@@ -381,6 +392,7 @@ pub(crate) fn refresh_tokens(
                     resource: r.get(4)?,
                     scope: r.get(5)?,
                     revoked_at: r.get(6)?,
+                    sign_in_live: r.get(7)?,
                 })
             },
         )
@@ -393,6 +405,7 @@ pub(crate) fn refresh_tokens(
         resource: g_resource,
         scope,
         revoked_at,
+        sign_in_live,
     }) = row
     else {
         return Ok(RefreshOutcome::Rejected);
@@ -402,7 +415,14 @@ pub(crate) fn refresh_tokens(
         tx.commit()?;
         return Ok(RefreshOutcome::Reused);
     }
-    if expires_at <= now || revoked_at.is_some() || g_client != client_id || g_resource != resource
+    // Same liveness rule as the access lookup, so a refresh cannot outlive the
+    // credential the grant came from. Rejected, not revoked: the grant row is
+    // left as it is.
+    if expires_at <= now
+        || revoked_at.is_some()
+        || !sign_in_live
+        || g_client != client_id
+        || g_resource != resource
     {
         return Ok(RefreshOutcome::Rejected);
     }
@@ -412,11 +432,60 @@ pub(crate) fn refresh_tokens(
     )?;
     prune_expired(&tx, now)?;
     insert_token_pair(&tx, &grant_id, tokens, now)?;
+    // Convert before commit so a bad id rolls the rotation back.
+    let grant_uuid = uuid_from_blob(&grant_id, 0)?;
     tx.commit()?;
     Ok(RefreshOutcome::Issued {
-        grant_id: uuid_from_blob(&grant_id, 0)?,
+        grant_id: grant_uuid,
         scope,
     })
+}
+
+/// End every password grant of `user_id` and drop its unused password codes.
+/// Called next to each `revoke_user_sessions`: a password connection behaves
+/// like a web session. The unused codes go too, so a code issued before the
+/// change cannot mint a live grant after it. Key grants and key codes are left
+/// alone (they follow their `aim_` key). Returns the grants revoked.
+///
+/// # Errors
+/// SQL failures.
+pub(crate) fn revoke_password_grants(
+    conn: &Connection,
+    user_id: UserId,
+    now: i64,
+) -> StoreResult<u64> {
+    let rows = conn.execute(
+        "UPDATE oauth_grants SET revoked_at = ?2 \
+         WHERE user_id = ?1 AND method = 'password' AND revoked_at IS NULL",
+        params![user_id.as_bytes(), now],
+    )?;
+    conn.execute(
+        "DELETE FROM oauth_codes WHERE user_id = ?1 AND method = 'password' AND used_at IS NULL",
+        [user_id.as_bytes()],
+    )?;
+    Ok(u64::try_from(rows).unwrap_or(u64::MAX))
+}
+
+/// End every grant signed in with `credential_id` and drop its unused codes
+/// (same reason as [`revoke_password_grants`]). Returns the grants revoked.
+///
+/// # Errors
+/// SQL failures.
+pub(crate) fn revoke_credential_grants(
+    conn: &Connection,
+    credential_id: ApiCredentialId,
+    now: i64,
+) -> StoreResult<u64> {
+    let rows = conn.execute(
+        "UPDATE oauth_grants SET revoked_at = ?2 \
+         WHERE api_credential_id = ?1 AND revoked_at IS NULL",
+        params![credential_id.as_bytes(), now],
+    )?;
+    conn.execute(
+        "DELETE FROM oauth_codes WHERE api_credential_id = ?1 AND used_at IS NULL",
+        [credential_id.as_bytes()],
+    )?;
+    Ok(u64::try_from(rows).unwrap_or(u64::MAX))
 }
 
 /// Best-effort `last_used_at` touch; false when the grant is gone or revoked.
@@ -455,7 +524,8 @@ pub(crate) fn find_access_user(
          WHERE t.token_hash = ?1 AND t.kind = 'access' AND t.expires_at > ?2 \
            AND g.revoked_at IS NULL AND g.resource = ?3 \
            AND ((g.method = 'password' AND u.disabled_at IS NULL) \
-             OR (g.method = 'api_key' AND c.revoked_at IS NULL \
+             OR (g.method = 'api_key' AND c.id IS NOT NULL AND c.user_id = g.user_id \
+                 AND c.revoked_at IS NULL \
                  AND (c.expires_at IS NULL OR c.expires_at > ?2)))",
         params![access_hash.as_slice(), now, resource],
         |row| {

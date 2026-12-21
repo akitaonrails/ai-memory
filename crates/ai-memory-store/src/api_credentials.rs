@@ -103,12 +103,15 @@ pub fn count_active_api_credentials_for_user(
 /// # Errors
 /// Duplicate hash / SQL / not found.
 pub fn rotate_api_credential(
-    conn: &Connection,
+    conn: &mut Connection,
     id: ApiCredentialId,
     new_token_hash: &[u8; TOKEN_HASH_LEN],
     preview: Option<&str>,
 ) -> StoreResult<bool> {
-    let rows = conn
+    // One transaction: the key swap and the end of the OAuth connections that
+    // signed in with the old key commit together.
+    let tx = conn.transaction()?;
+    let rows = tx
         .execute(
             "UPDATE api_credentials \
          SET token_hash = ?1, preview = ?2, revoked_at = NULL \
@@ -116,6 +119,8 @@ pub fn rotate_api_credential(
             params![new_token_hash.as_slice(), preview, id.as_bytes()],
         )
         .map_err(map_unique_violation)?;
+    crate::oauth::revoke_credential_grants(&tx, id, Timestamp::now().as_microsecond())?;
+    tx.commit()?;
     Ok(rows > 0)
 }
 
@@ -123,12 +128,15 @@ pub fn rotate_api_credential(
 ///
 /// # Errors
 /// SQL failures.
-pub fn revoke_api_credential(conn: &Connection, id: ApiCredentialId) -> StoreResult<bool> {
+pub fn revoke_api_credential(conn: &mut Connection, id: ApiCredentialId) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
-    let rows = conn.execute(
+    let tx = conn.transaction()?;
+    let rows = tx.execute(
         "UPDATE api_credentials SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
         params![now, id.as_bytes()],
     )?;
+    crate::oauth::revoke_credential_grants(&tx, id, now)?;
+    tx.commit()?;
     Ok(rows > 0)
 }
 
@@ -634,7 +642,7 @@ mod tests {
 
         let alice_cred = ApiCredentialId::from_slice(alice.as_bytes()).unwrap();
         let rotated = hash_token("aim_rotated-after-upgrade", &pepper);
-        assert!(rotate_api_credential(&conn, alice_cred, &rotated, Some("…rade")).unwrap());
+        assert!(rotate_api_credential(&mut conn, alice_cred, &rotated, Some("…rade")).unwrap());
         assert!(
             find_active_user_by_token_hash(&conn, &alice_hash, 0)
                 .unwrap()
@@ -646,7 +654,7 @@ mod tests {
                 .is_some()
         );
         let carol_cred = ApiCredentialId::from_slice(carol.as_bytes()).unwrap();
-        assert!(revoke_api_credential(&conn, carol_cred).unwrap());
+        assert!(revoke_api_credential(&mut conn, carol_cred).unwrap());
         assert!(
             find_active_user_by_token_hash(&conn, &carol_new, 0)
                 .unwrap()
@@ -795,7 +803,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.user.id, user_id);
-        revoke_api_credential(&conn, cred_id).unwrap();
+        revoke_api_credential(&mut conn, cred_id).unwrap();
         assert!(
             find_active_user_by_token_hash(&conn, &hash, 0)
                 .unwrap()
