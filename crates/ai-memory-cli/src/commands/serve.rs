@@ -53,7 +53,7 @@ use crate::cli::{ServeArgs, TransportKind};
 use crate::config::{
     AuthSettings, AutoImproveSettings, Config, MaintenanceSettings, RerankerBackend,
 };
-use ai_memory_mcp::auth::{AuthState, require_bearer};
+use ai_memory_mcp::auth::{AuthState, require_bearer, require_mcp_bearer};
 
 mod consolidation_cooldown;
 use consolidation_cooldown::{ConsolidationCooldown, route_fingerprint};
@@ -756,18 +756,43 @@ fn validate_trusted_proxy_auth(auth: &AuthSettings) -> Result<()> {
     Ok(())
 }
 
-fn mount_machine_routes(
+/// Mount the bearer-only machine routes.
+///
+/// `/mcp` gets its own guard, `require_mcp_bearer`, the only middleware that
+/// can accept an OAuth access token. Keeping it a separate layer on the `/mcp`
+/// service, rather than a path check inside one shared guard, means no nest or
+/// base path can widen where such a token works. Without OAuth configured the
+/// two guards behave the same.
+fn mount_machine_routes<S>(
+    mcp_service: S,
     machine: axum::Router,
     reader: ai_memory_store::ReaderPool,
     auth: Arc<AuthState>,
-) -> axum::Router {
-    machine
+) -> axum::Router
+where
+    S: tower::Service<Request<Body>, Error = std::convert::Infallible>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Response: IntoResponse,
+    S::Future: Send + 'static,
+{
+    let mcp = axum::Router::new()
+        .nest_service("/mcp", mcp_service)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            require_mcp_bearer,
+        ));
+    let rest = machine
         .merge(ai_memory_mcp::identity::router(
             reader,
             auth.actor_proxy_bearer().is_some(),
         ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(axum::middleware::from_fn_with_state(auth, require_bearer))
+        .layer(axum::middleware::from_fn_with_state(auth, require_bearer));
+    mcp.merge(rest)
 }
 
 /// Can a trusted proxy actually assert identities on this server?
@@ -1691,7 +1716,6 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     let server = consolidator_setup.server;
     let consolidator = consolidator_setup.consolidator;
     let llm_providers = consolidator_setup.llm_providers;
-    let llm_configured = llm_providers.is_configured();
     let profile_llm = llm_providers.get(LlmWorkload::Profile).cloned();
     // Share the tool router's last-activity clock with the B3 dream scheduler so
     // it can tell an idle box from a busy one and cancel a run on the operator's
@@ -1798,7 +1822,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         }
         TransportKind::Http => {
             seed_active_project_fallback(&store.reader, &active_project).await;
-            let bind = args.bind.unwrap_or_else(|| config.bind.clone());
+            let bind = args.bind.clone().unwrap_or_else(|| config.bind.clone());
             let watcher_cell = Arc::new(tokio::sync::Mutex::new(watcher));
             let profile_notify = Arc::new(tokio::sync::Notify::new());
             let profile_task = tokio::spawn(run_profile_worker(
@@ -1839,462 +1863,32 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 } else {
                     (None, None)
                 };
-            let server_clone = server.clone();
-            // `Host`-header allowlist for the HTTP DNS-rebinding guard.
-            // Sourced from Config (which already handles the
-            // `AI_MEMORY_ALLOWED_HOSTS=a,b,c` env-string vs.
-            // config.toml sequence forms via the string-or-vec
-            // deserializer). Logged so operators can verify the
-            // effective list against what they intended.
-            info!(
-                allowed_hosts = ?config.allowed_hosts,
-                "HTTP Host-header allowlist"
-            );
-            // Default to stateless Streamable HTTP: each POST is serviced
-            // independently and answered as plain `application/json`, so
-            // stateless clients (OpenCode `type: "remote"`, curl) work
-            // without an `mcp-remote` shim (issue #3). ai-memory's tools
-            // are pure request-response and project resolution rides the
-            // in-process `ActiveProject` pointer, not the transport
-            // session — so session mode buys us nothing. `--http-stateful`
-            // restores rmcp's session+SSE behaviour for legacy clients
-            // that want it. rmcp 3 renamed the switch to
-            // `legacy_session_mode` and scoped it: under the 2026-07-28
-            // revision (SEP-2567) sessions no longer exist, so requests
-            // negotiating that version are always served statelessly and
-            // the flag only governs `initialize`-era versions.
-            info!(
-                stateful = args.http_stateful,
-                "MCP Streamable HTTP transport mode"
-            );
-            let mcp_service = StreamableHttpService::new(
-                move || Ok(server_clone.clone()),
-                LocalSessionManager::default().into(),
-                StreamableHttpServerConfig::default()
-                    .with_cancellation_token(cancel.child_token())
-                    .with_allowed_hosts(config.allowed_hosts.clone())
-                    .with_legacy_session_mode(args.http_stateful)
-                    .with_json_response(!args.http_stateful),
-            );
-            // Shared per-cwd project cache: the hook router owns it; the admin
-            // router gets an awaited eviction hook so scope mutations can
-            // proactively drop stale entries before the next hook re-resolves.
-            let project_cache: ai_memory_hooks::ProjectCache =
-                std::sync::Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default()));
-            let scope_invalidator: ai_memory_mcp::ScopeInvalidator = {
-                let cache = project_cache.clone();
-                std::sync::Arc::new(
-                    move |target: ScopeInvalidation| -> std::pin::Pin<
-                        Box<dyn std::future::Future<Output = ()> + Send + 'static>,
-                    > {
-                        let cache = cache.clone();
-                        Box::pin(async move {
-                            cache.lock().await.retain(|_, v| match target {
-                                ScopeInvalidation::Project(proj) => v.1 != proj,
-                                ScopeInvalidation::Workspace(ws) => v.0 != ws,
-                            });
-                        })
-                    },
-                )
-            };
-            // One shared counter set: the hook path writes it, /admin/status
-            // reads it. Two instances would report zeros to the operator
-            // while the real counts accumulated somewhere unreachable.
-            let ingest_metrics = std::sync::Arc::new(ai_memory_core::IngestMetrics::default());
-            let hooks = hook_router(HookState {
-                ingest_metrics: ingest_metrics.clone(),
-                workspace_id: ws,
-                project_id: proj,
-                writer: store.writer.clone(),
-                reader: store.reader.clone(),
-                wiki: wiki.clone(),
+            let HttpApp {
+                router,
+                auth_enabled,
+            } = build_http_app(HttpSurface {
+                config,
+                args: &args,
+                store: &store,
+                wiki: &wiki,
+                server: &server,
+                cancel: &cancel,
+                ws,
+                proj,
+                sanitizer: &sanitizer,
+                active_project: &active_project,
                 consolidator: consolidator.clone(),
-                sanitizer: sanitizer.clone(),
-                project_cache: project_cache.clone(),
-                active_project: active_project.clone(),
-                ingest_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
-                    DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
-                )),
-                ingest_gates: ai_memory_hooks::IngestGates::default(),
-                session_agents: ai_memory_hooks::SessionAgents::default(),
-                project_briefs: ai_memory_hooks::ProjectBriefs::new(
-                    config.routing.brief_on_project_change,
-                ),
-                cwd_probes: ai_memory_hooks::CwdProbes::default()
-                    .with_home_dir(config.home_dir.clone()),
-                consolidate_on_session_end: config.consolidate_on_session_end,
+                llm_providers,
+                embedder: embedder.clone(),
+                provider_health: &provider_health,
                 session_consolidation_notify,
-                profile_notify: Some(profile_notify.clone()),
-                capture_assistant_enabled: config.capture_assistant,
-                assistant_excerpt_max_bytes: config.assistant_excerpt_max_bytes,
-                claim_handoff_on_session_start: config.handoff.claim_on_session_start,
-                deliver_handoff_on_session_start: config.handoff.deliver_on_session_start,
-                deliver_recovery_on_session_start: config.recovery.deliver_on_session_start,
-                create_handoff_on_session_end: config.handoff.create_on_session_end,
-                per_user_slots: config.slots.per_user,
-                subagent_sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
-                    ai_memory_hooks::SubagentSessionSet::default(),
-                )),
-                ingest_rate: std::sync::Arc::new(tokio::sync::Mutex::new(
-                    ai_memory_hooks::IngestRateLimiter::new(
-                        config.hook_rate_per_sec.max(0.0),
-                        if config.hook_rate_burst > 0.0 {
-                            config.hook_rate_burst
-                        } else {
-                            config.hook_rate_per_sec.max(1.0)
-                        },
-                    ),
-                )),
-                home_dir: config.home_dir.clone(),
-                trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                mid_session_routing: config.routing.mid_session,
-                profile: config.profile.clone(),
-                ingest_drop_list: (*config.ingest.drop_list).clone(),
-                record_tool_names: config.ingest.record_tool_names,
-                index_file_paths: config.ingest.index_file_paths,
-                // Benchmark-only escape (docs/benchmarks/README.md), read once
-                // here so the hooks crate keeps making no environment reads.
-                skip_wiki_checkpoints: benchmark_skip_wiki_checkpoints(),
-            });
-            let workstreams = workstream_router(WorkstreamState {
-                writer: store.writer.clone(),
-                reader: store.reader.clone(),
-                sanitizer: sanitizer.clone(),
-                wiki: wiki.clone(),
-                data_dir: config.data_dir.clone(),
-                home_dir: config.home_dir.clone(),
-                trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-            });
-            let admin = ai_memory_mcp::admin::admin_router_with_token_tool_retention(
-                AdminState {
-                    compact_jobs: Default::default(),
-                    ingest_metrics: ingest_metrics.clone(),
-                    // The tool server's own instance, so /admin/metrics reads
-                    // what memory_query records.
-                    mcp_metrics: server.mcp_metrics(),
-                    writer: store.writer.clone(),
-                    reader: store.reader.clone(),
-                    wiki: wiki.clone(),
-                    llm_providers,
-                    auto_improve_require_approval: config.auto_improve.require_approval,
-                    auto_improve_require_approval_prefixes: config
-                        .auto_improve
-                        .require_approval_prefixes
-                        .clone(),
-                    auto_improve_review_config: auto_improve_review_config_from_settings(
-                        &config.auto_improve,
-                        config.consolidation.output_language.clone(),
-                    ),
-                    embedder: embedder.clone(),
-                    provider_health: provider_health.clone(),
-                    decay_params,
-                    contradiction_band_min: config.contradiction_band_min,
-                    contradiction_band_max: config.contradiction_band_max,
-                    data_dir: config.data_dir.clone(),
-                    db_path: store.db_path().to_path_buf(),
-                    bind: bind.clone(),
-                    home_dir: config.home_dir.clone(),
-                    bootstrap_gate: ai_memory_mcp::BootstrapGate::new(
-                        config.bootstrap_max_concurrent,
-                    ),
-                    token_pepper: config
-                        .auth
-                        .token_pepper
-                        .as_ref()
-                        .filter(|p| !p.trim().is_empty())
-                        .map(|p| ai_memory_store::TokenPepper::new(p.clone())),
-                    active_project: active_project.clone(),
-                    scope_invalidator: Some(scope_invalidator),
-                    trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                },
-                config.decay.breadth_weight,
-                config.decay.observation_retention(),
-                config.decay.ledger_retention(),
-                config.decay.token_call_tool_retention_days,
-                config.decay.compact_cold_episodic,
-            );
-            // Multi-rung auth assembly:
-            //   - rung 0 (no bearer_token configured) → AuthState::new
-            //     stays as-is, middleware injects anonymous actor.
-            //   - rung 1 (bearer_token set, no token_pepper) → root_actor
-            //     stamps writes with [auth].root_* identity.
-            //   - token_pepper present → unknown bearers always route through
-            //     the users-table lookup, including before the first user is
-            //     created. Admin mode separately switches on a fresh
-            //     store-backed users-exist read.
-            store
-                .writer
-                .set_new_project_mode(if config.auth.new_projects_restricted {
-                    ai_memory_store::AccessMode::Restricted
-                } else {
-                    ai_memory_store::AccessMode::Open
-                })
-                .await?;
-            let mut auth_state = AuthState::new(config.auth.bearer_token.clone())
-                .with_secure_cookie(config.auth.secure_cookie);
-            let root_user = config
-                .auth
-                .root_username
-                .clone()
-                .filter(|value| !value.trim().is_empty());
-            let root_issuer = config
-                .auth
-                .root_issuer
-                .clone()
-                .filter(|value| !value.trim().is_empty());
-            let root_subject = config
-                .auth
-                .root_subject
-                .clone()
-                .filter(|value| !value.trim().is_empty());
-            if root_user.is_some() || root_issuer.is_some() {
-                auth_state = auth_state.with_root_actor(ai_memory_core::ActorContext {
-                    user: root_user,
-                    issuer: root_issuer,
-                    sub: root_subject,
-                    name: config.auth.root_name.clone(),
-                    email: config.auth.root_email.clone(),
-                    ..ai_memory_core::ActorContext::default()
-                });
-            }
-            if let Some(proxy_token) = config
-                .auth
-                .actor_proxy_bearer_token
-                .as_ref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                auth_state = auth_state.with_trusted_proxy_bearer(proxy_token.clone());
-            }
-            if let Some(pepper) = config
-                .auth
-                .token_pepper
-                .as_ref()
-                .filter(|p| !p.trim().is_empty())
-            {
-                auth_state = auth_state.with_multiuser(
-                    ai_memory_store::TokenPepper::new(pepper.clone()),
-                    store.reader.clone(),
-                    store.writer.clone(),
-                );
-            }
-            let recovery_token_hash = config
-                .auth
-                .recovery_token
-                .as_ref()
-                .map(ExposeSecret::expose_secret)
-                .filter(|s| !s.trim().is_empty())
-                .map(hash_session_secret);
-            let root_username = config
-                .auth
-                .root_username
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "root".to_string());
-            auth_state = auth_state.with_human_runtime(
-                HumanAuthRuntime {
-                    reader: store.reader.clone(),
-                    writer: store.writer.clone(),
-                    recovery_token_hash,
-                    root_username,
-                    root_name: config.auth.root_name.clone(),
-                    root_email: config.auth.root_email.clone(),
-                    reserved_passwords: reserved_human_passwords(&config.auth),
-                    trusted_proxy_cidrs: trusted_proxy_cidrs.clone(),
-                    limiter: Arc::new(LoginLimiter::default()),
-                },
+                profile_notify,
+                bind: &bind,
                 human_mode,
-            );
-            let auth_state = Arc::new(auth_state);
-            let auth_enabled = auth_state.enabled();
-            let machine = mount_machine_routes(
-                axum::Router::new()
-                    .nest_service("/mcp", mcp_service)
-                    .merge(hooks)
-                    .merge(workstreams)
-                    .merge(ai_memory_mcp::messages::router(
-                        ai_memory_mcp::messages::MessageState {
-                            reader: store.reader.clone(),
-                            writer: store.writer.clone(),
-                            wiki: wiki.clone(),
-                            trusted_proxy_identity: auth_state.actor_proxy_bearer().is_some(),
-                        },
-                    )),
-                store.reader.clone(),
-                auth_state.clone(),
-            );
-            let admin = admin
-                .merge(ai_memory_mcp::admin_profile::profile_admin_router(
-                    ai_memory_mcp::admin_profile::ProfileAdminState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        wiki: wiki.clone(),
-                        llm: profile_llm.clone(),
-                        profile: config.profile.clone(),
-                        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                    },
-                ))
-                .layer(DefaultBodyLimit::max(BOOTSTRAP_MAX_BODY_BYTES))
-                .layer(axum::middleware::from_fn_with_state(
-                    auth_state.clone(),
-                    require_dual_auth,
-                ));
-            let configured_base_path = args.base_path.as_deref().unwrap_or(&config.base_path);
-            let base_path = normalize_prefix(configured_base_path);
-            if base_path.is_empty() && !configured_base_path.trim_matches('/').trim().is_empty() {
-                tracing::warn!(
-                    raw = %configured_base_path,
-                    "configured base path is not a safe path prefix; serving at root instead",
-                );
-            }
-            // Symmetric warning for `--web-slug` / `AI_MEMORY_WEB_SLUG`. The
-            // original commit only warned on `base_path` downgrade, so an
-            // operator who set `AI_MEMORY_WEB_SLUG=/web space` would have
-            // their slug silently collapsed to the empty mount with no
-            // signal — same hazard as base-path.
-            let web_slug_normal = normalize_prefix(&args.web_slug);
-            if web_slug_normal.is_empty() && !args.web_slug.trim_matches('/').trim().is_empty() {
-                tracing::warn!(
-                    raw = %args.web_slug,
-                    "AI_MEMORY_WEB_SLUG is not a safe path prefix; serving the web UI at the base-path root instead",
-                );
-            }
-            let base_href = web_base_href(configured_base_path, &args.web_slug);
-            let web = split_web_routers_with_metrics(
-                args.enable_web,
-                store.reader.clone(),
-                wiki.clone(),
-                Some(ingest_metrics.clone()),
-                WebMountSpec {
-                    enable_api: args.enable_api,
-                    web_ui_dir: args.web_ui_dir.as_deref(),
-                    cors_origins: &cors_origins,
-                    web_slug: &args.web_slug,
-                    base_href: &base_href,
-                    base_path: &base_path,
-                    trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                    // The same embedder and rerank stage `memory_query`
-                    // holds (the stage shares its concurrency gate), so web
-                    // project search ranks like the MCP tool.
-                    recall: ai_memory_web::Recall {
-                        embedder: embedder.clone(),
-                        rerank: server.rerank_stage(),
-                    },
-                    runtime: Some(ai_memory_web::features::RuntimeFeatures {
-                        llm_configured,
-                        consolidate_on_session_end: config.consolidate_on_session_end,
-                        capture_assistant_default: config.capture_assistant,
-                        backfill_on_start: config.backfill_on_start,
-                        learning_scheduled: config.auto_improve.scheduler.enabled
-                            && config.auto_improve.scheduler.interval_secs > 0
-                            && config.auto_improve.scheduler.max_sessions_per_tick > 0,
-                        review_requires_approval: config.auto_improve.require_approval,
-                        review_approval_prefixes: config
-                            .auto_improve
-                            .require_approval_prefixes
-                            .clone(),
-                        maintenance_enabled: config.maintenance.enabled,
-                        retention_scheduled: config.maintenance.forget_sweep_interval_secs > 0,
-                        human_login: human_mode,
-                        observation_stream: config.retrieval.observation_stream,
-                    }),
-                    health: Some(Arc::new(ai_memory_web::health::HealthSources {
-                        ingest: ingest_metrics.clone(),
-                        providers: provider_health.clone(),
-                        probe: Arc::new(ServeHealthProbe {
-                            writer: store.writer.clone(),
-                            data_dir: config.data_dir.clone(),
-                        }),
-                    })),
-                },
-            )?;
-            // HTML navigational 401/403 → builtin login / change-password.
-            // Outer layer so it sees dual-auth responses; `/api/v1` stays JSON
-            // (`html_auth_redirect_mw` skips that prefix). Builtin wiki returns
-            // the cfg from split; custom SPA / web-off still builds one so the
-            // layer always has concrete login/change-password targets.
-            let html_auth = web.html_auth.unwrap_or_else(|| {
-                Arc::new(HtmlAuthRedirectConfig::from_mount(
-                    &base_path,
-                    &args.web_slug,
-                ))
-            });
-            let router = refuse_cross_origin_browser_requests(machine.merge(admin), auth_enabled)
-                .merge(healthz_router())
-                .merge(public_auth_router(auth_state.clone()))
-                .merge(session_auth_router(auth_state.clone()))
-                .merge(internal_auth_router(auth_state.clone()))
-                .merge(layer_protected_web(
-                    web.protected,
-                    auth_state.clone(),
-                    html_auth,
-                    web.api_cors,
-                ))
-                .merge(web.public.layer(axum::middleware::from_fn_with_state(
-                    auth_state.clone(),
-                    expire_legacy_cookie_mw,
-                )));
-            #[cfg(not(feature = "management-ui"))]
-            let management_ui_enabled = false;
-            #[cfg(feature = "management-ui")]
-            let management_ui_enabled = args.enable_management_ui;
-            let router = if args.enable_session_management || management_ui_enabled {
-                router.merge(ai_memory_mcp::session_management::router(
-                    ai_memory_mcp::session_management::SessionManagementState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        wiki: wiki.clone(),
-                    },
-                    auth_state.clone(),
-                ))
-            } else {
-                router
-            };
-            let router = if args.enable_self_service_keys || management_ui_enabled {
-                router.merge(ai_memory_mcp::self_service_keys::router(
-                    ai_memory_mcp::self_service_keys::SelfServiceKeysState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        pepper: config
-                            .auth
-                            .token_pepper
-                            .clone()
-                            .filter(|p| !p.trim().is_empty())
-                            .map(TokenPepper::new),
-                    },
-                    auth_state.clone(),
-                ))
-            } else {
-                router
-            };
-            #[cfg(feature = "management-ui")]
-            let router = if management_ui_enabled {
-                // Delegate forms to the same already-authenticated engine routers.
-                let backend = router.clone();
-                router.merge(ai_memory_web::management::router(&base_path, backend))
-            } else {
-                router
-            };
-            let router = apply_host_layer(router, config.allowed_hosts.clone());
-            // Host the entire surface under the configured base path. Empty
-            // base = root (unchanged). The auth/host layers are already
-            // attached to `router`, so they run for every nested route.
-            let router = if base_path.is_empty() {
-                router
-            } else {
-                axum::Router::new().nest(&base_path, router)
-            };
-            // Mount `/favicon.ico` at the absolute HOST root — outside the
-            // auth gate, outside `--base-path`, outside the `/web` nest.
-            // Browsers auto-fetch `<host>/favicon.ico` without auth headers
-            // regardless of where the app is mounted; routing it under
-            // `/web` (as PR #79 originally did) made it unreachable to the
-            // browser's automatic fetch. Negligible info leak — the icon
-            // is the same embedded PNG anyone hitting `/web` already sees.
-            let router = if args.enable_web {
-                router.merge(ai_memory_web::favicon_router())
-            } else {
-                router
-            };
+                trusted_proxy_cidrs: &trusted_proxy_cidrs,
+                cors_origins: &cors_origins,
+            })
+            .await?;
             let listener = tokio::net::TcpListener::bind(&bind)
                 .await
                 .with_context(|| format!("binding {bind}"))?;
@@ -2413,6 +2007,520 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What the HTTP transport is assembled from: everything `run` has opened and
+/// validated by the time it binds the listener.
+struct HttpSurface<'a> {
+    config: &'a Config,
+    args: &'a ServeArgs,
+    store: &'a Store,
+    wiki: &'a Wiki,
+    server: &'a AiMemoryServer,
+    cancel: &'a CancellationToken,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    sanitizer: &'a Sanitizer,
+    active_project: &'a ActiveProject,
+    consolidator: Option<Arc<Consolidator>>,
+    llm_providers: LlmProviders,
+    embedder: Option<Arc<dyn Embedder>>,
+    provider_health: &'a ProviderHealth,
+    session_consolidation_notify: Option<Arc<tokio::sync::Notify>>,
+    profile_notify: Arc<tokio::sync::Notify>,
+    bind: &'a str,
+    human_mode: bool,
+    trusted_proxy_cidrs: &'a [Cidr],
+    cors_origins: &'a [String],
+}
+
+/// The router `serve` hands to the listener.
+struct HttpApp {
+    router: axum::Router,
+    /// Whether any authority is configured ([`AuthState::enabled`]).
+    auth_enabled: bool,
+}
+
+/// Assemble every HTTP route, with its auth, host and base-path layers.
+///
+/// Split out of [`run`] so a test can drive the exact router `serve` listens
+/// with, rather than a hand-built copy of it.
+async fn build_http_app(surface: HttpSurface<'_>) -> Result<HttpApp> {
+    let HttpSurface {
+        config,
+        args,
+        store,
+        wiki,
+        server,
+        cancel,
+        ws,
+        proj,
+        sanitizer,
+        active_project,
+        consolidator,
+        llm_providers,
+        embedder,
+        provider_health,
+        session_consolidation_notify,
+        profile_notify,
+        bind,
+        human_mode,
+        trusted_proxy_cidrs,
+        cors_origins,
+    } = surface;
+    let decay_params = config.decay.decay_params();
+    let llm_configured = llm_providers.is_configured();
+    let profile_llm = llm_providers.get(LlmWorkload::Profile).cloned();
+    let server_clone = server.clone();
+    // `Host`-header allowlist for the HTTP DNS-rebinding guard.
+    // Sourced from Config (which already handles the
+    // `AI_MEMORY_ALLOWED_HOSTS=a,b,c` env-string vs.
+    // config.toml sequence forms via the string-or-vec
+    // deserializer). Logged so operators can verify the
+    // effective list against what they intended.
+    info!(
+        allowed_hosts = ?config.allowed_hosts,
+        "HTTP Host-header allowlist"
+    );
+    // Default to stateless Streamable HTTP: each POST is serviced
+    // independently and answered as plain `application/json`, so
+    // stateless clients (OpenCode `type: "remote"`, curl) work
+    // without an `mcp-remote` shim (issue #3). ai-memory's tools
+    // are pure request-response and project resolution rides the
+    // in-process `ActiveProject` pointer, not the transport
+    // session — so session mode buys us nothing. `--http-stateful`
+    // restores rmcp's session+SSE behaviour for legacy clients
+    // that want it. rmcp 3 renamed the switch to
+    // `legacy_session_mode` and scoped it: under the 2026-07-28
+    // revision (SEP-2567) sessions no longer exist, so requests
+    // negotiating that version are always served statelessly and
+    // the flag only governs `initialize`-era versions.
+    info!(
+        stateful = args.http_stateful,
+        "MCP Streamable HTTP transport mode"
+    );
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(server_clone.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default()
+            .with_cancellation_token(cancel.child_token())
+            .with_allowed_hosts(config.allowed_hosts.clone())
+            .with_legacy_session_mode(args.http_stateful)
+            .with_json_response(!args.http_stateful),
+    );
+    // Shared per-cwd project cache: the hook router owns it; the admin
+    // router gets an awaited eviction hook so scope mutations can
+    // proactively drop stale entries before the next hook re-resolves.
+    let project_cache: ai_memory_hooks::ProjectCache =
+        std::sync::Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default()));
+    let scope_invalidator: ai_memory_mcp::ScopeInvalidator = {
+        let cache = project_cache.clone();
+        std::sync::Arc::new(
+            move |target: ScopeInvalidation| -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = ()> + Send + 'static>,
+            > {
+                let cache = cache.clone();
+                Box::pin(async move {
+                    cache.lock().await.retain(|_, v| match target {
+                        ScopeInvalidation::Project(proj) => v.1 != proj,
+                        ScopeInvalidation::Workspace(ws) => v.0 != ws,
+                    });
+                })
+            },
+        )
+    };
+    // One shared counter set: the hook path writes it, /admin/status
+    // reads it. Two instances would report zeros to the operator
+    // while the real counts accumulated somewhere unreachable.
+    let ingest_metrics = std::sync::Arc::new(ai_memory_core::IngestMetrics::default());
+    let hooks = hook_router(HookState {
+        ingest_metrics: ingest_metrics.clone(),
+        workspace_id: ws,
+        project_id: proj,
+        writer: store.writer.clone(),
+        reader: store.reader.clone(),
+        wiki: wiki.clone(),
+        consolidator: consolidator.clone(),
+        sanitizer: sanitizer.clone(),
+        project_cache: project_cache.clone(),
+        active_project: active_project.clone(),
+        ingest_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+            DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+        )),
+        ingest_gates: ai_memory_hooks::IngestGates::default(),
+        session_agents: ai_memory_hooks::SessionAgents::default(),
+        project_briefs: ai_memory_hooks::ProjectBriefs::new(config.routing.brief_on_project_change),
+        cwd_probes: ai_memory_hooks::CwdProbes::default().with_home_dir(config.home_dir.clone()),
+        consolidate_on_session_end: config.consolidate_on_session_end,
+        session_consolidation_notify,
+        profile_notify: Some(profile_notify.clone()),
+        capture_assistant_enabled: config.capture_assistant,
+        assistant_excerpt_max_bytes: config.assistant_excerpt_max_bytes,
+        claim_handoff_on_session_start: config.handoff.claim_on_session_start,
+        deliver_handoff_on_session_start: config.handoff.deliver_on_session_start,
+        deliver_recovery_on_session_start: config.recovery.deliver_on_session_start,
+        create_handoff_on_session_end: config.handoff.create_on_session_end,
+        per_user_slots: config.slots.per_user,
+        subagent_sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
+            ai_memory_hooks::SubagentSessionSet::default(),
+        )),
+        ingest_rate: std::sync::Arc::new(tokio::sync::Mutex::new(
+            ai_memory_hooks::IngestRateLimiter::new(
+                config.hook_rate_per_sec.max(0.0),
+                if config.hook_rate_burst > 0.0 {
+                    config.hook_rate_burst
+                } else {
+                    config.hook_rate_per_sec.max(1.0)
+                },
+            ),
+        )),
+        home_dir: config.home_dir.clone(),
+        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+        mid_session_routing: config.routing.mid_session,
+        profile: config.profile.clone(),
+        ingest_drop_list: (*config.ingest.drop_list).clone(),
+        record_tool_names: config.ingest.record_tool_names,
+        index_file_paths: config.ingest.index_file_paths,
+        // Benchmark-only escape (docs/benchmarks/README.md), read once
+        // here so the hooks crate keeps making no environment reads.
+        skip_wiki_checkpoints: benchmark_skip_wiki_checkpoints(),
+    });
+    let workstreams = workstream_router(WorkstreamState {
+        writer: store.writer.clone(),
+        reader: store.reader.clone(),
+        sanitizer: sanitizer.clone(),
+        wiki: wiki.clone(),
+        data_dir: config.data_dir.clone(),
+        home_dir: config.home_dir.clone(),
+        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+    });
+    let admin = ai_memory_mcp::admin::admin_router_with_token_tool_retention(
+        AdminState {
+            compact_jobs: Default::default(),
+            ingest_metrics: ingest_metrics.clone(),
+            // The tool server's own instance, so /admin/metrics reads
+            // what memory_query records.
+            mcp_metrics: server.mcp_metrics(),
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki: wiki.clone(),
+            llm_providers,
+            auto_improve_require_approval: config.auto_improve.require_approval,
+            auto_improve_require_approval_prefixes: config
+                .auto_improve
+                .require_approval_prefixes
+                .clone(),
+            auto_improve_review_config: auto_improve_review_config_from_settings(
+                &config.auto_improve,
+                config.consolidation.output_language.clone(),
+            ),
+            embedder: embedder.clone(),
+            provider_health: provider_health.clone(),
+            decay_params,
+            contradiction_band_min: config.contradiction_band_min,
+            contradiction_band_max: config.contradiction_band_max,
+            data_dir: config.data_dir.clone(),
+            db_path: store.db_path().to_path_buf(),
+            bind: bind.to_owned(),
+            home_dir: config.home_dir.clone(),
+            bootstrap_gate: ai_memory_mcp::BootstrapGate::new(config.bootstrap_max_concurrent),
+            token_pepper: config
+                .auth
+                .token_pepper
+                .as_ref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| ai_memory_store::TokenPepper::new(p.clone())),
+            active_project: active_project.clone(),
+            scope_invalidator: Some(scope_invalidator),
+            trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+        },
+        config.decay.breadth_weight,
+        config.decay.observation_retention(),
+        config.decay.ledger_retention(),
+        config.decay.token_call_tool_retention_days,
+        config.decay.compact_cold_episodic,
+    );
+    // Multi-rung auth assembly:
+    //   - rung 0 (no bearer_token configured) → AuthState::new
+    //     stays as-is, middleware injects anonymous actor.
+    //   - rung 1 (bearer_token set, no token_pepper) → root_actor
+    //     stamps writes with [auth].root_* identity.
+    //   - token_pepper present → unknown bearers always route through
+    //     the users-table lookup, including before the first user is
+    //     created. Admin mode separately switches on a fresh
+    //     store-backed users-exist read.
+    store
+        .writer
+        .set_new_project_mode(if config.auth.new_projects_restricted {
+            ai_memory_store::AccessMode::Restricted
+        } else {
+            ai_memory_store::AccessMode::Open
+        })
+        .await?;
+    let mut auth_state = AuthState::new(config.auth.bearer_token.clone())
+        .with_secure_cookie(config.auth.secure_cookie);
+    let root_user = config
+        .auth
+        .root_username
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    let root_issuer = config
+        .auth
+        .root_issuer
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    let root_subject = config
+        .auth
+        .root_subject
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    if root_user.is_some() || root_issuer.is_some() {
+        auth_state = auth_state.with_root_actor(ai_memory_core::ActorContext {
+            user: root_user,
+            issuer: root_issuer,
+            sub: root_subject,
+            name: config.auth.root_name.clone(),
+            email: config.auth.root_email.clone(),
+            ..ai_memory_core::ActorContext::default()
+        });
+    }
+    if let Some(proxy_token) = config
+        .auth
+        .actor_proxy_bearer_token
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        auth_state = auth_state.with_trusted_proxy_bearer(proxy_token.clone());
+    }
+    if let Some(pepper) = config
+        .auth
+        .token_pepper
+        .as_ref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        auth_state = auth_state.with_multiuser(
+            ai_memory_store::TokenPepper::new(pepper.clone()),
+            store.reader.clone(),
+            store.writer.clone(),
+        );
+    }
+    let recovery_token_hash = config
+        .auth
+        .recovery_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret)
+        .filter(|s| !s.trim().is_empty())
+        .map(hash_session_secret);
+    let root_username = config
+        .auth
+        .root_username
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "root".to_string());
+    auth_state = auth_state.with_human_runtime(
+        HumanAuthRuntime {
+            reader: store.reader.clone(),
+            writer: store.writer.clone(),
+            recovery_token_hash,
+            root_username,
+            root_name: config.auth.root_name.clone(),
+            root_email: config.auth.root_email.clone(),
+            reserved_passwords: reserved_human_passwords(&config.auth),
+            trusted_proxy_cidrs: trusted_proxy_cidrs.to_vec(),
+            limiter: Arc::new(LoginLimiter::default()),
+        },
+        human_mode,
+    );
+    let auth_state = Arc::new(auth_state);
+    let auth_enabled = auth_state.enabled();
+    let machine =
+        mount_machine_routes(
+            mcp_service,
+            axum::Router::new().merge(hooks).merge(workstreams).merge(
+                ai_memory_mcp::messages::router(ai_memory_mcp::messages::MessageState {
+                    reader: store.reader.clone(),
+                    writer: store.writer.clone(),
+                    wiki: wiki.clone(),
+                    trusted_proxy_identity: auth_state.actor_proxy_bearer().is_some(),
+                }),
+            ),
+            store.reader.clone(),
+            auth_state.clone(),
+        );
+    let admin = admin
+        .merge(ai_memory_mcp::admin_profile::profile_admin_router(
+            ai_memory_mcp::admin_profile::ProfileAdminState {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                wiki: wiki.clone(),
+                llm: profile_llm.clone(),
+                profile: config.profile.clone(),
+                trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+            },
+        ))
+        .layer(DefaultBodyLimit::max(BOOTSTRAP_MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state.clone(),
+            require_dual_auth,
+        ));
+    let configured_base_path = args.base_path.as_deref().unwrap_or(&config.base_path);
+    let base_path = normalize_prefix(configured_base_path);
+    if base_path.is_empty() && !configured_base_path.trim_matches('/').trim().is_empty() {
+        tracing::warn!(
+            raw = %configured_base_path,
+            "configured base path is not a safe path prefix; serving at root instead",
+        );
+    }
+    // Symmetric warning for `--web-slug` / `AI_MEMORY_WEB_SLUG`. The
+    // original commit only warned on `base_path` downgrade, so an
+    // operator who set `AI_MEMORY_WEB_SLUG=/web space` would have
+    // their slug silently collapsed to the empty mount with no
+    // signal — same hazard as base-path.
+    let web_slug_normal = normalize_prefix(&args.web_slug);
+    if web_slug_normal.is_empty() && !args.web_slug.trim_matches('/').trim().is_empty() {
+        tracing::warn!(
+            raw = %args.web_slug,
+            "AI_MEMORY_WEB_SLUG is not a safe path prefix; serving the web UI at the base-path root instead",
+        );
+    }
+    let base_href = web_base_href(configured_base_path, &args.web_slug);
+    let web = split_web_routers_with_metrics(
+        args.enable_web,
+        store.reader.clone(),
+        wiki.clone(),
+        Some(ingest_metrics.clone()),
+        WebMountSpec {
+            enable_api: args.enable_api,
+            web_ui_dir: args.web_ui_dir.as_deref(),
+            cors_origins,
+            web_slug: &args.web_slug,
+            base_href: &base_href,
+            base_path: &base_path,
+            trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+            // The same embedder and rerank stage `memory_query`
+            // holds (the stage shares its concurrency gate), so web
+            // project search ranks like the MCP tool.
+            recall: ai_memory_web::Recall {
+                embedder: embedder.clone(),
+                rerank: server.rerank_stage(),
+            },
+            runtime: Some(ai_memory_web::features::RuntimeFeatures {
+                llm_configured,
+                consolidate_on_session_end: config.consolidate_on_session_end,
+                capture_assistant_default: config.capture_assistant,
+                backfill_on_start: config.backfill_on_start,
+                learning_scheduled: config.auto_improve.scheduler.enabled
+                    && config.auto_improve.scheduler.interval_secs > 0
+                    && config.auto_improve.scheduler.max_sessions_per_tick > 0,
+                review_requires_approval: config.auto_improve.require_approval,
+                review_approval_prefixes: config.auto_improve.require_approval_prefixes.clone(),
+                maintenance_enabled: config.maintenance.enabled,
+                retention_scheduled: config.maintenance.forget_sweep_interval_secs > 0,
+                human_login: human_mode,
+                observation_stream: config.retrieval.observation_stream,
+            }),
+            health: Some(Arc::new(ai_memory_web::health::HealthSources {
+                ingest: ingest_metrics.clone(),
+                providers: provider_health.clone(),
+                probe: Arc::new(ServeHealthProbe {
+                    writer: store.writer.clone(),
+                    data_dir: config.data_dir.clone(),
+                }),
+            })),
+        },
+    )?;
+    // HTML navigational 401/403 → builtin login / change-password.
+    // Outer layer so it sees dual-auth responses; `/api/v1` stays JSON
+    // (`html_auth_redirect_mw` skips that prefix). Builtin wiki returns
+    // the cfg from split; custom SPA / web-off still builds one so the
+    // layer always has concrete login/change-password targets.
+    let html_auth = web.html_auth.unwrap_or_else(|| {
+        Arc::new(HtmlAuthRedirectConfig::from_mount(
+            &base_path,
+            &args.web_slug,
+        ))
+    });
+    let router = refuse_cross_origin_browser_requests(machine.merge(admin), auth_enabled)
+        .merge(healthz_router())
+        .merge(public_auth_router(auth_state.clone()))
+        .merge(session_auth_router(auth_state.clone()))
+        .merge(internal_auth_router(auth_state.clone()))
+        .merge(layer_protected_web(
+            web.protected,
+            auth_state.clone(),
+            html_auth,
+            web.api_cors,
+        ))
+        .merge(web.public.layer(axum::middleware::from_fn_with_state(
+            auth_state.clone(),
+            expire_legacy_cookie_mw,
+        )));
+    #[cfg(not(feature = "management-ui"))]
+    let management_ui_enabled = false;
+    #[cfg(feature = "management-ui")]
+    let management_ui_enabled = args.enable_management_ui;
+    let router = if args.enable_session_management || management_ui_enabled {
+        router.merge(ai_memory_mcp::session_management::router(
+            ai_memory_mcp::session_management::SessionManagementState {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                wiki: wiki.clone(),
+            },
+            auth_state.clone(),
+        ))
+    } else {
+        router
+    };
+    let router = if args.enable_self_service_keys || management_ui_enabled {
+        router.merge(ai_memory_mcp::self_service_keys::router(
+            ai_memory_mcp::self_service_keys::SelfServiceKeysState {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                pepper: config
+                    .auth
+                    .token_pepper
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(TokenPepper::new),
+            },
+            auth_state.clone(),
+        ))
+    } else {
+        router
+    };
+    #[cfg(feature = "management-ui")]
+    let router = if management_ui_enabled {
+        // Delegate forms to the same already-authenticated engine routers.
+        let backend = router.clone();
+        router.merge(ai_memory_web::management::router(&base_path, backend))
+    } else {
+        router
+    };
+    let router = apply_host_layer(router, config.allowed_hosts.clone());
+    // Host the entire surface under the configured base path. Empty
+    // base = root (unchanged). The auth/host layers are already
+    // attached to `router`, so they run for every nested route.
+    let router = if base_path.is_empty() {
+        router
+    } else {
+        axum::Router::new().nest(&base_path, router)
+    };
+    // Mount `/favicon.ico` at the absolute HOST root — outside the
+    // auth gate, outside `--base-path`, outside the `/web` nest.
+    // Browsers auto-fetch `<host>/favicon.ico` without auth headers
+    // regardless of where the app is mounted; routing it under
+    // `/web` (as PR #79 originally did) made it unreachable to the
+    // browser's automatic fetch. Negligible info leak — the icon
+    // is the same embedded PNG anyone hitting `/web` already sees.
+    let router = if args.enable_web {
+        router.merge(ai_memory_web::favicon_router())
+    } else {
+        router
+    };
+    Ok(HttpApp {
+        router,
+        auth_enabled,
+    })
 }
 
 /// Cooperative join budget for cancelled background maintenance tasks before
@@ -9781,9 +9889,14 @@ mod tests {
                 store.writer.clone(),
             ),
         );
-        let app = mount_machine_routes(axum::Router::new(), store.reader.clone(), auth)
-            .merge(web.protected)
-            .merge(web.public);
+        let app = mount_machine_routes(
+            axum::Router::new(),
+            axum::Router::new(),
+            store.reader.clone(),
+            auth,
+        )
+        .merge(web.protected)
+        .merge(web.public);
         for (token, status) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some("invalid-test-token"), StatusCode::UNAUTHORIZED),
