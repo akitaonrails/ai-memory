@@ -296,23 +296,74 @@ pub(super) fn rekey_scope(
 ) -> Result<()> {
     let server = endpoint.identity();
     update_registry(config, |registry| {
-        let Some(source_index) = registry.links.iter().position(|link| {
-            link.server == server
-                && link.workspace == from_workspace
-                && link.project == from_project
-        }) else {
-            return Ok(false);
-        };
-        let mut source = registry.links.remove(source_index);
-        let destination_exists = registry.links.iter().any(|link| {
-            link.server == server && link.workspace == to_workspace && link.project == to_project
-        });
-        if !destination_exists {
-            source.workspace = to_workspace.to_owned();
-            source.project = to_project.to_owned();
-            registry.links.push(source);
+        Ok(rekey_link(
+            registry,
+            &server,
+            from_workspace,
+            from_project,
+            to_workspace,
+            to_project,
+        ))
+    })
+}
+
+fn rekey_link(
+    registry: &mut ProjectRegistry,
+    server: &str,
+    from_workspace: &str,
+    from_project: &str,
+    to_workspace: &str,
+    to_project: &str,
+) -> bool {
+    let Some(source_index) = registry.links.iter().position(|link| {
+        link.server == server && link.workspace == from_workspace && link.project == from_project
+    }) else {
+        return false;
+    };
+    let mut source = registry.links.remove(source_index);
+    let destination_exists = registry.links.iter().any(|link| {
+        link.server == server && link.workspace == to_workspace && link.project == to_project
+    });
+    if !destination_exists {
+        source.workspace = to_workspace.to_owned();
+        source.project = to_project.to_owned();
+        registry.links.push(source);
+    }
+    true
+}
+
+/// Rename the link and its bindings in one registry write. The checkout
+/// still derives its original name, so keep `requested_project` intact:
+/// `continue` uses that name to validate the link under its new name.
+pub(super) fn rename_project(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    workspace: &str,
+    from: &str,
+    to: &str,
+    project_id: Option<&str>,
+) -> Result<()> {
+    let server = endpoint.identity();
+    let id = project_id
+        .map(str::parse::<ai_memory_core::ProjectId>)
+        .transpose()?;
+    update_registry(config, |registry| {
+        let mut changed = rekey_link(registry, &server, workspace, from, workspace, to);
+        for binding in &mut registry.bindings {
+            let matches = match id {
+                Some(id) => binding.scope.project_id == id,
+                None => binding.scope.project == from,
+            };
+            if matches
+                && binding.server == server
+                && binding.workspace == workspace
+                && binding.scope.workspace == workspace
+            {
+                binding.scope.project = to.to_owned();
+                changed = true;
+            }
         }
-        Ok(true)
+        Ok(changed)
     })
 }
 

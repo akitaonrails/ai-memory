@@ -23,6 +23,9 @@ version in [`docs/changelog/`](docs/changelog/):
   private profile yet, the merge moved its projects out and deleted and
   tombstoned it, although hook capture and profiles find it by that name.
   Merging another workspace into `default` still works. (#3074)
+- Fixed `ai-memory continue` skipping an unchanged checkout after
+  `rename-project`. The local link and the saved project ID binding now
+  agree on the new name even when the directory still has the old name.
 - Read page titles from every CommonMark `#` heading: with 1-3 leading spaces,
   a tab after the `#`, or closing `#`s (`# Title ###`), which used to end up in
   the title. An empty heading such as `# ###` is skipped. `/web`, the duplicate
