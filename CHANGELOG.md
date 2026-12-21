@@ -516,7 +516,7 @@ version in [`docs/changelog/`](docs/changelog/):
   sending. Ordinary sends keep their existing response. (#2857)
 - Restored the original page text in Hermes recall. Snippets now keep
   comparisons, quotes and literal markup instead of feeding HTML entities
-  such as `&amp;` to the model.
+  such as `&amp;` to the model. (#3084)
 - Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
   the newest top-level local Antigravity conversation in the current checkout
   so conversations opened through a symlinked path still resume after directory
