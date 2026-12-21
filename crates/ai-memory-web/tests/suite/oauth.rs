@@ -335,7 +335,26 @@ async fn an_engine_failure_on_the_decision_renders_502() {
         let response = page(&engine).oneshot(same_origin_post(FORM)).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{status}");
         assert!(response.headers().get(header::LOCATION).is_none());
+        let html = text(response).await;
+        assert!(
+            html.contains(&catalog("en", "web-oauth-temporarily-unavailable")),
+            "{status}"
+        );
+        assert!(!html.contains(&catalog("en", "web-oauth-invalid-request")));
     }
+    // `check` fails the same way and says the same thing.
+    let mut engine = Engine::new();
+    engine.check = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error": "server_error"}),
+    );
+    let response = page(&engine).oneshot(get_request("en")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        text(response)
+            .await
+            .contains(&catalog("en", "web-oauth-temporarily-unavailable"))
+    );
     // Control: a 400 without a redirect is still the bad-request page.
     let mut engine = Engine::new();
     engine.decision = (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));

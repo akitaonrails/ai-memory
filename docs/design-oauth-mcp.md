@@ -504,7 +504,7 @@ member's keys, as `docs/users.md` already says for keys.
 There is no user deletion command or route today. The foreign keys still
 cascade (`ON DELETE CASCADE` on `user_id` and `api_credential_id`), so a row
 removed by hand never leaves an orphan grant. That only keeps the tables
-consistent, since nothing in the product deletes users or keys.
+consistent, since nothing in the product deletes users.
 
 The password-side hooks belong next to every existing
 `web_sessions::revoke_user_sessions` call in `ai-memory-store/src/users.rs`, and
@@ -598,7 +598,8 @@ output is then redacted before storage like the other ai-memory keys.
   has `amc_`, `amo_` or `amr_` plus 40 or more base64url characters redacted; a
   new or changed human password cannot start with one of those prefixes (a
   stored one still signs in); and a configured `[auth].recovery_token` that
-  starts with one stops the server at startup, with a message naming the key.
+  starts with one makes every command that loads the config refuse it, with a
+  message naming the key (`validate_auth_settings` runs from `Config::load`).
   A real recovery token is random text, so this is unlikely to happen.
 - A half-migrated state does not exist: there is no data to split.
 - Consumers of a changed default: none, because no default changes. With the
@@ -615,7 +616,9 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
 - Client trust: a `client_id` outside `oauth.client_origins` is refused with no
   outbound request (the test server counts hits); a document whose `client_id`
   differs from its URL is refused; a document listing an `https` redirect off
-  its own origin is refused (controls: the claude.ai and Claude Code shapes); a
+  its own origin is refused (controls: the Claude Code shape through a fetch; the `https` same-origin
+  shape of claude.ai is proven by the unit test of the rule, since the test
+  server has no TLS); a
   redirect URI not in the document is refused without redirecting; a loopback
   URI with another port is accepted only when the document lists that loopback
   host and path.

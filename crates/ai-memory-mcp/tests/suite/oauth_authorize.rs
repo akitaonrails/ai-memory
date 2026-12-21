@@ -39,9 +39,10 @@ const LOOPBACK_REDIRECT: &str = "http://localhost/callback";
 const CHECK: &str = "/oauth/v1/authorize/check";
 const DECISION: &str = "/oauth/v1/authorize/decision";
 
-/// Serves the client metadata document on a loopback port, shaped like
-/// claude.ai's: the redirect URIs sit on the document's own origin, plus a
-/// loopback one like Claude Code's.
+/// Serves the client metadata document on a loopback port: redirect URIs on
+/// the document's own origin (plain `http`, since the test server has no TLS,
+/// so they pass as loopback; the `https` same-origin rule is proven by the
+/// unit tests in `oauth::config`), plus a loopback one like Claude Code's.
 async fn serve_document() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -222,15 +223,24 @@ async fn post_as(
     content_type: &str,
     body: String,
 ) -> (StatusCode, Value) {
+    post_from(app, path, content_type, body, "203.0.113.9:4444").await
+}
+
+async fn post_from(
+    app: &Router,
+    path: &str,
+    content_type: &str,
+    body: String,
+    peer: &str,
+) -> (StatusCode, Value) {
     let mut req = Request::builder()
         .method("POST")
         .uri(path)
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(body))
         .unwrap();
-    req.extensions_mut().insert(ConnectInfo(
-        "203.0.113.9:4444".parse::<SocketAddr>().unwrap(),
-    ));
+    req.extensions_mut()
+        .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
@@ -568,33 +578,41 @@ async fn password_failures_look_alike_and_count_toward_the_limiter() {
     assert_eq!(status, StatusCode::OK);
 }
 
-/// The shortest of `runs` decisions for `body`, after one warm-up.
-async fn fastest(app: &Router, body: &Value, runs: usize) -> Duration {
-    let _ = post(app, DECISION, body).await;
-    let mut best = Duration::MAX;
-    for _ in 0..runs {
-        let start = Instant::now();
-        let (status, _) = post(app, DECISION, body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        best = best.min(start.elapsed());
-    }
-    best
+/// One failed decision from its own peer, timed. Each run uses a fresh
+/// peer, so no run spends the limiter's budget of another.
+async fn timed_refusal(app: &Router, body: &Value, peer: u32) -> Duration {
+    let peer = format!("198.51.100.{}:4444", peer);
+    let start = Instant::now();
+    let (status, _) = post_from(app, DECISION, "application/json", body.to_string(), &peer).await;
+    let elapsed = start.elapsed();
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    elapsed
 }
 
 /// An unknown user pays a dummy KDF run, so "no such user" costs what a
 /// wrong password costs and the page cannot be used to enumerate accounts by
 /// timing. Without the dummy run an unknown user answers in microseconds
-/// against an Argon2 verification of tens of milliseconds; the bound below
-/// (a quarter, on the fastest of three runs each) leaves wide room for noise.
+/// against an Argon2 verification of tens of milliseconds. The two kinds of
+/// run alternate, so a burst of load from other tests in the same process
+/// hits both alike, and each run comes from its own peer, so the limiter's
+/// budget is never the thing under test. The bound (a quarter, on the
+/// fastest of four runs each, after one warm-up each) leaves wide room.
 #[tokio::test]
 async fn an_unknown_user_costs_a_kdf_run_like_a_wrong_password() {
     let f = fixture().await;
     let app = f.engine();
-    let wrong = fastest(&app, &password_decision(&f, "alice", "wrong-password"), 3).await;
-    let unknown = fastest(&app, &password_decision(&f, "nobody", PASSWORD), 3).await;
+    let wrong = password_decision(&f, "alice", "wrong-password");
+    let unknown = password_decision(&f, "nobody", PASSWORD);
+    let _ = timed_refusal(&app, &wrong, 1).await;
+    let _ = timed_refusal(&app, &unknown, 2).await;
+    let (mut best_wrong, mut best_unknown) = (Duration::MAX, Duration::MAX);
+    for round in 0..4 {
+        best_wrong = best_wrong.min(timed_refusal(&app, &wrong, 10 + 2 * round).await);
+        best_unknown = best_unknown.min(timed_refusal(&app, &unknown, 11 + 2 * round).await);
+    }
     assert!(
-        unknown * 4 >= wrong,
-        "unknown user {unknown:?} vs wrong password {wrong:?}: no KDF ran"
+        best_unknown * 4 >= best_wrong,
+        "unknown user {best_unknown:?} vs wrong password {best_wrong:?}: no KDF ran"
     );
 }
 

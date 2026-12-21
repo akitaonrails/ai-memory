@@ -213,8 +213,8 @@ prefixes are reserved everywhere ai-memory recognizes its own secrets: captured
 text has `amc_`, `amo_` and `amr_` followed by 40 or more base64url characters
 redacted like the other ai-memory keys; a new or changed human password cannot
 start with one of those prefixes (an existing one still signs in); and a
-configured `[auth].recovery_token` that starts with one stops the server at
-startup, naming the key.
+configured `[auth].recovery_token` that starts with one makes every command
+that loads the config refuse it, naming the key.
 
 With the flag on, everything that worked before keeps working: the root bearer,
 `aim_` keys, the trusted-proxy rung, hooks, the CLI, the spool drain and

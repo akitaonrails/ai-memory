@@ -812,4 +812,5 @@ web-oauth-invalid-credentials = The credentials were not accepted. Check them an
 web-oauth-too-many-attempts = Too many attempts. Wait a few minutes and try again.
 web-oauth-change-password-first = Your password must be changed before you can authorize an application. Sign in to the web console to change it.
 web-oauth-invalid-request = This authorization request is not valid. Go back to the application and start again.
+web-oauth-temporarily-unavailable = This service is temporarily unavailable. Wait a moment and try again.
 web-oauth-cross-origin-refused = This request did not come from this page and was refused.

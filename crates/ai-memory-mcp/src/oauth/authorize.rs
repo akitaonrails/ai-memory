@@ -23,8 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ClientMetadata, OAuthState, SCOPE, host_of, is_loopback_host, redirect_uri_matches,
-    resource_is_ours, scope_is_supported,
+    ClientMetadata, OAuthState, SCOPE, SignInMethods, host_of, is_loopback_host,
+    redirect_uri_matches, resource_is_ours, scope_is_supported,
 };
 use crate::human_auth::{declares_json_body, dummy_login_failure, peer_ip};
 
@@ -199,18 +199,38 @@ async fn check(State(state): State<OAuthState>, req: Request<Body>) -> Response 
     ) else {
         return server_error();
     };
-    let methods = state.sign_in();
+    reply(
+        StatusCode::OK,
+        check_view(
+            &client_host,
+            &redirect_host,
+            state.sign_in(),
+            &cancel,
+            client.client_name.as_deref(),
+        ),
+    )
+}
+
+/// What the consent page shows for a valid request: who asks, where it
+/// returns (and whether that is a loopback address), and how to sign in.
+fn check_view(
+    client_host: &str,
+    redirect_host: &str,
+    methods: SignInMethods,
+    cancel: &str,
+    client_name: Option<&str>,
+) -> Value {
     let mut body = json!({
         "client_host": client_host,
         "redirect_host": redirect_host,
-        "loopback": is_loopback_host(&redirect_host),
+        "loopback": is_loopback_host(redirect_host),
         "methods": { "password": methods.password, "api_key": methods.api_key },
         "cancel": cancel,
     });
-    if let Some(name) = client.client_name {
+    if let Some(name) = client_name {
         body["client_name"] = json!(name);
     }
-    reply(StatusCode::OK, body)
+    body
 }
 
 /// Who signed in and what proves it, for the code insert to re-check.
@@ -408,7 +428,21 @@ mod tests {
     use ai_memory_store::Store;
 
     use super::*;
-    use crate::oauth::{Issuer, OAuthSettings, SignInMethods};
+    use crate::oauth::{Issuer, OAuthSettings};
+
+    /// The page warns about a loopback return only when there is one: a
+    /// hosted client's `https` return is not flagged.
+    #[test]
+    fn the_check_view_flags_only_loopback_returns() {
+        let methods = SignInMethods {
+            password: true,
+            api_key: false,
+        };
+        let view = |host: &str| check_view("claude.ai", host, methods, "https://x/cb?e=1", None);
+        assert_eq!(view("claude.ai")["loopback"], false);
+        assert_eq!(view("127.0.0.1")["loopback"], true);
+        assert_eq!(view("localhost")["loopback"], true);
+    }
 
     /// The store refuses a code whose proof went stale between the engine's
     /// check and the insert (here: the password changed), and the engine

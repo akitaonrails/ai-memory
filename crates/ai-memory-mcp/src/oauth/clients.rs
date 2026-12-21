@@ -354,7 +354,7 @@ mod tests {
         });
         let registry = ClientRegistry::with_clock(
             vec![ClientOrigin::parse(&origin).unwrap()],
-            Duration::from_millis(200),
+            Duration::from_secs(1),
             Arc::new(Instant::now),
         );
         let id = format!("{origin}/c.json");

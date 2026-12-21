@@ -210,7 +210,12 @@ async fn check(
         } else {
             StatusCode::BAD_REQUEST
         };
-        return Err(error_page(page, i18n, "web-oauth-invalid-request", status));
+        let id = if status == StatusCode::BAD_GATEWAY {
+            "web-oauth-temporarily-unavailable"
+        } else {
+            "web-oauth-invalid-request"
+        };
+        return Err(error_page(page, i18n, id, status));
     }
     let data = &reply.data;
     Ok(Checked {
@@ -306,7 +311,7 @@ async fn decide(
             return error_page(
                 &page,
                 &i18n,
-                "web-oauth-invalid-request",
+                "web-oauth-temporarily-unavailable",
                 StatusCode::BAD_GATEWAY,
             );
         }
