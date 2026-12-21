@@ -43,6 +43,16 @@ pub async fn resolve_oidc(_client: &reqwest::Client, auth_path: &Path) -> Option
     Some(token.access.expose_secret().to_string())
 }
 
+/// The stored OIDC access token while it is still valid, never refreshed.
+///
+/// For a caller that may be unable to write `auth.json` (a sandboxed hook,
+/// #2952): a refresh rotates the refresh token at the provider, and a rotated
+/// token that cannot be saved logs the user out.
+pub fn stored_oidc_unrefreshed(auth_path: &Path) -> Option<String> {
+    let token = OidcToken::load(auth_path).ok().flatten()?;
+    (!token.is_expired()).then(|| token.access.expose_secret().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use ai_memory_llm::OidcExtras;

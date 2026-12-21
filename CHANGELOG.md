@@ -610,7 +610,8 @@ version in [`docs/changelog/`](docs/changelog/):
   a sandbox that confines their writes to the workspace, so every DSH event was
   skipped. The hook makes one bounded attempt with the event's own credential;
   an event that attempt cannot deliver is still skipped with the existing
-  warning. (#2952)
+  warning. It uses a stored OIDC access token only while that token is valid
+  and never refreshes one, because the new token could not be saved. (#2952)
 - Made a bare Markdown link on a nested page point at the same page whatever
   order the pages were written in. The link was resolved once, when its page
   was written, so a root or sibling page created or deleted later left it on

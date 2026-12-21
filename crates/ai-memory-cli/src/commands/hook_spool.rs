@@ -564,23 +564,38 @@ impl SpoolEntry {
 /// Deliver one event straight to its endpoint, for a hook whose spool cannot
 /// be written: a harness sandbox that confines a hook's writes to the
 /// workspace denies the data directory, and the event would otherwise be lost
-/// on the spot (#2952). One bounded attempt with the entry's own credential;
-/// nothing is retried, because the spool is where a retry would wait. Returns
-/// whether the server acknowledged the event.
+/// on the spot (#2952). One attempt with the entry's own credential, bounded
+/// as a whole by `timeout`; nothing is retried, because the spool is where a
+/// retry would wait. Returns whether the server acknowledged the event.
+///
+/// An OIDC entry uses the stored access token only while it is valid and is
+/// not sent otherwise. It is never refreshed here: the data directory that
+/// refused the spool would refuse the rotated token too.
 pub async fn deliver_unspooled(entry: &SpoolEntry, data_dir: &Path, timeout: Duration) -> bool {
+    let bearer = match entry.auth_mode {
+        AuthMode::Static => entry.token.clone(),
+        AuthMode::Anonymous => None,
+        AuthMode::Oidc => {
+            match crate::auth_bearer::stored_oidc_unrefreshed(&data_dir.join("auth.json")) {
+                Some(access) => Some(access),
+                None => return false,
+            }
+        }
+    };
     let connect_timeout = timeout.min(CONNECT_TIMEOUT);
     let client = build_client_with_connect_timeout(connect_timeout);
-    let bearer = entry_bearer(entry, &client, data_dir, &mut None).await;
-    post_hook_with_connect_timeout(
+    let post = post_hook_with_connect_timeout(
         &client,
         &entry.url,
         &entry.body,
         bearer.as_deref(),
         timeout,
         connect_timeout,
+    );
+    matches!(
+        tokio::time::timeout(timeout, post).await,
+        Ok(PostOutcome::Delivered)
     )
-    .await
-        == PostOutcome::Delivered
 }
 
 /// Outcome of a drain pass.

@@ -6163,6 +6163,80 @@ mod tests {
         }
     }
 
+    /// Direct delivery with an OIDC login never refreshes: the data directory
+    /// that refused the spool also refuses the rotated token, and the provider
+    /// has already retired the stored one (#2952). An expired token sends
+    /// nothing; one still valid, even inside the refresh margin, is used as
+    /// stored. The provider here accepts connections and never answers, so a
+    /// refresh would also hold the hook.
+    #[tokio::test]
+    async fn direct_delivery_never_refreshes_an_oidc_token() {
+        let now_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap();
+        for (expires_at_ms, delivered) in [(1_000, false), (now_ms + 30_000, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::write(hook_spool::spool_dir(&data_dir), b"").unwrap();
+            let idp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let idp_url = format!("http://{}", idp.local_addr().unwrap());
+            let auth_path = data_dir.join("auth.json");
+            OidcToken {
+                access: "stored-access".to_string().into(),
+                refresh: "stored-refresh".to_string().into(),
+                expires_at_ms,
+                extra: ai_memory_llm::OidcExtras {
+                    issuer: idp_url.clone(),
+                    client_id: "cli".into(),
+                    token_endpoint: format!("{idp_url}/token"),
+                },
+            }
+            .save(&auth_path)
+            .unwrap();
+            let before = std::fs::read(&auth_path).unwrap();
+            let (base, mut requests) = serve_requests("202 Accepted", "").await;
+            let mut args = devin_hook_args("post-tool-use");
+            args.agent = "dsh".into();
+            args.server_url = base;
+            let payload = serde_json::json!({
+                "session_id": "dsh-1",
+                "cwd": tmp.path(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": "ok",
+            })
+            .to_string();
+            let mut stdout = Vec::new();
+            let hook = run_with_payload(
+                Some(data_dir.clone()),
+                args,
+                payload,
+                &mut stdout,
+                |_, _| Ok(()),
+            );
+            tokio::time::timeout(Duration::from_secs(5), hook)
+                .await
+                .expect("the hook must not wait on the identity provider")
+                .unwrap();
+            let request = first_request(&mut requests).await;
+            assert_eq!(request.is_some(), delivered, "{request:?}");
+            if let Some(request) = request {
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer stored-access"),
+                    "{request}"
+                );
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), idp.accept())
+                    .await
+                    .is_err(),
+                "the hook contacted the identity provider"
+            );
+            assert_eq!(std::fs::read(&auth_path).unwrap(), before);
+        }
+    }
+
     #[tokio::test]
     async fn post_tool_threshold_spawns_long_budget_background_drainer() {
         let tmp = tempfile::tempdir().unwrap();
