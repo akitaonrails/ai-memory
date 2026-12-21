@@ -67,11 +67,25 @@ fn split(raw: &str) -> Result<Parts, OAuthConfigError> {
     if authority.as_str().contains('@') {
         return Err(OAuthConfigError::UserInfo(raw.to_owned()));
     }
-    let host = uri.host().ok_or_else(err)?.to_ascii_lowercase();
+    let raw_host = uri.host().ok_or_else(err)?;
+    // `http::Uri` does not check that the authority is exactly `host[:port]`
+    // (junk after `]`, empty host, non-numeric or overflowing port all pass),
+    // so the shape is verified here: the whole authority must be the host,
+    // optionally followed by `:` and ASCII digits that fit in a u16.
+    if raw_host.is_empty() {
+        return Err(err());
+    }
+    let rest = authority.as_str().strip_prefix(raw_host).ok_or_else(err)?;
+    let port = match rest.strip_prefix(':') {
+        None if rest.is_empty() => None,
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(digits.parse::<u16>().map_err(|_| err())?)
+        }
+        _ => return Err(err()),
+    };
+    let host = raw_host.to_ascii_lowercase();
     // The default port is dropped so `https://x:443` and `https://x` match.
-    let port = authority
-        .port_u16()
-        .filter(|p| !matches!((scheme, p), ("https", 443) | ("http", 80)));
+    let port = port.filter(|p| !matches!((scheme, p), ("https", 443) | ("http", 80)));
     Ok(Parts {
         scheme: scheme.to_owned(),
         host,
@@ -228,9 +242,9 @@ pub struct OAuthSettings {
 
 /// Whether a requested redirect URI satisfies a registered one.
 ///
-/// Exact match, except that a registered loopback `http` URI without a port
-/// accepts any port (RFC 8252 section 7.3), since native clients bind an
-/// ephemeral port. The host must stay the same: `localhost` and `127.0.0.1`
+/// Exact match, except that a registered loopback `http` URI accepts any port
+/// (RFC 8252 section 7.3), whether or not the registered one names a port,
+/// since native clients bind an ephemeral port. The host must stay the same: `localhost` and `127.0.0.1`
 /// are not interchangeable.
 #[must_use]
 pub fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
@@ -242,7 +256,6 @@ pub fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
     };
     reg.scheme == "http"
         && is_loopback_host(&reg.host)
-        && reg.port.is_none()
         && req.scheme == "http"
         && req.host == reg.host
         && req.path_and_query == reg.path_and_query
@@ -374,5 +387,64 @@ mod tests {
         );
         assert_eq!(origin_of("/x"), None);
         assert!(is_loopback_host("[::1]") && !is_loopback_host("::1x"));
+    }
+
+    #[test]
+    fn redirect_uri_loopback_with_registered_port_accepts_any_port() {
+        assert!(redirect_uri_matches(
+            "http://localhost:8080/cb",
+            "http://localhost:9999/cb"
+        ));
+        assert!(redirect_uri_matches(
+            "http://[::1]/cb",
+            "http://[::1]:4321/cb"
+        ));
+        assert!(redirect_uri_matches(
+            "http://[::1]:80/cb",
+            "http://[::1]:4321/cb"
+        ));
+        // Guards still bound the exception.
+        assert!(!redirect_uri_matches(
+            "http://localhost:8080/cb",
+            "http://localhost:9999/other"
+        ));
+        assert!(!redirect_uri_matches(
+            "http://localhost:8080/cb",
+            "https://localhost:9999/cb"
+        ));
+        assert!(!redirect_uri_matches(
+            "http://localhost:8080/cb",
+            "http://127.0.0.1:9999/cb"
+        ));
+    }
+
+    #[test]
+    fn malformed_authorities_are_refused() {
+        // Control: well-formed values still work.
+        assert_eq!(
+            origin_of("http://[::1]:8080/x").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert!(Issuer::parse("http://[::1]:8080").is_ok());
+        assert!(ClientOrigin::parse("https://claude.ai:8443").is_ok());
+        assert!(redirect_uri_matches(
+            "http://[::1]/cb",
+            "http://[::1]:5555/cb"
+        ));
+        // Junk after `]`.
+        assert!(!redirect_uri_matches(
+            "http://[::1]/cb",
+            "http://[::1]evil.example:5555/cb"
+        ));
+        assert_eq!(origin_of("http://[::1]evil.example/x"), None);
+        assert!(Issuer::parse("http://[::1]junk:8080").is_err());
+        // Empty host.
+        assert!(Issuer::parse("https://:8443").is_err());
+        assert!(ClientOrigin::parse("https://:443").is_err());
+        // Non-numeric, overflowing, signed or empty ports.
+        assert_eq!(origin_of("https://claude.ai:99999/x"), None);
+        assert!(ClientOrigin::parse("https://claude.ai:abc").is_err());
+        assert!(ClientOrigin::parse("https://claude.ai:+443").is_err());
+        assert!(ClientOrigin::parse("https://claude.ai:").is_err());
     }
 }
