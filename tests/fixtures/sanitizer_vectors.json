@@ -152,6 +152,7 @@
     "see AQ.A headings and 12:30:45 timestamps",
     "Access-Control-Allow-Credentials: include",
     "Idempotency-Key: 00000000-0000-0000-0000-000000000000",
-    "{\"max_tokens\": 4096, \"nextToken\": \"page-2\"}"
+    "{\"max_tokens\": 4096, \"nextToken\": \"page-2\"}",
+    "let amo_total = amr_offset + amc_count;"
   ]
 }

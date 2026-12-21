@@ -166,8 +166,9 @@ fn uuid_from_blob(bytes: &[u8], idx: usize) -> rusqlite::Result<Uuid> {
     })
 }
 
-/// Drop codes and tokens past their expiry. Called from the same transaction
-/// that inserts new ones, so the tables stay bounded without a scheduler.
+/// Drop expired unused codes and expired tokens. Called from the same
+/// transaction that inserts new ones. There is no scheduler, and the tables
+/// are not bounded: used codes and grant rows are kept.
 fn prune_expired(conn: &Connection, now: i64) -> StoreResult<()> {
     // A used code stays (one row per grant) so a late replay still finds it and
     // revokes its grant; only codes nobody redeemed are dropped.

@@ -384,3 +384,143 @@ async fn bearers_keep_working_with_oauth_on() {
         }
     }
 }
+
+/// The real MCP service behind `require_mcp_bearer`: per-project access has to
+/// follow the OAuth user, exactly as it does for that user's `aim_` key.
+#[tokio::test]
+async fn project_access_follows_the_users_grants_through_an_access_token() {
+    use ai_memory_core::{NewPage, PagePath, Tier};
+    use ai_memory_mcp::AiMemoryServer;
+    use ai_memory_store::{AccessMode, GrantLevel};
+    use ai_memory_wiki::Wiki;
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+    use serde_json::{Value, json};
+
+    let f = fixture().await;
+    let ws = f
+        .store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let baked = f
+        .store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let secret = f
+        .store
+        .writer
+        .get_or_create_project(ws, "secret", None)
+        .await
+        .unwrap();
+    f.store
+        .writer
+        .set_access_mode(secret, AccessMode::Restricted)
+        .await
+        .unwrap();
+    f.store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: ws,
+            project_id: secret,
+            path: PagePath::new("notes/private.md").unwrap(),
+            title: "Private".into(),
+            body: "restricted project evidence".into(),
+            tier: Tier::Semantic,
+            frontmatter_json: json!({}),
+            pinned: false,
+            links: vec![],
+            author_id: None,
+            expires_at: None,
+            entities: vec![],
+            evidence: vec![],
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    let wiki = Wiki::new(f._tmp.path(), f.store.writer.clone())
+        .unwrap()
+        .with_store_reader(f.store.reader.clone());
+    wiki.backfill_scope_manifests().await.unwrap();
+    wiki.commit_all("fixture baseline").unwrap();
+    let server = AiMemoryServer::new(f.store.reader.clone(), f.store.writer.clone(), ws, baked)
+        .with_wiki(wiki);
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+    let auth = Arc::new(with_oauth(&f, base_auth(&f), RESOURCE));
+    let router = Router::new()
+        .nest_service("/mcp", service)
+        .layer(from_fn_with_state(auth, require_mcp_bearer));
+
+    let read = |bearer: String| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_read_page",
+                            "arguments": {
+                                "workspace": "default",
+                                "project": "secret",
+                                "path": "notes/private.md"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4_000_000)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            value.to_string()
+        }
+    };
+
+    // No grant: the restricted project is refused to alice's token.
+    let refused = read(f.alice_token.clone()).await;
+    assert!(
+        !refused.contains("restricted project evidence"),
+        "an ungranted user read a restricted project: {refused}"
+    );
+    // Control: the same token reads it once alice holds a grant.
+    let alice = f
+        .store
+        .reader
+        .find_user_by_username("alice".into())
+        .await
+        .unwrap()
+        .unwrap();
+    f.store
+        .writer
+        .grant_memory(alice.id, secret, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let admitted = read(f.alice_token.clone()).await;
+    assert!(
+        admitted.contains("restricted project evidence"),
+        "a granted user was refused: {admitted}"
+    );
+}

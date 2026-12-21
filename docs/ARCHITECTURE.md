@@ -1078,7 +1078,7 @@ The bridge connects upstream before it serves stdio, so a refused credential
 
 ## HTTP authentication classes
 
-The process separates four active credential classes from one transitional
+The process separates five active credential classes from one transitional
 browser compatibility path:
 
 | Class | Wire | Authorizes |

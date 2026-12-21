@@ -55,11 +55,13 @@ listed in [config-properties.md](config-properties.md#authoauth).
 - no authority is configured (no root bearer and no human password login), so
   `/mcp` would never answer the 401 that starts a sign-in;
 - neither sign-in method is available (see below);
-- `oauth.issuer` is missing, is not an absolute URL, has a query or fragment, or
-  uses `http` on a host that is not loopback;
-- the path of `oauth.issuer` differs from the server's base path (a base path
-  segment that starts with `:` or `*`, or contains braces, is never served, so
-  an issuer naming it fails this check too);
+- `oauth.issuer` is missing, is not an absolute URL, has a query, fragment or
+  userinfo, or uses `http` on a host that is not loopback;
+- the path of `oauth.issuer` differs from the server's base path. The server
+  serves a base path only when every segment uses unreserved URL characters
+  (letters, digits, `-`, `.`, `_`, `~`) and none is `.` or `..`. Otherwise it
+  serves at the root, so an issuer path with a `:`, `*` or brace in any segment
+  fails this check;
 - `allowed_hosts` is set and does not admit the issuer host;
 - `oauth.client_origins` is empty, or an entry has a path, query, fragment or
   userinfo, or uses `http` on a host that is not loopback.
@@ -128,9 +130,10 @@ loses a refresh response, has to reconnect. Codes, access tokens and refresh
 tokens are stored only as SHA-256 hashes.
 
 The server fetches a client's metadata document only for a `client_id` under an
-origin in `oauth.client_origins`, on the page and again on the sign-in POST. The
-fetch has a 5 second timeout, follows no
-redirects and reads at most 64 KiB.
+origin in `oauth.client_origins`. A valid document is cached per `client_id` for
+10 minutes (at most 64 entries), so the sign-in POST normally reuses what the
+page fetched. The fetch has a 5 second timeout, follows no redirects and reads
+at most 64 KiB.
 
 Expired unused codes and expired tokens are deleted when the server issues new
 ones. A used code stays, so a late replay still revokes the grant it produced,
@@ -168,10 +171,14 @@ revoke their keys, as [users.md](users.md) already says for keys.
 
 - The server must be reachable from Anthropic's cloud for hosted clients, over
   HTTPS. TLS stays at your reverse proxy ([https-via-proxy.md](https-via-proxy.md)).
-- Forward the `/.well-known/oauth-protected-resource` and
-  `/.well-known/oauth-authorization-server` paths too. They live at the host
-  root, outside any base path, because the standards place the well-known
-  segment before the issuer path.
+- Forward the two well-known paths too. They live at the host root, outside the
+  base path, because the standards place the well-known segment before the
+  issuer path. Without a base path they are
+  `/.well-known/oauth-protected-resource/mcp` (also served as
+  `/.well-known/oauth-protected-resource`) and
+  `/.well-known/oauth-authorization-server`. Under a base path they are
+  `/.well-known/oauth-protected-resource<base>/mcp` and
+  `/.well-known/oauth-authorization-server<base>`.
 - The login limiter counts failed attempts per IP address, 10 in 60 seconds.
   Behind a proxy or tunnel such as cloudflared or nginx, every request arrives
   with the proxy's address unless `[auth] trusted_proxy_cidrs` covers it. Set
@@ -185,9 +192,10 @@ Nothing changes for an existing install. The migration only adds empty tables,
 and with the flag off no route, header or lookup changes. With the flag on,
 everything that worked before keeps working: the root bearer, `aim_` keys, the
 trusted-proxy rung, hooks, the CLI, the spool drain and `mcp-bridge`. The only
-visible difference is that the 401 on `/mcp` gains the `resource_metadata` and
-`scope` parameters a client needs to find the sign-in. Other machine routes keep
-their current challenge.
+visible difference is the 401 on `/mcp`: it gains the `resource_metadata` and
+`scope` parameters a client needs to find the sign-in, and a bearer that was
+presented and refused also gets `error="invalid_token"`. Other machine routes
+keep their current challenge.
 
 ## What it does not do
 

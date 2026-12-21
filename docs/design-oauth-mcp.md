@@ -170,13 +170,15 @@ untrusted. So `oauth.issuer` is explicit. The protected resource is
 `serve --enable-oauth` refuses to start when any of these holds:
 
 - the transport is not HTTP (as `--enable-self-service-keys` does);
-- `oauth.issuer` is missing, is not an absolute URL, has a query or fragment,
-  or is `http` on a non-loopback host;
+- `oauth.issuer` is missing, is not an absolute URL, has a query, fragment or
+  userinfo, or is `http` on a non-loopback host;
 - the path of `oauth.issuer` differs from the configured base path (it would
   advertise endpoints the server does not serve). The base path is compared
-  after normalization, and normalization drops a segment that starts with `:`
-  or `*` or contains braces, since axum cannot route it. An issuer naming such
-  a segment therefore fails this check, before any router is built;
+  after normalization (`normalize_prefix`). If any segment holds a character
+  outside the RFC 3986 unreserved set, or is `.` or `..`, the whole base path
+  becomes empty and the server serves at the root. An issuer path with a `:`,
+  `*` or brace in any segment, which axum cannot route, therefore fails this
+  check, before any router is built;
 - `allowed_hosts` is non-empty and does not admit the `oauth.issuer` host;
 - `oauth.client_origins` is empty, or an entry has a path, query, fragment or
   userinfo, or is `http` on a non-loopback host. The list is required and has
@@ -420,7 +422,8 @@ rule is structural. `require_bearer` (every other machine route),
 `authenticate_bearer` and `require_dual_auth` never accept an OAuth token,
 whatever the request path, and they answer 401 to one. A check on the request
 path would be fragile, because the path a middleware sees depends on how
-routers are nested and on the base path. The lookup succeeds only when, in one query:
+routers are nested and on the base path. The lookup succeeds only when, in one
+query:
 
 - the access token exists and has not expired;
 - its grant is not revoked, and its resource equals the configured resource
@@ -511,7 +514,7 @@ output is then redacted before storage like the other ai-memory keys.
 - `ai-memory-core`: the three prefix constants (`OAUTH_CODE_PREFIX`,
   `OAUTH_ACCESS_TOKEN_PREFIX`, `OAUTH_REFRESH_TOKEN_PREFIX` in `user.rs`), the
   sanitizer rule in `sanitize.rs`, and the Fluent strings (`web.ftl`,
-  `cli.ftl`, `cli-help.ftl`, `diagnostics.ftl`) in all three shipped
+  `cli-help.ftl`, `diagnostics.ftl`) in all three shipped
   languages. Nothing here does I/O.
 - `ai-memory-store`: `oauth.rs` holds the lifetimes, PKCE verification and the
   insert, exchange, refresh, lookup and revoke functions;
@@ -524,8 +527,9 @@ output is then redacted before storage like the other ai-memory keys.
   for the document fetcher, validation and cache, `metadata.rs` for the
   `.well-known` documents, `token.rs` for the token endpoint, `authorize.rs`
   for the engine routes that check an authorization request and decide it).
-  Credential checks reuse the human-auth limiter and password verification
-  from `human_auth.rs`. The `amo_` rung, `require_mcp_bearer` and the 401
+  Credential checks reuse the login limiter, `dummy_login_failure` and
+  `peer_ip` from `human_auth.rs`, and `ai_memory_store::password::verify_password`
+  for the password. The `amo_` rung, `require_mcp_bearer` and the 401
   challenge are in `auth.rs`.
 - `ai-memory-web`: `oauth.rs` is the authorization page, built the way the
   management console is (`docs/management-ui.md`): askama templates in
@@ -576,8 +580,9 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
   changing `oauth.issuer` voids it.
 - Capability: a root user who signs in with a password gets a User-level token,
   a route behind `require_dual_auth` refuses it and project access follows
-  grants; the root bearer and
-  the proxy bearer pasted in the key form are refused.
+  grants (a restricted project is refused to the token until its user has a
+  grant); the root bearer and the proxy bearer pasted in the key form are
+  refused.
 - Cascade: revoking or rotating the key ends key grants and not password
   grants; a password change, a reset and a disable end password grants and not
   key grants; a key grant keeps working while its user is disabled, exactly
@@ -594,8 +599,8 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
 - Bearers unchanged: root and `aim_` bearers and the proxy rung still
   authenticate `/mcp` with the feature on.
 - Startup validation: one case per refusal listed under Configuration.
-- Sanitizer: the three new prefixes are redacted. The client scrubber carries
-  the same rule.
+- Sanitizer and client scrubber: the three new prefixes are redacted, and
+  `amo_`-style identifiers shorter than the key length stay intact.
 - Localization: the page renders in every shipped language, and the catalog
   completeness checks pass.
 - Assembled server: one end-to-end test runs the whole flow through the router

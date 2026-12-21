@@ -4119,6 +4119,8 @@ mod tests {
             "Continuation-Token: 0123456789abcdef0123456789abcdef0123456789",
             "let aim_target_position = aim_offset + 1;",
             "ams_ and aim_ are the key prefixes",
+            "let amo_total = amr_offset + amc_count;",
+            "amc_ amo_ amr_ are the OAuth prefixes",
         ] {
             assert_eq!(s.scrub(raw), raw, "must be left alone: {raw}");
         }

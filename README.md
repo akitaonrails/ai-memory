@@ -833,6 +833,7 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/use-cases.md`](docs/use-cases.md) | Scenario walkthroughs. |
 | [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the opt-in external paths, and how deletion/retention work. |
 | [`docs/sso.md`](docs/sso.md) | Enterprise identity: the OIDC device-auth flow, its scope, and how to front the server with an OIDC-aware gateway. |
+| [`docs/oauth.md`](docs/oauth.md) | OAuth sign-in for the remote `/mcp` endpoint: enabling it, Claude Team/Enterprise and Claude Code setup, the two sign-in methods, revocation and proxy requirements. |
 | [`docs/airgapped-install.md`](docs/airgapped-install.md) | Offline/air-gapped install: self-contained build, checksum-verified release binaries, and offline local embedding models. |
 | [`docs/upgrading-to-3.0.md`](docs/upgrading-to-3.0.md) | Upgrading a 2.x install to 3.0: what changed, the removed token commands and their replacements, upgrade steps, and rollback. |
 | [`docs/MIGRATION-2.0.md`](docs/MIGRATION-2.0.md) | Upgrading an existing store to 2.0: the backup-gated automatic migration and how to restore. |

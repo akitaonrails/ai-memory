@@ -1021,7 +1021,7 @@ A bridge conecta-se ao upstream antes de servir o stdio, portanto uma credencial
 
 ## Classes de autenticação HTTP
 
-O processo separa quatro classes de credenciais ativas de um caminho transitório
+O processo separa cinco classes de credenciais ativas de um caminho transitório
 de compatibilidade com navegadores:
 
 | Classe | Transmissão | Autoriza |
