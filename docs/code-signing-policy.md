@@ -2,8 +2,8 @@
 
 **Status: ai-memory releases are not code signed yet.** The project intends to
 sign its Windows releases through SignPath Foundation, which gives open source
-projects a certificate at no cost. The Foundation has not accepted the project
-and no certificate has been granted. Until a release's notes say it is signed,
+projects a certificate at no cost. The project applied on 2026-12-20 and is
+waiting for a decision, so no certificate has been granted. Until a release's notes say it is signed,
 treat every `ai-memory.exe` as unsigned and
 [check its checksum](#checking-a-download-today). Progress is tracked in
 [#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
