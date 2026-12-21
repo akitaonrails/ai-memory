@@ -127,6 +127,11 @@ before. A message addressed to a session that is later deleted stays queued
 and unclaimable until its sender cancels it; it never falls back to shared
 mail.
 
+`/messages/send` returns the address it stored as `to_session`, and the CLI
+checks it. An older server ignores the field and queues mail any session can
+pop, so the CLI then exits with an error naming the queued message and the
+`message cancel` command that retracts it.
+
 ### Addressing an environment
 
 `to_agent` names a harness and `to_session` names one live session. Neither
