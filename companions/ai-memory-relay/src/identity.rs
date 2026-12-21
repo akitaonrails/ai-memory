@@ -2,7 +2,8 @@
 //!
 //! Validate input before enqueueing so malformed events cannot block a batch.
 //! New body values are sanitized before hashing and persistence. Native identities
-//! are validated first; stored retry bytes are never rewritten.
+//! are validated first; stored retry bytes are never rewritten. A flush scrubs
+//! the copy it sends when the current rules redact more than those bytes did.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -62,9 +63,13 @@ pub struct ValidEvent {
     pub event: String,
     pub session_id: String,
     pub cwd: String,
-    /// Canonical JSON after ingress sanitation. Retries use these exact bytes.
+    /// Canonical JSON after ingress sanitation, stored as is.
     pub body_json: String,
     pub body_sha256: String,
+    /// Digest release 3.7.5 recorded for this same input, when its privacy
+    /// rules left a different body. Only compared with a stored digest, so an
+    /// event that release queued is recognized as a duplicate.
+    pub body_sha256_v3_7_5: Option<String>,
     pub ingest_key: String,
 }
 
@@ -147,6 +152,32 @@ pub fn ingest_key(
     key
 }
 
+/// Refuse a body whose native identity fields hold a credential. Sanitizing
+/// one would rename the session or path it identifies.
+pub(crate) fn check_body_identities(body: &serde_json::Value) -> anyhow::Result<()> {
+    let identities: Vec<_> = [
+        "session_id",
+        "cwd",
+        "producer",
+        "actor",
+        "event_id",
+        "agent",
+        "event",
+        "ingest_key",
+    ]
+    .iter()
+    .filter_map(|key| body.get(key))
+    .collect();
+    ai_memory_client::reject_sensitive(&serde_json::json!(identities))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Validate one input item against every bound above.
 ///
 /// Errors name the array index and the producer's own `event_id`. They never
@@ -163,21 +194,8 @@ pub fn validate(
         "producer": producer, "actor": actor,
     }))
     .map_err(|_| at("sensitive envelope rejected"))?;
-    let identities: Vec<_> = [
-        "session_id",
-        "cwd",
-        "producer",
-        "actor",
-        "event_id",
-        "agent",
-        "event",
-        "ingest_key",
-    ]
-    .iter()
-    .filter_map(|key| input.body.get(key))
-    .collect();
-    ai_memory_client::reject_sensitive(&serde_json::json!(identities))
-        .map_err(|_| at("unsafe body identity rejected"))?;
+    check_body_identities(&input.body).map_err(|_| at("unsafe body identity rejected"))?;
+    let earlier = ai_memory_client::sanitize_as_v3_7_5(&input.body);
     ai_memory_client::sanitize_external_value(&mut input.body)
         .map_err(|_| at("unsafe hook body rejected"))?;
     ai_memory_client::check_body(&input.body).map_err(|_| at("unsafe hook body rejected"))?;
@@ -225,8 +243,11 @@ pub fn validate(
             body_json.len()
         )));
     }
-    let digest = Sha256::digest(body_json.as_bytes());
-    let body_sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let body_sha256 = sha256_hex(body_json.as_bytes());
+    let body_sha256_v3_7_5 = earlier
+        .and_then(|body| serde_json::to_vec(&body).ok())
+        .map(|bytes| sha256_hex(&bytes))
+        .filter(|digest| *digest != body_sha256);
     let ingest_key = ingest_key(
         producer,
         actor,
@@ -243,6 +264,7 @@ pub fn validate(
         cwd,
         body_json,
         body_sha256,
+        body_sha256_v3_7_5,
         ingest_key,
     })
 }

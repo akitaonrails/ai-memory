@@ -2661,12 +2661,14 @@ fn new_native_bodies_are_sanitized_before_hash_enqueue_and_exact_retry() {
 }
 
 #[test]
-fn unsafe_legacy_pending_is_dropped_locally_and_never_blocks_its_session() {
+fn invalid_legacy_pending_is_dropped_locally_and_never_blocks_its_session() {
     let root = fixture("unsafe-legacy-pending");
     let server = stub(vec![Reply::AcceptAll, Reply::AcceptAll]);
     let dir = bind(&root, &server.url());
     let mut legacy = valid("native-event", "codex", "session-start", "native-session");
-    legacy.body_json = "{ \"prompt\": \"Bearer abcdefghijklmnop\", \"cwd\": \"/native/path\", \"session_id\": \"native-session\" }".into();
+    // Scrubbing the credential would leave a body the server must not get: it
+    // names its own destination.
+    legacy.body_json = "{ \"prompt\": \"Bearer abcdefghijklmnop\", \"workspace\": \"forged\", \"cwd\": \"/native/path\", \"session_id\": \"native-session\" }".into();
     let mut queue = Queue::open(&dir).unwrap();
     queue
         .enqueue(&[legacy.clone()], ai_memory_relay::now_ms())
@@ -2685,7 +2687,7 @@ fn unsafe_legacy_pending_is_dropped_locally_and_never_blocks_its_session() {
         report
             .summary
             .iter()
-            .any(|line| line.starts_with("1 event(s) queued before local sanitation")),
+            .any(|line| line.starts_with("1 event(s) queued by an older release have an unsafe")),
         "{report:?}"
     );
     assert!(!report.pending);
@@ -2912,4 +2914,193 @@ fn unsafe_legacy_native_identity_is_dropped_and_its_session_continues() {
             .all(|head| !head.contains("abcdefghijklmnop")),
         "the unsafe native identity must never reach a request line"
     );
+}
+
+/// Rows exactly as the 3.7.5 relay binary recorded them for the prompts in
+/// [`queued_by_3_7_5`], under this suite's binding: `(event_id, ingest_key,
+/// body_sha256)`. Literals on purpose, so they cannot follow this code.
+const ROWS_3_7_5: [(&str, &str, &str); 6] = [
+    (
+        "old-0",
+        "3ef267633ad67621ff7db836d54d06a84ce541c61e7c1c145e9ae56c13cf7fa2",
+        "daaad1462ffc5a7d7c626dbbc35f98a79aad297a93b4295f7cffb743bec965c9",
+    ),
+    (
+        "old-1",
+        "5318e3c8c541eb3ece94329365c896bcaf9cf1ee6b44cb32b2c42862586ac576",
+        "6fb7de44689f282090c257dff21411059ec94b366da9ec133ebc2d3a40e705ef",
+    ),
+    (
+        "old-2",
+        "8acbaec6f7e105df1bc6c6945e3e1488021681176d89b41e53e67db37ab945d6",
+        "3409e131b3652f73c504e0daef30fc244aed6eb70b290a04a548db05c10c4176",
+    ),
+    (
+        "old-3",
+        "3743c04732dccf8ed77db4662247f63196d0b72263314fb73a746679bd50db21",
+        "2b30b6adb9df1daa123aacad5ca675c064c97cf727dd40f3262ea162377db0b7",
+    ),
+    (
+        "old-4",
+        "2b6f0ce785f101267535a326e2e854f17296a95c7954818d84cc23e3735c0e9e",
+        "5ce2b209838fbce13ec94bfb01b002c2f4a6a28eb845e7a993e1aaa302c66f0f",
+    ),
+    (
+        "old-5",
+        "8f4192902952a4cf78d22f1f54cfddd281a81d8d8261d3277bda5dd88e4dc503",
+        "347dcd42457a1c76ac7558ce5cd12b67759101b6849822f5f8261359279f38ba",
+    ),
+];
+
+/// `(what the producer wrote, what 3.7.5 stored)`. That release's rules left
+/// the first, second and last prompt in clear.
+fn prompts_3_7_5() -> [(String, String); 6] {
+    let url = ["postgres", "://app:pw12345@db/app"].concat();
+    [
+        ("DB_PASSWORD=hunter2hunter2", "DB_PASSWORD=hunter2hunter2"),
+        (&url, &url),
+        ("password=hunter2hunter2 ok", "password=[REDACTED] ok"),
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        ("which test fails?", "which test fails?"),
+        (
+            r#"cfg {"db_password":"hunter2hunter2"}"#,
+            r#"cfg {"db_password":"hunter2hunter2"}"#,
+        ),
+    ]
+    .map(|(raw, stored)| (raw.to_owned(), stored.to_owned()))
+}
+
+/// The producer's input file behind those rows.
+fn input_3_7_5() -> serde_json::Value {
+    prompts_3_7_5()
+        .iter()
+        .enumerate()
+        .map(|(n, (raw, _))| {
+            serde_json::json!({
+                "event_id": format!("old-{n}"),
+                "agent": "codex",
+                "event": "user-prompt-submit",
+                "body": {"cwd": "/w", "prompt": raw, "session_id": format!("old-session-{n}")},
+            })
+        })
+        .collect()
+}
+
+/// A queue holding what 3.7.5 left pending, written past this code's scrub.
+fn queued_by_3_7_5(root: &Path, server: &str) -> PathBuf {
+    let dir = bind(root, server);
+    let conn = rusqlite::Connection::open(dir.join(ai_memory_relay::fsguard::DB_FILE)).unwrap();
+    let now = ai_memory_relay::now_ms();
+    for (n, ((event_id, key, digest), (_, stored))) in
+        ROWS_3_7_5.iter().zip(prompts_3_7_5()).enumerate()
+    {
+        let session = format!("old-session-{n}");
+        let body =
+            serde_json::json!({"cwd": "/w", "prompt": stored, "session_id": session}).to_string();
+        conn.execute(
+            "INSERT INTO pending(ingest_key, event_id, agent, event, session_id, cwd,
+                                 body_json, body_sha256, body_bytes, first_seen_ms)
+             VALUES(?1, ?2, 'codex', 'user-prompt-submit', ?3, '/w', ?4, ?5, ?6, ?7)",
+            rusqlite::params![key, event_id, session, body, digest, body.len() as i64, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_agent(session_id, agent, last_seen_ms) VALUES(?1, 'codex', ?2)",
+            rusqlite::params![session, now],
+        )
+        .unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_queue_written_by_3_7_5_is_scrubbed_again_and_delivered_whole() {
+    let root = fixture("rescrub-3-7-5");
+    let server = stub(vec![Reply::AcceptAll]);
+    let dir = queued_by_3_7_5(&root, &server.url());
+
+    let report = flush(&dir);
+    assert!(report.failure.is_none(), "{report:?}");
+    assert_eq!(pending_count(&dir), 0);
+    assert!(
+        report.summary[0].starts_with("acknowledged 6 event(s) in 1 batch(es)"),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .summary
+            .iter()
+            .any(|line| line.starts_with("3 event(s) queued under older privacy rules")),
+        "{report:?}"
+    );
+
+    let bodies = server.bodies();
+    let wire = bodies[0].to_string();
+    for secret in ["hunter2", "pw12345"] {
+        assert!(!wire.contains(secret), "a credential left the machine");
+        assert!(!format!("{report:?}").contains(secret));
+    }
+    let sent = bodies[0].as_array().unwrap();
+    for (n, item) in sent.iter().enumerate() {
+        // The rest of the event is intact, under the same retry key.
+        assert_eq!(item["body"]["session_id"], format!("old-session-{n}"));
+        assert_eq!(item["body"]["cwd"], "/w");
+        assert!(item["url"].as_str().unwrap().contains(ROWS_3_7_5[n].1));
+    }
+    assert_eq!(sent[0]["body"]["prompt"], "DB_PASSWORD=[REDACTED]");
+    // Controls: bodies the old rules had already finished are sent as stored.
+    assert_eq!(sent[2]["body"]["prompt"], "password=[REDACTED] ok");
+    assert_eq!(sent[4]["body"]["prompt"], "which test fails?");
+}
+
+#[test]
+fn a_file_3_7_5_recorded_is_recognized_before_and_after_delivery() {
+    let root = fixture("recognize-3-7-5");
+    let server = stub(vec![Reply::AcceptAll]);
+    let dir = queued_by_3_7_5(&root, &server.url());
+    let file = write_events(&root, "again.json", input_3_7_5());
+    let recognized = |stage: &str| {
+        let report = relay::enqueue(&dir, &file)
+            .unwrap_or_else(|error| panic!("{stage}: {error:#}"))
+            .summary;
+        assert_eq!(
+            report[0], "enqueued 0 event(s), recognized 6 duplicate(s)",
+            "{stage}"
+        );
+    };
+    recognized("pending");
+    assert!(flush(&dir).failure.is_none());
+    recognized("delivered");
+    assert_eq!(pending_count(&dir), 0);
+}
+
+#[test]
+fn different_content_under_a_3_7_5_identity_is_still_a_collision() {
+    let root = fixture("collision-3-7-5");
+    let server = stub(vec![Reply::AcceptAll]);
+    let dir = queued_by_3_7_5(&root, &server.url());
+    for stage in ["pending", "delivered"] {
+        for n in 0..6 {
+            for changed in [
+                "a different question",
+                "DB_PASSWORD=hunter2hunter2 and more",
+            ] {
+                let mut attack = input_3_7_5()[n].clone();
+                attack["body"]["prompt"] = changed.into();
+                let before = pending_count(&dir);
+                let error = enqueue(&dir, &root, "attack.json", serde_json::json!([attack]))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("identity collision"),
+                    "{stage} old-{n}: {error}"
+                );
+                assert!(!error.contains("hunter2"));
+                assert_eq!(pending_count(&dir), before);
+            }
+        }
+        if stage == "pending" {
+            assert!(flush(&dir).failure.is_none());
+        }
+    }
 }

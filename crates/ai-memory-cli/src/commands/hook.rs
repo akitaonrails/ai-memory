@@ -2196,7 +2196,7 @@ fn hermes_recorded_cwd(
 pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()> {
     if AgentKind::from_wire(&args.agent) == AgentKind::AntigravityCli && args.event == "statusline"
     {
-        let stdin_bytes = read_capped_stdin(std::io::stdin());
+        let stdin_bytes = read_capped_stdin(std::io::stdin(), MAX_HOOK_STDIN_BYTES);
         let runtime_env = RuntimeEnv::from_process();
         let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
         let code = run_antigravity_statusline(
@@ -2211,7 +2211,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         }
         return Ok(());
     }
-    let payload = read_capped_stdin_string(std::io::stdin());
+    let payload = read_capped_stdin_string(std::io::stdin(), MAX_HOOK_STDIN_BYTES);
     let mut stdout = std::io::stdout();
     run_with_payload(
         data_dir,
@@ -2223,26 +2223,33 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
     .await
 }
 
-/// Cap on hook stdin. It matches the spool entry cap, because a payload past
-/// that size can be written to the spool but never read back, so the front
-/// door refuses to allocate for it instead of reading it whole and failing
-/// later.
-const MAX_HOOK_STDIN_BYTES: u64 = super::hook_spool::MAX_SPOOL_ENTRY_BYTES;
+/// Bound on hook stdin, so a runaway payload cannot exhaust memory.
+///
+/// Deliberately far above the spool entry cap: an event is parsed and then
+/// compacted before it is spooled, so a tool result carrying a base64 image or
+/// PDF of tens of MiB still leaves a spool entry of a few hundred bytes, and
+/// the turn-ending `Stop` and the prompt are capped the same way. The largest
+/// request the Anthropic Messages API accepts is 128 MB
+/// (<https://platform.claude.com/docs/en/api/overview#request-size-limits>),
+/// so any one result a model can be shown fits. A longer payload is cut here,
+/// no longer parses as JSON, and is skipped with the usual warning: its missing
+/// tail could hold the subagent marker or the paths `ignore_paths` judges, so
+/// capturing the readable part would not be safe.
+const MAX_HOOK_STDIN_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Read hook stdin as bytes, bounded by [`MAX_HOOK_STDIN_BYTES`].
-fn read_capped_stdin<R: std::io::Read>(reader: R) -> Vec<u8> {
+/// Read at most `max` bytes of hook stdin. Anything past that is read and
+/// discarded, so the harness writing it does not take an EPIPE.
+fn read_capped_stdin<R: std::io::Read>(mut reader: R, max: u64) -> Vec<u8> {
     let mut buf = Vec::new();
-    let _ = reader.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf);
+    if reader.by_ref().take(max).read_to_end(&mut buf).is_ok() {
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    }
     buf
 }
 
-/// Read hook stdin as a string, bounded by [`MAX_HOOK_STDIN_BYTES`].
-fn read_capped_stdin_string<R: std::io::Read>(reader: R) -> String {
-    let mut payload = String::new();
-    let _ = reader
-        .take(MAX_HOOK_STDIN_BYTES)
-        .read_to_string(&mut payload);
-    payload
+/// [`read_capped_stdin`] as text; invalid UTF-8 yields an empty payload.
+fn read_capped_stdin_string<R: std::io::Read>(reader: R, max: u64) -> String {
+    String::from_utf8(read_capped_stdin(reader, max)).unwrap_or_default()
 }
 
 /// Observe an Antigravity CLI `statusLine` payload on stdin, update the
@@ -4654,31 +4661,21 @@ mod tests {
     }
 
     #[test]
-    fn read_capped_stdin_stops_at_the_cap() {
-        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
-        let read = read_capped_stdin(std::io::Cursor::new(oversized));
-        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
-    }
-
-    #[test]
-    fn read_capped_stdin_keeps_a_normal_payload_intact() {
-        let payload = br#"{"agent":"claude-code","event":"user-prompt-submit"}"#.to_vec();
-        let read = read_capped_stdin(std::io::Cursor::new(payload.clone()));
-        assert_eq!(read, payload);
+    fn read_capped_stdin_stops_at_the_cap_and_drains_the_rest() {
+        for len in [7_usize, 8, 9, 100_000] {
+            let mut stdin = std::io::Cursor::new(vec![b'x'; len]);
+            assert_eq!(read_capped_stdin(&mut stdin, 8).len(), len.min(8));
+            assert_eq!(stdin.position(), len as u64, "the writer must not block");
+        }
+        // The cut can land inside a character; the payload is then unusable.
+        assert_eq!(read_capped_stdin_string("abc\u{e9}".as_bytes(), 4), "");
     }
 
     #[test]
     fn read_capped_stdin_string_keeps_a_normal_payload_intact() {
         let payload = r#"{"agent":"claude-code","event":"session-end"}"#;
-        let read = read_capped_stdin_string(std::io::Cursor::new(payload.as_bytes()));
+        let read = read_capped_stdin_string(payload.as_bytes(), MAX_HOOK_STDIN_BYTES);
         assert_eq!(read, payload);
-    }
-
-    #[test]
-    fn read_capped_stdin_string_stops_at_the_cap() {
-        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
-        let read = read_capped_stdin_string(std::io::Cursor::new(oversized));
-        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
     }
 
     #[test]
@@ -6381,6 +6378,80 @@ mod tests {
                 );
                 assert!(request.contains("cargo test"), "{request}");
             }
+        }
+    }
+
+    /// Direct delivery with an OIDC login never refreshes: the data directory
+    /// that refused the spool also refuses the rotated token, and the provider
+    /// has already retired the stored one (#2952). An expired token sends
+    /// nothing; one still valid, even inside the refresh margin, is used as
+    /// stored. The provider here accepts connections and never answers, so a
+    /// refresh would also hold the hook.
+    #[tokio::test]
+    async fn direct_delivery_never_refreshes_an_oidc_token() {
+        let now_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap();
+        for (expires_at_ms, delivered) in [(1_000, false), (now_ms + 30_000, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::write(hook_spool::spool_dir(&data_dir), b"").unwrap();
+            let idp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let idp_url = format!("http://{}", idp.local_addr().unwrap());
+            let auth_path = data_dir.join("auth.json");
+            OidcToken {
+                access: "stored-access".to_string().into(),
+                refresh: "stored-refresh".to_string().into(),
+                expires_at_ms,
+                extra: ai_memory_llm::OidcExtras {
+                    issuer: idp_url.clone(),
+                    client_id: "cli".into(),
+                    token_endpoint: format!("{idp_url}/token"),
+                },
+            }
+            .save(&auth_path)
+            .unwrap();
+            let before = std::fs::read(&auth_path).unwrap();
+            let (base, mut requests) = serve_requests("202 Accepted", "").await;
+            let mut args = devin_hook_args("post-tool-use");
+            args.agent = "dsh".into();
+            args.server_url = base;
+            let payload = serde_json::json!({
+                "session_id": "dsh-1",
+                "cwd": tmp.path(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": "ok",
+            })
+            .to_string();
+            let mut stdout = Vec::new();
+            let hook = run_with_payload(
+                Some(data_dir.clone()),
+                args,
+                payload,
+                &mut stdout,
+                |_, _| Ok(()),
+            );
+            tokio::time::timeout(Duration::from_secs(5), hook)
+                .await
+                .expect("the hook must not wait on the identity provider")
+                .unwrap();
+            let request = first_request(&mut requests).await;
+            assert_eq!(request.is_some(), delivered, "{request:?}");
+            if let Some(request) = request {
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer stored-access"),
+                    "{request}"
+                );
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), idp.accept())
+                    .await
+                    .is_err(),
+                "the hook contacted the identity provider"
+            );
+            assert_eq!(std::fs::read(&auth_path).unwrap(), before);
         }
     }
 

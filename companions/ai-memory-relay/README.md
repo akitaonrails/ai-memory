@@ -103,7 +103,9 @@ the lifecycle contract. `extension` carries the producer and `source_event`
 carries the event name.
 
 Re-enqueueing the same identity and body is recognized while the pending event
-or receipt remains in the queue. JSON object key order does not matter. Reusing
+or receipt remains in the queue. JSON object key order does not matter. This
+includes events recorded by 3.7.5, whose privacy rules redacted less: their
+digest is also compared with the one those rules give the new input. Reusing
 that identity with different content rejects the entire input array. Two equal
 bodies with different event IDs remain separate events.
 
@@ -167,12 +169,17 @@ print event bodies. Receipts count acknowledgements, including policy drops.
 
 New queue bodies receive local credential sanitation before persistence, then
 cross the normal server sanitizer on delivery. Legacy pending bytes, digest,
-native identity, ingest key and attempt state remain exact. A stored item that
-fails the privacy check (only possible for one queued before local sanitation)
-is never sent: the flush drops it locally as `dropped_policy`, keeps a receipt
-so its key stays replay-protected, and reports the count without payload. Its
-session's later events continue instead of waiting behind it. See the [shared
-privacy helpers](../ai-memory-client).
+native identity, ingest key and attempt state remain exact. An item queued by an
+older release was scrubbed with that release's rules, so the flush scrubs the
+copy it sends with the current ones and reports how many it changed. The batch
+byte limit counts the scrubbed copy. The stored row keeps the older text until
+the event is acknowledged.
+
+A stored item with a credential in a native identity, or a body that stays
+invalid after scrubbing, is never sent: the flush drops it locally as
+`dropped_policy`, keeps a receipt so its key stays replay-protected, and reports
+the count without payload. Its session's later events continue instead of
+waiting behind it. See the [shared privacy helpers](../ai-memory-client).
 
 The producer must apply its capture exclusions before enqueueing. The relay
 does not load the project's `[capture] ignore_paths` settings or inspect tool

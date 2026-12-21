@@ -304,6 +304,7 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
     let mut batches = 0usize;
     let mut blocked_sessions = 0usize;
     let mut dropped_unsafe = 0usize;
+    let mut rescrubbed: HashSet<String> = HashSet::new();
     let mut failure: Option<String> = None;
     let mut backed_off = false;
 
@@ -324,37 +325,17 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
         if batch.items.is_empty() {
             break;
         }
-        let mut items = Vec::new();
-        let mut unsafe_keys: Vec<(String, &str)> = Vec::new();
-        for item in &batch.items {
-            let wire = serde_json::from_str(&item.body_json).ok().and_then(|body| {
-                ai_memory_client::reject_sensitive(&serde_json::json!([
-                    item.event_id,
-                    item.agent,
-                    item.event,
-                    item.session_id,
-                ]))
-                .ok()?;
-                ai_memory_client::check_body(&body).ok()?;
-                let url = http::item_url(&binding.server_url, &binding, item);
-                ai_memory_client::reject_sensitive(&serde_json::json!(url)).ok()?;
-                Some(BatchItem { url, body })
-            });
-            if let Some(wire) = wire {
-                items.push(wire);
-            } else {
-                // Only an item queued before local sanitation can fail here. It
-                // is never sent, and retaining it would hold its session's later
-                // events on every flush, so it leaves the queue as a local
-                // policy drop; the receipt keeps its key replay-protected.
-                unsafe_keys.push((item.ingest_key.clone(), "dropped_policy"));
-            }
-        }
+        let prepared = prepare_batch(&binding, std::mem::take(&mut batch.items), MAX_BATCH_BYTES);
+        let items = prepared.wire;
+        batch.items = prepared.items;
+        rescrubbed.extend(prepared.rescrubbed);
+        let unsafe_keys: Vec<(String, &str)> = prepared
+            .unsafe_keys
+            .into_iter()
+            .map(|key| (key, "dropped_policy"))
+            .collect();
         if !unsafe_keys.is_empty() {
             dropped_unsafe += queue.confirm(&unsafe_keys, now)?;
-            batch
-                .items
-                .retain(|item| !unsafe_keys.iter().any(|(key, _)| *key == item.ingest_key));
         }
         if items.is_empty() {
             continue;
@@ -530,8 +511,14 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
     }
     if dropped_unsafe > 0 {
         summary.push(format!(
-            "{dropped_unsafe} event(s) queued before local sanitation failed privacy/validation \
-             and were dropped locally, never sent; their sessions continued"
+            "{dropped_unsafe} event(s) queued by an older release have an unsafe identity or an \
+             invalid body and were dropped locally, never sent; their sessions continued"
+        ));
+    }
+    if !rescrubbed.is_empty() {
+        summary.push(format!(
+            "{} event(s) queued under older privacy rules were scrubbed again before sending",
+            rescrubbed.len()
         ));
     }
     if !deferred.is_empty() {
@@ -618,6 +605,93 @@ fn send_with_retries(
     }
 }
 
+/// A selected batch split into what is sent now and what must never be sent.
+#[derive(Default)]
+struct PreparedBatch {
+    /// The queue items behind `wire`, in the same order.
+    items: Vec<PendingItem>,
+    wire: Vec<BatchItem>,
+    rescrubbed: Vec<String>,
+    unsafe_keys: Vec<String>,
+}
+
+fn prepare_batch(
+    binding: &Binding,
+    selected: Vec<PendingItem>,
+    byte_budget: usize,
+) -> PreparedBatch {
+    let mut batch = PreparedBatch::default();
+    let mut spent = 0usize;
+    for item in selected {
+        let Some(wire) = wire_item(binding, &item) else {
+            // Only an item queued by an older release can fail here: its
+            // identity holds a credential, or its body cannot be made valid.
+            // It is never sent, and retaining it would hold its session's
+            // later events on every flush, so it leaves the queue as a local
+            // policy drop; the receipt keeps its key replay-protected.
+            batch.unsafe_keys.push(item.ingest_key);
+            continue;
+        };
+        // Selection budgeted the stored size. A redaction marker can be longer
+        // than what it replaced, so budget what is really sent too; an item
+        // that no longer fits stays pending for the next batch.
+        if !batch.wire.is_empty() && spent + wire.bytes > byte_budget {
+            continue;
+        }
+        spent += wire.bytes;
+        if wire.rescrubbed {
+            batch.rescrubbed.push(item.ingest_key.clone());
+        }
+        batch.wire.push(wire.item);
+        batch.items.push(item);
+    }
+    batch
+}
+
+/// One pending item as it goes on the wire.
+struct WireItem {
+    item: BatchItem,
+    /// Same accounting as [`item_cost`], over the body actually sent.
+    bytes: usize,
+    rescrubbed: bool,
+}
+
+/// Build the request entry for a stored item, or `None` when it must not leave
+/// this machine.
+///
+/// An item queued by an older release was scrubbed with that release's rules.
+/// Its body is scrubbed again with the current ones here, so an upgrade neither
+/// sends what the old rules missed nor loses the event. The stored row and its
+/// digest stay as they were: the digest identifies what the producer enqueued.
+fn wire_item(binding: &Binding, item: &PendingItem) -> Option<WireItem> {
+    ai_memory_client::reject_sensitive(&serde_json::json!([
+        item.event_id,
+        item.agent,
+        item.event,
+        item.session_id,
+    ]))
+    .ok()?;
+    let mut body: serde_json::Value = serde_json::from_str(&item.body_json).ok()?;
+    identity::check_body_identities(&body).ok()?;
+    let mut body_bytes = item.body_json.len();
+    let stored = body.clone();
+    ai_memory_client::sanitize_external_value(&mut body).ok()?;
+    let rescrubbed = body != stored;
+    if rescrubbed {
+        body_bytes = serde_json::to_vec(&body).ok()?.len();
+    }
+    // The gate: refuses anything the current rules would still redact.
+    ai_memory_client::check_body(&body).ok()?;
+    let url = http::item_url(&binding.server_url, binding, item);
+    ai_memory_client::reject_sensitive(&serde_json::json!(url)).ok()?;
+    let bytes = url.len() + body_bytes + ITEM_FRAMING_BYTES;
+    Some(WireItem {
+        item: BatchItem { url, body },
+        bytes,
+        rescrubbed,
+    })
+}
+
 /// Wire cost of one item, used for the batch byte budget.
 pub fn item_cost(base: &str, binding: &Binding, item: &PendingItem) -> usize {
     http::item_url(base, binding, item).len() + item.body_json.len() + ITEM_FRAMING_BYTES
@@ -633,4 +707,58 @@ pub fn batch_timeout(items: usize, remaining: Duration) -> Duration {
         .min(MAX_BATCH_TIMEOUT)
         .min(remaining)
         .max(Duration::from_millis(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding() -> Binding {
+        Binding {
+            server_url: "http://127.0.0.1:49374".into(),
+            producer: "example.runtime".into(),
+            actor: "operator-a".into(),
+            workspace: "team".into(),
+            project: "app".into(),
+        }
+    }
+
+    fn pending(seq: i64, prompt: &str) -> PendingItem {
+        let session_id = format!("session-{seq}");
+        let body_json =
+            serde_json::json!({"cwd": "/w", "prompt": prompt, "session_id": session_id})
+                .to_string();
+        PendingItem {
+            seq,
+            ingest_key: format!("key-{seq}"),
+            event_id: format!("event-{seq}"),
+            agent: "codex".into(),
+            event: "user-prompt-submit".into(),
+            session_id,
+            body_bytes: body_json.len() as i64,
+            body_json,
+            first_seen_ms: 0,
+            first_attempt_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_batch_is_budgeted_by_the_bytes_it_sends() {
+        let binding = binding();
+        // 13 stored bytes become 17 on the wire.
+        let grows = "A_KEY=abcdef,".repeat(50);
+        let stays = "just a question ".repeat(40);
+        for (prompt, sent) in [(grows, 1), (stays, 2)] {
+            let items = vec![pending(1, &prompt), pending(2, &prompt)];
+            // Exactly what selection admits both items under.
+            let budget = items
+                .iter()
+                .map(|item| item_cost(&binding.server_url, &binding, item))
+                .sum();
+            let batch = prepare_batch(&binding, items, budget);
+            assert_eq!(batch.wire.len(), sent);
+            assert_eq!(batch.items.len(), sent);
+            assert!(batch.unsafe_keys.is_empty(), "nothing may be dropped");
+        }
+    }
 }

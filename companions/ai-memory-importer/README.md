@@ -231,6 +231,15 @@ stored page, read through `memory_read_page`, which returns at most 64,000
 characters of a body; a page longer than that cannot be compared, so its
 rerun fails with that reason instead of being reported as present.
 
+A rerun also stops when the page is an import of the same file whose text
+differs from what the run would write. This happens when the server redacted
+something in the text, when an older importer release redacted differently, when
+`--title` changed, or when someone edited the page. Nothing is replaced and
+nothing is lost: the document is already imported, and you can leave the page
+as it is. To write it again, delete the page with the `ai-memory delete-page`
+command the error prints and rerun the import. A document the server redacts
+stops every later rerun this way.
+
 This is text extraction, not a media pipeline. Image-only PDFs need OCR before
 import. Images, raw audio/video, and proprietary media transcription are not
 supported; provide a completed VTT or SRT transcript instead. The original
@@ -339,9 +348,14 @@ character references retain their original spelling.
   ordinary 30-day key TTL. A timer may rerun the same source indefinitely:
   unchanged events stay deduplicated and only new messages are written. Keys
   written by an older importer are upgraded to retained in place on the first
-  re-import, so upgrading does not re-duplicate the transcript. New messages
-  rotate the terminal `session-end` key so the server runs `ReEnd` to refresh
-  the session summary and supersede any prior unclaimed auto-handoff.
+  re-import, so upgrading does not re-duplicate the transcript. The key also changes
+  when an importer release redacts a message differently. Importing a
+  conversation again that 3.7.5 or older imported stores a second copy of each
+  message holding a credential shape that release missed, such as
+  `DB_PASSWORD=…`; its other messages are recognized. The second copy is
+  redacted like the first, and later reruns are recognized. New messages rotate
+  the terminal `session-end` key so the server runs `ReEnd` to refresh the
+  session summary and supersede any prior unclaimed auto-handoff.
 - A live conversation import delivers ordered `/hook/batch` chunks of up to 256
   events with `session-end` last (`--no-handoff` appends `auto_handoff=0` when
   automatic handoffs are unwanted). If the server accepts only a prefix, the

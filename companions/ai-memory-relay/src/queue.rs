@@ -400,7 +400,10 @@ impl Queue {
                 )
                 .optional()?;
             if let Some(known) = known {
-                if known != event.body_sha256 {
+                // Content recorded under 3.7.5's privacy rules has the digest
+                // those rules left. Matching it proves the same input, so any
+                // other digest is still a collision.
+                if known != event.body_sha256 && Some(&known) != event.body_sha256_v3_7_5.as_ref() {
                     bail!(collision_message(
                         &event.ingest_key,
                         "an item already recorded in this queue"

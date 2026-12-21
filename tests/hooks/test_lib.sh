@@ -249,6 +249,21 @@ assert_eq "extract cwd falls back to cwd when antigravity workspacePaths[0] is b
 PAYLOAD_AGY_NO_WORKSPACE='{"conversationId":"x","cwd":""}'
 assert_eq "extract cwd is empty for an antigravity conversation with no workspace" "" \
     "$(ai_memory_extract_cwd "$PAYLOAD_AGY_NO_WORKSPACE")"
+# Only the payload's own key outranks `cwd`, as in the native hook: the same
+# name inside a tool argument or result, or quoted in a string, must not move
+# the event to another project. The control has both; the top-level one wins.
+PAYLOAD_NESTED_PATHS='{"session_id":"x","cwd":"/home/u/proj-a","tool_input":{"workspacePaths":["/home/u/proj-b"]},"tool_response":[{"workspacePaths":["/home/u/proj-b"]}]}'
+assert_eq "extract cwd ignores workspacePaths nested in a tool call" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_PATHS")"
+PAYLOAD_NESTED_ROOTS='{"cursor_version":"1","cwd":"/home/u/proj-a","tool_input":{"workspace_roots":["/home/u/proj-b"]}}'
+assert_eq "extract cwd ignores cursor workspace_roots nested in a tool call" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_ROOTS")"
+PAYLOAD_QUOTED_PATHS='{"cwd":"/home/u/proj-a","prompt":"say \"workspacePaths\": [\"/home/u/proj-b\"] }"}'
+assert_eq "extract cwd ignores workspacePaths quoted in a string" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_QUOTED_PATHS")"
+PAYLOAD_BOTH_PATHS='{"tool_input":{"workspacePaths":["/home/u/proj-b"]},"cwd":"/home/u/moved","note":"} \" {","workspacePaths" : [ "/home/u/proj-a"]}'
+assert_eq "extract cwd finds the top-level workspacePaths after a nested one" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_BOTH_PATHS")"
 PAYLOAD_WINDOWS='{"session_id":"x","cwd":"C:\\dev\\myproject"}'
 assert_eq "extract cwd unescapes Windows JSON path" 'C:\dev\myproject' \
     "$(ai_memory_extract_cwd "$PAYLOAD_WINDOWS")"
@@ -2617,6 +2632,44 @@ assert_eq "both capture sites ran without a writable data dir" "2" "$(wc -l <"$F
 assert_eq "no capture site put the env bearer on argv" "0" "$(grep -c 'argv-fixture' "$FAKE_CURL_LOG")"
 assert_eq "both capture sites read a staged header file" "2" "$(grep -c -- "-H @$ENVTOK_TMPDIR/ai-memory-auth\." "$FAKE_CURL_LOG")"
 assert_eq "the staged TMPDIR headers were removed" "0" "$(find "$ENVTOK_TMPDIR" -type f | wc -l | tr -d ' ')"
+
+# A data dir that passes `-w` and still refuses the write, as a sandbox or a
+# full disk does, must reach the TMPDIR file too: the POST used to go out
+# with no credential. A directory in the header file's place fails the open,
+# and `/dev/full` fails the write after it. The control is the plain writable
+# data dir, which keeps using its own file.
+ENVTOK_DENIED="$TMP/env-token-denied"
+mkdir -p "$ENVTOK_DENIED"
+AI_MEMORY_DATA_DIR="$ENVTOK_DENIED"
+export AI_MEMORY_DATA_DIR
+for ENVTOK_CASE in open write none; do
+    ENVTOK_WANT="$ENVTOK_TMPDIR/ai-memory-auth."
+    case "$ENVTOK_CASE" in
+        open) mkdir "$ENVTOK_DENIED/auth-header.$$" ;;
+        write)
+            [ -c /dev/full ] || continue
+            ln -s /dev/full "$ENVTOK_DENIED/auth-header.$$"
+            ;;
+        none) ENVTOK_WANT="$ENVTOK_DENIED/auth-header." ;;
+    esac
+    rm -f "$FAKE_CURL_LOG"
+    printf '{}' | TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+        ai_memory_post_hook 'http://memory.test/hook?event=post-tool-use&agent=claude-code'
+    assert_eq "header write refused at $ENVTOK_CASE: the POST is authenticated" "1" \
+        "$(grep -c -- "-H @$ENVTOK_WANT" "$FAKE_CURL_LOG")"
+    assert_eq "header write refused at $ENVTOK_CASE: the bearer stays off argv" "0" "$(grep -c 'argv-fixture' "$FAKE_CURL_LOG")"
+    [ "$ENVTOK_CASE" != open ] || rmdir "$ENVTOK_DENIED/auth-header.$$"
+    assert_eq "header write refused at $ENVTOK_CASE: no header file is left" "" \
+        "$(find "$ENVTOK_TMPDIR" "$ENVTOK_DENIED" -name '*auth*' ! -type d)"
+done
+
+# A fetch curl cannot complete returns early; it must still remove the header.
+mkdir -p "$TMP/failing-curl"
+printf '#!/bin/sh\nexit 7\n' >"$TMP/failing-curl/curl"
+chmod +x "$TMP/failing-curl/curl"
+PATH="$TMP/failing-curl:$PATH" ai_memory_get_handoff 'http://memory.test/handoff?session_id=s&cwd=/work' >/dev/null && ENVTOK_RC=0 || ENVTOK_RC=$?
+assert_eq "a failed handoff fetch keeps curl's exit code" "7" "$ENVTOK_RC"
+assert_eq "a failed handoff fetch leaves no header file" "" "$(find "$ENVTOK_DENIED" -name 'auth-header.*')"
 unset AI_MEMORY_DATA_DIR AI_MEMORY_AUTH_TOKEN
 
 # --- summary ----------------------------------------------------------

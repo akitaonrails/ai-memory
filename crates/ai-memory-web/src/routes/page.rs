@@ -69,51 +69,39 @@ pub(crate) async fn handler(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    let markdown_doc = match state
-        .wiki
-        .read_page(meta.workspace_id, meta.project_id, &page_path)
-    {
-        Ok(doc) => doc,
-        Err(_) => return not_found_response(&i18n),
-    };
-
-    // Drop a leading H1 that repeats the title — the template already
-    // renders the title in its header, so leaving it in the body
-    // duplicates it.
-    let body = markdown::strip_leading_h1(&markdown_doc.body, &meta.title);
-    let wiki = state.wiki.clone();
-    let render = move |body: &str,
-                       ws: &str,
-                       project: &str,
-                       diagrams: Option<&ai_memory_core::i18n::Localizer>| {
-        markdown::render_document(
-            body,
-            ws,
-            project,
-            &page_path,
-            &|link| wiki.page_file_exists(meta.workspace_id, meta.project_id, link),
-            diagrams,
-        )
-    };
-    let rendered = if body.contains("mermaid")
-        && let Ok(permit) = diagram_slots.try_acquire_owned()
-    {
-        // Hold the permit on the worker, even if the request is cancelled.
-        let body = body.to_owned();
-        let ws = workspace.clone();
-        let proj = project.clone();
+    // The read and the per-link existence checks touch the filesystem, and a
+    // long page can check hundreds of links; keep them off the async workers.
+    let render = {
+        let wiki = state.wiki.clone();
+        let (ws, proj) = (meta.workspace_id, meta.project_id);
+        let title = meta.title.clone();
         let locale = i18n.clone();
-        match tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            render(&body, &ws, &proj, Some(&locale))
-        })
-        .await
-        {
-            Ok(document) => document,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        let (workspace, project) = (workspace.clone(), project.clone());
+        move || {
+            let doc = wiki.read_page(ws, proj, &page_path).ok()?;
+            // Drop a leading H1 that repeats the title — the template already
+            // renders the title in its header, so leaving it in the body
+            // duplicates it.
+            let body = markdown::strip_leading_h1(&doc.body, &title);
+            // Hold the permit on the worker, even if the request is cancelled.
+            let diagram_permit = body
+                .contains("mermaid")
+                .then(|| diagram_slots.try_acquire_owned().ok())
+                .flatten();
+            Some(markdown::render_document(
+                body,
+                &workspace,
+                &project,
+                &page_path,
+                &|link| wiki.page_file_exists(ws, proj, link),
+                diagram_permit.is_some().then_some(&locale),
+            ))
         }
-    } else {
-        render(body, &workspace, &project, None)
+    };
+    let rendered = match tokio::task::spawn_blocking(render).await {
+        Ok(Some(rendered)) => rendered,
+        Ok(None) => return not_found_response(&i18n),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
     // The far end of each link is filtered by what the viewer may read, so a
