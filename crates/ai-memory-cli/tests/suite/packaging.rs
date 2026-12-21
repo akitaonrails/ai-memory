@@ -1052,6 +1052,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
     for key in [
         "AI_MEMORY_COPILOT_CLIENT_ID",
         "AI_MEMORY_WORKSTREAM_ID",
+        "AI_MEMORY_MESSAGING__ENVIRONMENT",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "COPILOT_HOME",
@@ -3022,6 +3023,7 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("PI_CONFIG_DIR")
         .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
+        .env_remove("AI_MEMORY_MESSAGING__ENVIRONMENT")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
         // is actually unset rather than silently inheriting whatever the
@@ -5322,6 +5324,35 @@ mod slow {
                 );
             }
         }
+    }
+
+    /// `message pop` and `message list --claimable-only` declare this
+    /// machine's environment label (#3008) from inside the helper, so a label
+    /// set only in the environment has to reach it (#3114).
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_forwards_messaging_environment_to_helper_container() {
+        const LABEL: &str = "AI_MEMORY_MESSAGING__ENVIRONMENT";
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[(LABEL, "laptop")],
+        );
+        assert!(
+            args.contains(&format!("-e\n{LABEL}\n")),
+            "wrapper must forward {LABEL}; got {args}"
+        );
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[],
+        );
+        assert!(
+            !args.contains(LABEL),
+            "wrapper must omit unset {LABEL}; got {args}"
+        );
     }
 
     #[cfg(unix)]
