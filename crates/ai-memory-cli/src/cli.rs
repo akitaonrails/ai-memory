@@ -4044,6 +4044,12 @@ pub struct ServeArgs {
     #[arg(long, env = "AI_MEMORY_ENABLE_SELF_SERVICE_KEYS")]
     pub enable_self_service_keys: bool,
 
+    /// Let MCP clients sign in to `/mcp` with OAuth, using
+    /// `[auth] oauth.issuer` and `oauth.client_origins`. Off by default;
+    /// requires `--transport http`.
+    #[arg(long, env = "AI_MEMORY_ENABLE_OAUTH")]
+    pub enable_oauth: bool,
+
     /// Transport to expose the MCP server on.
     #[arg(long, value_enum, default_value_t = TransportKind::Stdio)]
     pub transport: TransportKind,
@@ -4314,6 +4320,26 @@ mod tests {
             panic!("serve")
         };
         assert!(args.enable_self_service_keys);
+    }
+    #[test]
+    fn oauth_is_runtime_opt_in() {
+        let parsed = Cli::try_parse_from(["ai-memory", "serve"]).unwrap();
+        let Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        assert!(!args.enable_oauth);
+        let parsed = Cli::try_parse_from([
+            "ai-memory",
+            "serve",
+            "--transport",
+            "http",
+            "--enable-oauth",
+        ])
+        .unwrap();
+        let Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        assert!(args.enable_oauth);
     }
     use super::*;
     use clap::{CommandFactory, Parser};

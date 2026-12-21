@@ -109,7 +109,7 @@ pub struct AuthState {
     /// separate because the browser transition checks persisted password /
     /// bootstrap state on every request.
     human_intended: bool,
-    /// OAuth access-token rung. `None` unless `[oauth]` is enabled.
+    /// OAuth access-token rung. `None` unless `serve --enable-oauth` is on.
     oauth: Option<OAuthBearer>,
 }
 
@@ -617,13 +617,22 @@ pub fn unauthorized_oauth(resource_metadata_url: &str, credential_presented: boo
         challenge.push_str(", error=\"invalid_token\"");
     }
     // The URL comes from validated config; a value that is not a legal header
-    // falls back to the plain challenge rather than panicking.
+    // falls back to the plain challenge rather than panicking. Startup
+    // validation should make that unreachable, so a fallback is a
+    // misconfiguration that must show: clients can no longer find the sign-in.
     match challenge.parse() {
         Ok(value) => {
             resp.headers_mut().insert(header::WWW_AUTHENTICATE, value);
             resp
         }
-        Err(_) => unauthorized_bearer(),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                resource_metadata_url,
+                "OAuth challenge is not a valid header; answering /mcp without resource_metadata"
+            );
+            unauthorized_bearer()
+        }
     }
 }
 

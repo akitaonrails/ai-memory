@@ -21,6 +21,10 @@ use ai_memory_llm::{
     ProviderChoice, ProviderHealth, local_capacity,
 };
 use ai_memory_mcp::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
+use ai_memory_mcp::oauth::{
+    ClientOrigin, Issuer, OAuthSettings, OAuthState, SignInMethods, engine_router, token_router,
+    well_known_router,
+};
 use ai_memory_mcp::{
     AdminState, AiMemoryServer, ScopeInvalidation, expire_legacy_cookie_mw, internal_auth_router,
     public_auth_router, require_dual_auth, session_auth_router,
@@ -756,6 +760,133 @@ fn validate_trusted_proxy_auth(auth: &AuthSettings) -> Result<()> {
     Ok(())
 }
 
+/// The base path as configured, before [`normalize_prefix`]: the flag over
+/// the config file.
+fn raw_base_path<'a>(args: &'a ServeArgs, config: &'a Config) -> &'a str {
+    args.base_path.as_deref().unwrap_or(&config.base_path)
+}
+
+/// `--enable-oauth` serves HTTP routes only.
+fn refuse_oauth_without_http(args: &ServeArgs) -> Result<()> {
+    if args.enable_oauth && !matches!(args.transport, TransportKind::Http) {
+        anyhow::bail!("--enable-oauth requires --transport http");
+    }
+    Ok(())
+}
+
+/// The sign-in methods the OAuth page offers: a password needs human auth, a
+/// key needs the pepper its hash was made with.
+fn oauth_sign_in(auth: &AuthSettings, human_mode: bool) -> SignInMethods {
+    SignInMethods {
+        password: human_mode,
+        api_key: configured(auth.token_pepper.as_ref()),
+    }
+}
+
+/// Validate `[auth] oauth.*` for `serve --enable-oauth`.
+///
+/// `Ok(None)` without the flag, whatever the keys hold. With it, each refusal
+/// names the key or setting to fix. `base_path` is compared after
+/// normalization, so the issuer must name the prefix the server really
+/// serves.
+fn resolve_oauth_settings(
+    args: &ServeArgs,
+    auth: &AuthSettings,
+    base_path: &str,
+    allowed_hosts: &[String],
+    auth_enabled: bool,
+    sign_in: SignInMethods,
+) -> Result<Option<OAuthSettings>> {
+    if !args.enable_oauth {
+        return Ok(None);
+    }
+    refuse_oauth_without_http(args)?;
+    // Without authority `/mcp` admits every request as anonymous: it never
+    // answers the 401 that starts a sign-in, and a token would grant nothing.
+    if !auth_enabled {
+        anyhow::bail!(
+            "--enable-oauth requires authentication: configure a root bearer token or human password login"
+        );
+    }
+    if !sign_in.password && !sign_in.api_key {
+        anyhow::bail!(
+            "--enable-oauth requires a sign-in method: configure human password login or [auth].token_pepper"
+        );
+    }
+    let Some(value) = auth
+        .oauth
+        .issuer
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        anyhow::bail!("--enable-oauth requires [auth] oauth.issuer");
+    };
+    let issuer = Issuer::parse(value)
+        .map_err(|reason| anyhow::anyhow!("invalid [auth] oauth.issuer {value}: {reason}"))?;
+    // The metadata advertises endpoints under the issuer path and the
+    // well-known routes are registered from it, so it must be the prefix the
+    // server serves. Normalization also keeps out what axum cannot route
+    // (`:x`, `*x` and braces panic in `Router::route`): such a base path is
+    // never served, so an issuer naming it fails here, before any router.
+    let base = normalize_prefix(base_path);
+    if issuer.path() != base {
+        let shown = |path: &str| {
+            if path.is_empty() {
+                "/".to_owned()
+            } else {
+                path.to_owned()
+            }
+        };
+        let (path, base) = (shown(issuer.path()), shown(&base));
+        anyhow::bail!("[auth] oauth.issuer path {path} must equal the base path {base}");
+    }
+    // The Host guard sees what a client using the issuer sends: the host and
+    // any non-default port, which is the issuer origin without its scheme.
+    let host = issuer
+        .origin()
+        .split_once("://")
+        .map_or(issuer.host(), |(_, authority)| authority);
+    if !allowed_hosts.is_empty() && !host_allowed(host, allowed_hosts) {
+        anyhow::bail!("[auth] oauth.issuer host {host} is not in allowed_hosts");
+    }
+    if auth.oauth.client_origins.is_empty() {
+        anyhow::bail!("--enable-oauth requires at least one [auth] oauth.client_origins entry");
+    }
+    let client_origins = auth
+        .oauth
+        .client_origins
+        .iter()
+        .map(|value| {
+            ClientOrigin::parse(value).map_err(|reason| {
+                anyhow::anyhow!("invalid [auth] oauth.client_origins entry {value}: {reason}")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(OAuthSettings {
+        issuer,
+        client_origins,
+    }))
+}
+
+/// [`resolve_oauth_settings`] with what `run` knows once human auth is decided.
+fn oauth_settings_for(
+    args: &ServeArgs,
+    config: &Config,
+    human_mode: bool,
+) -> Result<Option<OAuthSettings>> {
+    resolve_oauth_settings(
+        args,
+        &config.auth,
+        raw_base_path(args, config),
+        &config.allowed_hosts,
+        // The rule `AuthState::enabled` applies once serving, with the same
+        // filter on blank and placeholder tokens.
+        AuthState::new(config.auth.bearer_token.clone()).enabled() || human_mode,
+        oauth_sign_in(&config.auth, human_mode),
+    )
+}
+
 /// Mount the bearer-only machine routes.
 ///
 /// `/mcp` gets its own guard, `require_mcp_bearer`, the only middleware that
@@ -1424,6 +1555,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     if args.enable_self_service_keys && !matches!(args.transport, TransportKind::Http) {
         anyhow::bail!("--enable-self-service-keys requires --transport http");
     }
+    refuse_oauth_without_http(&args)?;
     config.require_llm_fallback_credentials()?;
 
     // Merge config + CLI CORS origins (config first, CLI adds new entries).
@@ -1538,6 +1670,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     )?;
     validate_trusted_proxy_auth(&config.auth)?;
     let trusted_proxy_cidrs = parse_trusted_proxy_cidrs(&config.auth)?;
+    let oauth = oauth_settings_for(&args, config, human_mode)?;
 
     // Run any outstanding wiki-structure migrations before the watcher starts
     // so file moves and renames are never raced by the reconciler.
@@ -1887,6 +2020,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 human_mode,
                 trusted_proxy_cidrs: &trusted_proxy_cidrs,
                 cors_origins: &cors_origins,
+                oauth,
             })
             .await?;
             let listener = tokio::net::TcpListener::bind(&bind)
@@ -2032,6 +2166,8 @@ struct HttpSurface<'a> {
     human_mode: bool,
     trusted_proxy_cidrs: &'a [Cidr],
     cors_origins: &'a [String],
+    /// Validated `[auth] oauth.*`; `None` without `--enable-oauth`.
+    oauth: Option<OAuthSettings>,
 }
 
 /// The router `serve` hands to the listener.
@@ -2067,6 +2203,7 @@ async fn build_http_app(surface: HttpSurface<'_>) -> Result<HttpApp> {
         human_mode,
         trusted_proxy_cidrs,
         cors_origins,
+        oauth,
     } = surface;
     let decay_params = config.decay.decay_params();
     let llm_configured = llm_providers.is_configured();
@@ -2317,20 +2454,42 @@ async fn build_http_app(surface: HttpSurface<'_>) -> Result<HttpApp> {
         .clone()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "root".to_string());
-    auth_state = auth_state.with_human_runtime(
-        HumanAuthRuntime {
-            reader: store.reader.clone(),
-            writer: store.writer.clone(),
-            recovery_token_hash,
-            root_username,
-            root_name: config.auth.root_name.clone(),
-            root_email: config.auth.root_email.clone(),
-            reserved_passwords: reserved_human_passwords(&config.auth),
-            trusted_proxy_cidrs: trusted_proxy_cidrs.to_vec(),
-            limiter: Arc::new(LoginLimiter::default()),
-        },
-        human_mode,
-    );
+    let human = HumanAuthRuntime {
+        reader: store.reader.clone(),
+        writer: store.writer.clone(),
+        recovery_token_hash,
+        root_username,
+        root_name: config.auth.root_name.clone(),
+        root_email: config.auth.root_email.clone(),
+        reserved_passwords: reserved_human_passwords(&config.auth),
+        trusted_proxy_cidrs: trusted_proxy_cidrs.to_vec(),
+        limiter: Arc::new(LoginLimiter::default()),
+    };
+    // The OAuth page shares this runtime's login limiter and trusted proxies,
+    // so a password guesser gets one budget across `/auth/login` and the page.
+    let oauth_state = oauth.map(|settings| {
+        let sign_in = oauth_sign_in(&config.auth, human_mode);
+        // The pepper goes in exactly when the key method is offered, so the
+        // page never lists a method the engine would refuse as unavailable.
+        let pepper = config
+            .auth
+            .token_pepper
+            .as_ref()
+            .filter(|p| sign_in.api_key && !p.trim().is_empty())
+            .map(|p| TokenPepper::new(p.clone()));
+        OAuthState::new(
+            settings,
+            store.reader.clone(),
+            store.writer.clone(),
+            pepper,
+            Some(human.clone()),
+            sign_in,
+        )
+    });
+    auth_state = auth_state.with_human_runtime(human, human_mode);
+    if let Some(state) = &oauth_state {
+        auth_state = auth_state.with_oauth(state.bearer());
+    }
     let auth_state = Arc::new(auth_state);
     let auth_enabled = auth_state.enabled();
     let machine =
@@ -2363,7 +2522,7 @@ async fn build_http_app(surface: HttpSurface<'_>) -> Result<HttpApp> {
             auth_state.clone(),
             require_dual_auth,
         ));
-    let configured_base_path = args.base_path.as_deref().unwrap_or(&config.base_path);
+    let configured_base_path = raw_base_path(args, config);
     let base_path = normalize_prefix(configured_base_path);
     if base_path.is_empty() && !configured_base_path.trim_matches('/').trim().is_empty() {
         tracing::warn!(
@@ -2496,15 +2655,12 @@ async fn build_http_app(surface: HttpSurface<'_>) -> Result<HttpApp> {
     } else {
         router
     };
-    let router = apply_host_layer(router, config.allowed_hosts.clone());
-    // Host the entire surface under the configured base path. Empty
-    // base = root (unchanged). The auth/host layers are already
-    // attached to `router`, so they run for every nested route.
-    let router = if base_path.is_empty() {
-        router
-    } else {
-        axum::Router::new().nest(&base_path, router)
-    };
+    let router = mount_host_guarded(
+        router,
+        &base_path,
+        &config.allowed_hosts,
+        oauth_state.as_ref(),
+    );
     // Mount `/favicon.ico` at the absolute HOST root — outside the
     // auth gate, outside `--base-path`, outside the `/web` nest.
     // Browsers auto-fetch `<host>/favicon.ico` without auth headers
@@ -4535,6 +4691,50 @@ fn apply_host_layer(router: axum::Router, allowed_hosts: Vec<String>) -> axum::R
         Arc::new(allowed_hosts),
         require_allowed_host,
     ))
+}
+
+/// Put the Host guard and the base path around `router`, adding the OAuth
+/// routes when `oauth` is set (`--enable-oauth`).
+///
+/// The token endpoint and the sign-in page join before the guard, so they sit
+/// under the base path like every other route. The authorization engine is
+/// never merged: the page reaches it in-process, so it has no URL. The
+/// `.well-known` documents go on the host root, outside the nest, because RFC
+/// 8414 and RFC 9728 insert the well-known segment before the issuer path;
+/// they get a Host guard of their own.
+fn mount_host_guarded(
+    router: axum::Router,
+    base_path: &str,
+    allowed_hosts: &[String],
+    oauth: Option<&OAuthState>,
+) -> axum::Router {
+    let router = match oauth {
+        Some(state) => {
+            router
+                .merge(token_router(state.clone()))
+                .merge(ai_memory_web::oauth::router(
+                    base_path,
+                    engine_router(state.clone()),
+                ))
+        }
+        None => router,
+    };
+    let router = apply_host_layer(router, allowed_hosts.to_vec());
+    // Host the entire surface under the configured base path. Empty
+    // base = root (unchanged). The auth/host layers are already
+    // attached to `router`, so they run for every nested route.
+    let router = if base_path.is_empty() {
+        router
+    } else {
+        axum::Router::new().nest(base_path, router)
+    };
+    match oauth {
+        Some(state) => router.merge(apply_host_layer(
+            well_known_router(state.clone()),
+            allowed_hosts.to_vec(),
+        )),
+        None => router,
+    }
 }
 
 async fn require_allowed_host(
@@ -10774,6 +10974,836 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(login.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The inputs of [`resolve_oauth_settings`], valid until a case breaks one.
+    #[derive(Clone)]
+    struct OAuthInputs {
+        argv: Vec<&'static str>,
+        auth: AuthSettings,
+        base_path: &'static str,
+        allowed_hosts: Vec<String>,
+        auth_enabled: bool,
+        sign_in: SignInMethods,
+    }
+
+    impl OAuthInputs {
+        fn valid() -> Self {
+            Self {
+                argv: vec![
+                    "ai-memory",
+                    "serve",
+                    "--transport",
+                    "http",
+                    "--enable-oauth",
+                ],
+                auth: AuthSettings {
+                    token_pepper: Some("pepper".into()),
+                    oauth: crate::config::OAuthConfigSettings {
+                        issuer: Some("https://memory.example/memory".into()),
+                        client_origins: vec!["https://claude.ai".into()],
+                    },
+                    ..AuthSettings::default()
+                },
+                base_path: "/memory",
+                allowed_hosts: vec!["memory.example".into()],
+                auth_enabled: true,
+                sign_in: SignInMethods {
+                    password: true,
+                    api_key: true,
+                },
+            }
+        }
+
+        fn with(mut self, change: impl FnOnce(&mut Self)) -> Self {
+            change(&mut self);
+            self
+        }
+
+        fn issuer(self, issuer: &str) -> Self {
+            let issuer = issuer.to_owned();
+            self.with(|i| i.auth.oauth.issuer = Some(issuer))
+        }
+
+        fn resolve(&self) -> Result<Option<OAuthSettings>> {
+            use clap::Parser as _;
+            let parsed = crate::cli::Cli::try_parse_from(&self.argv).unwrap();
+            let crate::cli::Command::Serve(args) = parsed.command else {
+                panic!("serve")
+            };
+            resolve_oauth_settings(
+                &args,
+                &self.auth,
+                self.base_path,
+                &self.allowed_hosts,
+                self.auth_enabled,
+                self.sign_in,
+            )
+        }
+    }
+
+    /// One case per startup refusal of `serve --enable-oauth` (#2950), each
+    /// with its exact message, plus the controls: a valid configuration
+    /// resolves, and without the flag nothing in `[auth] oauth.*` is read.
+    #[test]
+    fn resolve_oauth_settings_refuses_each_misconfiguration() {
+        let valid = OAuthInputs::valid;
+        let cases: Vec<(&str, OAuthInputs, &str)> = vec![
+            (
+                "stdio transport",
+                valid().with(|i| i.argv = vec!["ai-memory", "serve", "--enable-oauth"]),
+                "--enable-oauth requires --transport http",
+            ),
+            (
+                // Without authority `/mcp` admits everyone, so an `amo_` bearer
+                // would be pointless and no client would ever see a 401.
+                "no root bearer and no human password login",
+                valid().with(|i| i.auth_enabled = false),
+                "--enable-oauth requires authentication: configure a root bearer token or human password login",
+            ),
+            (
+                "neither sign-in method",
+                valid().with(|i| {
+                    i.sign_in = SignInMethods {
+                        password: false,
+                        api_key: false,
+                    };
+                }),
+                "--enable-oauth requires a sign-in method: configure human password login or [auth].token_pepper",
+            ),
+            (
+                "issuer unset",
+                valid().with(|i| i.auth.oauth.issuer = None),
+                "--enable-oauth requires [auth] oauth.issuer",
+            ),
+            (
+                "issuer blank",
+                valid().issuer("  "),
+                "--enable-oauth requires [auth] oauth.issuer",
+            ),
+            (
+                "issuer over plain http on a public host",
+                valid().issuer("http://memory.example/memory"),
+                "invalid [auth] oauth.issuer http://memory.example/memory: `http://memory.example/memory` must use https unless the host is loopback",
+            ),
+            (
+                "issuer with a query",
+                valid().issuer("https://memory.example/memory?x=1"),
+                "invalid [auth] oauth.issuer https://memory.example/memory?x=1: `https://memory.example/memory?x=1` must not have a query or fragment",
+            ),
+            (
+                "issuer path differs from the base path",
+                valid().issuer("https://memory.example/other"),
+                "[auth] oauth.issuer path /other must equal the base path /memory",
+            ),
+            (
+                "issuer at the root of a server under a base path",
+                valid().issuer("https://memory.example"),
+                "[auth] oauth.issuer path / must equal the base path /memory",
+            ),
+            (
+                // Ruling R12: axum panics on a `:` or `*` segment, and the
+                // well-known routes are built from the issuer path. Such a
+                // base path is not served (normalization drops it), so the
+                // equality check refuses the issuer before any router exists.
+                "issuer path axum cannot route (`:`)",
+                valid()
+                    .issuer("https://memory.example/:x")
+                    .with(|i| i.base_path = "/:x"),
+                "[auth] oauth.issuer path /:x must equal the base path /",
+            ),
+            (
+                "issuer path axum cannot route (`*`)",
+                valid()
+                    .issuer("https://memory.example/*x")
+                    .with(|i| i.base_path = "/*x"),
+                "[auth] oauth.issuer path /*x must equal the base path /",
+            ),
+            (
+                "issuer host outside allowed_hosts",
+                valid().with(|i| i.allowed_hosts = vec!["other.example".into()]),
+                "[auth] oauth.issuer host memory.example is not in allowed_hosts",
+            ),
+            (
+                // The guard compares the Host header a client sends, port
+                // included, so the check does too.
+                "issuer port outside allowed_hosts",
+                valid()
+                    .issuer("https://memory.example:8443/memory")
+                    .with(|i| i.allowed_hosts = vec!["memory.example:9443".into()]),
+                "[auth] oauth.issuer host memory.example:8443 is not in allowed_hosts",
+            ),
+            (
+                "no client origins",
+                valid().with(|i| i.auth.oauth.client_origins.clear()),
+                "--enable-oauth requires at least one [auth] oauth.client_origins entry",
+            ),
+            (
+                "client origin with a path",
+                valid().with(|i| {
+                    i.auth
+                        .oauth
+                        .client_origins
+                        .push("https://claude.ai/oauth".into());
+                }),
+                "invalid [auth] oauth.client_origins entry https://claude.ai/oauth: `https://claude.ai/oauth` must be an origin only (scheme, host and optional port), without a path",
+            ),
+        ];
+        // Every row is checked before failing, so a missing guard shows all
+        // the cases it covers.
+        let mut wrong = Vec::new();
+        for (name, inputs, expected) in cases {
+            match inputs.resolve() {
+                Err(err) if err.to_string() == expected => {}
+                other => wrong.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "not refused as expected:\n{}",
+            wrong.join("\n")
+        );
+
+        // Controls: the valid configuration resolves, as does each variant
+        // the guards above must not catch.
+        for (name, inputs) in [
+            ("valid", valid()),
+            (
+                "trailing slashes",
+                valid()
+                    .issuer("https://memory.example/memory/")
+                    .with(|i| i.base_path = "/memory/"),
+            ),
+            (
+                "no Host allowlist",
+                valid().with(|i| i.allowed_hosts.clear()),
+            ),
+            (
+                "allowlisted without the port",
+                valid().issuer("https://memory.example:8443/memory"),
+            ),
+            (
+                "password sign-in only",
+                valid().with(|i| i.sign_in.api_key = false),
+            ),
+            (
+                "key sign-in only",
+                valid().with(|i| i.sign_in.password = false),
+            ),
+            (
+                "loopback http",
+                valid()
+                    .issuer("http://127.0.0.1:49374/memory")
+                    .with(|i| i.allowed_hosts = vec!["127.0.0.1".into()]),
+            ),
+        ] {
+            let settings = inputs
+                .resolve()
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .unwrap_or_else(|| panic!("{name}: no settings"));
+            assert_eq!(settings.issuer.path(), "/memory", "{name}");
+            assert_eq!(
+                settings
+                    .client_origins
+                    .iter()
+                    .map(ClientOrigin::as_str)
+                    .collect::<Vec<_>>(),
+                ["https://claude.ai"],
+                "{name}"
+            );
+        }
+        // Without the flag the keys are ignored, however broken.
+        let off = OAuthInputs {
+            argv: vec!["ai-memory", "serve"],
+            auth: AuthSettings {
+                oauth: crate::config::OAuthConfigSettings {
+                    issuer: Some("not a url".into()),
+                    client_origins: vec!["ftp://nowhere/x".into()],
+                },
+                ..AuthSettings::default()
+            },
+            base_path: "/:x",
+            allowed_hosts: Vec::new(),
+            auth_enabled: false,
+            sign_in: SignInMethods {
+                password: false,
+                api_key: false,
+            },
+        };
+        assert!(off.resolve().unwrap().is_none());
+    }
+
+    /// `serve --enable-oauth` mounts the metadata on the host root and the
+    /// page and token endpoint under the base path, all behind the Host guard;
+    /// without the flag none of them exists and `/mcp` keeps today's challenge.
+    #[tokio::test]
+    async fn oauth_routes_mount_only_with_the_flag_and_honor_base_path_and_host_guard() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let hosts = vec!["memory.example".to_string()];
+        let state = |issuer: &str| {
+            OAuthState::new(
+                OAuthSettings {
+                    issuer: Issuer::parse(issuer).unwrap(),
+                    client_origins: vec![ClientOrigin::parse("https://claude.ai").unwrap()],
+                },
+                store.reader.clone(),
+                store.writer.clone(),
+                None,
+                None,
+                SignInMethods {
+                    password: true,
+                    api_key: false,
+                },
+            )
+        };
+        let app = |base: &str, oauth: Option<&OAuthState>| {
+            let auth = Arc::new(AuthState::new(Some("root-bearer".into())));
+            let machine = mount_machine_routes(
+                axum::Router::new(),
+                axum::Router::new(),
+                store.reader.clone(),
+                auth,
+            );
+            mount_host_guarded(machine, base, &hosts, oauth)
+        };
+        async fn call(app: &axum::Router, method: &str, uri: &str, host: Option<&str>) -> Response {
+            let mut request = Request::builder().method(method).uri(uri);
+            if let Some(host) = host {
+                request = request.header(header::HOST, host);
+            }
+            app.clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+        let host = Some("memory.example");
+        let metadata = "/.well-known/oauth-authorization-server/memory";
+        let resource = "/.well-known/oauth-protected-resource/memory/mcp";
+
+        let on = app("/memory", Some(&state("https://memory.example/memory")));
+        for path in [metadata, resource] {
+            assert_eq!(
+                call(&on, "GET", path, host).await.status(),
+                StatusCode::OK,
+                "{path}"
+            );
+            assert_eq!(
+                call(&on, "GET", path, Some("evil.example")).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+            assert_eq!(
+                call(&on, "GET", path, None).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+        }
+        // The page and the token endpoint answer under the base path only.
+        let page = call(&on, "GET", "/memory/oauth/authorize", host).await;
+        assert_ne!(page.status(), StatusCode::NOT_FOUND);
+        assert!(
+            page.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let token = call(&on, "POST", "/memory/oauth/token", host).await;
+        assert_eq!(token.status(), StatusCode::BAD_REQUEST);
+        for (method, path) in [
+            ("GET", "/memory/oauth/authorize"),
+            ("POST", "/memory/oauth/token"),
+        ] {
+            assert_eq!(
+                call(&on, method, path, Some("evil.example")).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        for (method, path) in [("GET", "/oauth/authorize"), ("POST", "/oauth/token")] {
+            assert_eq!(
+                call(&on, method, path, host).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+
+        // At the root, the documents and everything else share one router.
+        let root = app("", Some(&state("https://memory.example")));
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            assert_eq!(
+                call(&root, "GET", path, host).await.status(),
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        assert_ne!(
+            call(&root, "GET", "/oauth/authorize", host).await.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let off = app("/memory", None);
+        for (method, path) in [
+            ("GET", metadata),
+            ("GET", resource),
+            ("GET", "/.well-known/oauth-protected-resource"),
+            ("GET", "/memory/oauth/authorize"),
+            ("POST", "/memory/oauth/token"),
+        ] {
+            assert_eq!(
+                call(&off, method, path, host).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let mcp = call(&off, "POST", "/memory/mcp", host).await;
+        assert_eq!(mcp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            mcp.headers()[header::WWW_AUTHENTICATE],
+            "Bearer realm=\"ai-memory\", error=\"invalid_token\""
+        );
+    }
+
+    /// Ruling R10 (#2950): the whole sign-in flow through the router `serve`
+    /// listens with, assembled by `build_http_app` under `--base-path
+    /// /memory`. The engine, the page, the token endpoint, the `/mcp` guard and
+    /// the mounts are each tested alone; this is where wiring them together
+    /// wrong would show.
+    #[tokio::test]
+    async fn oauth_flow_end_to_end_on_the_assembled_server() {
+        use ai_memory_core::{NewUser, UserRole};
+        use clap::Parser as _;
+        use std::collections::HashMap;
+
+        const HOST: &str = "memory.example";
+        const ISSUER: &str = "https://memory.example/memory";
+        const ROOT: &str = "root-bearer-for-the-oauth-e2e-test";
+        const PROXY: &str = "proxy-bearer-for-the-oauth-e2e-test";
+        const PEPPER: &str = "oauth-e2e-pepper";
+        const PASSWORD: &str = "password-for-the-oauth-e2e";
+        const REDIRECT: &str = "https://client.example/cb";
+        // RFC 7636 appendix B.
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"oauth-e2e","version":"1.0"}}}"#;
+
+        fn form(pairs: &[(&str, &str)]) -> String {
+            let mut url = reqwest::Url::parse("http://form.invalid/").unwrap();
+            url.query_pairs_mut().extend_pairs(pairs);
+            url.query().unwrap_or_default().to_owned()
+        }
+        async fn body_json(response: Response) -> serde_json::Value {
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        // The client's metadata document, on a loopback origin (http is
+        // allowed there).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client_id = format!("{origin}/client.json");
+        let document = serde_json::json!({
+            "client_id": client_id,
+            "client_name": "OAuth E2E",
+            "redirect_uris": [REDIRECT],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        })
+        .to_string();
+        let documents = axum::Router::new().route(
+            "/client.json",
+            axum::routing::get(move || {
+                let document = document.clone();
+                async move { ([(header::CONTENT_TYPE, "application/json")], document) }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, documents).await;
+        });
+
+        // alice signs in with a password and also holds an `aim_` key.
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let phc = ai_memory_store::password::hash_password(PASSWORD.into())
+            .await
+            .unwrap();
+        let alice = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                UserRole::User,
+                Some(phc),
+                false,
+            )
+            .await
+            .unwrap();
+        let key = ai_memory_store::generate_api_key().unwrap();
+        let key_id = ApiCredentialId::new();
+        store
+            .writer
+            .create_api_credential(
+                key_id,
+                alice,
+                "e2e".into(),
+                hash_token(&key, &TokenPepper::new(PEPPER)),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            allowed_hosts: vec![HOST.into()],
+            auth: AuthSettings {
+                bearer_token: Some(ROOT.into()),
+                actor_proxy_bearer_token: Some(PROXY.into()),
+                token_pepper: Some(PEPPER.into()),
+                oauth: crate::config::OAuthConfigSettings {
+                    issuer: Some(ISSUER.into()),
+                    client_origins: vec![origin.clone()],
+                },
+                ..AuthSettings::default()
+            },
+            ..Config::default()
+        };
+        let parsed = crate::cli::Cli::try_parse_from([
+            "ai-memory",
+            "serve",
+            "--transport",
+            "http",
+            "--base-path",
+            "/memory",
+            "--enable-oauth",
+        ])
+        .unwrap();
+        let crate::cli::Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        // The decisions `run` takes before it assembles the router.
+        let human_mode = human_auth_intended(
+            &config.auth,
+            store.reader.bootstrap_completed().await.unwrap(),
+            store.reader.any_password_hash().await.unwrap(),
+        );
+        assert!(human_mode);
+        let oauth = oauth_settings_for(&args, &config, human_mode).unwrap();
+        assert!(oauth.is_some());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+            .with_wiki(wiki.clone());
+        let sanitizer = Sanitizer::new(&config.sanitize).unwrap();
+        let active_project = ActiveProject::new();
+        let cancel = CancellationToken::new();
+        let provider_health = ProviderHealth::default();
+        let HttpApp {
+            router,
+            auth_enabled,
+        } = build_http_app(HttpSurface {
+            config: &config,
+            args: &args,
+            store: &store,
+            wiki: &wiki,
+            server: &server,
+            cancel: &cancel,
+            ws,
+            proj,
+            sanitizer: &sanitizer,
+            active_project: &active_project,
+            consolidator: None,
+            llm_providers: LlmProviders::default(),
+            embedder: None,
+            provider_health: &provider_health,
+            session_consolidation_notify: None,
+            profile_notify: Arc::new(tokio::sync::Notify::new()),
+            bind: "127.0.0.1:49374",
+            human_mode,
+            trusted_proxy_cidrs: &[],
+            cors_origins: &[],
+            oauth,
+        })
+        .await
+        .unwrap();
+        assert!(auth_enabled);
+
+        let send = |request: axum::http::request::Builder, body: String| {
+            let router = router.clone();
+            async move {
+                let mut request = request
+                    .header(header::HOST, HOST)
+                    .body(Body::from(body))
+                    .unwrap();
+                // What `into_make_service_with_connect_info` gives every request.
+                request
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        40_000,
+                    ))));
+                router.oneshot(request).await.unwrap()
+            }
+        };
+        // `actor` is the user a trusted proxy names.
+        let mcp_as = |bearer: Option<&str>, actor: Option<&str>| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/memory/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream");
+            if let Some(bearer) = bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+            }
+            if let Some(actor) = actor {
+                request = request.header("x-memory-actor-user", actor);
+            }
+            send(request, INITIALIZE.to_owned())
+        };
+        let mcp = |bearer: Option<&str>| mcp_as(bearer, None);
+        let hook = |bearer: &str, actor: Option<&str>| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/memory/hook")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+            if let Some(actor) = actor {
+                request = request.header("x-memory-actor-user", actor);
+            }
+            send(request, "{}".to_owned())
+        };
+        let params = [
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+            ("state", "e2e-state"),
+        ];
+        // The page's form POST, from the page's own origin.
+        let sign_in = |credentials: &[(&str, &str)]| {
+            let mut fields = params.to_vec();
+            fields.extend_from_slice(credentials);
+            send(
+                Request::builder()
+                    .method("POST")
+                    .uri("/memory/oauth/authorize")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::ORIGIN, "https://memory.example")
+                    .header("sec-fetch-site", "same-origin"),
+                form(&fields),
+            )
+        };
+        let code_from = |response: Response| {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let location = response.headers()[header::LOCATION].to_str().unwrap();
+            assert!(location.starts_with(&format!("{REDIRECT}?")), "{location}");
+            let query: HashMap<String, String> = reqwest::Url::parse(location)
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect();
+            assert_eq!(query["state"], "e2e-state");
+            assert_eq!(query["iss"], ISSUER);
+            assert!(query["code"].starts_with("amc_"), "{location}");
+            query["code"].clone()
+        };
+        let exchange = |code: String| {
+            send(
+                Request::builder()
+                    .method("POST")
+                    .uri("/memory/oauth/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+                form(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", code.as_str()),
+                    ("redirect_uri", REDIRECT),
+                    ("client_id", client_id.as_str()),
+                    ("code_verifier", VERIFIER),
+                ]),
+            )
+        };
+
+        // 1. A bare `/mcp` request learns where to sign in, byte for byte.
+        let bare = send(Request::builder().uri("/memory/mcp"), String::new()).await;
+        assert_eq!(bare.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            bare.headers()[header::WWW_AUTHENTICATE],
+            "Bearer realm=\"ai-memory\", resource_metadata=\"https://memory.example/.well-known/oauth-protected-resource/memory/mcp\", scope=\"mcp\""
+        );
+
+        // 2. Both metadata documents, where RFC 9728 and RFC 8414 put them.
+        for path in [
+            "/.well-known/oauth-protected-resource/memory/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            let response = send(Request::builder().uri(path), String::new()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let prm = body_json(response).await;
+            assert_eq!(
+                prm["resource"], "https://memory.example/memory/mcp",
+                "{path}"
+            );
+            assert_eq!(prm["authorization_servers"], serde_json::json!([ISSUER]));
+        }
+        let response = send(
+            Request::builder().uri("/.well-known/oauth-authorization-server/memory"),
+            String::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let asm = body_json(response).await;
+        assert_eq!(asm["issuer"], ISSUER);
+        assert_eq!(
+            asm["authorization_endpoint"],
+            "https://memory.example/memory/oauth/authorize"
+        );
+        assert_eq!(
+            asm["token_endpoint"],
+            "https://memory.example/memory/oauth/token"
+        );
+
+        // 3. The sign-in page, offering both methods (a pepper is set).
+        let page = send(
+            Request::builder().uri(format!("/memory/oauth/authorize?{}", form(&params))),
+            String::new(),
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(r#"name="method" value="password""#), "{html}");
+        assert!(html.contains(r#"name="method" value="api_key""#), "{html}");
+
+        // 4. The password form, from the page's own origin, redirects with a code.
+        let code = code_from(
+            sign_in(&[
+                ("method", "password"),
+                ("username", "alice"),
+                ("password", PASSWORD),
+            ])
+            .await,
+        );
+
+        // 5. The code buys a token pair.
+        let response = exchange(code).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let tokens = body_json(response).await;
+        let access = tokens["access_token"].as_str().unwrap().to_owned();
+        assert!(access.starts_with("amo_"), "{tokens}");
+        assert!(
+            tokens["refresh_token"]
+                .as_str()
+                .unwrap()
+                .starts_with("amr_"),
+            "{tokens}"
+        );
+
+        // 6. The access token opens `/mcp` and nothing else.
+        assert_eq!(mcp(Some(access.as_str())).await.status(), StatusCode::OK);
+        assert_eq!(
+            hook(access.as_str(), None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 7. The engine the page calls in-process has no URL, under the base
+        // path or at the root.
+        let check = serde_json::Value::Object(
+            params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), serde_json::json!(v)))
+                .collect(),
+        )
+        .to_string();
+        for path in [
+            "/memory/oauth/v1/authorize/check",
+            "/memory/oauth/v1/authorize/decision",
+            "/oauth/v1/authorize/check",
+            "/oauth/v1/authorize/decision",
+        ] {
+            let response = send(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json"),
+                check.clone(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+
+        // 8. The bearers that worked before still work, on `/mcp` and off it:
+        // root, an `aim_` key and the trusted proxy naming its user.
+        for (name, bearer, actor) in [
+            ("root", ROOT, None),
+            ("aim_", key.as_str(), None),
+            ("proxy", PROXY, Some("alice")),
+        ] {
+            assert_eq!(
+                mcp_as(Some(bearer), actor).await.status(),
+                StatusCode::OK,
+                "{name} on /mcp"
+            );
+            // Past the guard, the hook handler itself refuses the empty event.
+            assert_eq!(
+                hook(bearer, actor).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{name} on /hook"
+            );
+        }
+
+        // Cascade: a token from a key sign-in ends with the key, and only it.
+        let code = code_from(sign_in(&[("method", "api_key"), ("api_key", key.as_str())]).await);
+        let response = exchange(code).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let key_access = body_json(response).await["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            mcp(Some(key_access.as_str())).await.status(),
+            StatusCode::OK
+        );
+        store.writer.revoke_api_credential(key_id).await.unwrap();
+        let revoked = mcp(Some(key_access.as_str())).await;
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            revoked.headers()[header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap()
+                .ends_with(", error=\"invalid_token\"")
+        );
+        assert_eq!(
+            mcp(Some(key.as_str())).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Control: the password grant does not depend on the key.
+        assert_eq!(mcp(Some(access.as_str())).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

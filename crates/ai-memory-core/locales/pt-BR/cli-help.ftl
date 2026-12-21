@@ -215,6 +215,7 @@ cli-help-root-serve-about = { "Executar o servidor MCP (com monitor de arquivos)
 cli-help-root-serve-enable-management-ui-help = { "Habilitar o console de gerenciamento renderizado no servidor em /manage (exige a feature de build management-ui)" }
 cli-help-root-serve-enable-session-management-help = { "Servir rotas `/management/v1` de inspeção e exclusão de sessões próprias a usuários autenticados no navegador. Desabilitado por padrão; exige `--transport http`" }
 cli-help-root-serve-enable-self-service-keys-help = { "Permitir que usuários autenticados no navegador emitam e revoguem suas próprias chaves de API `aim_` em `/management/v1/credentials`. Desabilitado por padrão; exige `--transport http`" }
+cli-help-root-serve-enable-oauth-help = { "Permitir que clientes MCP façam login em `/mcp` com OAuth, usando `[auth] oauth.issuer` e `oauth.client_origins`. Desabilitado por padrão; exige `--transport http`" }
 cli-help-root-serve-transport-help = { "Transporte de acesso ao servidor MCP" }
 cli-help-root-serve-bind-help = { "Endereço de escuta com `--transport http` (padrão: da configuração)" }
 cli-help-root-serve-allow-insecure-no-auth-help = { "PERIGOSO: permitir HTTP sem autenticação em endereço fora de loopback" }

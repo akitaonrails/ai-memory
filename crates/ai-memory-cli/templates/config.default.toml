@@ -1227,3 +1227,10 @@ secure_cookie = false
 # address counts as /32 or /128. The environment variable above takes a comma
 # separated list.
 #   trusted_proxy_cidrs = ["10.0.0.0/8"]
+
+# OAuth sign-in for /mcp (`serve --enable-oauth`): the public URL clients use,
+# including any base path, and the origins whose client metadata documents may
+# be fetched. Write them as dotted keys here; never add an [auth.oauth] header
+# below, because init appends [auth] keys at the end of this file.
+#   oauth.issuer = "https://memory.example.com"
+#   oauth.client_origins = ["https://claude.ai"]

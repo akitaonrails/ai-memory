@@ -433,3 +433,12 @@ Keys that `ai-memory init` writes or generates are marked in the Purpose column.
 | `initial_root_password` | unset | `AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD` | One-shot root password consumed on greenfield bootstrap. Set it through the environment. |
 | `recovery_token` | unset | `AI_MEMORY_AUTH__RECOVERY_TOKEN` | Break-glass secret for `POST /auth/recovery`. Set it through the environment. |
 | `trusted_proxy_cidrs` | `[]` | `AI_MEMORY_AUTH__TRUSTED_PROXY_CIDRS` | CIDRs allowed to supply `X-Forwarded-For` for login rate limiting. |
+
+## `[auth.oauth]`
+
+OAuth sign-in for `/mcp`, read only by `serve --enable-oauth`. Write these keys with a dot inside `[auth]` (`oauth.issuer = "…"`), never under an `[auth.oauth]` header: `ai-memory init` appends `[auth]` keys at the end of the file, and a table after `[auth]` would capture them.
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `issuer` | unset | `AI_MEMORY_AUTH__OAUTH__ISSUER` | Public URL of this server for OAuth (`serve --enable-oauth`), including any base path. |
+| `client_origins` | `[]` | `AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS` | Origins whose client metadata documents may be fetched. Required with `--enable-oauth`. |

@@ -128,6 +128,68 @@ class CheckConfigDocsTests(unittest.TestCase):
             self.assertEqual(rc_rel, 1)
             self.assertIn("from config-properties.md", stderr_rel.getvalue())
 
+    def test_dotted_keys_map_to_their_subtable(self):
+        # `oauth.issuer` inside `[auth]` is the key `issuer` of `[auth.oauth]`:
+        # the reference documents it there, not as an `oauth` row of `[auth]`.
+        template = textwrap.dedent(
+            """\
+            [auth]
+            secure_cookie = false
+            #   oauth.issuer = "x"
+            #   headers = [{ name = "Authorization", value_file = "s" }]
+            """
+        )
+        in_subtable = textwrap.dedent(
+            """\
+            ## `[auth]`
+
+            | Key | Default | Env equivalent | Purpose |
+            | --- | --- | --- | --- |
+            | `secure_cookie` | `false` | `X` | Cookie. |
+            | `headers` | `[]` | `X` | An inline table is not a dotted key. |
+
+            ## `[auth.oauth]`
+
+            | Key | Default | Env equivalent | Purpose |
+            | --- | --- | --- | --- |
+            | `issuer` | unset | `X` | Issuer. |
+            """
+        )
+        in_parent = textwrap.dedent(
+            """\
+            ## `[auth]`
+
+            | Key | Default | Env equivalent | Purpose |
+            | --- | --- | --- | --- |
+            | `secure_cookie` | `false` | `X` | Cookie. |
+            | `headers` | `[]` | `X` | An inline table is not a dotted key. |
+            | `oauth` | unset | `X` | Wrong table. |
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tmpl = tmp_dir / "config.default.toml"
+            tmpl.write_text(template, encoding="utf-8")
+            self.assertEqual(
+                check_config_docs.template_keys(tmpl),
+                [("auth", "secure_cookie"), ("auth.oauth", "issuer"), ("auth", "headers")],
+            )
+            doc = tmp_dir / "config-properties.md"
+            doc.write_text(in_subtable, encoding="utf-8")
+            self.assertEqual(
+                check_config_docs.check_files(
+                    tmpl, doc, tmp_dir, stderr=io.StringIO(), stdout=io.StringIO()
+                ),
+                0,
+            )
+            doc.write_text(in_parent, encoding="utf-8")
+            stderr = io.StringIO()
+            rc = check_config_docs.check_files(
+                tmpl, doc, tmp_dir, stderr=stderr, stdout=io.StringIO()
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("auth.oauth.issuer", stderr.getvalue())
+
     def test_repo_shipped_template_passes_and_covers_commented_sections(self):
         tmpl = REPO_ROOT / "crates/ai-memory-cli/templates/config.default.toml"
         doc = REPO_ROOT / "docs/config-properties.md"
@@ -138,6 +200,8 @@ class CheckConfigDocsTests(unittest.TestCase):
         self.assertIn(("retrieval", "observation_stream"), extracted)
         self.assertIn(("run", "exit_prompt"), extracted)
         self.assertIn(("query_answer", "max_context_tokens"), extracted)
+        self.assertIn(("auth.oauth", "issuer"), extracted)
+        self.assertIn(("auth.oauth", "client_origins"), extracted)
         self.assertEqual(
             check_config_docs.check_files(
                 tmpl, doc, REPO_ROOT, stderr=io.StringIO(), stdout=io.StringIO()

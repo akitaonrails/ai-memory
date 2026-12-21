@@ -42,6 +42,7 @@ def normalize_pair(section: str, key: str) -> tuple[str, str]:
 
 
 def _extract_single_assignment_key(toml_snippet: str) -> str | None:
+    """The assigned key, as its full dotted path (`oauth.issuer`)."""
     try:
         parsed = tomllib.loads(toml_snippet)
     except tomllib.TOMLDecodeError:
@@ -52,7 +53,18 @@ def _extract_single_assignment_key(toml_snippet: str) -> str | None:
     # Ignore accidental prose parses that produce nested tables from `[...]`.
     if isinstance(value, dict) and "=" not in toml_snippet:
         return None
-    return key
+    # A dotted key parses as nested tables, like an inline table value does.
+    # Only the left-hand side tells them apart: follow it while it names the
+    # next level, so `x = { a = 1 }` stays `x` and `oauth.issuer = 1` is
+    # `oauth.issuer`.
+    path = [key]
+    segments = [part.strip() for part in toml_snippet.split("=", 1)[0].split(".")]
+    for segment in segments[1:]:
+        if not (isinstance(value, dict) and len(value) == 1 and segment in value):
+            break
+        value = value[segment]
+        path.append(segment)
+    return ".".join(path)
 
 
 def template_keys(path: pathlib.Path) -> list[tuple[str, str]]:
@@ -73,6 +85,11 @@ def template_keys(path: pathlib.Path) -> list[tuple[str, str]]:
     indented_section: str | None = None
 
     def record(raw_section: str, raw_key: str) -> None:
+        # A dotted key belongs to the subtable its prefix names.
+        *prefix, leaf = raw_key.split(".")
+        if prefix:
+            raw_section = ".".join(([raw_section] if raw_section else []) + prefix)
+            raw_key = leaf
         pair = normalize_pair(raw_section, raw_key)
         if pair not in seen:
             seen.add(pair)
