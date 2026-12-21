@@ -389,7 +389,15 @@ version in [`docs/changelog/`](docs/changelog/):
   light set (NoNewPrivileges, PrivateTmp, ProtectHome, ProtectSystem,
   ReadWritePaths), so an AUR/RPM install kept a much wider kernel surface
   than the same binary on NixOS; the system manager can apply the
-  capability and kernel directives the user unit cannot (#2781). (#2930)
+  capability and kernel directives the user unit cannot (#2781). The unit now
+  sets `MemoryDenyWriteExecute=true`, so a CLI-backed LLM provider on a JIT
+  runtime such as Node.js, the Cursor Agent CLI for example, can no longer
+  start under it. If you use one, run
+  `sudo systemctl edit ai-memory.service` and add
+  `MemoryDenyWriteExecute=false` under `[Service]`. `UMask=0077` also makes
+  new files under `/var/lib/ai-memory` readable by the `ai-memory` user only,
+  so a backup job that read them through the group needs another way in.
+  (#2930)
 - Pinned the ai-memory image tag in the shipped Docker Compose templates
   instead of `:latest`. `docs/deploy.md` already tells operators to pin a
   version so an update is a deliberate change of tag, but
