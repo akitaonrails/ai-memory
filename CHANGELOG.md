@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
-  for every transcript.
+  for every transcript. (#3107)
 
 ## [3.7.8] - 2026-12-21
 
