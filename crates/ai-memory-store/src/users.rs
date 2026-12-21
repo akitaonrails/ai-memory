@@ -96,7 +96,9 @@ pub fn insert_human_user(
 }
 
 /// One-shot root bootstrap. No-op error when already completed — the
-/// caller must not invoke this after the marker is set.
+/// caller must not invoke this after the marker is set. When `username`
+/// already exists its password is replaced, so that user's OAuth password
+/// connections end in the same transaction, as for any other password change.
 ///
 /// # Errors
 /// Duplicate / SQL / already completed.
@@ -121,6 +123,7 @@ pub fn bootstrap_root(
              WHERE id = ?4",
             params![password_hash, name, email, existing.id.as_bytes()],
         )?;
+        crate::oauth::revoke_password_grants(&tx, existing.id, now)?;
         existing.id
     } else {
         let id = UserId::new();
@@ -139,8 +142,9 @@ pub fn bootstrap_root(
 }
 
 /// Break-glass root reset: create/promote `username`, write PHC with
-/// `must_change_password=false`, revoke that identity's web sessions,
-/// mark bootstrap complete. Does not touch API credentials.
+/// `must_change_password=false`, revoke that identity's web sessions and
+/// OAuth password connections, mark bootstrap complete. Does not touch API
+/// credentials or the OAuth connections signed in with a key.
 ///
 /// # Errors
 /// Duplicate / SQL.
@@ -180,7 +184,8 @@ pub fn recover_root(
 }
 
 /// Replace the stored PHC, optionally force a password change, and revoke
-/// sessions. Used by admin reset-password.
+/// sessions and the user's OAuth password connections. Used by admin
+/// reset-password.
 ///
 /// # Errors
 /// Not found / SQL.
@@ -210,7 +215,8 @@ pub fn reset_human_password(
 }
 
 /// Change password for the current live session: write PHC, clear
-/// must_change, revoke other sessions, and rotate this session's hashes.
+/// must_change, revoke other sessions and the user's OAuth password
+/// connections, and rotate this session's hashes.
 ///
 /// # Errors
 /// Invalid state when the PHC changed, the user was disabled, or the

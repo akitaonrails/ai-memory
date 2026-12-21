@@ -555,6 +555,28 @@ mod tests {
         assert!(grant("api_key", "NULL").is_err());
         assert!(grant("password", "zeroblob(16)").is_err());
         assert!(grant("password", "NULL").is_ok());
+        // The prune on every issue and the cascade deletes run on the writer
+        // thread; each must use an index, not scan every row ever issued.
+        for statement in [
+            "DELETE FROM oauth_codes WHERE used_at IS NULL AND expires_at < 1",
+            "DELETE FROM oauth_tokens WHERE expires_at < 1",
+            "DELETE FROM oauth_codes WHERE user_id = zeroblob(16) \
+             AND method = 'password' AND used_at IS NULL",
+            "DELETE FROM oauth_codes WHERE api_credential_id = zeroblob(16) AND used_at IS NULL",
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH") && step.contains("INDEX idx_oauth_")),
+                "{statement}: {plan:?}"
+            );
+        }
     }
 
     /// V129 leaves every existing baton open with an unrecorded origin: NULL,

@@ -502,7 +502,9 @@ revocation path.
 
 The password-side hooks belong next to every existing
 `web_sessions::revoke_user_sessions` call in `ai-memory-store/src/users.rs`, and
-the key-side ones in `revoke_api_credential` and `rotate_api_credential`.
+in `bootstrap_root`, which replaces an existing user's password (it leaves that
+user's web sessions as they were before this change). The key-side hooks are in
+`revoke_api_credential` and `rotate_api_credential`.
 
 ### Storage
 
@@ -519,8 +521,13 @@ One migration (the next free `V<n>__oauth.sql` on the target branch) adds:
   `created_at`, `last_used_at`, `revoked_at`.
 - `oauth_tokens`: `token_hash` (32-byte primary key), `grant_id` (foreign key,
   `ON DELETE CASCADE`), `kind` (`CHECK` in `access`, `refresh`),
-  `created_at`, `expires_at`, `used_at` (refresh rotation), with an index on
-  `grant_id`.
+  `created_at`, `expires_at`, `used_at` (refresh rotation), with indexes on
+  `grant_id` and `expires_at`.
+
+`oauth_codes` is indexed on `expires_at`, `user_id` and `api_credential_id`,
+and `oauth_grants` on `user_id` and `api_credential_id`. The writer prunes
+expired rows on every issue and each cascade deletes by user or key, so these
+indexes keep those deletes off a full scan of every row ever issued.
 
 Hashes are unpeppered SHA-256, like web sessions: the secrets are 256 bits from
 the CSPRNG, so the pepper adds nothing, and password sign-in must work on a

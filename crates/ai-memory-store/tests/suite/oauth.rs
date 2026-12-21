@@ -606,8 +606,8 @@ async fn password_change_reset_and_disable_end_password_grants_only() {
 async fn revoking_or_rotating_a_key_ends_its_grants_only() {
     for rotate in [false, true] {
         let f = fixture().await;
-        let (_, by_password) = connect(&f, OAuthSignIn::Password).await;
-        let (_, by_key) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
+        let (password_grant, by_password) = connect(&f, OAuthSignIn::Password).await;
+        let (key_grant, by_key) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
         if rotate {
             let new_hash = hash_token(
                 &generate_api_key().unwrap(),
@@ -631,6 +631,19 @@ async fn revoking_or_rotating_a_key_ends_its_grants_only() {
         }
         assert!(!lookup(&f, by_key.access).await, "rotate={rotate}");
         assert!(lookup(&f, by_password.access).await, "rotate={rotate}");
+        // The grant row itself is revoked, not only hidden: a revoked key
+        // already fails the lookup, so this is what shows the cascade ran.
+        let revoked_at = |grant: uuid::Uuid| -> Option<i64> {
+            raw(&f)
+                .query_row(
+                    "SELECT revoked_at FROM oauth_grants WHERE id = ?1",
+                    [grant.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(revoked_at(key_grant).is_some(), "rotate={rotate}");
+        assert!(revoked_at(password_grant).is_none(), "rotate={rotate}");
     }
 }
 
@@ -894,10 +907,12 @@ async fn code_issuance_rechecks_the_credential_in_its_transaction() {
         MustChange,
         StaleKey,
         RevokedKey,
+        ExpiredKey,
         ForeignKey,
         Mismatch,
         FreshPassword,
         FreshKey,
+        KeyExpiringLater,
     }
     for case in [
         Case::StalePassword,
@@ -905,10 +920,12 @@ async fn code_issuance_rechecks_the_credential_in_its_transaction() {
         Case::MustChange,
         Case::StaleKey,
         Case::RevokedKey,
+        Case::ExpiredKey,
         Case::ForeignKey,
         Case::Mismatch,
         Case::FreshPassword,
         Case::FreshKey,
+        Case::KeyExpiringLater,
     ] {
         let f = fixture().await;
         let phc = user_phc(&f);
@@ -927,7 +944,12 @@ async fn code_issuance_rechecks_the_credential_in_its_transaction() {
                     .execute("UPDATE users SET must_change_password = 1", [])
                     .unwrap();
             }
-            Case::StaleKey | Case::RevokedKey | Case::ForeignKey | Case::FreshKey => {
+            Case::StaleKey
+            | Case::RevokedKey
+            | Case::ExpiredKey
+            | Case::ForeignKey
+            | Case::FreshKey
+            | Case::KeyExpiringLater => {
                 code = new_code(&f, OAuthSignIn::ApiKey(f.credential_id));
                 code.proof = SignInProof::ApiKeyHash(old_key);
                 match case {
@@ -947,6 +969,18 @@ async fn code_issuance_rechecks_the_credential_in_its_transaction() {
                             .writer
                             .revoke_api_credential(f.credential_id)
                             .await
+                            .unwrap();
+                    }
+                    // The key expired after it was checked on the page.
+                    Case::ExpiredKey => {
+                        raw(&f)
+                            .execute("UPDATE api_credentials SET expires_at = 5", [])
+                            .unwrap();
+                    }
+                    // Control: an expiry still ahead does not refuse it.
+                    Case::KeyExpiringLater => {
+                        raw(&f)
+                            .execute("UPDATE api_credentials SET expires_at = ?1", [i64::MAX / 2])
                             .unwrap();
                     }
                     Case::ForeignKey => {
@@ -979,7 +1013,10 @@ async fn code_issuance_rechecks_the_credential_in_its_transaction() {
         let count: i64 = raw(&f)
             .query_row("SELECT COUNT(*) FROM oauth_codes", [], |r| r.get(0))
             .unwrap();
-        if matches!(case, Case::FreshPassword | Case::FreshKey) {
+        if matches!(
+            case,
+            Case::FreshPassword | Case::FreshKey | Case::KeyExpiringLater
+        ) {
             result.unwrap_or_else(|e| panic!("{case:?}: {e}"));
             assert_eq!(count, 1, "{case:?}");
         } else {
@@ -1045,4 +1082,83 @@ async fn refresh_is_rejected_for_a_password_grant_of_a_disabled_user() {
         .await
         .unwrap();
     assert_eq!(outcome, RefreshOutcome::Rejected);
+}
+
+/// `bootstrap_root` on an existing user replaces their password, so their
+/// password connections end with it, like any other password change. Key
+/// connections and other users' connections are untouched.
+#[tokio::test]
+async fn bootstrapping_root_over_an_existing_user_ends_their_password_grants() {
+    let f = fixture().await;
+    let (_, by_password) = connect(&f, OAuthSignIn::Password).await;
+    let (_, by_key) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
+    // Control: another user's password connection.
+    let phc = ai_memory_store::password::hash_password("another-password-1".into())
+        .await
+        .unwrap();
+    let bob = f
+        .store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "bob".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            Some(phc.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    let hash = code_hash();
+    f.store
+        .writer
+        .insert_oauth_code(
+            hash,
+            NewAuthorizationCode {
+                user_id: bob,
+                proof: SignInProof::PasswordHash(phc),
+                ..new_code(&f, OAuthSignIn::Password)
+            },
+        )
+        .await
+        .unwrap();
+    let (pair, bobs) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .exchange_oauth_code(hash, binding(), VERIFIER.into(), pair)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExchangeOutcome::Issued { .. }));
+    assert!(lookup(&f, by_password.access).await);
+
+    let new_phc = ai_memory_store::password::hash_password("bootstrap-password-1".into())
+        .await
+        .unwrap();
+    f.store
+        .writer
+        .bootstrap_root("alice".into(), None, None, new_phc)
+        .await
+        .unwrap();
+    assert!(!lookup(&f, by_password.access).await, "access survived");
+    let (pair, _) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .refresh_oauth_tokens(
+            by_password.refresh,
+            binding().client_id,
+            RESOURCE.into(),
+            pair,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, RefreshOutcome::Rejected, "refresh survived");
+    assert!(
+        lookup(&f, by_key.access).await,
+        "the key grant follows its key"
+    );
+    assert!(lookup(&f, bobs.access).await, "another user's grant ended");
 }

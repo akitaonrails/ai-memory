@@ -46,6 +46,13 @@ CREATE TABLE oauth_codes (
     CHECK ((method = 'api_key') = (api_credential_id IS NOT NULL))
 );
 
+-- Every code issue, exchange and refresh prunes expired codes, and each
+-- cascade deletes a user's or a key's pending codes, all on the writer
+-- thread: without these the deletes scan every code ever issued.
+CREATE INDEX idx_oauth_codes_expires ON oauth_codes(expires_at);
+CREATE INDEX idx_oauth_codes_user ON oauth_codes(user_id);
+CREATE INDEX idx_oauth_codes_api_credential ON oauth_codes(api_credential_id);
+
 CREATE TABLE oauth_tokens (
     token_hash BLOB NOT NULL PRIMARY KEY CHECK (length(token_hash) = 32),
     grant_id   BLOB NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
@@ -56,3 +63,5 @@ CREATE TABLE oauth_tokens (
 );
 
 CREATE INDEX idx_oauth_tokens_grant ON oauth_tokens(grant_id);
+-- The prune on every issue deletes expired tokens by expiry.
+CREATE INDEX idx_oauth_tokens_expires ON oauth_tokens(expires_at);

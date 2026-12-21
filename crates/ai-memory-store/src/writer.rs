@@ -4013,7 +4013,9 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// One-shot root bootstrap. `password_hash` is already Argon2id PHC.
+    /// One-shot root bootstrap. `password_hash` is already Argon2id PHC. An
+    /// existing user's password is replaced, which ends their OAuth password
+    /// connections.
     ///
     /// # Errors
     /// Writer closed, duplicate identity, already completed, SQL.
@@ -4036,7 +4038,8 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Break-glass root reset. Does not touch API credentials.
+    /// Break-glass root reset. Revokes that identity's web sessions and OAuth
+    /// password connections; does not touch API credentials.
     ///
     /// # Errors
     /// Writer closed, duplicate, SQL.
@@ -4181,7 +4184,8 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Admin password reset. Revokes web sessions.
+    /// Admin password reset. Revokes web sessions and the user's OAuth
+    /// password connections.
     ///
     /// # Errors
     /// Writer closed / SQL.
@@ -4202,7 +4206,8 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Enable or disable human login. Disable revokes sessions.
+    /// Enable or disable human login. Disable revokes sessions and the user's
+    /// OAuth password connections.
     ///
     /// # Errors
     /// Last recoverable root, writer closed, SQL.
@@ -4240,7 +4245,8 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Change password for the current session and rotate its cookies.
+    /// Change password for the current session and rotate its cookies. Other
+    /// sessions and the user's OAuth password connections are revoked.
     ///
     /// # Errors
     /// Concurrent password change, writer closed, SQL.
@@ -4389,7 +4395,8 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Rotate a native API credential hash and un-revoke it.
+    /// Rotate a native API credential hash and un-revoke it. The OAuth
+    /// connections signed in with the old key end.
     ///
     /// # Errors
     /// Duplicate hash, writer closed, SQL.
@@ -4410,7 +4417,8 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Revoke a native API credential. Idempotent.
+    /// Revoke a native API credential and end the OAuth connections signed in
+    /// with it. Idempotent.
     ///
     /// # Errors
     /// Writer closed / SQL.

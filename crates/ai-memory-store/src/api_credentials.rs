@@ -98,7 +98,8 @@ pub fn count_active_api_credentials_for_user(
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
-/// Rotate: write a new hash on the same id, clear revoked_at.
+/// Rotate: write a new hash on the same id, clear revoked_at, and end the
+/// OAuth connections signed in with the old key (and drop its unused codes).
 ///
 /// # Errors
 /// Duplicate hash / SQL / not found.
@@ -124,7 +125,8 @@ pub fn rotate_api_credential(
     Ok(rows > 0)
 }
 
-/// Revoke. Idempotent.
+/// Revoke, ending the OAuth connections signed in with the key (and dropping
+/// its unused codes). Idempotent.
 ///
 /// # Errors
 /// SQL failures.
