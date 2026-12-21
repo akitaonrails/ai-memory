@@ -295,7 +295,6 @@ version in [`docs/changelog/`](docs/changelog/):
   (`acme-api`), then the folder name. Builds installed from the source tree
   earlier always used the folder name; when history stays behind under it, the
   plugin logs the exact lossless commands and moves nothing itself. (#2183, #2673)
-
 - `ai-memory doctor` now reports installed Claude Code settings hooks that
   carry no bounded timeout. An install made before `install-hooks` wrote one
   leaves every event on the harness's 600-second default, which no other
@@ -457,28 +456,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Redacted single-quoted secrets whole. `DB_PASSWORD='two words'` lost only its
-  first word and stored the rest, and a compact Python or Node dict lost every
-  field after the secret. A value now ends at its closing quote, `\'`, `'\''`
-  and text glued to the quote included, also when the command is stored inside
-  JSON. (#3071)
-- Refused `from: "default"` in `POST /admin/merge-workspace` with `422`, as
-  `/admin/rename-workspace` already did. When `default` held no `_global` or
-  private profile yet, the merge moved its projects out and deleted and
-  tombstoned it, although hook capture and profiles find it by that name.
-  Merging another workspace into `default` still works. (#3074)
-- Read page titles from every CommonMark `#` heading: with 1-3 leading spaces,
-  a tab after the `#`, or closing `#`s (`# Title ###`), which used to end up in
-  the title. An empty heading such as `# ###` is skipped. `/web`, the duplicate
-  page check and the importer read titles the same way, and a page indexed
-  under the older title still shows its heading once. (#3073)
-- Named the local embedding model download before it happens. `ai-memory setup`
-  (terminal, `--plan --json` and `--web`), `ai-memory init` and the macOS menu
-  bar app now say which model the next server start downloads, its approximate
-  size and source, that no user data is sent, and that
-  `embedding_provider = "none"` turns it off. Nothing is shown when no download
-  will happen. `docs/windows.md` now also describes what `setup` does on Windows
-  in terms an antivirus administrator can check. (#2772)
 - Fixed two `ai-memory run` sessions on one server reading and writing each
   other's memory. MCP calls that name no scope now go to the project the run was
   launched in, whichever project was active last and also after Claude Code's
@@ -551,6 +528,38 @@ version in [`docs/changelog/`](docs/changelog/):
   serde-saphyr 1.x refused these pages; serde-saphyr 3 reads them as libyaml
   did. Frontmatter written by ai-memory no longer leaves trailing spaces on
   the blank lines of a multi-line value. (#2850)
+
+## [3.7.7] - 2026-12-21
+
+### Fixed
+
+- Redacted single-quoted secrets whole. `DB_PASSWORD='two words'` lost only its
+  first word and stored the rest, and a compact Python or Node dict lost every
+  field after the secret. A value now ends at its closing quote, `\'`, `'\''`
+  and text glued to the quote included, also when the command is stored inside
+  JSON. (#3071)
+- Refused `from: "default"` in `POST /admin/merge-workspace` with `422`, as
+  `/admin/rename-workspace` already did. When `default` held no `_global` or
+  private profile yet, the merge moved its projects out and deleted and
+  tombstoned it, although hook capture and profiles find it by that name.
+  Merging another workspace into `default` still works. (#3074)
+- Read page titles from every CommonMark `#` heading: with 1-3 leading spaces,
+  a tab after the `#`, or closing `#`s (`# Title ###`), which used to end up in
+  the title. An empty heading such as `# ###` is skipped. `/web`, the duplicate
+  page check and the importer read titles the same way, and a page indexed
+  under the older title still shows its heading once. (#3073)
+- Named the local embedding model download before it happens. `ai-memory setup`
+  (terminal, `--plan --json` and `--web`), `ai-memory init` and the macOS menu
+  bar app now say which model the next server start downloads, its approximate
+  size and source, that no user data is sent, and that
+  `embedding_provider = "none"` turns it off. Nothing is shown when no download
+  will happen. `docs/windows.md` now also describes what `setup` does on Windows
+  in terms an antivirus administrator can check. (#2772)
+- Removed the setup examples for twelve third-party AI gateways from the install
+  and provider guides. Several came from the vendors themselves, and the
+  guides should not read as an endorsement. Nothing changes for an install that
+  uses one: `openai-compat` still accepts any compatible base URL, and the guide
+  now explains how to set it.
 
 ## [3.7.6] - 2026-12-21
 
@@ -9023,7 +9032,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.6...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.7...HEAD
+[3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
 [3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
 [3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4

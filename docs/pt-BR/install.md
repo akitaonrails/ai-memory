@@ -3525,7 +3525,6 @@ Se você definir apenas o provedor, o ai-memory escolhe um padrão sensato:
 | `AI_MEMORY_LLM_PROVIDER=opencode` | `mimo-v2.6-flash` | API em nuvem do [OpenCode](https://opencode.ai). O padrão é o endpoint **Go**, `opencode.ai/zen/go/v1`, um subconjunto de modelos otimizado para custos. Modelos Responses publicados, incluindo GPT-5.6 Luna e GPT-6 Luna, usam `/responses`; modelos Claude e Qwen Messages compatíveis usam `/messages`. MiniMax M3/M2.7 e Qwen3.8 Max usam Messages no Go e Chat Completions no Zen; modelos Go Muse Contributor usam Responses. Alterar a URL base seleciona novamente o transporte e preserva as configurações da requisição. Consulte as tabelas de endpoints do [Go](https://opencode.ai/docs/go/#endpoints) e [Zen](https://opencode.ai/docs/zen/#endpoints). Para o catálogo completo do **Zen**, defina `AI_MEMORY_LLM_BASE_URL=https://opencode.ai/zen/v1` mais um `AI_MEMORY_LLM_MODEL` dele, como `claude-sonnet-5-5`; o id do modelo padrão é o do Go. As requisições identificam o ai-memory por versão e reutilizam um cabeçalho de sessão em tentativas relacionadas. Ambos os endpoints aceitam `OPENCODE_API_KEY` (chave de `opencode.ai/auth`). Alias: `opencode-zen` (histórico); ele seleciona o Go como os outros, e o endpoint é escolhido pela URL base, não pelo alias, sem troca automática de produto de faturamento. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` | `text-embedding-3-small` (1536-dim) | 5× mais econômico do que `-3-large` com perda marginal de recall. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://openrouter.ai/api/v1` | `openai/text-embedding-3-small` via [OpenRouter](https://openrouter.ai) | Usa `EMBEDDING_API_KEY`, caso contrário reutiliza `LLM_API_KEY` ou `OPENAI_API_KEY`, com o cliente de embedding compatível com a OpenAI. |
-| `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://api.orcarouter.ai/v1` | `openai/text-embedding-3-small` via [OrcaRouter](https://www.orcarouter.ai) | Usa `EMBEDDING_API_KEY`, caso contrário reutiliza `LLM_API_KEY`, com o cliente de embedding compatível com a OpenAI. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=voyage` | `voyage-3` (1024-dim) | Recomendação atual de uso geral da Voyage. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=google` / `gemini` | `gemini-embedding-001` (768-dim) | Embeddings hospedados pelo Google via `embedContent`. Defina `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`). |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai-compat` | sem padrão; defina o modelo, dimensão e base URL explicitamente | Mecanismos auto-hospedados (Ollama, LM Studio, vLLM). Sem chave por padrão; `EMBEDDING_API_KEY`, ou `LLM_API_KEY`, é enviada como um token bearer quando presente (gateways). Exemplo: `AI_MEMORY_EMBEDDING_BASE_URL=http://localhost:11434/v1`, `AI_MEMORY_EMBEDDING_MODEL=nomic-embed-text`, `AI_MEMORY_EMBEDDING_DIM=768`. Mudar uma configuração existente de `openai`+base-URL para `openai-compat` altera a tripla `{provider, model, dim}` armazenada, portanto execute `ai-memory embed --force` para recriar os embeddings. Modelos assimétricos exigem `AI_MEMORY_EMBEDDING_QUERY_PREFIX` / `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX`, por exemplo, `nvidia/Nemotron-3-Embed-1B-BF16` espera `query: ` / `passage: `. Consulte [`docs/llm-providers.md`](llm-providers.md) para isso e para Qwen3-Embedding/E5 com ajuste de instruções, que necessitam de um formato diferente (somente consulta). |
@@ -3778,195 +3777,14 @@ modelos Gemini 2.5 (`0` para `none` em Flash/Flash-Lite, `1024`/`8192`/`24576`
 nos demais casos); deixá-la indefinida mantém `thinkingBudget: 0` em 2.5/3.5/3.8
 Flash não-lite e omite `thinkingConfig` nos demais. Copilot e Cursor ignoram a chave.
 
-[Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) usa o
-mesmo provedor; nenhum provedor de ai-memory específico do Atlas é necessário. Passe sua chave de API
-por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.atlascloud.ai/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.5-flash
--e LLM_API_KEY="$ATLASCLOUD_API_KEY"
-```
-
-Substitua o modelo por outro id de modelo atual do Atlas quando necessário. O ai-memory
-não seleciona um padrão para endpoints de compatibilidade hospedados.
-
-[OrcaRouter](https://www.orcarouter.ai) usa o mesmo provedor; nenhum
-provedor de ai-memory específico do OrcaRouter é necessário. Passe sua chave de API por meio da
-credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.orcarouter.ai/v1
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o
--e LLM_API_KEY=sk-orca-...
-```
-
-Substitua o modelo por outro id de modelo atual do OrcaRouter (mesmo
-formato `provider/model` do OpenRouter, por exemplo `anthropic/claude-sonnet-4.6` ou
-`deepseek/deepseek-v4-flash`) quando necessário.
-
-[Cheaper Inference](https://cheaperinference.com) é um gateway de LLM compatível
-com a OpenAI que anuncia modelos abaixo da tabela de preços de cada laboratório. Ele usa
-o mesmo provedor; nenhum provedor dedicado do ai-memory é necessário.
-Passe sua chave de API por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.cheaperinference.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.4-mini
--e LLM_API_KEY=ci_live_...
-```
-
-Ids de modelo são simples, sem um prefixo `provider/`. Substitua o modelo por
-outro id de modelo atual do Cheaper Inference (por exemplo `claude-haiku-4.5` ou
-`deepseek-v4-flash`) quando necessário. O Cheaper Inference serve apenas modelos de chat
-e não possui endpoint de embeddings; configure embeddings separadamente.
-
-O [API Route](https://www.api-route.com/) também usa o provedor `openai-compat`
-existente. Forneça uma chave do API Route e um ID de modelo do seu
-[catálogo atual](https://www.api-route.com/pricing):
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://global.api-route.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.5
--e LLM_API_KEY="$API_ROUTE_API_KEY"
-```
-
-Substitua `gpt-5.5` pelo ID exato do modelo que você pretende usar. Como em outros
-endpoints de compatibilidade hospedados, nenhum provedor dedicado do ai-memory é necessário.
-Configure embeddings separadamente se o modelo escolhido do API Route não
-fornecer um endpoint de embeddings compatível com a OpenAI.
-
-O [FutureInfra](https://futureinfra.ai/ai/) é um roteador de API de IA compatível
-com a OpenAI e usa o mesmo provedor; nenhum provedor dedicado do ai-memory é necessário.
-Sua base compatível com a OpenAI é `https://futureinfra.ai/v1/ai`. Esse caminho não
-termina em um segmento de versão, portanto passe a URL completa do Chat Completions (o ai-memory
-usa uma URL base que já termina em `/chat/completions` como está). Passe sua chave
-de API por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://futureinfra.ai/v1/ai/chat/completions
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o-mini
--e LLM_API_KEY="$FUTUREINFRA_API_KEY"
-```
-
-Ids de modelo usam o formato `provider/model`, por exemplo `anthropic/claude-sonnet-4` ou
-`deepseek/deepseek-chat`; `GET https://futureinfra.ai/v1/ai/models` lista os
-ids atuais. Chaves são criadas no
-[console do FutureInfra](https://futureinfra.ai/console/?screen=ai-router). Este
-exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [Standard Compute](https://standardcompute.com) é um gateway de LLM compatível
-com a OpenAI e também usa o provedor `openai-compat` existente. Informe uma
-chave de API do Standard Compute:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
--e AI_MEMORY_LLM_MODEL=standardcompute
--e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
-```
-
-O id de modelo `standardcompute` é roteado: cada requisição segue para um modelo
-capaz dentre os que você habilitou. Para fixar um modelo específico, use um id de
-`GET https://api.stdcmpt.com/v1/models`. Consulte a
-[documentação do Standard Compute](https://docs.standardcompute.com) para detalhes.
-Este exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [LLMTR](https://llmtr.com) é um gateway pré-pago de LLM compatível com a OpenAI
-e também usa o provedor `openai-compat` existente. Crie uma chave em
-https://llmtr.com/dashboard/keys e passe-a pela credencial genérica de
-compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
--e LLM_API_KEY="$LLMTR_API_KEY"
-```
-
-Ids de modelo usam o formato `vendor/model`, por exemplo `qwen/qwen3.8-flash` ou
-`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` é público e lista
-os ids atuais. Alguns modelos dessa listagem suportam apenas a API Responses,
-portanto escolha um cujo `supported_endpoints` inclua `/v1/chat/completions`.
-Este exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [Morse](https://trymorse.ai/inference) é um gateway de LLM compatível com a
-OpenAI e também usa o provedor `openai-compat` existente. Crie uma chave em
-https://console.trymorse.ai e passe-a pela credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
--e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
--e LLM_API_KEY="$MORSE_API_KEY"
-```
-
-Ids de modelo usam o formato `vendor/model`, por exemplo `z-ai/glm-5.3` ou
-`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` é público e
-lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/inference/docs)
-para detalhes. Este exemplo configura apenas o LLM; configure embeddings
-separadamente.
-
-O [Infer](https://infer.flow7.org) é uma API pré-paga compatível com a OpenAI
-para modelos GPT, Claude, Gemini e Grok e também usa o provedor `openai-compat`
-existente. Crie uma chave em https://infer.flow7.org/app#/keys e passe-a pela
-credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
--e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
--e LLM_API_KEY="$INFER_API_KEY"
-```
-
-Ids de modelo usam o formato `infer/model:route`, por exemplo
-`infer/claude-opus-5-5:low-cost` ou `infer/grok-4.7:official`. O sufixo seleciona
-a rota (`:low-cost`, `:balanced`, `:stable` ou `:official`);
-https://infer.flow7.org/models lista os IDs de modelo atuais. Consulte a
-[documentação do Infer](https://infer.flow7.org/docs) para detalhes. Este exemplo
-configura apenas o LLM; configure embeddings separadamente.
-
-O [Nodecode](https://nodecode.ai) expõe um endpoint de chat compatível com a
-OpenAI e também usa o provedor `openai-compat` existente. Passe sua chave
-`sk-nc-...` pela credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
--e AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
--e LLM_API_KEY="$NODECODE_API_KEY"
-```
-
-Se a saída de raciocínio ocupar o orçamento de tokens em chamadas estruturadas
-de consolidação em JSON, defina `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`.
-Consulte a [documentação do Nodecode](https://nodecode.ai/docs/cyber) para
-detalhes. Este exemplo configura apenas o LLM; configure embeddings
-separadamente.
-
-O [AssetFeed](https://assetfeed.com/models/embeddings) fornece um endpoint de
-embeddings no formato da OpenAI e funciona com o embedder `openai-compat`. Crie
-uma chave em https://assetfeed.com/api-keys e passe-a por `EMBEDDING_API_KEY`.
-A URL base é o endpoint completo, pois o ai-memory usa uma URL base que já
-termina em `/embeddings` sem modificá-la:
-
-```bash
--e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
--e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
--e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
--e AI_MEMORY_EMBEDDING_DIM=768
--e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
-```
-
-Mantenha `AI_MEMORY_EMBEDDING_DIM=768` (a dimensão padrão de vetor do endpoint;
-o ai-memory não envia um parâmetro de substituição `dimensions`). Consulte a
-[documentação do AssetFeed](https://assetfeed.com/models/embeddings/api) para
-detalhes. Este exemplo configura apenas os embeddings; configure o LLM
-separadamente.
+Qualquer outro serviço compatível com OpenAI, hospedado ou seu, usa as mesmas
+quatro configurações: o provedor, a URL base, um id de modelo do catálogo dele e a
+chave em `LLM_API_KEY`. O ai-memory acrescenta `/chat/completions` a uma URL base
+que termina em um segmento de versão, como `/v1`, e `/v1/chat/completions` a
+qualquer outra. Se o serviço usa um caminho diferente, defina a URL completa
+terminada em `/chat/completions`, que é usada como está. O provedor escolhido
+recebe o conteúdo das sessões que o ai-memory consolida, então escolha um em que
+você confie.
 
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
