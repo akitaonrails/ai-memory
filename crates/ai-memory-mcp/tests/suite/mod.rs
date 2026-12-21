@@ -43,6 +43,7 @@ mod mcp_stateless_http;
 mod message_routes;
 mod oauth_bearer;
 mod oauth_clients;
+mod oauth_token;
 mod proxy_reserved_scopes;
 mod query_answer;
 mod query_default_limit;

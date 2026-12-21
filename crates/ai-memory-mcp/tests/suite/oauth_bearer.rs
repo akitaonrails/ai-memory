@@ -23,8 +23,8 @@ use axum::{Router, response::Response};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+pub(super) const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+pub(super) const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const RESOURCE: &str = "https://m.example/mcp";
 const METADATA: &str = "https://m.example/.well-known/oauth-protected-resource/mcp";
 const ROOT: &str = "root-bearer-for-oauth-tests";
@@ -96,7 +96,7 @@ async fn issue_token(store: &Store, username: &str, resource: &str) -> String {
     access
 }
 
-async fn create_user(store: &Store, username: &str, role: UserRole) {
+pub(super) async fn create_user(store: &Store, username: &str, role: UserRole) {
     let phc = ai_memory_store::password::hash_password("password-for-test".into())
         .await
         .unwrap();
