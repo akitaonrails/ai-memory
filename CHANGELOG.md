@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.7.7] - 2026-12-21
+
 ### Fixed
 
 - Redacted single-quoted secrets whole. `DB_PASSWORD='two words'` lost only its
@@ -8507,7 +8509,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.6...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.7...HEAD
+[3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
 [3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
 [3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
