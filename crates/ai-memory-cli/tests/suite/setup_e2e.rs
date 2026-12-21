@@ -317,8 +317,13 @@ fn init_force_announces_the_model_from_the_replacement_config() {
     }
     // Even when the old file and the shell agreed, the shell still wins.
     let disabled = "embedding_provider = \"none\"\n";
-    let quiet = run(disabled, &[("AI_MEMORY_EMBEDDING_PROVIDER", "none")]);
-    assert!(!quiet.contains("huggingface.co"), "{quiet}");
+    for key in [
+        "AI_MEMORY_EMBEDDING_PROVIDER",
+        "AI_MEMORY_embedding_provider",
+    ] {
+        let quiet = run(disabled, &[(key, "none")]);
+        assert!(!quiet.contains("huggingface.co"), "{key}: {quiet}");
+    }
     let notice = run(
         disabled,
         &[("AI_MEMORY_EMBEDDING_MODEL", "multilingual-e5-small")],
