@@ -224,6 +224,41 @@ async fn documents_are_validated() {
             Some(()),
         ),
         (
+            "private_key_jwt with no list",
+            json(&doc(
+                r#""redirect_uris":["http://localhost/cb"],"token_endpoint_auth_method":"private_key_jwt""#,
+            )),
+            Some(()),
+        ),
+        (
+            "private_key_jwt with a list that lacks none",
+            json(&doc(
+                r#""redirect_uris":["http://localhost/cb"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["private_key_jwt"]"#,
+            )),
+            Some(()),
+        ),
+        (
+            "client_secret_basic with a list that lacks none",
+            json(&doc(
+                r#""redirect_uris":["http://localhost/cb"],"token_endpoint_auth_method":"client_secret_basic","token_endpoint_auth_methods_supported":["client_secret_basic"]"#,
+            )),
+            Some(()),
+        ),
+        (
+            "auth methods list that is a string",
+            json(&doc(
+                r#""redirect_uris":["http://localhost/cb"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":"none""#,
+            )),
+            Some(()),
+        ),
+        (
+            "auth methods list with a non-string entry",
+            json(&doc(
+                r#""redirect_uris":["http://localhost/cb"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none",1]"#,
+            )),
+            Some(()),
+        ),
+        (
             "grant_types without authorization_code",
             json(&doc(
                 r#""redirect_uris":["http://localhost/cb"],"grant_types":["implicit"]"#,
@@ -280,6 +315,37 @@ async fn documents_are_validated() {
         meta.redirect_uris,
         ["http://localhost/callback", "http://127.0.0.1/callback"]
     );
+}
+
+/// ChatGPT's published document: the legacy singular method is
+/// `private_key_jwt`, but `none` is in its supported list, so it signs in as a
+/// public PKCE client.
+const CHATGPT: &str = r#"{"client_id":"{ORIGIN}/oauth/client.json","client_name":"ChatGPT","redirect_uris":["{ORIGIN}/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"response_types":["code"]}"#;
+
+/// VS Code's shape: `none`, a loopback redirect and one on its own origin.
+const VSCODE: &str = r#"{"client_id":"{ORIGIN}/oauth/client-metadata.json","client_name":"Visual Studio Code","redirect_uris":["http://127.0.0.1:33418/","{ORIGIN}/redirect"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}"#;
+
+#[tokio::test]
+async fn a_document_that_lists_none_next_to_another_method_is_accepted() {
+    let (origin, _) = serve(vec![("/oauth/client.json", json(CHATGPT))]).await;
+    let meta = registry(&origin)
+        .resolve(&format!("{origin}/oauth/client.json"))
+        .await
+        .unwrap();
+    assert_eq!(meta.client_name.as_deref(), Some("ChatGPT"));
+    assert_eq!(
+        meta.redirect_uris,
+        [format!("{origin}/connector_platform_oauth_redirect")]
+    );
+
+    // Control: VS Code's document, which declares `none`, is accepted.
+    let (origin, _) = serve(vec![("/oauth/client-metadata.json", json(VSCODE))]).await;
+    let meta = registry(&origin)
+        .resolve(&format!("{origin}/oauth/client-metadata.json"))
+        .await
+        .unwrap();
+    assert_eq!(meta.client_name.as_deref(), Some("Visual Studio Code"));
+    assert_eq!(meta.redirect_uris.len(), 2);
 }
 
 #[tokio::test]

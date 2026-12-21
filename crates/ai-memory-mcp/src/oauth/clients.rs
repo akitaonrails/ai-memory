@@ -279,10 +279,18 @@ fn validate(client_id: &str, body: &[u8]) -> Result<ClientMetadata, ClientError>
             })?;
         redirect_uris.push(uri.to_owned());
     }
+    // This server only ever authenticates public PKCE clients, so a document
+    // may name another method as its preference as long as it also lists
+    // `none` as acceptable. ChatGPT's does: it picks the method from the
+    // intersection of its list and the server's, and ours offers only `none`.
+    // The token endpoint never accepts a secret or a signed assertion.
     if let Some(method) = obj.get("token_endpoint_auth_method")
         && method.as_str() != Some("none")
+        && !offers_none(obj.get("token_endpoint_auth_methods_supported"))
     {
-        return Err(invalid("token_endpoint_auth_method must be none"));
+        return Err(invalid(
+            "token_endpoint_auth_method must be none, or token_endpoint_auth_methods_supported must list none",
+        ));
     }
     if !lists(obj.get("grant_types"), "authorization_code") {
         return Err(invalid("grant_types must include authorization_code"));
@@ -299,6 +307,13 @@ fn validate(client_id: &str, body: &[u8]) -> Result<ClientMetadata, ClientError>
         client_id: client_id.to_owned(),
         client_name,
         redirect_uris,
+    })
+}
+
+/// True when the field is an array of strings that contains `none`.
+fn offers_none(field: Option<&Value>) -> bool {
+    field.and_then(Value::as_array).is_some_and(|a| {
+        a.iter().all(Value::is_string) && a.iter().any(|x| x.as_str() == Some("none"))
     })
 }
 
