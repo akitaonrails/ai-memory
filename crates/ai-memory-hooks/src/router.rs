@@ -2745,6 +2745,8 @@ pub struct HandoffQuery {
     /// Invocation-scoped managed run. When present, workstream delta delivery
     /// replaces (and never consumes) the legacy single-use handoff.
     pub managed_run: Option<String>,
+    /// Symlink-free spelling of `cwd`, for the managed-run boundary only.
+    pub managed_cwd: Option<String>,
     /// Native session identifier observed in the SessionStart payload.
     pub session_id: Option<String>,
     /// Optional SessionStart `source` (`startup`, `clear`, `resume`, `compact`)
@@ -3359,6 +3361,22 @@ async fn fetch_and_accept_handoff_at_for_caller(
     ))
 }
 
+/// The spelling of an event's directory to compare with its managed run's.
+///
+/// `ai-memory run` records the kernel's symlink-free working directory, while
+/// a harness that trusts `$PWD` (Antigravity does) reports the
+/// shell's logical path. The client then also sends the symlink-free spelling,
+/// because only it can resolve its own filesystem. Both values come from the
+/// same caller, so preferring one admits nothing the other could not claim.
+/// Scope resolution and capture policy keep the reported `cwd`.
+fn managed_boundary_cwd<'a>(cwd: Option<&'a str>, resolved: Option<&'a str>) -> Option<&'a str> {
+    cwd.map(|cwd| {
+        resolved
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(cwd)
+    })
+}
+
 struct ManagedHookHint<'a> {
     run: Option<&'a str>,
     agent: AgentKind,
@@ -3483,7 +3501,7 @@ async fn resolve_authorized_startup_scope_for_caller(
         ManagedHookHint {
             run: query.managed_run.as_deref(),
             agent,
-            cwd: query.cwd.as_deref(),
+            cwd: managed_boundary_cwd(query.cwd.as_deref(), query.managed_cwd.as_deref()),
             native_session: query.session_id.as_deref(),
             session_start: true,
             session_boundary: ai_memory_store::ManagedSessionBoundary::from_session_start(
@@ -4219,9 +4237,7 @@ async fn fetch_managed_context(
             return Ok(ManagedStartup::Absent);
         }
     };
-    let Some(cwd) = query
-        .cwd
-        .as_deref()
+    let Some(cwd) = managed_boundary_cwd(query.cwd.as_deref(), query.managed_cwd.as_deref())
         .filter(|value| !value.trim().is_empty())
     else {
         warn!(managed_run = %run_id, "managed SessionStart has no checkout cwd");
@@ -6874,7 +6890,7 @@ async fn process_authorized(
         ManagedHookHint {
             run: env.managed_run.as_deref(),
             agent: env.agent,
-            cwd: env.cwd.as_deref(),
+            cwd: managed_boundary_cwd(env.cwd.as_deref(), env.managed_cwd.as_deref()),
             native_session: env.session_id.as_deref(),
             session_start: env.event == HookEvent::SessionStart,
             // Claude Code documents `clear` and `resume` separately from
@@ -20031,6 +20047,82 @@ pub(crate) mod tests {
         );
     }
 
+    /// A harness that trusts `$PWD` reports the symlinked path of the checkout
+    /// the run recorded symlink-free. Nothing links such a run beforehand, so
+    /// refusing the spelling refused every event of the conversation.
+    #[tokio::test]
+    async fn managed_run_captures_a_conversation_reported_through_a_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(make_state(&tmp).await);
+        let run = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: "symlink-repo".into(),
+                worktree_fingerprint: "symlink-tree".into(),
+                cwd: "/mnt/data/checkout".into(),
+                agent: AgentKind::AntigravityCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "symlink-test".into(),
+            })
+            .await
+            .unwrap();
+        let item = |event: &str, native: &str, managed_cwd: &str| HookBatchItem {
+            url: format!(
+                "http://h/hook?event={event}&agent=antigravity-cli&managed_run={}{managed_cwd}",
+                run.run_id
+            ),
+            body: serde_json::json!({
+                "conversationId": native,
+                "workspacePaths": ["/home/me/checkout"],
+                "prompt": "through the link",
+            }),
+        };
+        let response = handle_hook_batch(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(vec![
+                // Control: the bare link names no directory the run knows.
+                item("user-prompt-submit", "other-conversation", ""),
+                item(
+                    "session-start",
+                    "new-conversation",
+                    "&managed_cwd=%2Fmnt%2Fdata%2Fcheckout",
+                ),
+                item(
+                    "user-prompt-submit",
+                    "new-conversation",
+                    "&managed_cwd=%2Fmnt%2Fdata%2Fcheckout",
+                ),
+            ]),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            ack["results"],
+            serde_json::json!([
+                { "index": 0, "outcome": "dropped_invalid" },
+                { "index": 1, "outcome": "stored" },
+                { "index": 2, "outcome": "stored" }
+            ])
+        );
+        assert_eq!(
+            run_native_session(&state, run.run_id).await.as_deref(),
+            Some("new-conversation")
+        );
+    }
+
     #[tokio::test]
     async fn managed_project_id_pins_startup_and_capture_without_accepting_foreign_hooks() {
         let tmp = TempDir::new().unwrap();
@@ -20159,6 +20251,25 @@ pub(crate) mod tests {
                 "{case} captured data before refusal"
             );
         }
+        // A resolved spelling outside the checkout is refused like any other
+        // foreign directory, and never replaces a missing cwd.
+        for (cwd, resolved) in [
+            (Some("/tmp/scratch"), "/tmp/foreign"),
+            (Some("/link/scratch"), "/tmp/foreign"),
+            (Some("/link/scratch"), " "),
+            (None, "/tmp/scratch"),
+        ] {
+            let mut rejected = event("resolved-cwd");
+            rejected.cwd = cwd.map(str::to_owned);
+            rejected.managed_cwd = Some(resolved.into());
+            assert!(
+                process(&state, rejected, Some(alice.clone()), Vec::new())
+                    .await
+                    .is_err(),
+                "{cwd:?} / {resolved:?}"
+            );
+        }
+        assert_eq!(run_native_session(&state, run.run_id).await, None);
         let query = HandoffQuery {
             managed_run: Some(run.run_id.to_string()),
             session_id: Some("pinned-native".into()),
