@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="{{ i18n.tag() }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ i18n.text("web-oauth-title") }}</title><link rel="icon" href="{{ root }}/oauth/static/logo.png"><link rel="stylesheet" href="{{ root }}/oauth/static/tailwind.css"></head>
+<body class="management min-h-screen"><main class="max-w-md mx-auto px-6 py-8" id="main-content">
+<img src="{{ root }}/oauth/static/logo.png" class="h-10 w-10" alt="">
+<h1 class="text-3xl font-semibold text-text mt-4">{{ i18n.text("web-oauth-heading") }}</h1>
+{% match client_name %}{% when Some with (name) %}<p class="mt-3">{{ i18n.one("web-oauth-client-name", name) }}</p>
+<p class="management-muted text-sm mt-1">{{ client_host }}</p>{% when None %}<p class="mt-3">{{ i18n.one("web-oauth-client", client_host) }}</p>{% endmatch %}
+<p class="management-muted text-sm mt-1">{{ i18n.one("web-oauth-redirect", redirect_host) }}</p>
+{% if loopback %}<p class="callout mt-4" data-hue="amber">{{ i18n.text("web-oauth-loopback-warning") }}</p>{% endif %}
+<p class="mt-4">{{ i18n.text("web-oauth-grant") }}</p>
+{% match error %}{% when Some with (message) %}<p class="callout mt-4" data-hue="rose" role="alert">{{ message }}</p>{% when None %}{% endmatch %}
+{% if password %}<form class="management-panel mt-4 space-y-4" action="{{ action }}" method="post" autocomplete="on">
+<h2 class="text-xl font-semibold">{{ i18n.text("web-oauth-password-heading") }}</h2>
+{% for field in hidden %}<input type="hidden" name="{{ field.name }}" value="{{ field.value }}">{% endfor %}
+<input type="hidden" name="method" value="password">
+<div><label for="username" class="block text-sm font-medium mb-1">{{ i18n.text("web-username") }}</label>
+<input id="username" name="username" type="text" value="{{ username }}" autocomplete="username" required class="field-input"></div>
+<div><label for="password" class="block text-sm font-medium mb-1">{{ i18n.text("web-password") }}</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required class="field-input"></div>
+<button type="submit" class="management-primary">{{ i18n.text("web-oauth-allow") }}</button>
+</form>{% endif %}
+{% if api_key %}<form class="management-panel mt-4 space-y-4" action="{{ action }}" method="post" autocomplete="off">
+<h2 class="text-xl font-semibold">{{ i18n.text("web-oauth-key-heading") }}</h2>
+{% for field in hidden %}<input type="hidden" name="{{ field.name }}" value="{{ field.value }}">{% endfor %}
+<input type="hidden" name="method" value="api_key">
+<div><label for="api-key" class="block text-sm font-medium mb-1">{{ i18n.text("web-oauth-key-label") }}</label>
+<input id="api-key" name="api_key" type="password" autocomplete="off" required class="field-input font-mono"></div>
+<button type="submit" class="management-primary">{{ i18n.text("web-oauth-allow") }}</button>
+</form>{% endif %}
+<p class="mt-6"><a href="{{ cancel }}">{{ i18n.text("web-oauth-cancel") }}</a></p>
+</main></body></html>

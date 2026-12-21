@@ -1269,6 +1269,44 @@ pub(crate) struct LoginView {
     pub change_password_href: String,
 }
 
+/// One hidden input carrying an OAuth request parameter through the form.
+pub(crate) struct HiddenField {
+    pub name: &'static str,
+    pub value: String,
+}
+
+/// View-model for the OAuth sign-in and consent page.
+#[derive(Template)]
+#[template(path = "oauth/authorize.html")]
+pub(crate) struct OAuthAuthorizeView {
+    pub i18n: ai_memory_core::i18n::Localizer,
+    /// Mount prefix of the page's own assets, without a trailing slash.
+    pub root: String,
+    /// Absolute path the forms post to.
+    pub action: String,
+    pub client_host: String,
+    pub client_name: Option<String>,
+    pub redirect_host: String,
+    pub loopback: bool,
+    pub password: bool,
+    pub api_key: bool,
+    /// The client's own URL for a refusal, from the engine.
+    pub cancel: String,
+    pub hidden: Vec<HiddenField>,
+    /// Kept across a failed attempt; the password and key never are.
+    pub username: String,
+    pub error: Option<String>,
+}
+
+/// View-model for a request that cannot be shown or decided.
+#[derive(Template)]
+#[template(path = "oauth/error.html")]
+pub(crate) struct OAuthErrorView {
+    pub i18n: ai_memory_core::i18n::Localizer,
+    pub root: String,
+    pub message: String,
+}
+
 /// View-model for `GET /change-password` (public builtin auth page).
 #[derive(Template)]
 #[template(path = "change_password.html")]

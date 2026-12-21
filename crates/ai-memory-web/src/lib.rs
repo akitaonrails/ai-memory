@@ -55,6 +55,7 @@ mod localization;
 pub mod management;
 mod markdown;
 pub mod mount;
+pub mod oauth;
 mod operations;
 pub mod recall;
 mod routes;
