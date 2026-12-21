@@ -475,6 +475,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed startup failures when `AI_MEMORY_MESSAGING__ENVIRONMENT` held a
   label such as `001`, `1.2`, or `true`. The CLI now preserves the exact
   label, including leading zeros, when claiming messages. (#3008, #3050)
+- Forwarded `QWEN_HOME`, `AI_MEMORY_MESSAGING__ENVIRONMENT`,
+  `AWS_BEARER_TOKEN_BEDROCK`, `AWS_REGION` and `AWS_DEFAULT_REGION` through
+  the POSIX and PowerShell container wrappers. Commands that run in the
+  helper container ignored them: `install-mcp` and `uninstall` used `~/.qwen`
+  while `install-hooks` followed `QWEN_HOME`, `message pop` declared no
+  environment label, and the Bedrock provider reported a missing key. (#3114)
 - Filtered out expired messages before paginating pending mail in the web
   inbox and outbox. A page of expired mail could hide a live message even
   when the notification count showed one waiting. Full history keeps expired
