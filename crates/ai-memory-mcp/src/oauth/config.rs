@@ -114,6 +114,17 @@ pub(crate) fn is_valid_redirect_uri(raw: &str) -> bool {
     split(raw).is_ok_and(|parts| require_secure(&parts, raw).is_ok())
 }
 
+/// Origin of a client metadata document URL, or `None` when `raw` is not an
+/// absolute http(s) URL with a non-root path (the query does not count as a
+/// path: `https://host?/x` and `https://host/?x` both have path `/`).
+#[must_use]
+pub(crate) fn client_id_origin(raw: &str) -> Option<String> {
+    let parts = split(raw).ok()?;
+    let path = parts.path_and_query.split('?').next().unwrap_or("/");
+    // `Uri` may render a query-only target as `?x` with no leading slash.
+    (!path.is_empty() && path != "/").then(|| parts.origin())
+}
+
 /// `scheme://host[:port]` of an absolute http(s) URL, default port dropped.
 #[must_use]
 pub fn origin_of(url: &str) -> Option<String> {
@@ -383,6 +394,25 @@ mod tests {
             "https://claude.ai/cb",
             "https://claude.ai:8443/cb"
         ));
+    }
+
+    #[test]
+    fn client_id_origin_requires_a_real_path() {
+        assert_eq!(
+            client_id_origin("https://a.example:443/c.json").as_deref(),
+            Some("https://a.example")
+        );
+        for bad in [
+            "https://a.example",
+            "https://a.example/",
+            "https://a.example?/x",
+            "https://a.example/?x",
+            "https://a.example/c.json#x",
+            "https://u@a.example/c.json",
+            "/c.json",
+        ] {
+            assert_eq!(client_id_origin(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::config::is_valid_redirect_uri;
-use super::{ClientOrigin, origin_of};
+use super::ClientOrigin;
+use super::config::{client_id_origin, is_valid_redirect_uri};
 
 /// Largest document body read, so a hostile host cannot make us buffer.
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
@@ -113,15 +113,10 @@ impl ClientRegistry {
     }
 
     fn is_allowed(&self, client_id: &str) -> bool {
-        // `origin_of` rejects relative URLs, userinfo, fragments and bad
-        // authorities, so only the path and the allow-list remain to check.
-        let Some(origin) = origin_of(client_id) else {
-            return false;
-        };
-        let after_scheme = client_id.split_once("://").map_or("", |(_, rest)| rest);
-        let path = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
-        let has_path = path.len() > 1;
-        has_path && self.inner.origins.iter().any(|o| o.as_str() == origin)
+        // `client_id_origin` rejects relative URLs, userinfo, fragments, bad
+        // authorities and ids whose only "path" is `/` or a query.
+        client_id_origin(client_id)
+            .is_some_and(|origin| self.inner.origins.iter().any(|o| o.as_str() == origin))
     }
 
     fn cached(&self, client_id: &str) -> Option<ClientMetadata> {

@@ -93,22 +93,35 @@ const GOOD: &str = r#"{"client_id":"{ORIGIN}/c.json","client_name":"Claude Code"
 #[tokio::test]
 async fn a_client_outside_the_allowlist_is_refused_without_a_fetch() {
     let (origin, shared) = serve(vec![("/c.json", json(GOOD))]).await;
-    let (other, _other_shared) = serve(vec![]).await;
+    let (other, other_shared) = serve(vec![("/c.json", json(GOOD))]).await;
     let reg = registry(&other);
     assert_eq!(
         reg.resolve(&format!("{origin}/c.json")).await.unwrap_err(),
         ClientError::NotAllowed
     );
-    for bad in [
-        "not a url",
-        "/c.json",
-        &other,
-        &format!("{other}/"),
-        &format!("{other}/c.json#x"),
-    ] {
-        assert!(reg.resolve(bad).await.is_err(), "{bad}");
+    let port = other.rsplit(':').next().unwrap();
+    let bad_ids = [
+        "not a url".to_owned(),
+        "/c.json".to_owned(),
+        other.clone(),
+        format!("{other}/"),
+        format!("{other}?/c.json"),
+        format!("{other}/?x"),
+        format!("{other}/c.json#x"),
+        format!("http://u@127.0.0.1:{port}/c.json"),
+    ];
+    for bad in &bad_ids {
+        assert_eq!(
+            reg.resolve(bad).await,
+            Err(ClientError::NotAllowed),
+            "{bad}"
+        );
     }
     assert_eq!(shared.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(other_shared.hits.load(Ordering::SeqCst), 0);
+    // Control: the same server with a real path is fetched.
+    reg.resolve(&format!("{other}/c.json")).await.unwrap();
+    assert_eq!(other_shared.hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
