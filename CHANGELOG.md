@@ -140,6 +140,9 @@ version in [`docs/changelog/`](docs/changelog/):
   release redacted the document differently. It said the import "did not
   write" the page; it now says the document is already imported and prints
   the `delete-page` command to use before importing it again. (#2964)
+- Read and rendered a wiki page for the web UI on the blocking pool. Checking
+  whether each Markdown link's page exists touches the disk, so a page with
+  many links on a slow volume could hold up other requests. (#2839)
 - Documented that importing a conversation again after an upgrade from 3.7.5
   stores a second, redacted copy of each message whose credential the older
   importer missed. Other messages are still recognized. (#2964)

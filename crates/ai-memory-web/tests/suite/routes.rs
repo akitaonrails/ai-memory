@@ -1132,6 +1132,75 @@ async fn encoded_markdown_links_resolve_and_remain_in_the_source_scope() {
     assert!(!html.contains("Sibling target") && !html.contains("Foreign target"));
 }
 
+/// Reading the page and checking its links on disk must not hold an async
+/// worker: a FIFO in the page's place stalls the read until a writer comes,
+/// and the runtime's only worker has to keep running other tasks meanwhile.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_page_file_does_not_stall_the_async_worker() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(ws, proj, "slow.md", "# Slow"))
+        .await
+        .unwrap();
+    let file = tmp.path().join(format!("wiki/{ws}/{proj}/slow.md"));
+    std::fs::remove_file(&file).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ticks);
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // Opening the FIFO for writing waits for the reader, so `before` is taken
+    // while the handler is already blocked in its read.
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut fifo = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let before = ticks.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let during = ticks.load(Ordering::Relaxed) - before;
+        fifo.write_all(b"# Slow\n\nArrived [late](other.md).\n")
+            .unwrap();
+        during
+    });
+    let response = router(store.reader.clone(), wiki)
+        .oneshot(
+            Request::builder()
+                .uri("/w/default/scratch/p/slow.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    heartbeat.abort();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("Arrived"));
+    assert!(writer.join().unwrap() > 0, "the worker was blocked");
+}
+
 /// #2839: a nested page's body links open the pages its link index lists.
 /// `./` and `../` links resolve from the page's directory; a bare link opens
 /// the project-root page when one exists in the same project and the page
