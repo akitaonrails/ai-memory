@@ -78,7 +78,7 @@ const SPOOL_CAPACITY_LOCK_FILE: &str = ".capacity.lock";
 /// well inside the hook's ~200 ms budget; past it the event is spooled anyway
 /// (the cap is a soft bound), never discarded.
 const SPOOL_CAPACITY_LOCK_WAIT: Duration = Duration::from_millis(50);
-pub(crate) const MAX_SPOOL_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_SPOOL_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 /// A live enqueuer may still own its `*.json.tmp`; only recover one after a
 /// much longer interval than the hook's normal write and fsync latency.
 const STRANDED_TEMP_GRACE_MS: u64 = 5 * 60 * 1000;
@@ -564,23 +564,38 @@ impl SpoolEntry {
 /// Deliver one event straight to its endpoint, for a hook whose spool cannot
 /// be written: a harness sandbox that confines a hook's writes to the
 /// workspace denies the data directory, and the event would otherwise be lost
-/// on the spot (#2952). One bounded attempt with the entry's own credential;
-/// nothing is retried, because the spool is where a retry would wait. Returns
-/// whether the server acknowledged the event.
+/// on the spot (#2952). One attempt with the entry's own credential, bounded
+/// as a whole by `timeout`; nothing is retried, because the spool is where a
+/// retry would wait. Returns whether the server acknowledged the event.
+///
+/// An OIDC entry uses the stored access token only while it is valid and is
+/// not sent otherwise. It is never refreshed here: the data directory that
+/// refused the spool would refuse the rotated token too.
 pub async fn deliver_unspooled(entry: &SpoolEntry, data_dir: &Path, timeout: Duration) -> bool {
+    let bearer = match entry.auth_mode {
+        AuthMode::Static => entry.token.clone(),
+        AuthMode::Anonymous => None,
+        AuthMode::Oidc => {
+            match crate::auth_bearer::stored_oidc_unrefreshed(&data_dir.join("auth.json")) {
+                Some(access) => Some(access),
+                None => return false,
+            }
+        }
+    };
     let connect_timeout = timeout.min(CONNECT_TIMEOUT);
     let client = build_client_with_connect_timeout(connect_timeout);
-    let bearer = entry_bearer(entry, &client, data_dir, &mut None).await;
-    post_hook_with_connect_timeout(
+    let post = post_hook_with_connect_timeout(
         &client,
         &entry.url,
         &entry.body,
         bearer.as_deref(),
         timeout,
         connect_timeout,
+    );
+    matches!(
+        tokio::time::timeout(timeout, post).await,
+        Ok(PostOutcome::Delivered)
     )
-    .await
-        == PostOutcome::Delivered
 }
 
 /// Outcome of a drain pass.

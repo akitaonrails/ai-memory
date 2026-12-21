@@ -287,13 +287,48 @@ ai_memory_after_key() {
         END { exit !found }'
 }
 
+# Like ai_memory_after_key, but only for a key of the outermost object: the
+# same key inside a tool call's arguments or result does not count. The cheap
+# search first keeps the character walk off payloads without the key.
+ai_memory_after_top_level_key() {
+    _am_top_payload=$(cat)
+    case "$_am_top_payload" in
+        *"\"$1\""*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$_am_top_payload" | LC_ALL=C awk -v k="$1" '
+        { buf = buf $0 "\n" }
+        END {
+            len = length(buf)
+            depth = 0
+            for (i = 1; i <= len; i++) {
+                c = substr(buf, i, 1)
+                if (c == "{" || c == "[") { depth++; continue }
+                if (c == "}" || c == "]") { depth--; continue }
+                if (c != "\"") continue
+                start = i + 1
+                for (i++; i <= len; i++) {
+                    c = substr(buf, i, 1)
+                    if (c == "\\") { i++; continue }
+                    if (c == "\"") break
+                }
+                if (depth != 1 || i - start != length(k) || substr(buf, start, i - start) != k) continue
+                rest = substr(buf, i + 1)
+                if (rest ~ /^[ \t\r\n]*:/) { print rest; exit 0 }
+            }
+            exit 1
+        }'
+}
+
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
     # Antigravity documents `cwd` as the agent's default working directory
     # for commands and `workspacePaths` as the mounted workspaces
     # (https://antigravity.google/docs/hooks). A tool call on a file outside
     # the repository moves `cwd` there, so `workspacePaths[0]` wins and `cwd`
-    # is the fallback when it is missing or empty (#2888).
+    # is the fallback when it is missing or empty (#2888). Only the payload's
+    # own key outranks `cwd`, as in the native hook: a tool argument or result
+    # with that name must not move the event to another project.
     _am_workspace_keys=workspacePaths
     # Cursor stamps `cursor_version` on every hook payload (including when
     # running `~/.claude/settings.json` hooks). Its tool events send a
@@ -304,7 +339,7 @@ ai_memory_extract_cwd() {
         _am_workspace_keys="workspace_roots workspacePaths"
     fi
     for key in $_am_workspace_keys; do
-        rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
+        rest=$(printf '%s' "$payload" | ai_memory_after_top_level_key "$key") || continue
         raw=$(printf '%s' "$rest" \
             | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
             | head -n 1)
@@ -1165,22 +1200,31 @@ ai_memory_auth_header_file() {
 # `auth-header` above, derived from the environment instead, so the bearer
 # never reaches curl's argv where `ps` can read it (#552). The per-process
 # name keeps concurrent hooks from clobbering each other; the caller removes
-# the file once the POST is done. A missing or read-only data dir stages the
-# file through `mktemp` (created 0600) instead: the bearer still stays out of
-# argv and the event still authenticates (#2933).
+# the file once the POST is done. A data dir that is missing or cannot take the
+# file stages it through `mktemp` (created 0600) instead: the bearer still stays
+# out of argv and the event still authenticates (#2933).
 ai_memory_env_token_header_file() {
     _ametd=$(ai_memory_state_dir) || _ametd=''
-    _ametf=''
-    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ]; then
-        _ametf="$_ametd/auth-header.$$"
-    else
-        _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    # `-w` asks about permission bits only: a sandbox, a full disk or a stale
+    # entry can still refuse the write, so TMPDIR is tried on any failure.
+    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ] &&
+        ai_memory_write_env_token_header "$_ametd/auth-header.$$"; then
+        printf '%s' "$_ametd/auth-header.$$"
+        return 0
     fi
-    if (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null; then
+    _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    if ai_memory_write_env_token_header "$_ametf"; then
         printf '%s' "$_ametf"
-    else
-        rm -f "$_ametf" 2>/dev/null
     fi
+    return 0
+}
+
+# Write the env-token header to the owner-only file "$1", or fail and leave
+# nothing behind.
+ai_memory_write_env_token_header() {
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$1") 2>/dev/null && return 0
+    rm -f "$1" 2>/dev/null
+    return 1
 }
 
 # Mint the key before the first POST so an ambiguous delivery and its spool
@@ -1305,11 +1349,13 @@ ai_memory_get_handoff() {
         fi
     fi
     if [ -n "$_amhdr" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
+        _amhandoff_rc=0
+        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || _amhandoff_rc=$?
+        [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
+        [ "$_amhandoff_rc" -eq 0 ] || return "$_amhandoff_rc"
     else
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
-    [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
     # Appending the status preserves the body's final newlines in the command
     # substitution. Redirect and error bodies must never become agent context.
     _amhandoff_code=${_amhandoff##*'

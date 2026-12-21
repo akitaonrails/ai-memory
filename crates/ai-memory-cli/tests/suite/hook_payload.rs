@@ -1128,3 +1128,52 @@ fn malformed_payload_with_a_lone_surrogate_still_warns_without_spooling() {
         assert!(!tmp.path().join("hook-spool").exists());
     }
 }
+
+/// A payload past the 10 MiB spool entry cap is compacted before it is
+/// spooled, so its event is captured like a smaller one's (#2858): the tool
+/// result with an embedded image, the prompt and the turn end. The 1 MiB run
+/// is the control and must leave the same body.
+#[test]
+fn a_payload_over_the_spool_entry_cap_is_compacted_and_spooled() {
+    type Payload = fn(&Path, String) -> serde_json::Value;
+    let cases: [(&str, Payload); 3] = [
+        ("post-tool-use", |cwd, filler| {
+            serde_json::json!({
+                "session_id": "s", "cwd": cwd, "tool_name": "Read",
+                "tool_input": {"file_path": "shot.png"},
+                "tool_response": {"type": "image", "file": {"base64": filler}},
+            })
+        }),
+        ("user-prompt-submit", |cwd, filler| {
+            serde_json::json!({
+                "session_id": "s", "cwd": cwd, "prompt": format!("fix the parser {filler}"),
+            })
+        }),
+        ("stop", |cwd, filler| {
+            serde_json::json!({
+                "session_id": "s", "cwd": cwd, "last_assistant_message": filler,
+            })
+        }),
+    ];
+    for (event, payload) in cases {
+        let lengths = [1_usize, 12].map(|mib| {
+            let data_dir = tempfile::tempdir().expect("temp data dir");
+            let body = payload(data_dir.path(), "A".repeat(mib << 20));
+            let output = run_hook_event(data_dir.path(), event, body.to_string().as_bytes());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{event} {mib} MiB: {stderr}");
+            assert!(stderr.is_empty(), "{event} {mib} MiB: {stderr}");
+            let body = spooled_body(data_dir.path());
+            assert!(
+                body.contains("\"session_id\":\"s\""),
+                "{event}: {body:.200}"
+            );
+            assert!(body.len() < 64 * 1024, "{event}: {} bytes", body.len());
+            body.len()
+        });
+        assert!(
+            lengths[0].abs_diff(lengths[1]) < 64,
+            "{event} compacts both sizes alike: {lengths:?}"
+        );
+    }
+}

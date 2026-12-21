@@ -30,7 +30,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `akitaonrails/ai-memory` API, so a fork reported upstream's tag and then
   tried to download it from the fork. A `github.com` URL that is not a
   `<owner>/<repo>/releases` page is now refused before anything is
-  downloaded; other mirrors still serve `{base}/latest/tag`. (#3061)
+  downloaded; other mirrors still serve `{base}/latest/tag`. A prefix proxy
+  whose URL contains `github.com` used to resolve through the GitHub API and
+  now needs `{base}/latest/tag` or a pinned `--version`. (#3061)
 - Preserved explicit empty rows in XLSX imports when worksheets use
   self-closing row tags. (#3069)
 - Stopped `install-hooks --agent claude-code` from wiring the `Interrupt`
@@ -390,8 +392,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `hooks/_lib.sh` fell back to `curl -H "Authorization: Bearer …"`, which
   put the bearer back in `ps` argv, against the rule #552 introduced. The
   header file is now staged through `mktemp` under `TMPDIR` when the data
-  dir is missing or read-only, so the bearer never reaches argv and the
-  event still authenticates. (#2933)
+  dir is missing or the write there fails for any reason, a sandbox or a full
+  disk included, so the bearer never reaches argv and the event still
+  authenticates. When `TMPDIR` cannot take the file either, the request goes
+  out without the bearer. A failed handoff fetch no longer leaves the staged
+  file behind. (#2933)
 - Honoured the process-guard test seams only in debug builds. The
   `AI_MEMORY_TEST_NO_PROCESS_GUARD` and `AI_MEMORY_TEST_FORCE_SIBLING_PIDS`
   env vars switch the live-writer guard off for `reset`, `restore`,
@@ -438,7 +443,8 @@ version in [`docs/changelog/`](docs/changelog/):
   matched more than one project, failed and sat in the hook spool. The server,
   the native hook, and the shell and PowerShell bundles now prefer the first
   non-empty `workspacePaths` entry and fall back to `cwd` only when there is
-  none. (#2888)
+  none. Only the payload's own `workspacePaths` counts; the same name inside a
+  tool call's arguments or result does not move the event. (#2888)
 - Raised the soft open-file limit to 65,536 in the macOS LaunchAgent
   template. Busy servers could exhaust the inherited 256 descriptors and
   repeatedly log `Too many open files`. Re-running `ai-memory setup` updates
@@ -472,11 +478,12 @@ version in [`docs/changelog/`](docs/changelog/):
   and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
 - Kept response counts, token totals and rows on the project and session
   dashboards consistent when a new response arrives while the report loads. (#2939)
-- Bounded the hook's stdin read at the spool entry cap instead of reading the
-  whole event into memory before parsing it. A payload past 10 MiB could be
-  written to the spool but never read back out of it, so the front door now
-  refuses to allocate for it, on both the native payload path and the
-  Antigravity `statusline` path. (#2858)
+- Bounded the native hook's stdin read at 128 MiB instead of reading a
+  payload of any size into memory, on both the event path and the Antigravity
+  `statusline` path. The hook compacts an event before it spools it, so a
+  large tool result (a base64 image or PDF), prompt or turn end below that
+  bound is captured as before, past the 10 MiB spool entry cap included. A
+  longer payload is skipped with the existing warning. (#2858)
 - Kept the open-session filter and event-count sort order when paging
   through responses on the project dashboard. Changing response pages
   used to reset the Sessions table to all sessions in recent order. (#2941)
@@ -610,7 +617,8 @@ version in [`docs/changelog/`](docs/changelog/):
   a sandbox that confines their writes to the workspace, so every DSH event was
   skipped. The hook makes one bounded attempt with the event's own credential;
   an event that attempt cannot deliver is still skipped with the existing
-  warning. (#2952)
+  warning. It uses a stored OIDC access token only while that token is valid
+  and never refreshes one, because the new token could not be saved. (#2952)
 - Made a bare Markdown link on a nested page point at the same page whatever
   order the pages were written in. The link was resolved once, when its page
   was written, so a root or sibling page created or deleted later left it on

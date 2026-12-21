@@ -101,6 +101,13 @@ impl<E> StoredOAuthToken<E> {
         now_ms().saturating_add(REFRESH_MARGIN_MS) >= self.expires_at_ms
     }
 
+    /// True when the access token is past its expiry, with no refresh margin:
+    /// for a caller that may use the stored token but must not refresh it.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        now_ms() >= self.expires_at_ms
+    }
+
     /// Load the token stored under `key` in the shared `auth.json` file.
     pub(crate) fn load_key(path: &Path, key: &str) -> LlmResult<Option<Self>>
     where
