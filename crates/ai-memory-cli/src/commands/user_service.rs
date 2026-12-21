@@ -126,6 +126,15 @@ impl ServiceUnit {
         std::fs::read_to_string(&self.path).is_ok_and(|text| text == self.contents)
     }
 
+    /// Whether the unit in place, or the registry value on Windows, is
+    /// exactly this one.
+    pub(crate) fn is_installed(&self, runner: &dyn CommandRunner) -> bool {
+        match self.manager {
+            ServiceManager::WindowsRun => run_value(runner).as_deref() == Some(&self.contents),
+            _ => self.is_current(),
+        }
+    }
+
     /// Whether a unit of ours is in place: the file, or on Windows the
     /// registry value.
     pub(crate) fn exists(&self, runner: &dyn CommandRunner) -> bool {
@@ -255,6 +264,25 @@ pub(crate) fn unit_path(
     }
 }
 
+/// What the packaged systemd user unit's `EnvironmentFile`
+/// (`~/.config/ai-memory/env`) sets `key` to. The last assignment wins, as in
+/// systemd; one pair of surrounding quotes is dropped.
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#EnvironmentFile=>
+pub(crate) fn systemd_env_value(home: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(home.join(".config/ai-memory/env")).ok()?;
+    text.lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .rfind(|(name, _)| name.trim_end() == key)
+        .map(|(_, value)| {
+            let value = value.trim();
+            ['"', '\'']
+                .iter()
+                .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+                .unwrap_or(value)
+                .to_owned()
+        })
+}
+
 fn identity_line(manager: ServiceManager, digest: &str) -> String {
     match manager {
         ServiceManager::SystemdUser => format!("# {IDENTITY_PREFIX}{digest}"),
@@ -362,8 +390,8 @@ fn windows_arg(what: &str, text: &str) -> Result<String> {
 /// used, and `service-host`, as one command line.
 fn render_windows(spec: &ServiceSpec) -> Result<ServiceUnit> {
     // Write plain paths: the canonical form of an install path carries a
-    // `\\?\` verbatim prefix, which is unusual in a Run value and one of the
-    // signals behaviour-based antivirus weighs (#1280). Uninstall compares
+    // `\\?\` verbatim prefix, which few programs expect in a Run value.
+    // The entry Bitdefender reported in #1280 carried one. Uninstall compares
     // both forms as equal, so an entry written by an older build still
     // matches.
     use super::path_util::strip_windows_verbatim_prefix as plain;
@@ -668,10 +696,10 @@ mod user_registry {
 }
 
 impl CommandRunner for SystemRunner {
-    // Through the registry API, not `reg.exe`: an unsigned binary spawning
-    // `reg.exe add …\CurrentVersion\Run` is a textbook persistence signal,
-    // and Bitdefender's behavioral engine quarantined `ai-memory.exe` for it
-    // (#1280).
+    // Through the registry API, which needs no child process and returns
+    // typed errors. Earlier builds ran `reg.exe add …\CurrentVersion\Run`,
+    // and Bitdefender's behavioral engine quarantined the unsigned
+    // `ai-memory.exe` after it (#1280).
     #[cfg(windows)]
     fn run_key_value(&self) -> Option<String> {
         user_registry::get(RUN_SUBKEY, RUN_VALUE)

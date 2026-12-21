@@ -586,6 +586,8 @@ cli-setup-create-the-data-dir-and-write-with-a-new-root-bearer-token-in-auth-tok
 cli-setup-keep-the-existing-install-at = { "  " }- manter a instalação existente em { $value0 } ({ $value1 })
 cli-setup-install-and-start-a-at = { "  " }- instalar e iniciar um { $value0 } em { $value1 }{ $value2 }
 cli-setup-service-reason-2 = { "  " }- serviço: { $value0 }
+cli-setup-model-download = Na próxima vez que iniciar, o servidor baixa o modelo local de embedding { $value0 } (cerca de { $value1 } MB) de { $value2 } para { $value3 }. A requisição não envia nenhum dado seu; a Hugging Face vê seu endereço IP e o horário. Para desativar, defina `embedding_provider = "none"` em { $value4 } antes de o servidor iniciar.
+cli-setup-model-download-no-config = Esse arquivo ainda não existe: execute `ai-memory init` para criá-lo, edite-o e depois execute `ai-memory setup`.
 cli-setup-wire-no-agent-none-name-one-with-agent-name = { "  " }- não configurar nenhum agente: nenhum { $value0 }; indique um com --agent <name>
 cli-setup-wire-these-agents = { "  " }- configurar estes agentes:
 cli-setup-number-name-leave-it-to-its-enabled-ai-memory-plugin-which-carries-the-hooks = { "      " }{ $value0 }. { $value1 }: manter com seu plugin ai-memory habilitado ({ $value2 }), que fornece os hooks, a entrada MCP e as skills

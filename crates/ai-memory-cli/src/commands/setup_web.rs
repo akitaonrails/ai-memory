@@ -625,6 +625,9 @@ mod tests {
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert!(body.contains(&format!("nonce=\"{}\"", wizard.nonce)));
         assert!(!body.contains("__NONCE__"));
+        // Shown by the script only when the plan has a download to name.
+        assert!(body.contains(r#"<dd id="model-download" hidden></dd>"#));
+        assert!(body.contains("if (plan.model_download)"), "{body}");
 
         let (status, _, _) = send(
             &wizard,

@@ -3883,55 +3883,50 @@ async fn configure_embedder(
     // Local embeddings: fetch the model once, checksum-pinned, before
     // the loader runs (docs/local-embeddings.md). Offline installs drop
     // the files into models/ by hand and never hit the network.
-    if cfg.provider == ai_memory_llm::EmbedderChoice::Local
-        && let Some(models_dir) = cfg.models_dir.as_deref()
-    {
-        let spec = ai_memory_llm::resolve_local_model(&cfg.model)?;
-        if !ai_memory_llm::model_present_for(models_dir, spec) {
-            if defaulted {
-                // Best-effort default (docs/local-embeddings.md): never
-                // block startup on a model download. Fetch in the
-                // background; THIS boot runs without an embedder (the
-                // pre-2.0 behaviour), the next start finds the files and
-                // enables hybrid search. Offline hosts just log the warn.
-                let models_dir = models_dir.to_path_buf();
-                tokio::spawn(async move {
-                    tracing::info!(
-                        dir = %models_dir.display(),
+    if let Some((models_dir, spec)) = cfg.pending_local_download()? {
+        if defaulted {
+            // Best-effort default (docs/local-embeddings.md): never
+            // block startup on a model download. Fetch in the
+            // background; THIS boot runs without an embedder (the
+            // pre-2.0 behaviour), the next start finds the files and
+            // enables hybrid search. Offline hosts just log the warn.
+            let models_dir = models_dir.to_path_buf();
+            tokio::spawn(async move {
+                tracing::info!(
+                    dir = %models_dir.display(),
+                    model = spec.id,
+                    approx_mb = spec.approx_download_mb,
+                    "fetching the default local embedding model in the \
+                     background (~{} MB, one time); hybrid search enables \
+                     on the next start",
+                    spec.approx_download_mb
+                );
+                if let Err(e) = ai_memory_llm::fetch_model_for(&models_dir, spec).await {
+                    tracing::warn!(
                         model = spec.id,
-                        approx_mb = spec.approx_download_mb,
-                        "fetching the default local embedding model in the \
-                         background (~{} MB, one time); hybrid search enables \
-                         on the next start",
-                        spec.approx_download_mb
+                        error = %e,
+                        "default local embedding model fetch failed; running \
+                         without an embedder. Set embedding_provider = \"none\" \
+                         to opt out, or install offline per \
+                         docs/local-embeddings.md"
                     );
-                    if let Err(e) = ai_memory_llm::fetch_model_for(&models_dir, spec).await {
-                        tracing::warn!(
-                            model = spec.id,
-                            error = %e,
-                            "default local embedding model fetch failed; running \
-                             without an embedder. Set embedding_provider = \"none\" \
-                             to opt out, or install offline per \
-                             docs/local-embeddings.md"
-                        );
-                    }
-                });
-                return Ok((wiki, None));
-            }
-            tracing::info!(
-                dir = %models_dir.display(),
-                model = spec.id,
-                approx_mb = spec.approx_download_mb,
-                "local embedding model not present; fetching (~{} MB, one time)",
-                spec.approx_download_mb
-            );
-            ai_memory_llm::fetch_model_for(models_dir, spec)
-                .await
-                .context(
-                    "fetching the local embedding model (set up offline per \
-                     docs/local-embeddings.md if this host has no network)",
-                )?;
+                }
+            });
+            return Ok((wiki, None));
         }
+        tracing::info!(
+            dir = %models_dir.display(),
+            model = spec.id,
+            approx_mb = spec.approx_download_mb,
+            "local embedding model not present; fetching (~{} MB, one time)",
+            spec.approx_download_mb
+        );
+        ai_memory_llm::fetch_model_for(models_dir, spec)
+            .await
+            .context(
+                "fetching the local embedding model (set up offline per \
+                 docs/local-embeddings.md if this host has no network)",
+            )?;
     }
     let embedder = match build_embedder(cfg) {
         Ok(e) => e,
