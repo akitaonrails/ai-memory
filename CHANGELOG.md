@@ -390,8 +390,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `hooks/_lib.sh` fell back to `curl -H "Authorization: Bearer …"`, which
   put the bearer back in `ps` argv, against the rule #552 introduced. The
   header file is now staged through `mktemp` under `TMPDIR` when the data
-  dir is missing or read-only, so the bearer never reaches argv and the
-  event still authenticates. (#2933)
+  dir is missing or the write there fails for any reason, a sandbox or a full
+  disk included, so the bearer never reaches argv and the event still
+  authenticates. When `TMPDIR` cannot take the file either, the request goes
+  out without the bearer. A failed handoff fetch no longer leaves the staged
+  file behind. (#2933)
 - Honoured the process-guard test seams only in debug builds. The
   `AI_MEMORY_TEST_NO_PROCESS_GUARD` and `AI_MEMORY_TEST_FORCE_SIBLING_PIDS`
   env vars switch the live-writer guard off for `reset`, `restore`,

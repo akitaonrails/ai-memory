@@ -1200,22 +1200,31 @@ ai_memory_auth_header_file() {
 # `auth-header` above, derived from the environment instead, so the bearer
 # never reaches curl's argv where `ps` can read it (#552). The per-process
 # name keeps concurrent hooks from clobbering each other; the caller removes
-# the file once the POST is done. A missing or read-only data dir stages the
-# file through `mktemp` (created 0600) instead: the bearer still stays out of
-# argv and the event still authenticates (#2933).
+# the file once the POST is done. A data dir that is missing or cannot take the
+# file stages it through `mktemp` (created 0600) instead: the bearer still stays
+# out of argv and the event still authenticates (#2933).
 ai_memory_env_token_header_file() {
     _ametd=$(ai_memory_state_dir) || _ametd=''
-    _ametf=''
-    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ]; then
-        _ametf="$_ametd/auth-header.$$"
-    else
-        _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    # `-w` asks about permission bits only: a sandbox, a full disk or a stale
+    # entry can still refuse the write, so TMPDIR is tried on any failure.
+    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ] &&
+        ai_memory_write_env_token_header "$_ametd/auth-header.$$"; then
+        printf '%s' "$_ametd/auth-header.$$"
+        return 0
     fi
-    if (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null; then
+    _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    if ai_memory_write_env_token_header "$_ametf"; then
         printf '%s' "$_ametf"
-    else
-        rm -f "$_ametf" 2>/dev/null
     fi
+    return 0
+}
+
+# Write the env-token header to the owner-only file "$1", or fail and leave
+# nothing behind.
+ai_memory_write_env_token_header() {
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$1") 2>/dev/null && return 0
+    rm -f "$1" 2>/dev/null
+    return 1
 }
 
 # Mint the key before the first POST so an ambiguous delivery and its spool
@@ -1340,11 +1349,13 @@ ai_memory_get_handoff() {
         fi
     fi
     if [ -n "$_amhdr" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
+        _amhandoff_rc=0
+        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || _amhandoff_rc=$?
+        [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
+        [ "$_amhandoff_rc" -eq 0 ] || return "$_amhandoff_rc"
     else
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
-    [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
     # Appending the status preserves the body's final newlines in the command
     # substitution. Redirect and error bodies must never become agent context.
     _amhandoff_code=${_amhandoff##*'
