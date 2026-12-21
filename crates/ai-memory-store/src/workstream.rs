@@ -243,8 +243,10 @@ pub struct LinkOrAdoptManagedRunSession {
     pub workspace_id: WorkspaceId,
     /// Already-resolved project receiving the SessionStart.
     pub project_id: ProjectId,
-    /// Canonical checkout cwd recorded by both launcher and hook.
+    /// Checkout cwd the hook reported.
     pub cwd: String,
+    /// Symlink-free spelling of `cwd`, when the client sent one.
+    pub resolved_cwd: Option<String>,
     /// Harness reporting the native session.
     pub agent: AgentKind,
     /// Harness-native session id to bind exactly once.
@@ -282,6 +284,8 @@ pub struct ManagedRunHookIdentity {
     pub agent: AgentKind,
     /// Client checkout; required for startup and the first session binding.
     pub cwd: Option<String>,
+    /// Symlink-free spelling of `cwd`, when the client sent one.
+    pub resolved_cwd: Option<String>,
     /// Original, privacy-validated native session identifier.
     pub native_session_id: String,
     /// Operator derived from authenticated middleware.
@@ -399,7 +403,8 @@ pub(crate) fn pinned_hook_scope(
             && !(input.session_boundary != ManagedSessionBoundary::Other
                 && input.session_start
                 && matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex)))
-        || ((input.session_start || !linked) && input.cwd.as_deref() != Some(run.cwd.as_str()))
+        || ((input.session_start || !linked)
+            && !run.is_checkout(input.cwd.as_deref(), input.resolved_cwd.as_deref()))
     {
         return Err(refused());
     }
@@ -715,20 +720,30 @@ impl ManagedRunBoundaryRow {
 
     /// The scope and operator a native session may join this run from: the
     /// run's own project and its launching operator (a shared run admits only
-    /// shared callers). SessionStart also pins the checkout `cwd`; a later
-    /// event's `cwd` follows the agent around the checkout, so it is not
-    /// compared there.
+    /// shared callers). SessionStart also pins the checkout through
+    /// [`Self::is_checkout`]; a later event's `cwd` follows the agent around
+    /// the checkout, so it is not compared there.
     fn admits(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
-        cwd: Option<&str>,
         owner_user: Option<&str>,
     ) -> bool {
         self.workspace.as_slice() == workspace_id.as_bytes()
             && self.project.as_slice() == project_id.as_bytes()
-            && cwd.is_none_or(|cwd| self.cwd == cwd)
             && self.owner_user.as_deref() == owner_user
+    }
+
+    /// Whether a hook event names this run's checkout, under either spelling.
+    ///
+    /// `ai-memory run` records the kernel's symlink-free working directory,
+    /// while a harness that trusts `$PWD` (Antigravity does) reports the
+    /// shell's logical path. Only the client can resolve its own filesystem,
+    /// so it also sends the symlink-free spelling. Both come from the same
+    /// caller, so accepting either admits nothing one alone could not claim. A
+    /// resolved spelling never stands in for a missing `cwd`.
+    fn is_checkout(&self, cwd: Option<&str>, resolved: Option<&str>) -> bool {
+        cwd.is_some_and(|cwd| self.cwd == cwd || resolved == Some(self.cwd.as_str()))
     }
 }
 
@@ -1856,9 +1871,10 @@ pub(crate) fn link_or_adopt_native_session(
             let boundary_matches = run.admits(
                 input.workspace_id,
                 input.project_id,
-                Some(&input.cwd),
                 input.owner_user.as_deref(),
-            ) && run.agent == input.agent.as_str();
+            ) && run
+                .is_checkout(Some(&input.cwd), input.resolved_cwd.as_deref())
+                && run.agent == input.agent.as_str();
             if !boundary_matches {
                 tx.commit()?;
                 return Ok(ManagedRunSessionLink::Refused);
@@ -1869,7 +1885,7 @@ pub(crate) fn link_or_adopt_native_session(
             let mut statement = tx.prepare(
                 "SELECT mr.id FROM managed_runs mr \
                  JOIN workstreams w ON w.id = mr.workstream_id \
-                 WHERE w.workspace_id = ?1 AND w.project_id = ?2 AND w.cwd = ?3 \
+                 WHERE w.workspace_id = ?1 AND w.project_id = ?2 AND w.cwd IN (?3, ?7) \
                    AND mr.agent_kind = ?4 AND mr.owner_user IS ?5 \
                    AND mr.state = 'active' AND mr.lease_expires_at > ?6 \
                    AND mr.context_delivered = 0 AND mr.native_session_linked_at IS NULL \
@@ -1883,6 +1899,7 @@ pub(crate) fn link_or_adopt_native_session(
                     input.agent.as_str(),
                     input.owner_user.as_deref(),
                     now,
+                    input.resolved_cwd.as_deref(),
                 ],
                 |row| row.get::<_, Vec<u8>>(0),
             )?;
@@ -1959,7 +1976,6 @@ pub(crate) fn link_native_session_in_scope(
     if !run.admits(
         input.workspace_id,
         input.project_id,
-        None,
         input.owner_user.as_deref(),
     ) {
         tx.commit()?;

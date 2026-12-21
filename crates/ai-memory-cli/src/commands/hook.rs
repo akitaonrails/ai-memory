@@ -14687,6 +14687,17 @@ mod tests {
             "[capture] ignore_paths must strip excluded tool calls and results before upload: {all_content}"
         );
 
+        // The launcher recorded the checkout as the harness spells it, while the
+        // hook also resolves it: every macOS temp dir (`/var`) is such a link.
+        #[cfg(unix)]
+        let codex_cwd = {
+            let link = tmp.path().join("repo-link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let codex_cwd = repo.clone();
+
         // Expire the desktop run and prepare a Codex run on the same workstream.
         let codex_prep = store
             .writer
@@ -14697,7 +14708,7 @@ mod tests {
                     project_id: proj,
                     repo_fingerprint: fps.repo_fingerprint.clone(),
                     worktree_fingerprint: fps.worktree_fingerprint.clone(),
-                    cwd: repo.to_string_lossy().into_owned(),
+                    cwd: codex_cwd.to_string_lossy().into_owned(),
                     agent: AgentKind::Codex,
                     automatic_harness: false,
                     available_agents: Vec::new(),
@@ -14723,7 +14734,7 @@ mod tests {
             codex_args,
             serde_json::json!({
                 "session_id": "codex-session-1",
-                "cwd": repo,
+                "cwd": codex_cwd,
             })
             .to_string(),
             &mut codex_out,

@@ -2687,6 +2687,7 @@ async fn managed_claude_clear_rechecks_scope_owner_checkout_and_lease() {
         workspace_id: ws,
         project_id: proj,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::ClaudeCode,
         native_session_id: native.into(),
         owner_user: Some(alice.clone()),
@@ -2843,6 +2844,7 @@ async fn managed_claude_resume_relinks_only_to_a_session_its_workstream_held() {
         workspace_id: ws,
         project_id: proj,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::ClaudeCode,
         native_session_id: native.into(),
         owner_user: Some(owner.to_owned()),
@@ -3074,6 +3076,7 @@ async fn managed_codex_relink_rechecks_scope_owner_checkout_lease_and_parallel_r
         workspace_id: ws,
         project_id: proj,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::Codex,
         native_session_id: native.into(),
         owner_user: Some(alice.clone()),
@@ -3435,6 +3438,7 @@ async fn stale_codex_run_recovery_cannot_cross_project_owner_or_session_boundari
                 workspace_id: ws,
                 project_id,
                 cwd: format!("/repo/{project_id}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: native.into(),
                 owner_user: owner,
@@ -3452,7 +3456,8 @@ async fn stale_codex_run_recovery_cannot_cross_project_owner_or_session_boundari
                 supplied_run_id: stale.run_id,
                 workspace_id: ws,
                 project_id: proj,
-                cwd: "/repo/a-different-worktree".into(),
+                cwd: "/link/a-different-worktree".into(),
+                resolved_cwd: Some("/repo/a-different-worktree".into()),
                 agent: AgentKind::Codex,
                 native_session_id: "native-other-worktree".into(),
                 owner_user: Some(alice.clone()),
@@ -3463,11 +3468,23 @@ async fn stale_codex_run_recovery_cannot_cross_project_owner_or_session_boundari
         "a run in another checkout cwd must not be adopted"
     );
     assert_eq!(
-        recover(other_proj, Some(alice.clone()), "native-foreign")
+        store
+            .writer
+            .link_or_adopt_managed_run_session(LinkOrAdoptManagedRunSession {
+                supplied_run_id: stale.run_id,
+                workspace_id: ws,
+                project_id: other_proj,
+                cwd: "/link/checkout".into(),
+                resolved_cwd: Some(format!("/repo/{other_proj}")),
+                agent: AgentKind::Codex,
+                native_session_id: "native-foreign".into(),
+                owner_user: Some(alice.clone()),
+            })
             .await
             .unwrap(),
         ManagedRunSessionLink::Adopted(foreign.run_id),
-        "the same owner may recover only the candidate in the named project"
+        "the same owner may recover only the candidate in the named project, \
+         also when the hook reports the checkout through a symlink"
     );
     assert_eq!(
         recover(proj, Some(alice.clone()), "native-alice")
@@ -3639,6 +3656,7 @@ async fn stale_codex_run_recovery_fails_closed_on_ambiguity_and_active_mismatch(
                 workspace_id: ws,
                 project_id: proj,
                 cwd: format!("/repo/{proj}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: "native-ambiguous".into(),
                 owner_user: Some(owner.clone()),
@@ -3655,6 +3673,7 @@ async fn stale_codex_run_recovery_fails_closed_on_ambiguity_and_active_mismatch(
                 workspace_id: ws,
                 project_id: other_proj,
                 cwd: format!("/repo/{other_proj}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: "native-cross-project".into(),
                 owner_user: Some(owner.clone()),
@@ -3672,6 +3691,7 @@ async fn stale_codex_run_recovery_fails_closed_on_ambiguity_and_active_mismatch(
                 workspace_id: ws,
                 project_id: other_proj,
                 cwd: format!("/repo/{other_proj}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: "native-control".into(),
                 owner_user: Some(owner),
@@ -4840,6 +4860,7 @@ async fn native_identity_store_adoption_refuses_before_link() {
         workspace_id: f.ws,
         project_id: f.project,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::Codex,
         native_session_id: id.into(),
         owner_user: Some(operator("alice")),
@@ -7709,6 +7730,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: run.run_id,
                 agent: AgentKind::KiroCli,
                 cwd: Some("/repo/main".into()),
+                resolved_cwd: None,
                 native_session_id: bad_id.into(),
                 owner_user: Some(alice.clone()),
                 session_start: true,
@@ -7773,6 +7795,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: gemini_run.run_id,
                 agent: AgentKind::GeminiCli,
                 cwd: Some("/repo/gemini".into()),
+                resolved_cwd: None,
                 native_session_id: migrated_a.clone(),
                 owner_user: Some(alice.clone()),
                 session_start: false,
@@ -7917,6 +7940,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: run.run_id,
                 agent: AgentKind::KiroCli,
                 cwd: Some("/repo/main".into()),
+                resolved_cwd: None,
                 native_session_id: migrated_a.clone(),
                 owner_user: Some(alice.clone()),
                 session_start: true,
@@ -7983,6 +8007,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: run.run_id,
                 agent: AgentKind::KiroCli,
                 cwd: Some("/repo/main".into()),
+                resolved_cwd: None,
                 native_session_id: uuid_a.into(),
                 owner_user: Some(alice.clone()),
                 session_start: false,
