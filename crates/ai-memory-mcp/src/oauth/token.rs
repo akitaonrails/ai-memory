@@ -134,12 +134,23 @@ async fn authorization_code(
     let verifier = required(&req.code_verifier, "code_verifier is required")?;
     let resource = check_resource(state, req)?;
     check_scope(req)?;
+    let code_hash = hash_session_secret(code);
+    // A code nobody issued is refused from the reader pool: anonymous junk
+    // never takes a slot in the single writer's queue.
+    if !state
+        .reader()
+        .oauth_code_exists(code_hash)
+        .await
+        .map_err(store_failure)?
+    {
+        return Err(TokenError::invalid_grant());
+    }
 
     let (access, refresh, tokens) = new_token_pair()?;
     let outcome = state
         .writer()
         .exchange_oauth_code(
-            hash_session_secret(code),
+            code_hash,
             CodeBinding {
                 client_id: client_id.to_owned(),
                 redirect_uri: redirect_uri.to_owned(),
@@ -161,16 +172,21 @@ async fn refresh_token(state: &OAuthState, req: &TokenRequest) -> Result<Respons
     let client_id = required(&req.client_id, "client_id is required")?;
     let resource = check_resource(state, req)?;
     check_scope(req)?;
+    let refresh_hash = hash_session_secret(presented);
+    // Same as for a code: an unknown token never reaches the writer.
+    if !state
+        .reader()
+        .oauth_refresh_token_exists(refresh_hash)
+        .await
+        .map_err(store_failure)?
+    {
+        return Err(TokenError::invalid_grant());
+    }
 
     let (access, refresh, tokens) = new_token_pair()?;
     let outcome = state
         .writer()
-        .refresh_oauth_tokens(
-            hash_session_secret(presented),
-            client_id.to_owned(),
-            resource,
-            tokens,
-        )
+        .refresh_oauth_tokens(refresh_hash, client_id.to_owned(), resource, tokens)
         .await
         .map_err(store_failure)?;
     match outcome {

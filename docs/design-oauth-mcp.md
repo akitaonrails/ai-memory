@@ -402,7 +402,10 @@ No session cookie is set. Signing in here never logs the browser into `/web`.
   issue, rotated on every use (a fresh 30 days each time).
 
 Token endpoint (`application/x-www-form-urlencoded`, JSON responses,
-`Cache-Control: no-store`, errors per RFC 6749 §5.2):
+`Cache-Control: no-store`, errors per RFC 6749 §5.2). Before either grant
+reaches the writer, the endpoint asks the reader pool whether the code or
+refresh token is stored at all, used or not; one that is not gets
+`invalid_grant` there, so anonymous junk never takes a writer round trip:
 
 - `grant_type=authorization_code` with `code`, `redirect_uri`, `client_id`,
   `code_verifier`, optional `resource`. The code must exist, be unexpired and

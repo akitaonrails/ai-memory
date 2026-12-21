@@ -429,6 +429,51 @@ async fn the_resource_accepts_uppercase_scheme_and_host_only() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+/// An unknown code or refresh token is refused from the reader pool, so
+/// anonymous junk never takes a round trip through the single writer (M1).
+/// The engine below reads from a store that knows neither secret and writes
+/// to one that holds both: if it asked its writer, the writer would redeem
+/// them.
+#[tokio::test]
+async fn unknown_codes_and_refresh_tokens_never_reach_the_writer() {
+    let reader_side = fixture().await;
+    let writer_side = fixture().await;
+    let (_, refresh_token) = exchange(&writer_side, &token_router(writer_side.state.clone())).await;
+    let code = issue_code(&writer_side).await;
+    let split = OAuthState::new(
+        OAuthSettings {
+            issuer: Issuer::parse(ISSUER).unwrap(),
+            client_origins: Vec::new(),
+        },
+        reader_side.store.reader.clone(),
+        writer_side.store.writer.clone(),
+        None,
+        None,
+        SignInMethods {
+            password: true,
+            api_key: false,
+        },
+    );
+    let app = token_router(split);
+    let resp = post_token(&app, &code_form(&code)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["error"], "invalid_grant");
+    let resp = refresh(&app, &refresh_token, CLIENT).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["error"], "invalid_grant");
+
+    // Control: both are live, and redeem where the reader knows them.
+    let app = token_router(writer_side.state.clone());
+    assert_eq!(
+        post_token(&app, &code_form(&code)).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        refresh(&app, &refresh_token, CLIENT).await.status(),
+        StatusCode::OK
+    );
+}
+
 #[tokio::test]
 async fn a_replayed_code_revokes_the_grant_it_produced() {
     let f = fixture().await;

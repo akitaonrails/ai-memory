@@ -16955,6 +16955,30 @@ impl ReaderPool {
         .await
     }
 
+    /// Whether an OAuth authorization code with this hash is stored, used or
+    /// not, so the token endpoint can refuse an unknown one without a writer
+    /// round trip.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn oauth_code_exists(&self, code_hash: [u8; TOKEN_HASH_LEN]) -> StoreResult<bool> {
+        self.with_conn(move |conn| crate::oauth::code_exists(conn, &code_hash))
+            .await
+    }
+
+    /// Whether an OAuth refresh token with this hash is stored, used or not
+    /// (same reason as [`Self::oauth_code_exists`]).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn oauth_refresh_token_exists(
+        &self,
+        refresh_hash: [u8; TOKEN_HASH_LEN],
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| crate::oauth::refresh_token_exists(conn, &refresh_hash))
+            .await
+    }
+
     /// Resolve an OAuth access token to its user for `resource`. `None` for
     /// an unknown, expired or revoked token, another resource, or a user the
     /// grant's sign-in method no longer allows.

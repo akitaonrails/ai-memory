@@ -537,6 +537,43 @@ pub(crate) fn touch_grant(conn: &Connection, now: i64, grant_id: Uuid) -> StoreR
     Ok(rows > 0)
 }
 
+/// Whether a code with this hash is stored, used or not. The token endpoint
+/// asks the reader pool first, so a code that was never issued is refused
+/// without a writer round trip; a used one still goes to the writer, whose
+/// exchange revokes the grant it produced.
+///
+/// # Errors
+/// SQL failures.
+pub(crate) fn code_exists(
+    conn: &Connection,
+    code_hash: &[u8; TOKEN_HASH_LEN],
+) -> StoreResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM oauth_codes WHERE code_hash = ?1)",
+        [code_hash.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(StoreError::from)
+}
+
+/// Whether a refresh token with this hash is stored, used or not (same
+/// reason as [`code_exists`]; a used one still reaches the writer, whose
+/// rotation revokes the grant on reuse).
+///
+/// # Errors
+/// SQL failures.
+pub(crate) fn refresh_token_exists(
+    conn: &Connection,
+    refresh_hash: &[u8; TOKEN_HASH_LEN],
+) -> StoreResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM oauth_tokens WHERE token_hash = ?1 AND kind = 'refresh')",
+        [refresh_hash.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(StoreError::from)
+}
+
 /// Resolve an access token to its user. In one query: the token is an
 /// unexpired access token, its grant is live and bound to `resource`, and the
 /// sign-in method's own rule holds. A password grant needs an enabled user; a
