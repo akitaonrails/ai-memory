@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept native memory paths, file counts and capture status visible in
+  `ai-memory doctor` when run from a subdirectory with no coverage row
+  for the agent. The JSON report already included these stores.
+
 ## [3.7.8] - 2026-12-21
 
 ### Fixed

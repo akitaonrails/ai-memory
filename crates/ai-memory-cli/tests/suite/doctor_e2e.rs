@@ -375,6 +375,62 @@ mod slow {
         drop(server);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn doctor_shows_native_memory_once_even_without_a_matching_coverage_row() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        git2::Repository::init(&repo).unwrap();
+        let sub = repo.join("src");
+        fs::create_dir(&sub).unwrap();
+        let claude = root.join(".claude/projects/fixture");
+        let memory = claude.join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("fact.md"), "example").unwrap();
+        write_jsonl(
+            &claude.join("session.jsonl"),
+            &[json!({"sessionId": "11111111-2222-3333-4444-555555555555", "cwd": repo})],
+        );
+
+        let app = axum::Router::new().route(
+            "/admin/sessions/by-agent",
+            axum::routing::get(|| async { axum::Json(json!({"by_agent": []})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let check = |cwd: &std::path::Path| {
+            let text = run_cli(
+                &["doctor", "--workspace", WORKSPACE, "--project", PROJECT],
+                &root.join("data"),
+                &root,
+                Some(cwd),
+                &base,
+            );
+            assert!(text.contains("claude-code"), "{text}");
+            assert_eq!(text.matches(memory.to_str().unwrap()).count(), 1, "{text}");
+            assert!(
+                text.contains("1 file") && text.contains("not excluded"),
+                "{text}"
+            );
+            text
+        };
+
+        // Coverage matches the exact working directory. Memory belongs to the repo.
+        assert!(check(&sub).contains("No local harness sessions"));
+        assert!(check(&repo).contains("install-hooks --agent claude-code"));
+        let codex = root.join(".codex/sessions");
+        fs::create_dir_all(&codex).unwrap();
+        write_jsonl(
+            &codex.join("rollout-session.jsonl"),
+            &[
+                json!({"type":"session_meta","payload":{"id":"22222222-2222-4333-8444-555555555555","cwd":sub}}),
+            ],
+        );
+        assert!(check(&sub).contains("install-hooks --agent codex"));
+        server.abort();
+    }
+
     #[tokio::test]
     async fn invalid_home_routes_refuse_before_any_server_request_but_explicit_pair_bypasses() {
         use std::sync::{
