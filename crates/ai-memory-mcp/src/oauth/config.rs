@@ -104,6 +104,16 @@ fn require_secure(parts: &Parts, raw: &str) -> Result<(), OAuthConfigError> {
     Ok(())
 }
 
+/// Whether `raw` is a well-formed absolute redirect URI: `https`, or `http`
+/// on a loopback host; non-empty host, no userinfo, no fragment.
+///
+/// [`redirect_uri_matches`] accepts byte-equal strings without parsing them,
+/// so whoever registers a redirect URI must pass it through here first.
+#[must_use]
+pub(crate) fn is_valid_redirect_uri(raw: &str) -> bool {
+    split(raw).is_ok_and(|parts| require_secure(&parts, raw).is_ok())
+}
+
 /// `scheme://host[:port]` of an absolute http(s) URL, default port dropped.
 #[must_use]
 pub fn origin_of(url: &str) -> Option<String> {

@@ -257,6 +257,7 @@ dependencies = [
  "getrandom 0.4.4",
  "http",
  "jiff",
+ "reqwest 0.12.28",
  "rmcp",
  "rusqlite",
  "schemars",
