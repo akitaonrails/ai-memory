@@ -319,6 +319,17 @@ version in [`docs/changelog/`](docs/changelog/):
   `si`/`sí` next to `y`/`yes` and `s`/`sim` in every language. The bundled web
   guides stay in English under `es-AR`. (#2566)
 
+- Added Simplified Chinese (`zh-CN`) as an interface language for the web UI
+  and human CLI output. Select it with `--language zh-CN`,
+  `AI_MEMORY_LANGUAGE=zh-CN`, `language = "zh-CN"` in `config.toml` or the web
+  language selector. Browser and locale tags `zh`, `zh-CN`, `zh-SG`, `zh-MY` and
+  `zh-Hans` get it. Traditional Chinese tags (`zh-TW`, `zh-HK`, `zh-Hant`) do
+  not, even when the browser adds a bare `zh` after them. Confirmation prompts
+  now also accept `是`, and the `--yolo` warning also declines `否`, `不` and
+  `取消`. The interactive pickers and the `doctor` agent table now measure text
+  in terminal columns, so Chinese text no longer wraps or misaligns them. The
+  bundled web guides stay in English under `zh-CN`. (#2567)
+
 - `ai-memory doctor` now explains why a Claude Code agent that ran here
   captured nothing under an SDK/ACP host (OpenBot, ACP) launched with
   `--setting-sources` excluding `user` (or `CLAUDE_AGENT_SDK_*`): user-level

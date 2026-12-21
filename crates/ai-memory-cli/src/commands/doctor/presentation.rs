@@ -1,5 +1,7 @@
 //! Human report formatting; collection and diagnostic verdicts stay in the command.
 
+use unicode_width::UnicodeWidthStr;
+
 use super::super::show::terminal_text;
 use super::*;
 
@@ -141,6 +143,8 @@ pub(super) fn render(
             || i18n.text("cli-presentation-unavailable"),
             |count| count.to_string(),
         );
+        let captured_padding =
+            " ".repeat(11usize.saturating_sub(UnicodeWidthStr::width(captured.as_str())));
         terminal.line(format_args!(
             "{}",
             i18n.format(
@@ -150,7 +154,7 @@ pub(super) fn render(
                     ("value1", format!("{:<14}", terminal_text(&row.agent))),
                     ("value2", format!("{:>4}", row.local_total)),
                     ("value3", format!("{}", row.local_recent)),
-                    ("value4", format!("{:>11}", captured))
+                    ("value4", format!("{captured_padding}{captured}"))
                 ]
             )
         ));

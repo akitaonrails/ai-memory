@@ -3193,12 +3193,13 @@ fn jail_decision(
 }
 
 /// A confirmation line's yes/no verdict: `Enter`/empty, `y`, or `yes`
-/// (case-insensitive) proceed; only an explicit `n`/`no` declines. Anything
-/// else also proceeds — this is a `[Y/n]` prompt, not a strict allowlist.
+/// (case-insensitive) proceed; only an explicit `n`/`no`, or a plain refusal in
+/// another shipped language, declines. Anything else also proceeds — this is a
+/// `[Y/n]` prompt, not a strict allowlist.
 fn yolo_decision(confirmed_line: &str) -> bool {
     !matches!(
         confirmed_line.trim().to_lowercase().as_str(),
-        "n" | "no" | "não" | "nao"
+        "n" | "no" | "não" | "nao" | "否" | "不" | "不是" | "不要" | "取消"
     )
 }
 
@@ -8422,6 +8423,10 @@ mod tests {
         assert!(!yolo_decision("não"));
         assert!(!yolo_decision("NÃO\n"));
         assert!(!yolo_decision("nao"));
+        for refusal in ["否", "不\n", "不是", "不要", "取消"] {
+            assert!(!yolo_decision(refusal), "{refusal:?}");
+        }
+        assert!(yolo_decision("是"));
     }
 
     #[test]
@@ -11919,6 +11924,7 @@ mod tests {
                 let localized = match language {
                     Language::PortugueseBrazil => "Outro serviço pode estar usando",
                     Language::SpanishArgentina => "Puede que otro servicio esté usando",
+                    Language::ChineseSimplified => "可能有其他服务正在使用",
                     Language::English => unreachable!("English is checked above"),
                 };
                 assert!(report.contains(localized), "{report}");

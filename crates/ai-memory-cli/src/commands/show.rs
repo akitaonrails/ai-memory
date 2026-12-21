@@ -15,6 +15,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::style::Stylize as _;
 use crossterm::{cursor, execute, terminal};
 use serde::{Deserialize, Serialize};
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr};
 
 use crate::cli::{
     InstallInstructionsArgs, InstallSkillsAgent, RunArgs, RunHarnessChoice, ShowArgs,
@@ -1086,16 +1087,22 @@ fn scroll_offset(selected: usize, total: usize, viewport: usize, current: usize)
     offset.min(total.saturating_sub(viewport))
 }
 
+/// Cut `text` to `width` terminal columns. Chinese text takes two columns per
+/// character, and a line that wraps would leave stale rows on the next redraw.
 fn truncate(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    if text.chars().count() <= width {
+    if UnicodeWidthStr::width(text) <= width {
         return text.to_owned();
     }
+    let mut used = 1;
     let mut output = text
         .chars()
-        .take(width.saturating_sub(1))
+        .take_while(|character| {
+            used += character.width().unwrap_or(0);
+            used <= width
+        })
         .collect::<String>();
     output.push('…');
     output
@@ -1134,7 +1141,7 @@ fn draw(
             &terminal_text(&choice.label),
             width.saturating_sub(marker.len()),
         );
-        let used = marker.len() + label.chars().count();
+        let used = marker.len() + UnicodeWidthStr::width(label.as_str());
         if index == selected {
             write!(
                 out,
@@ -1453,13 +1460,16 @@ mod tests {
         assert_eq!(scroll_offset(5, 24, 5, 0), 1);
         assert_eq!(scroll_offset(23, 24, 5, 22), 19);
         for width in 0..12 {
-            assert!(
-                truncate("a considerably longer label", width)
-                    .chars()
-                    .count()
-                    <= width
-            );
+            for label in ["a considerably longer label", "选择要恢复的受管 workstream"] {
+                let shown = truncate(label, width);
+                assert!(
+                    UnicodeWidthStr::width(shown.as_str()) <= width,
+                    "{shown:?} is wider than {width} columns"
+                );
+            }
         }
+        assert_eq!(truncate("选择项目", 8), "选择项目");
+        assert_eq!(truncate("选择项目", 7), "选择项…");
     }
 
     #[test]
