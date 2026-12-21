@@ -45,6 +45,7 @@ use axum::Router;
 
 mod diff;
 mod documentation;
+pub(crate) mod engine;
 pub mod features;
 pub mod health;
 mod html_auth;
