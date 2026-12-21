@@ -529,6 +529,20 @@ version in [`docs/changelog/`](docs/changelog/):
   did. Frontmatter written by ai-memory no longer leaves trailing spaces on
   the blank lines of a multi-line value. (#2850)
 
+## [3.7.8] - 2026-12-21
+
+### Fixed
+
+- Captured new Antigravity conversations started by `ai-memory run` from a
+  checkout reached through a symlink (for example `~/Projects` pointing at
+  another disk). The run records the real directory while Antigravity reports
+  the symlinked one, so in a run bound to a project ID the server refused every
+  event of a new conversation, and `ai-memory status` only counted them as
+  `invalid`. Resumed conversations were not affected. Hooks now also send the
+  directory's real path when it differs, used only for the run's own check:
+  project routing and `[capture] ignore_paths` still see the reported path.
+  Upgrade both the client and the server.
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
@@ -9032,7 +9046,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.7...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.8...HEAD
+[3.7.8]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.8
 [3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
 [3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5

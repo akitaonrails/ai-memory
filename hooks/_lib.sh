@@ -528,9 +528,19 @@ ai_memory_antigravity_is_initial_invocation() {
 # Invocation-scoped context: the managed run, and the per-execution
 # `AI_MEMORY_AUTO_HANDOFF=off` opt-out of the automatic handoff (#1951), which
 # is forwarded only for an explicit falsy value, as the native hook does.
+#
+# "$1" is the event's cwd. The run recorded its symlink-free directory while a
+# harness may report $PWD, so a differing resolved spelling travels beside the
+# run id. Only the run boundary reads it: routing and capture exclusions keep
+# the reported path (#671).
 ai_memory_managed_qs() {
     if [ -n "${AI_MEMORY_RUN_ID:-}" ]; then
         printf '&managed_run=%s' "$(ai_memory_url_encode "$AI_MEMORY_RUN_ID")"
+        _ammq_cwd=""
+        [ -z "${1:-}" ] || _ammq_cwd=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || _ammq_cwd=""
+        if [ -n "$_ammq_cwd" ] && [ "$_ammq_cwd" != "$1" ]; then
+            printf '&managed_cwd=%s' "$(ai_memory_url_encode "$_ammq_cwd")"
+        fi
     fi
     # How a launcher started this session (#2180): forwarded only for the
     # recognised `automation` token, so the server can stamp the session and
@@ -1052,7 +1062,7 @@ ai_memory_marker_qs() {
     [ -n "$xs_set" ] && qs="${qs}&extra_scopes=$(ai_memory_url_encode "$xs")"
     [ -n "$hoff" ] && qs="${qs}&handoff=$hoff"
     [ -n "$roff" ] && qs="${qs}&recovery=$roff"
-    qs="${qs}$(ai_memory_managed_qs)"
+    qs="${qs}$(ai_memory_managed_qs "$cwd")"
     printf '%s' "$qs"
 }
 
