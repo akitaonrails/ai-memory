@@ -20,7 +20,7 @@ version in [`docs/changelog/`](docs/changelog/):
   JSON. (#3071)
 - Fixed `ai-memory setup --web --absolute-paths` ignoring the flag when
   applying the plan. The wizard now installs hooks with absolute paths just
-  like terminal setup. Without the flag, portable paths still use `$HOME`.
+  like terminal setup. Without the flag, portable paths still use `$HOME`. (#3081)
 - Refused `from: "default"` in `POST /admin/merge-workspace` with `422`, as
   `/admin/rename-workspace` already did. When `default` held no `_global` or
   private profile yet, the merge moved its projects out and deleted and
