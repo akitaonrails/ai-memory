@@ -64,7 +64,7 @@ plugin maps each onto a public ai-memory surface:
 | Hermes hook | When | ai-memory surface |
 |---|---|---|
 | `is_available()` | agent init, no network | local config check only (URL present) |
-| `initialize(session_id, **kwargs)` | once at startup | resolve scope from `cwd`/config; derive a stable session id |
+| `initialize(session_id, **kwargs)` | once at startup | resolve the project from config, marker, git remote or `cwd`, as the native hooks do; report history left under an older name (`GET /api/v1/projects`, `GET .../sessions`) |
 | `system_prompt_block()` | system-prompt assembly | `GET /api/v1/workspaces/{ws}/projects/{p}/briefing` |
 | `prefetch(query, *, session_id)` | before each turn (recall) | `GET /api/v1/search` (ranks like `memory_query`); bounded to Hermes's spill ceiling |
 | `queue_prefetch(query, ...)` | after a turn, pre-warm, on Hermes's background worker | same search path, best-effort |
@@ -105,7 +105,11 @@ All paths derive from `kwargs["hermes_home"]` and
 - `token` (`secret: true`, written to `.env` as `AI_MEMORY_AUTH_TOKEN`): the
   server bearer, optional for a loopback/anonymous server;
 - `workspace` / `project` (optional): an explicit scope override; otherwise the
-  plugin resolves scope from the Hermes `cwd`/marker like any other client.
+  plugin resolves scope from the Hermes `cwd` like any other client. It ports
+  the marker walk, home routes and remote naming (`ai_memory_hermes/scope.py`)
+  and sends the server the same routing fields a native hook sends. Remotes are
+  read with `git remote -v`, bounded to two seconds, without a shell and without
+  inherited `GIT_*` variables.
 
 `save_config()` writes the non-secret fields; the token stays in Hermes's
 `.env`. No ai-memory binary, config file, or data directory is required on the
@@ -122,27 +126,34 @@ raised into Hermes's turn loop).
 
 ## Packaging and install
 
-Directory layout Hermes expects:
-
 ```
 companions/ai-memory-hermes/
-  __init__.py        # MemoryProvider implementation + register(ctx)
+  ai_memory_hermes/  # MemoryProvider, HTTP client, scope resolution, register(ctx)
   plugin.yaml        # name, version, description, hooks, python_dependencies
   pyproject.toml     # entry point hermes_agent.memory_providers, httpx dep
-  README.md          # usage + credit to the community plugin as prior art
-  cli.py             # optional: `hermes ai-memory <subcommand>` diagnostics
+  README.md          # usage, release steps, credit to the community plugin
   tests/
 ```
 
-Install into a container with no custom image:
+The distribution is `ai-memory-hermes` on PyPI, available once the first release
+is published. Install it into the Python environment that runs Hermes, then run
+`hermes memory setup`:
 
 ```
-docker exec hermes hermes plugins install <path-or-package>
-docker exec -it hermes hermes memory setup
+python -m pip install ai-memory-hermes
 ```
 
-or declare it as a catalog/user plugin under `/opt/data/plugins/`. Only HTTP
-reaches out from the Hermes container to the ai-memory container.
+Until then, `python -m pip install ./companions/ai-memory-hermes` installs it
+from the source tree. Hermes finds it through the
+`hermes_agent.memory_providers` entry point. Only HTTP reaches out from the
+Hermes container to the ai-memory container.
+
+The plugin is versioned and released on its own.
+`.github/workflows/hermes-publish.yml` runs only by manual dispatch from `main`.
+A build job without an OIDC token lints, tests, builds and checks the packages;
+a second job, behind the `pypi` environment's required reviewer, exchanges its
+OIDC token for a short-lived PyPI credential and uploads that artifact. The
+steps are in the [README](../companions/ai-memory-hermes/README.md#release-maintainers).
 
 ## Testing
 

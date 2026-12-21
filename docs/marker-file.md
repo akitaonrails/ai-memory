@@ -1501,6 +1501,11 @@ Both entry points, as of v1.20:
   `forget-sweep`, `auto-improve`, `purge-project`, `rename-project`,
   `move-project`, `merge-project` and `move-session --from-project` (source side), and friends.
 
+The [Hermes memory-provider plugin](companion-crates.md#ai-memory-hermes-hermes-memory-provider-plugin)
+reads the marker's routing fields as the hooks do, plus home routes. It ignores
+the `[capture]` section, because it sends prompts and session events but no tool
+events, and it stores nothing for a repository whose marker sets `server`.
+
 Before v1.20 only the hooks read it. A checkout declaring
 `workspace = "acme"` therefore had its captures land in `acme` while every
 CLI command resolved into `default`: the same repository split across two

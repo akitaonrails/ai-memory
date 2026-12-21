@@ -1,9 +1,13 @@
 import importlib
+import subprocess
 import sys
 import threading
 from abc import ABC, abstractmethod
 from types import ModuleType, SimpleNamespace
 
+import httpx
+
+import ai_memory_hermes.client as client_module
 import ai_memory_hermes.provider as provider_module
 from ai_memory_hermes import register
 from ai_memory_hermes.provider import AiMemoryProvider, _render_brief
@@ -173,3 +177,59 @@ def test_render_brief_composes_counts_and_rules():
 def test_render_brief_empty_is_blank():
     assert _render_brief({}) == ""
     assert _render_brief({"rules": [], "recent_pages": [], "pending_handoff_count": 0}) == ""
+
+
+def initialized(monkeypatch, **kwargs):
+    """A provider initialized against a recording server."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(200, json=[{"project_name": "api", "project_id": "old-id"}])
+        if request.url.path.endswith("/sessions"):
+            session = {"agent_kind": "hermes", "cwd": kwargs.get("cwd")}
+            return httpx.Response(200, json={"sessions": [session]})
+        return httpx.Response(202 if request.method == "POST" else 200, json=[])
+
+    client_class = httpx.Client
+
+    def client(**options):
+        return client_class(transport=httpx.MockTransport(handler), **options)
+
+    monkeypatch.setattr(client_module.httpx, "Client", client)
+    monkeypatch.setenv("AI_MEMORY_SERVER_URL", "http://server")
+    provider = AiMemoryProvider()
+    provider.initialize("sid-1", **kwargs)
+    return provider, requests
+
+
+def test_a_session_uses_the_repository_project_and_reports_the_old_one(tmp_path, monkeypatch):
+    repo = tmp_path / "api"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    remote = ["remote", "add", "origin", "git@github.com:acme/api.git"]
+    subprocess.run(["git", "-C", str(repo), *remote], check=True)
+    warnings = []
+    provider, requests = initialized(
+        monkeypatch, cwd=str(repo), warning_callback=warnings.append
+    )
+    start = requests[0].url.params
+    assert (start["event"], start["identity"]) == ("session-start", "github.com/acme/api")
+    assert "project" not in start
+    assert len(warnings) == 1 and "merge-project" in warnings[0]
+
+    provider.sync_turn("hello", "reply")
+    assert requests[-1].url.params["identity"] == "github.com/acme/api"
+    provider.prefetch("staging")
+    assert requests[-1].url.params["project"] == "acme-api"
+    # Reporting the old project never touches it.
+    assert {r.url.path for r in requests if r.method != "GET"} == {"/hook"}
+
+
+def test_a_refused_route_sends_nothing(tmp_path, monkeypatch, caplog):
+    (tmp_path / ".ai-memory.toml").write_text('server = "team-b"\n')
+    provider, requests = initialized(monkeypatch, cwd=str(tmp_path))
+    provider.sync_turn("hello", "reply")
+    assert provider.prefetch("x") == ""
+    assert requests == []
+    assert "server profile" in caplog.text

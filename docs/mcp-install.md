@@ -185,6 +185,12 @@ to merge it by hand. Hermes does not read MCP server instructions, so the routin
 reach the model only through the skills in the Hermes home's `skills/` and the
 handoff in the next primary-session turn.
 
+When Hermes runs in a container without the `ai-memory` binary, use the
+first-party [memory-provider plugin](../companions/ai-memory-hermes/README.md)
+instead of these hooks. It needs only HTTP access to the server, and is
+installed from this repository until its first PyPI release. Run one of the two,
+because together they capture each prompt twice.
+
 The community-maintained
 [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider is an alternative for prompts, session ends, recall and the

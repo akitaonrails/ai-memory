@@ -286,6 +286,16 @@ version in [`docs/changelog/`](docs/changelog/):
   brief over the read-only `/api/v1` API, turn and lifecycle capture over
   `POST /hook`. Its one dependency is `httpx`. Install the plugin from the
   source tree with `python -m pip install ./companions/ai-memory-hermes`. (#2183, #2673)
+  `POST /hook`. Its one dependency is `httpx`. Install the plugin with
+  `python -m pip install ai-memory-hermes` once its first release is on PyPI,
+  and until then from the source tree with
+  `python -m pip install ./companions/ai-memory-hermes`. A
+  session uses the project the native hooks use for the same checkout: explicit
+  settings, then `.ai-memory.toml` and home routes, then the git remote
+  (`acme-api`), then the folder name. Builds installed from the source tree
+  earlier always used the folder name; when history stays behind under it, the
+  plugin logs the exact lossless commands and moves nothing itself. (#2183, #2673)
+
 - `ai-memory doctor` now reports installed Claude Code settings hooks that
   carry no bounded timeout. An install made before `install-hooks` wrote one
   leaves every event on the harness's 600-second default, which no other

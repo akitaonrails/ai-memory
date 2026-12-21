@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
@@ -32,9 +33,11 @@ class AiMemoryClient:
     """A thin, synchronous client for one ai-memory project scope.
 
     One instance is bound to a single ``(workspace, project)`` coordinate, which
-    the provider resolves once at ``initialize`` time. Recall and the brief are
-    read-only GETs; capture is a fire-and-forget POST whose failure is logged
-    and dropped rather than raised into Hermes's turn loop.
+    the provider resolves once at ``initialize`` time. Reads look that name up;
+    captures carry ``capture_params``, from which the server picks the project
+    as it does for a native hook. Recall and the brief are read-only GETs;
+    capture is a fire-and-forget POST whose failure is logged and dropped rather
+    than raised into Hermes's turn loop.
     """
 
     def __init__(
@@ -44,12 +47,17 @@ class AiMemoryClient:
         token: str | None = None,
         workspace: str = "default",
         project: str = "default",
+        capture_params: Mapping[str, str] | None = None,
         timeout: float = 10.0,
         http_client: httpx.Client | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.workspace = workspace
         self.project = project
+        #: Routing sent with every capture; the bare names when none is given.
+        self.capture_params = dict(
+            capture_params or {"workspace": workspace, "project": project}
+        )
         headers = {"authorization": f"Bearer {token}"} if token else {}
         self._client = http_client or httpx.Client(
             base_url=self.base_url, headers=headers, timeout=timeout
@@ -136,6 +144,40 @@ class AiMemoryClient:
             return {}
         return data if isinstance(data, dict) else {}
 
+    # -- upgrade check ------------------------------------------------------
+
+    def projects(self, workspace: str) -> list[dict[str, Any]]:
+        """The projects of one workspace, or ``[]`` when they cannot be read."""
+        try:
+            resp = self._client.get("/api/v1/projects", params={"workspace": workspace})
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            log.debug("ai-memory project list failed: %s", exc)
+            return []
+        return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def has_hermes_sessions(self, workspace: str, project: str, cwd: str | None) -> bool:
+        """Whether Hermes stored a session for exactly this ``cwd`` in a project.
+
+        Another repository's folder of the same name does not count.
+        """
+        try:
+            resp = self._client.get(
+                f"/api/v1/workspaces/{quote(workspace, safe='')}"
+                f"/projects/{quote(project, safe='')}/sessions",
+                params={"include_open": "true", "limit": 200},
+            )
+            resp.raise_for_status()
+            sessions = resp.json()["sessions"]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            log.debug("ai-memory session list failed: %s", exc)
+            return False
+        return any(
+            session.get("agent_kind") == AGENT and session.get("cwd") == cwd
+            for session in sessions
+        )
+
     # -- capture ------------------------------------------------------------
 
     def capture(
@@ -154,8 +196,7 @@ class AiMemoryClient:
         params = {
             "event": event,
             "agent": AGENT,
-            "workspace": self.workspace,
-            "project": self.project,
+            **self.capture_params,
         }
         if session_id:
             params["session_id"] = session_id

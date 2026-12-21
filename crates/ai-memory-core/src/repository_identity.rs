@@ -58,8 +58,9 @@
 //! remote server cannot read the user's disk. Normalising there also means a
 //! remote with embedded credentials (`https://user:token@host/…`) never
 //! leaves the machine. The native hook client calls this module; the shell,
-//! PowerShell and TypeScript clients port [`normalize_remote_url`], and all
-//! four are checked against `fixtures/remote_identity_cases.json`.
+//! PowerShell and TypeScript clients and the Hermes plugin port
+//! [`normalize_remote_url`], and all of them are checked against
+//! `fixtures/remote_identity_cases.json`.
 
 use serde::{Deserialize, Serialize};
 

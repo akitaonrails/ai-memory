@@ -1,0 +1,97 @@
+"""History stored under the folder name by earlier builds is reported, not moved."""
+
+import httpx
+
+from ai_memory_hermes.client import AiMemoryClient
+from ai_memory_hermes.upgrade import split_notice
+
+OLD_ID = "01a2961c-7b39-74b6-a4c4-9761b4db4404"
+
+
+def client_for(projects, sessions, *, workspace="default", project="acme-api"):
+    """A server holding ``projects`` whose session list is ``sessions``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET", "the check must not change anything"
+        if request.url.path == "/api/v1/projects":
+            asked = request.url.params["workspace"]
+            return httpx.Response(
+                200,
+                json=[
+                    {"workspace_name": ws, "project_name": name, "project_id": id_}
+                    for ws, name, id_ in projects
+                    if ws == asked
+                ],
+            )
+        return httpx.Response(200, json={"sessions": sessions})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://server")
+    return AiMemoryClient("http://server", workspace=workspace, project=project, http_client=http)
+
+
+HERE = [{"agent_kind": "hermes", "cwd": "/work/api"}]
+OLD = [("default", "api", OLD_ID), ("default", "acme-api", "new")]
+
+
+def notice(client, cwd="/work/api", workspace=None, project=None):
+    return split_notice(client, cwd=cwd, workspace=workspace, project=project)
+
+
+def commands(text):
+    return [line.strip() for line in text.splitlines() if line.startswith("  ")]
+
+
+def test_a_split_prints_the_lossless_merge():
+    assert commands(notice(client_for(OLD, HERE))) == [
+        f"ai-memory merge-project --workspace default --from-project-id {OLD_ID} "
+        "--into acme-api --confirm"
+    ]
+
+
+def test_another_workspace_is_moved_before_it_is_merged():
+    text = notice(client_for(OLD, HERE, workspace="my work", project="platform"))
+    assert commands(text) == [
+        f"ai-memory move-project --from-workspace default --project-id {OLD_ID} "
+        "--to-workspace 'my work' --confirm",
+        f"ai-memory merge-project --workspace 'my work' --from-project-id {OLD_ID} "
+        "--into platform --confirm",
+    ]
+
+
+def test_the_same_name_in_another_workspace_is_renamed_first():
+    # Moving onto an existing name copies and purges instead of moving.
+    text = notice(client_for(OLD, HERE, workspace="work", project="api"))
+    assert [command.split()[1] for command in commands(text)] == [
+        "rename-project",
+        "move-project",
+        "merge-project",
+    ]
+    assert "--to api-hermes-old" in commands(text)[0]
+
+
+def test_nothing_is_reported_without_this_directorys_own_sessions():
+    # Same name: nothing changed. No old project: nothing to repair.
+    assert notice(client_for(OLD, HERE, project="api")) is None
+    assert notice(client_for(OLD[1:], HERE)) is None
+    # The folder name is another repository's project, or another agent's.
+    assert notice(client_for(OLD, [{"agent_kind": "hermes", "cwd": "/other/api"}])) is None
+    assert notice(client_for(OLD, [{"agent_kind": "codex", "cwd": "/work/api"}])) is None
+
+
+def test_an_explicit_project_is_not_a_split():
+    client = client_for([("default", "mine", OLD_ID)], HERE, project="mine")
+    assert notice(client, project="mine") is None
+
+
+def test_sessions_that_had_no_directory_are_named_as_such():
+    client = client_for([("default", "default", OLD_ID)], [{"agent_kind": "hermes", "cwd": None}])
+    assert "sessions that had no directory are in project default/default" in notice(
+        client, cwd=None
+    )
+
+
+def test_an_unreadable_server_reports_nothing():
+    transport = httpx.MockTransport(lambda _request: httpx.Response(500, text="boom"))
+    http = httpx.Client(transport=transport, base_url="http://server")
+    client = AiMemoryClient("http://server", project="acme-api", http_client=http)
+    assert notice(client) is None

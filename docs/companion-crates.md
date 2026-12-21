@@ -542,10 +542,17 @@ and adds no core surface: recall and the session brief over the read-only
 by MrLuciano showed the integration first; this is an independent, clean-room
 implementation against the documented HTTP contracts.
 
+It names a session's project as the native hooks do: explicit settings, then
+`.ai-memory.toml` and home routes, then the git remote, then the folder. The
+port is `ai_memory_hermes/scope.py`. Its unit tests read the fixtures the other
+clients share (`crates/ai-memory-core/fixtures/`), and its integration tests
+compare it with `ai-memory hook --check-capture`.
+
 It is not part of the server distribution and nothing in the core workspace
 depends on it. Build and test it separately (`.github/workflows/hermes.yml`
 runs `ruff check .` and the unit `pytest` suite on pull requests touching
-`companions/ai-memory-hermes`):
+`companions/ai-memory-hermes` or those fixtures; the `test` job in `ci.yml` runs
+the integration tests against the server it built):
 
 ```bash
 cd companions/ai-memory-hermes
@@ -553,6 +560,12 @@ pip install -e '.[dev]'
 ruff check . && pytest                                 # unit (stub transport)
 AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration
 ```
+
+It will be on PyPI as `ai-memory-hermes`, with its own version; until the first
+upload it installs from the source tree. `.github/workflows/hermes-publish.yml`
+publishes it by manual dispatch from `main`, with trusted publishing and a
+required reviewer. The one-time setup and the release steps are in the README's
+[Release section](../companions/ai-memory-hermes/README.md#release-maintainers).
 
 The design, hook-to-endpoint mapping and version-skew contract are in
 [design-hermes-memory-provider-plugin.md](design-hermes-memory-provider-plugin.md);
