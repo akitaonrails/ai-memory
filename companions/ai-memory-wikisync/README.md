@@ -143,8 +143,9 @@ This section describes `plan` and `export`; `sync` adds the rules under
   destination file, last exported state, server body. A file that
   diverged from both is reported with a diff summary and refused. The summary
   identifies the first differing line, including appended or removed lines;
-  a missing line is shown as `<end of file>`. The
-  whole batch is then refused and nothing is written. `--force` overwrites the
+  a missing line is shown as `<end of file>`. A final-newline-only difference
+  identifies which file has the newline. The whole batch is then refused and
+  nothing is written. `--force` overwrites the
   divergent files with server content.
 - **Edits during export are preserved.** Before each replacement, `export
   --apply` rechecks the file against the bytes the plan read. A file edited,

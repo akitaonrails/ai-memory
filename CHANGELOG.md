@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Corrected wikisync diff previews at the end of a file, preserving real blank
+  lines and reporting final-newline-only changes separately.
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
