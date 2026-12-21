@@ -518,14 +518,15 @@ fn credential_patterns() -> &'static [CredentialRule] {
                 is_credential: true,
                 added_after_3_7_5: false,
             },
-            // ai-memory's own keys: native `aim_`, web-session `ams_`, and
-            // external mcp-auth `amk_`. Left-unanchored, like the server's
+            // ai-memory's own keys: native `aim_`, web-session `ams_`,
+            // external mcp-auth `amk_`, and the OAuth codes `amc_`, access
+            // tokens `amo_` and refresh tokens `amr_`. Left-unanchored, like the server's
             // `ai_memory_key` rule: a 256-bit base64url tail after the prefix
             // makes a false positive negligible, so matching the prefix even
             // when a stripped control character or the visible tail of an ANSI
             // sequence glues a word onto it is safe and necessary.
             CredentialRule {
-                rule: SpanRule::new(r"(?:aim|ams|amk)_[A-Za-z0-9_-]{40,}"),
+                rule: SpanRule::new(r"(?:aim|ams|amk|amc|amo|amr)_[A-Za-z0-9_-]{40,}"),
                 is_credential: true,
                 added_after_3_7_5: false,
             },

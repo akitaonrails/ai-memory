@@ -5108,6 +5108,9 @@ fn validate_auth_settings(auth: &AuthSettings) -> Result<()> {
         if v.starts_with(ai_memory_core::SESSION_SECRET_PREFIX)
             || v.starts_with(ai_memory_core::NATIVE_API_KEY_PREFIX)
             || v.starts_with(ai_memory_core::EXTERNAL_API_KEY_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_CODE_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_ACCESS_TOKEN_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_REFRESH_TOKEN_PREFIX)
         {
             anyhow::bail!("[auth].recovery_token must not use a reserved credential prefix");
         }
@@ -5727,6 +5730,9 @@ mod tests {
             ai_memory_core::SESSION_SECRET_PREFIX,
             ai_memory_core::NATIVE_API_KEY_PREFIX,
             ai_memory_core::EXTERNAL_API_KEY_PREFIX,
+            ai_memory_core::OAUTH_CODE_PREFIX,
+            ai_memory_core::OAUTH_ACCESS_TOKEN_PREFIX,
+            ai_memory_core::OAUTH_REFRESH_TOKEN_PREFIX,
         ] {
             let auth = AuthSettings {
                 recovery_token: Some(SecretString::from(format!(

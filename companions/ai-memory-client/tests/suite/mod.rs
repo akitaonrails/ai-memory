@@ -469,7 +469,7 @@ fn characters_that_hide_text_or_split_a_credential_are_removed() {
 #[test]
 fn a_key_glued_onto_a_word_by_a_stripped_character_is_still_redacted() {
     let tail = "FAKEfake0123-_xy".repeat(3); // 48 base64url chars, > the 40 floor
-    for prefix in ["aim_", "ams_", "amk_"] {
+    for prefix in ["aim_", "ams_", "amk_", "amc_", "amo_", "amr_"] {
         let key = format!("{prefix}{tail}");
         for glued in [
             format!("title\u{7}{key}"),      // a removed BEL

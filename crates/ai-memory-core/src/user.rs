@@ -41,6 +41,15 @@ pub const NATIVE_API_KEY_PREFIX: &str = "aim_";
 /// impersonate this class either.
 pub const EXTERNAL_API_KEY_PREFIX: &str = "amk_";
 
+/// OAuth authorization-code prefix (`amc_…`) issued by the `/mcp` OAuth flow.
+pub const OAUTH_CODE_PREFIX: &str = "amc_";
+
+/// OAuth access-token prefix (`amo_…`) issued by the `/mcp` OAuth flow.
+pub const OAUTH_ACCESS_TOKEN_PREFIX: &str = "amo_";
+
+/// OAuth refresh-token prefix (`amr_…`) issued by the `/mcp` OAuth flow.
+pub const OAUTH_REFRESH_TOKEN_PREFIX: &str = "amr_";
+
 /// Minimum UTF-8 byte length of a human password.
 pub const MIN_HUMAN_PASSWORD_BYTES: usize = 12;
 
@@ -312,7 +321,8 @@ pub fn validate_email(s: &str) -> Result<(), MemoryError> {
 ///
 /// Policy (AUTH-010): 12–1024 UTF-8 bytes; not a reserved credential
 /// prefix ([`SESSION_SECRET_PREFIX`], [`NATIVE_API_KEY_PREFIX`],
-/// [`EXTERNAL_API_KEY_PREFIX`]); not equal to `username` or any
+/// [`EXTERNAL_API_KEY_PREFIX`], [`OAUTH_CODE_PREFIX`],
+/// [`OAUTH_ACCESS_TOKEN_PREFIX`], [`OAUTH_REFRESH_TOKEN_PREFIX`]); not equal to `username` or any
 /// configured reserved secret (recovery token, machine-root bearer,
 /// actor-proxy bearer). Token-hash collision is checked by the store
 /// against `api_credentials` hashes only.
@@ -335,6 +345,9 @@ pub fn validate_human_password(
     if password.starts_with(SESSION_SECRET_PREFIX)
         || password.starts_with(NATIVE_API_KEY_PREFIX)
         || password.starts_with(EXTERNAL_API_KEY_PREFIX)
+        || password.starts_with(OAUTH_CODE_PREFIX)
+        || password.starts_with(OAUTH_ACCESS_TOKEN_PREFIX)
+        || password.starts_with(OAUTH_REFRESH_TOKEN_PREFIX)
     {
         return Err(MemoryError::InvalidPassword(GENERIC.into()));
     }
@@ -601,6 +614,9 @@ mod tests {
         assert!(validate_human_password(&format!("ams_{ok}"), None, &[]).is_err());
         assert!(validate_human_password(&format!("aim_{ok}"), None, &[]).is_err());
         assert!(validate_human_password(&format!("amk_{ok}"), None, &[]).is_err());
+        assert!(validate_human_password(&format!("amc_{ok}"), None, &[]).is_err());
+        assert!(validate_human_password(&format!("amo_{ok}"), None, &[]).is_err());
+        assert!(validate_human_password(&format!("amr_{ok}"), None, &[]).is_err());
         assert!(validate_human_password(ok, Some(ok), &[]).is_err());
         assert!(validate_human_password(ok, Some("alice"), &[ok]).is_err());
     }

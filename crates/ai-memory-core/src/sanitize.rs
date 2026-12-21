@@ -587,9 +587,10 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // That anchor keeps hyphenated names such as `pypi-publish` intact.
     (r"npm_[A-Za-z0-9]{36,}", "npm_token"),
     (r"pypi-AgE[A-Za-z0-9_\-]{50,}", "pypi_token"),
-    // ai-memory's own keys: native DB-user (`aim_`), web-session (`ams_`), and
-    // external mcp-auth (`amk_`). Each is the prefix plus a 256-bit base64url
-    // secret (43 characters); the 40-character floor keeps snake_case
+    // ai-memory's own keys: native DB-user (`aim_`), web-session (`ams_`),
+    // external mcp-auth (`amk_`), and the OAuth authorization codes (`amc_`),
+    // access tokens (`amo_`) and refresh tokens (`amr_`). Each is the prefix
+    // plus a 256-bit base64url secret (43 characters); the 40-character floor keeps snake_case
     // identifiers that start with one of the prefixes intact. Deliberately
     // left-unanchored: `strip_control` runs before matching and can glue a
     // word, or the visible tail of a removed ANSI sequence (`…[32m`), straight
@@ -597,7 +598,10 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // key. The distinctive prefix plus a 40-character base64url tail makes a
     // false positive on real text negligible — unlike the AWS rule below,
     // whose `AKIA`/`ASIA` prefix is ordinary uppercase text.
-    (r"(?:aim|ams|amk)_[A-Za-z0-9_-]{40,}", "ai_memory_key"),
+    (
+        r"(?:aim|ams|amk|amc|amo|amr)_[A-Za-z0-9_-]{40,}",
+        "ai_memory_key",
+    ),
     // AWS access-key IDs: long-lived (AKIA) and STS temporary (ASIA).
     //
     // Anchored to the exact published format — a 4-character prefix plus
@@ -4057,6 +4061,11 @@ mod tests {
         let hex = "0123456789abcdef".repeat(4);
         let key = format!("aim_{}", "FAKEfake0123-_xy".repeat(3));
         let session = format!("ams_{}", "FAKEfake0123-_xy".repeat(3));
+        for prefix in ["amc_", "amo_", "amr_"] {
+            let oauth = format!("{prefix}{}", "FAKEfake0123-_xy".repeat(3));
+            let out = s.scrub(&format!("token {oauth} end"));
+            assert!(!out.contains(&oauth), "{prefix} must be redacted: {out}");
+        }
         let spool = format!(
             r#"{{"stdout":"{{\"url\":\"http://127.0.0.1:0/hook?event=post-tool-use\",\"body\":\"...\",\"created_ms\":0,\"auth_mode\":\"static\",\"token\":\"{hex}\",\"attempts\":0}}\n","stderr":"","interrupted":false}}"#
         );
@@ -4125,7 +4134,7 @@ mod tests {
     fn a_key_glued_onto_a_word_by_a_stripped_character_is_still_redacted() {
         let s = s();
         let tail = "FAKEfake0123-_xy".repeat(3); // 48 base64url chars, > the 40 floor
-        for prefix in ["aim_", "ams_", "amk_"] {
+        for prefix in ["aim_", "ams_", "amk_", "amc_", "amo_", "amr_"] {
             let key = format!("{prefix}{tail}");
             for glued in [
                 format!("title\u{7}{key}"),      // a removed BEL
