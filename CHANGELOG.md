@@ -514,6 +514,9 @@ version in [`docs/changelog/`](docs/changelog/):
   server queued the message without an expiry. The CLI now reports the
   queued ID and how to cancel it, and rejects invalid or past dates before
   sending. Ordinary sends keep their existing response. (#2857)
+- Restored the original page text in Hermes recall. Snippets now keep
+  comparisons, quotes and literal markup instead of feeding HTML entities
+  such as `&amp;` to the model.
 - Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
   the newest top-level local Antigravity conversation in the current checkout
   so conversations opened through a symlinked path still resume after directory
