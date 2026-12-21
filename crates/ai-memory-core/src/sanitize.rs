@@ -485,6 +485,31 @@ const PRIVATE_KEY_TIER_END: usize = 2;
 /// [`BUILTIN_PATTERNS`].
 const CREDENTIAL_TIER_END: usize = 23;
 
+/// The value half of the `env_secret` rules.
+///
+/// A quoted value ends at its closing quote, escapes inside it included:
+/// compact JSON and Python/Node dicts have no whitespace for `\S+` to stop at,
+/// so it would redact the rest of the stored result, while a quoted value with
+/// spaces would leak everything after the first one. Text glued to the closing
+/// quote (`"abc"tail`, shell concatenation) stays part of the value; a
+/// delimiter after the quote ends it.
+///
+/// The single-quoted branch also joins `'\''` and `'"'"'`, the two ways a shell
+/// puts a quote inside single quotes. Both arrive with more backslashes the
+/// deeper the command sits in JSON strings, hence `\\+` and `\\*`. A `"` after
+/// the closing quote is glued text only when more text follows it: before a
+/// delimiter it closes the JSON string around the assignment and must survive.
+macro_rules! env_secret_value {
+    () => {
+        concat!(
+            r#"(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*"#,
+            r#"|'(?:[^'\\\r\n]|\\.|'\\+''|'\\*"'\\*"')+"#,
+            r#"(?:'(?:[^\s'"\\,;}\]]|\\+[^\w\s"\\,;}\]]|\\*"[^\s"\\,;:)}\]])+)*"#,
+            r#"|\S+)"#
+        )
+    };
+}
+
 /// Compile-time list of redaction patterns. Order is intentional:
 /// more-specific patterns first. False positives are acceptable —
 /// better to redact a stray hash than to leak a credential.
@@ -772,23 +797,22 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ),
     // Provider-specific env-var assignments (kept explicit for clarity
     // and so that bare `OPENAI_API_KEY=anything-at-all` still triggers
-    // even without `sk-` shape). In this rule and the three below, a quoted
-    // value (double- or single-quoted) ends at its closing quote, escapes
-    // inside it included (`\'` and POSIX `'\''` for single quotes): compact
-    // JSON and Python/Node dicts have no whitespace for `\S+` to stop at, so
-    // `\S+` would redact the rest of the stored result and leave it
-    // unparseable, while a single-quoted value with spaces would stop at the
-    // first space and leak the tail. Text glued to the closing quote
-    // (`"abc"tail` or `'abc'tail`, shell concatenation) stays part of the
-    // value; a delimiter after the quote ends it.
+    // even without `sk-` shape). This rule and the three below share
+    // [`env_secret_value`].
     (
-        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
+        concat!(
+            r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*"#,
+            env_secret_value!()
+        ),
         "env_secret",
     ),
     // Generic env-var catch-all: any *_KEY / *_TOKEN / *_SECRET /
     // *_PASSWORD / *_CREDENTIAL[S] / *_PRIVATE_KEY assignment.
     (
-        r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
+        concat!(
+            r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*"#,
+            env_secret_value!()
+        ),
         "env_secret",
     ),
     // The suffixes one step outside those: `*_KEY_ID` (the other half of an
@@ -798,7 +822,10 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // convention: as code identifiers (`api_key_id`, `password_salt`) they are
     // ordinary column and field names, and redaction is irreversible.
     (
-        r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
+        concat!(
+            r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*"|')?\s*(?:=>|[=:])\s*"#,
+            env_secret_value!()
+        ),
         "env_secret",
     ),
     // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
@@ -811,7 +838,10 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // <https://guides.rubyonrails.org/security.html#session-storage>
     // <https://hexdocs.pm/phoenix/deployment.html#handling-of-your-application-secrets>
     (
-        r#"(?i)\bsecret_key_base(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
+        concat!(
+            r#"(?i)\bsecret_key_base(?:\\*"|')?\s*(?:=>|[=:])\s*"#,
+            env_secret_value!()
+        ),
         "env_secret",
     ),
     // Filesystem paths that commonly contain credentials. The separator
@@ -2959,6 +2989,40 @@ mod tests {
         }
     }
 
+    /// A single-quoted value glued to more text, at every JSON depth a tool
+    /// call can reach: the glued part is still secret, and the quote that
+    /// closes the surrounding JSON string is not part of it (#3071).
+    #[test]
+    fn single_quoted_env_secret_values_survive_json_nesting() {
+        let s = s();
+        for command in [
+            r"export DB_PASSWORD='abc'",
+            r"export DB_PASSWORD='abc'\''TAILSECRET'",
+            r"export DB_PASSWORD='abc'\''two TAILSECRET'",
+            r#"export DB_PASSWORD='abc'"'"'two TAILSECRET'"#,
+            r#"export DB_PASSWORD='abc'"TAILSECRET""#,
+            r#"export DB_PASSWORD='abc'\"TAILSECRET"#,
+            r"export DB_PASSWORD='abc'\$TAILSECRET",
+            r"export DB_PASSWORD='abc'$TAILSECRET",
+            r"export DB_PASSWORD='two TAILSECRET'",
+        ] {
+            let mut text = command.to_owned();
+            for depth in 0..3 {
+                let out = s.scrub(&text);
+                assert!(
+                    out.contains("[REDACTED:env_secret]") && !out.contains("TAILSECRET"),
+                    "depth {depth}: {text} -> {out}"
+                );
+                if depth > 0 {
+                    let parsed: serde_json::Value = serde_json::from_str(&out)
+                        .unwrap_or_else(|e| panic!("broke the JSON ({e}): {text} -> {out}"));
+                    assert_eq!(parsed["z"], "kept", "{text} -> {out}");
+                }
+                text = serde_json::json!({ "command": text, "z": "kept" }).to_string();
+            }
+        }
+    }
+
     /// Plain text with a literal escape (a dotenv multi-line value, a shell
     /// string with `\"`) reads differently through the decoded view, where
     /// the escape ends the value early. The view only ever widens a
@@ -3480,7 +3544,7 @@ mod tests {
     fn quoted_value_rules_stay_linear_on_hostile_input() {
         let sanitizer = s();
         type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 6] = [
+        let shapes: [(&str, Shape); 9] = [
             ("unclosed double quote", |n| {
                 format!("{{\"password\":\"{}", "a!".repeat(n / 2))
             }),
@@ -3494,6 +3558,13 @@ mod tests {
             ("escaped quotes", |n| {
                 format!("password:\\\\\\\"{}", "\\".repeat(n))
             }),
+            ("env joined quotes", |n| {
+                format!("DB_PASSWORD='{}", r"a'\''".repeat(n / 5))
+            }),
+            ("env glued quotes", |n| {
+                format!("DB_PASSWORD='a{}", "'x".repeat(n / 2))
+            }),
+            ("env unclosed keys", |n| "DB_PASSWORD='a!\n".repeat(n / 16)),
             ("many secrets", |n| {
                 "{\"password\":\"p@ss0000w0rd!\"}".repeat(n / 28)
             }),
@@ -3520,6 +3591,8 @@ mod tests {
             if name == "many secrets" {
                 assert!(!out.contains("p@ss0000w0rd!"), "{name} leaked");
                 assert!(out.contains("[REDACTED:auth_header]"), "{name}");
+            } else if name.starts_with("env") {
+                assert!(out.contains("[REDACTED:env_secret]"), "{name}");
             } else {
                 assert_eq!(out, large, "{name} must stay byte-identical");
             }
