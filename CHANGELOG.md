@@ -491,6 +491,11 @@ version in [`docs/changelog/`](docs/changelog/):
   server queued the message without an expiry. The CLI now reports the
   queued ID and how to cancel it, and rejects invalid or past dates before
   sending. Ordinary sends keep their existing response. (#2857)
+- Stopped `message send --to-session` from reporting success when an older
+  server ignored the address and queued mail any session could pop.
+  `/messages/send` now returns the stored `to_session`, and the CLI reports
+  the queued ID and how to cancel it when the server does not confirm the
+  address. Sends that name no session keep their existing response. (#3112)
 - Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
   the newest top-level local Antigravity conversation in the current checkout
   so conversations opened through a symlinked path still resume after directory
