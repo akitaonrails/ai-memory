@@ -519,6 +519,9 @@ pub(crate) async fn send(
     // Echo only requested delivery options. Older servers accept unknown
     // fields but queue ordinary mail with no expiry.
     let mut reply = json!({ "message_id": id.to_string() });
+    if let Some(session) = to_session {
+        reply["to_session"] = json!(session.to_string());
+    }
     if let Some(at) = expires_at {
         reply["expires_at"] = json!(at.to_string());
     }
