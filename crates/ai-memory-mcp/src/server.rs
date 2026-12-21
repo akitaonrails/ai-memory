@@ -10350,13 +10350,10 @@ fn similarity_seed_for_new_page(
             continue;
         }
         if first_h1.is_none()
-            && let Some(rest) = line.strip_prefix("# ")
+            && let Some(title) = ai_memory_wiki::atx_h1_title(line)
         {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                first_h1 = Some(trimmed);
-                continue;
-            }
+            first_h1 = Some(title);
+            continue;
         }
         if first_prose.is_none() {
             let trimmed = line.trim();
@@ -11189,6 +11186,26 @@ fn test_parts_with_session(session: &str) -> OptionalParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The duplicate-page check seeds from the title the page will get, so it
+    /// reads headings as `derive_title` does (#3073).
+    #[test]
+    fn similarity_seed_reads_the_same_h1_as_derive_title() {
+        let path = PagePath::new("notes/fallback.md").unwrap();
+        let null = serde_json::Value::Null;
+        for body in [
+            "   # Webhook retry policy\n",
+            "#\tWebhook retry policy\n",
+            "# Webhook retry policy ###\n",
+            "# ###\n# Webhook retry policy\n",
+        ] {
+            assert_eq!(
+                similarity_seed_for_new_page(None, &null, body, &path),
+                similarity_seed_for_new_page(None, &null, "# Webhook retry policy\n", &path),
+                "{body:?}"
+            );
+        }
+    }
     use ai_memory_core::{Sanitized, Sanitizer};
     use std::collections::BTreeSet;
 
