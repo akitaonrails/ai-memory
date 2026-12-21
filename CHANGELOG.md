@@ -30,7 +30,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `akitaonrails/ai-memory` API, so a fork reported upstream's tag and then
   tried to download it from the fork. A `github.com` URL that is not a
   `<owner>/<repo>/releases` page is now refused before anything is
-  downloaded; other mirrors still serve `{base}/latest/tag`. (#3061)
+  downloaded; other mirrors still serve `{base}/latest/tag`. A prefix proxy
+  whose URL contains `github.com` used to resolve through the GitHub API and
+  now needs `{base}/latest/tag` or a pinned `--version`. (#3061)
 - Preserved explicit empty rows in XLSX imports when worksheets use
   self-closing row tags. (#3069)
 - Stopped `install-hooks --agent claude-code` from wiring the `Interrupt`
