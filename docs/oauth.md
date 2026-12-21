@@ -214,9 +214,11 @@ text has `amc_`, `amo_` and `amr_` followed by 40 or more base64url characters
 redacted like the other ai-memory keys; a new or changed human password cannot
 start with one of those prefixes (an existing one still signs in); and a
 configured `[auth].recovery_token` that starts with one stops the server at
-startup, naming the key. With the flag on,
-everything that worked before keeps working: the root bearer, `aim_` keys, the
-trusted-proxy rung, hooks, the CLI, the spool drain and `mcp-bridge`. The only
+startup, naming the key.
+
+With the flag on, everything that worked before keeps working: the root bearer,
+`aim_` keys, the trusted-proxy rung, hooks, the CLI, the spool drain and
+`mcp-bridge`. The only
 visible difference is the 401 on `/mcp`: it gains the `resource_metadata` and
 `scope` parameters a client needs to find the sign-in, and a bearer that was
 presented and refused also gets `error="invalid_token"`. Other machine routes

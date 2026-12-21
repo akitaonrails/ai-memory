@@ -101,13 +101,13 @@ everything downstream of authentication stays as it is.
    and `https://claude.ai` admits both. Claude uses CIMD only when the server's
    metadata advertises `client_id_metadata_document_supported: true` and `none`
    in `token_endpoint_auth_methods_supported`.
-2. CIMD plus DCR. Wider client reach, but DCR is deprecated and the open
+2. CIMD plus DCR. It reaches more clients, but DCR is deprecated, and an open
    registration endpoint needs rate limiting, a storage cap and redirect
-   allowlisting. More code to review for a client population that does not
-   exist yet.
-3. Pre-registered clients only, in `config.toml`. No outbound fetch, but
-   claude.ai then needs the Owner to pick "Your own OAuth client" and type a
-   client ID, and Claude Code needs manual configuration too.
+   allowlisting. That is more code to review for clients that do not exist
+   yet.
+3. Pre-registered clients only, in `config.toml`. This avoids the outbound
+   fetch, but claude.ai then needs the Owner to pick "Your own OAuth client"
+   and type a client ID, and Claude Code needs manual configuration too.
 
 ### Token format
 
@@ -115,19 +115,20 @@ everything downstream of authentication stays as it is.
    `ams_` web sessions: 256 bits from the OS CSPRNG, a reserved prefix, an
    unpeppered SHA-256 at rest. The `/mcp` lookup is one indexed query, like the
    `aim_` lookup that already runs on every request. Revocation is immediate.
-2. Signed JWTs. They need key management and a new dependency, and they cannot
-   be revoked before they expire without a lookup anyway. The issue also asks
-   that tokens be stored only as hashes.
+2. Signed JWTs. They need key management and a new dependency, and revoking
+   one before it expires takes a lookup anyway. The issue also asks that
+   tokens be stored only as hashes.
 
 ### Pending authorization state
 
 1. **Stateless form (chosen).** The GET of the authorization endpoint
    validates the request and renders the page with the OAuth parameters in
    hidden fields. The POST re-validates everything before checking
-   credentials. No table, no session cookie, nothing to expire between the two
-   steps.
-2. A pending-request row keyed by an opaque id. More storage and cleanup for
-   no security gain: the POST must re-validate the client and redirect anyway.
+   credentials. It needs no table and no session cookie, and nothing can expire
+   between the two steps.
+2. A pending-request row keyed by an opaque id. It adds storage and cleanup and
+   buys no security, because the POST must re-validate the client and the
+   redirect anyway.
 
 ## Design
 
@@ -292,9 +293,9 @@ a valid document names a client. The same-origin rule in step 3 limits what
 such a document can do: a code can only go back to that origin or to the
 member's own machine. Both of Anthropic's documents pass it: claude.ai's
 redirect is `https://claude.ai/api/mcp/auth_callback`, and Claude Code's are
-loopback. The fetch cap and the failure cache bound the outbound traffic an
-anonymous `GET` of the authorization page can cause. The allowlist bounds where
-the server connects; these bound how often.
+loopback. The allowlist limits which hosts the server contacts. The fetch cap
+and the failure cache limit how often an anonymous `GET` of the authorization
+page can make it contact them.
 
 Redirect URI matching is exact string comparison against the document, with one
 exception from RFC 8252 §7.3: when the document lists a loopback URI
@@ -384,10 +385,10 @@ belongs to the user. A change that races the sign-in is refused as invalid
 credentials.
 
 Failures re-render the page with a generic, localized error and status 401
-(429 when limited). When the engine itself fails (a store outage, say), the
-page answers 502, on the POST as on the GET, so the outage never reads as the
-member's mistake. Success issues an authorization code and answers 303 to
-`redirect_uri?code=…&state=…&iss=<issuer>`.
+(429 when limited). Success issues an authorization code and answers 303 to
+`redirect_uri?code=…&state=…&iss=<issuer>`. When the engine itself fails (a
+store outage, for example), the page answers 502 on the POST as on the GET,
+so a server fault does not look like the member's error.
 
 No session cookie is set. Signing in here never logs the browser into `/web`.
 
@@ -407,8 +408,8 @@ No session cookie is set. Signing in here never logs the browser into `/web`.
 Token endpoint (`application/x-www-form-urlencoded`, JSON responses,
 `Cache-Control: no-store`, errors per RFC 6749 §5.2). Before either grant
 reaches the writer, the endpoint asks the reader pool whether the code or
-refresh token is stored at all, used or not; one that is not gets
-`invalid_grant` there, so anonymous junk never takes a writer round trip:
+refresh token is stored at all, used or not. One that is not gets
+`invalid_grant` there, so an unknown value never costs a writer round trip:
 
 - `grant_type=authorization_code` with `code`, `redirect_uri`, `client_id`,
   `code_verifier`, optional `resource`. The code must exist, be unexpired and
@@ -447,7 +448,7 @@ scheduler, and the tables are not bounded.
 A new rung in `authenticate_token`, reached only with `--enable-oauth` and
 when the presented bearer starts with `amo_`, and only through
 `require_mcp_bearer`, the middleware layered on the `/mcp` service alone. The
-rule is structural. `require_bearer` (every other machine route),
+rule is structural: `require_bearer` (every other machine route),
 `authenticate_bearer` and `require_dual_auth` never accept an OAuth token,
 whatever the request path, and they answer 401 to one. A check on the request
 path would be fragile, because the path a middleware sees depends on how
@@ -466,8 +467,10 @@ query:
 
 On success the request carries the same extensions an `aim_` bearer gets today
 (actor from the user row, `UserId`, `AuthorizedViewer`, `AuthLevel::User`), so
-per-project access, owner filters, the profile and the audit trail behave
-exactly as they do for that user's API key. `last_used_at` on the grant is
+per-project access, owner filters, the active-project pointer, the profile and
+the audit trail behave exactly as they do for that user's API key. Both rungs
+insert them through one helper, `insert_db_user_identity`, so they cannot drift
+apart. `last_used_at` on the grant is
 touched best-effort, the way `touch_api_credential` is.
 
 `/admin/*` stays root-only, and an OAuth token does not authenticate any route
@@ -499,14 +502,14 @@ rotated. An operator who wants a disabled member fully cut off revokes the
 member's keys, as `docs/users.md` already says for keys.
 
 There is no user deletion command or route today. The foreign keys still
-cascade (`ON DELETE CASCADE` on `user_id` and `api_credential_id`) so a row
-removed by hand never leaves an orphan grant, but that is integrity, not a
-revocation path.
+cascade (`ON DELETE CASCADE` on `user_id` and `api_credential_id`), so a row
+removed by hand never leaves an orphan grant. That only keeps the tables
+consistent, since nothing in the product deletes users or keys.
 
 The password-side hooks belong next to every existing
 `web_sessions::revoke_user_sessions` call in `ai-memory-store/src/users.rs`, and
-in `bootstrap_root`, which replaces an existing user's password (it leaves that
-user's web sessions as they were before this change). The key-side hooks are in
+in `bootstrap_root`, which replaces an existing user's password (that function
+does not revoke the user's web sessions). The key-side hooks are in
 `revoke_api_credential` and `rotate_api_credential`.
 
 ### Storage
@@ -565,14 +568,16 @@ output is then redacted before storage like the other ai-memory keys.
   for the engine routes that check an authorization request and decide it).
   Credential checks reuse the login limiter, `dummy_login_failure` and
   `peer_ip` from `human_auth.rs`, and `ai_memory_store::password::verify_password`
-  for the password. The `amo_` rung, `require_mcp_bearer` and the 401
-  challenge are in `auth.rs`.
+  for the password. The `amo_` rung, `insert_db_user_identity` (shared with
+  the `aim_` rung), `require_mcp_bearer` and the 401 challenge are in
+  `auth.rs`.
 - `ai-memory-web`: `oauth.rs` is the authorization page, built the way the
   management console is (`docs/management-ui.md`): askama templates in
   `templates/oauth/` with view models in `templates.rs`, and a plain POST form
   adapter. `engine.rs` is the shared in-process client and same-origin check;
-  the page uses it to call the engine router, forwarding only the transport
-  peer identity so the login limiter sees the real peer. The page serves its
+  the page uses it to call the engine router, forwarding the request's headers
+  and its transport peer address (`ConnectInfo`) so the login limiter sees the
+  real peer. The page serves its
   own stylesheet the way the console does, so it works without `--enable-web`.
   It is not behind the `management-ui` Cargo feature: the OAuth routes are a
   runtime switch only, like self-service keys.
@@ -593,8 +598,8 @@ output is then redacted before storage like the other ai-memory keys.
   has `amc_`, `amo_` or `amr_` plus 40 or more base64url characters redacted; a
   new or changed human password cannot start with one of those prefixes (a
   stored one still signs in); and a configured `[auth].recovery_token` that
-  starts with one refuses to start, with a message naming the key. A real
-  recovery token is random text, so this is unlikely to bite.
+  starts with one stops the server at startup, with a message naming the key.
+  A real recovery token is random text, so this is unlikely to happen.
 - A half-migrated state does not exist: there is no data to split.
 - Consumers of a changed default: none, because no default changes. With the
   feature on, `/mcp`'s 401 header gains parameters. The thin CLI clients, the
@@ -632,17 +637,28 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
   grants (a restricted project is refused to the token until its user has a
   grant); the root bearer and the proxy bearer pasted in the key form are
   refused.
+- Invariant #16 through a token: an access token and an `aim_` key of the same
+  user carry identical identity; a handoff one member begins with a token is
+  not claimable by another member's token (control: the owner's token claims
+  it); two members' tokens each resolve their own active project.
+- `resource`: an uppercase scheme and host are accepted on the authorization
+  endpoint and the token endpoint; another host is refused.
+- Token endpoint: an unknown code or refresh token is refused without a writer
+  command (an engine reading from a store that lacks the secret and writing to
+  one that holds it still answers `invalid_grant`).
 - Cascade: revoking or rotating the key ends key grants and not password
-  grants; a password change, a reset and a disable end password grants and not
-  key grants; a key grant keeps working while its user is disabled, exactly
-  like the key itself (control: the same key on `/mcp` directly).
+  grants; a password change, a reset, a disable and `bootstrap_root` over an
+  existing user end password grants and not key grants; a key grant keeps
+  working while its user is disabled, exactly like the key itself (control:
+  the same key on `/mcp` directly). The issuance re-check refuses a key that
+  expired after the page checked it.
 - Sign-in: wrong password, unknown user, disabled user and passwordless user
   give the same response; must-change-password is refused; the limiter
   answers 429.
-- Login-CSRF: a POST with a cross-site `Sec-Fetch-Site`, a foreign or missing
-  `Origin`, or a malformed one is refused before any credential is checked
-  (the engine is never called, so the limiter does not count it); a
-  same-origin control signs in.
+- Login-CSRF: a POST with a cross-site `Sec-Fetch-Site`, a foreign, missing,
+  `null` or malformed `Origin` is refused before any credential is checked (the
+  engine is never called, so the limiter does not count it); a same-origin
+  control signs in. The page's `Referrer-Policy` is exactly `same-origin`.
 - Without the flag: `.well-known` and `/oauth/*` are 404, an `amo_` bearer is
   401, and the 401 header is exactly today's.
 - Bearers unchanged: root and `aim_` bearers and the proxy rung still
@@ -653,7 +669,9 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
 - Localization: the page renders in every shipped language, and the catalog
   completeness checks pass.
 - Assembled server: one end-to-end test runs the whole flow through the router
-  `build_http_app` builds under a base path.
+  `build_http_app` builds under a base path. It also shows that a hostile
+  `state` returns intact, and that `/auth/login` and the page share one login
+  budget per peer.
 
 ## Documentation
 
