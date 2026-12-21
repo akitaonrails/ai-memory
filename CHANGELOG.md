@@ -472,11 +472,12 @@ version in [`docs/changelog/`](docs/changelog/):
   and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
 - Kept response counts, token totals and rows on the project and session
   dashboards consistent when a new response arrives while the report loads. (#2939)
-- Bounded the hook's stdin read at the spool entry cap instead of reading the
-  whole event into memory before parsing it. A payload past 10 MiB could be
-  written to the spool but never read back out of it, so the front door now
-  refuses to allocate for it, on both the native payload path and the
-  Antigravity `statusline` path. (#2858)
+- Bounded the native hook's stdin read at 128 MiB instead of reading a
+  payload of any size into memory, on both the event path and the Antigravity
+  `statusline` path. The hook compacts an event before it spools it, so a
+  large tool result (a base64 image or PDF), prompt or turn end below that
+  bound is captured as before, past the 10 MiB spool entry cap included. A
+  longer payload is skipped with the existing warning. (#2858)
 - Kept the open-session filter and event-count sort order when paging
   through responses on the project dashboard. Changing response pages
   used to reset the Sessions table to all sessions in recent order. (#2941)

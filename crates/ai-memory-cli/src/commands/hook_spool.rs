@@ -78,7 +78,7 @@ const SPOOL_CAPACITY_LOCK_FILE: &str = ".capacity.lock";
 /// well inside the hook's ~200 ms budget; past it the event is spooled anyway
 /// (the cap is a soft bound), never discarded.
 const SPOOL_CAPACITY_LOCK_WAIT: Duration = Duration::from_millis(50);
-pub(crate) const MAX_SPOOL_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_SPOOL_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 /// A live enqueuer may still own its `*.json.tmp`; only recover one after a
 /// much longer interval than the hook's normal write and fsync latency.
 const STRANDED_TEMP_GRACE_MS: u64 = 5 * 60 * 1000;
