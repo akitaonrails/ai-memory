@@ -325,6 +325,8 @@ async fn without_oauth_an_access_token_is_rejected() {
         let app = app(&f, base_auth(&f), nested);
         let resp = call(&app, nested, "/mcp", Some(&f.alice_token)).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "nested={nested}");
+        // Exactly today's challenge: without OAuth nothing advertises it.
+        assert_eq!(challenge(&resp), PLAIN_CHALLENGE, "nested={nested}");
     }
     // Control: the same token works once OAuth is on.
     let on = app(&f, with_oauth(&f, base_auth(&f), RESOURCE), false);
@@ -347,6 +349,21 @@ async fn an_access_token_for_another_resource_is_refused() {
         );
         let resp = call(&app, nested, "/mcp", Some(&f.alice_token)).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "nested={nested}");
+        // A refused `amo_` token was presented, so the OAuth challenge carries
+        // `error="invalid_token"` (RFC 6750 section 3.1), exactly.
+        assert_eq!(
+            challenge(&resp),
+            format!("{OAUTH_CHALLENGE}, error=\"invalid_token\""),
+            "nested={nested}"
+        );
+        let unknown = format!("{OAUTH_ACCESS_TOKEN_PREFIX}{}", "A".repeat(43));
+        let resp = call(&app, nested, "/mcp", Some(&unknown)).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            challenge(&resp),
+            format!("{OAUTH_CHALLENGE}, error=\"invalid_token\""),
+            "unknown token, nested={nested}"
+        );
     }
 }
 

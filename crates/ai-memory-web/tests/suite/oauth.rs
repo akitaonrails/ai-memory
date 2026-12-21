@@ -322,6 +322,63 @@ async fn engine_errors_rerender_with_a_generic_message() {
     }
 }
 
+/// A failing engine is the server's problem, not the member's: the page
+/// answers 502, as `check` does, never the 400 of a bad request.
+#[tokio::test]
+async fn an_engine_failure_on_the_decision_renders_502() {
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let mut engine = Engine::new();
+        engine.decision = (status, json!({"error": "server_error"}));
+        let response = page(&engine).oneshot(same_origin_post(FORM)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{status}");
+        assert!(response.headers().get(header::LOCATION).is_none());
+    }
+    // Control: a 400 without a redirect is still the bad-request page.
+    let mut engine = Engine::new();
+    engine.decision = (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
+    let response = page(&engine).oneshot(same_origin_post(FORM)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Askama's escaping is the XSS guard on a page that takes credentials: a
+/// hostile client name from the document and a hostile `state` from the URL
+/// render as text, never as markup or a broken attribute.
+#[tokio::test]
+async fn hostile_client_names_and_state_render_escaped() {
+    const NAME: &str = r#""><img src=x onerror=alert(1)>"#;
+    const STATE: &str = "a\"b&c#d=e\nf<script>";
+    let mut engine = Engine::new();
+    engine.check.1["client_name"] = json!(NAME);
+    let query = format!(
+        "response_type=code&client_id=https%3A%2F%2Fclaude.ai%2Fclient.json&redirect_uri=https%3A%2F%2Fclaude.ai%2Fcb&code_challenge=abc&code_challenge_method=S256&state={}",
+        "a%22b%26c%23d%3De%0Af%3Cscript%3E"
+    );
+    let response = page(&engine)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/oauth/authorize?{query}"))
+                .header(header::HOST, HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = text(response).await;
+    assert!(!html.contains("<img src=x"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    assert!(!html.contains(r#"value="a"b"#), "{html}");
+    // The text survives, escaped.
+    assert!(html.contains("img src=x onerror=alert(1)"), "{html}");
+    assert!(html.contains("&lt;img"), "{html}");
+    // The engine still received the state exactly as the client sent it.
+    let seen = engine.seen.lock().unwrap();
+    assert_eq!(seen.bodies[0]["state"], STATE);
+}
+
 #[tokio::test]
 async fn an_invalid_client_renders_an_error_page_without_redirecting() {
     let mut engine = Engine::new();

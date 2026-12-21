@@ -384,7 +384,9 @@ belongs to the user. A change that races the sign-in is refused as invalid
 credentials.
 
 Failures re-render the page with a generic, localized error and status 401
-(429 when limited). Success issues an authorization code and answers 303 to
+(429 when limited). When the engine itself fails (a store outage, say), the
+page answers 502, on the POST as on the GET, so the outage never reads as the
+member's mistake. Success issues an authorization code and answers 303 to
 `redirect_uri?code=…&state=…&iss=<issuer>`.
 
 No session cookie is set. Signing in here never logs the browser into `/web`.

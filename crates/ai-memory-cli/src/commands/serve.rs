@@ -11549,22 +11549,23 @@ mod tests {
         .unwrap();
         assert!(auth_enabled);
 
-        let send = |request: axum::http::request::Builder, body: String| {
+        // `peer` is what `into_make_service_with_connect_info` gives every
+        // request: the login limiter keys on it.
+        let send_from = |peer: [u8; 4], request: axum::http::request::Builder, body: String| {
             let router = router.clone();
             async move {
                 let mut request = request
                     .header(header::HOST, HOST)
                     .body(Body::from(body))
                     .unwrap();
-                // What `into_make_service_with_connect_info` gives every request.
                 request
                     .extensions_mut()
-                    .insert(axum::extract::ConnectInfo(SocketAddr::from((
-                        [127, 0, 0, 1],
-                        40_000,
-                    ))));
+                    .insert(axum::extract::ConnectInfo(SocketAddr::from((peer, 40_000))));
                 router.oneshot(request).await.unwrap()
             }
+        };
+        let send = |request: axum::http::request::Builder, body: String| {
+            send_from([127, 0, 0, 1], request, body)
         };
         // `actor` is the user a trusted proxy names.
         let mcp_as = |bearer: Option<&str>, actor: Option<&str>| {
@@ -11602,18 +11603,22 @@ mod tests {
             ("state", "e2e-state"),
         ];
         // The page's form POST, from the page's own origin.
-        let sign_in = |credentials: &[(&str, &str)]| {
-            let mut fields = params.to_vec();
-            fields.extend_from_slice(credentials);
-            send(
+        let page_post = |peer: [u8; 4], fields: &[(&str, &str)]| {
+            send_from(
+                peer,
                 Request::builder()
                     .method("POST")
                     .uri("/memory/oauth/authorize")
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .header(header::ORIGIN, "https://memory.example")
                     .header("sec-fetch-site", "same-origin"),
-                form(&fields),
+                form(fields),
             )
+        };
+        let sign_in = |credentials: &[(&str, &str)]| {
+            let mut fields = params.to_vec();
+            fields.extend_from_slice(credentials);
+            page_post([127, 0, 0, 1], &fields)
         };
         let code_from = |response: Response| {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -11805,6 +11810,64 @@ mod tests {
         );
         // Control: the password grant does not depend on the key.
         assert_eq!(mcp(Some(access.as_str())).await.status(), StatusCode::OK);
+
+        // A hostile `state` comes back byte for byte, as the one `state`
+        // parameter, and adds no parameter of its own (T8b).
+        let hostile = "a\"b&c#d=e\nf&code=forged&iss=https://evil.example";
+        let mut fields: Vec<(&str, &str)> = params
+            .iter()
+            .map(|&(k, v)| (k, if k == "state" { hostile } else { v }))
+            .collect();
+        fields.extend_from_slice(&[
+            ("method", "password"),
+            ("username", "alice"),
+            ("password", PASSWORD),
+        ]);
+        let response = page_post([127, 0, 0, 1], &fields).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        let pairs: Vec<(String, String)> = reqwest::Url::parse(location)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["code", "state", "iss"], "{location}");
+        assert_eq!(pairs[1].1, hostile);
+        assert_eq!(pairs[2].1, ISSUER);
+
+        // One login budget per peer across `/auth/login` and the page (R1,
+        // R14): ten bad logins from peer A spend A's window for the page too,
+        // and peer B keeps its own.
+        let (peer_a, peer_b) = ([198, 51, 100, 7], [192, 0, 2, 44]);
+        for attempt in 0..10 {
+            let response = send_from(
+                peer_a,
+                Request::builder()
+                    .method("POST")
+                    .uri("/memory/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json"),
+                serde_json::json!({"username": "alice", "password": "wrong-password-123"})
+                    .to_string(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "login attempt {attempt}"
+            );
+        }
+        let mut good = params.to_vec();
+        good.extend_from_slice(&[
+            ("method", "password"),
+            ("username", "alice"),
+            ("password", PASSWORD),
+        ]);
+        let throttled = page_post(peer_a, &good).await;
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(throttled.headers().get(header::LOCATION).is_none());
+        // Control: another peer signs in with the same credentials.
+        code_from(page_post(peer_b, &good).await);
     }
 
     #[tokio::test]

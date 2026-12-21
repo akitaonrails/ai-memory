@@ -300,6 +300,16 @@ async fn decide(
         StatusCode::UNAUTHORIZED => "web-oauth-invalid-credentials",
         StatusCode::TOO_MANY_REQUESTS => "web-oauth-too-many-attempts",
         StatusCode::FORBIDDEN => "web-oauth-change-password-first",
+        // The engine failed (a store outage, say), as `check` reports it: the
+        // member's request was fine, so it must not read as their mistake.
+        status if status.is_server_error() => {
+            return error_page(
+                &page,
+                &i18n,
+                "web-oauth-invalid-request",
+                StatusCode::BAD_GATEWAY,
+            );
+        }
         _ => {
             return error_page(
                 &page,
