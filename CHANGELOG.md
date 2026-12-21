@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.7.6] - 2026-12-21
+
 ### Fixed
 
 - Corrected the DeepSeek Harness hook docs. Durable capture through a writable
@@ -8471,7 +8473,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.5...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.6...HEAD
+[3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
 [3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
 [3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
