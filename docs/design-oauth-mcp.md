@@ -508,27 +508,40 @@ output is then redacted before storage like the other ai-memory keys.
 
 ### Where the code goes
 
-- `ai-memory-core`: constants (prefixes, lifetimes), PKCE verification,
-  redirect-URI and origin rules, client-document validation. Pure, no I/O.
-- `ai-memory-store`: the migration, insert/exchange/rotate/lookup/revoke
-  functions, writer commands and reader queries, the cascade inside
-  `users.rs` and `api_credentials.rs`.
-- `ai-memory-mcp`: a new `oauth` module next to `auth.rs` and
-  `human_auth.rs` with the metadata handlers, the token endpoint, the engine
-  routes that validate an authorization request and decide it (credential
-  checks reuse the human-auth limiter and password verification), the document
-  fetcher and cache; the new rung and the challenge in `auth.rs`.
-- `ai-memory-web`: the authorization page, built the way the management
-  console is (`docs/management-ui.md`): an askama template, an escaped view
-  model, a plain POST form adapter that delegates in-process to the engine
-  router, forwarding only the transport peer identity so the login limiter sees
-  the real peer. It serves its own stylesheet the way the console does, so it
-  works without `--enable-web`. It is not behind the `management-ui` Cargo
-  feature: the OAuth routes are a runtime switch only, like self-service keys.
-  Fluent strings in `web.ftl` for all three shipped languages.
-- `ai-memory-cli`: the flag in `cli.rs`, config parsing and validation in
-  `config.rs`, mounting in `commands/serve.rs` (host root for `.well-known`,
-  base path for the rest, host guard on all), template and docs.
+- `ai-memory-core`: the three prefix constants (`OAUTH_CODE_PREFIX`,
+  `OAUTH_ACCESS_TOKEN_PREFIX`, `OAUTH_REFRESH_TOKEN_PREFIX` in `user.rs`), the
+  sanitizer rule in `sanitize.rs`, and the Fluent strings (`web.ftl`,
+  `cli.ftl`, `cli-help.ftl`, `diagnostics.ftl`) in all three shipped
+  languages. Nothing here does I/O.
+- `ai-memory-store`: `oauth.rs` holds the lifetimes, PKCE verification and the
+  insert, exchange, refresh, lookup and revoke functions;
+  `migrations/V130__oauth.sql` creates the tables. The writer commands
+  (`insert_oauth_code`, `exchange_oauth_code`, the refresh and touch commands)
+  are in `writer.rs`, and `find_oauth_access_user` is in `reader.rs`. The
+  cascade hooks sit in `users.rs` and `api_credentials.rs`.
+- `ai-memory-mcp`: the `oauth` module (`oauth/mod.rs` for the shared state,
+  `config.rs` for issuer, client-origin and redirect-URI rules, `clients.rs`
+  for the document fetcher, validation and cache, `metadata.rs` for the
+  `.well-known` documents, `token.rs` for the token endpoint, `authorize.rs`
+  for the engine routes that check an authorization request and decide it).
+  Credential checks reuse the human-auth limiter and password verification
+  from `human_auth.rs`. The `amo_` rung, `require_mcp_bearer` and the 401
+  challenge are in `auth.rs`.
+- `ai-memory-web`: `oauth.rs` is the authorization page, built the way the
+  management console is (`docs/management-ui.md`): askama templates in
+  `templates/oauth/` with view models in `templates.rs`, and a plain POST form
+  adapter. `engine.rs` is the shared in-process client and same-origin check;
+  the page uses it to call the engine router, forwarding only the transport
+  peer identity so the login limiter sees the real peer. The page serves its
+  own stylesheet the way the console does, so it works without `--enable-web`.
+  It is not behind the `management-ui` Cargo feature: the OAuth routes are a
+  runtime switch only, like self-service keys.
+- `ai-memory-cli`: the flag in `cli.rs`; `OAuthConfigSettings` in `config.rs`;
+  `resolve_oauth_settings` in `commands/serve.rs` for startup validation, with
+  its refusals worded in `diagnostics.ftl`; `build_http_app` and
+  `mount_host_guarded` in `serve.rs` for mounting (host root for
+  `.well-known`, base path for the rest, host guard on all); the commented
+  entries in `templates/config.default.toml`; and `docs/config-properties.md`.
 
 ## Upgrade path
 
@@ -559,9 +572,11 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
   issued alongside it stops working too (control: the newest token refreshes);
   a refresh by another `client_id` fails.
 - Audience: an access token works on `/mcp` and gets 401 on `/hook`,
-  `/handoff`, `/identity` and a workstream route; changing `oauth.issuer` voids it.
+  `/handoff`, `/messages` and `/identity`, nested under a base path or not;
+  changing `oauth.issuer` voids it.
 - Capability: a root user who signs in with a password gets a User-level token,
-  `/admin/*` answers 403 and project access follows grants; the root bearer and
+  a route behind `require_dual_auth` refuses it and project access follows
+  grants; the root bearer and
   the proxy bearer pasted in the key form are refused.
 - Cascade: revoking or rotating the key ends key grants and not password
   grants; a password change, a reset and a disable end password grants and not
@@ -572,16 +587,19 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
   answers 429.
 - Login-CSRF: a POST with a cross-site `Sec-Fetch-Site`, a foreign or missing
   `Origin`, or a malformed one is refused before any credential is checked
-  (the limiter does not count it); a same-origin control signs in.
+  (the engine is never called, so the limiter does not count it); a
+  same-origin control signs in.
 - Without the flag: `.well-known` and `/oauth/*` are 404, an `amo_` bearer is
   401, and the 401 header is exactly today's.
 - Bearers unchanged: root and `aim_` bearers and the proxy rung still
   authenticate `/mcp` with the feature on.
 - Startup validation: one case per refusal listed under Configuration.
-- Sanitizer and client scrubber: the three new prefixes are redacted, and
-  `amo_`-style identifiers shorter than the key length stay intact.
+- Sanitizer: the three new prefixes are redacted. The client scrubber carries
+  the same rule.
 - Localization: the page renders in every shipped language, and the catalog
   completeness checks pass.
+- Assembled server: one end-to-end test runs the whole flow through the router
+  `build_http_app` builds under a base path.
 
 ## Documentation
 
