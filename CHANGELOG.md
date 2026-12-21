@@ -11,6 +11,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved leading Markdown emphasis (`**Never**`, `*Always*`), CLI flags
+  (`--no-verify`), and non-heading `#`-prefixed prose in profile statements
+  and preference detection instead of stripping leading `*`, `-`, or `#`
+  characters. Profile statement extraction now also skips fenced code blocks
+  and uses CommonMark ATX heading detection, and sentence splitting peels
+  blockquote and list markers cleanly before scanning.
+
 ## [3.7.8] - 2026-12-21
 
 ### Fixed
