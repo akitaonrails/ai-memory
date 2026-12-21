@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-eval retrieval` trying to copy a local model after a
   server override disabled embeddings. Model setup, caching and the report
   now follow the selected provider on each side of an A/B run. External
-  providers report `external-embeddings`. An empty provider is rejected.
+  providers report `external-embeddings`. An empty provider is rejected. (#3086)
 - Redacted single-quoted secrets whole. `DB_PASSWORD='two words'` lost only its
   first word and stored the rest, and a compact Python or Node dict lost every
   field after the secret. A value now ends at its closing quote, `\'`, `'\''`
