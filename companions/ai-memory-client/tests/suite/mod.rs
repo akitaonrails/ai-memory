@@ -678,4 +678,23 @@ fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
         assert_ne!(sanitize_external_text(raw), raw);
     }
     assert!(sanitize_as_v3_7_5(&json!({"Bearer abcdefghijklmnop": 1})).is_none());
+
+    // The OAuth prefixes came after 3.7.5 (#2950): that release left them in
+    // clear, and only the current rules redact them.
+    let tail = "FAKEfake0123-_xy".repeat(3);
+    for prefix in ["amc_", "amo_", "amr_"] {
+        let raw = format!("token {prefix}{tail} ok");
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": raw}),
+            "{prefix}"
+        );
+        assert!(!sanitize_external_text(&raw).contains(&tail), "{prefix}");
+    }
+    // Control: the native prefixes were already redacted by 3.7.5.
+    for prefix in ["aim_", "ams_", "amk_"] {
+        let raw = format!("token {prefix}{tail} ok");
+        let recorded = sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap();
+        assert!(!recorded.to_string().contains(&tail), "{prefix}");
+    }
 }
