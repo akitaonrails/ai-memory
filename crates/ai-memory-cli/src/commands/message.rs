@@ -82,6 +82,10 @@ struct PopMessageResponse {
 #[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    /// Echoed by a server that addressed the message to one session (#2745).
+    /// An older server ignores the field and queues mail any session can pop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<String>,
     /// Echoed by a server that queued broadcast mail (#2855). An older
@@ -209,6 +213,23 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
         },
     )
     .await?;
+    // The server echoes the id it resolved, so resolve the flag the same way.
+    let to_session = args
+        .to_session
+        .as_deref()
+        .map(|raw| ai_memory_core::SessionId::from_native(raw.trim()).to_string());
+    if to_session.is_some() && resp.to_session != to_session {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-address-session",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
     if let Some(label) = to_environment.as_ref()
         && resp.to_environment.as_deref() != Some(label.as_str())
     {

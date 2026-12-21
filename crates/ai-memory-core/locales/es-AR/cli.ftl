@@ -83,6 +83,7 @@ cli-message-broadcast = { "    " }difusión: cada sesión puede tomarlo una vez
 cli-message-broadcast-claimed = { "    " }difusión: ya lo tomaste
 cli-message-server-does-not-filter-claimable-mail = este servidor no admite --claimable-only; actualizalo o listá sin la opción
 cli-message-server-does-not-broadcast = este servidor no admite --broadcast y encoló el mensaje { $value0 } como correo común que toma una sola sesión; retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor
+cli-message-server-does-not-address-session = este servidor no admite --to-session y encoló el mensaje { $value0 } como correo que cualquier sesión puede tomar; retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor
 cli-message-server-does-not-route-environment = este servidor no admite --to-environment y encoló el mensaje { $value0 } como correo que cualquier entorno puede tomar; retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor
 cli-message-invalid-expiry = --expires-at debe indicar un instante futuro en RFC 3339 o una fecha en formato AAAA-MM-DD
 cli-message-unconfirmed-expiry = el servidor encoló el mensaje { $value0 }, pero no confirmó --expires-at. Puede quedar disponible por tiempo indefinido. Retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor
