@@ -275,7 +275,10 @@ On the GET and again on the POST of the authorization endpoint:
 3. Validate: a JSON object; `client_id` equal to the fetched URL, string for
    string; `redirect_uris` a non-empty array of absolute `https` URIs on the
    `client_id`'s own origin, or loopback `http` URIs on any port (RFC 8252);
-   `token_endpoint_auth_method` absent or `"none"`; `grant_types`, when
+   `token_endpoint_auth_method` absent or `"none"`, or else
+   `token_endpoint_auth_methods_supported` an array of strings that includes
+   `"none"` (ChatGPT declares `private_key_jwt` and lists both; it picks the
+   method both sides support, and this server only offers `none`); `grant_types`, when
    present, contains `authorization_code`; `response_types`, when present,
    contains `code`. `client_name` is optional display text, trimmed, control
    characters removed, at most 100 characters, and always HTML-escaped by the

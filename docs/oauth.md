@@ -91,6 +91,33 @@ Claude Code discovers the sign-in from the 401 on `/mcp`, opens the browser and
 receives the code on a loopback address. The server accepts any port on a
 loopback redirect that the client's metadata document lists.
 
+## Compatible clients
+
+Any MCP client that follows the MCP authorization spec and identifies itself
+with a Client ID Metadata Document can sign in once its origin is in
+`oauth.client_origins`. Two conditions apply to its document:
+
+- its `https` redirect URIs sit on the document's own origin (loopback `http`
+  redirects are fine on any port);
+- it either declares no `token_endpoint_auth_method`, declares `none`, or lists
+  `none` in `token_endpoint_auth_methods_supported`.
+
+| Client | `client_origins` entry | Status |
+| --- | --- | --- |
+| claude.ai, Claude Desktop, Claude Code | `https://claude.ai` | Tested end to end |
+| ChatGPT | `https://chatgpt.com` | Its published document passes the server's validation. Not tested live. |
+| VS Code | `https://vscode.dev` | Its published document passes the server's validation. Not tested live. |
+
+ChatGPT calls the server from OpenAI's network, so the server must be
+reachable from the addresses listed in
+[OpenAI's IP address guide](https://developers.openai.com/api/docs/guides/ip-addresses).
+ChatGPT's document prefers `private_key_jwt` and also lists `none`. It signs in
+with `none` and PKCE, because that is the only method this server offers.
+
+A client that supports only Dynamic Client Registration, or no OAuth at all,
+cannot use this sign-in. It keeps working with the member's own `aim_` key sent
+as a bearer header, as before.
+
 ## Sign-in methods
 
 The page offers a form for each method the server has configured.
