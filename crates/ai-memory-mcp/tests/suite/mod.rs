@@ -41,6 +41,7 @@ mod llm_scheduler_health;
 mod managed_launch_binding;
 mod mcp_stateless_http;
 mod message_routes;
+mod oauth_authorize;
 mod oauth_bearer;
 mod oauth_clients;
 mod oauth_token;

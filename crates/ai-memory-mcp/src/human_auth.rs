@@ -336,7 +336,11 @@ fn internal_err(error: impl std::fmt::Display) -> Response {
     )
 }
 
-fn peer_ip(headers: &HeaderMap, extensions: &axum::http::Extensions, cidrs: &[Cidr]) -> IpAddr {
+pub(crate) fn peer_ip(
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    cidrs: &[Cidr],
+) -> IpAddr {
     let peer = extensions
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
@@ -562,7 +566,11 @@ async fn issue_cookies(
     Ok((secret, csrf, issued.expires_at))
 }
 
-async fn dummy_login_failure(runtime: &HumanAuthRuntime, ip: IpAddr, password: String) -> Response {
+pub(crate) async fn dummy_login_failure(
+    limiter: &LoginLimiter,
+    ip: IpAddr,
+    password: String,
+) -> Response {
     match ai_memory_store::password::dummy_verify(password).await {
         Err(ai_memory_store::StoreError::InvalidState(msg)) if msg.contains("saturated") => {
             json_err(StatusCode::TOO_MANY_REQUESTS, "kdf saturated")
@@ -575,7 +583,7 @@ async fn dummy_login_failure(runtime: &HumanAuthRuntime, ip: IpAddr, password: S
             )
         }
         Ok(()) => {
-            runtime.limiter.record_ip_failure(ip);
+            limiter.record_ip_failure(ip);
             json_err(StatusCode::UNAUTHORIZED, "invalid credentials")
         }
     }
@@ -592,7 +600,7 @@ async fn dummy_login_failure(runtime: &HumanAuthRuntime, ip: IpAddr, password: S
 /// login budget guessing passwords. A JSON content type needs a preflight
 /// these routes never answer. The built-in login page, the frontend API
 /// examples and the recovery `curl` all send `application/json`.
-fn declares_json_body(headers: &HeaderMap) -> bool {
+pub(crate) fn declares_json_body(headers: &HeaderMap) -> bool {
     let Some(value) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -658,13 +666,13 @@ async fn handle_login(
     };
 
     let Some(login) = login else {
-        return dummy_login_failure(runtime, ip, password).await;
+        return dummy_login_failure(&runtime.limiter, ip, password).await;
     };
     if login.user.disabled_at.is_some() {
-        return dummy_login_failure(runtime, ip, password).await;
+        return dummy_login_failure(&runtime.limiter, ip, password).await;
     }
     let Some(phc) = login.password_hash.clone() else {
-        return dummy_login_failure(runtime, ip, password).await;
+        return dummy_login_failure(&runtime.limiter, ip, password).await;
     };
     let ok = match ai_memory_store::password::verify_password(password, phc.clone()).await {
         Ok(v) => v,

@@ -125,6 +125,13 @@ pub(crate) fn client_id_origin(raw: &str) -> Option<String> {
     (!path.is_empty() && path != "/").then(|| parts.origin())
 }
 
+/// Lowercased host of an absolute http(s) URL, without the port; an IPv6
+/// literal keeps its brackets, as [`is_loopback_host`] expects.
+#[must_use]
+pub(crate) fn host_of(url: &str) -> Option<String> {
+    split(url).ok().map(|p| p.host)
+}
+
 /// `scheme://host[:port]` of an absolute http(s) URL, default port dropped.
 #[must_use]
 pub fn origin_of(url: &str) -> Option<String> {

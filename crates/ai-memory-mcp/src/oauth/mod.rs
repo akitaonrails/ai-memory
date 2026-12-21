@@ -1,5 +1,6 @@
 //! OAuth 2.1 sign-in for the `/mcp` endpoint (opt-in, issue #2950).
 
+mod authorize;
 mod clients;
 mod config;
 mod metadata;
@@ -14,6 +15,7 @@ use crate::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
 
 pub use clients::*;
 
+pub use authorize::engine_router;
 pub use config::*;
 pub use metadata::well_known_router;
 pub use token::token_router;
@@ -33,9 +35,6 @@ pub struct OAuthState {
     inner: Arc<Inner>,
 }
 
-// The authorization endpoint (next task) is the only reader of the fields the
-// metadata and token routes do not touch.
-#[expect(dead_code, reason = "read by the authorization endpoint")]
 struct Inner {
     settings: OAuthSettings,
     reader: ReaderPool,
@@ -121,13 +120,27 @@ impl OAuthState {
         &self.inner.writer
     }
 
-    #[expect(dead_code, reason = "used by the authorization endpoint")]
     pub(crate) fn limiter(&self) -> &Arc<LoginLimiter> {
         &self.inner.limiter
     }
 
-    #[expect(dead_code, reason = "used by the authorization endpoint")]
     pub(crate) fn trusted_proxy_cidrs(&self) -> &[Cidr] {
         &self.inner.trusted_proxy_cidrs
+    }
+
+    pub(crate) fn reader(&self) -> &ReaderPool {
+        &self.inner.reader
+    }
+
+    pub(crate) fn pepper(&self) -> Option<&TokenPepper> {
+        self.inner.pepper.as_ref()
+    }
+
+    pub(crate) fn sign_in(&self) -> SignInMethods {
+        self.inner.sign_in
+    }
+
+    pub(crate) fn clients(&self) -> &ClientRegistry {
+        &self.inner.clients
     }
 }
