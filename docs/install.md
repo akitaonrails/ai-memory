@@ -2582,8 +2582,10 @@ sweep skips sessions owned by active managed runs and creates no handoff.
 The [default threshold](config-properties.md#sessions) is `0` (off).
 
 Hermes reports its own process directory as the payload `cwd`; for a gateway
-that is wherever the gateway started. The hook routes by `TERMINAL_CWD`
-instead, the variable Hermes exports `terminal.cwd` through, when it names an
+that is wherever the gateway started. Inside a gateway the hook looks up the
+directory Hermes recorded for that session and routes by it (see
+[below](#hermes-gateway-sessions)). Otherwise it routes by `TERMINAL_CWD`,
+the variable Hermes exports `terminal.cwd` through, when it names an
 existing absolute directory. A multiplexing gateway serves every profile from
 the default profile's process and exports only the default profile's
 `terminal.cwd`, so inside a gateway the variable is used only for events the
@@ -2608,12 +2610,24 @@ process directory and, under `capture_mode = allowlist`, is captured only if
 that directory carries a marker. See [marker-file.md](marker-file.md) for the
 routing rules.
 
-On [Hermes 1.0.1](https://github.com/akitaonrails/ai-memory/issues/2827),
-two sessions in the default profile can share the [gateway's directory](https://github.com/NousResearch/hermes-agent/issues/146570)
-in both `cwd` and `TERMINAL_CWD`. If a wrapper already knows the session's
-project directory, set `TERMINAL_CWD` to that absolute path **only for the
-hook subprocess**. A valid inherited `TERMINAL_CWD` takes precedence over
-a rewritten JSON `cwd`.
+<a id="hermes-gateway-sessions"></a>
+Hermes 1.0 runs TUI, desktop and one-shot sessions in one resident gateway,
+and up to 1.0.8 its hooks report the [gateway's directory](https://github.com/NousResearch/hermes-agent/issues/146570)
+in both `cwd` and `TERMINAL_CWD`. The payload does carry the session id, so
+the hook reads that session's `cwd` from the `state.db` in the home of the
+profile that fired the event. The read is read-only and limited to 100 ms.
+
+Hermes documents that database but may change it. The hook ignores the lookup
+and routes as described above when the store is missing, locked, linked from
+outside the Hermes home or shaped differently, when the session has no
+recorded directory, and when the directory does not exist on this machine or
+is only the user's home, the Hermes home or the filesystem root.
+
+Messaging chats (Telegram, Discord and the like) have no recorded directory.
+They use the default profile's `terminal.cwd` or the named profile's marker.
+If a wrapper knows a better directory for such a session, set `TERMINAL_CWD`
+to that absolute path **only for the hook subprocess**. It takes precedence
+over a rewritten JSON `cwd`, but not over a directory Hermes recorded.
 
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.

@@ -170,7 +170,7 @@ the next primary-session turn, including after a native resume),
 it after every turn) and `on_session_finalize` (the session end). Hermes gates
 user hooks behind its own acceptance prompt (`hooks_auto_accept`). Approve
 the hooks in Hermes after installing them. [install.md](install.md#hermes-agent-nous-research)
-has the event table, the `TERMINAL_CWD` routing, the per-profile marker for a
+has the event table, how gateway sessions reach their project, the per-profile marker for a
 multiplexing gateway's bots and both ways to close idle gateway sessions
 (`finalize-session` or the server-wide idle sweep).
 

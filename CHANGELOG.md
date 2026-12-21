@@ -443,6 +443,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Changed
 
+- Hermes hooks route each gateway session to its own project. Hermes 1.0 runs
+  every session's hooks from one resident gateway and gives them the gateway's
+  directory, so all sessions landed in one project. The hook now reads the
+  directory Hermes recorded for the session id from that profile's `state.db`.
+  The read is read-only, limited to 100 ms, and refuses a store linked from
+  outside the Hermes home. A recorded directory takes precedence over
+  `TERMINAL_CWD` and over a profile's marker, unless it is just the user's home,
+  the Hermes home or the filesystem root. Without one (messaging chats), or if
+  Hermes changes its schema, routing works as before. Observations already
+  filed under the gateway's project stay there. (#2827)
 - Published BuildKit SLSA provenance attestations (`mode=min`) for the amd64
   and arm64 container images, so each image digest records the workflow,
   repository and commit that built it. The attestations are unsigned and sit
