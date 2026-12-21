@@ -793,8 +793,35 @@ instead of dropping it (#2952). An event that this direct attempt cannot
 deliver (server down or saturated) is lost, because there is no spool to retry
 it from, and the hook prints `ai-memory hook warning: failed to spool
 lifecycle event; capture for this event was skipped` to stderr while still
-exiting 0. For durable capture, run the DSH deployment with a sandbox policy
-that lets hooks write the ai-memory data directory.
+exiting 0.
+
+On Linux and macOS, durable capture is available: add the ai-memory data
+directory, as a physical absolute path, to
+[`additionalWritableRoots`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/sandbox/sandbox-policy/README.md)
+in the deployment's sandbox policy. On Windows, DSH ignores that setting for
+subprocesses, hook commands included, so delivery there is direct only. The
+Windows sandbox
+[restricts writes and deletes, not network access](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/sandbox/sandbox-windows-acl/README.md),
+so the direct attempt can reach the server. Do not switch the whole deployment
+to `danger-full-access` for this: it also turns off approvals.
+
+### Check that DSH runs the hooks
+
+If MCP works and no DSH session is captured, check two things in this order:
+
+1. Both packages are in the profile, at the version of DSH you run. The bridge
+   imports `@deepseek-ai/dsh-hook-protocol` when it loads, and DSH bundles do
+   not include it. Without it the bridge never starts and no hook runs.
+2. DSH's session log has `hook/invoked` and `hook/result` entries. The result
+   carries the exit code and the start of the hook's stderr, where the
+   ai-memory warning above appears. DSH compresses that log with Zstandard by
+   default.
+
+A hook that writes a marker file outside the workspace is not a valid test:
+the sandbox refuses the write, so the file is missing even when the hook ran.
+Use a `UserPromptSubmit` command that exits with code 2 instead, and restart
+DSH, which reads the hook config once at startup. DSH blocks the prompt if the
+hook runs. Remove the command and restart again afterwards.
 
 ---
 
