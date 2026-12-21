@@ -292,6 +292,40 @@ fn init_announces_the_model_download_once() {
     assert!(!init(None));
 }
 
+#[test]
+fn init_force_announces_the_model_from_the_replacement_config() {
+    let sandbox = Sandbox::new();
+    let data = sandbox.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let run = |old: &str, overrides: &[(&str, &str)]| {
+        std::fs::write(data.join("config.toml"), old).unwrap();
+        let mut cmd = sandbox.cmd(None);
+        cmd.env_remove("AI_MEMORY_EMBEDDING_PROVIDER");
+        cmd.envs(overrides.iter().copied());
+        let out = cmd.args(["init", "--force"]).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for old in [
+        "embedding_provider = \"none\"\n",
+        "embedding_model = \"multilingual-e5-small\"\n",
+    ] {
+        let notice = run(old, &[]);
+        assert!(notice.contains("all-MiniLM-L6-v2"), "{notice}");
+        assert!(!notice.contains("multilingual-e5-small"), "{notice}");
+    }
+    // Even when the old file and the shell agreed, the shell still wins.
+    let disabled = "embedding_provider = \"none\"\n";
+    let quiet = run(disabled, &[("AI_MEMORY_EMBEDDING_PROVIDER", "none")]);
+    assert!(!quiet.contains("huggingface.co"), "{quiet}");
+    let notice = run(
+        disabled,
+        &[("AI_MEMORY_EMBEDDING_MODEL", "multilingual-e5-small")],
+    );
+    assert!(notice.contains("multilingual-e5-small"), "{notice}");
+}
+
 /// An SPA can answer every unknown route with HTML and HTTP 200. It is not
 /// an existing ai-memory install, and its MCP/admin errors are not useful
 /// setup diagnostics.

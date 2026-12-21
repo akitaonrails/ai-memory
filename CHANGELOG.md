@@ -35,6 +35,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `embedding_provider = "none"` turns it off. Nothing is shown when no download
   will happen. `docs/windows.md` now also describes what `setup` does on Windows
   in terms an antivirus administrator can check. (#2772)
+- Fixed `ai-memory init --force` reporting the download for the old config.
+  The notice now reflects the replacement file and any embedding settings
+  supplied by the environment. (#2772)
 
 ## [3.7.6] - 2026-12-21
 
