@@ -480,6 +480,9 @@ foreach ($Name in @(
     "LLM_API_KEY",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
     "RUST_LOG"
 )) {
     $Value = [Environment]::GetEnvironmentVariable($Name)
