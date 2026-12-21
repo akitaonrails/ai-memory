@@ -5065,7 +5065,7 @@ fn locate_session_file(
         return Ok(None);
     }
     let files = collect_session_files(harness, home, session_dir)?;
-    for path in lookup_candidates(files, id) {
+    for path in lookup_candidates(harness, files, id) {
         if session_path_matches(harness, &path, id, cwd)? {
             return Ok(Some(path));
         }
@@ -5082,10 +5082,21 @@ fn locate_session_file(
 /// leave a session only as an atomic-write temp, which a store-wide
 /// temporary-last rule would push past the cap. The rest follow newest
 /// first, as discovery and listing do.
-fn lookup_candidates(mut files: Vec<PathBuf>, id: &str) -> Vec<PathBuf> {
+fn lookup_candidates(harness: ManagedHarness, mut files: Vec<PathBuf>, id: &str) -> Vec<PathBuf> {
+    // Gemini CLI ends the filename with the first eight UUID characters,
+    // even when it adds a collision counter. Only session_path_matches can
+    // confirm the full UUID and the checkout.
+    let gemini_suffix = (harness == ManagedHarness::Gemini)
+        .then(|| format!("-{}.jsonl", id.get(..8).unwrap_or(id)));
     files.sort_by_cached_key(|path| {
+        let named = names_session(path, id)
+            || gemini_suffix.as_ref().is_some_and(|suffix| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(suffix))
+            });
         (
-            !names_session(path, id),
+            !named,
             temporary_transcript(path),
             Reverse(modified(path)),
             path.clone(),
@@ -10721,26 +10732,48 @@ mod tests {
         let named = root.join(format!("rollout-2500-{id}.jsonl"));
         let mut files = (0..2_500).map(&decoy).collect::<Vec<_>>();
         files.push(named.clone());
-        let candidates = lookup_candidates(files, id);
+        let candidates = lookup_candidates(ManagedHarness::Codex, files, id);
         assert_eq!(candidates.len(), 2_000);
         assert_eq!(candidates.first(), Some(&named));
 
         // Grok keeps each session in a directory named after it.
         let grok = root.join(id).join("chat_history.jsonl");
-        let candidates = lookup_candidates(vec![decoy(1), decoy(2), grok.clone()], id);
+        let candidates = lookup_candidates(
+            ManagedHarness::Grok,
+            vec![decoy(1), decoy(2), grok.clone()],
+            id,
+        );
         assert_eq!(candidates.first(), Some(&grok));
 
         // The real transcript still wins over its own temporary copy, but a
         // temporary copy that names the id outranks every unrelated
         // transcript: OMP can leave a session only as an atomic-write temp.
         let temporary = root.join(format!("{id}.jsonl.1a2b.tmp"));
-        let candidates = lookup_candidates(vec![temporary.clone(), decoy(1), named.clone()], id);
+        let candidates = lookup_candidates(
+            ManagedHarness::Omp,
+            vec![temporary.clone(), decoy(1), named.clone()],
+            id,
+        );
         assert_eq!(candidates, [named, temporary.clone(), decoy(1)]);
 
         let mut files = (0..2_500).map(&decoy).collect::<Vec<_>>();
         files.push(temporary.clone());
-        let candidates = lookup_candidates(files, id);
+        let candidates = lookup_candidates(ManagedHarness::Omp, files, id);
         assert_eq!(candidates.first(), Some(&temporary));
+    }
+
+    #[test]
+    fn gemini_lookup_ranks_the_short_filename_before_the_scan_cap() {
+        let id = "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d";
+        let root = Path::new("/store/project/chats");
+        let target = root.join("session-2026-11-23T13-00-1-4c1ea47e.jsonl");
+        let mut files: Vec<_> = (0..2_000)
+            .map(|n| root.join(format!("session-2026-11-22T13-00-{n:08x}.jsonl")))
+            .collect();
+        files.push(target.clone());
+        let candidates = lookup_candidates(ManagedHarness::Gemini, files, id);
+        assert_eq!(candidates.len(), 2_000);
+        assert_eq!(candidates.first(), Some(&target));
     }
 
     fn codex_rollout(store: &Path, id: &str, cwd: &Path, texts: &[&str]) -> PathBuf {
@@ -13739,6 +13772,20 @@ mod tests {
         assert_eq!(control.events.len(), 1);
         assert_eq!(control.events[0].content, "hello from repo");
         assert_eq!(control.events[0].agent, AgentKind::GeminiCli);
+
+        // A matching filename prefix must never substitute for the full UUID.
+        let same_prefix = "4c1ea47e-c245-4fef-b4e2-328b6e6d5f6e";
+        assert!(
+            find_native_session(
+                ManagedHarness::Gemini,
+                temp.path(),
+                &cwd,
+                Some(&root),
+                same_prefix
+            )
+            .unwrap()
+            .is_none()
+        );
 
         // Foreign checkout session cannot be located or exported from `cwd`.
         assert!(
