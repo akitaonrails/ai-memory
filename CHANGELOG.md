@@ -25,7 +25,7 @@ version in [`docs/changelog/`](docs/changelog/):
   Merging another workspace into `default` still works. (#3074)
 - Fixed `ai-memory continue` skipping an unchanged checkout after
   `rename-project`. The local link and the saved project ID binding now
-  agree on the new name even when the directory still has the old name.
+  agree on the new name even when the directory still has the old name. (#3087)
 - Read page titles from every CommonMark `#` heading: with 1-3 leading spaces,
   a tab after the `#`, or closing `#`s (`# Title ###`), which used to end up in
   the title. An empty heading such as `# ###` is skipped. `/web`, the duplicate
