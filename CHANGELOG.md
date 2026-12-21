@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Omitted generated slide numbers from PPTX speaker notes. A slide with no
-  text or notes no longer imports its slide number as speaker notes.
+  text or notes no longer imports its slide number as speaker notes. (#3090)
 
 ## [3.7.7] - 2026-12-21
 
