@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the shell hooks taking `cwd` or `workspace_roots` from tool input or
   output when it appeared before the event’s own path. Only top-level fields
-  now select the checkout, regardless of key order.
+  now select the checkout, regardless of key order. (#3099)
 
 ## [3.7.8] - 2026-12-21
 
