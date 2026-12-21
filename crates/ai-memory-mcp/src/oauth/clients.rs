@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use super::ClientOrigin;
-use super::config::{client_id_origin, is_valid_redirect_uri, redirect_uri_belongs_to};
+use super::config::{client_id_origin, redirect_uri_belongs_to};
 
 /// Largest document body read, so a hostile host cannot make us buffer.
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
@@ -268,18 +268,15 @@ fn validate(client_id: &str, body: &[u8]) -> Result<ClientMetadata, ClientError>
     let origin = client_id_origin(client_id).ok_or_else(|| invalid("client_id has no origin"))?;
     let mut redirect_uris = Vec::with_capacity(uris.len());
     for uri in uris {
-        let uri = uri
-            .as_str()
-            .filter(|u| is_valid_redirect_uri(u))
-            .ok_or_else(|| invalid("redirect_uris has an unacceptable entry"))?;
         // Trust is per origin, so any document on an allowed origin names a
         // client; its codes may only go back to that origin (or to this
         // machine, for native apps).
-        if !redirect_uri_belongs_to(&origin, uri) {
-            return Err(invalid(
-                "redirect_uris has an https entry off the client_id's origin",
-            ));
-        }
+        let uri = uri
+            .as_str()
+            .filter(|u| redirect_uri_belongs_to(&origin, u))
+            .ok_or_else(|| {
+                invalid("redirect_uris must be https on the client_id's origin or loopback http")
+            })?;
         redirect_uris.push(uri.to_owned());
     }
     if let Some(method) = obj.get("token_endpoint_auth_method")

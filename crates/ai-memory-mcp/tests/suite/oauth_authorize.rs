@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ai_memory_core::{ApiCredentialId, AuthLevel, NewUser, UserRole};
 use ai_memory_mcp::auth::{AuthState, require_mcp_bearer};
@@ -544,6 +545,17 @@ async fn password_failures_look_alike_and_count_toward_the_limiter() {
     assert_eq!(body, json!({"error": "too_many_attempts"}));
     let (status, _) = post(&app, DECISION, &key_decision(&f, &f.alice_key)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // The limiter runs first, before the client is resolved: a spent window
+    // refuses even a request whose client would be refused anyway, so a
+    // blocked guesser cannot make the server fetch anything either.
+    let missing = f.params(json!({
+        "client_id": format!("{}/missing.json", f.origin),
+        "method": "password",
+        "username": "alice",
+        "password": PASSWORD,
+    }));
+    let (status, body) = post(&app, DECISION, &missing).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
 
     // Control: a fresh budget signs in with the same credentials.
     let g = fixture().await;
@@ -554,6 +566,36 @@ async fn password_failures_look_alike_and_count_toward_the_limiter() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// The shortest of `runs` decisions for `body`, after one warm-up.
+async fn fastest(app: &Router, body: &Value, runs: usize) -> Duration {
+    let _ = post(app, DECISION, body).await;
+    let mut best = Duration::MAX;
+    for _ in 0..runs {
+        let start = Instant::now();
+        let (status, _) = post(app, DECISION, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        best = best.min(start.elapsed());
+    }
+    best
+}
+
+/// An unknown user pays a dummy KDF run, so "no such user" costs what a
+/// wrong password costs and the page cannot be used to enumerate accounts by
+/// timing. Without the dummy run an unknown user answers in microseconds
+/// against an Argon2 verification of tens of milliseconds; the bound below
+/// (a quarter, on the fastest of three runs each) leaves wide room for noise.
+#[tokio::test]
+async fn an_unknown_user_costs_a_kdf_run_like_a_wrong_password() {
+    let f = fixture().await;
+    let app = f.engine();
+    let wrong = fastest(&app, &password_decision(&f, "alice", "wrong-password"), 3).await;
+    let unknown = fastest(&app, &password_decision(&f, "nobody", PASSWORD), 3).await;
+    assert!(
+        unknown * 4 >= wrong,
+        "unknown user {unknown:?} vs wrong password {wrong:?}: no KDF ran"
+    );
 }
 
 #[tokio::test]

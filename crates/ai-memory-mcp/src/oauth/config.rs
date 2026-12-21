@@ -104,23 +104,17 @@ fn require_secure(parts: &Parts, raw: &str) -> Result<(), OAuthConfigError> {
     Ok(())
 }
 
-/// Whether `raw` is a well-formed absolute redirect URI: `https`, or `http`
-/// on a loopback host; non-empty host, no userinfo, no fragment.
-///
-/// [`redirect_uri_matches`] accepts byte-equal strings without parsing them,
-/// so whoever registers a redirect URI must pass it through here first.
-#[must_use]
-pub(crate) fn is_valid_redirect_uri(raw: &str) -> bool {
-    split(raw).is_ok_and(|parts| require_secure(&parts, raw).is_ok())
-}
-
 /// Whether a client whose metadata document lives on `client_origin` may
-/// register `raw`: an `https` URI on that same origin, or a loopback `http`
-/// URI (RFC 8252 section 7.3, native apps), whatever the client's origin.
+/// register `raw`: a well-formed absolute URI (non-empty host, no userinfo,
+/// no fragment) that is either `https` on that same origin or loopback
+/// `http` (RFC 8252 section 7.3, native apps), whatever the client's origin.
 ///
 /// The operator trusts whole origins, so any document an allowed origin
 /// serves names a client. Keeping its redirect URIs on that origin means a
 /// document planted there still cannot send a member's code to another host.
+///
+/// [`redirect_uri_matches`] accepts byte-equal strings without parsing them,
+/// so whoever registers a redirect URI must pass it through here first.
 #[must_use]
 pub(crate) fn redirect_uri_belongs_to(client_origin: &str, raw: &str) -> bool {
     split(raw).is_ok_and(|parts| {
