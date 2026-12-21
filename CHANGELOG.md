@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Honored `--path` in `ai-memory read-page` when the ignored positional query
+  is empty or whitespace-only.
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
