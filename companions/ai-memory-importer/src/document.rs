@@ -1505,6 +1505,24 @@ fn xml_text(xml: &str) -> Result<String> {
                     }
                 }
             }
+            // Word puts the pronunciation in w:rt before the text in w:rubyBase.
+            // Including both can split a single word across several readings.
+            // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.ruby
+            Event::Start(tag) if tag.local_name().as_ref() == "rt" => {
+                if let (ResolveResult::Bound(namespace), _) =
+                    reader.resolver().resolve_element(tag.name())
+                {
+                    let uri = quick_xml::escape::unescape(namespace.as_ref())
+                        .context("decode WordprocessingML namespace")?;
+                    if matches!(
+                        uri.as_ref(),
+                        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                            | "http://purl.oclc.org/ooxml/wordprocessingml/main"
+                    ) {
+                        skipped_depth = 1;
+                    }
+                }
+            }
             // These tab lists define paragraph layout, not tab characters:
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tabs
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.tabstoplist
@@ -2052,6 +2070,44 @@ mod tests {
             </mc:AlternateContent>
         </w:document>"#;
         assert_eq!(xml_text(xml).unwrap(), "Outer\nInner");
+    }
+
+    #[test]
+    fn docx_keeps_words_together_across_phonetic_guides() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("station.docx");
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p>
+                <w:r><w:ruby>
+                    <w:rt><w:r><w:t>とう</w:t></w:r></w:rt>
+                    <w:rubyBase><w:r><w:t>東</w:t></w:r></w:rubyBase>
+                </w:ruby></w:r>
+                <w:r><w:ruby>
+                    <w:rt><w:r><w:t>きょう</w:t></w:r></w:rt>
+                    <w:rubyBase><w:r><w:t>京</w:t></w:r></w:rubyBase>
+                </w:ruby></w:r>
+                <w:r><w:t>駅</w:t></w:r>
+            </w:p></w:body>
+        </w:document>"#;
+        write_zip(&file, &[("word/document.xml", xml)]);
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body.contains("## Extracted content\n\n東京駅\n"),
+            "{}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn docx_recognizes_strict_ruby_by_namespace() {
+        let xml = r#"<x:p xmlns:x="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:y="urn:other">
+            <x:r><x:ruby>
+                <x:rt><x:r><x:t>to</x:t><x:br/><x:t>u</x:t></x:r></x:rt>
+                <x:rubyBase><x:r><x:t>東</x:t></x:r></x:rubyBase>
+            </x:ruby></x:r>
+            <y:rt><x:r><x:t> &amp; other text</x:t></x:r></y:rt>
+        </x:p>"#;
+        assert_eq!(xml_text(xml).unwrap(), "東 & other text");
     }
 
     #[test]

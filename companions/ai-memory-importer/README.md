@@ -237,6 +237,9 @@ When a DOCX or PPTX file stores several versions of a text box in
 This avoids duplicate paragraphs and preserves the fallback text when
 the first version is a picture.
 
+For DOCX text with ruby annotations, the importer keeps the base text and
+omits the pronunciation guides so words remain searchable.
+
 XLSX extraction reads the base cell text and omits pronunciation annotations.
 A blank cell that the workbook omitted stays in its column when the gap is
 at most 32 columns, so a later value remains under its header. A wider jump
