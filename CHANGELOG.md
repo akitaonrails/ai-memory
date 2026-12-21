@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.7.8] - 2026-12-21
+
 ### Fixed
 
 - Captured new Antigravity conversations started by `ai-memory run` from a
@@ -8526,7 +8528,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.7...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.8...HEAD
+[3.7.8]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.8
 [3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
 [3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
