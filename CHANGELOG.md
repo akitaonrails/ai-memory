@@ -126,6 +126,28 @@ version in [`docs/changelog/`](docs/changelog/):
   Those stayed on disk in clear until the server scrubbed them on delivery.
   A test now fails when a server rule has no shared vector for the client to
   pass. (#2963, #2964)
+- Accepted a relay or importer event whose text ends in a JSON-quoted
+  credential, such as a prompt containing `{"password":"…"}`. The scrub
+  replaced the value, then a second check read the closing brace as part of
+  another secret and refused the whole input file with `unsafe hook body
+  rejected`. (#2964)
+- Kept a relay queue written by 3.7.5 usable under the wider scrub. An event
+  still pending from that release is scrubbed again as it is sent, instead of
+  being dropped; only one with an unsafe identity or an invalid body is.
+  Enqueueing a file 3.7.5 already recorded is still recognized as a
+  duplicate, and different content under the same event id is still refused.
+  (#2964)
+- Explained the refusal when `ai-memory-importer document` meets its own
+  earlier page with different text, which happens when the server or an older
+  release redacted the document differently. It said the import "did not
+  write" the page; it now says the document is already imported and prints
+  the `delete-page` command to use before importing it again. (#2964)
+- Read and rendered a wiki page for the web UI on the blocking pool. Checking
+  whether each Markdown link's page exists touches the disk, so a page with
+  many links on a slow volume could hold up other requests. (#2839)
+- Documented that importing a conversation again after an upgrade from 3.7.5
+  stores a second, redacted copy of each message whose credential the older
+  importer missed. Other messages are still recognized. (#2964)
 - Refused renaming the reserved `_global` preferences scope away or renaming
   another project onto `_global` in `rename-project` /
   `POST /admin/rename-project` (`422`), matching the existing `_profile` /
@@ -369,7 +391,15 @@ version in [`docs/changelog/`](docs/changelog/):
   light set (NoNewPrivileges, PrivateTmp, ProtectHome, ProtectSystem,
   ReadWritePaths), so an AUR/RPM install kept a much wider kernel surface
   than the same binary on NixOS; the system manager can apply the
-  capability and kernel directives the user unit cannot (#2781). (#2930)
+  capability and kernel directives the user unit cannot (#2781). The unit now
+  sets `MemoryDenyWriteExecute=true`, so a CLI-backed LLM provider on a JIT
+  runtime such as Node.js, the Cursor Agent CLI for example, can no longer
+  start under it. If you use one, run
+  `sudo systemctl edit ai-memory.service` and add
+  `MemoryDenyWriteExecute=false` under `[Service]`. `UMask=0077` also makes
+  new files under `/var/lib/ai-memory` readable by the `ai-memory` user only,
+  so a backup job that read them through the group needs another way in.
+  (#2930)
 - Pinned the ai-memory image tag in the shipped Docker Compose templates
   instead of `:latest`. `docs/deploy.md` already tells operators to pin a
   version so an update is a deliberate change of tag, but
@@ -569,18 +599,15 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed token usage filters rejecting multibyte model and tool names
   on the project and session dashboards. Clicking a captured tool name
   longer than 128 bytes could return HTTP 400. (#2946)
-
 - Preserved queries and fragments when consolidation or auto-improve
   redirects a wikilink to a page's final path. A link to `#restart` now
   opens that section instead of the top of the page. If a filename such as
   `runbook#1.md` would link to a different page, the original link stays
   unchanged. (#2896)
-
 - Refused an `export-okf` of a project with a page ending in `.MD` or `.Md`
   instead of succeeding without it. OKF treats only a lowercase `.md` name as a
   concept, so the export now names the page to rename, as it does for a concept
   at a reserved filename. (#2863)
-
 - Reduced memory use in `auto-improve-report` by fetching only the
   requested number of top target paths from SQLite. Counts and tie
   ordering are unchanged. (#2918)

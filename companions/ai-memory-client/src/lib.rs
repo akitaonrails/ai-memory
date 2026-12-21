@@ -4,7 +4,11 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 
 mod scrub;
+use scrub::RuleSet;
 pub use scrub::sanitize_external_text;
+
+/// Bound on repeating the scrub over its own output.
+const MAX_SCRUB_PASSES: usize = 4;
 
 /// Render a session id for terminal output, bounded so a long id cannot flood
 /// a report. CodeQL's sensitive-data heuristic reads any `session_id` name as
@@ -36,7 +40,31 @@ pub fn reject_sensitive(value: &Value) -> Result<()> {
 /// Sanitize new payload values before persistence; callers validate identities first.
 pub fn sanitize_external_value(value: &mut Value) -> Result<()> {
     bounded(value, 0)?;
-    sanitize_value(value)
+    // A redaction can bring a new match into reach: `{"db_password":"…"}`
+    // becomes `{"db_password":[REDACTED]}`, whose unquoted value now runs into
+    // the brace. Repeat until nothing changes, so the result passes the check
+    // `check_body` makes instead of being refused. Two passes settle every
+    // known shape; past the bound `check_body` still refuses.
+    for _ in 0..MAX_SCRUB_PASSES {
+        let before = value.clone();
+        sanitize_value(value, RuleSet::Current)?;
+        if *value == before {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// What release 3.7.5 made of `value`, for recognizing a record it wrote.
+///
+/// Returns `None` when 3.7.5 would have refused the value. The result can still
+/// hold credentials the current rules redact: hash and compare it, never store,
+/// print or send it.
+pub fn sanitize_as_v3_7_5(value: &Value) -> Option<Value> {
+    let mut value = value.clone();
+    bounded(&value, 0).ok()?;
+    sanitize_value(&mut value, RuleSet::V3_7_5).ok()?;
+    Some(value)
 }
 
 fn bounded(value: &Value, depth: usize) -> Result<()> {
@@ -57,17 +85,21 @@ fn bounded(value: &Value, depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_value(value: &mut Value) -> Result<()> {
+fn sanitize_value(value: &mut Value, rules: RuleSet) -> Result<()> {
     match value {
-        Value::String(text) => *text = sanitize_external_text(text),
-        Value::Array(items) => items.iter_mut().try_for_each(sanitize_value)?,
+        Value::String(text) => *text = scrub::sanitize_text_with(text, rules),
+        Value::Array(items) => items
+            .iter_mut()
+            .try_for_each(|item| sanitize_value(item, rules))?,
         Value::Object(fields) => {
             for (key, value) in fields {
-                reject_sensitive(&Value::String(key.clone()))?;
+                if scrub::sanitize_text_with(key, rules) != *key {
+                    bail!("sensitive envelope rejected before persistence or delivery");
+                }
                 if sensitive_key(key, value) {
                     *value = Value::String("[REDACTED]".into());
                 } else {
-                    sanitize_value(value)?;
+                    sanitize_value(value, rules)?;
                 }
             }
         }

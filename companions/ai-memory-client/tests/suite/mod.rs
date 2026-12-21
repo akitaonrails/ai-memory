@@ -634,3 +634,48 @@ fn scrubs_gitlab_npm_and_pypi_tokens_and_leaves_lookalikes_alone() {
         assert!(reject_sensitive(&json!(control)).is_ok(), "{control}");
     }
 }
+
+/// A redacted JSON fragment at the end of a value used to change again on a
+/// second scrub, so `check_body` refused what the scrub had just produced and
+/// the relay and importer rejected the whole input file.
+#[test]
+fn a_scrubbed_body_always_passes_the_delivery_check() {
+    for text in [
+        r#"{"password":"hunter2hunter2"}"#,
+        r#"cfg {"db_password":"hunter2hunter2"}"#,
+        r#"{"a":{"clientSecret":"hunter2hunter2"}}"#,
+        "export DB_PASSWORD='hunter2hunter2'; next",
+    ] {
+        let mut body = json!({"session_id": "s", "cwd": "/w", "prompt": text});
+        assert!(check_body(&body).is_err(), "raw body must be refused");
+        sanitize_external_value(&mut body).unwrap();
+        check_body(&body).unwrap();
+        assert!(!body.to_string().contains("hunter2"), "{body}");
+        assert_eq!(body["session_id"], "s");
+    }
+}
+
+/// Outputs recorded from the 3.7.5 binary. The relay hashes this function's
+/// result to recognize a body that release recorded, so it must not follow
+/// later rule changes.
+#[test]
+fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
+    let url = ["postgres", "://app:pw12345@db/app"].concat();
+    for (raw, recorded) in [
+        ("DB_PASSWORD=hunter2hunter2", "DB_PASSWORD=hunter2hunter2"),
+        (url.as_str(), url.as_str()),
+        ("password=hunter2hunter2 ok", "password=[REDACTED] ok"),
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        ("which test fails?", "which test fails?"),
+    ] {
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": recorded})
+        );
+    }
+    // The current rules redact the first two; that gap is why this exists.
+    for raw in ["DB_PASSWORD=hunter2hunter2", url.as_str()] {
+        assert_ne!(sanitize_external_text(raw), raw);
+    }
+    assert!(sanitize_as_v3_7_5(&json!({"Bearer abcdefghijklmnop": 1})).is_none());
+}

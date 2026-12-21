@@ -67,28 +67,32 @@ pub(crate) async fn handler(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    let markdown_doc = match state
-        .wiki
-        .read_page(meta.workspace_id, meta.project_id, &page_path)
-    {
-        Ok(doc) => doc,
-        Err(_) => return not_found_response(&i18n),
+    // The read and the per-link existence checks touch the filesystem, and a
+    // long page can check hundreds of links; keep them off the async workers.
+    let render = {
+        let wiki = state.wiki.clone();
+        let (ws, proj) = (meta.workspace_id, meta.project_id);
+        let title = meta.title.clone();
+        let (workspace, project) = (workspace.clone(), project.clone());
+        move || {
+            let doc = wiki.read_page(ws, proj, &page_path).ok()?;
+            // Drop a leading H1 that repeats the title — the template already
+            // renders the title in its header, so leaving it in the body
+            // duplicates it.
+            Some(markdown::render_document(
+                markdown::strip_leading_h1(&doc.body, &title),
+                &workspace,
+                &project,
+                &page_path,
+                &|link| wiki.page_file_exists(ws, proj, link),
+            ))
+        }
     };
-
-    // Drop a leading H1 that repeats the title — the template already
-    // renders the title in its header, so leaving it in the body
-    // duplicates it.
-    let rendered = markdown::render_document(
-        markdown::strip_leading_h1(&markdown_doc.body, &meta.title),
-        &workspace,
-        &project,
-        &page_path,
-        &|link| {
-            state
-                .wiki
-                .page_file_exists(meta.workspace_id, meta.project_id, link)
-        },
-    );
+    let rendered = match tokio::task::spawn_blocking(render).await {
+        Ok(Some(rendered)) => rendered,
+        Ok(None) => return not_found_response(&i18n),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
 
     // The far end of each link is filtered by what the viewer may read, so a
     // backlink from a restricted project never reaches the sidebar.
