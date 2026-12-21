@@ -58,8 +58,9 @@ Recommended defaults:
 | `copilot` | `gpt-5.5` | GitHub Copilot Chat backend via `ai-memory auth login copilot` or `COPILOT_GITHUB_TOKEN`; requires a Copilot subscription. |
 | `gemini` | `gemini-3.5-flash` | Google-hosted option with a generous free tier. |
 | `vertex` | `gemini-3.5-flash` | The same Gemini models through Vertex AI, billed to a Google Cloud project (Cloud credits apply). Uses `gcloud` Application Default Credentials; no API key. |
+| `bedrock` | `global.openai.gpt-6-luna` | Any Bedrock chat model through the Converse API, billed to an AWS account (AWS credits apply). Uses a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK` and `AWS_REGION`; no AWS SDK. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go or Zen via `OPENCODE_API_KEY`. Go is the default endpoint; `AI_MEMORY_LLM_BASE_URL` selects Zen. Set `AI_MEMORY_LLM_MODEL` to an id the chosen endpoint serves. |
-| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio, and other compatible endpoints. |
+| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Infer, Nodecode, Atlara, Ollama, vLLM, LM Studio, and other compatible endpoints. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | no default (recommended: `anthropic/claude-haiku-4.5`) | Hosted access to a large model catalogue through one key. See [OpenRouter](#openrouter) below and the empirical comparison in [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` stores a refresh token in `<data_dir>/auth.json` and talks to
@@ -137,6 +138,74 @@ export GOOGLE_CLOUD_PROJECT=my-project
 export AI_MEMORY_LLM_PROVIDER=vertex
 ai-memory llm-test --provider vertex --model gemini-3.5-flash --prompt "Reply with OK"
 ```
+
+`bedrock` calls Amazon Bedrock's
+[Converse API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+on `bedrock-runtime`, the one request shape that works for every chat model
+Bedrock serves. Usage is billed to the AWS account the key belongs to, so AWS
+credits pay for it. It authenticates with a
+[Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html)
+in `AWS_BEARER_TOKEN_BEDROCK`, the variable the AWS SDKs read, sent as
+`Authorization: Bearer`. Access keys, profiles and SigV4 signing are not
+supported. A short-term key lasts at most 12 hours and works only in the
+region it was created in. A long-term key lasts until the expiry you set.
+API keys are available only in
+[some regions](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-supported.html).
+
+- `AWS_REGION`, else `AWS_DEFAULT_REGION`, picks the host,
+  `https://bedrock-runtime.<region>.amazonaws.com`. There is no default
+  region: the build fails with a message naming `AWS_REGION`.
+- `AI_MEMORY_LLM_BASE_URL` (`llm_base_url`) replaces that host, for a FIPS
+  endpoint (`https://bedrock-runtime-fips.us-east-1.amazonaws.com`) or a VPC
+  interface endpoint.
+- `AI_MEMORY_LLM_MODEL` defaults to `global.openai.gpt-6-luna`, GPT-6 Luna
+  through its global cross-region inference profile: OpenAI's low-cost model
+  for high-volume work, callable from every commercial region. GovCloud has no
+  global profile, so set a `us-gov.` model there. Any model id
+  (`amazon.nova-lite-v1:0`), inference profile
+  (`global.anthropic.claude-haiku-5-5`, `us.…`, `eu.…`) or inference-profile ARN
+  that serves Converse works instead. The
+  [model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html)
+  lists each model's ids and APIs. The IAM identity behind the key needs
+  `bedrock:InvokeModel` on the profile, and, for the OpenAI models, on the
+  account's default project (`arn:aws:bedrock:<region>:<account>:project/default`).
+
+Structured output uses a single `result` tool. Claude and Nova get
+`toolChoice` forced onto it. Converse rejects a forced choice from every other
+model, so those models keep `auto` and may answer with the JSON as text, which
+is parsed the same way. Claude models that reject a non-default `temperature`
+or a forced tool on the Anthropic API get the same treatment here.
+`AI_MEMORY_LLM_REASONING_EFFORT` is not sent, and embeddings are unchanged:
+`bedrock` covers the chat provider only. In `[[llm_fallbacks]]`, `bedrock`
+takes its key from `api_key_env` like `anthropic`, and its host from
+`base_url`, else the region.
+
+```bash
+export AWS_BEARER_TOKEN_BEDROCK=...        # Bedrock console > API keys
+export AWS_REGION=us-east-1
+export AI_MEMORY_LLM_PROVIDER=bedrock
+ai-memory llm-test --provider bedrock --model global.openai.gpt-6-luna --prompt "Reply with OK"
+```
+
+Both `gemini` and `vertex` honour `AI_MEMORY_LLM_REASONING_EFFORT`
+(`llm_reasoning_effort`): Gemini 3 and Gemini 4 models map it to
+`generationConfig.thinkingConfig.thinkingLevel` (clamped to each model's
+published levels: `LOW`/`MEDIUM`/`HIGH`/`XHIGH` on `gemini-4-neon` and
+`gemini-4-hydrogen`, `LOW`/`MEDIUM`/`HIGH` on `gemini-4-carbon`,
+`gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.7-flash` and `gemini-3.1-pro`,
+`MINIMAL`/`LOW`/`MEDIUM`/`HIGH` on `gemini-3-flash`, `gemini-3.1-flash-lite`,
+`gemini-3.5-flash`, `gemini-3.5-flash-lite` and `gemini-3.6-flash`, and
+`LOW`/`HIGH` on `gemini-3-pro`), while Gemini 2.5 models map it to
+`thinkingBudget` (`0` for `none` on 2.5 Flash / Flash-Lite, `1024` for
+`minimal`/`low` and `none` on 2.5 Pro, `8192` for `medium`, `24576` for `high`
+and above). Leaving `llm_reasoning_effort` unset preserves the existing
+defaults: `thinkingBudget: 0` on `gemini-2.5-flash` (including `-lite`),
+`gemini-3.5-flash` (non-lite) and `gemini-3.8-flash` (non-lite), and omitted
+elsewhere so the model's own default applies. Set `llm_reasoning_effort = "low"`
+when running `gemini-4-hydrogen` or `gemini-4-neon` for consolidation or
+auto-improve so they do not spend their default `HIGH` thinking budget on every
+call. Thinking tokens count toward `maxOutputTokens`, so raising the effort on
+structured workloads may require a larger output budget.
 
 Codex credential storage mode `file` is supported. `auto` works only when its
 effective credential is present in `auth.json`; keyring-only and ephemeral
@@ -590,12 +659,29 @@ to the configured provider; all values are JSON-encoded and treated as
 untrusted data. A timeout, provider error, or incomplete/invalid score set
 preserves the normal order. The timeout is 20 seconds per query; raise it with
 `AI_MEMORY_RERANK_TIMEOUT_SECS` (or `rerank_timeout_secs` in `config.toml`)
-when a slow provider or a fallback chain needs longer to answer. `global=true` and supplemental global-preference
+when a slow provider or a fallback chain needs longer to answer. To give the
+reranker less work instead, lower `AI_MEMORY_RERANK_OVERFETCH` (or
+`rerank_overfetch`): it scores that many candidates per requested hit, `3` by
+default and `1` at the lowest, and the number of returned hits stays the same.
+A smaller pool can miss a relevant page ranked further down. With `explain=true`,
+`timings.rerank_candidates` reports how many were selected. `global=true` and supplemental global-preference
 hits keep their existing non-RRF ranking. Concurrent LLM calls across the server
 share `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, default `4`, bounded
 `1..=64`); when `>= 2`, the scheduler reserves one foreground slot for `rerank`
 and `query-answer` so background consolidation or lint cannot starve interactive
 queries, and saturated `rerank` calls keep their local ranking without waiting.
+
+By default the LLM reranker asks for one `{"candidate": n, "relevance": x}`
+object per candidate. `rerank_llm_format = "array"` (or
+`AI_MEMORY_RERANK_LLM_FORMAT=array`) asks instead for one number per candidate
+in the order the candidates are numbered, `{"scores": [0.1, 0.9, 0.3]}`, which
+has the model generate fewer tokens. The prompt, the `[0, 1]` scale and the
+candidates sent stay the same. A value can only be matched to its candidate by
+position, so a reply with too few or too many values, or any value outside
+`[0, 1]`, is rejected whole and the query keeps the pre-rerank order. The
+setting is opt-in while its quality is unmeasured: a well-formed array can still
+put the candidates in the wrong order, so compare it on your own queries before
+relying on it. The other rerankers ignore it and log a warning at startup.
 
 `reranker = "decisions-choice"` (or `AI_MEMORY_RERANKER=decisions-choice`) sends one typed `POST /v1/decisions` request to OpenAI for each eligible query.
 It requires `OPENAI_API_KEY` through the existing configuration auth resolver and an explicit `llm_model`; it needs no generative provider.
@@ -616,6 +702,13 @@ The URL is used as written, path included, and must be `https`, or `http` to a l
 On this path only the named credential is sent, `OPENAI_API_KEY` and `llm_model` are not read, and a response naming a different model than the requested alias is accepted (gateways resolve aliases) and logged at debug level.
 Without the table nothing changes: the key still goes only to `https://api.openai.com:443` and the response model must match `llm_model`.
 
+`reranker = "gemini-decisions"` (or `AI_MEMORY_RERANKER=gemini-decisions`) sends one typed `POST /v1beta/decisions` request to the Gemini Developer API (`https://generativelanguage.googleapis.com:443`) using `gemini-decision-1` and `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in the `x-goog-api-key` header, without requiring a generative provider or reading `llm_model` / `llm_base_url`.
+Vertex AI does not expose the Decisions API; only the Gemini Developer API (`v1beta/decisions`) is supported directly.
+Each eligible query sends one shared JSON-encoded input (`query` and 1-based numbered candidates with bounded titles and snippets, never internal page-version IDs) and up to 30 parallel 4-level `score` questions (`c1`..`cN`) evaluated in a single forward pass with zero output tokens.
+Each returned expected score in `[0, 3]` is normalized to `[0, 1]` by dividing by `3.0`, producing calibrated per-candidate relevance scores compatible with `min_relevance`.
+The adapter uses the same 64 KiB request cap, 1 MiB response cap, `rerank_timeout_secs`, foreground LLM slot, `rerank` workload telemetry (recording validated `usage.total_input_tokens` and `0` output tokens even when `prompt_feedback.block_reason` blocks the prompt or an answer is malformed), proxy bypass, no-retry and redirect refusal as Decisions Choice.
+To reach Gemini Decisions through a gateway (or override the model), add a [`[rerank_endpoint]`](config-properties.md#rerank_endpoint) table: the URL is used as written over `https` (or `http` to a loopback IP), and only the credential `api_key_env` names is sent in `x-goog-api-key` (`GEMINI_API_KEY` and `GOOGLE_API_KEY` are never substituted).
+
 `reranker = "rerank-api"` (or `AI_MEMORY_RERANKER=rerank-api`) sends one `POST` per eligible query to the URL `[rerank_endpoint]` names, in the shape Cohere's v2 rerank API documents: `{"model", "query", "documents", "top_n"}`, where each document is the bounded title and snippet and `top_n` is the pool size.
 Jina, vLLM (`/rerank`, `/v1/rerank`, `/v2/rerank`) and OpenRouter (`/api/v1/rerank`) accept the same shape; Voyage's own API and Text Embeddings Inference's native `/rerank` use other field names, so reach them through a compatible gateway.
 The response's `results[].index` and `results[].relevance_score` become the scores.
@@ -628,8 +721,8 @@ The adapter uses the same request bounds, 1 MiB response cap, `rerank_timeout_se
 ## Workload telemetry
 
 `ai-memory status --json` (the root-protected `GET /admin/status` response)
-includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice, `rerank-api` or local rerank call, alongside `providers.llm_scheduler` (slot capacity, in-flight foreground/background counts, saturation events) and the bounded 50-entry `providers.recent_runs` ring (also surfaced on `/web/health`).
-Choice, `rerank-api` and `reranker = "local"` record their calls in the existing `rerank` row even without a generative provider.
+includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice, Gemini Decisions, `rerank-api` or local rerank call, alongside `providers.llm_scheduler` (slot capacity, in-flight foreground/background counts, saturation events) and the bounded 50-entry `providers.recent_runs` ring (also surfaced on `/web/health`).
+Choice, Gemini Decisions, `rerank-api` and `reranker = "local"` record their calls in the existing `rerank` row even without a generative provider.
 Validated reported usage remains counted when the answer is refused or invalid; an invalid model or usage envelope supplies no trusted token count.
 The closed labels are `unspecified`, `consolidation`, `rerank`, `auto-improve`,
 `bootstrap`, `query-answer`, `lint`, `profile`, `dream`, and `experience`.
@@ -674,7 +767,9 @@ embedder alone and is checked before `OPENAI_API_KEY` and `LLM_API_KEY`, so
 embeddings can run on a different provider than the LLM. Because the two
 endpoints are independent, `AI_MEMORY_LLM_BASE_URL` redirects only the LLM;
 set `AI_MEMORY_EMBEDDING_BASE_URL` as well or embedding traffic still goes to
-the embedding provider's default endpoint. Both the FTS-only and
+the embedding provider's default endpoint. AssetFeed's embeddings endpoint
+also works with `openai-compat`; see
+[`docs/install.md`](install.md#llm-provider-tiers) for the config. Both the FTS-only and
 hybrid paths apply the same bounded page-authority adjustment after candidate
 generation; embeddings improve relevance recall but do not decide which source
 is canonical.
@@ -756,7 +851,7 @@ higher-recall English; all 384-dim), with the model fetched once into
 [`docs/local-embeddings.md`](local-embeddings.md).
 
 See [`docs/install.md#llm-provider-tiers`](install.md#llm-provider-tiers)
-for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse
+for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse/Infer/Nodecode/Atlara
 examples, and
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 for the empirical model comparison.

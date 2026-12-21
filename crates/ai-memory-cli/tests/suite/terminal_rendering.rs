@@ -286,6 +286,39 @@ async fn human_server_fields_are_inert(
     );
 }
 
+#[tokio::test]
+async fn workstreams_labels_an_explicit_project_id_instead_of_the_checkout_project() {
+    let root = tempfile::tempdir().unwrap();
+    git2::Repository::init(root.path()).unwrap();
+    std::fs::write(
+        root.path().join(".ai-memory.toml"),
+        "workspace = \"team\"\nproject = \"other-project\"\n",
+    )
+    .unwrap();
+    let fixture = Fixture::start(|_| {
+        Router::new().route(
+            "/workstream/recent",
+            any(|Json(request): Json<Value>| async move {
+                assert_eq!(request["workspace"], "team");
+                assert_eq!(request["project_id"], ID);
+                assert_eq!(request["project"], "");
+                Json(json!([]))
+            }),
+        )
+    })
+    .await;
+    let output = cli(
+        root.path(),
+        &fixture.url,
+        &["workstreams", "--project-id", ID],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&format!("team/{ID}:")), "{stdout}");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("other-project"));
+}
+
 #[rstest::rstest]
 #[case::unchanged(false, None)]
 #[case::changed(true, Some(TEXT))]

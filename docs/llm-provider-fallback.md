@@ -338,10 +338,11 @@ A key is set aside only when the failure is about that key:
 | `400`, plain `401` or `403`, `5xx`, transport errors | No, the error returns at once |
 
 A plain `401` keeps the rule above: the key needs fixing, so the call does not
-move to the next one. When the cooldown ends, the next real call probes the key again, so a
-topped-up primary takes over without a restart. When every key is cooling
-down, the call probes the primary and returns its error. Cooldowns are kept in
-memory; a restart clears them.
+move to the next one. Overlapping failures for the same key keep the later
+cooldown deadline. When the cooldown ends, the next real call probes the key
+again, so a topped-up primary takes over without a restart. When every key is
+cooling down, the call probes the primary and returns its error. A restart
+clears the cooldowns.
 
 Each name is read once from the environment snapshot `Config::load` takes. A
 missing or empty variable stops `ai-memory serve` when it builds the embedder,

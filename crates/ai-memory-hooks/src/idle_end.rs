@@ -24,6 +24,8 @@
 //!   seen at selection ([`ai_memory_wiki::ConditionalWrite`]) — a page the
 //!   hook delivered after the selection is a precondition mismatch, so the
 //!   session is skipped entirely;
+//! - both end paths reject observations newer than the activity timestamp
+//!   from selection, even if a resumed turn is already in the digest;
 //! - the end stamp re-verifies, inside its CAS, that the session is still
 //!   open in its scope, that the session's observation count (every row of
 //!   the session, whatever project each landed in) still equals the count
@@ -243,7 +245,7 @@ pub async fn run_idle_end_tick(input: &IdleEndTickInput<'_>) -> anyhow::Result<I
                 outcome.skipped += 1;
                 debug!(
                     session = %session_id,
-                    "idle end: a real SessionEnd won the race; the hook's end owns the session"
+                    "idle end: skipped a stale candidate"
                 );
             }
         }
@@ -251,10 +253,14 @@ pub async fn run_idle_end_tick(input: &IdleEndTickInput<'_>) -> anyhow::Result<I
     // Auto-commit the wiki tree so the session page changes land in git in
     // one snapshot, the same way the SessionEnd path does.
     if outcome.pages_written > 0 {
-        match input.wiki.commit_all(&format!(
-            "idle session end: {} session(s)",
-            outcome.pages_written
-        )) {
+        match input
+            .wiki
+            .commit_all_async(format!(
+                "idle session end: {} session(s)",
+                outcome.pages_written
+            ))
+            .await
+        {
             Ok(Some(oid)) => debug!(commit = %oid, "idle session end auto-commit"),
             Ok(None) => debug!("wiki clean after idle session end"),
             Err(e) => warn!(error = %e, "idle session end auto-commit failed"),

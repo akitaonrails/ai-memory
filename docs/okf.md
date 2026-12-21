@@ -21,7 +21,10 @@ the files ai-memory already stores its memory in.
 Local wikilinks become ordinary Markdown links in an exported bundle,
 including links that explicitly name the bundle's workspace and project.
 Labels with brackets or backslashes remain valid link text. Reindexing
-the extracted concept files preserves their link targets.
+the extracted concept files preserves their link targets. On a nested page,
+a link to a page in the same directory or below starts with `./` and any
+other climbs with `../`, so it names the same page whether a reader resolves
+it from the concept's directory or from the bundle root.
 
 Backup and OKF export downloads replace their output only after the whole
 response arrives and its first bytes match the gzip signature. An interrupted
@@ -85,7 +88,11 @@ what conformance and validation cover:
 
 Ordinary Markdown links use URL path encoding: `notes/my%20note.md` points
 to `notes/my note.md`. Import and the web UI decode that path once before
-resolving it. A literal percent sequence in a filename uses `%25` in a
+resolving it, and both resolve it the same way. A path starting with `./` or
+`../` is read from the linking page's directory. A bare path such as `b.md`
+or `concepts/b.md` on a nested page names the bundle-root page when it
+exists, else the page in the linking page's directory when that exists, and
+otherwise the bundle-root page (#2839). A literal percent sequence in a filename uses `%25` in a
 Markdown URL, while `[[wikilinks]]` continue to name literal page paths.
 Exported wikilink destinations also encode `&` as `%26`, so a filename such
 as `notes/a&copy;.md` keeps its literal spelling when a Markdown reader
@@ -118,8 +125,9 @@ One **project scope directory = one bundle**: the portable unit of
 knowledge is a project. Each project dir gets a generated `index.md`
 (frontmatter `okf_version: "0.3"` plus any preserved `title`, `description`,
 `license`, and `x-*` keys from an existing root `index.md` per §8.1; body =
-directory listing). The
-existing `_meta.md` scope manifest is unchanged: it is ai-memory's
+directory listing). The exported index links only to directories with
+at least one file in the archive, including files in subdirectories.
+The existing `_meta.md` scope manifest is unchanged: it is ai-memory's
 identity record, and `index.md` is the OKF-facing description.
 `log.md` is not adopted: git is the log.
 
@@ -136,6 +144,12 @@ is raw capture, not a concept, and is skipped; non-concept repository docs
 without `type` (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SKILL.md`, §3.2)
 ship untouched without false conformance errors, and dot-prefixed entries are
 ignored (§3.2).
+
+OKF paths are case-sensitive (§6), and only a name ending in `.md` is a
+concept (§3.2). ai-memory accepts a page path such as `notes/UPPER.MD`, so
+the export refuses a page whose extension is `.MD`, `.Md` or `.mD` and names
+it, rather than returning a bundle without it. Rename the page to end in
+`.md` and export again.
 
 Export excludes the project's root `_pending/` proposal staging directory.
 An identically named directory below a concept family, such as
@@ -224,8 +238,10 @@ automatic mutation to a background loop:
 - A page's file must be observed missing on **two consecutive** reconcile
   passes (not one) before anything happens, and the check is re-verified
   against the live filesystem immediately before acting.
-- Only pages the walk could ever have returned are eligible. `bootstrap.md`,
-  `_meta.md`, and `_pending/` sidecars are never candidates, and a project
+- Only pages the walk could ever have returned are eligible. Files without
+  a lowercase `.md` extension and temporary files named `.ai-memory-tmp.*`
+  do not count toward the missing-page threshold. The walk also excludes
+  `bootstrap.md`, `_meta.md`, and `_pending/` sidecars. A project
   whose walk hit `NotFound` (a vanished subdirectory, a whole project
   directory gone mid-pass) contributes no "missing" evidence for that pass.
   `sessions/*.md` pages are excluded too, for an unrelated reason: a

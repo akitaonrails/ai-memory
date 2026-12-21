@@ -60,6 +60,12 @@
   },
   "memory_briefing": {
     "properties": {
+      "include_lease_state": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
         "type": [
           "null",
@@ -498,7 +504,25 @@
           "string"
         ]
       },
+      "agent": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "box": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "claimable_only": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "environment": {
         "type": [
           "null",
           "string"
@@ -516,6 +540,18 @@
           "string"
         ]
       },
+      "receipt_for": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "session_id": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "workspace": {
         "type": [
           "null",
@@ -528,6 +564,12 @@
   "memory_message_pop": {
     "properties": {
       "agent": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "environment": {
         "type": [
           "null",
           "string"
@@ -565,7 +607,19 @@
       "body": {
         "type": "string"
       },
+      "broadcast": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "evidence": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "expires_at": {
         "type": [
           "null",
           "string"
@@ -589,6 +643,16 @@
           "string"
         ]
       },
+      "intent": {
+        "enum": [
+          "action_requested",
+          "information"
+        ],
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "nature": {
         "enum": [
           "inferred",
@@ -605,6 +669,12 @@
         ]
       },
       "to_agent": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "to_environment": {
         "type": [
           "null",
           "string"
@@ -643,6 +713,12 @@
       "path": {
         "type": "string"
       },
+      "pinned": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
         "type": [
           "null",
@@ -663,7 +739,6 @@
       }
     },
     "required": [
-      "edits",
       "expected_page_id",
       "path"
     ]

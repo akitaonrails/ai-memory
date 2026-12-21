@@ -131,7 +131,9 @@ END {
 	passed = score_after >= 0.70 && score_after >= score_before
 	printf "{\"passed\":%s,\"score_before\":%.4f,\"score_after\":%.4f", \
 		passed ? "true" : "false", score_before, score_after
-	if (!passed) printf ",\"reason\":\"%s\"", reasons == "" ? "score did not improve" : reasons
+	# Parenthesized: the BWK awk on macOS refuses a bare comparison in a
+	# printf argument list.
+	if (!passed) printf ",\"reason\":\"%s\"", (reasons == "" ? "score did not improve" : reasons)
 	printf "}\n"
 }
 '

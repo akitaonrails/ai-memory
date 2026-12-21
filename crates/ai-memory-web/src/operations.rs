@@ -5,7 +5,7 @@ use crate::templates::{
     project_href, session_href, short_id,
 };
 use ai_memory_core::AgentKind;
-use ai_memory_store::{AgentUsage, SessionSummary, TokenUsageReport};
+use ai_memory_store::{AgentUsage, SessionSummary, TokenCallView, TokenUsageReport};
 
 pub(crate) struct AgentCard {
     pub kind: String,
@@ -191,9 +191,9 @@ impl UsageQuery {
         if from_us
             .zip(until_us)
             .is_some_and(|(from, until)| from >= until)
-            || self.calls_model.len() > 128
+            || self.calls_model.chars().count() > 128
             || self.calls_turn.len() > 128
-            || self.calls_tool.len() > 128
+            || self.calls_tool.chars().count() > 128
         {
             return Err(axum::http::StatusCode::BAD_REQUEST);
         }
@@ -226,20 +226,98 @@ impl UsageQuery {
         Ok((open_only, sort_events))
     }
 
+    /// The response pager and session scrubber share this allowlist. The
+    /// project-only session filters (state and sort) belong to neither.
+    pub(crate) fn page_fields(&self, offset: usize) -> Vec<(&'static str, String)> {
+        vec![
+            ("calls_q", self.calls_q.trim().into()),
+            ("calls_sort", self.calls_sort.clone()),
+            ("calls_signal", self.calls_signal.clone()),
+            ("calls_model", self.calls_model.clone()),
+            ("calls_agent", self.calls_agent.clone()),
+            ("calls_session", self.calls_session.clone()),
+            ("calls_from", self.calls_from.clone()),
+            ("calls_until", self.calls_until.clone()),
+            ("calls_turn", self.calls_turn.clone()),
+            ("calls_tool", self.calls_tool.clone()),
+            ("calls_offset", offset.to_string()),
+        ]
+    }
+
     fn page_href(&self, base: &str, offset: usize) -> String {
-        format!(
-            "{base}&calls_q={}&calls_sort={}&calls_signal={}&calls_model={}&calls_agent={}&calls_session={}&calls_from={}&calls_until={}&calls_turn={}&calls_tool={}&calls_offset={offset}#token-usage",
-            crate::templates::encode_segment(self.calls_q.trim()),
-            crate::templates::encode_segment(&self.calls_sort),
-            crate::templates::encode_segment(&self.calls_signal),
-            crate::templates::encode_segment(&self.calls_model),
-            crate::templates::encode_segment(&self.calls_agent),
-            crate::templates::encode_segment(&self.calls_session),
-            crate::templates::encode_segment(&self.calls_from),
-            crate::templates::encode_segment(&self.calls_until),
-            crate::templates::encode_segment(&self.calls_turn),
-            crate::templates::encode_segment(&self.calls_tool)
-        )
+        let suffix = response_suffix(&self.page_fields(offset));
+        format!("{base}{suffix}#token-usage")
+    }
+}
+
+pub(crate) fn response_suffix(fields: &[(&str, String)]) -> String {
+    use std::fmt::Write as _;
+    let mut suffix = String::new();
+    for (key, value) in fields {
+        let _ = write!(suffix, "&{key}={}", crate::templates::encode_segment(value));
+    }
+    suffix
+}
+
+/// Why a measured response stands out, as the usage panel's Signal column and
+/// the `/api/v1` usage routes both report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageSignal {
+    /// More than three times the mean response, once five or more are measured.
+    AboveAverage,
+    /// 100,000 or more context tokens (input plus cache).
+    LargeContext,
+    /// 20,000 or more output tokens.
+    LongOutput,
+}
+
+impl UsageSignal {
+    /// Stable wire name.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::AboveAverage => "above_3x_average",
+            Self::LargeContext => "large_context",
+            Self::LongOutput => "long_output",
+        }
+    }
+
+    /// The dashboard's label.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AboveAverage => "Above 3× average",
+            Self::LargeContext => "Large context",
+            Self::LongOutput => "Long output",
+        }
+    }
+}
+
+/// Mean tokens per measured response across the whole report, cache included.
+pub(crate) fn usage_mean(report: &TokenUsageReport) -> u64 {
+    (report.input + report.cache_read + report.cache_write + report.output)
+        .checked_div(report.call_count)
+        .unwrap_or(0)
+}
+
+/// Every token one response used, cache included.
+pub(crate) fn usage_call_total(call: &TokenCallView) -> u64 {
+    call.input + call.cache_read + call.cache_write + call.output
+}
+
+/// The strongest signal for one response, if any.
+pub(crate) fn usage_signal(
+    call_count: u64,
+    mean: u64,
+    call: &TokenCallView,
+) -> Option<UsageSignal> {
+    let context = call.input + call.cache_read + call.cache_write;
+    if call_count >= 5 && usage_call_total(call) > mean.saturating_mul(3) {
+        Some(UsageSignal::AboveAverage)
+    } else if context >= 100_000 {
+        Some(UsageSignal::LargeContext)
+    } else if call.output >= 20_000 {
+        Some(UsageSignal::LongOutput)
+    } else {
+        None
     }
 }
 
@@ -252,9 +330,7 @@ pub(crate) fn usage_panel(
     base: &str,
 ) -> TokenUsagePanel {
     let input_total = report.input + report.cache_read + report.cache_write;
-    let mean = (input_total + report.output)
-        .checked_div(report.call_count)
-        .unwrap_or(0);
+    let mean = usage_mean(&report);
     let shown = report.calls.len() as u64;
     TokenUsagePanel {
         model: query.calls_model.clone(),
@@ -315,17 +391,9 @@ pub(crate) fn usage_panel(
             .calls
             .into_iter()
             .map(|c| {
-                let context = c.input + c.cache_read + c.cache_write;
-                let total = context + c.output;
-                let signal = if report.call_count >= 5 && total > mean.saturating_mul(3) {
-                    "Above 3× average"
-                } else if context >= 100_000 {
-                    "Large context"
-                } else if c.output >= 20_000 {
-                    "Long output"
-                } else {
-                    "—"
-                };
+                let total = usage_call_total(&c);
+                let signal =
+                    usage_signal(report.call_count, mean, &c).map_or("—", UsageSignal::label);
                 let mut drilldown = query.clone();
                 drilldown.calls_session = c.session_id.clone();
                 drilldown.calls_turn = c.turn_id.clone().unwrap_or_default();

@@ -60,6 +60,7 @@ pub(crate) async fn handler(
         Ok(authorized) => authorized,
         Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
     };
+    let project = super::stored_project_name(&state, &workspace, project, authorized).await;
     let owner = super::api::session_owner_filter_for(actor, auth);
     render(
         &i18n, &state, workspace, project, caller, authorized, owner, query,
@@ -276,14 +277,17 @@ async fn render(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         None => ai_memory_store::TokenUsageReport::default(),
     };
-    let token_usage = crate::operations::usage_panel(
-        i18n,
-        report,
-        &workspace,
-        &project,
-        &query,
-        &format!("{}?tab=tokens", project_href(&workspace, &project)),
-    );
+    // Paging responses also refreshes the Sessions table from this URL.
+    let mut usage_base = format!("{}?tab=tokens", project_href(&workspace, &project));
+    let (open_only, sort_events) = session_view;
+    if open_only {
+        usage_base.push_str("&state=open");
+    }
+    if sort_events {
+        usage_base.push_str("&sort=events");
+    }
+    let token_usage =
+        crate::operations::usage_panel(i18n, report, &workspace, &project, &query, &usage_base);
     let agents = match &scope {
         Some(scope) => state
             .reader
@@ -391,15 +395,19 @@ async fn mailbox(
                     format!("{workspace}/{project}"),
                     Some(project_href(&workspace, &project)),
                 ),
-                None => ("a project you cannot read".to_owned(), None),
+                None => (i18n.text("web-unreadable-sender"), None),
             };
             MailboxRow {
                 subject: entry
                     .message
                     .subject
                     .filter(|subject| !subject.trim().is_empty())
-                    .unwrap_or_else(|| "(no subject)".to_owned()),
+                    .unwrap_or_else(|| i18n.text("web-untitled-message")),
                 nature: entry.message.nature.as_str(),
+                intent: entry
+                    .message
+                    .intent
+                    .map(ai_memory_core::MessageIntent::as_str),
                 sender,
                 sender_href,
                 snippet: snippet(&entry.message.body),
@@ -461,10 +469,10 @@ async fn sessions(
 
 /// The project whose pages this page lists, or `None` when there is none.
 ///
-/// Matches the exact name, as `list_unexpired_pages` does, so an alias that
-/// resolves to another project cannot put that project's mail beside these
-/// pages. A URL that names no project renders an empty mailbox, as it renders
-/// no pages.
+/// Matches the exact stored name the page list reads by
+/// ([`super::stored_project_name`]), so the mail shown is always the listed
+/// pages' project's. A URL that names no project renders an empty mailbox, as
+/// it renders no pages.
 async fn mailbox_scope(
     state: &WebState,
     workspace: &str,

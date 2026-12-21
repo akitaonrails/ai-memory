@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ai_memory_core::lower_hex;
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +79,7 @@ const SPOOL_CAPACITY_LOCK_FILE: &str = ".capacity.lock";
 /// well inside the hook's ~200 ms budget; past it the event is spooled anyway
 /// (the cap is a soft bound), never discarded.
 const SPOOL_CAPACITY_LOCK_WAIT: Duration = Duration::from_millis(50);
-const MAX_SPOOL_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_SPOOL_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 /// A live enqueuer may still own its `*.json.tmp`; only recover one after a
 /// much longer interval than the hook's normal write and fsync latency.
 const STRANDED_TEMP_GRACE_MS: u64 = 5 * 60 * 1000;
@@ -559,6 +560,28 @@ impl SpoolEntry {
         self.profile = profile.map(str::to_owned);
         self
     }
+}
+
+/// Deliver one event straight to its endpoint, for a hook whose spool cannot
+/// be written: a harness sandbox that confines a hook's writes to the
+/// workspace denies the data directory, and the event would otherwise be lost
+/// on the spot (#2952). One bounded attempt with the entry's own credential;
+/// nothing is retried, because the spool is where a retry would wait. Returns
+/// whether the server acknowledged the event.
+pub async fn deliver_unspooled(entry: &SpoolEntry, data_dir: &Path, timeout: Duration) -> bool {
+    let connect_timeout = timeout.min(CONNECT_TIMEOUT);
+    let client = build_client_with_connect_timeout(connect_timeout);
+    let bearer = entry_bearer(entry, &client, data_dir, &mut None).await;
+    post_hook_with_connect_timeout(
+        &client,
+        &entry.url,
+        &entry.body,
+        bearer.as_deref(),
+        timeout,
+        connect_timeout,
+    )
+    .await
+        == PostOutcome::Delivered
 }
 
 /// Outcome of a drain pass.
@@ -1058,7 +1081,7 @@ fn recovery_interval_key(journal_id: &str) -> std::io::Result<String> {
         ));
     }
     use sha2::{Digest as _, Sha256};
-    Ok(format!("{:x}", Sha256::digest(journal_id.as_bytes())))
+    Ok(lower_hex(Sha256::digest(journal_id.as_bytes())))
 }
 
 fn recovery_coordinate_key(
@@ -1083,7 +1106,7 @@ fn recovery_coordinate_key(
         hasher.update(value.len().to_be_bytes());
         hasher.update(value.as_bytes());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(hasher.finalize()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2689,6 +2712,36 @@ fn list_entries(spool: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2996: one hook call spools a turn's transcript prompts and then its
+    /// `Stop`, and the drain sends files in name order. Entries that share a
+    /// millisecond must still sort in enqueue order (the per-process sequence
+    /// breaks the tie), so the order never depends on the clock ticking.
+    #[test]
+    fn entries_spooled_in_one_millisecond_drain_in_enqueue_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = tmp.path().join("spool");
+        let created_ms = 1_700_000_000_000;
+        // The test build caps the spool at `MAX_SPOOL_FILES` (3) entries.
+        let bodies = ["prompt-1", "prompt-2", "stop"];
+        for body in bodies {
+            let mut entry = entry_for("http://127.0.0.1:1/hook".into(), body.into(), None, false);
+            entry.created_ms = created_ms;
+            enqueue(&spool, &entry).unwrap();
+        }
+        let (mut files, unreadable) = list_entries(&spool).unwrap();
+        assert_eq!(unreadable, 0);
+        files.sort();
+        let drained: Vec<String> = files
+            .iter()
+            .map(|path| {
+                serde_json::from_slice::<SpoolEntry>(&std::fs::read(path).unwrap())
+                    .unwrap()
+                    .body
+            })
+            .collect();
+        assert_eq!(drained, bodies);
+    }
 
     #[test]
     fn stranded_complete_temp_entry_is_adopted_only_after_the_grace_period() {

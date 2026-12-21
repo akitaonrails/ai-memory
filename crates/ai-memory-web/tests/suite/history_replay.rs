@@ -267,6 +267,42 @@ async fn history_compare_form_keeps_selected_versions_from_other_pages() {
     assert!(html.contains("+third revision"));
 }
 
+/// Following a row's comparison keeps that row on screen even when it is on
+/// an older page of the version listing.
+#[tokio::test]
+async fn history_compare_link_keeps_the_current_listing_page() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let path = "notes/plan.md";
+    f.write(scope, path, "first revision\n", None).await;
+    let middle = f.write(scope, path, "second revision\n", None).await;
+    f.write(scope, path, "third revision\n", None).await;
+
+    let app = f.web();
+    let (status, listing) = get(&app, &format!("/w/default/app/h/{path}?offset=1&limit=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = listing
+        .split_once(&format!("data-version=\"{middle}\""))
+        .unwrap()
+        .1;
+    let (href, _) = row
+        .split_once("href=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap();
+    let (status, compared) = get(
+        &app,
+        &format!("/{}", href.replace("&amp;", "&").replace("&#38;", "&")),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(compared.contains("-first revision") && compared.contains("+second revision"));
+    assert_eq!(compared.matches("data-version=").count(), 1);
+    assert!(compared.contains(&format!("data-version=\"{middle}\"")));
+}
+
 /// K supersessions leave K+1 versions, listed newest first in both views, and
 /// the default diff is the latest against the version it replaced.
 #[tokio::test]
@@ -842,6 +878,116 @@ async fn session_timeline_pages_a_500_observation_session() {
         p95 < std::time::Duration::from_secs(2),
         "session page render p95 {p95:?}: {timings:?}"
     );
+}
+
+/// The observation scrubber must leave the independently paged response
+/// list alone, including on the plain GET form without JavaScript.
+#[tokio::test]
+async fn session_scrubber_keeps_response_filters_and_page() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let session = f.session(scope, None, &[("step", "body"); 5]).await;
+    let web = f.web();
+    let base = format!("/w/default/app/s/{session}?offset=2&limit=1");
+    let filters =
+        "&calls_q=a%26b%2B%23%22&calls_sort=recent&calls_tool=read%3Dfile&calls_offset=50";
+    let (status, html) = get(&web, &format!("{base}{filters}&calls_other=ignored")).await;
+    assert_eq!(status, StatusCode::OK);
+    let scrubber = html
+        .split_once("id=\"scrubber\"")
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
+    let suffix = filters.replace('&', "&amp;");
+    for offset in [0, 1, 3, 4] {
+        assert!(
+            scrubber.contains(&format!("?offset={offset}&amp;limit=1{suffix}\"")),
+            "{scrubber}"
+        );
+    }
+    assert!(html.contains(&format!("?at=3&amp;limit=1{suffix}#obs-3\"")));
+    assert!(scrubber.contains("name=\"calls_q\" value=\"a&amp;b+#&quot;\""));
+    assert!(scrubber.contains("name=\"calls_sort\" value=\"recent\""));
+    assert!(scrubber.contains("name=\"calls_tool\" value=\"read=file\""));
+    assert!(scrubber.contains("name=\"calls_offset\" value=\"50\""));
+    assert!(!scrubber.contains("calls_other"));
+
+    let (status, plain) = get(&web, &base).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(plain.contains("?offset=3&amp;limit=1\""));
+    assert!(plain.contains("?at=3&amp;limit=1#obs-3\""));
+}
+
+/// The timeline caps each body at 4000 characters by default, like the API.
+/// A page that cut a body short links to itself at the API's maximum cap, and
+/// the chosen cap survives paging, the jump form and the per-observation links
+/// (#3056).
+#[tokio::test]
+async fn session_timeline_body_cap_is_adjustable_and_carried() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let long = format!("{}TAIL-MARKER", "word ".repeat(1_200));
+    assert_eq!(long.chars().count(), 6_011);
+    let session = f
+        .session(scope, None, &[("long", long.as_str()), ("short", "brief")])
+        .await;
+    let web = f.web();
+    let base = format!("/w/default/app/s/{session}");
+
+    // Default cap: the body is cut and the page offers the full view.
+    let (status, html) = get(&web, &format!("{base}?limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains("[body truncated; 2011 chars omitted]"),
+        "{html}"
+    );
+    assert!(!html.contains("TAIL-MARKER"));
+    assert!(
+        html.contains("id=\"full-bodies\" href=\"w/default/app/s/"),
+        "{html}"
+    );
+    assert!(html.contains("?offset=0&amp;limit=1&amp;body_max_chars=16384\""));
+    assert!(html.contains("Show full observation bodies"));
+    // Default URLs stay short.
+    assert!(html.contains("?offset=1&amp;limit=1\""), "next link");
+    assert!(!html.contains("name=\"body_max_chars\""));
+
+    // The maximum cap shows the whole body and drops the offer.
+    let (status, html) = get(&web, &format!("{base}?limit=1&body_max_chars=16384")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("TAIL-MARKER") && !html.contains("body truncated"));
+    assert!(!html.contains("id=\"full-bodies\""), "{html}");
+    let scrubber = html
+        .split_once("id=\"scrubber\"")
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
+    assert!(
+        scrubber.contains("?offset=1&amp;limit=1&amp;body_max_chars=16384\""),
+        "{scrubber}"
+    );
+    assert!(scrubber.contains("name=\"body_max_chars\" value=\"16384\""));
+    assert!(html.contains("?at=1&amp;limit=1&amp;body_max_chars=16384#obs-1\""));
+
+    // Out-of-range caps clamp to the API's bounds; a blank one is the default.
+    let (_, html) = get(&web, &format!("{base}?limit=1&body_max_chars=5")).await;
+    assert!(
+        html.contains("[body truncated; 5811 chars omitted]"),
+        "{html}"
+    );
+    let (_, html) = get(&web, &format!("{base}?limit=1&body_max_chars=999999")).await;
+    assert!(html.contains("TAIL-MARKER"));
+    let (status, html) = get(&web, &format!("{base}?limit=1&body_max_chars=")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("[body truncated; 2011 chars omitted]"));
+
+    // A page with nothing cut short offers no full view.
+    let (_, html) = get(&web, &format!("{base}?offset=1&limit=1")).await;
+    assert!(html.contains("brief") && !html.contains("id=\"full-bodies\""));
 }
 
 /// "Guilty until proven": a raw session id from another project or another

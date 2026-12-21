@@ -96,7 +96,7 @@ pub fn leading_prose(body: &str) -> Option<String> {
             }
             let line = raw_line.trim();
             if line.is_empty()
-                || line.starts_with('#')
+                || is_atx_heading(raw_line)
                 || line == "---"
                 || is_metadata_field(line_head(line))
             {
@@ -122,6 +122,20 @@ pub fn leading_prose(body: &str) -> Option<String> {
         }
     }
     (!prose.is_empty()).then_some(prose)
+}
+
+// Keep issue references and hashtags in prose by requiring a CommonMark heading marker.
+fn is_atx_heading(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let hashes = trimmed.bytes().take_while(|&byte| byte == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .as_bytes()
+            .get(hashes)
+            .is_none_or(|&byte| matches!(byte, b' ' | b'\t'))
 }
 
 /// The open code fence's glyph and run length after `line`, and whether
@@ -241,6 +255,17 @@ mod tests {
         let e = excerpt(json!({}), "# Title\n\nUse nextest.");
         assert_eq!(e.l0.as_deref(), Some("Use nextest."));
         assert_eq!(e.l1.as_deref(), Some("Use nextest."));
+    }
+
+    #[test]
+    fn hash_prefixed_prose_survives_heading_filtering() {
+        let e = excerpt(
+            json!({}),
+            "## Context\n   ###\tDetails\n###\n\n#123 fixes a stale status.\n#regression caught it.",
+        );
+        let expected = Some("#123 fixes a stale status. #regression caught it.");
+        assert_eq!(e.l0.as_deref(), expected);
+        assert_eq!(e.l1.as_deref(), expected);
     }
 
     #[test]

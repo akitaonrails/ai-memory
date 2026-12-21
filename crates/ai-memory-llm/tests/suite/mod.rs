@@ -3,6 +3,7 @@
 //! no extra binary; a new file must be declared below.
 
 mod anthropic_provider;
+mod bedrock_provider;
 mod copilot_embedder;
 mod copilot_provider;
 mod cursor_provider;
@@ -10,6 +11,7 @@ mod decisions_reranker;
 mod embedder_retry_after;
 mod extra_headers_on_the_wire;
 mod fallback_provider;
+mod gemini_decisions_reranker;
 mod gemini_provider;
 mod openai_compat_api_key_file;
 mod openai_compat_embedder;

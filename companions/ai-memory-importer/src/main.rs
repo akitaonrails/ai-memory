@@ -125,6 +125,10 @@ fn resolve_auth_token(
 const EXTERNAL_IMPORT_AGENT: &str = "external-import";
 const EXTERNAL_IMPORT_EXTENSION: &str = "ai-memory-importer";
 const MAX_CONVERSATION_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Upper bound on one OMC wiki `.md` page read. The sibling read paths all
+/// cap first (conversation file, document source, vault file, export); the
+/// OMC walk was the one read that buffered the whole file.
+const MAX_OMC_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONVERSATION_MESSAGES: usize = 1_000;
 const MAX_HOOK_BATCH_ITEMS: usize = 256;
 const MAX_RFC3339_TIMESTAMP_BYTES: usize = 64;
@@ -1442,6 +1446,27 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Read one OMC wiki page with a byte cap applied to the read itself (a
+/// `metadata` length races a file that grows between stat and read, the same
+/// reason the API key file reader bounds the read).
+fn read_capped_page(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .with_context(|| format!("read {}", path.display()))?
+        .take(MAX_OMC_PAGE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    if buf.len() as u64 > MAX_OMC_PAGE_BYTES {
+        bail!(
+            "page {} exceeds {MAX_OMC_PAGE_BYTES} bytes; maximum is {MAX_OMC_PAGE_BYTES}",
+            path.display()
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("page {} is not UTF-8", path.display()))
+}
+
 fn plan_omc_wiki(
     dir: &Path,
     workspace: &str,
@@ -1484,8 +1509,7 @@ fn plan_omc_wiki(
             continue;
         }
         reject_manifest_input(manifest.as_deref(), path)?;
-        let content =
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let content = read_capped_page(path)?;
         let source_sha256 = sha256_hex(content.as_bytes());
         let parsed = parse_markdown(&content)?;
         let stem = path
@@ -1712,8 +1736,27 @@ fn validate_destination_path(path: &str) -> Result<()> {
     if !path.ends_with(".md") {
         bail!("destination path must end in .md");
     }
+    if let Some(component) = path.split('/').find(|component| {
+        let stem = component.split('.').next().unwrap_or(component);
+        DOS_DEVICE_NAMES.contains(&stem.trim_end_matches(' ').to_ascii_lowercase().as_str())
+    }) {
+        bail!(
+            "destination path {path} uses the reserved device name {component:?}, which the \
+             server refuses; rename the source file"
+        );
+    }
     Ok(())
 }
+
+/// Names Windows resolves to a device whatever the extension, mirrored from
+/// `is_dos_device_name` in `ai-memory-core/src/ids.rs` (a test keeps the two
+/// lists equal). The server refuses a page path with one in any component, so
+/// planning refuses it too instead of failing partway through a live import.
+const DOS_DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "com¹", "com²", "com³", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8",
+    "lpt9", "conin$", "conout$", "lpt¹", "lpt²", "lpt³",
+];
 
 fn slugify(s: &str) -> String {
     let mut out = String::new();
@@ -1747,6 +1790,26 @@ struct ImportClient {
     token: Option<String>,
     mcp_session: Mutex<Option<Option<String>>>,
     mcp_request_id: AtomicU64,
+}
+
+/// A `404` from `/api/v1` means "absent" only when the API answered it with
+/// its JSON `{"error": …}` body. A server started without `--enable-api` (or
+/// `--enable-web`) answers every `/api/v1` path with a bare `404`; reading
+/// that as "no page here" let an OMC import overwrite existing pages without
+/// `--overwrite`.
+async fn api_reports_absent(resp: reqwest::Response) -> Result<()> {
+    let body: serde_json::Value =
+        mcp::read_capped_json(resp, "/api/v1 not-found", mcp::MAX_RESPONSE_BYTES)
+            .await
+            .unwrap_or(serde_json::Value::Null);
+    if body.get("error").is_some_and(serde_json::Value::is_string) {
+        Ok(())
+    } else {
+        bail!(
+            "the server answered /api/v1 with a bare HTTP 404, so the importer cannot check \
+             existing pages; start `ai-memory serve` with --enable-api (or --enable-web)"
+        )
+    }
 }
 
 impl ImportClient {
@@ -1875,8 +1938,15 @@ impl ImportClient {
             .await?;
         if resp.status().is_success() {
             Ok(true)
-        } else if resp.status() == StatusCode::NOT_FOUND && create {
-            Ok(false)
+        } else if resp.status() == StatusCode::NOT_FOUND {
+            api_reports_absent(resp).await?;
+            if create {
+                Ok(false)
+            } else {
+                bail!(
+                    "destination workspace/project must already exist (or pass --create-destination): HTTP 404"
+                )
+            }
         } else {
             bail!(
                 "destination workspace/project must already exist (or pass --create-destination): HTTP {}",
@@ -1898,7 +1968,8 @@ impl ImportClient {
         if !resp.status().is_success() {
             bail!("list destination pages failed: HTTP {}", resp.status());
         }
-        let pages: PageListBody = resp.json().await?;
+        let pages: PageListBody =
+            mcp::read_capped_json(resp, "page listing", mcp::MAX_LISTING_RESPONSE_BYTES).await?;
         Ok(pages
             .into_pages()
             .into_iter()
@@ -1919,7 +1990,10 @@ impl ImportClient {
             .await?;
         match resp.status() {
             StatusCode::OK => Ok(true),
-            StatusCode::NOT_FOUND => Ok(false),
+            StatusCode::NOT_FOUND => {
+                api_reports_absent(resp).await?;
+                Ok(false)
+            }
             s => bail!("page pre-write check failed: HTTP {s}"),
         }
     }
@@ -1933,7 +2007,7 @@ impl ImportClient {
         if !resp.status().is_success() {
             bail!("write-page failed: HTTP {}", resp.status());
         }
-        Ok(resp.json().await?)
+        mcp::read_capped_json(resp, "write-page", mcp::MAX_RESPONSE_BYTES).await
     }
 
     async fn post_hook_batch(&self, events: &[PlannedHookEvent]) -> Result<HookBatchDelivery> {
@@ -1955,8 +2029,7 @@ impl ImportClient {
             )
             .await?;
         let status = resp.status();
-        let ack = resp
-            .json()
+        let ack = mcp::read_capped_json(resp, "hook batch", mcp::MAX_RESPONSE_BYTES)
             .await
             .with_context(|| format!("hook batch returned HTTP {status} with an invalid ack"))?;
         Ok(HookBatchDelivery { status, ack })
@@ -1986,6 +2059,69 @@ mod tests {
         assert_eq!(enc("My App"), "My%20App");
         assert_eq!(enc("a+b"), "a%2Bb");
         assert_eq!(enc_path("omc/my notes.md"), "omc/my%20notes.md");
+    }
+
+    #[tokio::test]
+    async fn rest_import_client_refuses_oversized_response_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for len in [
+                mcp::MAX_LISTING_RESPONSE_BYTES + 1,
+                mcp::MAX_RESPONSE_BYTES + 1,
+                mcp::MAX_RESPONSE_BYTES + 1,
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut scratch = [0_u8; 4096];
+                let _ = stream.read(&mut scratch).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let (client, _) = ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+
+        let err = client.existing_paths("w", "p").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("page listing response exceeds"),
+            "{err:#}"
+        );
+
+        let err = client
+            .write_page(&WritePageRequest {
+                workspace: "w".into(),
+                project: "p".into(),
+                path: "notes/a.md".into(),
+                body: "ok".into(),
+                title: None,
+                kind: None,
+                tier: "semantic".into(),
+                tags: Vec::new(),
+                pinned: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("write-page response exceeds"),
+            "{err:#}"
+        );
+
+        let err = client
+            .post_hook_batch(&[])
+            .await
+            .err()
+            .expect("oversized hook batch ack must fail");
+        assert!(
+            format!("{err:#}").contains("hook batch response exceeds"),
+            "{err:#}"
+        );
+
+        server.await.unwrap();
     }
     use crate::test_http::{read_http_request, respond_json};
     use std::net::TcpListener;
@@ -2236,6 +2372,22 @@ mod tests {
     }
 
     #[test]
+    fn omc_wiki_page_over_the_cap_is_refused_by_size() {
+        let td = tempdir().unwrap();
+        // One byte over the page cap: the read must refuse by size rather
+        // than buffering the whole file into memory.
+        let oversized = "x".repeat((MAX_OMC_PAGE_BYTES + 1) as usize);
+        write(td.path(), "huge.md", &oversized);
+        let error = plan_omc_wiki(td.path(), "w", "p", false, false, None)
+            .expect_err("an oversized OMC page must be refused");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("exceeds") && shown.contains("huge.md"),
+            "expected a size refusal naming the file, got: {shown}"
+        );
+    }
+
+    #[test]
     fn skips_index_and_session_logs_by_default() {
         let td = tempdir().unwrap();
         write(td.path(), "index.md", "# Index");
@@ -2251,6 +2403,58 @@ mod tests {
         assert!(validate_source_rel("../x.md").is_err());
         assert!(validate_destination_path("omc/../x.md").is_err());
         assert!(validate_destination_path("/omc/x.md").is_err());
+    }
+
+    #[test]
+    fn windows_device_names_are_refused_while_planning() {
+        for path in [
+            "omc/aux.md",
+            "omc/CON.md",
+            "omc/nul.backup.md",
+            "omc/com1.md",
+            "omc/lpt9.md",
+            "omc/conout$.md",
+            "aux/note.md",
+        ] {
+            let err = validate_destination_path(path).unwrap_err().to_string();
+            assert!(err.contains("reserved device name"), "{path}: {err}");
+        }
+        for path in [
+            "omc/auxiliary.md",
+            "omc/console.md",
+            "omc/com10.md",
+            "omc/nullable.md",
+        ] {
+            validate_destination_path(path).unwrap();
+        }
+        let td = tempdir().unwrap();
+        write(td.path(), "alpha.md", "# Alpha");
+        write(td.path(), "aux.md", "# Aux");
+        let err = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap_err();
+        assert!(err.to_string().contains("reserved device name"), "{err:#}");
+    }
+
+    /// The importer cannot depend on `ai-memory-core`, so it keeps a copy of
+    /// the server's device-name list. A name added on one side only would let
+    /// planning accept a path the server refuses, or refuse one it accepts.
+    #[test]
+    fn device_names_match_the_server_list() {
+        let core = include_str!("../../../crates/ai-memory-core/src/ids.rs");
+        let start = core
+            .find("const DOS_DEVICE_NAMES: &[&str] = &[")
+            .expect("core device-name list");
+        let list = &core[start..];
+        let list = &list[list.find('[').unwrap() + 1..];
+        let list = &list[list.find('[').unwrap() + 1..list.find("];").unwrap()];
+        let mut server: Vec<&str> = list
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .filter(|name| !name.is_empty())
+            .collect();
+        let mut ours = DOS_DEVICE_NAMES.to_vec();
+        server.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(ours, server);
     }
 
     #[test]
@@ -2273,6 +2477,47 @@ mod tests {
         let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].request.workspace, "w");
+    }
+
+    /// A server without `/api/v1` mounted answers every path with a bare 404.
+    /// That must stop the OMC route instead of reading as "absent", which let
+    /// an import overwrite existing pages without `--overwrite`. The API's own
+    /// JSON 404 still means "absent", with and without `--create-destination`.
+    #[tokio::test]
+    async fn a_bare_404_from_api_v1_is_not_read_as_an_absent_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (status, body) in [
+                ("404 Not Found", ""),
+                ("404 Not Found", ""),
+                ("404 Not Found", "<h1>Not Found</h1>"),
+                ("404 Not Found", r#"{"error":"project 'p' not found"}"#),
+                ("404 Not Found", r#"{"error":"project 'p' not found"}"#),
+                ("404 Not Found", r#"{"error":"page not found"}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_http_request(&mut socket);
+                respond_json(&mut socket, status, body);
+            }
+        });
+        let client = ImportClient::new(&base).unwrap();
+        let mounted = |err: anyhow::Error| {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("--enable-api"), "{msg}");
+        };
+
+        mounted(client.preflight_project("w", "p", true).await.unwrap_err());
+        mounted(client.preflight_project("w", "p", false).await.unwrap_err());
+        mounted(client.page_exists("w", "p", "omc/n.md").await.unwrap_err());
+
+        assert!(!client.preflight_project("w", "p", true).await.unwrap());
+        let missing = client.preflight_project("w", "p", false).await.unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("must already exist"),
+            "{missing:#}"
+        );
+        assert!(!client.page_exists("w", "p", "omc/n.md").await.unwrap());
     }
 
     /// The importer never follows a redirect (#1932). A server answering a

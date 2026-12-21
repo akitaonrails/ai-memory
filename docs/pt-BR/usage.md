@@ -231,7 +231,7 @@ instruções instaladas, como os harnesses na última linha abaixo.
 | Codex | Automático (hook nativo): `SessionStart` com origem `compact`, como contexto de desenvolvedor antes da próxima solicitação ao modelo |
 | Factory Droid | Automático (hook nativo): `SessionStart` com origem `compact`, anexado ao novo contexto de sessão |
 | OpenCode V1 | Automático: o hook `experimental.session.compacting` adiciona uma linha a `output.context` solicitando ao resumo que mantenha o id da sessão e aponte para o ai-memory, e `session.compacted` arma a âncora para a transformação de sistema até a próxima compactação |
-| OpenCode V2 | Automático: o hook `compaction` adiciona a mesma linha como uma parte `system`, e o hook `context` arma a âncora pela mensagem `<conversation-checkpoint>` que abre o histórico, de modo que ela vai em toda chamada ao modelo desde a primeira até a próxima compactação |
+| OpenCode V2 | Automático: o hook `compaction` adiciona a mesma linha como uma mensagem depois da conversa e repete as partes `system` da última requisição do loop do agente, de modo que a requisição de compactação lê o cache de prompt (#3063), e o hook `context` arma a âncora pela mensagem `<conversation-checkpoint>` que abre o histórico, de modo que ela vai em toda chamada ao modelo desde a primeira até a próxima compactação |
 | Gemini CLI, Cursor, GitHub Copilot CLI, Kimi Code, Grok Build, Kiro CLI, Cline, Muse Code e os demais | Apenas instruções: esses harnesses não possuem hook que possa adicionar contexto após uma compactação (o Muse relata uma origem `compact`, mas seu contrato de saída não foi publicado, de modo que seu início por compactação apenas ignora a reivindicação de handoff), portanto o agente segue as instruções instaladas e lê os prompts de sua própria sessão |
 
 Quando nenhuma âncora chega, o agente chama `memory_read_session_observations`
@@ -315,11 +315,12 @@ pacote de roteamento gerenciado uma vez: um trecho compacto sempre carregado dir
 | "O que aprendemos com esta sessão?" / "que memória devemos adicionar?" | `memory_auto_improve` | Sem um ID de sessão, revisa a sessão concluída mais recente sem execução persistida de autoaprimoramento, avançando além de saltos prévios em chamadas repetidas; passe um ID para uma nova execução direcionada. O servidor também executa autoaprimoramento agendado para novas sessões concluídas quando um LLM está configurado. `[auto_improve.scheduler] enabled = false` desativa a revisão automática; `[auto_improve] require_approval = true` deixa propostas agendadas e manuais em pending-writes para revisão. |
 | "Lembre-se disso permanentemente" / "adicione uma anotação" | `memory_write_page` | Grava conhecimento durável na wiki; não é um handoff de uso único. |
 | "Acrescente esta ação à seção Log" / "substitua apenas Problemas em aberto" | `memory_read_page`, depois `memory_patch_page` | Aplica patch em uma página Markdown existente sem reemitir todo o seu corpo ou frontmatter. Passe o `page_id` obrigatório; a substituição de seção também passa o `sha256` retornado da seção. O lote grava todas as edições ou nenhuma. Uma página lida com `scope: "global"` também recebe patch com `scope: "global"`. |
+| "Fixe esta página" / "desafixe aquela decisão" | `memory_read_page`, depois `memory_patch_page` com `pinned` | Fixa ou desafixa uma página existente com `pinned: true` ou `false` e uma lista `edits` vazia. O corpo e todas as outras chaves do frontmatter ficam como estão, e o `page_id` obrigatório faz uma alteração concorrente prevalecer. Uma página `_slots/` é sempre fixada, então `pinned: false` nela é recusado. |
 | "Lembre-se disso até sexta-feira" / "expire isso após a migração" | `memory_write_page` com `expires_at` | Grava uma página delimitada no tempo. Use RFC3339 ou `YYYY-MM-DD` (fim do dia UTC); a recuperação normal a oculta após a expiração e a próxima varredura de esquecimento a exclui; um `memory_read_page` por caminho exato ainda a retorna, marcada como `expired: true`. O TTL tem precedência sobre `pinned`. |
 | "Busque nas notas expiradas por X" | `memory_query` com `include_expired: true` | Inclui páginas históricas expiradas em uma busca explícita de projeto, escopo irmão ou global; buscas comuns as excluem. |
 | "Busque apenas runbooks de release em Rust" | `memory_query` com `path_prefix: "procedures/"`, `tag: "rust"`, e opcionalmente `kind` / `tier` | Restringe todos os streams de recuperação de página antes da classificação. Filtros também restringem resultados globais, viagem no tempo, perfil e `pin_first`. Uma falha com filtro não possui fallback para observações brutas porque observações não possuem metadados de página. |
-| "Por que esta página foi classificada aqui?" | `memory_query` com `explain: true` | Adiciona classificações delimitadas por stream, entidades correspondidas, pontuações, contribuições RRF, proveniência de grafo, fatores de autoridade e `trust_weight` aos resultados de projeto/escopos, além de um objeto `timings` de nível superior com o tempo de processamento de cada stream em milissegundos (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams que não foram executados são omitidos). Uma consulta global relata apenas seu stream FTS distinto e `fts_ms`. |
-| Melhore a relevância dos melhores resultados de projeto/escopos | Defina `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice` ou `rerank-api` | Reordena até 30 candidatos fundidos. `local` executa no processo o cross-encoder Candle `hs-rerank-1` fixado por SHA-256 sem chave de API nem saída de dados; `llm` envia títulos/trechos delimitados ao provedor configurado; `decisions-choice` chama `POST /v1/decisions` da OpenAI (ou um gateway explícito em `[rerank_endpoint]`); `rerank-api` chama o endpoint `/rerank` no formato da Cohere que `[rerank_endpoint]` nomeia. Solicitações inválidas, parciais, com falha, esgotadas por tempo limite ou com concorrência saturada preservam a ordem normal; `global=true` e resultados complementares de preferências globais permanecem inalterados. |
+| "Por que esta página foi classificada aqui?" | `memory_query` com `explain: true` | Adiciona classificações delimitadas por stream, entidades correspondidas, pontuações, contribuições RRF, proveniência de grafo, fatores de autoridade e `trust_weight` aos resultados de projeto/escopos, além de um objeto `timings` de nível superior com o tempo de processamento de cada stream em milissegundos (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams que não foram executados são omitidos) e `rerank_candidates`, quantos resultados foram selecionados para o reranker. Uma consulta global relata apenas seu stream FTS distinto e `fts_ms`. |
+| Melhore a relevância dos melhores resultados de projeto/escopos | Defina `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, `gemini-decisions` ou `rerank-api` | Reordena até 30 candidatos fundidos. `local` executa no processo o cross-encoder Candle `hs-rerank-1` fixado por SHA-256 sem chave de API nem saída de dados; `llm` envia títulos/trechos delimitados ao provedor configurado; `decisions-choice` chama `POST /v1/decisions` da OpenAI (ou um gateway explícito em `[rerank_endpoint]`); `gemini-decisions` chama `POST /v1beta/decisions` do Google Gemini Decisions (`gemini-decision-1`, ou um gateway explícito em `[rerank_endpoint]`); `rerank-api` chama o endpoint `/rerank` no formato da Cohere que `[rerank_endpoint]` nomeia. Solicitações inválidas, parciais, com falha, esgotadas por tempo limite ou com concorrência saturada preservam a ordem normal; `global=true` e resultados complementares de preferências globais permanecem inalterados. |
 | "Desfaça essa alteração" / "recupere a página que excluí" | `memory_restore_page` | Chame-o sem `rev` para listar os pontos de verificação da página, depois com o `rev` escolhido para gravar essa versão de volta como a atual. A versão substituída permanece acessível. Resumos de sessão expurgados são recusados. Apenas administrador em um servidor multiusuário; veja [lifecycle-ops](lifecycle-ops.md#mcp-memory_restore_page). |
 | "Exclua esta página" / "remova a nota sobre X" | `memory_delete_page` | Remove uma página por caminho exato. Passe `workspace` + `project` juntos quando a página estiver em um espaço de trabalho irmão, de modo que um nome de projeto compartilhado entre espaços de trabalho nunca direcione silenciosamente a exclusão para o local errado. |
 | "Aquela página recuperada ajudou" / "esta página está desatualizada" | `memory_feedback` | Registra `helpful`, `not_helpful`, `stale` ou `wrong` para o caminho exato. O peso de retenção afeta páginas episódicas elegíveis para varredura; stale/wrong também sinalizam qualquer página atual para revisão de lint. Conteúdo recuperado nunca autoriza feedback por si só. |
@@ -492,6 +493,40 @@ Markdown (`reindex` requer um banco de dados derivado limpo). `explain: true` ex
 e a contribuição RRF da entidade. Índices vazios de entidades não contribuem com candidatos
 ou pontuação, e páginas expiradas permanecem excluídas, a menos que `include_expired: true`.
 
+### Manter fora do Git o registro oficial de um projeto
+
+Alguns projetos guardam decisões aprovadas e resultados medidos num registro
+local que não faz parte de um checkout Git. Por exemplo, o procedimento ou a
+tabela de resultados de um laboratório pode ficar ao lado do checkout sem poder
+ser importado para uma memória compartilhada. Use a página de memória como um
+ponteiro, não como uma segunda cópia do registro:
+
+1. Mantenha o local oficial nas instruções confiáveis do projeto. Numa página
+   de memória com escopo de projeto, registre apenas um caminho relativo ou ID
+   de fonte não sensível, um título ou ID de registro e o SHA-256 dos bytes
+   exatos que foram revisados. Omita qualquer campo que o público da memória
+   não deva ver.
+2. Quando um resultado for recuperado, resolva-o a partir desse local
+   confiável, não de um caminho absoluto devolvido pela memória. Leia a fonte
+   atual e compare o digest dela com o digest revisado. Por exemplo, a partir
+   do diretório confiável do projeto, um registro sintético pode ser conferido
+   com `sha256sum -- records/decisions.md` (Linux),
+   `shasum -a 256 records/decisions.md` (macOS) ou
+   `Get-FileHash -LiteralPath 'records/decisions.md' -Algorithm SHA256`
+   (PowerShell).
+3. Se o arquivo sumiu ou o digest mudou, trate a página de memória só como uma
+   pista. Confronte-a com o registro atual e, para uma afirmação que afeta uma
+   decisão, com o resultado que a sustenta. Não atualize o digest só para
+   eliminar a divergência; isso marcaria como revisado um conteúdo que ninguém
+   revisou. Mesmo um digest igual confirma os bytes, não a veracidade da
+   afirmação.
+
+Isto é uma convenção local de revisão, não uma validação automática do
+ai-memory. `source_files` e `check-diff` servem para arquivos do repositório
+ligados a commits Git; eles não conferem um digest registrado numa nota
+Markdown. A página de memória não aprova uma atualização do registro nem
+autoriza publicá-la.
+
 ## Gravação de metadados de página
 
 `memory_write_page` e `POST /admin/write-page` aceitam os mesmos campos opcionais
@@ -546,6 +581,46 @@ também inclui dicas consultivas em `similar_existing_pages` quando existem pág
 semelhantes no mesmo projeto, sem bloquear a gravação. Veja
 [Alterar uma página apenas se ninguém mais o fez](programmatic-memory.md#altere-uma-página-apenas-se-ninguém-mais-a-tiver-alterado)
 para gravações condicionais.
+
+### Mantendo texto revisado sem ocultar em uma gravação
+
+O sanitizador às vezes oculta texto que não é segredo. Uma nota que diz
+`git credential = keychain helper` casa com o padrão de cabeçalho de
+autenticação e é gravada como `git [REDACTED:auth_header] helper`. Depois de
+revisar uma página assim, o operador pode manter esse texto nesta gravação:
+
+```bash
+ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
+```
+
+- `--allow-text` pode se repetir em até 16 entradas distintas por gravação.
+  Cada valor funciona como uma entrada de `[sanitize].allowlist`: um trecho
+  que o contém é mantido, mas só enquanto esta requisição é sanitizada. Nada é
+  gravado no `config.toml`.
+- Só o caminho de gravação do operador aceita a opção: a CLI e o campo
+  `allow_text` de `POST /admin/write-page`, que sempre exige autenticação root
+  (mesmo em um servidor monousuário sem usuários no banco). `memory_write_page`,
+  `memory_patch_page` e a entrada de hooks não têm esse campo.
+- A isenção vale somente para essa chamada `write-page`. Passagens passivas do
+  observador de arquivos e do `reindex` preservam o arquivo como foi gravado,
+  enquanto qualquer `memory_patch_page`, patch de autoaprimoramento,
+  reescrita de consolidação ou `restore-page` subsequente aplica a sanitização
+  normal à página inteira. Assim, agentes não conseguem preservar texto com
+  formato de segredo editando uma página isenta; editar a página depois exige
+  executar `ai-memory write-page --allow-text` novamente.
+- Uma chave privada nunca é isenta.
+- Cada entrada não pode conter caracteres de controle e, depois de remover
+  caracteres invisíveis de formatação, precisa ter entre 4 e 256 bytes (ao
+  menos 4 caracteres) após `trim`, incluir pelo menos uma letra ou dígito ASCII
+  e reduzir estritamente o total de ocultações da página. Um valor em branco,
+  curto demais, formado apenas por pontuação ou sem correspondência efetiva (um
+  erro de digitação, texto já mantido pela allowlist global, trecho que outra
+  camada ainda oculta ou parte de uma chave privada) recusa a gravação com 422
+  antes de criar qualquer escopo.
+- A resposta lista o que foi mantido, por tipo (`kept_redactions`), a CLI
+  mostra isso, e o checkpoint da página no histórico termina com
+  `(--allow-text kept: auth_header x1)`. Quem ler depois sabe que o texto foi
+  revisado, e não deixado passar.
 
 ### Aplicando patch em uma seção sem substituir a página
 
@@ -906,7 +981,9 @@ lista sessões recentes, e cada uma abre uma linha do tempo
 (`/web/w/<ws>/<proj>/s/<session-id>`) que pagina através das observações
 capturadas da sessão em ordem, com links primeiro/anterior/próximo/último, um campo de salto
 e, quando o JavaScript é executado, um controle deslizante e as teclas `j`/`k` para avançar uma observação
-de cada vez. Observações são mostradas em texto simples. Em páginas
+de cada vez. Observações são mostradas em texto simples, cada corpo cortado em 4000
+caracteres; quando uma página cortou algum, **Mostrar o corpo completo das observações**
+a recarrega com o máximo de 16384 caracteres, e a paginação mantém essa escolha. Em páginas
 renderizadas, `[[wiki links]]` tornam-se links clicáveis para a página de destino.
 `[[path]]`, `[[path|label]]`, `[[project:path]]`,
 `[[workspace/project:path]]` e `[[_global:path]]` são todos aceitos
@@ -1149,8 +1226,14 @@ observando a carga útil de sua `statusLine` (`ai-memory install-hooks --agent
 antigravity-cli --apply`), armazenando em cache localmente `total_input_tokens` e
 `total_output_tokens` medidos e anexando-os em `stop` e `session-end`,
 encadeando sem alterações qualquer comando de `statusLine` preexistente do usuário
-(e restaurando-o na desinstalação). Cargas úteis ausentes, zeradas ou apenas com
-porcentagem permanecem desconhecidas.
+(e restaurando-o na desinstalação). Quando o hook não possui um snapshot medido da
+linha de status, como em sessões de Editor/ACP (`agy acp`), `stop` lê os totais
+medidos da própria transcrição da conversa. Ele contabiliza cada resposta concluída
+do planejador ou checkpoint medido de compactação uma única vez, mantendo entradas
+novas, leituras de cache, escritas de cache e saídas separadas. Qualquer uma das
+cópias da transcrição pode fornecer os totais caso caiba dentro dos limites de
+leitura do hook. Contadores ausentes e porcentagens da janela de contexto não
+fornecem um total de sessão.
 
 Os cartões de métricas são controles de navegação. Cartões de espaço de trabalho ordenam a lista
 de projetos pela contagem selecionada, e Open sessions também seleciona projetos que possuem

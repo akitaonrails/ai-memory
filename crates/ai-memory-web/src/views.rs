@@ -43,6 +43,16 @@ pub(crate) struct MessageRow {
     pub agent: String,
     /// The one session that may collect the message, or empty when any may.
     pub session: String,
+    /// The environment label that may collect the message (#3008), or empty
+    /// when any may.
+    pub environment: String,
+    /// When the message stops being delivered, or empty when it does not
+    /// expire (#2857).
+    pub expires: String,
+    /// Every session may collect it once (#2855).
+    pub broadcast: bool,
+    /// The sender's declared intent (#2986), or empty when it gave none.
+    pub intent: String,
     pub state: String,
     pub state_label: String,
     pub when: String,

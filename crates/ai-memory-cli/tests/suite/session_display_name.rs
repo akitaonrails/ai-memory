@@ -46,7 +46,7 @@ fn spool_stop(home: &Path, cwd: &Path, id: &str, server: &str) -> Value {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .unwrap();
+        .expect("an offline Codex Stop must leave a queued event");
     let entry: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     let body: Value = serde_json::from_str(entry["body"].as_str().unwrap()).unwrap();
     json!({"url": entry["url"], "body": body})
@@ -88,6 +88,10 @@ async fn session_display_name_survives_delayed_delivery_and_stays_in_scope() {
         cmd
     })
     .await;
+    // Stop spawns a detached drain after enqueueing. Give capture an offline
+    // endpoint so only the explicit batches below can deliver these events.
+    let offline = ai_memory_test_support::dead_http_endpoint();
+    let capture_stop = |cwd: &Path, id: &str| spool_stop(home, cwd, id, &offline);
     let batch = |items: Vec<Value>| {
         let request = client.post(format!("{base}/hook/batch")).json(&items);
         async move {
@@ -109,8 +113,8 @@ async fn session_display_name_survives_delayed_delivery_and_stays_in_scope() {
             .get(format!("{base}/web/w/team/{scope}/agents/codex"))
             .send()
     };
-    let omitted = spool_stop(home, &project, SESSION, &base);
-    batch(vec![spool_stop(home, &project, SESSION, &base)]).await;
+    let omitted = capture_stop(&project, SESSION);
+    batch(vec![capture_stop(&project, SESSION)]).await;
     let html = page("app")
         .await
         .unwrap()
@@ -127,8 +131,8 @@ async fn session_display_name_survives_delayed_delivery_and_stays_in_scope() {
     let foreign =
         json!({"id": OTHER, "thread_name": "Another thread", "updated_at": "2025-02-01T12:31:00Z"});
     write_jsonl(&index, &[first.clone(), foreign.clone()]);
-    let old = spool_stop(home, &project, SESSION, &base);
-    let delayed = spool_stop(home, &project, SESSION, &base);
+    let old = capture_stop(&project, SESSION);
+    let delayed = capture_stop(&project, SESSION);
     batch(vec![old]).await;
     let html = page("app").await.unwrap().text().await.unwrap();
     assert!(html.contains("Fix retries · ab12cd34 ↗"));
@@ -136,13 +140,8 @@ async fn session_display_name_survives_delayed_delivery_and_stays_in_scope() {
 
     let rename = json!({"id": SESSION, "thread_name": "Verify <retries>", "updated_at": "2025-02-01T12:32:00Z"});
     write_jsonl(&index, &[first, rename, foreign]);
-    let new = spool_stop(home, &project, SESSION, &base);
-    let unnamed = spool_stop(
-        home,
-        &project,
-        "33333333-cccc-4444-8888-0000abcd1234",
-        &base,
-    );
+    let new = capture_stop(&project, SESSION);
+    let unnamed = capture_stop(&project, "33333333-cccc-4444-8888-0000abcd1234");
     let result = batch(vec![new.clone(), delayed, new, omitted, unnamed]).await;
     assert_eq!(result["results"][2]["outcome"], "replayed");
     let html = page("app").await.unwrap().text().await.unwrap();
@@ -163,8 +162,8 @@ async fn session_display_name_survives_delayed_delivery_and_stays_in_scope() {
         &[json!({"id":SESSION, "thread_name":"Sibling name", "updated_at":"2025-02-02T12:00:00Z"})],
     );
     batch(vec![
-        spool_stop(home, &sibling, OTHER, &base),
-        spool_stop(home, &sibling, SESSION, &base),
+        capture_stop(&sibling, OTHER),
+        capture_stop(&sibling, SESSION),
     ])
     .await;
     let original = page("app").await.unwrap().text().await.unwrap();

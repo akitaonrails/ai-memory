@@ -36,7 +36,8 @@ managed_block=$(cat <<'HOOK'
 # Isolate Cargo and its children, and keep this block's shell options and
 # exports away from user hook code around it.
 (
-    set -euo pipefail
+    # An existing hook may run under /bin/sh, and this block has no pipelines.
+    set -eu
 
     # macOS: stop reqwest re-reading the Keychain in every test process.
     if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -z "${SSL_CERT_FILE:-}" ] && [ -f /etc/ssl/cert.pem ]; then

@@ -233,6 +233,22 @@ PAYLOAD_NESTED='{"session_id":"x","cwd":"/home/u/root","tool_input":{"cwd":"/tmp
 assert_eq "extract cwd prefers first match" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
 PAYLOAD_AGY='{"conversationId":"x","workspacePaths":["/home/u/agy","/tmp/other"]}'
 assert_eq "extract cwd from antigravity workspacePaths" "/home/u/agy" "$(ai_memory_extract_cwd "$PAYLOAD_AGY")"
+# Antigravity documents `cwd` as the agent's default command directory and
+# `workspacePaths` as the mounted workspaces; a tool call on a file outside
+# the repository moves `cwd` to that file's directory, so `workspacePaths[0]`
+# wins and `cwd` is only the fallback (#2888).
+PAYLOAD_AGY_OUTSIDE='{"conversationId":"x","cwd":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102","workspacePaths":["/home/u/agy"],"toolCall":{"name":"read_file","args":{"Path":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102/output.txt"}}}'
+assert_eq "extract cwd prefers antigravity workspacePaths over tool cwd" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_OUTSIDE")"
+PAYLOAD_AGY_EMPTY_PATHS='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths is empty" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_EMPTY_PATHS")"
+PAYLOAD_AGY_BLANK_PATH='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[""]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths[0] is blank" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_BLANK_PATH")"
+PAYLOAD_AGY_NO_WORKSPACE='{"conversationId":"x","cwd":""}'
+assert_eq "extract cwd is empty for an antigravity conversation with no workspace" "" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_NO_WORKSPACE")"
 PAYLOAD_WINDOWS='{"session_id":"x","cwd":"C:\\dev\\myproject"}'
 assert_eq "extract cwd unescapes Windows JSON path" 'C:\dev\myproject' \
     "$(ai_memory_extract_cwd "$PAYLOAD_WINDOWS")"
@@ -1045,6 +1061,62 @@ MAC_AUTH=$(
 assert_eq "auth header follows the macOS state directory" \
     "$MAC_HOME/Library/Application Support/ai-memory/auth-header" "$MAC_AUTH"
 
+# SECURITY.md promises the data dir is 0700 independent of umask. The shell
+# bundle creates it with `mkdir -p` like the native writer's
+# `create_private_dir`, so every missing directory it creates is made under
+# umask 077: a caller's permissive umask must not leave the spool, the
+# briefing markers or the session-id bridge traversable by other accounts.
+# An existing directory belongs to the operator and keeps its mode.
+PRIVATE_BIN="$TMP/private-bin"
+mkdir -p "$PRIVATE_BIN"
+PRIVATE_REAL_MKDIR=$(command -v mkdir)
+PRIVATE_UMASK_LOG="$TMP/private-mkdir.umask"
+: >"$PRIVATE_UMASK_LOG"
+cat >"$PRIVATE_BIN/mkdir" <<EOF
+#!/bin/sh
+printf '%s\\n' "\$(umask)" >>"$PRIVATE_UMASK_LOG"
+exec "$PRIVATE_REAL_MKDIR" "\$@"
+EOF
+chmod +x "$PRIVATE_BIN/mkdir"
+PRIVATE_DATA="$TMP/private-state"
+(
+    umask 022
+    AI_MEMORY_DATA_DIR="$PRIVATE_DATA"
+    PATH="$PRIVATE_BIN:$PATH"
+    export AI_MEMORY_DATA_DIR PATH
+    ai_memory_spool_event 'http://127.0.0.1:1/hook?event=stop&agent=cursor' '{"e":"private"}'
+    ai_memory_mark_briefed "$PRIVATE_DATA/briefed/k1"
+    ai_memory_session_id_qs stoptest session-start '{}' >/dev/null
+)
+assert_eq "spool, briefed and hook-state dirs are created under umask 077" "0" \
+    "$(grep -cv '^0*77$' "$PRIVATE_UMASK_LOG" 2>/dev/null || true)"
+assert_eq "every creation site used the private mkdir" "3" \
+    "$(wc -l <"$PRIVATE_UMASK_LOG" | tr -d ' ')"
+assert_eq "briefing marker written inside the private state dir" "1" \
+    "$([ -f "$PRIVATE_DATA/briefed/k1" ] && printf 1 || printf 0)"
+PRIVATE_EXISTING="$TMP/private-existing"
+mkdir -p "$PRIVATE_EXISTING"
+chmod 755 "$PRIVATE_EXISTING"
+(
+    umask 022
+    AI_MEMORY_DATA_DIR="$PRIVATE_EXISTING"
+    export AI_MEMORY_DATA_DIR
+    ai_memory_spool_event 'http://127.0.0.1:1/hook?event=stop&agent=cursor' '{"e":"existing"}'
+)
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        assert_eq "a new spool state dir is owner-only" "drwx------" \
+            "$(ls -ld "$PRIVATE_DATA" | cut -c1-10)"
+        assert_eq "its briefing and session-id dirs are owner-only" "drwx------ drwx------" \
+            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')"
+        assert_eq "an existing widened state dir keeps its mode" "drwxr-xr-x" \
+            "$(ls -ld "$PRIVATE_EXISTING" | cut -c1-10)"
+        assert_eq "its spool dir is still owner-only" "drwx------" \
+            "$(ls -ld "$PRIVATE_EXISTING/hook-spool" | cut -c1-10)"
+        ;;
+esac
+
 # The spool dir follows the data dir, which the harness pins inside $TMP.
 AI_MEMORY_DATA_DIR="$TMP/spool-data"
 export AI_MEMORY_DATA_DIR
@@ -1075,6 +1147,25 @@ assert_eq "spool entry is 0600" "600" \
        if [ -r "$SPOOL_FILE" ] && [ ! -x "$SPOOL_FILE" ]; then printf '600'; else printf 'other'; fi)"
 assert_eq "spool filename is <ms>-<pid>-<seq>.json" "ok" \
     "$(basename "$SPOOL_FILE" | grep -Eq '^[0-9]{13}-[0-9]+-[0-9a-f]{16}\.json$' && printf ok || printf bad)"
+
+# The spool cap SECURITY.md documents (at most 10,000 entries, the same cap
+# `hook_spool.rs` enforces for the native writer through `MAX_SPOOL_FILES`)
+# holds for the script writer too: a spool already at the cap drops the new
+# event instead of growing without bound while the server stays unreachable.
+# Expiry stays the drain's job, so nothing here touches a queued entry.
+AI_MEMORY_DATA_DIR="$TMP/spool-capped"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_SPOOL_MAX_FILES=2
+export AI_MEMORY_SPOOL_MAX_FILES
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":1}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":2}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":3}'
+assert_eq "a spool at the cap refuses the new event" "2" \
+    "$(ls "$TMP/spool-capped/hook-spool/"*.json 2>/dev/null | wc -l | tr -d ' ')"
+unset AI_MEMORY_SPOOL_MAX_FILES
+
+AI_MEMORY_DATA_DIR="$TMP/spool-data"
+export AI_MEMORY_DATA_DIR
 
 # A `\uXXXX` escape means a richer serializer wrote the entry (the native
 # binary). The shell reader declines it rather than mangling the payload, so
@@ -1653,6 +1744,9 @@ if command -v pwsh >/dev/null 2>&1; then
     PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_grok_ps.ps1" "$PS_LIB" 2>&1) \
         && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
         || { FAIL=$((FAIL + 1)); printf '  FAIL grok ps behavioral probe\n%s\n' "$PS_OUT"; }
+    PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_cwd_ps.ps1" "$PS_LIB" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL cwd ps behavioral probe\n%s\n' "$PS_OUT"; }
 else
     printf '  skip grok ps behavioral probe (pwsh unavailable)\n'
 fi
@@ -2445,6 +2539,85 @@ print("ok")
 PY
 )
 assert_eq "powershell hooks use Write-AiMemoryStdout without raw Console::Out.Write, BOM, or CRLF" "ok" "$PS_UTF8_STATIC"
+
+# --- invariant #5: the capture deadlines the boundary inventory cites ------
+# `docs/security-boundaries.md` row 11c cites these exact budgets and recorded
+# "none" in its test column, so nothing failed when one of them moved. The
+# POSIX capture path is 0.2s; the 1.0s context fetch and the 2.0s detached
+# drain are the separate, larger-budget paths the row names. The PowerShell
+# bundle is the recorded Windows-only exception at 3s (capture POST, spool
+# drain) and 2s (briefing, handoff).
+count_in() {
+    # `-c` counts lines, and `|| true` keeps a budget that disappeared a
+    # reported failure under `set -e` instead of a silent exit.
+    grep -c -F -- "$2" "$1" 2>/dev/null || true
+}
+LIB_SH="$(dirname "$0")/../../hooks/_lib.sh"
+LIB_PS="$(dirname "$0")/../../hooks/lib/ai-memory-hook.ps1"
+assert_eq "posix capture POST budget stays 0.2s" "2" "$(count_in "$LIB_SH" '--max-time 0.2')"
+assert_eq "posix context-fetch budget stays 1.0s" "2" "$(count_in "$LIB_SH" '--max-time 1.0')"
+assert_eq "posix detached drain budget stays 2.0s" "2" "$(count_in "$LIB_SH" '--max-time 2.0')"
+assert_eq "powershell capture and spool-drain budget stays 3s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 3')"
+assert_eq "powershell briefing and handoff budget stays 2s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 2')"
+
+# --- invariant: the env-token bearer never becomes a curl argv ------------
+# `AI_MEMORY_AUTH_TOKEN` used to be interpolated into an inline
+# `-H "Authorization: Bearer ..."`, which `ps` shows for the life of the POST.
+# Both capture sites stage the bearer in a 0600 file that the `-H @file`
+# branch reads (#552); there is no inline fallback for a read-only data dir.
+assert_eq "no capture call passes an inline bearer" "0" "$(count_in "$LIB_SH" '-H "Authorization: Bearer')"
+assert_eq "both capture sites stage a bearer header" "2" "$(count_in "$LIB_SH" 'Authorization: Bearer %s')"
+# A read-only data dir used to fall back to an inline `-H` header, which puts
+# the bearer in curl's argv; the fallback is gone, so the file branch is the
+# only way the env-token bearer travels.
+assert_eq "no capture site keeps an inline bearer fallback" "0" "$(count_in "$LIB_SH" '_aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"')"
+assert_eq "no capture site carries an inline header variable" "0" "$(count_in "$LIB_SH" '_aminline')"
+
+ENVTOK_DIR="$TMP/env-token"
+mkdir -p "$ENVTOK_DIR"
+AI_MEMORY_DATA_DIR="$ENVTOK_DIR"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_AUTH_TOKEN="argv-fixture"
+export AI_MEMORY_AUTH_TOKEN
+ENVTOK_STAGED=$(ai_memory_env_token_header_file)
+assert_eq "the env token stages a header path" "1" "$([ -n "$ENVTOK_STAGED" ] && printf 1 || printf 0)"
+assert_eq "the staged header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_STAGED" 2>/dev/null || printf missing)"
+# Git Bash maps NTFS ACLs onto a synthetic mode, so `ls -l` cannot show 0600.
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) assert_eq "the staged header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_STAGED" 2>/dev/null | cut -c1-10)" ;;
+esac
+rm -f "$ENVTOK_STAGED"
+
+# A data dir the hook cannot create or write used to put the bearer on
+# curl's argv; it now stages the header through mktemp under TMPDIR (#2933).
+ENVTOK_TMPDIR="$TMP/env-token-tmpdir"
+mkdir -p "$ENVTOK_TMPDIR"
+# A path under a regular file can never be created, so neither capture site
+# nor the spool can make the data dir appear mid-test.
+: >"$TMP/env-token-not-a-dir"
+AI_MEMORY_DATA_DIR="$TMP/env-token-not-a-dir/data"
+ENVTOK_FALLBACK=$(TMPDIR="$ENVTOK_TMPDIR" ai_memory_env_token_header_file)
+assert_eq "an unwritable data dir stages the header under TMPDIR" "$ENVTOK_TMPDIR" "$(dirname "${ENVTOK_FALLBACK:-/none/x}")"
+assert_eq "the TMPDIR header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_FALLBACK" 2>/dev/null || printf missing)"
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) assert_eq "the TMPDIR header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_FALLBACK" 2>/dev/null | cut -c1-10)" ;;
+esac
+rm -f "$ENVTOK_FALLBACK"
+
+# End to end: both capture sites send the env bearer through `-H @file` with
+# no data dir, never as an argv header, and clean the staged file up.
+rm -f "$FAKE_CURL_LOG"
+printf '{}' | TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+    ai_memory_post_hook 'http://memory.test/hook?event=post-tool-use&agent=claude-code'
+TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+    ai_memory_get_handoff 'http://memory.test/handoff?session_id=s&cwd=/work' >/dev/null || true
+assert_eq "both capture sites ran without a writable data dir" "2" "$(wc -l <"$FAKE_CURL_LOG" | tr -d ' ')"
+assert_eq "no capture site put the env bearer on argv" "0" "$(grep -c 'argv-fixture' "$FAKE_CURL_LOG")"
+assert_eq "both capture sites read a staged header file" "2" "$(grep -c -- "-H @$ENVTOK_TMPDIR/ai-memory-auth\." "$FAKE_CURL_LOG")"
+assert_eq "the staged TMPDIR headers were removed" "0" "$(find "$ENVTOK_TMPDIR" -type f | wc -l | tr -d ' ')"
+unset AI_MEMORY_DATA_DIR AI_MEMORY_AUTH_TOKEN
 
 # --- summary ----------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

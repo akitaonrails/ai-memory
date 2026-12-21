@@ -528,12 +528,13 @@ pub fn artifact_path_for(proposal_id: AutoImproveProposalId) -> String {
 
 /// Ensure a scheduler-state row exists for the scope, seeding the watermark
 /// at the newest already-ended session so pre-existing history is not
-/// retroactively reviewed.
+/// retroactively reviewed. Takes a shared connection so project creation can
+/// run it inside its own transaction and commit both rows together.
 ///
 /// # Errors
 /// Returns an error when the underlying SQLite statements fail.
 pub fn ensure_scheduler_state(
-    conn: &mut Connection,
+    conn: &Connection,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
 ) -> StoreResult<()> {
@@ -1233,6 +1234,7 @@ pub fn reject_proposal(
 pub fn approve_proposal(
     conn: &mut Connection,
     input: &ApproveAutoImproveProposal,
+    relink: crate::relink::Relinker,
 ) -> StoreResult<ApproveAutoImproveProposalResult> {
     if input.page.workspace_id != input.workspace_id || input.page.project_id != input.project_id {
         return Err(StoreError::InvalidState(
@@ -1357,6 +1359,7 @@ pub fn approve_proposal(
         &serde_json::json!({ "applied_page_id": page_id.to_string() }),
         now,
     )?;
+    crate::relink::settle(&tx, relink)?;
     tx.commit()?;
     Ok(ApproveAutoImproveProposalResult::Approved { page_id })
 }

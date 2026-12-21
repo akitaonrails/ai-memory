@@ -32,6 +32,7 @@ pub(crate) fn private_page(body: String) -> Response {
 
 mod agents;
 mod api;
+mod api_dashboard;
 mod documentation;
 mod graph;
 mod health;
@@ -87,6 +88,36 @@ pub(crate) async fn authorize_read(
     )
     .await
     .map(Some)
+}
+
+/// The stored name of the project a URL names, which may name it by an alias
+/// (`canonical_name`, `legacy_name`) the resolver follows. The routes that
+/// read pages by name use it, so an alias shows the same pages, mail and links
+/// as the route keyed by the resolved ids (#2955). A name that resolves to no
+/// project is returned unchanged and renders as empty, as before.
+pub(crate) async fn stored_project_name(
+    state: &WebState,
+    workspace: &str,
+    project: String,
+    authorized: Option<ai_memory_store::ResolvedScope>,
+) -> String {
+    let scope = match authorized {
+        Some(scope) => scope,
+        None => {
+            match ai_memory_store::lookup_existing_scope(&state.reader, workspace, &project).await {
+                Ok(scope) => scope,
+                Err(_) => return project,
+            }
+        }
+    };
+    match state
+        .reader
+        .project_name_by_id(scope.workspace_id, scope.project_id)
+        .await
+    {
+        Ok(Some(name)) => name,
+        _ => project,
+    }
 }
 
 /// Resolve `workspace/project` for a route that needs its ids, refusing a
@@ -174,7 +205,11 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
                 "/w/{workspace}/{project}/graph",
                 get(graph::project_handler),
             )
-            .route("/w/{workspace}/{project}/p/{*path}", get(page::handler))
+            .route(
+                "/w/{workspace}/{project}/p/{*path}",
+                get(page::handler)
+                    .with_state((state.clone(), Arc::new(tokio::sync::Semaphore::new(2)))),
+            )
             .route("/w/{workspace}/{project}/h/{*path}", get(history::handler))
             .route(
                 "/w/{workspace}/{project}/s/{session_id}",

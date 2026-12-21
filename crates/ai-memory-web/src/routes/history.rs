@@ -243,7 +243,10 @@ fn render(
             is_from: Some(v.id) == from_id,
             is_to: v.id == to_id,
             compare_href: v.supersedes.map_or_else(String::new, |prev| {
-                format!("{base}?from={prev}&to={}", v.id)
+                format!(
+                    "{base}?from={prev}&to={}&offset={}&limit={}",
+                    v.id, history.offset, history.limit
+                )
             }),
         })
         .collect();

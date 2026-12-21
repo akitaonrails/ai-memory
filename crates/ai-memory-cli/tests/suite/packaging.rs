@@ -12,7 +12,7 @@ use std::process::Stdio;
 fn sha256_file(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+    ai_memory_core::lower_hex(Sha256::digest(std::fs::read(path).unwrap()))
 }
 
 fn repo_root() -> PathBuf {
@@ -28,6 +28,68 @@ fn read_repo(path: &str) -> String {
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
         .replace("\r\n", "\n")
+}
+
+#[test]
+fn setup_agent_dsh_uses_the_scripts_staged_for_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("mount");
+    let host = temp.path().join("Host hooks");
+    let output = super::e2e_support::hermetic(env!("CARGO_BIN_EXE_ai-memory"))
+        .arg("--data-dir")
+        .arg(temp.path().join("data"))
+        .args(["setup-agent", "--agent", "dsh", "--source"])
+        .arg(repo_root().join("hooks"))
+        .arg("--to")
+        .arg(&mount)
+        .arg("--host-prefix")
+        .arg(&host)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // The printed hooks.json sits between the instructions and the Cordis patch.
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let payload = serde_json::Deserializer::from_str(&stdout[stdout.find('{').unwrap()..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    let hooks = payload["hooks"].as_object().unwrap();
+    assert_eq!(hooks.len(), 7);
+    for (event, handlers) in hooks {
+        let command = handlers[0]["hooks"][0]["command"].as_str().unwrap();
+        #[cfg(windows)]
+        let command = {
+            use base64::Engine as _;
+            let (_, encoded) = command.split_once("-EncodedCommand ").unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            let units: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|u| u16::from_le_bytes([u[0], u[1]]))
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        let ext = if cfg!(windows) { "ps1" } else { "sh" };
+        let stem = match event.as_str() {
+            "SessionStart" => "session-start",
+            "UserPromptSubmit" => "user-prompt-submit",
+            "PreToolUse" => "pre-tool-use",
+            "PostToolUse" => "post-tool-use",
+            "Stop" => "stop",
+            "SubagentStart" => "subagent-start",
+            "SubagentStop" => "subagent-stop",
+            _ => panic!("unexpected DSH event {event}"),
+        };
+        let script = Path::new("dsh").join(format!("{stem}.{ext}"));
+        assert!(mount.join(&script).is_file());
+        let expected = host.join(script);
+        assert!(
+            command.contains(expected.to_str().unwrap()),
+            "{event}: {command}"
+        );
+    }
 }
 
 #[test]
@@ -157,6 +219,88 @@ fn systemd_units_use_explicit_native_paths() {
     assert!(!user.contains("/var/lib/ai-memory"));
 }
 
+/// The system manager can apply the full sandbox the NixOS module already
+/// ships (`nix/systemd-sandbox.nix`); the user manager cannot. The packaged
+/// FHS system unit carried only the light set, so a compromised server on an
+/// AUR/RPM install kept a much wider kernel surface than the same binary on
+/// NixOS.
+#[test]
+fn systemd_system_unit_applies_the_full_sandbox_hardening() {
+    let system = read_repo("packaging/systemd/ai-memory.service");
+    for directive in [
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "MemoryDenyWriteExecute=true",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "RestrictNamespaces=true",
+        "RestrictRealtime=true",
+        "RestrictSUIDSGID=true",
+        "LockPersonality=true",
+        "PrivateDevices=true",
+        "RemoveIPC=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectKernelLogs=true",
+        "ProtectControlGroups=true",
+        "ProtectClock=true",
+        "ProtectHostname=true",
+        "SystemCallArchitectures=native",
+        "UMask=0077",
+    ] {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
+            "the system unit must carry {directive}"
+        );
+    }
+    // Every directive the NixOS sandbox sets must stay in the FHS system
+    // unit, so a new Nix-only hardening line fails here instead of drifting.
+    let nix = read_repo("nix/systemd-sandbox.nix");
+    let nix_keys: Vec<&str> = nix
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+        .filter(|key| key.chars().next().is_some_and(char::is_uppercase))
+        .collect();
+    assert!(
+        nix_keys.len() >= 20,
+        "parsed too few Nix sandbox keys: {nix_keys:?}"
+    );
+    for key in nix_keys {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{key}="))),
+            "the system unit must carry the Nix sandbox directive {key}"
+        );
+    }
+}
+
+// Each of these makes systemd drop capabilities from the bounding set, which an
+// unprivileged `systemd --user` manager cannot do: on systemd 259 the unit then
+// exits 218/CAPABILITIES before the binary runs (#2781).
+#[test]
+fn systemd_user_unit_does_not_touch_the_capability_bounding_set() {
+    let user = read_repo("packaging/systemd/ai-memory-user.service");
+    for directive in [
+        "AmbientCapabilities=",
+        "CapabilityBoundingSet=",
+        "PrivateDevices=",
+        "ProtectClock=",
+        "ProtectHostname=",
+        "ProtectKernelLogs=",
+        "ProtectKernelModules=",
+    ] {
+        assert!(
+            !user
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
+            "{directive} stops the user unit from starting"
+        );
+    }
+}
+
 const LAUNCHD_AGENT_PLIST: &str = "packaging/launchd/com.github.akitaonrails.ai-memory.plist";
 
 #[test]
@@ -187,6 +331,12 @@ fn launchd_agent_plist_is_home_independent_and_unthrottled() {
     assert!(agent.contains("<key>RunAtLoad</key>\n  <true/>"));
     assert!(agent.contains("<key>KeepAlive</key>\n  <true/>"));
 
+    // launchd's inherited soft limit can be 256 descriptors, which a busy
+    // server exhausts (#2936). The macOS-only plutil test checks the type.
+    assert!(agent.contains(
+        "<key>SoftResourceLimits</key>\n  <dict>\n    <key>NumberOfFiles</key>\n    <integer>65536</integer>\n  </dict>"
+    ));
+
     // launchctl addresses the job by Label, so a Label that disagrees with the
     // filename silently invalidates every bootout/kickstart command we publish.
     let label = Path::new(LAUNCHD_AGENT_PLIST)
@@ -214,6 +364,30 @@ fn launchd_agent_plist_is_a_valid_property_list() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launchd_agent_sets_a_soft_file_limit_for_busy_servers() {
+    let output = Command::new("plutil")
+        .args([
+            "-extract",
+            "SoftResourceLimits.NumberOfFiles",
+            "raw",
+            "-expect",
+            "integer",
+            "-o",
+            "-",
+        ])
+        .arg(repo_root().join(LAUNCHD_AGENT_PLIST))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65536");
 }
 
 #[test]
@@ -323,6 +497,97 @@ fn const_str_slice_body<'a>(src: &'a str, name: &str) -> &'a str {
     &from[..end]
 }
 
+/// The AUR job rewrites the `sha256sums` placeholders with `sed` and pushes.
+/// If the template is ever reformatted the sed silently no-ops and makepkg
+/// installs an unverified tarball, so the job must refuse to publish while a
+/// placeholder survives. The guard reads only sha256sums lines: the source
+/// PKGBUILD also exports `TAILWIND_SKIP`, so a plain grep for `SKIP` would
+/// refuse every correctly rewritten release.
+#[test]
+fn aur_publish_runs_the_hash_guard_after_the_rewrite() {
+    let release = read_repo(".github/workflows/release.yml");
+    let aur_job = release
+        .split("\n  aur:\n")
+        .nth(1)
+        .expect("release.yml has an aur job");
+    let sed_pos = aur_job
+        .find("s/^sha256sums_aarch64=")
+        .expect("the aur job rewrites the binary sha256sums");
+    let guard_pos = aur_job
+        .find("scripts/check-aur-pkgbuild-hashes.sh\" \"$source_pkgbuild\" \"$bin_pkgbuild\"")
+        .expect("the aur job runs the hash guard on both generated PKGBUILDs");
+    let publish_pos = aur_job
+        .find("publish_pkg ")
+        .expect("the aur job publishes the packages");
+    assert!(
+        sed_pos < guard_pos && guard_pos < publish_pos,
+        "the hash guard must run after the sed rewrites and before publishing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn aur_hash_guard_refuses_placeholders_and_accepts_rewritten_pkgbuilds() {
+    let script = repo_root().join("scripts/check-aur-pkgbuild-hashes.sh");
+    let run = |files: &[&Path]| {
+        let mut command = Command::new("bash");
+        command.arg(&script).args(files);
+        command.output().unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("PKGBUILD.source");
+    let bin = tmp.path().join("PKGBUILD.bin");
+    let source_template = read_repo("packaging/aur/PKGBUILD");
+    let bin_template = read_repo("packaging/aur/PKGBUILD-bin");
+    assert!(
+        source_template.contains("TAILWIND_SKIP"),
+        "the fixture must keep the SKIP-named variable that a naive grep trips on"
+    );
+
+    std::fs::write(&source, &source_template).unwrap();
+    std::fs::write(&bin, &bin_template).unwrap();
+    let refused = run(&[&source, &bin]);
+    assert!(
+        !refused.status.success(),
+        "unrewritten templates must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("sha256sums=('SKIP')"), "{stderr}");
+    assert!(stderr.contains("sha256sums_aarch64=('SKIP')"), "{stderr}");
+
+    // The same rewrite the release job's sed performs.
+    let hash = "a".repeat(64);
+    let rewrite = |text: &str| {
+        text.lines()
+            .map(|line| match line.split_once("=('SKIP')") {
+                Some((key, "")) if key.starts_with("sha256sums") => format!("{key}=('{hash}')"),
+                _ => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    std::fs::write(&source, rewrite(&source_template)).unwrap();
+    std::fs::write(&bin, rewrite(&bin_template)).unwrap();
+    let accepted = run(&[&source, &bin]);
+    assert!(
+        accepted.status.success(),
+        "rewritten PKGBUILDs must pass: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+
+    // One placeholder left in one file is still a refusal.
+    std::fs::write(
+        &bin,
+        rewrite(&bin_template).replacen(
+            &format!("sha256sums_x86_64=('{hash}')"),
+            "sha256sums_x86_64=('SKIP')",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(!run(&[&source, &bin]).status.success());
+}
+
 #[test]
 fn aur_packages_install_all_native_assets() {
     for path in ["packaging/aur/PKGBUILD", "packaging/aur/PKGBUILD-bin"] {
@@ -404,6 +669,95 @@ fn docker_source_build_uses_vendored_tailwind() {
     );
 }
 
+/// The shipped compose templates are what an operator copies to a homelab
+/// host holding bearer tokens and LLM keys. A mutable `:latest` tag on
+/// ai-memory itself turns `docker compose pull` into an unreviewed upgrade,
+/// and the release already publishes a versioned tag (`docs/deploy.md` says
+/// to pin a version rather than `latest`); the templates should pin it
+/// rather than track the floating tag.
+#[test]
+fn docker_compose_templates_do_not_track_latest() {
+    let cargo = read_repo("Cargo.toml");
+    let workspace_version = cargo
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("workspace Cargo.toml has a version line");
+    let release = read_repo("bin/release");
+    for file in [
+        "docker/docker-compose.prod.yml.example",
+        "docker/compose.tls.caddy.yml",
+        "docker/compose.tls.cloudflared.yml",
+    ] {
+        // `bin/release` rewrites the pin, or the release commit fails this
+        // test the moment Cargo.toml is bumped.
+        assert!(
+            release.contains(&format!("$REPO_ROOT/{file}")),
+            "bin/release must pin {file} to the release version"
+        );
+        let text = read_repo(file);
+        let image_lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("image:") && line.contains("akitaonrails/ai-memory"))
+            .collect();
+        assert_eq!(
+            image_lines.len(),
+            1,
+            "{file} must name the ai-memory image exactly once: {image_lines:?}"
+        );
+        for trimmed in image_lines {
+            assert!(
+                !trimmed.ends_with(":latest"),
+                "{file} tracks a mutable ai-memory tag: {trimmed}"
+            );
+            // The pinned tag must be the version the workspace ships, so
+            // the template does not drift from Cargo.toml between releases.
+            assert!(
+                trimmed.ends_with(&format!(":{workspace_version}")),
+                "{file} pins a tag that is not the workspace version: {trimmed}"
+            );
+        }
+    }
+}
+
+/// The process-guard env seams (`AI_MEMORY_TEST_FORCE_SIBLING_PIDS`,
+/// `AI_MEMORY_TEST_NO_PROCESS_GUARD`) exist so the destructive-command tests
+/// can exercise the refusal path without a real sibling. They must not be
+/// reachable in a release build: any process that can set an env var would
+/// otherwise be able to switch the live-writer guard off.
+#[test]
+fn process_guard_test_seams_are_gated_to_debug_builds() {
+    let source = read_repo("crates/ai-memory-cli/src/process_guard.rs");
+    let code_lines: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim().starts_with("//"))
+        .collect();
+    let joined = code_lines.join("\n");
+    let mut seen_seam = false;
+    for (idx, line) in code_lines.iter().enumerate() {
+        if !line.contains("AI_MEMORY_TEST_") {
+            continue;
+        }
+        seen_seam = true;
+        // The gate sits in the enclosing statement, which rustfmt may wrap
+        // over a few lines; look at the surrounding window.
+        let start = idx.saturating_sub(4);
+        let end = (idx + 2).min(code_lines.len());
+        let window = code_lines[start..end].join("\n");
+        assert!(
+            window.contains("test_seams_enabled()"),
+            "line {} reads a test seam without the debug-build gate:\n{window}",
+            idx + 1
+        );
+    }
+    assert!(seen_seam, "expected the process_guard seams to still exist");
+    assert!(
+        joined.matches("test_seams_enabled()").count() >= 2,
+        "both seams must consult the debug-build gate"
+    );
+}
+
 #[test]
 fn docker_context_excludes_operator_deployment_files() {
     let dockerignore = read_repo(".dockerignore");
@@ -434,7 +788,10 @@ fn docker_publish_jobs_use_prebuilt_binaries() {
     assert!(release.contains("artifact: ai-memory-linux-aarch64"));
     assert!(release.contains("artifact: ai-memory-macos-aarch64"));
     assert!(release.contains("artifact: ai-memory-macos-x86_64"));
-    assert!(release.contains("needs: [binary, macos, windows, rpm, validate-version]"));
+    assert!(release.contains("needs: [binary, android, macos, windows, rpm, validate-version]"));
+    // The Android tarball reaches the release through the same ai-memory-*
+    // artifact download as the other targets, not a second workflow.
+    assert!(release.contains("name: ai-memory-android-aarch64"));
     assert!(release.contains("target: runtime-prebuilt-amd64"));
     assert!(release.contains("target: runtime-prebuilt-arm64"));
 
@@ -697,12 +1054,14 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -726,11 +1085,13 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "PI_CODING_AGENT_DIR",
     ];
     let expected_name_only_relocation_vars = [
@@ -745,12 +1106,14 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1184,6 +1547,35 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     let ext_tmp = tempfile::tempdir().unwrap();
     let work_dir = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
+    // The temp dir sits under the real home on Windows, so `ext_tmp` is only
+    // outside home when the wrapper gets a home of its own.
+    let home_dir = tempfile::tempdir().unwrap();
+    let use_test_home = |cmd: &mut Command, path: &Path| {
+        cmd.env("HOME", path).env("USERPROFILE", path);
+        #[cfg(windows)]
+        {
+            let home = path.to_str().unwrap();
+            cmd.env("HOMEDRIVE", &home[..2]).env("HOMEPATH", &home[2..]);
+        }
+    };
+    // Windows PowerShell can expand an 8.3 temp path (RUNNER~1) when the
+    // wrapper calls GetFullPath on the archive. Apply the same conversion
+    // to the test home so both sides of the prefix check use one spelling.
+    let mut home = Command::new(ps);
+    use_test_home(&mut home, home_dir.path());
+    let home = home
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n[Console]::Write([IO.Path]::GetFullPath($HOME))",
+        ])
+        .output()
+        .unwrap();
+    assert!(home.status.success(), "{home:?}");
+    let home = PathBuf::from(String::from_utf8(home.stdout).unwrap());
+
     let docker_args_file = bin_dir.path().join("docker-args.txt");
     #[cfg(windows)]
     let docker = {
@@ -1238,6 +1630,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         ]);
         #[cfg(not(windows))]
         cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+        use_test_home(&mut cmd, &home);
         let out = cmd
             .current_dir(work_dir.path())
             .arg(repo_root().join("bin/ai-memory.ps1"))
@@ -1285,19 +1678,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
     assert!(!work_dir.path().join("empty-local.tar.gz").exists());
 
-    let home = Command::new(ps)
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n[Console]::Write($HOME)",
-        ])
-        .output()
-        .unwrap();
-    assert!(home.status.success(), "{home:?}");
-    let home = String::from_utf8(home.stdout).unwrap();
-    let home_archive_dir = tempfile::tempdir_in(home).unwrap();
+    let home_archive_dir = tempfile::tempdir_in(&home).unwrap();
     let archive = home_archive_dir.path().join("snapshot.tar.gz");
     std::fs::write(&archive, b"backup fixture").unwrap();
     let container_archive = format!(
@@ -2061,12 +2442,14 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("HERMES_DATA_DIR_SUFFIX")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
+        .env_remove("MINIMAX_DATA_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
@@ -3155,6 +3538,78 @@ fn pre_push_hook_reinstall_keeps_user_content_and_one_managed_block() {
 }
 
 #[test]
+#[cfg(unix)]
+fn pre_push_hook_extends_an_existing_dash_hook() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let ambient_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(dash) = resolve_in_path(&ambient_path, "dash").or_else(|| {
+        ["/bin/dash", "/usr/bin/dash"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|candidate| is_executable_candidate(candidate))
+    }) else {
+        if cfg!(target_os = "linux") {
+            let on_github_actions = std::env::var_os("GITHUB_ACTIONS")
+                .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+            assert!(
+                !on_github_actions,
+                "the pre-push dash hook regression must run on Linux GitHub Actions, \
+                 but dash was not found on PATH or at /bin/dash or /usr/bin/dash"
+            );
+        }
+        eprintln!("skipping pre-push dash hook test: dash is not installed");
+        return;
+    };
+    let Some(fixture) = PrePushFixture::new() else {
+        return;
+    };
+    let cargo = Path::new(&fixture.path).join("cargo");
+    std::fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf 'cargo-test-args:%s\\n' \"$*\"\nexit \"$AI_MEMORY_FIXTURE_CARGO_EXIT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let before = format!("#!{}\nprintf 'order-before\\n'\n", dash.display());
+    std::fs::write(&fixture.hook, &before).unwrap();
+    fixture.install_hook();
+    let installed = std::fs::read_to_string(&fixture.hook).unwrap();
+    assert!(installed.starts_with(&before));
+    std::fs::write(
+        &fixture.hook,
+        format!("{installed}printf 'order-after\\n'\n"),
+    )
+    .unwrap();
+
+    let run = |status: &str| {
+        let mut command = Command::new(&fixture.git);
+        fixture.isolate(&mut command);
+        command
+            .current_dir(&fixture.hook_repo)
+            .env("AI_MEMORY_FIXTURE_CARGO_EXIT", status)
+            .args(["hook", "run", "pre-push"])
+            .output()
+            .unwrap()
+    };
+
+    let success = run("0");
+    assert!(success.status.success(), "{success:?}");
+    // Git routes the hook's output to stderr for `git hook run`.
+    let output = String::from_utf8_lossy(&success.stderr);
+    let before = output.find("order-before").unwrap();
+    let cargo = output
+        .find("cargo-test-args:test --workspace --all-targets")
+        .unwrap();
+    assert!(before < cargo && cargo < output.find("order-after").unwrap());
+
+    let failed = run("29");
+    assert_eq!(failed.status.code(), Some(29), "{failed:?}");
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("order-after"));
+}
+
+#[test]
 #[cfg(any(unix, windows))]
 fn pre_push_hook_stops_before_cargo_and_user_content_when_the_scrub_fails() {
     let Some(fixture) = PrePushFixture::new() else {
@@ -4206,6 +4661,7 @@ mod slow {
             ("COPILOT_HOME", "/home/alice/.config/copilot"),
             ("GEMINI_CLI_HOME", "/home/alice/.config/gemini"),
             ("GROK_HOME", "/home/alice/.config/grok"),
+            ("JUNIE_HOME", "/home/alice/.config/junie"),
             ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),
@@ -4254,6 +4710,7 @@ mod slow {
             ("HERMES_DATA_DIR_SUFFIX", "-work"),
             ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
             ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
+            ("MINIMAX_DATA_DIR", "/home/alice/.minimax-work"),
             ("OMP_PROFILE", "work"),
             ("PI_PROFILE", "work"),
             ("PI_CODING_AGENT_DIR", "/home/alice/.pi-agent"),
@@ -4926,6 +5383,10 @@ mod slow {
         let resolved_home_path = std::path::Path::new(&resolved_home);
 
         let prime_dir = resolved_home_path.join(".prime-work").display().to_string();
+        let minimax_dir = resolved_home_path
+            .join(".minimax-work")
+            .display()
+            .to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -4962,6 +5423,7 @@ mod slow {
                 .env_remove("HERMES_DATA_DIR_SUFFIX")
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
+                .env_remove("MINIMAX_DATA_DIR")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -4984,6 +5446,7 @@ mod slow {
         let mapped_args = run_ps1(&[
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
+            ("MINIMAX_DATA_DIR", &minimax_dir),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -4993,6 +5456,10 @@ mod slow {
         assert!(
             mapped_args.contains("PRIME_AGENT_CODING_AGENT_DIR=/host-home/.prime-work"),
             "expected $HOME subpath mapped to /host-home/.prime-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
+            "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -5027,6 +5494,7 @@ mod slow {
         for name in [
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
+            "MINIMAX_DATA_DIR",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {

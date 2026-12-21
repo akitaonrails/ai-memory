@@ -647,6 +647,9 @@ pub enum RunHarnessChoice {
     /// Qwen Code (`qwen`).
     #[value(name = "qwen", alias = "qwen-code", alias = "qwencode")]
     Qwen,
+    /// JetBrains Junie CLI (`junie`).
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
 }
 
 /// Parses the `run` harness positional, additionally wildcarding every
@@ -885,9 +888,21 @@ pub struct MessageSendArgs {
     /// Supporting evidence. Required by the server for `--nature measured`.
     #[arg(long)]
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient. Omitted leaves the message unclassified.
+    #[arg(long, value_parser = ["action_requested", "information"])]
+    pub intent: Option<String>,
     /// Only this session of the recipient project may collect the message.
     #[arg(long)]
     pub to_session: Option<String>,
+    /// Only a client declaring this environment label may collect the message (routing, not identity).
+    #[arg(long)]
+    pub to_environment: Option<String>,
+    /// Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD).
+    #[arg(long)]
+    pub expires_at: Option<String>,
+    /// Let every session of the recipient project collect the message once.
+    #[arg(long, conflicts_with = "to_session")]
+    pub broadcast: bool,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -916,6 +931,18 @@ pub struct MessageListArgs {
     /// Maximum messages to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,
+    /// List only the inbox mail this harness and session could pop.
+    #[arg(long, conflicts_with = "outbox")]
+    pub claimable_only: bool,
+    /// With `--claimable-only`: the receiving harness (for example codex).
+    #[arg(long, requires = "claimable_only")]
+    pub agent: Option<String>,
+    /// With `--claimable-only`: your own session id.
+    #[arg(long, requires = "claimable_only")]
+    pub session: Option<String>,
+    /// With `--claimable-only`: the environment label you declare (defaults to `[messaging] environment`).
+    #[arg(long, requires = "claimable_only")]
+    pub environment: Option<String>,
     /// Emit JSON instead of the human listing.
     #[arg(long)]
     pub json: bool,
@@ -939,6 +966,9 @@ pub struct MessagePopArgs {
     /// Receive mail addressed to this session (your own session id).
     #[arg(long)]
     pub session: Option<String>,
+    /// Receive mail addressed to this environment label (defaults to `[messaging] environment`).
+    #[arg(long)]
+    pub environment: Option<String>,
     /// Emit JSON instead of the human rendering.
     #[arg(long)]
     pub json: bool,
@@ -2048,6 +2078,10 @@ pub enum InstallSkillsAgent {
     /// Tencent WorkBuddy's `.workbuddy/skills` directory.
     #[value(name = "workbuddy", alias = "work-buddy")]
     WorkBuddy,
+    /// JetBrains Junie CLI's `.junie/skills` (project) or `$JUNIE_HOME/skills`
+    /// (global, default `~/.junie/skills`) directory.
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
     /// Install into both Claude Code and `.agents` skill directories.
     Both,
 }
@@ -2133,9 +2167,10 @@ pub struct BootstrapArgs {
     /// of `**/*.rs` files).
     #[arg(long)]
     pub exclude_code: bool,
-    /// git-log time filter (passed through to `git log --since`).
-    /// Useful when a repo is years old and you only want recent
-    /// history (e.g. `--since "180 days ago"`). Default: no limit.
+    /// git-log time filter: "N days ago", "N weeks ago", "N months ago",
+    /// "N years ago" or YYYY-MM-DD; any other value is refused. Useful
+    /// when a repo is years old and you only want recent history (e.g.
+    /// `--since "180 days ago"`). Default: no limit.
     #[arg(long)]
     pub since: Option<String>,
     /// LLM-call dry run: collects sources, builds the prompt, and
@@ -2791,10 +2826,9 @@ pub enum AgentChoice {
     /// including after resuming an old native session. When the community
     /// memory-provider plugin is installed under `$HERMES_HOME/plugins`, only
     /// the tool events are wired, since the plugin owns the rest.
-    /// That `config.yaml` is NOT written: it is YAML the installer would
-    /// have to splice, and Hermes gates user hooks behind its own acceptance
-    /// prompt (`hooks_auto_accept`), so `install-hooks --agent hermes` prints
-    /// the ready-to-paste block.
+    /// Prints a ready-to-paste block by default. Use `--apply` to add
+    /// missing hooks to the profile's `config.yaml` with a backup.
+    /// Hermes still prompts for hook approval.
     #[value(alias = "hermes-agent")]
     Hermes,
     /// GitHub Copilot CLI — JSON-config lifecycle hooks in
@@ -2880,6 +2914,24 @@ pub enum AgentChoice {
     /// `~/.qoder/settings.json`. Qoder sends Claude Code-shaped JSON on stdin
     /// and consumes `SessionStart` additional context.
     Qoder,
+    /// MiniMax Code (`mcode`) — mcode reads hooks only from plugins, so
+    /// `--apply` writes a local `ai-memory` plugin under
+    /// `$MINIMAX_DATA_DIR/plugins` (default `~/.minimax/plugins/ai-memory`):
+    /// a `.claude-plugin/plugin.json` manifest and a Claude Code-shaped
+    /// `hooks/hooks.json`. mcode discovers and enables it on its own and
+    /// sends Claude Code-shaped payloads on stdin with a cleared
+    /// environment, so each entry runs ai-memory's native `hook` command
+    /// with the server, data dir and agent baked in; there is no script
+    /// bundle. SessionStart stdout carries the handoff, in the TUI, `exec`
+    /// and `mcode acp` alike.
+    #[value(name = "mcode", alias = "minimax-code")]
+    Mcode,
+    /// JetBrains Junie CLI (`junie`) — lifecycle hooks merged into the `hooks`
+    /// key of `$JUNIE_HOME/config.json` (default `~/.junie/config.json`). Junie
+    /// sends Claude Code-shaped JSON on stdin and delivers handoffs via
+    /// `UserPromptSubmit` (`hookSpecificOutput.additionalContext`).
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
 }
 
 impl AgentChoice {
@@ -2920,6 +2972,8 @@ impl AgentChoice {
             Self::Cline => AgentKind::Cline,
             Self::QwenCode => AgentKind::QwenCode,
             Self::Qoder => AgentKind::Qoder,
+            Self::Mcode => AgentKind::MinimaxCode,
+            Self::Junie => AgentKind::Junie,
         }
     }
 
@@ -2946,7 +3000,7 @@ impl AgentChoice {
             | Self::IbmBob
             | Self::Cline
             | Self::QwenCode => None,
-            Self::Qoder => None,
+            Self::Qoder | Self::Mcode | Self::Junie => None,
             _ => Some(self.kind().as_str()),
         }
     }
@@ -3192,6 +3246,21 @@ pub enum McpClient {
     /// with `install-hooks --agent workbuddy` for lifecycle capture.
     #[value(name = "workbuddy", alias = "work-buddy")]
     WorkBuddy,
+    /// MiniMax Code (`mcode`) — `$MINIMAX_DATA_DIR/mcp.json` (default
+    /// `~/.minimax/mcp.json`), servers under the root `mcpServers` map with
+    /// `type: "http"` + `url` and an optional `headers` bearer, the shape
+    /// Claude Code uses. The TUI, `mcode exec` and `mcode acp` share the
+    /// file. Pair with `install-hooks --agent mcode` for lifecycle capture.
+    #[value(name = "mcode", alias = "minimax-code")]
+    Mcode,
+    /// JetBrains Junie CLI (`junie`) — user-level `$JUNIE_HOME/mcp/mcp.json`
+    /// (default `~/.junie/mcp/mcp.json`), servers under the root `mcpServers`
+    /// map with `url` + optional `headers` (no `type` field for HTTP, per
+    /// Junie's MCP configuration reference). Pair with
+    /// `install-hooks --agent junie` for lifecycle capture and
+    /// `UserPromptSubmit` handoff delivery.
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
     /// GitHub Copilot CLI — `$COPILOT_HOME/mcp-config.json` (default
     /// `~/.copilot/mcp-config.json`), servers under the root `mcpServers` map
     /// with `type: "http"` + `url` + optional `headers` (#1040). Pair with
@@ -3259,8 +3328,8 @@ pub enum McpClient {
     #[value(alias = "deepseek-harness", alias = "deepseek_harness")]
     Dsh,
     /// Hermes Agent (Nous Research) — the `mcp_servers:` map of the Hermes
-    /// home's `config.yaml`. Print-only (--apply is refused): ai-memory has
-    /// no YAML editor for that file, which the operator also edits. The entry
+    /// home's `config.yaml`. Use `--apply` to add the missing entry with a
+    /// backup, or omit it to preview the YAML. The entry
     /// is a stdio `ai-memory mcp-bridge --no-session-id`, so it carries no
     /// token. Lifecycle capture is installed separately with `install-hooks
     /// --agent hermes`.
@@ -3304,6 +3373,8 @@ pub enum LlmProviderChoice {
     Gemini,
     /// Google Gemini through Vertex AI (Google Cloud billing, `gcloud` credentials).
     Vertex,
+    /// Amazon Bedrock Converse API (`AWS_BEARER_TOKEN_BEDROCK` + `AWS_REGION`).
+    Bedrock,
     /// OpenAI-compatible local (Ollama, vLLM, LM Studio).
     OpenaiCompat,
     /// OpenAI ChatGPT/Codex OAuth backend.
@@ -3781,7 +3852,7 @@ pub struct InstallHooksArgs {
     pub project_strategy: Option<ProjectStrategyArg>,
     /// Capture a sanitized excerpt of the assistant's final turn through the
     /// native Stop hook. Supported for Claude Code, Codex, OpenCode 2,
-    /// Antigravity CLI, and Pi on a native platform. The server must also set
+    /// Antigravity CLI, Junie, and Pi on a native platform. The server must also set
     /// `capture_assistant = true`. A bare re-apply preserves an existing
     /// opt-in. Default off.
     #[arg(long)]
@@ -4107,6 +4178,11 @@ pub struct WritePageArgs {
     /// `pre-push hook`), which keeps it out of the session-start digest.
     #[arg(long = "enforced-by")]
     pub enforced_by: Option<String>,
+    /// Repeatable: reviewed text to keep from redaction in this write only.
+    /// Works like a `[sanitize].allowlist` entry; a value that keeps no
+    /// redaction fails the write.
+    #[arg(long = "allow-text")]
+    pub allow_text: Vec<String>,
     /// Workspace name (auto-created if absent).
     #[arg(long)]
     pub workspace: Option<String>,
@@ -5697,6 +5773,27 @@ mod tests {
     }
 
     #[test]
+    fn mcode_install_hooks_and_mcp_parse_with_both_aliases() {
+        for alias in ["mcode", "minimax-code"] {
+            let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallHooks(args) = hooks.command else {
+                panic!("expected install-hooks");
+            };
+            assert_eq!(args.agent, AgentChoice::Mcode);
+            assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::MinimaxCode);
+            assert_eq!(args.agent.script_hook_subdir(), None);
+
+            let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallMcp(args) = mcp.command else {
+                panic!("expected install-mcp");
+            };
+            assert_eq!(args.client, McpClient::Mcode);
+        }
+    }
+
+    #[test]
     fn qoder_install_hooks_and_mcp_parse() {
         let hooks =
             Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", "qoder"]).unwrap();
@@ -5712,6 +5809,41 @@ mod tests {
             panic!("expected install-mcp");
         };
         assert_eq!(args.client, McpClient::Qoder);
+    }
+
+    #[test]
+    fn junie_install_hooks_mcp_skills_and_run_parse_with_both_aliases() {
+        for alias in ["junie", "junie-cli"] {
+            let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallHooks(args) = hooks.command else {
+                panic!("expected install-hooks");
+            };
+            assert_eq!(args.agent, AgentChoice::Junie);
+            assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::Junie);
+            assert_eq!(args.agent.script_hook_subdir(), None);
+
+            let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallMcp(args) = mcp.command else {
+                panic!("expected install-mcp");
+            };
+            assert_eq!(args.client, McpClient::Junie);
+
+            let skills = Cli::try_parse_from(["ai-memory", "install-skills", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallSkills(args) = skills.command else {
+                panic!("expected install-skills");
+            };
+            assert_eq!(args.agent, InstallSkillsAgent::Junie);
+
+            let run = Cli::try_parse_from(["ai-memory", "run", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::Run(args) = run.command else {
+                panic!("expected run");
+            };
+            assert_eq!(args.harness, Some(RunHarnessChoice::Junie));
+        }
     }
 
     #[test]

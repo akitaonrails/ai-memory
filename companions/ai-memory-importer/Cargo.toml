@@ -14,6 +14,7 @@ clap = { version = "4", features = ["derive", "env"] }
 htmlize = { version = "1.1", features = ["unescape"] }
 # Pure-Rust text-layer extraction. It does not OCR scanned/image-only PDFs.
 lopdf = { version = "0.45", default-features = false }
+pulldown-cmark = { version = "0.12", default-features = false }
 quick-xml = "0.42"
 libc = "0.2"
 # Native roots, matching the workspace: the importer POSTs to the same server

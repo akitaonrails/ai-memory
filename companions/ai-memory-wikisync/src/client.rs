@@ -51,6 +51,10 @@ const EPOCH: &str = "1970-01-01T00:00:00Z";
 const RECENT_LIMIT: usize = 100;
 /// Bound on cursor rounds so a hostile server cannot loop the client.
 const MAX_LIST_ROUNDS: usize = 1_000;
+/// Bound on any `/api/v1` response body buffered by the client. Twice
+/// [`crate::MAX_BODY_BYTES`] leaves room for JSON framing around an 8 MiB page
+/// while refusing an unbounded listing or page response before exhausting memory.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One row of the pages listing (`PageSummary` in `docs/frontend-api.md`).
@@ -238,10 +242,7 @@ impl ApiClient {
             }
             let url = self.api_url(workspace, project, &["recent"], &query)?;
             let response = self.send(&url, None, "check --workspace/--project").await?;
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| anyhow!("reading {} failed: {e}", url.as_str()))?;
+            let bytes = read_capped_bytes(response, &url).await?;
             let first = bytes
                 .iter()
                 .find(|byte| !byte.is_ascii_whitespace())
@@ -252,7 +253,8 @@ impl ApiClient {
                 // Its array cannot establish that any other page is absent.
                 let url = self.api_url(workspace, project, &["pages"], &[])?;
                 let response = self.send(&url, None, "check --workspace/--project").await?;
-                let pages: Vec<PageSummary> = response.json().await.map_err(|e| {
+                let bytes = read_capped_bytes(response, &url).await?;
+                let pages: Vec<PageSummary> = serde_json::from_slice(&bytes).map_err(|e| {
                     anyhow!(
                         "legacy page listing from {} is malformed: {e}",
                         url.as_str()
@@ -310,7 +312,8 @@ impl ApiClient {
         if response.status() == StatusCode::NOT_MODIFIED {
             return Ok(PageRead { page: None, etag });
         }
-        let page: ApiPage = response.json().await.map_err(|e| {
+        let bytes = read_capped_bytes(response, &url).await?;
+        let page: ApiPage = serde_json::from_slice(&bytes).map_err(|e| {
             anyhow!(
                 "page read from {} returned malformed JSON: {e}",
                 url.as_str()
@@ -391,6 +394,34 @@ impl ContextBuild for Result<reqwest::Client, reqwest::Error> {
     }
 }
 
+async fn read_capped_bytes(mut response: reqwest::Response, url: &Url) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        bail!(
+            "response from {} exceeds {MAX_RESPONSE_BYTES} bytes",
+            url.as_str()
+        );
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("reading {} failed: {e}", url.as_str()))?;
+        let Some(chunk) = chunk else { break };
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            bail!(
+                "response from {} exceeds {MAX_RESPONSE_BYTES} bytes",
+                url.as_str()
+            );
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ApiClient, cleartext_bearer_risk};
@@ -449,5 +480,80 @@ mod tests {
             let (_, warning) = ApiClient::build_with_warning(loopback, Some("tok".into())).unwrap();
             assert_eq!(warning, None, "{loopback}");
         }
+    }
+
+    #[tokio::test]
+    async fn api_client_refuses_oversized_response_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        const HUGE: usize = super::MAX_RESPONSE_BYTES + 64 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // (1) Content-Length over 16 MiB on list_pages.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            let _ = s1.read(&mut scratch).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {HUGE}\r\nconnection: close\r\n\r\n"
+            );
+            let _ = s1.write_all(head.as_bytes()).await;
+            let _ = s1.shutdown().await;
+
+            // (2) Chunked stream over 16 MiB on read_page.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut scratch).await;
+            if s2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .is_ok()
+            {
+                let chunk = [b'x'; 64 * 1024];
+                let prefix = format!("{:x}\r\n", chunk.len());
+                let mut sent = 0;
+                while sent < HUGE {
+                    if s2.write_all(prefix.as_bytes()).await.is_err()
+                        || s2.write_all(&chunk).await.is_err()
+                        || s2.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                    sent += chunk.len();
+                }
+            }
+            let _ = s2.shutdown().await;
+
+            // (3) Control: under-cap read_page succeeds.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut scratch).await;
+            let body = r#"{"id":"v1","path":"notes/a.md","body_markdown":"hello"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s3.write_all(resp.as_bytes()).await;
+            let _ = s3.shutdown().await;
+        });
+
+        let client = ApiClient::new(&format!("http://{addr}"), None).unwrap();
+        let err = client.list_pages("w", "p").await.unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        let err = client
+            .read_page("w", "p", "notes/a.md", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        let ok = client
+            .read_page("w", "p", "notes/a.md", None)
+            .await
+            .unwrap();
+        assert_eq!(ok.page.unwrap().body_markdown, "hello");
+        server.await.unwrap();
     }
 }

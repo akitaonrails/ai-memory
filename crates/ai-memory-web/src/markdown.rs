@@ -6,6 +6,8 @@
 //! prompts, hooks, or LLM output), so raw HTML is escaped and unsafe
 //! link schemes are neutralised.
 
+mod mermaid;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
@@ -25,8 +27,18 @@ use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 /// unless the target carries its own scope. `[[_global:path]]` always
 /// points at the `_global` project in the default workspace. Wikilinks
 /// inside fenced code blocks and inline code are left as literal text.
+/// Ordinary relative Markdown links on `page` resolve as the link index
+/// resolves them (`ai_memory_wiki::resolve_markdown_link_path`), asking
+/// `page_exists` whether a page of this project exists.
 #[must_use]
-pub fn render_document(body: &str, workspace: &str, project: &str) -> Rendered {
+pub fn render_document(
+    body: &str,
+    workspace: &str,
+    project: &str,
+    page: &PagePath,
+    page_exists: &dyn Fn(&PagePath) -> bool,
+    diagrams: Option<&ai_memory_core::i18n::Localizer>,
+) -> Rendered {
     // Rewrite `[[wikilinks]]` into ordinary markdown links BEFORE parsing.
     // pulldown-cmark consumes `[...]` as reference-link syntax, so the brackets
     // never survive as a single text node — preprocessing the source is the
@@ -38,9 +50,13 @@ pub fn render_document(body: &str, workspace: &str, project: &str) -> Rendered {
     let mut with_headings = HeadingIdAssigner::new(parser);
     let sanitized = with_headings
         .by_ref()
-        .map(|event| sanitize_event(event, workspace, project));
+        .map(|event| sanitize_event(event, workspace, project, page, page_exists));
     let mut out = String::with_capacity(body.len() + body.len() / 4);
-    html::push_html(&mut out, sanitized);
+    if let Some(i18n) = diagrams {
+        html::push_html(&mut out, mermaid::diagrams(sanitized, i18n));
+    } else {
+        html::push_html(&mut out, sanitized);
+    }
     Rendered {
         html: out,
         outline: with_headings.outline,
@@ -50,7 +66,8 @@ pub fn render_document(body: &str, workspace: &str, project: &str) -> Rendered {
 /// [`render_document`] without the outline.
 #[cfg(test)]
 fn render(body: &str, workspace: &str, project: &str) -> String {
-    render_document(body, workspace, project).html
+    let root_page = PagePath::new("index.md").expect("valid page path");
+    render_document(body, workspace, project, &root_page, &|_| false, None).html
 }
 
 /// Render bundled product docs with repository-aware links, without wiki routing.
@@ -120,27 +137,33 @@ pub struct OutlineEntry {
     pub id: String,
 }
 
-/// The GFM-ish parser options the page renders with. The wikilink
-/// preprocessor parses with the same ones, so it skips exactly the code
-/// the renderer will show as code.
+/// The GFM-ish parser options the page renders with. The wiki crate owns
+/// them: its link index and export rewriter, and the wikilink preprocessor
+/// here, parse with the same ones, so all skip exactly the code the
+/// renderer will show as code.
 fn options() -> Options {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_FOOTNOTES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
-    opts.insert(Options::ENABLE_SMART_PUNCTUATION);
-    opts
+    ai_memory_wiki::markdown_options()
 }
 
 /// Rewrite a relative in-wiki link target (a page like `concepts/foo.md`
 /// or a namespace directory like `_lint/`) to a project-scoped URL, so it
 /// resolves under the web mount's `<base href>` instead of against it. An
 /// external URL, anchor, absolute path, or anything with a scheme is left
-/// for [`safe_url`] to handle. Targets are treated as project-root
-/// relative — the same convention `[[wikilinks]]` use — which is what the
-/// OKF bundle-index page and generated cross-references rely on (#603).
-fn scope_relative_link<'a>(dest: CowStr<'a>, workspace: &str, project: &str) -> CowStr<'a> {
+/// for [`safe_url`] to handle. Targets resolve as the link index resolves
+/// them (`ai_memory_wiki::resolve_markdown_link_path`), so a page's body
+/// links open the pages its related links list (#2839): `./` and `../`
+/// from the page's directory, a bare target from the project root unless
+/// only the page beside it exists. The project-root reading is what the
+/// OKF bundle index and generated cross-references rely on (#603).
+/// `[[wikilinks]]` reach this already scoped by the preprocessor, which
+/// keeps them project-root relative.
+fn scope_relative_link<'a>(
+    dest: CowStr<'a>,
+    workspace: &str,
+    project: &str,
+    page: &PagePath,
+    page_exists: &dyn Fn(&PagePath) -> bool,
+) -> CowStr<'a> {
     let trimmed = dest.trim();
     // Leave anchors, absolute paths, network paths, and any scheme
     // (http:, mailto:, javascript:, …) to safe_url.
@@ -167,29 +190,30 @@ fn scope_relative_link<'a>(dest: CowStr<'a>, workspace: &str, project: &str) -> 
         return CowStr::Borrowed("#");
     };
     let decoded_path = decoded.as_ref();
-    if decoded_path.is_empty()
-        || decoded_path.contains("..")
-        || decoded_path.starts_with('/')
-        || decoded_path.contains(['\\', ':'])
-    {
+    // A target that names nothing or climbs above the project root names no
+    // page here. It is left as written, unless decoding changed it.
+    let resolved = (!decoded_path.is_empty()
+        && !decoded_path.starts_with('/')
+        && !decoded_path.contains(['\\', ':']))
+    .then(|| {
+        ai_memory_wiki::resolve_markdown_link_path(
+            page,
+            decoded_path.trim_end_matches('/'),
+            page_exists,
+        )
+    })
+    .flatten();
+    let Some(resolved) = resolved else {
         return if decoded_path == path_part {
             dest
         } else {
             CowStr::Borrowed("#")
         };
-    }
-    let mut path_part = decoded_path.trim_end_matches('/');
-    while let Some(rest) = path_part.strip_prefix("./") {
-        path_part = rest;
-    }
-    // `.//x` would leave a leading `/` and an empty first segment.
-    if path_part.is_empty() || path_part == "." || path_part.starts_with('/') {
-        return dest;
-    }
+    };
     CowStr::Boxed(
         format!(
             "{}{suffix}",
-            crate::templates::page_href(workspace, project, path_part)
+            crate::templates::page_href(workspace, project, &resolved)
         )
         .into_boxed_str(),
     )
@@ -223,19 +247,13 @@ fn preprocess_wikilinks(body: &str, workspace: &str, project: &str) -> String {
 
 /// Byte ranges of `body` the renderer shows verbatim (fenced and indented
 /// code blocks, inline-code spans, raw HTML blocks) as its parser reads
-/// them, in document order and without overlap.
+/// them, in document order and without overlap. The wiki's link index and
+/// export rewriter read code from the same scan (#3041).
 fn literal_ranges(body: &str) -> Vec<Range<usize>> {
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (event, range) in Parser::new_ext(body, options()).into_offset_iter() {
-        if matches!(
-            event,
-            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) | Event::Code(_)
-        ) && ranges.last().is_none_or(|last| range.start >= last.end)
-        {
-            ranges.push(range);
-        }
-    }
-    ranges
+    ai_memory_wiki::literal_ranges(body)
+        .into_iter()
+        .map(|(range, _)| range)
+        .collect()
 }
 
 /// Rewrite the wikilinks of a run of non-code text one line at a time, so
@@ -602,8 +620,16 @@ fn slugify(text: &str) -> String {
     }
 }
 
-fn sanitize_event<'a>(event: Event<'a>, workspace: &str, project: &str) -> Event<'a> {
-    sanitize_event_with_links(event, |url| scope_relative_link(url, workspace, project))
+fn sanitize_event<'a>(
+    event: Event<'a>,
+    workspace: &str,
+    project: &str,
+    page: &PagePath,
+    page_exists: &dyn Fn(&PagePath) -> bool,
+) -> Event<'a> {
+    sanitize_event_with_links(event, |url| {
+        scope_relative_link(url, workspace, project, page, page_exists)
+    })
 }
 
 fn sanitize_event_with_links<'a>(
@@ -1374,6 +1400,44 @@ mod tests {
         );
     }
 
+    /// #3041: the page links exactly what the engine indexes. The body from
+    /// the report mixes code a line scan cannot see with indented prose; the
+    /// renderer and `extract_links` must agree on every wikilink in it.
+    #[test]
+    fn rendered_links_match_the_engine_link_index() {
+        let body = "Keep [[notes/live]].\n\n    code [[notes/indented]]\n\n\
+                    > ~~~text\n> [[notes/quoted]]\n> ~~~\n\n\
+                    Here is `spanning\n[[notes/multiline]]\nmore` code.\n\n\
+                    `[[notes/inline]]`\n\n~~~text\n[[notes/fenced]]\n~~~\n\n\
+                    * Item\n    * [[notes/list]]\n\n\
+                    Paragraph\n    with [[notes/continuation]] on an indented line.\n";
+        let html = render(body, "default", "scratch");
+        let page = ai_memory_core::PagePath::new("guides/sample.md").unwrap();
+        let indexed: Vec<String> = ai_memory_wiki::extract_links(body, &page)
+            .into_iter()
+            .map(|link| link.path.as_str().to_owned())
+            .collect();
+        for name in [
+            "live",
+            "indented",
+            "quoted",
+            "multiline",
+            "inline",
+            "fenced",
+            "list",
+            "continuation",
+        ] {
+            let target = format!("notes/{name}.md");
+            let linked = html.contains(&format!(r#"href="w/default/scratch/p/{target}""#));
+            assert_eq!(
+                linked,
+                indexed.contains(&target),
+                "{target}: rendered link and index disagree in {html}"
+            );
+        }
+        assert_eq!(indexed.len(), 3, "{indexed:?}");
+    }
+
     /// Four spaces of indent make a code block only where CommonMark says
     /// so. A nested list item written with four spaces, and a paragraph's
     /// continuation line, are text: the engine's link extractor indexes the
@@ -1503,6 +1567,79 @@ mod tests {
         );
     }
 
+    /// #2839: a `./` or `../` link resolves from the page's directory; a bare
+    /// one on a nested page opens the project-root page when it exists, else
+    /// the page beside the linking page when that exists, else the root page.
+    /// Wikilinks stay project-root relative.
+    #[test]
+    fn nested_page_links_resolve_root_first_then_beside_the_page() {
+        let nested = PagePath::new("concepts/a.md").unwrap();
+        let root = PagePath::new("index.md").unwrap();
+        let cases: &[(&PagePath, &str, &[&str], &str)] = &[
+            (&nested, "[x](b.md)", &["b.md", "concepts/b.md"], "p/b.md"),
+            (&nested, "[x](b.md)", &["b.md"], "p/b.md"),
+            (&nested, "[x](b.md)", &["concepts/b.md"], "p/concepts/b.md"),
+            (&nested, "[x](b.md)", &[], "p/b.md"),
+            (&nested, "[x](b)", &["concepts/b.md"], "p/concepts/b"),
+            (
+                &nested,
+                "[x](sub/c.md#s)",
+                &["concepts/sub/c.md"],
+                "p/concepts/sub/c.md#s",
+            ),
+            (
+                &nested,
+                "[x](concepts/other.md)",
+                &[],
+                "p/concepts/other.md",
+            ),
+            (&nested, "[x](./b.md)", &["b.md"], "p/concepts/b.md"),
+            (&nested, "[x](%2e/b.md)", &["b.md"], "p/concepts/b.md"),
+            (&nested, "[x](../y.md)", &["concepts/y.md"], "p/y.md"),
+            (&nested, "[x](%2e%2e/z.md)", &[], "p/z.md"),
+            (&nested, "[x](../x/../y.md)", &[], "p/y.md"),
+            (
+                &nested,
+                "[x](<../decisions/my note.md#details>)",
+                &[],
+                "p/decisions/my%20note.md#details",
+            ),
+            (&nested, "[[b.md|x]]", &["concepts/b.md"], "p/b.md"),
+            (&root, "[x](b.md)", &["concepts/b.md"], "p/b.md"),
+            (
+                &root,
+                "[x](concepts/b.md)",
+                &["concepts/b.md"],
+                "p/concepts/b.md",
+            ),
+        ];
+        for (page, body, existing, href) in cases {
+            let exists = |path: &PagePath| existing.contains(&path.as_str());
+            let html = render_document(body, "default", "scratch", page, &exists, None).html;
+            assert!(
+                html.contains(&format!(r#"href="w/default/scratch/{href}""#)),
+                "{page} {body} with {existing:?} should open {href}: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_page_links_above_the_project_root_are_not_scoped() {
+        let page = PagePath::new("concepts/a.md").unwrap();
+        let html = render_document(
+            "[up](../../x.md) [enc](%2e%2e/%2e%2e/x.md)",
+            "default",
+            "scratch",
+            &page,
+            &|_| true,
+            None,
+        )
+        .html;
+        assert!(!html.contains("w/default/scratch/p/"), "{html}");
+        assert!(html.contains(r#"href="../../x.md""#), "{html}");
+        assert!(html.contains(r##"href="#""##), "{html}");
+    }
+
     #[test]
     fn relative_link_with_leading_dot_slash_never_yields_an_empty_segment() {
         let html = render("[a](.//x.md) and [b](././y.md)", "default", "scratch");
@@ -1613,7 +1750,14 @@ mod tests {
     #[test]
     fn outline_ids_are_the_ids_rendered_on_the_headings() {
         let md = "## Intro\n\ntext\n\n### Intro\n\n## Intro\n\n## `Code` & more";
-        let rendered = render_document(md, "default", "scratch");
+        let rendered = render_document(
+            md,
+            "default",
+            "scratch",
+            &PagePath::new("index.md").unwrap(),
+            &|_| false,
+            None,
+        );
         let ids: Vec<&str> = rendered.outline.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, ["intro", "intro-1", "intro-2", "code-more"]);
         let levels: Vec<u8> = rendered.outline.iter().map(|h| h.level).collect();
@@ -1657,7 +1801,14 @@ mod reference_document_tests {
                 .contains(r#"href="other.md#nix--nixos">other</a>"#)
         );
 
-        let wiki = super::render_document(body, "default", "scratch");
+        let wiki = super::render_document(
+            body,
+            "default",
+            "scratch",
+            &ai_memory_core::PagePath::new("index.md").unwrap(),
+            &|_| false,
+            None,
+        );
         assert!(wiki.html.contains(r##"href="#nix--nixos">GitHub</a>"##));
     }
 

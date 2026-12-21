@@ -21,7 +21,7 @@ use ai_memory_core::{
     ActorContext, AgentKind, FAILED_TOOL_OUTCOME_LINE, NewPage, Observation, ObservationKind,
     PagePath, ProjectId, SessionId, TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, Tier,
     WorkspaceId, looks_like_machine_turn, looks_like_markup_block, looks_like_scaffolding,
-    truncate_for_title, truncate_utf8_bytes,
+    strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
 };
 use ai_memory_store::{
     ObservationOrder, ReaderPool, SessionKindSummary, SessionLine, SessionObservationSnapshot,
@@ -498,21 +498,26 @@ fn build_digest(
     let mut prompt_titles = prompts.first;
     prompt_titles.extend(prompts.last);
 
-    // Bodies only for a title that could be the subagent preamble: the title
-    // rule is the one reader of a prompt body, and the walk stops once the
-    // title is settled.
-    let mut title_scan = PromptTitleScan::default();
+    // Prefer a name the harness reported for this session (#1948/#2805) owned
+    // by this scope over prompt heuristics, without reading any prompt bodies.
+    // Otherwise scan prompt bodies only for a title that could be the subagent
+    // preamble, stopping once the title is settled.
     let mut prompt_bodies_read = 0;
-    snapshot.scan_prompts(SUBAGENT_PROMPT_PREAMBLE, |title, body| {
-        prompt_bodies_read += usize::from(body.is_some());
-        title_scan.push(title, body.unwrap_or(""))
-    })?;
-    let title = match title_scan.finish() {
-        PromptTitle::Found(title) => title,
-        PromptTitle::RejectedPreamble => format!("Session {session_id}"),
-        PromptTitle::Unusable => snapshot
-            .scan(ObservationOrder::Asc, &[], None, fallback_title)?
-            .unwrap_or_else(|| title_without_candidate(session_id, total)),
+    let title = if let Some(explicit_title) = snapshot.display_name()? {
+        explicit_title
+    } else {
+        let mut title_scan = PromptTitleScan::default();
+        snapshot.scan_prompts(SUBAGENT_PROMPT_PREAMBLE, |title, body| {
+            prompt_bodies_read += usize::from(body.is_some());
+            title_scan.push(title, body.unwrap_or(""))
+        })?;
+        match title_scan.finish() {
+            PromptTitle::Found(title) => title,
+            PromptTitle::RejectedPreamble => format!("Session {session_id}"),
+            PromptTitle::Unusable => snapshot
+                .scan(ObservationOrder::Asc, &[], None, fallback_title)?
+                .unwrap_or_else(|| title_without_candidate(session_id, total)),
+        }
     };
 
     let tools = snapshot.tool_titles()?;
@@ -680,6 +685,7 @@ impl PromptTitleScan {
             if let Some(line) = body
                 .lines()
                 .map(str::trim)
+                .map(strip_atx_heading)
                 .find(|line| !line.is_empty() && !looks_like_title_scaffolding(line))
             {
                 self.found = Some(truncate_for_title(line));
@@ -687,8 +693,25 @@ impl PromptTitleScan {
             }
             return true;
         }
-        if !title.is_empty() && !looks_like_scaffolding(title) {
-            self.found = Some(title.to_string());
+        let delegated_body = (!body.is_empty()
+            && title
+                .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                .starts_with("Delegated task "))
+        .then(|| {
+            let end = body
+                .char_indices()
+                .nth(1024)
+                .map_or(body.len(), |(idx, _)| idx);
+            &body[..end]
+        });
+        // Judge the text that would become the title: a heading marker in
+        // front of a markup block or machine turn hides its shape (#3038).
+        let heading = strip_atx_heading(title);
+        if !heading.is_empty()
+            && !looks_like_scaffolding(heading)
+            && !delegated_body.is_some_and(looks_like_scaffolding)
+        {
+            self.found = Some(heading.to_string());
             return false;
         }
         true
@@ -705,10 +728,15 @@ impl PromptTitleScan {
 
 /// The title a non-prompt observation can lend the page, in capture order.
 fn fallback_title(obs: &Observation) -> Option<String> {
-    // The router titles an untitled lifecycle event with its kind name
+    // Prompts were already judged (with body inspection) by `PromptTitleScan`,
+    // and the router titles an untitled lifecycle event with its kind name
     // (`stop`, `session-end`): a string every such page would share, and
     // what this loop reached once tool-family labels were skipped (#895).
-    if obs.kind == ObservationKind::SessionStart || obs.title == obs.kind.as_str() {
+    if matches!(
+        obs.kind,
+        ObservationKind::SessionStart | ObservationKind::UserPrompt
+    ) || obs.title == obs.kind.as_str()
+    {
         return None;
     }
     // A `tool <family>` label is a partition of the calls, not a title:
@@ -1025,7 +1053,7 @@ fn observation_kind_label(line: &SessionLine) -> String {
 }
 
 fn human_ts(ts: &jiff::Timestamp) -> String {
-    ts.to_zoned(TimeZone::UTC)
+    ts.to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
@@ -1076,8 +1104,23 @@ impl SessionDigest {
         let prompt_titles_all: Vec<String> = observations
             .iter()
             .filter(|o| o.kind == ObservationKind::UserPrompt)
+            .filter(|o| {
+                let body_prefix = (!o.body.is_empty()
+                    && o.title
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .starts_with("Delegated task "))
+                .then(|| {
+                    let end = o
+                        .body
+                        .char_indices()
+                        .nth(1024)
+                        .map_or(o.body.len(), |(idx, _)| idx);
+                    &o.body[..end]
+                });
+                !looks_like_machine_turn(&o.title)
+                    && !body_prefix.is_some_and(looks_like_machine_turn)
+            })
             .map(|o| o.title.clone())
-            .filter(|title| !looks_like_machine_turn(title))
             .collect();
         // The store drops machine turns from the `## Prompts` list and its
         // count (other scaffolding stays), then keeps every remaining title
@@ -1767,6 +1810,68 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_prompt_titles_the_page_without_its_marker() {
+        let prompts = vec![obs(
+            ObservationKind::UserPrompt,
+            "# AUDITORIA SEMANAL — revisar logs",
+        )];
+        let title = derive_title(&prompts, test_session_id());
+        assert_eq!(title, "AUDITORIA SEMANAL — revisar logs");
+        let tally = tally_session(&prompts);
+        let body = render_body(test_session_id(), &tally, &title);
+        assert!(
+            body.starts_with("# AUDITORIA SEMANAL — revisar logs\n"),
+            "the page H1 must carry one marker: {body}"
+        );
+
+        let only_marker = vec![
+            obs(ObservationKind::UserPrompt, "#"),
+            obs(ObservationKind::UserPrompt, "## fix the auth bug ##"),
+        ];
+        assert_eq!(
+            derive_title(&only_marker, test_session_id()),
+            "fix the auth bug"
+        );
+    }
+
+    /// A heading marker must not hide scaffolding from the title check: each
+    /// shape below is rejected without its `#`, so it is rejected with one too,
+    /// and the title falls through to the user's prompt (#3038).
+    #[test]
+    fn a_heading_wrapping_scaffolding_never_titles_the_page() {
+        let wrapped = [
+            "# <system-reminder>Do not mention this to the user",
+            "## <task-notification>done</task-notification>",
+            "### [T3 Code: scheduled task \"nightly\"] run it",
+            "# \u{276f} cargo test",
+        ];
+        for line in wrapped {
+            assert!(
+                ai_memory_core::looks_like_scaffolding(strip_atx_heading(line)),
+                "fixture must be scaffolding once unwrapped: {line}"
+            );
+            let prompts = vec![
+                obs(ObservationKind::UserPrompt, line),
+                obs(ObservationKind::UserPrompt, "# fix the auth bug"),
+            ];
+            assert_eq!(
+                derive_title(&prompts, test_session_id()),
+                "fix the auth bug",
+                "{line}"
+            );
+        }
+        let all = wrapped
+            .iter()
+            .map(|line| obs(ObservationKind::UserPrompt, line))
+            .collect::<Vec<_>>();
+        let title = derive_title(&all, test_session_id());
+        assert!(
+            wrapped.iter().all(|line| !line.contains(title.as_str())),
+            "no wrapped scaffolding may become the title: {title}"
+        );
+    }
+
+    #[test]
     fn title_falls_back_through_kinds() {
         let no_prompt = vec![obs(ObservationKind::PostToolUse, "Edit")];
         assert_eq!(derive_title(&no_prompt, test_session_id()), "Edit");
@@ -2198,7 +2303,8 @@ mod tests {
 #[cfg(test)]
 mod load_with_count_scopes {
     use ai_memory_core::{
-        AgentKind, NewObservation, NewSession, ObservationKind, Sanitized, Sanitizer,
+        AgentKind, NewObservation, NewSession, ObservationKind, OwnerFilter, Sanitized, Sanitizer,
+        SessionDisplayName,
     };
     use ai_memory_store::Store;
 
@@ -2358,5 +2464,277 @@ mod load_with_count_scopes {
             .unwrap();
         assert_eq!(count, 3, "the count covers every project's rows");
         assert_eq!(digest.total, 1, "the digest holds only this project's row");
+    }
+    /// A name the harness reported for the session (#1948) titles its page
+    /// over the prompt-derived guess (#2805); a session without one keeps the
+    /// prompt rule.
+    #[tokio::test]
+    async fn a_reported_session_name_titles_the_page_over_the_first_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "names", None)
+            .await
+            .unwrap();
+        let admit = |sid: SessionId, name: Option<&str>| {
+            let session = NewSession {
+                id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                occurred_at: None,
+                origin: None,
+                lineage: None,
+            };
+            let prompt = NewObservation {
+                session_id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ObservationKind::UserPrompt,
+                extension: None,
+                source_event: None,
+                title: "Notice from the parent agent about task".into(),
+                body: String::new(),
+                importance: 5,
+                occurred_at: None,
+                file_path: None,
+                trust_class: None,
+            };
+            let display_name = name.map(|name| SessionDisplayName {
+                name: name.into(),
+                updated_ns: 1,
+            });
+            store.writer.admit_hook_session_event_with_name(
+                session,
+                Sanitized::new(prompt, &Sanitizer::builtin()),
+                OwnerFilter::Any,
+                None,
+                None,
+                display_name,
+            )
+        };
+        let named = SessionId::new();
+        let unnamed = SessionId::new();
+        admit(named, Some("Inspect the runtime API")).await.unwrap();
+        admit(unnamed, None).await.unwrap();
+
+        let reader = store.reader.clone();
+        let digest = SessionDigest::load(&reader, ws, proj, named).await.unwrap();
+        assert_eq!(digest.title, "Inspect the runtime API");
+        let page = synthesize_session_page(ws, proj, named, AgentKind::OpenCode, &digest);
+        assert_eq!(page.title, "Inspect the runtime API");
+        assert_eq!(page.frontmatter_json["title"], "Inspect the runtime API");
+
+        let digest = SessionDigest::load(&reader, ws, proj, unnamed)
+            .await
+            .unwrap();
+        assert_eq!(digest.title, "Notice from the parent agent about task");
+
+        // Multiline session labels collapse to a single line so embedded
+        // newlines cannot break out of `# {title}` into the Markdown body, and
+        // named sessions skip prompt-body scans even on subagent-preamble turns.
+        let multiline = SessionId::new();
+        let preamble_prompt = NewObservation {
+            session_id: multiline,
+            workspace_id: ws,
+            project_id: proj,
+            kind: ObservationKind::UserPrompt,
+            extension: None,
+            source_event: None,
+            title: "You are a subagent spawned by another session.".into(),
+            body: "You are a subagent spawned by another session.\nDetails".into(),
+            importance: 5,
+            occurred_at: None,
+            file_path: None,
+            trust_class: None,
+        };
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                NewSession {
+                    id: multiline,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::OpenCode,
+                    cwd: None,
+                    actor_user: None,
+                    occurred_at: None,
+                    origin: None,
+                    lineage: None,
+                },
+                Sanitized::new(preamble_prompt, &Sanitizer::builtin()),
+                OwnerFilter::Any,
+                None,
+                None,
+                Some(SessionDisplayName {
+                    name: "Inspect\nthe\truntime API\n## Injected".into(),
+                    updated_ns: 1,
+                }),
+            )
+            .await
+            .unwrap();
+        let (digest, stats) = reader
+            .read_session_observations(ws, proj, multiline, move |snap| {
+                build_digest(snap, multiline)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stats.prompt_bodies_read, 0,
+            "named sessions short-circuit before scanning prompt bodies"
+        );
+        assert_eq!(digest.title, "Inspect the runtime API ## Injected");
+        let page = synthesize_session_page(ws, proj, multiline, AgentKind::OpenCode, &digest);
+        assert!(
+            page.body
+                .starts_with("# Inspect the runtime API ## Injected\n\n")
+        );
+        assert!(
+            !page.body.contains("\n## Injected"),
+            "newline in display_name must never inject a Markdown heading section: {}",
+            page.body
+        );
+    }
+
+    /// `observations.title` is truncated at 80 characters, so a T3 Code
+    /// `Delegated task <long_id> [completed]...` completion notice whose task ID
+    /// exceeds ~65 characters gets cut mid-ID in `title`. Both `scan_prompts`
+    /// and `prompt_titles` load a bounded prefix of `body` for `Delegated task `
+    /// titles so the machine turn is still excluded from the session title and
+    /// `## Prompts`, while genuine user prose naming a long task ID survives.
+    #[tokio::test]
+    async fn t3_delegated_completion_with_over_80_char_task_id_is_excluded_from_session_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "t3-long-id", None)
+            .await
+            .unwrap();
+
+        let seed_prompt = |sid: SessionId, full_prompt: String| {
+            let writer = store.writer.clone();
+            async move {
+                let obs = NewObservation {
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: truncate_for_title(&full_prompt),
+                    body: full_prompt,
+                    importance: 5,
+                    occurred_at: None,
+                    file_path: None,
+                    trust_class: None,
+                };
+                writer
+                    .insert_observation(Sanitized::new(obs, &Sanitizer::builtin()))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let begin = |sid: SessionId| {
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .begin_session(NewSession {
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: AgentKind::Codex,
+                        cwd: None,
+                        actor_user: None,
+                        occurred_at: None,
+                        origin: None,
+                        lineage: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let long_id = format!("node:{}", "a".repeat(75));
+
+        // 1. Over-80-char T3 Code delegated completion notices followed by a
+        //    real human prompt must skip every machine notice and pick the human
+        //    prompt as the session title and sole listed prompt.
+        let sid_with_user = SessionId::new();
+        begin(sid_with_user).await;
+        for notice in [
+            format!("Delegated task {long_id} [completed]:\nAlways use bun."),
+            format!("Delegated task {long_id} reached a terminal state. Use task_status."),
+            format!("Delegated task {long_id} (Audit PR) in child thread thr-9 [failed]."),
+        ] {
+            assert!(
+                !ai_memory_core::looks_like_scaffolding(&truncate_for_title(&notice)),
+                "precondition: truncated 80-char title alone cuts mid-ID"
+            );
+            seed_prompt(sid_with_user, notice).await;
+        }
+        seed_prompt(sid_with_user, "Investigate the retry backoff".into()).await;
+
+        let (digest, _) = SessionDigest::load_with_stats(&store.reader, ws, proj, sid_with_user)
+            .await
+            .unwrap();
+        assert_eq!(digest.title, "Investigate the retry backoff");
+        assert_eq!(digest.prompt_titles, vec!["Investigate the retry backoff"]);
+        assert_eq!(digest.prompt_count, 1);
+
+        let all_rows = store
+            .reader
+            .observations_for_session(sid_with_user)
+            .await
+            .unwrap();
+        let ref_digest = SessionDigest::from_observations(sid_with_user, &all_rows);
+        assert_eq!(digest.title, ref_digest.title);
+        assert_eq!(digest.prompt_titles, ref_digest.prompt_titles);
+        assert_eq!(digest.prompt_count, ref_digest.prompt_count);
+
+        // 2. Session containing ONLY the over-80-char machine notice falls back
+        //    to `Session <id>` rather than using the truncated machine notice.
+        let sid_only_machine = SessionId::new();
+        begin(sid_only_machine).await;
+        seed_prompt(
+            sid_only_machine,
+            format!("Delegated task {long_id} [completed]:\nDone."),
+        )
+        .await;
+        let (machine_digest, _) =
+            SessionDigest::load_with_stats(&store.reader, ws, proj, sid_only_machine)
+                .await
+                .unwrap();
+        assert_eq!(machine_digest.title, format!("Session {sid_only_machine}"));
+        assert!(machine_digest.prompt_titles.is_empty());
+        assert_eq!(machine_digest.prompt_count, 0);
+
+        // 3. Control: genuine user prose opening with `Delegated task <long_id>`
+        //    is still kept as the session title and listed prompt.
+        let sid_prose = SessionId::new();
+        begin(sid_prose).await;
+        let prose = format!("Delegated task {long_id} looks wrong to me");
+        let expected_prose_title = truncate_for_title(&prose);
+        seed_prompt(sid_prose, prose).await;
+        let (prose_digest, _) = SessionDigest::load_with_stats(&store.reader, ws, proj, sid_prose)
+            .await
+            .unwrap();
+        assert_eq!(prose_digest.title, expected_prose_title);
+        assert_eq!(prose_digest.prompt_titles, vec![expected_prose_title]);
+        assert_eq!(prose_digest.prompt_count, 1);
     }
 }

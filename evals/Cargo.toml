@@ -23,6 +23,7 @@ async-trait.workspace = true
 clap.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
+sysinfo.workspace = true
 tempfile.workspace = true
 tokenizers.workspace = true
 candle-core.workspace = true

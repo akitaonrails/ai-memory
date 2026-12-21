@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, LinkTarget, PagePath};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{WikiError, WikiResult};
@@ -208,23 +209,28 @@ impl CodeFence {
 /// workspace), and ordinary markdown links such as
 /// `[label](../decisions/foo.md#anchor)`.
 /// External URLs, anchors, images, and non-markdown assets are ignored, and
-/// so is anything inside a fenced block or an inline code span, which the
-/// page shows as code rather than as a link.
+/// so is anything the page shows as code rather than as a link: fenced and
+/// indented code blocks and inline code spans, as [`code_ranges`] finds them.
 /// Returned values are normalised to wiki-root-relative [`LinkTarget`]s.
+///
+/// An ordinary link resolves as [`resolve_markdown_link_path`] reads it,
+/// here with no page known to exist, so a bare target on a nested page is
+/// read from the project root. Page writes use [`extract_all_links`], which
+/// consults the pages that do exist.
 #[must_use]
 pub fn extract_links(body: &str, page_path: &PagePath) -> Vec<LinkTarget> {
-    let mut out: BTreeSet<LinkKey> = BTreeSet::new();
-    let mut fence: Option<CodeFence> = None;
+    extract_links_with_pages(body, page_path, &|_| false)
+}
 
-    for line in body.lines() {
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            continue;
-        }
-        let line = blank_inline_code(line);
-        extract_wikilinks(&line, page_path, &mut out);
-        extract_markdown_links(&line, page_path, &mut out);
+fn extract_links_with_pages(
+    body: &str,
+    page_path: &PagePath,
+    page_exists: &dyn Fn(&PagePath) -> bool,
+) -> Vec<LinkTarget> {
+    let mut out: BTreeSet<LinkKey> = BTreeSet::new();
+    for line in blank_code(body).lines() {
+        extract_wikilinks(line, page_path, &mut out);
+        extract_markdown_links(line, page_path, page_exists, &mut out);
     }
 
     out.into_iter()
@@ -239,86 +245,132 @@ pub fn extract_links(body: &str, page_path: &PagePath) -> Vec<LinkTarget> {
         .collect()
 }
 
-/// `line` with each inline code span, backticks included, replaced by
-/// spaces. The web renderer shows `` `[[notes/x]]` `` as code, so indexing
-/// it minted a backlink the source page never offers and, for a
-/// `[[project:path]]` example, a broken-link lint finding. Blanking rather
-/// than cutting keeps a link whose label is code (`` [`foo`](foo.md) ``)
-/// intact. A run of backticks opens a span only a run of the same length
-/// closes (CommonMark 6.1); with no closer on the line it is literal text.
-/// A span that continues onto the next line is not seen, as the line-based
-/// fence check above does not see an indented code block either.
-fn blank_inline_code(line: &str) -> std::borrow::Cow<'_, str> {
-    let spans = inline_code_spans(line);
-    if spans.is_empty() {
-        return std::borrow::Cow::Borrowed(line);
+/// The CommonMark extensions the wiki's Markdown is read with. The web
+/// renderer parses with these too, so the code [`code_ranges`] finds is the
+/// code a reader sees.
+#[must_use]
+pub fn markdown_options() -> Options {
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_FOOTNOTES);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_SMART_PUNCTUATION);
+    opts
+}
+
+/// What a [`literal_ranges`] range holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Literal {
+    /// A fenced or indented code block, or an inline code span.
+    Code,
+    /// A raw HTML block.
+    Html,
+}
+
+/// Byte ranges of `body` a renderer shows verbatim (fenced and indented
+/// code blocks, inline code spans, raw HTML blocks), as the CommonMark
+/// parser reads them, in document order and without overlap.
+///
+/// A parser rather than a line scan decides, because what is code depends
+/// on context a line cannot see: four spaces open a code block after a
+/// blank line but continue a paragraph or nest a list item, a fence can sit
+/// inside a blockquote, and an inline span can cross a line break (#3041).
+#[must_use]
+pub fn literal_ranges(body: &str) -> Vec<(Range<usize>, Literal)> {
+    let mut ranges: Vec<(Range<usize>, Literal)> = Vec::new();
+    for (event, range) in Parser::new_ext(body, markdown_options()).into_offset_iter() {
+        let kind = match event {
+            Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => Literal::Code,
+            Event::Start(Tag::HtmlBlock) => Literal::Html,
+            _ => continue,
+        };
+        if ranges
+            .last()
+            .is_none_or(|(last, _)| range.start >= last.end)
+        {
+            ranges.push((range, kind));
+        }
     }
-    let mut out = String::with_capacity(line.len());
+    ranges
+}
+
+/// The [`Literal::Code`] ranges of `body`. Links are neither indexed nor
+/// rewritten inside them: the page shows them as code, so indexing one
+/// minted a backlink the page never offers, and rewriting one on export
+/// changed the example a reader copies. Raw HTML blocks keep the treatment
+/// they have always had here.
+fn code_ranges(body: &str) -> Vec<Range<usize>> {
+    literal_ranges(body)
+        .into_iter()
+        .filter(|(_, kind)| *kind == Literal::Code)
+        .map(|(range, _)| range)
+        .collect()
+}
+
+/// `body` with every code range blanked to spaces, line breaks kept, so
+/// a line-based link scan never sees code. Blanking rather than cutting
+/// keeps a link whose label is code (`` [`foo`](foo.md) ``) intact.
+fn blank_code(body: &str) -> std::borrow::Cow<'_, str> {
+    let ranges = code_ranges(body);
+    if ranges.is_empty() {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
     let mut copied = 0;
-    for span in spans {
-        out.push_str(&line[copied..span.start]);
-        out.extend(std::iter::repeat_n(' ', line[span.clone()].chars().count()));
-        copied = span.end;
+    for range in ranges {
+        out.push_str(&body[copied..range.start]);
+        out.extend(
+            body[range.clone()]
+                .chars()
+                .map(|c| if matches!(c, '\n' | '\r') { c } else { ' ' }),
+        );
+        copied = range.end;
     }
-    out.push_str(&line[copied..]);
+    out.push_str(&body[copied..]);
     std::borrow::Cow::Owned(out)
 }
 
-/// Byte ranges of inline code spans in `line`, in document order and
-/// without overlap. A run of `open` backticks opens a span; only a run of
-/// the same length closes it (CommonMark 6.1). A run with no matching
-/// closer on the line is literal text, not a span. Shared by
-/// [`blank_inline_code`] (link extraction) and the wikilink-to-Markdown
-/// rewriter so both treat "what the renderer shows as code" identically.
-fn inline_code_spans(line: &str) -> Vec<Range<usize>> {
-    if !line.contains('`') {
-        return Vec::new();
-    }
-    let bytes = line.as_bytes();
-    let run_at = |i: usize| bytes[i..].iter().take_while(|&&b| b == b'`').count();
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'`' {
-            i += 1;
-            continue;
+/// Copy `body` into `out`, copying code verbatim and handing everything
+/// else to `text` one line at a time (each piece keeps its line ending), so
+/// an unterminated `[[` never pairs with a `]]` on a later line or across a
+/// code span. Shared by every wikilink rewriter so they agree with
+/// [`extract_links`] about what counts as code.
+fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str, &mut String)) {
+    let mut pos = 0;
+    for range in code_ranges(body) {
+        for piece in body[pos..range.start].split_inclusive('\n') {
+            text(piece, out);
         }
-        let open = run_at(i);
-        let mut j = i + open;
-        let close = loop {
-            if j >= bytes.len() {
-                break None;
-            }
-            if bytes[j] == b'`' {
-                let run = run_at(j);
-                if run == open {
-                    break Some(j + run);
-                }
-                j += run;
-            } else {
-                j += 1;
-            }
-        };
-        match close {
-            Some(end) => {
-                spans.push(i..end);
-                i = end;
-            }
-            None => i += open,
-        }
+        out.push_str(&body[range.clone()]);
+        pos = range.end;
     }
-    spans
+    for piece in body[pos..].split_inclusive('\n') {
+        text(piece, out);
+    }
 }
+
+/// Version of what [`extract_all_links`] records for a page. Raise it with
+/// any change that makes an unchanged page yield a different link set: the
+/// server's startup repair ([`crate::Wiki::repair_link_index`]) then
+/// re-derives every stored page's links once. Stores that never recorded a
+/// version were indexed by the line scanner before #3041 (version 1 is the
+/// CommonMark code ranges; version 2 decodes character references in a
+/// Markdown link destination, #3070).
+pub const LINK_SCANNER_VERSION: i64 = 2;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
-/// new writer cannot forget the typed half.
+/// new writer cannot forget the typed half. `page_exists` tells whether a
+/// page in the source page's project exists, which decides how a bare
+/// Markdown link on a nested page resolves ([`resolve_markdown_link_path`]).
 pub fn extract_all_links(
     frontmatter: &serde_json::Value,
     body: &str,
     page_path: &PagePath,
+    page_exists: &dyn Fn(&PagePath) -> bool,
 ) -> Vec<LinkTarget> {
-    let mut links = extract_links(body, page_path);
+    let mut links = extract_links_with_pages(body, page_path, page_exists);
     links.extend(relation_links(frontmatter, Some(page_path)));
     links
 }
@@ -470,9 +522,9 @@ fn split_scope(target: &str) -> LinkKey {
 /// Links to a different project or workspace remain literal `[[...]]` text.
 /// This runs only on the exported copy.
 ///
-/// Skips fenced code blocks and inline code spans exactly like
-/// [`extract_links`] does, reusing the same fence/inline-code detection so
-/// the two never disagree about what counts as code. Malformed or empty
+/// Skips code exactly like [`extract_links`] does, reusing the same
+/// [`code_ranges`] so the two never disagree about what counts as code.
+/// Malformed or empty
 /// targets are left untouched, mirroring [`extract_links`]'s own leniency;
 /// this never panics on any body content.
 #[must_use]
@@ -482,19 +534,9 @@ pub fn rewrite_local_wikilinks(
     own_scope: (&str, &str),
 ) -> String {
     let mut out = String::with_capacity(body.len() + 64);
-    let mut fence: Option<CodeFence> = None;
-    for raw_line in body.split_inclusive('\n') {
-        let (line, terminator) = split_line_terminator(raw_line);
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            out.push_str(line);
-            out.push_str(terminator);
-            continue;
-        }
-        rewrite_wikilinks_in_line(line, page_path, own_scope, &mut out);
-        out.push_str(terminator);
-    }
+    rewrite_outside_code(body, &mut out, |text, out| {
+        rewrite_wikilinks_in_segment(text, page_path, own_scope, out);
+    });
     out
 }
 
@@ -508,22 +550,6 @@ fn split_line_terminator(raw: &str) -> (&str, &str) {
     } else {
         (raw, "")
     }
-}
-
-fn rewrite_wikilinks_in_line(
-    line: &str,
-    page_path: &PagePath,
-    own_scope: (&str, &str),
-    out: &mut String,
-) {
-    let code_spans = inline_code_spans(line);
-    let mut pos = 0;
-    for span in &code_spans {
-        rewrite_wikilinks_in_segment(&line[pos..span.start], page_path, own_scope, out);
-        out.push_str(&line[span.clone()]);
-        pos = span.end;
-    }
-    rewrite_wikilinks_in_segment(&line[pos..], page_path, own_scope, out);
 }
 
 fn rewrite_wikilinks_in_segment(
@@ -569,8 +595,8 @@ fn rewrite_wikilinks_in_segment(
 /// `(workspace, project, path)` key appears in `delink` with its plain label
 /// text: the `|label` when one is present, otherwise the raw target text.
 /// Every other wikilink — resolved cross-scope links and all same-project
-/// links included — is copied byte-identically, and fenced code blocks /
-/// inline code spans are skipped exactly as [`extract_links`] skips them, so
+/// links included — is copied byte-identically, and code is skipped
+/// exactly as [`extract_links`] skips it, so
 /// an example `[[project:path]]` shown as code is never rewritten.
 ///
 /// The consolidation apply path uses this to strip cross-scope links the
@@ -588,26 +614,9 @@ pub fn delink_wikilinks(
         return body.to_string();
     }
     let mut out = String::with_capacity(body.len());
-    let mut fence: Option<CodeFence> = None;
-    for raw_line in body.split_inclusive('\n') {
-        let (line, terminator) = split_line_terminator(raw_line);
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            out.push_str(line);
-            out.push_str(terminator);
-            continue;
-        }
-        let code_spans = inline_code_spans(line);
-        let mut pos = 0;
-        for span in &code_spans {
-            delink_wikilinks_in_segment(&line[pos..span.start], page_path, delink, &mut out);
-            out.push_str(&line[span.clone()]);
-            pos = span.end;
-        }
-        delink_wikilinks_in_segment(&line[pos..], page_path, delink, &mut out);
-        out.push_str(terminator);
-    }
+    rewrite_outside_code(body, &mut out, |text, out| {
+        delink_wikilinks_in_segment(text, page_path, delink, out);
+    });
     out
 }
 
@@ -637,7 +646,7 @@ fn delink_wikilinks_in_segment(
             .map_or((raw, None), |(t, l)| (t, Some(l)));
         let unlabelled = target_part.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
-        let delinked = normalize_link_target(&path_part, page_path, true)
+        let delinked = normalize_link_target(&path_part, page_path)
             .is_some_and(|path| delink.contains(&(workspace, project, path)));
         if delinked {
             let text = label
@@ -666,14 +675,14 @@ pub fn normalize_wikilink_path(raw: &str) -> Option<PagePath> {
     // `page_path` is unused for wikilink targets (root-relative), so a
     // placeholder stands in for the missing source page.
     let placeholder = PagePath::new("placeholder.md").ok()?;
-    let normalized = normalize_link_target(raw, &placeholder, true)?;
+    let normalized = normalize_link_target(raw, &placeholder)?;
     PagePath::new(normalized).ok()
 }
 
 /// Rewrite `body`'s same-project wikilinks whose normalised path is a key
-/// in `redirects`, replacing the target with the mapped path and keeping
-/// any `|label`. Scope-qualified links, fenced code blocks and inline
-/// code spans are copied byte-identically, exactly as [`delink_wikilinks`]
+/// in `redirects`, replacing only the path and keeping each link's query,
+/// fragment and `|label`. Scope-qualified links and code are copied
+/// byte-identically, exactly as [`delink_wikilinks`]
 /// treats them, and so is every link whose target is not in the map.
 ///
 /// The consolidation batch path uses this to repoint sibling links at a
@@ -688,35 +697,36 @@ pub fn rewrite_wikilink_targets(
     page_path: &PagePath,
     redirects: &BTreeMap<String, String>,
 ) -> String {
+    rewrite_wikilinks_with(body, page_path, redirects, false)
+}
+
+/// [`rewrite_wikilink_targets`] for a link written with a page *title* as
+/// its target: an unlabelled `[[Title]]` keeps `Title` as its label, so the
+/// prose reads the same after the target becomes the page's path
+/// (`[[procedures/rotate-logs.md|Rotate service logs]]`, #2869). A link that
+/// already has a label keeps it, as in [`rewrite_wikilink_targets`].
+#[must_use]
+pub fn retarget_title_wikilinks(
+    body: &str,
+    page_path: &PagePath,
+    redirects: &BTreeMap<String, String>,
+) -> String {
+    rewrite_wikilinks_with(body, page_path, redirects, true)
+}
+
+fn rewrite_wikilinks_with(
+    body: &str,
+    page_path: &PagePath,
+    redirects: &BTreeMap<String, String>,
+    label_from_target: bool,
+) -> String {
     if redirects.is_empty() {
         return body.to_string();
     }
     let mut out = String::with_capacity(body.len());
-    let mut fence: Option<CodeFence> = None;
-    for raw_line in body.split_inclusive('\n') {
-        let (line, terminator) = split_line_terminator(raw_line);
-        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
-        fence = next_fence;
-        if is_fence_or_code {
-            out.push_str(line);
-            out.push_str(terminator);
-            continue;
-        }
-        let code_spans = inline_code_spans(line);
-        let mut pos = 0;
-        for span in &code_spans {
-            rewrite_wikilink_targets_in_segment(
-                &line[pos..span.start],
-                page_path,
-                redirects,
-                &mut out,
-            );
-            out.push_str(&line[span.clone()]);
-            pos = span.end;
-        }
-        rewrite_wikilink_targets_in_segment(&line[pos..], page_path, redirects, &mut out);
-        out.push_str(terminator);
-    }
+    rewrite_outside_code(body, &mut out, |text, out| {
+        rewrite_wikilink_targets_in_segment(text, page_path, redirects, label_from_target, out);
+    });
     out
 }
 
@@ -724,6 +734,7 @@ fn rewrite_wikilink_targets_in_segment(
     seg: &str,
     page_path: &PagePath,
     redirects: &BTreeMap<String, String>,
+    label_from_target: bool,
     out: &mut String,
 ) {
     let mut rest = seg;
@@ -748,15 +759,29 @@ fn rewrite_wikilink_targets_in_segment(
         let unlabelled = target_part.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         let redirected = (workspace.is_none() && project.is_none())
-            .then(|| normalize_link_target(&path_part, page_path, true))
+            .then(|| normalize_link_target(&path_part, page_path))
             .flatten()
-            .and_then(|path| redirects.get(&path).cloned());
+            .and_then(|path| redirects.get(&path))
+            // A literal '#' starts a fragment and ']]' ends the link.
+            // Leave it pending if the proposed path would link elsewhere.
+            .filter(|path| {
+                !path.contains("]]")
+                    && normalize_link_target(path, page_path).as_deref() == Some(path.as_str())
+            });
         if let Some(target) = redirected {
             out.push_str("[[");
-            out.push_str(&target);
+            out.push_str(target);
+            // Lookup uses the page path alone. Each occurrence may point
+            // at a different section of that page (#1089).
+            if let Some(index) = path_part.find(['#', '?']) {
+                out.push_str(&path_part[index..]);
+            }
             if let Some(label) = label {
                 out.push('|');
                 out.push_str(label);
+            } else if label_from_target {
+                out.push('|');
+                out.push_str(unlabelled);
             }
             out.push_str("]]");
         } else {
@@ -804,7 +829,7 @@ fn resolve_local_wikilink(
         Some(i) => (&path_part[..i], &path_part[i..]),
         None => (path_part.as_str(), ""),
     };
-    let target = normalize_link_target(clean_path, page_path, true)?;
+    let target = normalize_link_target(clean_path, page_path)?;
     let page_dir: Vec<&str> = page_path
         .as_str()
         .rsplit_once('/')
@@ -829,7 +854,10 @@ fn resolve_local_wikilink(
 /// Compute a relative path from `page_dir` (a page's own directory,
 /// components only, no filename) to `target` (a root-project-relative
 /// page path, e.g. `decisions/b.md`), the way a `.md` link on disk in the
-/// exported bundle needs it.
+/// exported bundle needs it. A target at or below a nested page's own
+/// directory gets a leading `./`, so a reimport resolves it from the page
+/// even when a project-root page has the same path
+/// ([`resolve_markdown_link_path`]).
 fn relative_href(page_dir: &[&str], target: &str) -> String {
     let target_components: Vec<&str> = target.split('/').collect();
     let target_dir = &target_components[..target_components.len().saturating_sub(1)];
@@ -839,7 +867,10 @@ fn relative_href(page_dir: &[&str], target: &str) -> String {
         .take_while(|(a, b)| a == b)
         .count();
     let ups = page_dir.len() - common;
-    let mut parts: Vec<&str> = Vec::with_capacity(ups + target_components.len() - common);
+    let mut parts: Vec<&str> = Vec::with_capacity(ups + target_components.len() - common + 1);
+    if ups == 0 && !page_dir.is_empty() {
+        parts.push(".");
+    }
     parts.extend(std::iter::repeat_n("..", ups));
     parts.extend(&target_components[common..]);
     parts.join("/")
@@ -901,14 +932,19 @@ fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKe
         // remaining path normalises the same way a bare wikilink does.
         let unlabelled = raw.split_once('|').map_or(raw, |(target, _)| target).trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
-        if let Some(path) = normalize_link_target(&path_part, page_path, true) {
+        if let Some(path) = normalize_link_target(&path_part, page_path) {
             out.insert((workspace, project, path));
         }
         rest = &after_start[end + 2..];
     }
 }
 
-fn extract_markdown_links(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKey>) {
+fn extract_markdown_links(
+    line: &str,
+    page_path: &PagePath,
+    page_exists: &dyn Fn(&PagePath) -> bool,
+    out: &mut BTreeSet<LinkKey>,
+) {
     // Track labels in one pass: rescanning an unmatched outer label would
     // make repeated `[` quadratic and hide valid inner links.
     let mut labels = Vec::new();
@@ -936,19 +972,45 @@ fn extract_markdown_links(line: &str, page_path: &PagePath, out: &mut BTreeSet<L
                     && line.as_bytes().get(pos) == Some(&b'(')
                     && let Some((raw, target_end)) = parse_link_destination(&line[pos + 1..])
                 {
-                    if !image && let Some(path) = normalize_link_target(raw, page_path, false) {
-                        out.insert((None, None, path));
-                    }
-                    pos += target_end + 2;
-                    // Images may appear in a link's label; links may not.
+                    let end = pos + target_end + 2;
                     if !image {
+                        if let Some(path) = markdown_link_destination(raw, &line[pos..end])
+                            .and_then(|destination| clean_link_target(&destination, false))
+                            .and_then(|target| {
+                                resolve_markdown_link_path(page_path, &target, page_exists)
+                            })
+                        {
+                            out.insert((None, None, path));
+                        }
+                        // Images may appear in a link's label; links may not.
                         labels.clear();
                     }
+                    pos = end;
                 }
             }
             _ => pos += 1,
         }
     }
+}
+
+/// The destination of one inline link, with character references decoded as
+/// the web renderer decodes them. A reference that decodes to a control
+/// character names no page, as an encoded control byte does in
+/// [`decode_markdown_destination_path`], so it yields `None`.
+fn markdown_link_destination<'a>(raw: &'a str, suffix: &str) -> Option<std::borrow::Cow<'a, str>> {
+    if raw.contains('&') {
+        // Match the renderer's entity decoding while keeping legacy bare-space links.
+        let inline = format!("[link]{suffix}");
+        for (event, range) in Parser::new_ext(&inline, markdown_options()).into_offset_iter() {
+            if let Event::Start(Tag::Link { dest_url, .. }) = event
+                && range == (0..inline.len())
+            {
+                return (!dest_url.chars().any(char::is_control))
+                    .then(|| std::borrow::Cow::Owned(dest_url.into_string()));
+            }
+        }
+    }
+    Some(std::borrow::Cow::Borrowed(raw))
 }
 
 /// Longest destination (title included) worth scanning. A page path cannot
@@ -1084,7 +1146,15 @@ pub fn decode_markdown_destination_path(path: &str) -> Option<std::borrow::Cow<'
     String::from_utf8(decoded).ok().map(std::borrow::Cow::Owned)
 }
 
-fn normalize_link_target(raw: &str, page_path: &PagePath, wikilink: bool) -> Option<String> {
+/// Resolve a wikilink target: project-root relative, `.md` appended.
+fn normalize_link_target(raw: &str, page_path: &PagePath) -> Option<String> {
+    let target = clean_link_target(raw, true)?;
+    resolve_relative(page_path, &target, true)
+}
+
+/// A link target reduced to the page path it names, `.md` appended, not yet
+/// resolved against any directory. `None` when it names no local page.
+fn clean_link_target(raw: &str, wikilink: bool) -> Option<String> {
     let target = raw
         .split_once('|')
         .map_or(raw, |(path, _)| path)
@@ -1135,7 +1205,65 @@ fn normalize_link_target(raw: &str, page_path: &PagePath, wikilink: bool) -> Opt
         target.push_str(".md");
     }
 
-    resolve_relative(page_path, &target, wikilink)
+    Some(target)
+}
+
+/// Resolve the decoded path of an ordinary Markdown link on `page_path`, as
+/// both the link index and the web renderer read it (#2839), applying `.`
+/// and `..` segments. A target starting with `./` or `../` resolves from the
+/// page's directory and one starting with `/` from the project root. A bare
+/// target (`b.md`, `concepts/b.md`) names the project-root page when it
+/// exists, else the page beside `page_path` when that one exists, and
+/// otherwise the project-root page, the reading the renderer and the OKF
+/// bundle index have always used (#603). On a root-level page the readings
+/// coincide. A bare target that climbs above the root from there
+/// (`x/../../b.md`) always takes the reading beside the page. `page_exists` answers for a page of the source page's project;
+/// an extensionless target is checked with `.md` appended, as the index
+/// keys it. Returns `None` when the path names nothing or climbs above the
+/// project root. Wikilinks are project-root relative and do not use this.
+#[must_use]
+pub fn resolve_markdown_link_path(
+    page_path: &PagePath,
+    target: &str,
+    page_exists: &dyn Fn(&PagePath) -> bool,
+) -> Option<String> {
+    if target.starts_with('/') {
+        return resolve_relative(page_path, target, true);
+    }
+    if [".", ".."].contains(&target) || target.starts_with("./") || target.starts_with("../") {
+        return resolve_relative(page_path, target, false);
+    }
+    let from_root = resolve_relative(page_path, target, true);
+    if !page_path.as_str().contains('/') {
+        return from_root;
+    }
+    // A target that climbs above the root (`x/../../b.md`) has only the
+    // reading beside the page. Taking it whatever exists keeps the stored
+    // link independent of which pages exist, as with the readings below,
+    // which the store re-resolves when a page appears or disappears (#2954).
+    if from_root.is_none() {
+        return resolve_relative(page_path, target, false);
+    }
+    let exists = |path: &Option<String>| {
+        path.as_deref().is_some_and(|path| {
+            let last_segment = path.rsplit_once('/').map_or(path, |(_, s)| s);
+            let key = if last_segment.contains('.') {
+                PagePath::new(path)
+            } else {
+                PagePath::new(format!("{path}.md"))
+            };
+            key.is_ok_and(|key| page_exists(&key))
+        })
+    };
+    if exists(&from_root) {
+        return from_root;
+    }
+    let beside = resolve_relative(page_path, target, false);
+    if beside != from_root && exists(&beside) {
+        beside
+    } else {
+        from_root
+    }
 }
 
 fn resolve_relative(page_path: &PagePath, target: &str, root_relative: bool) -> Option<String> {
@@ -1275,7 +1403,7 @@ mod tests {
             }
         });
 
-        let links = extract_all_links(&frontmatter, "body", &page());
+        let links = extract_all_links(&frontmatter, "body", &page(), &|_| false);
 
         assert!(links.is_empty(), "every entry here is skipped: {links:?}");
         let text = log.text();
@@ -1409,7 +1537,7 @@ mod tests {
     #[test]
     fn extract_all_links_merges_body_and_frontmatter() {
         let fm = serde_json::json!({"relations": {"fixes": ["gotchas/g.md"]}});
-        let links = extract_all_links(&fm, "see [[notes/n.md]]", &page());
+        let links = extract_all_links(&fm, "see [[notes/n.md]]", &page(), &|_| false);
         assert_eq!(links.len(), 2);
         assert!(links.iter().any(|l| l.relation.is_none()));
         assert!(
@@ -1823,6 +1951,43 @@ mod tests {
         }
     }
 
+    /// Quoted scalars whose continuation lines sit at or left of the key's
+    /// indentation, or behind a tab. libyaml (serde_yaml 0.9) read them as
+    /// below; serde-saphyr 1.x refused the page, 3.x reads them again.
+    #[test]
+    fn under_indented_quoted_continuations_read_as_serde_yaml_did() {
+        use serde_json::json;
+        let cases = [
+            ("k: \"under\nindent\"", json!({ "k": "under indent" })),
+            ("k: 'a\n b'", json!({ "k": "a b" })),
+            ("k: \"a\n\tb\"", json!({ "k": "a b" })),
+            ("a:\n  b: \"x\n   y\"", json!({ "a": { "b": "x y" } })),
+            ("l:\n- 'a\nb'", json!({ "l": ["a b"] })),
+        ];
+        for (yaml, expected) in cases {
+            assert_eq!(frontmatter_of(yaml), expected, "{yaml:?}");
+        }
+    }
+
+    /// serde-saphyr 3 writes the blank lines of a block scalar without
+    /// indentation, and gives a block whose first line starts with a tab an
+    /// explicit indentation indicator. Both read back to the same value.
+    #[test]
+    fn emitted_block_scalars_round_trip() {
+        for text in ["multi\n\nblank", "multi\n\n\nblanks", "\ttab first\nx"] {
+            let md = Markdown {
+                frontmatter: serde_json::json!({ "k": text }),
+                body: "body\n".into(),
+            };
+            let emitted = emit(&md).unwrap();
+            assert!(
+                !emitted.lines().any(|line| line.ends_with(' ')),
+                "{emitted:?}"
+            );
+            assert_eq!(parse(&emitted).unwrap(), md, "{emitted:?}");
+        }
+    }
+
     #[test]
     fn last_block_scalar_drops_its_final_newline_as_serde_yaml_did() {
         // The fence drops the newline before `---`, so the YAML ends without
@@ -2141,6 +2306,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wikilink_redirects_leave_unrepresentable_destinations_alone() {
+        let page = PagePath::new("sessions/a.md").unwrap();
+        let body = "[[First edition|the runbook]]";
+        for path in [
+            "notes/runbook#1.md",
+            "notes/runbook]]1.md",
+            "notes/runbook.MD",
+        ] {
+            let redirects = BTreeMap::from([("First edition.md".to_owned(), path.to_owned())]);
+            assert_eq!(retarget_title_wikilinks(body, &page, &redirects), body);
+        }
+        let literal = BTreeMap::from([(
+            "First edition.md".to_owned(),
+            "notes/runbook%231.md".to_owned(),
+        )]);
+        assert_eq!(
+            retarget_title_wikilinks(body, &page, &literal),
+            "[[notes/runbook%231.md|the runbook]]"
+        );
+    }
+
+    /// #2869: a title link moves to the page's path and keeps the title as
+    /// its label; an explicit label, code and unmatched links stay as written.
+    #[test]
+    fn retarget_title_wikilinks_keeps_the_title_as_label() {
+        let page = PagePath::new("sessions/a.md").unwrap();
+        let redirects = BTreeMap::from([(
+            "Rotate service logs.md".to_owned(),
+            "procedures/rotate-logs.md".to_owned(),
+        )]);
+        let body = "See [[Rotate service logs]], [[ Rotate service logs |the runbook]] \
+                    and [[Other page]].\n```\n[[Rotate service logs]]\n```\n";
+        assert_eq!(
+            retarget_title_wikilinks(body, &page, &redirects),
+            "See [[procedures/rotate-logs.md|Rotate service logs]], \
+             [[procedures/rotate-logs.md|the runbook]] and [[Other page]].\n\
+             ```\n[[Rotate service logs]]\n```\n"
+        );
+    }
+
+    #[test]
+    fn wikilink_redirects_keep_the_query_and_fragment_on_each_occurrence() {
+        let page = PagePath::new("sessions/a.md").unwrap();
+        let redirects = BTreeMap::from([("Runbook.md".to_owned(), "ops/rotate.md".to_owned())]);
+        let body = "[[Runbook#restart]] and [[Runbook?lang=pt#revisão|review]]";
+        let by_title = retarget_title_wikilinks(body, &page, &redirects);
+        assert_eq!(
+            by_title,
+            "[[ops/rotate.md#restart|Runbook#restart]] and [[ops/rotate.md?lang=pt#revisão|review]]"
+        );
+        assert_eq!(
+            rewrite_local_wikilinks(&by_title, &page, ("default", "proj")),
+            "[Runbook#restart](../ops/rotate.md#restart) and [review](../ops/rotate.md?lang=pt#revisão)"
+        );
+        assert_eq!(
+            rewrite_wikilink_targets("[[Runbook.md?v=2]]", &page, &redirects),
+            "[[ops/rotate.md?v=2]]"
+        );
+    }
+
     /// #1943: only same-project links whose normalised target is a key in
     /// the map move; labels, code, scope-qualified links and unmatched
     /// targets are copied byte-identically.
@@ -2175,7 +2401,7 @@ mod tests {
         let path = PagePath::new("notes/a.md").unwrap();
         let body = "Write `[[notes/syntax]]` or `[[other-project:notes/x]]` to link.\n\
                     A ``[[notes/double]] `nested` `` span, and `[label](md-link.md)`.\n\
-                    See [`the flow`](flow.md) and [[notes/kept]].\n\
+                    See [`the flow`](./flow.md) and [[notes/kept]].\n\
                     A lone ` backtick hides nothing: [[notes/after-tick]].\n";
         let links = extract_links(body, &path);
         let targets: Vec<(Option<&str>, &str)> = links
@@ -2190,6 +2416,104 @@ mod tests {
                 (None, "notes/kept.md"),
             ]
         );
+    }
+
+    /// #3041: the body from the report. Code a line scan cannot see (an
+    /// indented block, a fence inside a blockquote, an inline span across a
+    /// line break) must be neither indexed nor rewritten, while a nested list
+    /// item and an indented paragraph continuation stay prose. Every link
+    /// consumer reads code the same way.
+    const CODE_FORMS_BODY: &str = "# Markdown literals\n\
+        \n\
+        Keep [[notes/live]].\n\
+        \n\
+        \x20   code [[notes/indented]]\n\
+        \n\
+        > ~~~text\n\
+        > [[notes/quoted]]\n\
+        > ~~~\n\
+        \n\
+        Here is `spanning\n\
+        [[notes/multiline]]\n\
+        more` code.\n\
+        \n\
+        `[[notes/inline]]`\n\
+        \n\
+        ~~~text\n\
+        [[notes/fenced]]\n\
+        ~~~\n\
+        \n\
+        * Item\n\
+        \x20   * [[notes/list]]\n\
+        \n\
+        Paragraph\n\
+        \x20   with [[notes/continuation]] on an indented line.\n";
+
+    const CODE_FORMS_PROSE: [&str; 3] = ["notes/live", "notes/list", "notes/continuation"];
+    const CODE_FORMS_CODE: [&str; 5] = [
+        "notes/indented",
+        "notes/quoted",
+        "notes/multiline",
+        "notes/inline",
+        "notes/fenced",
+    ];
+
+    #[test]
+    fn links_inside_any_code_form_are_not_indexed() {
+        let page = PagePath::new("guides/sample.md").unwrap();
+        let mut indexed: Vec<String> = extract_links(CODE_FORMS_BODY, &page)
+            .into_iter()
+            .map(|link| link.path.as_str().to_owned())
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(
+            indexed,
+            ["notes/continuation.md", "notes/list.md", "notes/live.md"]
+        );
+    }
+
+    #[test]
+    fn wikilink_rewriters_leave_every_code_form_verbatim() {
+        let page = PagePath::new("guides/sample.md").unwrap();
+        let exported = rewrite_local_wikilinks(CODE_FORMS_BODY, &page, ("w", "p"));
+        let mut expected = CODE_FORMS_BODY.to_owned();
+        for target in CODE_FORMS_PROSE {
+            expected = expected.replace(
+                &format!("[[{target}]]"),
+                &format!("[{target}](../{target}.md)"),
+            );
+        }
+        assert_eq!(exported, expected);
+        for target in CODE_FORMS_CODE {
+            assert!(exported.contains(&format!("[[{target}]]")), "{target}");
+        }
+
+        let delink: BTreeSet<_> = CODE_FORMS_PROSE
+            .iter()
+            .chain(&CODE_FORMS_CODE)
+            .map(|target| (None, None, format!("{target}.md")))
+            .collect();
+        let mut expected = CODE_FORMS_BODY.to_owned();
+        for target in CODE_FORMS_PROSE {
+            expected = expected.replace(&format!("[[{target}]]"), target);
+        }
+        assert_eq!(delink_wikilinks(CODE_FORMS_BODY, &page, &delink), expected);
+
+        let redirects: BTreeMap<_, _> = CODE_FORMS_PROSE
+            .iter()
+            .chain(&CODE_FORMS_CODE)
+            .map(|target| (format!("{target}.md"), format!("moved/{target}.md")))
+            .collect();
+        let retargeted = rewrite_wikilink_targets(CODE_FORMS_BODY, &page, &redirects);
+        for target in CODE_FORMS_PROSE {
+            assert!(
+                retargeted.contains(&format!("[[moved/{target}.md]]")),
+                "{target}"
+            );
+        }
+        for target in CODE_FORMS_CODE {
+            assert!(retargeted.contains(&format!("[[{target}]]")), "{target}");
+        }
     }
 
     #[test]
@@ -2208,10 +2532,15 @@ mod tests {
             "[concepts/c.md](concepts/c.md)"
         );
 
-        // Same directory: no "../" and no shared-prefix repetition.
+        // Same directory: no "../" and no shared-prefix repetition, but a
+        // leading "./" so a reimport cannot read it from the project root.
         assert_eq!(
             rewrite_local_wikilinks("[[concepts/c.md]]", &a, ("default", "proj")),
-            "[concepts/c.md](c.md)"
+            "[concepts/c.md](./c.md)"
+        );
+        assert_eq!(
+            rewrite_local_wikilinks("[[concepts/sub/d.md]]", &a, ("default", "proj")),
+            "[concepts/sub/d.md](./sub/d.md)"
         );
 
         // Two levels deep.
@@ -2219,6 +2548,85 @@ mod tests {
         assert_eq!(
             rewrite_local_wikilinks("[[decisions/d.md]]", &nested, ("default", "proj")),
             "[decisions/d.md](../../decisions/d.md)"
+        );
+    }
+
+    /// #2839: the link index reads a Markdown link as the web renderer does.
+    /// `./` and `../` resolve from the page's directory; a bare target on a
+    /// nested page names the root page when it exists, else the page beside
+    /// the linking page when that exists, else the root page.
+    #[test]
+    fn markdown_links_resolve_root_first_then_beside_the_page() {
+        let nested = PagePath::new("concepts/a.md").unwrap();
+        let root = PagePath::new("index.md").unwrap();
+        let cases: &[(&PagePath, &str, &[&str], Option<&str>)] = &[
+            (
+                &nested,
+                "[x](b.md)",
+                &["b.md", "concepts/b.md"],
+                Some("b.md"),
+            ),
+            (&nested, "[x](b.md)", &["b.md"], Some("b.md")),
+            (
+                &nested,
+                "[x](b.md)",
+                &["concepts/b.md"],
+                Some("concepts/b.md"),
+            ),
+            (&nested, "[x](b.md)", &[], Some("b.md")),
+            (&nested, "[x](b)", &["concepts/b.md"], Some("concepts/b.md")),
+            (
+                &nested,
+                "[x](sub/c.md#s)",
+                &["concepts/sub/c.md"],
+                Some("concepts/sub/c.md"),
+            ),
+            (
+                &nested,
+                "[x](concepts/other.md)",
+                &[],
+                Some("concepts/other.md"),
+            ),
+            (&nested, "[x](./b.md)", &["b.md"], Some("concepts/b.md")),
+            (&nested, "[x](%2e/b.md)", &["b.md"], Some("concepts/b.md")),
+            (&nested, "[x](../y.md)", &["concepts/y.md"], Some("y.md")),
+            (&nested, "[x](%2e%2e/z.md)", &[], Some("z.md")),
+            (&nested, "[x](../../z.md)", &["z.md"], None),
+            (&nested, "[x](%2e%2e/%2e%2e/z.md)", &["z.md"], None),
+            // #2954: only the reading beside the page exists, whatever exists.
+            (&nested, "[x](x/../../z.md)", &[], Some("z.md")),
+            (&nested, "[x](x/../../../z.md)", &["z.md"], None),
+            (&nested, "[x](/b.md)", &["concepts/b.md"], Some("b.md")),
+            (&nested, "[[b.md|x]]", &["concepts/b.md"], Some("b.md")),
+            (&root, "[x](b.md)", &["concepts/b.md"], Some("b.md")),
+            (&root, "[x](./concepts/b.md)", &[], Some("concepts/b.md")),
+        ];
+        for (page, body, existing, expected) in cases {
+            let exists = |path: &PagePath| existing.contains(&path.as_str());
+            let links: Vec<String> = extract_links_with_pages(body, page, &exists)
+                .into_iter()
+                .map(|link| link.path.as_str().to_string())
+                .collect();
+            assert_eq!(
+                links,
+                expected.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "{page} {body} with {existing:?}"
+            );
+        }
+    }
+
+    /// An exported bundle reimports to the links it was exported from, even
+    /// when a root page shares a sibling's name.
+    #[test]
+    fn exported_sibling_links_reimport_beside_the_page() {
+        let page = PagePath::new("concepts/a.md").unwrap();
+        let body = "[[concepts/b.md]] [[concepts/sub/c.md]] [[decisions/d.md]]";
+        let exported = rewrite_local_wikilinks(body, &page, ("default", "proj"));
+        let every_page = |_: &PagePath| true;
+        assert_eq!(
+            extract_links_with_pages(&exported, &page, &every_page),
+            extract_links(body, &page),
+            "{exported}"
         );
     }
 
@@ -2259,8 +2667,8 @@ mod tests {
     fn rewrite_local_wikilinks_keeps_a_literal_percent_in_the_target() {
         let page = PagePath::new("notes/here.md").unwrap();
         for (body, href) in [
-            ("See [[notes/a%20b]].\n", "a%2520b.md"),
-            ("See [[notes/cpu-95%cap]].\n", "cpu-95%25cap.md"),
+            ("See [[notes/a%20b]].\n", "./a%2520b.md"),
+            ("See [[notes/cpu-95%cap]].\n", "./cpu-95%25cap.md"),
         ] {
             let before = extract_links(body, &page);
             assert_eq!(before.len(), 1, "{body}");
@@ -2274,10 +2682,10 @@ mod tests {
     fn rewrite_local_wikilinks_keeps_literal_html_entities_in_the_target() {
         let page = PagePath::new("notes/here.md").unwrap();
         for (target, href) in [
-            ("a&copy;.md", "a%26copy;.md"),
-            ("a&amp;.md", "a%26amp;.md"),
-            ("a&b.md", "a%26b.md"),
-            ("a%26copy;&copy;.md", "a%2526copy;%26copy;.md"),
+            ("a&copy;.md", "./a%26copy;.md"),
+            ("a&amp;.md", "./a%26amp;.md"),
+            ("a&b.md", "./a%26b.md"),
+            ("a%26copy;&copy;.md", "./a%2526copy;%26copy;.md"),
         ] {
             let body = format!("See [[notes/{target}]].\n");
             let before = extract_links(&body, &page);
@@ -2534,6 +2942,34 @@ mod tests {
             .into_iter()
             .map(|l| l.path.as_str().to_string())
             .collect()
+    }
+
+    #[test]
+    fn extract_links_decodes_markdown_character_references_once() {
+        for (body, path) in [
+            ("[R&D](notes/r&amp;d.md)", "notes/r&d.md"),
+            ("[R&D](<notes/r&#38; d.md>)", "notes/r& d.md"),
+            ("[R&D](notes/r%26d.md)", "notes/r&d.md"),
+            ("[literal](notes/r%26amp;d.md)", "notes/r&amp;d.md"),
+            ("[[notes/r&amp;d.md]]", "notes/r&amp;d.md"),
+            ("[legacy](notes/r&amp; d.md)", "notes/r&amp; d.md"),
+        ] {
+            assert_eq!(linked(body), [path], "{body}");
+        }
+    }
+
+    #[test]
+    fn extract_links_refuses_character_references_to_control_characters() {
+        // The percent spellings are refused already; a reference is no way
+        // around that. The plain link on the same line is the control.
+        for body in [
+            "[a](notes/a&#10;b.md) [ok](notes/ok.md)",
+            "[a](notes/a&#x9;b.md) [ok](notes/ok.md)",
+            "[a](notes/a&#127;b.md) [ok](notes/ok.md)",
+            "[a](notes/a%0Ab.md) [ok](notes/ok.md)",
+        ] {
+            assert_eq!(linked(body), ["notes/ok.md"], "{body}");
+        }
     }
 
     #[test]

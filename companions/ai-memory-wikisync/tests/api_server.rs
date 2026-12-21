@@ -1297,6 +1297,38 @@ async fn reusing_a_destination_for_the_same_project_still_syncs() {
 }
 
 #[tokio::test]
+async fn sync_recognizes_its_own_export_at_the_body_limit() {
+    let mut page = decision();
+    page.body = "x".repeat(ai_memory_wikisync::MAX_BODY_BYTES);
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    sync(addr, &dest).await.expect("initial export");
+
+    let path = dest.join("decisions/db.md");
+    let mut exported = fs::read(&path).unwrap();
+    assert!(exported.len() > ai_memory_wikisync::MAX_BODY_BYTES);
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::InSync);
+    assert_eq!(
+        sync(addr, &dest).await.unwrap().status(),
+        CheckStatus::InSync
+    );
+
+    // A fresh checkout has the exported file but no local state.
+    fs::remove_file(state::state_path(&dest)).unwrap();
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::InSync);
+
+    exported.push(b'x');
+    fs::write(path, exported).unwrap();
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Blocked);
+    assert!(sync(addr, &dest).await.is_err());
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn sync_exports_metadata_and_round_trips_without_writes() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();
@@ -1348,7 +1380,9 @@ async fn sync_imports_body_edits_without_losing_an_exported_multiline_title() {
 
 #[tokio::test]
 async fn sync_imports_a_repo_edit_with_its_metadata() {
-    let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+    let mut page = decision();
+    page.frontmatter["type"] = json!("Decision");
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
     let (_tmp, dest) = temp_dest();
     sync(addr, &dest).await.expect("first sync");
     let base = state::load(&dest).unwrap().pages["decisions/db.md"].clone();
@@ -1546,6 +1580,141 @@ async fn sync_conflicts_until_a_side_is_preferred() {
             .body
             .contains("in the repo")
     );
+}
+
+#[tokio::test]
+async fn sync_refuses_to_drop_server_tags_on_a_body_only_edit() {
+    for tags in [json!(["db", 2026]), json!("db")] {
+        let mut page = decision();
+        page.frontmatter["tags"] = tags.clone();
+        page.pinned = false;
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        let args = sync_args(addr, &dest, None);
+        sync(addr, &dest).await.expect("initial export");
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::InSync);
+
+        let path = dest.join("decisions/db.md");
+        let edit = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edit).unwrap();
+
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked, "tags: {tags}");
+        let err = sync(addr, &dest).await.expect_err("would lose tags");
+        assert!(err.to_string().contains("refused"));
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.page("decisions/db.md").unwrap().frontmatter["tags"],
+            tags
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), edit);
+    }
+}
+
+#[tokio::test]
+async fn sync_refuses_to_drop_a_non_string_type_or_title_on_a_body_only_edit() {
+    for (key, value) in [("type", json!(["Decision", "ADR"])), ("title", json!(2026))] {
+        let mut page = decision();
+        page.frontmatter[key] = value.clone();
+        page.pinned = false;
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        let args = sync_args(addr, &dest, None);
+        sync(addr, &dest).await.expect("initial export");
+
+        let path = dest.join("decisions/db.md");
+        let edit = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edit).unwrap();
+
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked, "{key}: {value}");
+        let err = sync(addr, &dest).await.expect_err("would lose the value");
+        assert!(err.to_string().contains("refused"), "{key}: {err}");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0, "{key}");
+        assert_eq!(
+            fixture.page("decisions/db.md").unwrap().frontmatter[key],
+            value
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), edit);
+    }
+}
+
+#[tokio::test]
+async fn sync_refuses_to_replace_a_custom_okf_type_on_import() {
+    let mut custom = decision();
+    custom.frontmatter["type"] = json!("Terminology");
+    let (addr, fixture) = serve(Fixture::with_pages(vec![custom])).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    sync(addr, &dest).await.expect("initial export");
+    assert_eq!(
+        sync(addr, &dest).await.unwrap().status(),
+        bidi::CheckStatus::InSync
+    );
+    let path = dest.join("decisions/db.md");
+    fs::write(
+        &path,
+        DECISION_FILE.replace("Use Postgres.", "Edited in Git."),
+    )
+    .unwrap();
+
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), bidi::CheckStatus::Blocked);
+    let refused = bidi::run(&args, SyncMode::Apply)
+        .await
+        .expect_err("would lose type");
+    assert!(refused.to_string().contains("refused"));
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture.page("decisions/db.md").unwrap().frontmatter["type"],
+        "Terminology"
+    );
+    assert!(fs::read_to_string(path).unwrap().contains("Edited in Git."));
+}
+
+#[tokio::test]
+async fn sync_imports_pages_with_a_missing_or_blank_okf_type() {
+    let cases = [
+        ("decisions/type-absent.md", None),
+        ("decisions/type-empty.md", Some("")),
+        ("decisions/type-blank.md", Some(" \t ")),
+    ];
+    let pages = cases
+        .iter()
+        .map(|&(path, okf_type)| {
+            let mut page = decision();
+            page.path = path.to_string();
+            if let Some(okf_type) = okf_type {
+                page.frontmatter["type"] = json!(okf_type);
+            }
+            page
+        })
+        .collect();
+    let (addr, fixture) = serve(Fixture::with_pages(pages)).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    sync(addr, &dest).await.expect("initial export");
+    for (path, _) in cases {
+        fs::write(
+            dest.join(path),
+            DECISION_FILE.replace("Use Postgres.", "Edited in Git."),
+        )
+        .unwrap();
+    }
+
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Drift);
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    sync(addr, &dest).await.expect("all three edits import");
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), cases.len());
+    for (path, _) in cases {
+        assert!(fixture.page(path).unwrap().body.contains("Edited in Git."));
+    }
 }
 
 #[tokio::test]

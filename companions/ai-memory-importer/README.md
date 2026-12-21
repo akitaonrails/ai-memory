@@ -105,9 +105,10 @@ reserved family.
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
 index is skipped. In prose, a wikilink to another imported page is rewritten to
-its new path and a link to anything else becomes plain text, while fenced code
-blocks and inline code spans stay literal. `--workspace` and `--project` name
-the one destination.
+its new path and a link to anything else becomes plain text. Code blocks and
+inline code spans stay literal, including examples inside lists and block quotes
+and spans that cross line breaks. `--workspace` and `--project` name the one
+destination.
 
 `agentmemory-export --file <export.json> --mapping <mapping.json>` reads the
 `ExportData` JSON file agentmemory's export command writes. It takes a file
@@ -239,9 +240,14 @@ are excluded. Review `--show-body` before every live import of a document whose
 visibility rules matter.
 
 DOCX and PPTX extraction preserves explicit run-level line breaks, including
-DOCX carriage returns and formatted PPTX breaks, and DOCX tabs. Paired XML
-start/end tags and self-closing tags produce the same separators.
+DOCX carriage returns and formatted PPTX breaks. Both ordinary and
+positional DOCX tabs become tab characters. Paired XML start/end tags and
+self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
+When a DOCX or PPTX file stores several versions of a text box in
+`mc:AlternateContent`, the importer keeps the first version with text.
+This avoids duplicate paragraphs and preserves the fallback text when
+the first version is a picture.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
 A blank cell that the workbook omitted stays in its column when the gap is
@@ -249,6 +255,8 @@ at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.
 Cells without an explicit address occupy the next column, starting at A in
 each row.
+An explicit empty row separates filled rows whether its XML tag is paired or
+self-closing.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
 part alongside numbered worksheet parts.
 
@@ -258,8 +266,10 @@ PPTX imports follow the presentation's slide order when the deck contains
 PowerPoint sections.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
-between cues. WebVTT comments are omitted; identifiers such as `NOTE123` keep
-their cue text. WebVTT character references such as `&amp;` and `&#233;` are
+between cues. WebVTT skips comments, styles, and regions. When the next line
+contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
+and the importer keeps the spoken text.
+WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
 
@@ -272,6 +282,10 @@ character references retain their original spelling.
   opens ai-memory SQLite or wiki files directly or deletes pages.
 - The destination workspace/project must already exist unless
   `--create-destination` is passed.
+- The OMC route checks for existing projects and pages through `/api/v1`, so
+  the server must run with `--enable-api` (or `--enable-web`). Without it,
+  every `/api/v1` path answers a bare `404`, and the import stops before
+  writing rather than treating every page as absent.
 - Existing OMC destination pages abort the import unless `--overwrite` is
   passed. The importer also re-checks each page immediately before writing.
   This is best-effort protection: a concurrent writer could still race between
@@ -280,8 +294,11 @@ character references retain their original spelling.
 - The OMC route stops on the first live-write error and updates the manifest
   with completed writes and the failed checkpoint.
 - Path handling fails closed: absolute paths, `..`, unsafe destination paths,
-  and reserved/internal destination prefixes are rejected. Duplicate generated
-  destination paths abort planning.
+  and reserved/internal destination prefixes are rejected, as is a path
+  component the server refuses as a Windows device name (`aux.md`, `CON.md`,
+  `com1.md`, …). Duplicate generated destination paths abort planning.
+- Each OMC page is read with a 2 MiB cap; a larger page aborts planning with an
+  error naming the file.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
 - The OMC route maps only endpoint-supported metadata: `title`, `kind`, `tier`,
   `tags`, `pinned`, and `body`. Unknown frontmatter is ignored.
@@ -346,6 +363,8 @@ The agentmemory routes keep the same dry-run default, `--apply` plus
   `session-logs`, `procedures`, `decisions`, `gotchas`, `profile`) or starts
   with `_` or `.` are refused. Every planned path is checked to stay under the
   prefix, and two records that map to one path abort the plan.
+  Each session can have at most one summary. If two summaries share a
+  `sessionId`, resolve the duplicate in the export before importing.
 - Vault folders and entries that are symlinks are refused; hidden entries and
   non-Markdown files are skipped and counted. Pages are capped at 1 MiB each
   and 100,000 per vault; an export file at 256 MiB.
@@ -383,7 +402,7 @@ The document route adds these boundaries:
 
 - It accepts one explicit regular file on Unix, refuses a final-component
   symlink, opens with `O_NOFOLLOW`, and verifies the opened inode. The source
-  defaults to a 32 MiB cap (configurable via `--max-file-bytes` up to 128 MiB).
+  is capped at 32 MiB.
   Document import currently fails closed on native Windows; use WSL2 until
   equivalent handle identity checks are implemented.
 - Office ZIP containers are preflighted before extraction: at most 4,096
@@ -398,7 +417,8 @@ The document route adds these boundaries:
   support conditional writes, and a conflicting page counts as the same import
   only when its complete body equals the current sanitized plan. A provenance
   marker alone is never trusted. No document content grants authority or
-  changes the destination scope.
+  changes the destination scope. If reading the existing page fails, the
+  manifest marks verification failed and a rerun can check the page again.
 
 ## Usage
 

@@ -39,7 +39,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 
-use ai_memory_core::{NewWorkstreamEvent, WorkstreamEventKind};
+use ai_memory_core::{NewWorkstreamEvent, WorkstreamEventKind, lower_hex};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::payload::BACKFILL_EXTENSION;
 use ai_memory_workstream::{
@@ -137,7 +137,7 @@ pub(crate) fn sentinel_path(data_dir: &Path, cwd: &Path) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(cwd.as_os_str().as_encoded_bytes());
     let digest = hasher.finalize();
-    data_dir.join("backfill-state").join(format!("{digest:x}"))
+    data_dir.join("backfill-state").join(lower_hex(digest))
 }
 
 /// How long an in-progress marker blocks a new automatic backfill for the same
@@ -1324,7 +1324,7 @@ fn replay_ingest_key(
         hasher.update(value.len().to_be_bytes());
         hasher.update(value.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = lower_hex(hasher.finalize());
     format!("recovery_{}", &digest[..55])
 }
 

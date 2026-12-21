@@ -422,11 +422,13 @@ pub async fn run_dream_pass(
     }
 
     // Only pages that are cold and not already a compacted/merged residue are
-    // eligible — a terminal residue is never re-merged.
+    // eligible — a terminal residue is never re-merged. A page with an
+    // `expires_at` is left out too: the survivor keeps only its own
+    // frontmatter, so merging would move facts across a TTL boundary.
     let mut eligible: std::collections::HashMap<PageId, ColdEntry> =
         std::collections::HashMap::new();
     for entry in cold {
-        if entry.compacted_at_us.is_none() {
+        if entry.compacted_at_us.is_none() && entry.expires_at_us.is_none() {
             eligible.insert(entry.id, entry);
         }
     }
@@ -644,7 +646,10 @@ async fn merge_one_cluster(
     }
 
     // Read the survivor + every loser body for the merge prompt.
-    let survivor_md = match wiki.read_page(workspace_id, project_id, &survivor.path) {
+    let survivor_md = match wiki
+        .read_page_async(workspace_id, project_id, &survivor.path)
+        .await
+    {
         Ok(md) => md,
         Err(error) => {
             tracing::warn!(path = %survivor.path.as_str(), %error, "dream pass: could not read survivor; skipping cluster");
@@ -656,7 +661,10 @@ async fn merge_one_cluster(
     // Read each loser exactly once, keeping its frontmatter for the stub.
     let mut loser_mds: Vec<ai_memory_wiki::Markdown> = Vec::with_capacity(plan.losers.len());
     for loser in &plan.losers {
-        match wiki.read_page(workspace_id, project_id, &loser.path) {
+        match wiki
+            .read_page_async(workspace_id, project_id, &loser.path)
+            .await
+        {
             Ok(md) => {
                 member_bodies.push((loser.path.as_str().to_string(), md.body.clone()));
                 loser_mds.push(md);

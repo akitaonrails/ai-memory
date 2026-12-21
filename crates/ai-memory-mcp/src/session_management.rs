@@ -316,7 +316,8 @@ async fn purge(
         })?;
     state
         .wiki
-        .commit_all(&format!("pre-management-purge-session {id}"))
+        .commit_all_async(format!("pre-management-purge-session {id}"))
+        .await
         .map_err(|e| {
             tracing::warn!(error = %e, "purge checkpoint failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, "checkpoint failed")
@@ -352,7 +353,8 @@ async fn purge(
     state.wiki.dispatch_purge(dispatch.as_ref());
     if let Err(e) = state
         .wiki
-        .commit_all(&format!("management-purge-session {id}"))
+        .commit_all_async(format!("management-purge-session {id}"))
+        .await
     {
         tracing::warn!(error = %e, "post-purge checkpoint failed");
     }

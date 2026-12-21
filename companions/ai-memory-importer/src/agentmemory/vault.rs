@@ -18,8 +18,8 @@ use walkdir::WalkDir;
 use super::{
     DEFAULT_DEST_PREFIX, Destination, MAX_EXPLICIT_TITLE_CHARS, Manifest, PlannedPage,
     PlannedVersion, apply_pages, ingest_key, link_target, memory_kind_tier, one_line, preflight,
-    print_done, print_plan, provenance_line, rewrite_wikilinks, rewrite_wikilinks_legacy,
-    tags_from, validate_dest_prefix, validate_id, validate_planned_path,
+    print_done, print_plan, provenance_line, rewrite_wikilinks, rewrite_wikilinks_by_line,
+    rewrite_wikilinks_legacy, tags_from, validate_dest_prefix, validate_id, validate_planned_path,
 };
 use crate::{
     DEFAULT_SERVER_URL, ImportClient, YamlMap, first_h1_line, reject_manifest_input, sha256_hex,
@@ -300,7 +300,6 @@ pub(crate) fn plan(
     for page in pages {
         let resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
         let linked = rewrite_wikilinks(&page.body, resolve);
-        let legacy_linked = rewrite_wikilinks_legacy(&page.body, resolve);
         let body = ai_memory_client::sanitize_external_text(&linked);
         let title = first_h1_line(&body)
             .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
@@ -324,10 +323,16 @@ pub(crate) fn plan(
         let provenance = provenance_line(page.record, &page.id, version, &key);
         let body = format!("{}\n\n---\n{provenance}\n", body.trim_end());
         let mut previous_bodies = Vec::new();
-        if legacy_linked != linked {
+        for legacy_linked in [
+            rewrite_wikilinks_legacy(&page.body, resolve),
+            rewrite_wikilinks_by_line(&page.body, resolve),
+        ] {
+            if legacy_linked == linked {
+                continue;
+            }
             let legacy_sanitized = ai_memory_client::sanitize_external_text(&legacy_linked);
             let legacy_body = format!("{}\n\n---\n{provenance}\n", legacy_sanitized.trim_end());
-            if legacy_body != body {
+            if legacy_body != body && !previous_bodies.contains(&legacy_body) {
                 previous_bodies.push(legacy_body);
             }
         }
@@ -813,6 +818,48 @@ pub(crate) mod tests {
                 .unwrap()
                 .iter()
                 .all(|page| page["versions"][0]["status"] == "planned")
+        );
+    }
+
+    #[test]
+    fn nested_and_multiline_code_stays_literal_and_both_older_bodies_are_recognized() {
+        let td = tempdir().unwrap();
+        let code = concat!(
+            "> ```bash\r\n> if [[ -f file ]]; then echo [[beta]]; fi\r\n> ```\r\n\r\n",
+            "- JSON\r\n\r\n    ~~~json\r\n    [[1,2],[3,4]]\r\n    ~~~\r\n\r\n",
+            "Try `test\r\n[[ -e data ]]`.\r\nUse `[[other]]`.\r\n\r\n",
+            "    echo [[beta]]\r\n\r\n",
+        );
+        put(
+            td.path(),
+            "memories/alpha.md",
+            &format!("{code}See [[beta]] and [[missing|fallback]]."),
+        );
+        put(td.path(), "memories/beta.md", "# Beta");
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        let version = &planned.pages[0].versions[0];
+        assert!(
+            version.body.starts_with(&format!(
+                "{code}See [[imported/agentmemory/memories/beta]] and fallback."
+            )),
+            "{}",
+            version.body
+        );
+
+        // A page with both a single-line span and nested code had two
+        // distinct renderings before the importer understood both forms.
+        let old = version
+            .body
+            .replace("[[ -f file ]]", "-f file")
+            .replace("[[beta]]", "[[imported/agentmemory/memories/beta]]")
+            .replace("[[1,2],[3,4]]", "1,2],[3,4")
+            .replace("[[ -e data ]]", "-e data");
+        assert_eq!(version.previous_bodies.len(), 2);
+        assert!(version.previous_bodies.contains(&old));
+        assert!(
+            version
+                .previous_bodies
+                .contains(&old.replace("[[other]]", "other"))
         );
     }
 

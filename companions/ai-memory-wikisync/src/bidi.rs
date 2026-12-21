@@ -43,6 +43,25 @@ const RECREATED_KEYS: &[&str] = &[
     "last_modified_by",
 ];
 
+/// The OKF type the server's `okf::derive_type` would assign to a full
+/// `memory_write_page` here. Imports cannot carry a semantic `kind` or
+/// `slot_kind` override; the existing metadata check refuses those keys.
+fn imported_okf_type(path: &str) -> &'static str {
+    match paths::family_of(path) {
+        "sessions" => "Session Summary",
+        "_rules" => "Rule",
+        "gotchas" => "Gotcha",
+        "decisions" => "Decision",
+        "procedures" => "Procedure",
+        "concepts" => "Concept",
+        "runbooks" => "Runbook",
+        "_slots" => "State",
+        "_lint" => "Lint Report",
+        "_pending" => "Pending Note",
+        _ => "Note",
+    }
+}
+
 /// Which side wins a page changed on both sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prefer {
@@ -178,6 +197,23 @@ pub fn keys_an_import_would_clear(frontmatter: &Value) -> Vec<String> {
         .filter(|key| !RECREATED_KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
+    // PageMeta::from_server exports only strings. A full write would
+    // silently discard the rest, even on a body-only edit.
+    for key in ["tags", "title", "type"] {
+        let Some(value) = map.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let exported = if key == "tags" {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        } else {
+            value.is_string()
+        };
+        if !exported {
+            keys.push(key.to_owned());
+        }
+    }
     keys.sort();
     keys
 }
@@ -475,17 +511,11 @@ async fn build_plan(
 
     for path in all {
         let disk = sync::read_disk(dest_root, &path)?;
-        if disk
-            .as_ref()
-            .is_some_and(|disk| disk.len() > MAX_BODY_BYTES)
-        {
-            plan.refused.push(Refusal {
-                path,
-                reason: format!("file is larger than {MAX_BODY_BYTES} bytes"),
-            });
-            continue;
-        }
         let base = old_state.pages.get(&path);
+        let matching_base = base.filter(|base| {
+            disk.as_ref()
+                .is_some_and(|disk| state::sha256_hex(disk) == base.hash)
+        });
         let mut current: Option<ApiPage> = None;
         let mut etag = None;
         let mut rendered = None;
@@ -493,12 +523,7 @@ async fn build_plan(
             // An edited file needs metadata and a version id from the same
             // read we classify. Following a 304 with a full read could pick
             // up a concurrent edit and import over it without a conflict.
-            let hint = base
-                .filter(|base| {
-                    disk.as_ref()
-                        .is_some_and(|disk| state::sha256_hex(disk) == base.hash)
-                })
-                .and_then(|base| base.etag.as_deref());
+            let hint = matching_base.and_then(|base| base.etag.as_deref());
             let read = api
                 .read_page(&run_args.workspace, &run_args.project, &path, hint)
                 .await?;
@@ -507,6 +532,20 @@ async fn build_plan(
                 rendered = Some(sync::render_page(&page)?);
                 current = Some(page);
             }
+        }
+        // Export adds frontmatter after checking the body limit. Recognize
+        // those exact bytes from the last sync or, on a fresh checkout,
+        // from the server. Keep the file limit for new or edited input.
+        if let Some(bytes) = disk.as_deref()
+            && bytes.len() > MAX_BODY_BYTES
+            && matching_base.is_none()
+            && rendered.as_deref().map(str::as_bytes) != Some(bytes)
+        {
+            plan.refused.push(Refusal {
+                path,
+                reason: format!("file is larger than {MAX_BODY_BYTES} bytes"),
+            });
+            continue;
         }
         let server = match (&rendered, on_server.contains(&path)) {
             (Some(bytes), _) => ServerSide::Rendered(
@@ -657,6 +696,20 @@ fn plan_import(
                     "cannot import: the server page carries metadata a write would clear \
                      ({}); edit it through ai-memory instead",
                     lost.join(", ")
+                ),
+            });
+            return;
+        }
+        let default_type = imported_okf_type(&path);
+        if let Some(okf_type) = page.frontmatter.get("type").and_then(Value::as_str)
+            && !okf_type.trim().is_empty()
+            && okf_type != default_type
+        {
+            plan.refused.push(Refusal {
+                path,
+                reason: format!(
+                    "cannot import: a full write would replace OKF type {okf_type:?} with \
+                     {default_type:?}; edit this page through ai-memory instead"
                 ),
             });
             return;
@@ -1474,6 +1527,17 @@ mod tests {
             keys_an_import_would_clear(&consolidated),
             vec!["kind", "sources", "summary"]
         );
+        assert!(keys_an_import_would_clear(&json!({"tags": null})).is_empty());
+        assert!(keys_an_import_would_clear(&json!({"tags": []})).is_empty());
+        assert_eq!(
+            keys_an_import_would_clear(&json!({"tags": ["db", 2026], "summary": "s"})),
+            vec!["summary", "tags"]
+        );
+        assert_eq!(
+            keys_an_import_would_clear(&json!({"type": ["Decision", "ADR"], "title": 2026})),
+            vec!["title", "type"]
+        );
+        assert!(keys_an_import_would_clear(&json!({"type": null, "title": null})).is_empty());
         assert!(keys_an_import_would_clear(&json!(null)).is_empty());
     }
 }

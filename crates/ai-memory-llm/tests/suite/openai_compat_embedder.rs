@@ -110,6 +110,7 @@ async fn factory_built_compat_embedder_sends_no_request_id_header() {
         defaulted: false,
         query_prefix: String::new(),
         document_prefix: String::new(),
+        timeout_secs: None,
     })
     .expect("factory builds compat embedder");
 
@@ -129,6 +130,7 @@ async fn factory_builds_compat_embedder_and_requires_base_url() {
         defaulted: false,
         query_prefix: String::new(),
         document_prefix: String::new(),
+        timeout_secs: None,
     })
     .expect("factory builds compat embedder");
     assert_eq!(ok.provider(), "openai-compat");
@@ -145,6 +147,7 @@ async fn factory_builds_compat_embedder_and_requires_base_url() {
         defaulted: false,
         query_prefix: String::new(),
         document_prefix: String::new(),
+        timeout_secs: None,
     }) {
         Ok(_) => panic!("compat embedder must not build without a base URL"),
         Err(err) => err,
@@ -165,10 +168,55 @@ async fn factory_builds_compat_embedder_and_requires_base_url() {
         defaulted: false,
         query_prefix: String::new(),
         document_prefix: String::new(),
+        timeout_secs: None,
     });
     assert!(
         matches!(zero_dim, Err(LlmError::NotConfigured(ref msg)) if msg.contains("greater than zero")),
         "zero-dimensional vectors must fail at the factory boundary"
+    );
+}
+
+#[tokio::test]
+async fn factory_timeout_secs_bounds_compat_embedder_requests() {
+    // EmbedderConfig::timeout_secs must reach the embedder: a 3s-delayed
+    // response under a 1s configured timeout fails fast instead of
+    // waiting out the hardcoded 120s client timeout.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(embedding_body(8))
+                .set_delay(std::time::Duration::from_secs(3)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let embedder = build_embedder(EmbedderConfig {
+        provider: EmbedderChoice::OpenAiCompat,
+        model: "nomic-embed-text".into(),
+        dim: 8,
+        api_key: SecretString::from(String::new()),
+        base_url: Some(format!("{}/v1", server.uri())),
+        models_dir: None,
+        copilot_auth: None,
+        defaulted: false,
+        query_prefix: String::new(),
+        document_prefix: String::new(),
+        timeout_secs: Some(1),
+    })
+    .expect("factory builds compat embedder");
+
+    let started = std::time::Instant::now();
+    let result = embedder.embed("hello").await;
+    assert!(
+        result.is_err(),
+        "1s timeout must bound a 3s-delayed response"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "embedder waited out the mock delay instead of the configured timeout"
     );
 }
 
@@ -313,6 +361,7 @@ async fn factory_wires_configured_prefixes_into_the_compat_embedder() {
         defaulted: false,
         query_prefix: "query: ".into(),
         document_prefix: "passage: ".into(),
+        timeout_secs: None,
     })
     .expect("factory builds compat embedder with prefixes");
 

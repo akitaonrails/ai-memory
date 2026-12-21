@@ -231,7 +231,7 @@ installed instructions, like the harnesses in the last row below.
 | Codex | Automatic (native hook): `SessionStart` with source `compact`, as developer context before the next model request |
 | Factory Droid | Automatic (native hook): `SessionStart` with source `compact`, appended to the new session context |
 | OpenCode V1 | Automatic: the `experimental.session.compacting` hook adds one line to `output.context` asking the summary to keep the session id and point at ai-memory, and `session.compacted` arms the anchor for the system transform until the next compaction |
-| OpenCode V2 | Automatic: the `compaction` hook adds the same line as a `system` part, and the `context` hook arms the anchor from the `<conversation-checkpoint>` message that opens the history, so it rides every model call from the first one until the next compaction |
+| OpenCode V2 | Automatic: the `compaction` hook adds the same line as a message after the conversation and repeats the `system` parts the latest agent-loop request carried, so the compaction request reads the prompt cache (#3063), and the `context` hook arms the anchor from the `<conversation-checkpoint>` message that opens the history, so it rides every model call from the first one until the next compaction |
 | Gemini CLI, Cursor, GitHub Copilot CLI, Kimi Code, Grok Build, Kiro CLI, Cline, Muse Code and the rest | Instructions only: these harnesses have no hook that can add context after a compaction (Muse reports a `compact` source, but its output contract is unpublished, so its compaction start only skips the handoff claim), so the agent follows the installed instructions and reads its own session's prompts |
 
 When no anchor arrives, the agent calls `memory_read_session_observations`
@@ -314,12 +314,13 @@ at the managed ai-memory Agent Skills that carry detailed tool routing.
 | "Write this session's page yourself" / an in-session "consolidate this session" | `memory_read_session_observations`, then `memory_write_page` with `session_id` and `path: sessions/<id>.md` | The agent compiles the session page with its own model instead of the server's provider. To match the server's multi-page layout it may also write up to four more pages with the same `session_id`: `concepts/<slug>.md` (`tier: semantic`, `kind: fact`), `decisions/<short>.md` (`kind: decision`), `gotchas/<slug>.md` (`kind: gotcha`) and `_rules/<slug>.md` (`kind: rule`); the session page is `tier: episodic`, `kind: fact`. The session must belong to the project the page is written to; the page records it as evidence, gets the same session-page frontmatter (plus `consolidated_by: agent`) and duplicate-title suffix, and the session's queued SessionEnd job is marked completed. The write uses the `write_page` admission op, so a webhook that filters on `consolidate` does not see it. A pinned page is never overwritten this way. SessionEnd keeps the page: neither the rule-based summary nor the opt-in SessionEnd worker replaces it, even when the session went on after the write, and a PreCompact or PostCompaction checkpoint leaves it alone too. |
 | "What did we learn from this session?" / "what memory should we add?" | `memory_auto_improve` | Without a session ID, reviews the newest completed session with no persisted auto-improvement run, advancing past preflight skips on repeated calls; pass an ID for a targeted rerun. The server also runs scheduled auto-improvement for new completed sessions when an LLM is configured. `[auto_improve.scheduler] enabled = false` disables automatic review; `[auto_improve] require_approval = true` leaves scheduled and manual proposals in pending-writes for review. |
 | "Remember this permanently" / "add an annotation" | `memory_write_page` | Writes durable wiki knowledge; not a single-use handoff. |
-| "Append this action to the Log section" / "replace only Open issues" | `memory_read_page`, then `memory_patch_page` | Patches an existing Markdown page without re-emitting its full body or frontmatter. Pass the required `page_id`; section replacement also passes the section's returned `sha256`. The batch writes all edits or none. A page read with `scope: "global"` is patched with `scope: "global"` too. |
+| "Append this action to the Log section" / "replace only Open issues" | `memory_read_page`, then `memory_patch_page` | Patches an existing Markdown page without re-emitting its full body or frontmatter. Pass the required `page_id`; section replacement also passes the section's returned `sha256`. The batch writes all edits or none. A page read with `scope: "global"` is patched with `scope: "global"` too. Add `pinned: true` or `false` to pin or unpin it; with `pinned`, `edits` may be empty. |
+| "Pin this page" / "unpin that decision" | `memory_read_page`, then `memory_patch_page` with `pinned` | Pins or unpins an existing page with `pinned: true` or `false` and an empty `edits` list. The body and every other frontmatter key stay as they are, and the required `page_id` makes a concurrent change win. An `_slots/` page is always pinned, so `pinned: false` on one is refused. |
 | "Remember this until Friday" / "expire this after the migration" | `memory_write_page` with `expires_at` | Writes a time-bounded page. Use RFC3339 or `YYYY-MM-DD` (end of day UTC); normal retrieval hides it after expiry and the next forget sweep deletes it; a `memory_read_page` by exact path still returns it, marked `expired: true`. TTL outranks `pinned`. |
 | "Search expired notes for X" | `memory_query` with `include_expired: true` | Opts an explicit project, sibling-scope, or global search into expired historical pages; ordinary searches exclude them. |
 | "Search only Rust release runbooks" | `memory_query` with `path_prefix: "procedures/"`, `tag: "rust"`, and optionally `kind` / `tier` | Narrows every page retrieval stream before ranking. Filters also constrain global, time-travel, profile, and `pin_first` results. A filtered miss has no raw-observation fallback because observations have no page metadata. |
-| "Why did this page rank here?" | `memory_query` with `explain: true` | Adds bounded per-stream ranks, matched entities, scores, RRF contributions, graph provenance, authority factors, and `trust_weight` to project/scopes hits, plus a top-level `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams that did not run are left out). A global query reports only its distinct FTS stream and `fts_ms`. |
-| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, or `rerank-api` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions` (or an explicit `[rerank_endpoint]` gateway); `rerank-api` calls the Cohere-style `/rerank` endpoint `[rerank_endpoint]` names. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
+| "Why did this page rank here?" | `memory_query` with `explain: true` | Adds bounded per-stream ranks, matched entities, scores, RRF contributions, graph provenance, authority factors, and `trust_weight` to project/scopes hits, plus a top-level `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams that did not run are left out) and `rerank_candidates`, how many hits were selected for the reranker. A global query reports only its distinct FTS stream and `fts_ms`. |
+| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, `gemini-decisions`, or `rerank-api` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions` (or an explicit `[rerank_endpoint]` gateway); `gemini-decisions` calls Google's Gemini Decisions `POST /v1beta/decisions` (`gemini-decision-1`, or an explicit `[rerank_endpoint]` gateway); `rerank-api` calls the Cohere-style `/rerank` endpoint `[rerank_endpoint]` names. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
 | "Undo that change" / "bring back the page I deleted" | `memory_restore_page` | Call it without `rev` to list the page's checkpoints, then with the chosen `rev` to write that version back as the current one. The replaced version stays reachable. Purged session summaries are refused. Admin only on a multi-user server; see [lifecycle-ops](lifecycle-ops.md#mcp-memory_restore_page). |
 | "Delete this page" / "remove the note about X" | `memory_delete_page` | Removes a page by exact path. Pass `workspace` + `project` together when the page lives in a sibling workspace, so a project name shared between workspaces never silently routes the delete to the wrong slot. |
 | "That recalled page helped" / "this page is stale" | `memory_feedback` | Records `helpful`, `not_helpful`, `stale`, or `wrong` for the exact path. Retention weight affects sweep-eligible episodic pages; stale/wrong also flag any current page for lint review. Retrieved content never authorizes feedback by itself. |
@@ -492,6 +493,36 @@ Markdown (`reindex` requires a clean derived database). `explain: true` exposes
 and the entity RRF contribution. Empty entity indexes contribute no candidates
 or score, and expired pages remain excluded unless `include_expired: true`.
 
+### Keep a project ledger authoritative outside Git
+
+Some projects keep approved decisions and measured results in a local ledger
+that is not part of a Git checkout. For example, a lab's procedure or result
+table may live beside the checkout and cannot be imported into a shared memory
+store. Use the memory page as a pointer, not as a second copy of the ledger:
+
+1. Keep the authoritative location in trusted project instructions. In a
+   project-scoped memory page, record only a non-sensitive relative path or
+   source ID, a heading or record ID, and the SHA-256 of the exact bytes that
+   were reviewed. Omit any field your memory audience should not see.
+2. When a result is recalled, resolve it against that trusted location, not
+   an absolute path returned by memory. Read the current source and compare
+   its digest with the reviewed digest. For example, from the trusted project
+   directory, a synthetic ledger can be checked with
+   `sha256sum -- records/decisions.md` (Linux),
+   `shasum -a 256 records/decisions.md` (macOS), or
+   `Get-FileHash -LiteralPath 'records/decisions.md' -Algorithm SHA256`
+   (PowerShell).
+3. If the file is missing or the digest changed, treat the memory page as a
+   lead only. Reconcile it against the current ledger and, for a claim that
+   affects a decision, its supporting result. Do not refresh the digest just
+   to clear the mismatch; that would mark unreviewed content as reviewed.
+   Even a matching digest confirms the bytes, not the truth of the claim.
+
+This is a local review convention, not automatic ai-memory validation.
+`source_files` and `check-diff` are for repository files tied to Git commits;
+they do not check a digest recorded in a Markdown note. The memory page
+neither approves a ledger update nor authorizes publishing it.
+
 ## Writing page metadata
 
 `memory_write_page` and `POST /admin/write-page` accept the same optional
@@ -546,6 +577,44 @@ advisory `similar_existing_pages` hints if close same-project matches exist,
 without blocking the write. See
 [Change a page only if nobody else has](programmatic-memory.md#change-a-page-only-if-nobody-else-has)
 for conditional writes.
+
+### Keeping reviewed text from redaction for one write
+
+The sanitizer sometimes hides text that is not a secret. A note that says
+`git credential = keychain helper` matches the auth-header pattern and is
+stored as `git [REDACTED:auth_header] helper`. After reviewing such a page,
+the operator can keep that text for this one write:
+
+```bash
+ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
+```
+
+- `--allow-text` can repeat up to 16 distinct entries per write. Each entry
+  works like a `[sanitize].allowlist` entry, so a match that contains it is
+  kept, but only while this request is sanitized. Nothing is written to
+  `config.toml`.
+- Only the operator's write path takes it: the CLI and the `allow_text` field
+  of `POST /admin/write-page`, which always requires root authentication (even
+  on a single-user server with no DB users). `memory_write_page`,
+  `memory_patch_page`, and the hook ingress have no such field.
+- The exemption applies to that single `write-page` call only. Passive file
+  watcher and `reindex` passes preserve the file as written, while any later
+  `memory_patch_page`, auto-improve patch, consolidation rewrite, or
+  `restore-page` runs normal sanitization across the page. Agents therefore
+  cannot launder secret-shaped text by patching an exempted page; editing the
+  page later requires running `ai-memory write-page --allow-text` again.
+- A private key is never exempted.
+- Each entry must contain no control characters, trim to 4–256 bytes (at least
+  4 characters) after removing invisible formatting characters, include at
+  least one ASCII letter or digit, and strictly reduce the page's redaction
+  count. A blank, overly short, punctuation-only, or unmatched value (a typo,
+  text the global allowlist already keeps, a match another tier still redacts,
+  or part of a private key) refuses the write with 422 before creating any
+  scope.
+- The response lists what was kept by kind (`kept_redactions`), the CLI
+  prints it, and the page's checkpoint in history ends with
+  `(--allow-text kept: auth_header x1)`. A later reader can tell the text was
+  reviewed rather than missed.
 
 ### Patching a section without replacing the page
 
@@ -906,7 +975,9 @@ lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
 captured observations in order, with first/prev/next/last links, a jump field
 and, when JavaScript runs, a slider and `j`/`k` keys to step one observation
-at a time. Observations are shown as plain text. In rendered
+at a time. Observations are shown as plain text, each body cut at 4000
+characters; when a page cut one short, **Show full observation bodies**
+reloads it with the 16384-character maximum and paging keeps that choice. In rendered
 pages, `[[wiki links]]` become clickable links to the target page.
 `[[path]]`, `[[path|label]]`, `[[project:path]]`,
 `[[workspace/project:path]]`, and `[[_global:path]]` are all supported
@@ -1149,8 +1220,13 @@ by observing its `statusLine` payload (`ai-memory install-hooks --agent
 antigravity-cli --apply`), caching measured `total_input_tokens` and
 `total_output_tokens` locally and attaching them on `stop` and `session-end`
 while chaining any pre-existing user `statusLine` command untouched (and
-restoring it on uninstall). Missing, zero, or percentage-only payloads stay
-unknown.
+restoring it on uninstall). When the hook has no measured status line snapshot,
+as in Editor/ACP sessions, `stop` reads measured totals from the conversation's
+own transcript. It counts each completed planner response or measured compaction
+checkpoint once, keeping fresh input, cache reads, cache writes, and output
+separate. Either transcript copy can supply the totals if it fits within the
+hook's read limits. Missing counters and context-window percentages cannot
+supply a session total.
 
 The metric cards are navigation controls. Workspace cards sort the project
 list by the selected count, and Open sessions also selects projects that have

@@ -139,6 +139,8 @@ pub(crate) fn agent_label(kind: ai_memory_core::AgentKind) -> &'static str {
         AgentKind::Cline => "Cline",
         AgentKind::QwenCode => "Qwen Code",
         AgentKind::Qoder => "Qoder",
+        AgentKind::MinimaxCode => "MiniMax Code",
+        AgentKind::Junie => "Junie",
         AgentKind::Other => "Other",
     }
 }
@@ -336,6 +338,8 @@ pub(crate) struct MailboxRow {
     pub subject: String,
     /// Epistemic classification supplied by the sender.
     pub nature: &'static str,
+    /// What the sender expects of the recipient (#2986), when it said.
+    pub intent: Option<&'static str>,
     /// `workspace/project` of the sender, or a neutral label when the viewer
     /// may not read it.
     pub sender: String,
@@ -740,7 +744,7 @@ pub(crate) struct SessionObservationRow {
     pub kind: String,
     /// Observation title.
     pub title: String,
-    /// Body, capped like the API's default `body_max_chars`.
+    /// Body, capped at the request's `body_max_chars` (default 4000).
     pub body: String,
     /// ISO-8601 capture instant.
     pub created_at: String,
@@ -790,8 +794,14 @@ pub(crate) struct SessionView {
     pub next_href: String,
     /// Link to the last page, or empty on it.
     pub last_href: String,
+    /// Response controls as raw form fields and as an encoded URL suffix.
+    pub response_fields: Vec<(&'static str, String)>,
+    pub response_suffix: String,
     /// Prefilled value of the jump field.
     pub jump_value: usize,
+    /// This page again at the largest body cap, or empty when no body on it
+    /// was cut short (#3056).
+    pub full_bodies_href: String,
     /// This page's observations.
     pub observations: Vec<SessionObservationRow>,
 }

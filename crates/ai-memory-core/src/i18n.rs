@@ -99,7 +99,7 @@ impl Language {
             let name = parts.next().unwrap_or_default().trim();
             let weight = parts.try_fold(1.0_f32, |_, part| {
                 let (key, value) = part.trim().split_once('=')?;
-                if key != "q" {
+                if !key.eq_ignore_ascii_case("q") {
                     return None;
                 }
                 value
@@ -142,9 +142,13 @@ impl FromStr for Language {
             .replace('_', "-")
             .to_ascii_lowercase();
         match normalized.as_str() {
-            "en" | "en-us" | "en-gb" | "c" | "posix" => Ok(Self::English),
-            "pt" | "pt-br" => Ok(Self::PortugueseBrazil),
-            // Every Spanish locale gets the one Spanish catalog.
+            "c" | "posix" => Ok(Self::English),
+            // Every regional tag gets its language's one catalog, as RFC 4647
+            // lookup truncates `en-AU` to `en`; otherwise a browser that asks
+            // for `en-AU,pt;q=0.5` gets Portuguese. Every Spanish locale gets
+            // the one Spanish catalog.
+            tag if tag == "en" || tag.starts_with("en-") => Ok(Self::English),
+            tag if tag == "pt" || tag.starts_with("pt-") => Ok(Self::PortugueseBrazil),
             tag if tag == "es" || tag.starts_with("es-") => Ok(Self::SpanishArgentina),
             _ => Err("supported languages: en, pt-BR, es-AR"),
         }
@@ -483,7 +487,7 @@ impl Localizer {
     pub fn relative(&self, iso: &str) -> String {
         iso.parse::<jiff::Timestamp>().map_or_else(
             |_| iso.to_owned(),
-            |then| self.age((jiff::Timestamp::now() - then).get_seconds()),
+            |then| self.age((jiff::Timestamp::now() - then).as_secs()),
         )
     }
 
@@ -722,11 +726,31 @@ mod tests {
     }
 
     #[test]
+    fn web_labels_built_in_rust_have_portuguese_entries() {
+        let pt = Localizer::new(Language::PortugueseBrazil);
+        assert_eq!(pt.label("Observation 42"), "Observação 42");
+        assert_eq!(pt.label("This page contradicts"), "Esta página contradiz");
+        assert_eq!(pt.label("Contradicted by"), "Contradita por");
+        assert_eq!(
+            pt.text("web-unreadable-project"),
+            "Um projeto que você não pode ler"
+        );
+    }
+
+    #[test]
     fn language_aliases_and_posix_locale_spellings() {
         for value in ["pt-BR", "pt_BR.UTF-8", "pt", "PT-br", "pt_BR@variant"] {
             assert_eq!(value.parse(), Ok(Language::PortugueseBrazil));
         }
-        for value in ["en", "en_US.UTF-8", "C", "C.UTF-8", "POSIX"] {
+        for value in [
+            "en",
+            "en_US.UTF-8",
+            "C",
+            "C.UTF-8",
+            "POSIX",
+            "en-AU",
+            "en_CA.UTF-8",
+        ] {
             assert_eq!(value.parse(), Ok(Language::English));
         }
         for value in [
@@ -741,7 +765,8 @@ mod tests {
         ] {
             assert_eq!(value.parse(), Ok(Language::SpanishArgentina), "{value}");
         }
-        for value in ["fr", "est", "eo", "pt-PT"] {
+        assert_eq!("pt-PT".parse(), Ok(Language::PortugueseBrazil));
+        for value in ["fr", "est", "eo", "eng", "pten", "english"] {
             assert!(value.parse::<Language>().is_err(), "{value}");
         }
     }
@@ -770,10 +795,15 @@ mod tests {
         for (header, expected) in [
             ("pt-BR, en;q=0.8", Language::PortugueseBrazil),
             ("en;q=0.9,pt-BR;q=1", Language::PortugueseBrazil),
+            ("pt-BR;Q=0.9,en;q=0.5", Language::PortugueseBrazil),
             ("pt;q=0.5,en;q=0.5", Language::PortugueseBrazil),
             ("pt-BR;q=0,en;q=0.1", Language::English),
             ("fr,pt-BR;q=0.8", Language::PortugueseBrazil),
             ("fr, *;q=0.1", Language::English),
+            ("en-AU,pt;q=0.5", Language::English),
+            ("en-CA, pt-BR;q=0.1", Language::English),
+            ("en-IN;q=0.4, pt-BR;q=0.6", Language::PortugueseBrazil),
+            ("pt-PT", Language::PortugueseBrazil),
             ("pt-BR;q=NaN", Language::English),
             ("pt-BR;q=2", Language::English),
             ("pt-BR;q=oops", Language::English),

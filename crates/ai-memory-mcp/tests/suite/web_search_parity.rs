@@ -732,3 +732,92 @@ async fn parity_controls_detect_a_web_search_that_skips_the_ranker() {
         "FTS-only search matched the hybrid ranker everywhere; the parity test proves nothing"
     );
 }
+
+/// `path_prefix` is literal on every search front door, as it is on
+/// `memory_recent`: the trailing space in `reports/weekly ` must survive on
+/// `memory_query`, GET and POST, so `reports/weekly-summary.md` stays out. An
+/// all-blank prefix still means no filter, including on a global search (#2876).
+#[tokio::test]
+async fn path_prefix_keeps_a_trailing_space_on_query_and_api_search() {
+    let s = seed().await;
+    let spaced = "reports/weekly news.md";
+    let dashed = "reports/weekly-summary.md";
+    for path in [spaced, dashed] {
+        s.wiki
+            .write_page(write_req(
+                s.ws,
+                s.alpha,
+                path,
+                "# Weekly\n\nOranges oranges oranges.",
+            ))
+            .await
+            .unwrap();
+    }
+    let mcp = server(&s, None);
+    let web = web(&s, None);
+    let sorted = |mut paths: Vec<String>| {
+        paths.sort();
+        paths
+    };
+    let both = vec![spaced.to_owned(), dashed.to_owned()];
+
+    for (prefix, expected) in [
+        ("reports/weekly ", vec![spaced.to_owned()]),
+        ("reports/weekly", both.clone()),
+        ("   ", both.clone()),
+    ] {
+        let response = memory_query(
+            &mcp,
+            json!({
+                "query": "oranges",
+                "workspace": "default",
+                "project": "alpha",
+                "limit": 10,
+                "path_prefix": prefix,
+            }),
+        )
+        .await;
+        assert_eq!(
+            sorted(paths(&response["hits"])),
+            expected,
+            "{prefix:?}: memory_query"
+        );
+        let encoded = prefix.replace(' ', "%20");
+        assert_eq!(
+            sorted(
+                api_paths_of(
+                    &web,
+                    &format!(
+                        "/api/v1/search?q=oranges&workspace=default&project=alpha&limit=10&path_prefix={encoded}"
+                    ),
+                )
+                .await
+            ),
+            expected,
+            "{prefix:?}: GET"
+        );
+        assert_eq!(
+            sorted(
+                api_post_paths(
+                    &web,
+                    json!({
+                        "q": "oranges",
+                        "workspace": "default",
+                        "project": "alpha",
+                        "limit": 10,
+                        "path_prefix": prefix,
+                    }),
+                )
+                .await
+            ),
+            expected,
+            "{prefix:?}: POST"
+        );
+    }
+
+    let (status, body) = get(&web, "/api/v1/search?q=oranges&path_prefix=%20%20").await;
+    assert_eq!(
+        status, 200,
+        "a blank prefix is no filter on global search: {body}"
+    );
+}

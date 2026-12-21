@@ -44,7 +44,7 @@ case "${1:-}" in
   inspect)
     case "${4:-}" in
       '{{.Id}}') printf 'running-container-id\n' ;;
-      '{{.Config.Image}}') printf 'akitaonrails/ai-memory:latest\n' ;;
+      '{{.Config.Image}}') printf '%s\n' "${AI_MEMORY_TEST_RUNNING_IMAGE:-akitaonrails/ai-memory:latest}" ;;
       *PortBindings*) printf '%s\n' '-p 127.0.0.1:49374:49374/tcp ' ;;
       *Mounts*)
         if printf '%s\n' "${4:-}" | grep -q 'if \.Mode'; then
@@ -114,6 +114,13 @@ fi
 
 run_upgrade_case prefixed 1 --config '/tmp/ai memory.toml'
 assert_contains "${TMP_ROOT}/prefixed/docker.log" "compose up -d"
+
+# A compose file that pins a release tag keeps the container on it after the
+# pull; the upgrade must say so rather than imply the server moved (#2931).
+assert_not_contains "${TMP_ROOT}/compose/output.log" "the compose file runs"
+AI_MEMORY_TEST_RUNNING_IMAGE="akitaonrails/ai-memory:3.7.5" run_upgrade_case pinned 1
+assert_contains "${TMP_ROOT}/pinned/docker.log" "compose up -d"
+assert_contains "${TMP_ROOT}/pinned/output.log" "the compose file runs akitaonrails/ai-memory:3.7.5, not the pulled docker.io/akitaonrails/ai-memory:latest"
 
 # ---- hook refresh credentials (#2762) -------------------------------------
 

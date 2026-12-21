@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, Observation, PagePath, ProjectId, SessionId, Tier, WorkspaceId};
+use ai_memory_core::{
+    AgentKind, Observation, PagePath, ProjectId, SessionId, Tier, WorkspaceId, lower_hex,
+};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, Role,
     complete_structured_with_operation_id,
@@ -487,7 +489,7 @@ impl Consolidator {
         let request =
             prepared.write_request(workspace_id, project_id, session_id, actor, author_id);
         let id = self.wiki.write_page(request).await?;
-        let outcome = self.finish_session_page(session_id, prepared, id);
+        let outcome = self.finish_session_page(session_id, prepared, id).await;
         if chunked {
             self.chunked_prune(workspace_id, project_id, session_id)
                 .await;
@@ -536,7 +538,8 @@ impl Consolidator {
         // a stale page from a current one.
         match self
             .wiki
-            .session_page_written_by_agent(ws, proj, session_id)
+            .session_page_written_by_agent_async(ws, proj, session_id)
+            .await
         {
             Ok(true) => {
                 if self.chunking.is_some() {
@@ -569,7 +572,7 @@ impl Consolidator {
             {
                 ConditionalWrite::Written(id) => {
                     let chunked = prepared.chunked;
-                    let outcome = self.finish_session_page(session_id, prepared, id);
+                    let outcome = self.finish_session_page(session_id, prepared, id).await;
                     if chunked {
                         self.chunked_prune(ws, proj, session_id).await;
                     }
@@ -578,7 +581,8 @@ impl Consolidator {
                 ConditionalWrite::Mismatch { current } => {
                     if self
                         .wiki
-                        .session_page_written_by_agent(ws, proj, session_id)?
+                        .session_page_written_by_agent_async(ws, proj, session_id)
+                        .await?
                     {
                         if self.chunking.is_some() {
                             self.chunked_prune(ws, proj, session_id).await;
@@ -655,7 +659,8 @@ impl Consolidator {
 
         let current_body = self
             .wiki
-            .read_page(ws, proj, &path)
+            .read_page_async(ws, proj, &path)
+            .await
             .map(|md| md.body)
             .unwrap_or_default();
         let instructions = self.resolve_instructions(ws, proj, instructions).await;
@@ -670,7 +675,7 @@ impl Consolidator {
             &current_body,
             instructions.as_deref(),
             self.budgets,
-            &existing_titles,
+            &existing_titles.prompt,
         );
         let cfg = single_projection_cfg(plan.observation_chars, self.verbatim_residue);
         let projected = self
@@ -784,7 +789,7 @@ impl Consolidator {
             agent_kind,
             path,
             page,
-            &existing_titles,
+            &existing_titles.raw,
             None,
             projected.source_ids.clone(),
         )
@@ -809,6 +814,17 @@ impl Consolidator {
         marker: Option<&str>,
         source_ids: Vec<ai_memory_core::ObservationId>,
     ) -> ConsolidatorResult<PreparedSessionPage> {
+        // Explicit harness session name (#1948/#2805) owned by `(ws, proj)`
+        // takes precedence over the model's invented title, before the
+        // duplicate-title disambiguation backstop runs.
+        if let Some(explicit_title) = self
+            .reader
+            .session_display_name_in_scope(ws, proj, session_id)
+            .await?
+        {
+            page.body_markdown = sync_leading_h1(&page.body_markdown, &explicit_title);
+            page.title = explicit_title;
+        }
         if let Some((new_title, new_body)) = disambiguate_colliding_session_title(
             &page.title,
             &page.body_markdown,
@@ -817,6 +833,22 @@ impl Consolidator {
         ) {
             page.body_markdown = new_body;
             page.title = new_title;
+        }
+        // #2869: a known page linked by its title points at its path.
+        let title_redirects = crate::link_guard::title_link_redirects(
+            &self.reader,
+            ws,
+            proj,
+            &[(&path, page.body_markdown.as_str())],
+            &[],
+        )
+        .await?;
+        if !title_redirects.is_empty() {
+            page.body_markdown = ai_memory_wiki::retarget_title_wikilinks(
+                &page.body_markdown,
+                &path,
+                &title_redirects,
+            );
         }
         let mut frontmatter = build_frontmatter(&page, session_id, agent_kind);
         let unresolved = crate::link_guard::unresolved_generated_links(
@@ -848,7 +880,7 @@ impl Consolidator {
     }
 
     /// Commit and report a written session page.
-    fn finish_session_page(
+    async fn finish_session_page(
         &self,
         session_id: SessionId,
         prepared: PreparedSessionPage,
@@ -858,11 +890,12 @@ impl Consolidator {
         // Auto-commit the result so the supersession lands in git.
         let _ = self
             .wiki
-            .commit_all(&format!(
+            .commit_all_async(format!(
                 "consolidate(session {}): {}",
                 short_id(&session_id.to_string()),
                 page.title.chars().take(60).collect::<String>(),
             ))
+            .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "consolidate auto-commit failed");
                 e
@@ -969,7 +1002,7 @@ impl Consolidator {
             .ok_or(ConsolidatorError::SessionNotFound(session_id))
     }
 
-    fn should_skip_high_resistance_slot_update(
+    async fn should_skip_high_resistance_slot_update(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -978,7 +1011,11 @@ impl Consolidator {
         if !is_slot_path(&req.path) {
             return Ok(false);
         }
-        let existing = match self.wiki.read_page(workspace_id, project_id, &req.path) {
+        let existing = match self
+            .wiki
+            .read_page_async(workspace_id, project_id, &req.path)
+            .await
+        {
             Ok(md) => Some(md.frontmatter),
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1005,7 +1042,7 @@ impl Consolidator {
     /// there instead of forking a second live copy at the new path. A page
     /// there with a different title (the collision #1943 fixed) is left
     /// alone and the rule keeps its digested path.
-    fn keep_legacy_rule_path(
+    async fn keep_legacy_rule_path(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -1023,7 +1060,11 @@ impl Consolidator {
         else {
             return;
         };
-        let same_rule = match self.wiki.read_page(workspace_id, project_id, &legacy) {
+        let same_rule = match self
+            .wiki
+            .read_page_async(workspace_id, project_id, &legacy)
+            .await
+        {
             Ok(md) => md
                 .frontmatter
                 .get("title")
@@ -1051,7 +1092,7 @@ impl Consolidator {
         }
     }
 
-    fn should_skip_pinned_page_update(
+    async fn should_skip_pinned_page_update(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -1060,7 +1101,11 @@ impl Consolidator {
         if is_slot_path(&req.path) {
             return Ok(false);
         }
-        match self.wiki.read_page(workspace_id, project_id, &req.path) {
+        match self
+            .wiki
+            .read_page_async(workspace_id, project_id, &req.path)
+            .await
+        {
             Ok(md) => Ok(md.frontmatter.get("pinned").and_then(|v| v.as_bool()) == Some(true)),
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1108,7 +1153,11 @@ impl Consolidator {
                         return None;
                     }
                 }
-                match self.wiki.read_page(workspace_id, project_id, &path) {
+                match self
+                    .wiki
+                    .read_page_async(workspace_id, project_id, &path)
+                    .await
+                {
                     Ok(md) => md.body,
                     Err(ai_memory_wiki::WikiError::Io(err))
                         if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1136,16 +1185,15 @@ impl Consolidator {
         }
     }
 
-    /// See [`existing_session_page_titles`].
+    /// See [`session_page_title_context`].
     async fn existing_page_titles(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         actor: &ai_memory_core::ActorContext,
         session_id: SessionId,
-    ) -> Vec<String> {
-        existing_session_page_titles(&self.reader, workspace_id, project_id, actor, session_id)
-            .await
+    ) -> ExistingPageTitles {
+        session_page_title_context(&self.reader, workspace_id, project_id, actor, session_id).await
     }
 
     async fn slot_snapshots(
@@ -1174,7 +1222,10 @@ impl Consolidator {
         let mut slots = Vec::with_capacity(briefing.slots.len());
         for slot in briefing.slots {
             let path = PagePath::new(slot.path)?;
-            let md = self.wiki.read_page(workspace_id, project_id, &path)?;
+            let md = self
+                .wiki
+                .read_page_async(workspace_id, project_id, &path)
+                .await?;
             slots.push(SlotSnapshot {
                 path: path.as_str().to_string(),
                 title: slot.title,
@@ -1297,7 +1348,7 @@ impl Consolidator {
             &slots,
             instructions.as_deref(),
             self.budgets,
-            &existing_titles,
+            &existing_titles.prompt,
         );
         let cfg = batch_projection_cfg(plan.observation_chars, self.verbatim_residue);
         let projected_and_trust = self
@@ -1345,6 +1396,10 @@ impl Consolidator {
 
         // `dry_run` is always false past the early return above, so every
         // update here is a real write.
+        let explicit_session_title = self
+            .reader
+            .session_display_name_in_scope(ws, proj, session_id)
+            .await?;
         let mut requests = Vec::with_capacity(batch.updates.len());
         let mut outcomes_preview = Vec::with_capacity(batch.updates.len());
         let mut proposed_paths = Vec::with_capacity(batch.updates.len());
@@ -1395,9 +1450,15 @@ impl Consolidator {
             }
             if req.path == anchor {
                 stamp_session_origin(&mut req.frontmatter, session_id, agent_kind);
+                if let Some(explicit_title) = explicit_session_title.as_deref() {
+                    req.frontmatter["title"] = serde_json::Value::String(explicit_title.to_owned());
+                    req.title = Some(explicit_title.to_owned());
+                    req.body = sync_leading_h1(&req.body, explicit_title);
+                    outcome.new_title = explicit_title.to_owned();
+                }
                 // Deterministic backstop for the title-uniqueness prompt
                 // rule — see the matching block in `consolidate_session`.
-                disambiguate_anchor_title(&mut req, &mut outcome, &existing_titles, session_id);
+                disambiguate_anchor_title(&mut req, &mut outcome, &existing_titles.raw, session_id);
             }
             // Every page of the batch came out of the one prompt, so each
             // names the observations that prompt carried (#2164).
@@ -1460,8 +1521,12 @@ impl Consolidator {
                     }
                 }
             }
-            self.keep_legacy_rule_path(ws, proj, &mut req, &mut outcome);
-            if self.should_skip_high_resistance_slot_update(ws, proj, &req)? {
+            self.keep_legacy_rule_path(ws, proj, &mut req, &mut outcome)
+                .await;
+            if self
+                .should_skip_high_resistance_slot_update(ws, proj, &req)
+                .await?
+            {
                 warn!(
                     path = %req.path.as_str(),
                     "skipped invariant slot update: the stored slot is marked \
@@ -1469,7 +1534,7 @@ impl Consolidator {
                 );
                 continue;
             }
-            if self.should_skip_pinned_page_update(ws, proj, &req)? {
+            if self.should_skip_pinned_page_update(ws, proj, &req).await? {
                 warn!(
                     path = %req.path.as_str(),
                     "skipped consolidation update: the existing page is pinned, \
@@ -1535,6 +1600,39 @@ impl Consolidator {
             }
         }
 
+        // #2869: a link written with a page title instead of its path points
+        // at the one existing or same-batch page that carries the title.
+        let siblings: Vec<(String, String)> = requests
+            .iter()
+            .map(|req| {
+                (
+                    ai_memory_wiki::derive_title(&req.frontmatter, &req.body, &req.path),
+                    req.path.as_str().to_owned(),
+                )
+            })
+            .collect();
+        let title_redirects = {
+            let bodies: Vec<(&PagePath, &str)> = requests
+                .iter()
+                .map(|req| (&req.path, req.body.as_str()))
+                .collect();
+            crate::link_guard::title_link_redirects(&self.reader, ws, proj, &bodies, &siblings)
+                .await?
+        };
+        if !title_redirects.is_empty() {
+            for (req, outcome) in requests.iter_mut().zip(outcomes_preview.iter_mut()) {
+                let rewritten = ai_memory_wiki::retarget_title_wikilinks(
+                    &req.body,
+                    &req.path,
+                    &title_redirects,
+                );
+                if rewritten != req.body {
+                    req.body = rewritten.clone();
+                    outcome.new_body_markdown = rewritten;
+                }
+            }
+        }
+
         // #1218: same cross-scope link guard as the single-page path, run
         // once over every proposed body so the store checks batch too.
         // De-linking rewrites in memory only; `apply_batch` below stays the
@@ -1561,12 +1659,13 @@ impl Consolidator {
         let rationale_short = batch.rationale.chars().take(60).collect::<String>();
         let _ = self
             .wiki
-            .commit_all(&format!(
+            .commit_all_async(format!(
                 "consolidate-batch(session {}): {} page(s) — {}",
                 short_id(&session_id.to_string()),
                 ids.len(),
                 rationale_short,
             ))
+            .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "consolidate-batch auto-commit failed");
                 e
@@ -1633,7 +1732,7 @@ impl Consolidator {
         marker: &str,
     ) -> ConsolidatorResult<Option<(String, String)>> {
         let anchor = PagePath::new(format!("sessions/{}.md", run.session))?;
-        let md = match self.wiki.read_page(run.ws, run.proj, &anchor) {
+        let md = match self.wiki.read_page_async(run.ws, run.proj, &anchor).await {
             Ok(md) => md,
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1651,9 +1750,11 @@ impl Consolidator {
         // The agent's own page wins even if it carries this run's marker:
         // skip the pipeline without a call or a write, but leave no
         // checkpoints behind for a later retry.
-        if self
-            .wiki
-            .session_page_written_by_agent(run.ws, run.proj, run.session)?
+        if md
+            .frontmatter
+            .get("consolidated_by")
+            .and_then(serde_json::Value::as_str)
+            == Some("agent")
         {
             if self.chunking.is_some() {
                 self.chunked_prune(run.ws, run.proj, run.session).await;
@@ -2421,7 +2522,7 @@ impl Consolidator {
         observations: Vec<Observation>,
         current_body: &str,
         instructions: Option<&str>,
-        existing_titles: &[String],
+        existing_titles: &ExistingPageTitles,
         operation_id: LlmOperationId,
     ) -> ConsolidatorResult<ChunkedOutcome> {
         let run = ChunkedRun {
@@ -2467,7 +2568,7 @@ impl Consolidator {
                 extractions,
                 current_body,
                 instructions,
-                existing_titles,
+                &existing_titles.prompt,
             )
             .await?;
         let page = self
@@ -2476,7 +2577,7 @@ impl Consolidator {
                 &extractions,
                 current_body,
                 instructions,
-                existing_titles,
+                &existing_titles.prompt,
             )
             .await?;
         self.prepare_completed_single_page(
@@ -2486,7 +2587,7 @@ impl Consolidator {
             agent_kind,
             path,
             page,
-            existing_titles,
+            &existing_titles.raw,
             Some(&marker),
             chunked_source_ids(&run, &extractions),
         )
@@ -2801,7 +2902,7 @@ pub fn min_chunk_input_chars() -> usize {
 fn sha256_hex(payload: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload.as_bytes());
-    format!("{:x}", hasher.finalize())
+    lower_hex(hasher.finalize())
 }
 
 /// One run's publication identity. Every field is length-prefixed so an
@@ -4663,13 +4764,13 @@ fn short_id(s: &str) -> String {
     s.chars().take(8).collect()
 }
 
-/// How many latest-page titles feed duplicate-title avoidance on the
-/// session page. Bounds both the collision guard's key set and the
-/// briefing query; older collisions fall through to the M8 lint.
+/// How many recent-page titles the briefing query asks for to seed the
+/// prompt examples. Only the prompt list is bounded by this (the briefing
+/// itself clamps it to 100); the collision guard reads every latest page.
 const EXISTING_TITLES_QUERY_LIMIT: usize = 200;
 
 /// How many of the queried titles ride in the prompt. The guard checks
-/// the whole queried set; the prompt only needs enough examples to steer
+/// every latest page of the project; the prompt only needs enough examples to steer
 /// the LLM away from the generic-title local optimum.
 const EXISTING_TITLES_PROMPT_LIMIT: usize = 15;
 
@@ -4709,6 +4810,26 @@ fn retitle_leading_h1(body: &str, old: &str, new: &str) -> String {
     }
 }
 
+/// Replace a leading `# <heading>` line in `body` with `# {new_title}`,
+/// leaving deeper headings (`## ...`) or bodies without a leading H1 unchanged.
+#[must_use]
+pub fn sync_leading_h1(body: &str, new_title: &str) -> String {
+    let Some(rest) = body.strip_prefix("# ") else {
+        return body.to_string();
+    };
+    match rest.find('\n') {
+        Some(nl) => {
+            let line_ending = if nl > 0 && rest.as_bytes()[nl - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            format!("# {new_title}{line_ending}{}", &rest[nl + 1..])
+        }
+        None => format!("# {new_title}"),
+    }
+}
+
 /// The bounded existing-titles list for the consolidation prompt.
 /// Shared uniqueness block injected into both consolidation prompts.
 /// The system prompt carries the durable rule; this carries the
@@ -4726,7 +4847,8 @@ fn render_title_uniqueness_section(titles: &[String], max_chars: usize) -> Strin
          Do not reuse any of these for a page title — a case-insensitive \
          match counts as a reuse. The title must distinguish THIS session \
          (goal, outcome, or target); a generic phrase that other runs of \
-         the same harness would also produce is not a title.\n";
+         the same harness would also produce is not a title.\n\
+         Use the listed path when linking to one of these pages.\n";
     let mut used = count_chars(HEADER).saturating_add(1);
     let mut lines = String::new();
     for title in titles.iter().take(EXISTING_TITLES_PROMPT_LIMIT) {
@@ -4744,13 +4866,21 @@ fn render_title_uniqueness_section(titles: &[String], max_chars: usize) -> Strin
     format!("{HEADER}{lines}\n")
 }
 
+/// The collision check needs plain titles of every latest page. Only the
+/// bounded prompt list needs paths so the model can form local wikilinks.
+#[derive(Default)]
+struct ExistingPageTitles {
+    raw: Vec<String>,
+    prompt: Vec<String>,
+}
+
 /// Latest page titles for duplicate-title avoidance on the session
-/// page, seen through the same owner visibility as the slot
-/// snapshots. The session's OWN page is excluded: re-consolidation
+/// page. The session's OWN page is excluded: re-consolidation
 /// refreshing its own previous title is correct, not a collision.
-/// Best-effort — a store hiccup degrades to "no context" rather
-/// than failing consolidation. Shared with the MCP `memory_write_page`
-/// session-page path, which writes the same page without a completion.
+/// Best-effort — a store hiccup degrades to the briefing's recent
+/// pages, then to "no titles", rather than failing the write. Shared
+/// with the MCP `memory_write_page` session-page path, which writes
+/// the same page without a completion.
 pub async fn existing_session_page_titles(
     reader: &ReaderPool,
     workspace_id: WorkspaceId,
@@ -4758,8 +4888,71 @@ pub async fn existing_session_page_titles(
     actor: &ai_memory_core::ActorContext,
     session_id: SessionId,
 ) -> Vec<String> {
-    let own_path = format!("sessions/{session_id}.md");
+    let own_path = session_page_path(session_id);
     match reader
+        .latest_titles_and_paths(workspace_id, project_id)
+        .await
+    {
+        Ok(all) => titles_except(all, &own_path),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "latest-title query failed; collision guard limited to recent pages"
+            );
+            briefing_page_titles(reader, workspace_id, project_id, actor, &own_path)
+                .await
+                .raw
+        }
+    }
+}
+
+/// [`existing_session_page_titles`] plus the bounded prompt list the LLM
+/// consolidation prompt shows, seen through the same owner visibility as
+/// the slot snapshots.
+async fn session_page_title_context(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    actor: &ai_memory_core::ActorContext,
+    session_id: SessionId,
+) -> ExistingPageTitles {
+    let own_path = session_page_path(session_id);
+    let mut titles = briefing_page_titles(reader, workspace_id, project_id, actor, &own_path).await;
+    match reader
+        .latest_titles_and_paths(workspace_id, project_id)
+        .await
+    {
+        Ok(all) => titles.raw = titles_except(all, &own_path),
+        Err(err) => warn!(
+            error = %err,
+            "latest-title query failed; collision guard limited to recent pages"
+        ),
+    }
+    titles
+}
+
+fn session_page_path(session_id: SessionId) -> String {
+    format!("sessions/{session_id}.md")
+}
+
+fn titles_except(all: Vec<(String, String)>, own_path: &str) -> Vec<String> {
+    all.into_iter()
+        .filter(|(_, path)| path != own_path)
+        .map(|(title, _)| title)
+        .collect()
+}
+
+/// The briefing's recent, pinned, rule, slot and settled pages. Its
+/// recent-pages slice stops at the newest 100, so the collision guard
+/// only falls back to these titles when the full latest-title query fails.
+async fn briefing_page_titles(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    actor: &ai_memory_core::ActorContext,
+    own_path: &str,
+) -> ExistingPageTitles {
+    let brief = match reader
         .briefing_for_project(
             workspace_id,
             project_id,
@@ -4769,30 +4962,34 @@ pub async fn existing_session_page_titles(
         )
         .await
     {
-        Ok(brief) => {
-            let from_briefing = brief
-                .recent_pages
-                .iter()
-                .chain(brief.pinned.iter())
-                .chain(brief.rules.iter())
-                .chain(brief.slots.iter())
-                .filter(|p| p.path != own_path)
-                .map(|p| p.title.clone());
-            let from_settled = brief
-                .settled
-                .iter()
-                .filter(|p| p.path != own_path)
-                .map(|p| p.title.clone());
-            from_briefing.chain(from_settled).collect()
-        }
+        Ok(brief) => brief,
         Err(err) => {
             warn!(
                 error = %err,
                 "existing-title query failed; skipping duplicate-title context"
             );
-            Vec::new()
+            return ExistingPageTitles::default();
         }
+    };
+    let pages = brief
+        .recent_pages
+        .into_iter()
+        .chain(brief.pinned)
+        .chain(brief.rules)
+        .chain(brief.slots)
+        .map(|p| (p.title, p.path))
+        .chain(brief.settled.into_iter().map(|p| (p.title, p.path)));
+    let mut titles = ExistingPageTitles::default();
+    for (title, path) in pages {
+        if path == own_path {
+            continue;
+        }
+        if titles.prompt.len() < EXISTING_TITLES_PROMPT_LIMIT {
+            titles.prompt.push(format!("{title} (path: {path})"));
+        }
+        titles.raw.push(title);
     }
+    titles
 }
 
 /// Shared collision backstop for every session-page write path: the
@@ -5061,6 +5258,7 @@ mod tests {
         assert!(section.contains("Title 0\n") && section.contains("Title 14\n"));
         assert!(!section.contains("Title 15\n"), "prompt list is bounded");
         assert!(section.contains("case-insensitive"));
+        assert!(section.contains("Use the listed path"));
 
         // A brand-new project omits the block entirely: the durable rule
         // lives in the system prompt, and fixed prompt text must not eat
@@ -9536,6 +9734,169 @@ mod tests {
         assert!(stored.body.contains("[[notes/pending.md]]"));
     }
 
+    async fn seed_titled_page(
+        wiki: &Wiki,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        path: &str,
+        title: &str,
+    ) {
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(path).unwrap(),
+            frontmatter: serde_json::json!({ "title": title }),
+            body: "Existing page.".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    /// #2869: a model that links a known page by its title gets a link to
+    /// that page's path, labelled with the title, and the link resolves.
+    /// Controls: an ambiguous title, an unknown title (a forward link), a
+    /// target that is itself a page path, and a title that exists only in
+    /// another project all stay exactly as the model wrote them.
+    #[tokio::test]
+    async fn single_page_repoints_title_wikilinks_at_the_page_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+        seed_titled_page(
+            &wiki,
+            ws,
+            proj,
+            "procedures/rotate-logs.md",
+            "Rotate service logs",
+        )
+        .await;
+        seed_titled_page(&wiki, ws, proj, "notes/a.md", "Twin").await;
+        seed_titled_page(&wiki, ws, proj, "notes/b.md", "Twin").await;
+        seed_titled_page(&wiki, ws, proj, "Literal name.md", "Literal page").await;
+        seed_titled_page(&wiki, ws, proj, "notes/literal.md", "Literal name").await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "otherproj".to_string(), None)
+            .await
+            .unwrap();
+        seed_titled_page(&wiki, ws, other, "notes/foreign.md", "Foreign plan").await;
+
+        let response = serde_json::json!({
+            "title": "Log rotation review",
+            "body_markdown": "See [[rotate service logs]], [[Twin]], [[Literal name]], \
+                              [[Foreign plan]] and [[Future page]].",
+            "tags": [],
+        });
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(response)),
+            ws,
+            proj,
+        )
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let path = format!("sessions/{session}.md");
+        let stored = wiki
+            .read_page(ws, proj, &PagePath::new(&path).unwrap())
+            .unwrap();
+        assert!(
+            stored.body.contains(
+                "See [[procedures/rotate-logs.md|rotate service logs]], [[Twin]], \
+                 [[Literal name]], [[Foreign plan]] and [[Future page]]."
+            ),
+            "{}",
+            stored.body
+        );
+        let links = store
+            .reader
+            .page_links(ws, proj, path.clone(), None)
+            .await
+            .unwrap();
+        let targets: Vec<&str> = links.links.iter().map(|l| l.path.as_str()).collect();
+        assert!(
+            targets.contains(&"procedures/rotate-logs.md"),
+            "the repointed link resolves: {targets:?}"
+        );
+        assert!(
+            !targets.contains(&"notes/foreign.md"),
+            "a title from another project is never a target: {targets:?}"
+        );
+    }
+
+    /// #2869 on the batch path: a page linking a sibling of the same batch by
+    /// its title points at the sibling's final path.
+    #[tokio::test]
+    async fn batch_repoints_title_wikilinks_at_a_sibling_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+        let response = serde_json::json!({
+            "rationale": "test",
+            "updates": [
+                {
+                    "path": "notes/overview.md",
+                    "tier": "semantic",
+                    "kind": "fact",
+                    "title": "Overview",
+                    "body_markdown": "Details live in [[Retention policy]].",
+                    "tags": [],
+                },
+                {
+                    "path": "decisions/retention.md",
+                    "tier": "semantic",
+                    "kind": "decision",
+                    "title": "Retention policy",
+                    "body_markdown": "Keep logs for 30 days.",
+                    "tags": [],
+                },
+            ],
+        });
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(response)),
+            ws,
+            proj,
+        )
+        .consolidate_session_multi(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let stored = wiki
+            .read_page(ws, proj, &PagePath::new("notes/overview.md").unwrap())
+            .unwrap();
+        assert!(
+            stored
+                .body
+                .contains("[[decisions/retention.md|Retention policy]]"),
+            "{}",
+            stored.body
+        );
+    }
+
     /// Typed `relations:` targets must resolve, whether local or cross-scope;
     /// unlike ordinary body links, a local relation may not dangle.
     #[tokio::test]
@@ -9598,6 +9959,151 @@ mod tests {
         );
         assert!(stored.frontmatter["relations"].get("fixes").is_none());
         assert!(stored.body.contains("[[notes/missing.md]]"));
+    }
+
+    #[tokio::test]
+    async fn consolidation_prefers_scoped_explicit_session_name_and_keeps_agent_curated_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+        let wiki = wiki.with_store_reader(store.reader.clone());
+
+        // Stamp an explicit `display_name` onto `session` in `(ws, proj)`.
+        let renamed_obs = ai_memory_core::Sanitized::new(
+            ai_memory_core::NewObservation {
+                occurred_at: None,
+                session_id: session,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ai_memory_core::ObservationKind::Stop,
+                title: "stop".into(),
+                body: String::new(),
+                file_path: None,
+                extension: None,
+                source_event: None,
+                importance: 5,
+                trust_class: Some(ai_memory_core::TrustClass::ModelGenerated),
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        );
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                ai_memory_core::NewSession {
+                    occurred_at: None,
+                    id: session,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::ClaudeCode,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                    lineage: None,
+                },
+                renamed_obs,
+                ai_memory_core::OwnerFilter::Any,
+                Some("rename-key".into()),
+                None,
+                Some(ai_memory_core::SessionDisplayName {
+                    name: "Inspect\nthe  runtime API".into(),
+                    updated_ns: 42,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Seed a colliding title in the project to verify explicit name -> disambiguation order.
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/existing.md").unwrap(),
+            frontmatter: serde_json::json!({ "title": "Inspect the runtime API" }),
+            body: "# Inspect the runtime API\n\nExisting note.\n".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("Inspect the runtime API".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+        let llm_response = serde_json::json!({
+            "title": "Model Invented Title",
+            "body_markdown": "# Slightly Different Model H1\n\nConsolidated body text.\n",
+            "tags": ["runtime"],
+        });
+        let consolidator = Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(llm_response)),
+            ws,
+            proj,
+        );
+        let outcome = consolidator
+            .consolidate_session(
+                session,
+                false,
+                ai_memory_core::ActorContext::anonymous(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let short: String = session.to_string().chars().take(8).collect();
+        let expected_title = format!("Inspect the runtime API (session {short})");
+        assert_eq!(outcome.new_title, expected_title);
+
+        let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+        let stored = wiki.read_page(ws, proj, &path).unwrap();
+        assert_eq!(stored.frontmatter["title"], expected_title);
+        assert!(
+            stored.body.starts_with(&format!("# {expected_title}\n")),
+            "leading H1 must sync to explicit title and disambiguation: {}",
+            stored.body
+        );
+        assert!(stored.body.contains("Consolidated body text."));
+
+        // Agent-curated `consolidated_by: "agent"` page is still kept untouched
+        // by `consolidate_session_keeping_agent_page`.
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: path.clone(),
+            frontmatter: serde_json::json!({
+                "title": "Agent Curated Session Title",
+                "session_id": session.to_string(),
+                "agent": "claude-code",
+                "consolidated": true,
+                "consolidated_by": "agent",
+            }),
+            body: "# Agent Curated Session Title\n\nAgent summary.\n".into(),
+            tier: Tier::Episodic,
+            pinned: false,
+            title: Some("Agent Curated Session Title".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+        let res = consolidator
+            .consolidate_session_keeping_agent_page(
+                session,
+                ai_memory_core::ActorContext::anonymous(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(res, SessionPageConsolidation::AgentPageKept));
+        assert_eq!(
+            wiki.read_page(ws, proj, &path).unwrap().frontmatter["title"],
+            "Agent Curated Session Title"
+        );
     }
 }
 

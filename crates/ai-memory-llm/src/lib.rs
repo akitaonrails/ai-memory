@@ -26,6 +26,9 @@
 //!   Draft-2020-12 keywords stripped before send).
 //! * **Vertex**: the same Gemini request through Vertex AI, with an OAuth
 //!   token from Google Application Default Credentials instead of an API key.
+//! * **Bedrock**: the Converse API with a single `result` tool, forced through
+//!   `toolChoice` on the models that accept it (Claude, Nova) and left on
+//!   `auto` elsewhere, where the JSON may come back as text.
 //! * **Cursor**: the logged-in `agent` CLI in `--mode ask`. No HTTP client
 //!   and no copied token; `--yolo` is never passed and the child gets an
 //!   allowlisted environment because the prompt is captured session text.
@@ -77,6 +80,7 @@ pub const OPENROUTER_X_TITLE: &str = "ai-memory";
 
 pub mod anthropic;
 pub mod auth;
+pub mod bedrock;
 pub mod codex;
 pub mod copilot;
 pub mod cursor_agent;
@@ -88,6 +92,7 @@ pub mod error;
 pub mod factory;
 pub mod fallback;
 pub mod gemini;
+pub mod gemini_decisions;
 pub mod google;
 pub mod google_auth;
 pub mod health;
@@ -100,6 +105,7 @@ pub mod openai;
 pub mod openai_compat;
 pub mod openai_oauth;
 pub mod opencode;
+pub mod owner_only;
 pub mod provider;
 pub mod rerank_api;
 pub mod reranker;
@@ -120,6 +126,9 @@ pub use anthropic::AnthropicProvider;
 pub use auth::{
     AuthRequirement, CodexAuth, CopilotAuth, Credential, CredentialSource, CursorAuth,
     ProviderAuth, VertexAuth,
+};
+pub use bedrock::{
+    BedrockProvider, DEFAULT_MODEL as BEDROCK_DEFAULT_MODEL, bedrock_runtime_base_url,
 };
 pub use codex::CodexProvider;
 pub use copilot::{
@@ -146,6 +155,9 @@ pub use factory::{
 };
 pub use fallback::{CIRCUIT_COOLDOWN, Candidate, DEFAULT_QUOTA_COOLDOWN, FallbackLlmProvider};
 pub use gemini::{GeminiProvider, vertex_base_url};
+pub use gemini_decisions::{
+    DEFAULT_MODEL as GEMINI_DECISIONS_DEFAULT_MODEL, GeminiDecisionsReranker,
+};
 pub use google::{DEFAULT_MODEL as GOOGLE_DEFAULT_EMBED_MODEL, GoogleEmbedder};
 pub use health::{
     CandidateHealth, LlmRunOutcome, LlmRunRecord, LlmTaskChainHealthSnapshot,
@@ -184,7 +196,9 @@ pub use opencode::{
 };
 pub use provider::{LlmProvider, complete_structured, complete_structured_with_operation_id};
 pub use rerank_api::RerankApiReranker;
-pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
+pub use reranker::{
+    LlmRerankFormat, LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker,
+};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;
 pub use scheduler::{

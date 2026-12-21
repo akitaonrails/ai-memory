@@ -159,6 +159,8 @@ pub enum ManagedHarness {
     Gemini,
     /// Qwen Code (`qwen`).
     Qwen,
+    /// JetBrains Junie CLI (`junie`).
+    Junie,
 }
 
 impl ManagedHarness {
@@ -181,6 +183,7 @@ impl ManagedHarness {
             "copilot" | "copilot-cli" => Some(Self::Copilot),
             "gemini" | "gemini-cli" => Some(Self::Gemini),
             "qwen" | "qwen-code" | "qwencode" => Some(Self::Qwen),
+            "junie" | "junie-cli" => Some(Self::Junie),
             _ => None,
         }
     }
@@ -222,6 +225,7 @@ impl ManagedHarness {
             Self::Copilot => AgentKind::CopilotCli,
             Self::Gemini => AgentKind::GeminiCli,
             Self::Qwen => AgentKind::QwenCode,
+            Self::Junie => AgentKind::Junie,
         }
     }
 
@@ -250,6 +254,7 @@ impl ManagedHarness {
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
             Self::Qwen => "qwen",
+            Self::Junie => "junie",
         }
     }
 
@@ -273,6 +278,7 @@ impl ManagedHarness {
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
             Self::Qwen => "qwen",
+            Self::Junie => "junie",
         }
     }
 }
@@ -647,6 +653,19 @@ pub fn build_launch_plan_with_env_lookup(
                 args.extend([OsString::from(selector), OsString::from(&id)]);
                 expected = Some(id);
             }
+            ManagedHarness::Junie => {
+                // Junie CLI generates its own session id (`session-YYMMDD-HHMMSS-xxxx`)
+                // for a fresh session, so only a linked resume injects a
+                // selector (`--session-id <id> --resume`).
+                if let Some(id) = linked_session_id {
+                    args.extend([
+                        OsString::from("--session-id"),
+                        OsString::from(id),
+                        OsString::from("--resume"),
+                    ]);
+                    expected = Some(id.to_string());
+                }
+            }
         }
     }
 
@@ -679,6 +698,7 @@ pub fn apply_yolo(harness: ManagedHarness, args: &mut Vec<OsString>) {
         ManagedHarness::Copilot => Some("--yolo"),
         ManagedHarness::Gemini => Some("--yolo"),
         ManagedHarness::Qwen => Some("--yolo"),
+        ManagedHarness::Junie => Some("--brave"),
     };
     if let Some(flag) = flag {
         // Kimi's `--yolo` has hidden aliases (`--yes`, `--auto-approve`) and
@@ -847,6 +867,25 @@ fn noninteractive_invocation(harness: ManagedHarness, args: &[OsString]) -> bool
                 || qwen_root_positional(args).is_some()
                     && !has_flag(args, &["--prompt-interactive", "-i"])
         }
+        // `--prompt` starts interactive mode with an initial prompt (adoptable);
+        // `--task` or a positional task, `--output-format`, `--input-format`,
+        // `--act-as-interactive`, `--review`, `--ship`, and `--demo` run
+        // headless or as one-shot modes
+        // (<https://junie.jetbrains.com/docs/parameters.html>).
+        ManagedHarness::Junie => {
+            has_flag(
+                args,
+                &[
+                    "--task",
+                    "--output-format",
+                    "--input-format",
+                    "--act-as-interactive",
+                    "--review",
+                    "--ship",
+                    "--demo",
+                ],
+            ) || junie_root_positional(args).is_some()
+        }
     }
 }
 
@@ -885,6 +924,11 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
         return LaunchMode::Passthrough;
     }
     if harness == ManagedHarness::Qwen && qwen_runs_outside_managed_session(args) {
+        return LaunchMode::Passthrough;
+    }
+    // ACP mode belongs to the ACP client, and `--project`/`-p` runs Junie in
+    // another directory, whose session is not this checkout's.
+    if harness == ManagedHarness::Junie && has_flag(args, &["--acp", "--project", "-p"]) {
         return LaunchMode::Passthrough;
     }
     if matches!(harness, ManagedHarness::Kiro | ManagedHarness::KiroV3) {
@@ -1118,16 +1162,25 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             "wrap",
         ]
         .as_slice(),
+        // Every root utility command in Antigravity CLI 1.5.28 (`agy --help`).
         ManagedHarness::Antigravity => [
+            "acp",
             "agent",
             "agents",
             "changelog",
+            "conversations",
             "help",
             "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
             "models",
             "plugin",
             "plugins",
+            "remote-control",
             "update",
+            "usage",
         ]
         .as_slice(),
         // Every root command in Copilot CLI 1.0.92 (`copilot --help`).
@@ -1166,6 +1219,15 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
         .as_slice(),
         // Every root command in Qwen Code 0.29.6 (`qwen --help`).
         ManagedHarness::Qwen => QWEN_ROOT_COMMANDS,
+        // Root utility subcommands in Junie CLI 26.12 (`junie --help`).
+        ManagedHarness::Junie => [
+            "update",
+            "list-models",
+            "cache",
+            "teleport-session",
+            "continue-session",
+        ]
+        .as_slice(),
     };
     let first = match harness {
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => kiro_root_subcommand(args),
@@ -1290,11 +1352,40 @@ pub fn has_native_session_selector(harness: ManagedHarness, args: &[OsString]) -
                 "--fork-session",
             ],
         ),
+        // Junie CLI uses `--session-id`, `--resume`, and `--fork-session`, and
+        // takes a `junie://sessions/<id>` link as the positional argument
+        // (<https://junie.jetbrains.com/docs/parameters.html>).
+        ManagedHarness::Junie => {
+            has_flag(args, &["--session-id", "--resume", "--fork-session"])
+                || junie_session_link(args).is_some()
+        }
     }
+}
+
+/// Scheme Junie CLI session links use (`junie://sessions/<id>`).
+const JUNIE_SESSION_LINK_PREFIX: &str = "junie://sessions/";
+
+/// The session id of a `junie://sessions/<id>` link passed as Junie's
+/// positional argument.
+fn junie_session_link(args: &[OsString]) -> Option<String> {
+    args.iter()
+        .filter_map(|arg| arg.to_str())
+        .find_map(|arg| arg.strip_prefix(JUNIE_SESSION_LINK_PREFIX))
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<String> {
     match harness {
+        // `--fork-session` writes a new session, so the resumed id is not the
+        // one the run produces; only a `--session-id` names the fork (Claude
+        // Code changelog: "custom session IDs when forking sessions with
+        // `--session-id` combined with `--resume` or `--continue` and
+        // `--fork-session`").
+        // <https://code.claude.com/docs/en/cli-reference>
+        ManagedHarness::Claude if has_flag(args, &["--fork-session"]) => {
+            flag_value(args, &["--session-id"])
+        }
         ManagedHarness::Claude => flag_value(args, &["--resume", "-r", "--session-id"]),
         ManagedHarness::Codex => {
             if codex_exec(args) && args.get(1).and_then(|arg| arg.to_str()) == Some("resume") {
@@ -1307,7 +1398,11 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
             }
         }
         ManagedHarness::OpenCode | ManagedHarness::OpenCode2 => {
-            flag_value(args, &["--session", "-s"])
+            if has_flag(args, &["--fork"]) {
+                None
+            } else {
+                flag_value(args, &["--session", "-s"])
+            }
         }
         ManagedHarness::Pi => flag_value(args, &["--session", "--session-id"]),
         ManagedHarness::Crush => flag_value(args, &["--session", "-s"]),
@@ -1315,11 +1410,21 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
         // A bare `--session`/`--resume` opens the picker: `flag_value`
         // returns `None` when no value follows, as intended.
         ManagedHarness::Kimi => flag_value(args, &["--session", "-S", "--resume", "-r"]),
+        ManagedHarness::CommandCode if has_flag(args, &["--fork-session"]) => None,
         ManagedHarness::CommandCode => flag_value(args, &["--session", "--resume", "-r"]),
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => flag_value(args, &["--resume-id"]),
+        // Grok's fork takes its new id from `-s`/`--session-id`, which with
+        // `-r`/`-c` is only accepted together with `--fork-session`.
+        // <https://docs.grok.com/build/cli/reference>,
+        // <https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md>
+        ManagedHarness::Grok if has_flag(args, &["--fork-session"]) => {
+            flag_value(args, &["--session-id", "-s"])
+        }
         ManagedHarness::Grok => flag_value(args, &["--resume", "-r", "--session-id", "-s"]),
-        // A bare `--continue` names no conversation: the id is only known
-        // after the fact, from the conversation store.
+        // A bare `--continue` names no conversation in `build_launch_plan`:
+        // `run` resolves it against the checkout's conversation store when a
+        // local top-level conversation exists, or leaves `--continue` intact
+        // when none does.
         ManagedHarness::Antigravity => flag_value(args, &["--conversation", "--resume", "-r"]),
         ManagedHarness::Copilot => flag_value(args, &["--resume", "-r", "--session-id"]),
         ManagedHarness::Gemini => flag_value(args, &["--resume", "-r", "--session-id"]),
@@ -1332,7 +1437,157 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
                 flag_value(args, &["--resume", "-r", "--session-id"])
             }
         }
+        // `--fork-session` copies the session into a new one, so the selected
+        // id is not the one the run produces.
+        ManagedHarness::Junie => {
+            if has_flag(args, &["--fork-session"]) {
+                None
+            } else {
+                flag_value(args, &["--session-id"])
+                    .map(|value| {
+                        value
+                            .strip_prefix(JUNIE_SESSION_LINK_PREFIX)
+                            .unwrap_or(&value)
+                            .to_owned()
+                    })
+                    .or_else(|| junie_session_link(args))
+            }
+        }
     }
+}
+
+/// Flags in Antigravity CLI 1.5.28 (`agy --help`) that consume the next
+/// argument when not written in `--flag=value` form. Skipping their values
+/// keeps a prompt such as `-i --continue` from being treated as the
+/// `--continue` selector.
+const ANTIGRAVITY_VALUE_FLAGS: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "--effort",
+    "-i",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--output-format",
+    "-p",
+    "--print",
+    "--print-timeout",
+    "--project",
+    "--prompt",
+    "--prompt-interactive",
+    "-r",
+    "--resume",
+    "--settings",
+];
+
+fn antigravity_bool_flag(arg: &str, names: &[&str]) -> Option<bool> {
+    for name in names {
+        if arg == *name {
+            return Some(true);
+        }
+        if let Some(raw) = arg.strip_prefix(&format!("{name}=")) {
+            return match raw {
+                "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+                "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn antigravity_continue_flag_indices(args: &[OsString]) -> Option<Vec<usize>> {
+    let mut indices = Vec::new();
+    let mut continue_enabled = false;
+    let mut remote_agent = false;
+    let mut new_project = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            index += 1;
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if ["--conversation", "--resume", "-r"]
+            .iter()
+            .any(|name| text == *name || text.starts_with(&format!("{name}=")))
+        {
+            return None;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--remote-agent"]) {
+            remote_agent = value;
+            index += 1;
+            continue;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--new-project"]) {
+            new_project = value;
+            index += 1;
+            continue;
+        }
+        if ANTIGRAVITY_VALUE_FLAGS.contains(&text) {
+            index += 2;
+            continue;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--continue", "-c"]) {
+            indices.push(index);
+            continue_enabled = value;
+        }
+        index += 1;
+    }
+    (!remote_agent && !new_project && continue_enabled && !indices.is_empty()).then_some(indices)
+}
+
+/// Whether an Antigravity session invocation passed `--continue` / `-c`
+/// without an explicit `--conversation` / `--resume` / `-r` ID, `--remote-agent`,
+/// or `--new-project`.
+///
+/// `ai-memory run` canonicalizes the checkout working directory, while `agy
+/// --continue` matches recorded workspace `file://` URIs literally without
+/// resolving symlinks. Resolving `--continue` against the checkout's local
+/// conversation store lets `agy` resume a conversation opened through a
+/// symlinked path spelling (for example `~/Projects/repo` vs
+/// `/mnt/data/Projects/repo`).
+#[must_use]
+pub fn antigravity_requests_continue(harness: ManagedHarness, args: &[OsString]) -> bool {
+    harness == ManagedHarness::Antigravity
+        && launch_mode(harness, args) == LaunchMode::Session
+        && antigravity_continue_flag_indices(args).is_some()
+}
+
+/// Replace Antigravity's bare `--continue` / `-c` flag in `plan` with
+/// `--conversation <session_id>` and record `expected_session_id`.
+///
+/// Returns `Ok(false)` without touching `plan` when `plan.args` does not
+/// carry an eligible `--continue` / `-c` request.
+pub fn rewrite_antigravity_continue(plan: &mut LaunchPlan, session_id: &str) -> Result<bool> {
+    ai_memory_core::NativeSessionIdentity::parse(
+        session_id,
+        &ai_memory_core::Sanitizer::builtin(),
+    )?;
+    if plan.mode != LaunchMode::Session {
+        return Ok(false);
+    }
+    let Some(indices) = antigravity_continue_flag_indices(&plan.args) else {
+        return Ok(false);
+    };
+    let last = *indices.last().unwrap_or(&0);
+    let mut rebuilt = Vec::with_capacity(plan.args.len() + 1);
+    for (index, arg) in plan.args.iter().enumerate() {
+        if index == last {
+            rebuilt.push(OsString::from("--conversation"));
+            rebuilt.push(OsString::from(session_id));
+        } else if !indices.contains(&index) {
+            rebuilt.push(arg.clone());
+        }
+    }
+    plan.args = rebuilt;
+    plan.expected_session_id = Some(session_id.to_owned());
+    Ok(true)
 }
 
 fn first_arg_is(args: &[OsString], expected: &str) -> bool {
@@ -1505,6 +1760,86 @@ fn qwen_root_positional(args: &[OsString]) -> Option<&str> {
     None
 }
 
+/// Junie CLI options that take a value (`junie --help`, 26.12; the CLI
+/// reference at <https://junie.jetbrains.com/docs/parameters.html>). Boolean
+/// options may take an explicit `true`/`false`.
+const JUNIE_VALUE_OPTIONS: &[&str] = &[
+    "-a",
+    "--auth",
+    "--service-account-id",
+    "--service-account-secret",
+    "--workspace-id",
+    "--anthropic-api-key",
+    "--google-api-key",
+    "--grok-api-key",
+    "--meta-api-key",
+    "--openai-api-key",
+    "--openrouter-api-key",
+    "--litellm-url",
+    "--litellm-api-key",
+    "--input-format",
+    "--output-format",
+    "--json-output-file",
+    "--guidelines-filename",
+    "--ide-guidelines",
+    "--model",
+    "--project",
+    "-p",
+    "--session-id",
+    "--prompt",
+    "--system-prompt",
+    "--task",
+    "--effort",
+    "--provider",
+    "--max-steps",
+    "--allowed-tools",
+    "-c",
+    "--cache-dir",
+    "--config-location",
+    "--mcp-location",
+    "--model-location",
+    "--skill-location",
+    "--command-location",
+    "--agent",
+    "--agent-location",
+    "--extensions-default-location",
+    "--max-rounds",
+];
+
+/// The first positional argument of a Junie launch, which Junie runs as a
+/// headless task. A `junie://sessions/<id>` link is a session selector, not a
+/// task.
+fn junie_root_positional(args: &[OsString]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            return Some("");
+        };
+        index += 1;
+        if text == "--" {
+            return args.get(index).map(|arg| arg.to_str().unwrap_or(""));
+        }
+        if !text.starts_with('-') || text == "-" {
+            if text.starts_with(JUNIE_SESSION_LINK_PREFIX) {
+                continue;
+            }
+            return Some(text);
+        }
+        if text.contains('=') {
+            continue;
+        }
+        let next = args.get(index).and_then(|arg| arg.to_str());
+        if JUNIE_VALUE_OPTIONS.contains(&text) {
+            if next.is_some_and(|value| !value.starts_with('-')) {
+                index += 1;
+            }
+        } else if next.is_some_and(|value| value == "true" || value == "false") {
+            index += 1;
+        }
+    }
+    None
+}
+
 /// Qwen Code invocations that never produce a transcript of this checkout:
 /// listing extensions, ACP mode (the ACP client owns the sessions), chat
 /// recording turned off, and `--worktree`, whose session lives in another
@@ -1671,6 +2006,7 @@ pub fn store_override_vars(harness: ManagedHarness) -> &'static [&'static str] {
         ManagedHarness::Copilot => &["COPILOT_HOME"],
         ManagedHarness::Gemini => &["GEMINI_CLI_HOME"],
         ManagedHarness::Qwen => &["QWEN_RUNTIME_DIR", "QWEN_HOME"],
+        ManagedHarness::Junie => &["JUNIE_HOME"],
         ManagedHarness::Crush | ManagedHarness::CommandCode | ManagedHarness::Antigravity => &[],
     }
 }
@@ -2387,6 +2723,8 @@ fn environment_session_dir_with(
         ManagedHarness::Qwen => value("QWEN_RUNTIME_DIR")
             .or_else(|| value("QWEN_HOME"))
             .map(|dir| dir.join("projects")),
+        // Sessions live under `<JUNIE_HOME>/sessions/<session-id>/`.
+        ManagedHarness::Junie => value("JUNIE_HOME").map(|dir| dir.join("sessions")),
     }
 }
 
@@ -3948,6 +4286,71 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_selector_never_expects_the_session_it_forks_from() {
+        let parent = "11111111-1111-4111-8111-111111111111";
+        let fork = "22222222-2222-4222-8222-222222222222";
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for (harness, forked, resumed) in [
+            (
+                ManagedHarness::Claude,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+            (
+                ManagedHarness::OpenCode,
+                args(&["--session", parent, "--fork"]),
+                args(&["--session", parent]),
+            ),
+            (
+                ManagedHarness::OpenCode2,
+                args(&["-s", parent, "--fork"]),
+                args(&["-s", parent]),
+            ),
+            (
+                ManagedHarness::Grok,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+            (
+                ManagedHarness::CommandCode,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+        ] {
+            let plan = build_launch_plan(harness, None, forked.clone(), Some(parent)).unwrap();
+            assert_eq!(plan.args, forked, "{harness:?}");
+            assert_eq!(plan.expected_session_id, None, "{harness:?} fork");
+            let plan = build_launch_plan(harness, None, resumed, Some(parent)).unwrap();
+            assert_eq!(
+                plan.expected_session_id.as_deref(),
+                Some(parent),
+                "{harness:?} resume"
+            );
+        }
+        let plan = build_launch_plan(
+            ManagedHarness::Claude,
+            None,
+            args(&["--resume", parent, "--fork-session", "--session-id", fork]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.expected_session_id.as_deref(), Some(fork));
+        // Grok names a fork with `-s`/`--session-id` the same way; the parent
+        // given to `-r` is never the expected id.
+        for named in [
+            args(&["-r", parent, "--fork-session", "-s", fork]),
+            args(&["--continue", "--fork-session", "--session-id", fork]),
+        ] {
+            let plan = build_launch_plan(ManagedHarness::Grok, None, named, None).unwrap();
+            assert_eq!(
+                plan.expected_session_id.as_deref(),
+                Some(fork),
+                "Grok named fork"
+            );
+        }
+    }
+
+    #[test]
     fn grok_utility_subcommands_are_passed_through() {
         for utility in ["agent", "sessions", "login", "export", "doctor", "wrap"] {
             let plan = build_launch_plan(
@@ -4609,12 +5012,23 @@ mod tests {
     #[test]
     fn antigravity_utility_subcommands_are_passed_through() {
         for utility in [
+            "acp",
+            "agent",
+            "agents",
+            "changelog",
+            "conversations",
+            "help",
+            "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
             "models",
             "plugin",
+            "plugins",
+            "remote-control",
             "update",
-            "agents",
-            "install",
-            "changelog",
+            "usage",
         ] {
             let plan = build_launch_plan(
                 ManagedHarness::Antigravity,
@@ -4626,6 +5040,66 @@ mod tests {
             assert_eq!(plan.mode, LaunchMode::Passthrough, "{utility}");
             assert_eq!(strings(&plan.args), [utility]);
         }
+    }
+
+    #[test]
+    fn antigravity_continue_rewrites_only_eligible_local_continue_flags() {
+        let id = "007ff45c-fd6e-43de-8ce0-72978ee1aaa9";
+        for (input, expected) in [
+            (vec!["--continue"], vec!["--conversation", id]),
+            (
+                vec!["-c", "--effort", "high"],
+                vec!["--conversation", id, "--effort", "high"],
+            ),
+            (
+                vec!["--continue=false", "-c=true", "--", "-c"],
+                vec!["--conversation", id, "--", "-c"],
+            ),
+        ] {
+            let native: Vec<OsString> = input.iter().map(OsString::from).collect();
+            assert!(
+                antigravity_requests_continue(ManagedHarness::Antigravity, &native),
+                "{input:?}"
+            );
+            let mut plan =
+                build_launch_plan(ManagedHarness::Antigravity, None, native, Some("linked"))
+                    .unwrap();
+            assert!(rewrite_antigravity_continue(&mut plan, id).unwrap());
+            assert_eq!(strings(&plan.args), expected, "{input:?}");
+            assert_eq!(plan.expected_session_id.as_deref(), Some(id));
+        }
+
+        for ineligible in [
+            vec!["--continue=false"],
+            vec!["-c", "--continue=false"],
+            vec!["-i", "--continue"],
+            vec!["--prompt", "-c"],
+            vec!["--", "--continue"],
+            vec!["--continue", "--remote-agent"],
+            vec!["--continue", "--new-project"],
+            vec!["--continue", "--conversation", "chosen"],
+            vec!["--continue", "-r=chosen"],
+            vec!["conversations", "list", "--continue"],
+        ] {
+            let native: Vec<OsString> = ineligible.iter().map(OsString::from).collect();
+            assert!(
+                !antigravity_requests_continue(ManagedHarness::Antigravity, &native),
+                "{ineligible:?} must not trigger local continue rewrite"
+            );
+            let mut plan =
+                build_launch_plan(ManagedHarness::Antigravity, None, native.clone(), None).unwrap();
+            assert!(!rewrite_antigravity_continue(&mut plan, id).unwrap());
+            assert_eq!(plan.args, native);
+        }
+
+        let mut plan = build_launch_plan(
+            ManagedHarness::Antigravity,
+            None,
+            vec![OsString::from("--continue")],
+            None,
+        )
+        .unwrap();
+        assert!(rewrite_antigravity_continue(&mut plan, "sk-abcdefghijklmnopqrstuvwx").is_err());
     }
 
     /// `--print` and its `--prompt` alias answer and exit; `-i`
@@ -5454,5 +5928,159 @@ mod tests {
             qwen_expand_env("$UNSET/${ALSO_UNSET}/$", |_| None),
             "$UNSET/${ALSO_UNSET}/$"
         );
+    }
+
+    #[test]
+    fn junie_launch_resume_yolo_utility_and_home_override_are_wired() {
+        for name in ["junie", "junie-cli"] {
+            assert_eq!(ManagedHarness::from_name(name), Some(ManagedHarness::Junie));
+        }
+        assert_eq!(ManagedHarness::Junie.agent_kind(), AgentKind::Junie);
+        assert_eq!(ManagedHarness::Junie.executable(), "junie");
+        assert_eq!(ManagedHarness::Junie.as_str(), "junie");
+        assert!(!ManagedHarness::Junie.lacks_session_end_hook());
+        assert_eq!(store_override_vars(ManagedHarness::Junie), ["JUNIE_HOME"]);
+        let get = |name: &str| (name == "JUNIE_HOME").then(|| OsString::from("/stores/j"));
+        assert_eq!(
+            environment_session_dir_with(ManagedHarness::Junie, None, None, get).as_deref(),
+            Some(std::path::Path::new("/stores/j/sessions"))
+        );
+
+        let fresh = build_launch_plan(ManagedHarness::Junie, None, vec![], None).unwrap();
+        assert_eq!(fresh.mode, LaunchMode::Session);
+        assert!(fresh.args.is_empty());
+        assert_eq!(fresh.expected_session_id, None);
+
+        let resumed = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from("--model"), OsString::from("sonnet")],
+            Some("session-261214-103654-1dby"),
+        )
+        .unwrap();
+        assert_eq!(
+            strings(&resumed.args),
+            [
+                "--model",
+                "sonnet",
+                "--session-id",
+                "session-261214-103654-1dby",
+                "--resume"
+            ]
+        );
+        assert_eq!(
+            resumed.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        let explicit = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from(
+                "--session-id=junie://sessions/session-261214-103654-1dby",
+            )],
+            Some("session-other"),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        // A positional session link selects the session like `--session-id`,
+        // so the run adds no second selector.
+        let linked = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from(
+                "junie://sessions/session-261214-103654-1dby",
+            )],
+            Some("session-other"),
+        )
+        .unwrap();
+        assert_eq!(
+            strings(&linked.args),
+            ["junie://sessions/session-261214-103654-1dby"]
+        );
+        assert_eq!(
+            linked.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        // `--fork-session` writes a new session: the parent id is not expected.
+        let forked = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![
+                OsString::from("--session-id"),
+                OsString::from("session-261214-103654-1dby"),
+                OsString::from("--fork-session"),
+            ],
+            Some("session-other"),
+        )
+        .unwrap();
+        assert_eq!(forked.expected_session_id, None);
+
+        for utility in [
+            "update",
+            "list-models",
+            "cache",
+            "teleport-session",
+            "continue-session",
+        ] {
+            let plan = build_launch_plan(
+                ManagedHarness::Junie,
+                None,
+                vec![OsString::from(utility)],
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{utility}");
+        }
+
+        let mut args = vec![OsString::from("--model"), OsString::from("sonnet")];
+        apply_yolo(ManagedHarness::Junie, &mut args);
+        assert_eq!(strings(&args), ["--model", "sonnet", "--brave"]);
+        apply_yolo(ManagedHarness::Junie, &mut args);
+        assert_eq!(strings(&args), ["--model", "sonnet", "--brave"]);
+
+        assert!(!allows_native_session_adoption(
+            ManagedHarness::Junie,
+            &[OsString::from("--task"), OsString::from("fix bug")]
+        ));
+        assert!(allows_native_session_adoption(
+            ManagedHarness::Junie,
+            &[OsString::from("--prompt"), OsString::from("fix bug")]
+        ));
+        // A positional task runs headless; an option's value is not one.
+        for headless in [
+            vec!["fix bug"],
+            vec!["--model", "sonnet", "fix bug"],
+            vec!["--brave", "true", "fix bug"],
+            vec!["--act-as-interactive", "explain the build"],
+        ] {
+            let args: Vec<_> = headless.iter().map(OsString::from).collect();
+            assert!(
+                !allows_native_session_adoption(ManagedHarness::Junie, &args),
+                "{headless:?}"
+            );
+        }
+        for interactive in [vec!["--model", "sonnet"], vec!["--brave"]] {
+            let args: Vec<_> = interactive.iter().map(OsString::from).collect();
+            assert!(
+                allows_native_session_adoption(ManagedHarness::Junie, &args),
+                "{interactive:?}"
+            );
+        }
+        for outside in [vec!["--acp", "true"], vec!["-p", "../other"]] {
+            let plan = build_launch_plan(
+                ManagedHarness::Junie,
+                None,
+                outside.iter().map(OsString::from).collect(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{outside:?}");
+        }
     }
 }

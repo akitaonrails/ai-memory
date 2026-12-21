@@ -116,13 +116,20 @@ pub type ProjectCacheKey = (String, String, String, String, String);
 pub type ProjectCache = Arc<tokio::sync::Mutex<ProjectCacheStore>>;
 
 type IngestGate = tokio::sync::Mutex<()>;
-type IngestGateMap = HashMap<(ProjectId, String), Weak<IngestGate>>;
+type IngestGateMap = HashMap<IngestGateKey, Weak<IngestGate>>;
+
+#[derive(PartialEq, Eq, Hash)]
+enum IngestGateKey {
+    Delivery(ProjectId, String),
+    SessionEnd(SessionId),
+}
 
 /// Per-key process gates prevent an overlapping retry from racing the original
 /// delivery's downstream wiki/handoff effects.
 #[derive(Clone, Default)]
 pub struct IngestGates {
     entries: Arc<tokio::sync::Mutex<IngestGateMap>>,
+    ledger: Arc<IngestGate>,
 }
 
 impl IngestGates {
@@ -131,12 +138,16 @@ impl IngestGates {
         project_id: ProjectId,
         ingest_key: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_scope(IngestGateKey::Delivery(project_id, ingest_key.to_owned()))
+            .await
+    }
+
+    async fn lock_scope(&self, map_key: IngestGateKey) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut entries = self.entries.lock().await;
             if entries.len() >= DEFAULT_INGEST_GATE_MAX_ENTRIES {
                 entries.retain(|_, gate| gate.strong_count() > 0);
             }
-            let map_key = (project_id, ingest_key.to_owned());
             if let Some(gate) = entries.get(&map_key).and_then(Weak::upgrade) {
                 gate
             } else {
@@ -146,6 +157,28 @@ impl IngestGates {
             }
         };
         gate.lock_owned().await
+    }
+
+    // The git adapter serializes writes behind the snapshot lock. Queue
+    // asynchronously so a long backup ties up at most one blocking thread
+    // and leaves the runtime free to serve other requests (#2900).
+    async fn append_ledger(
+        &self,
+        ingest: Option<tokio::sync::OwnedMutexGuard<()>>,
+        append: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, tokio::task::JoinError> {
+        let turn = self.ledger.clone().lock_owned().await;
+        // A started blocking task outlives a canceled request. Keep both
+        // guards with the write so a retry cannot race it.
+        let (ingest, result) = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            (ingest, append())
+        })
+        .await?;
+        if let Err(e) = result {
+            warn!(error = %e, "log.md append failed");
+        }
+        Ok(ingest)
     }
 }
 
@@ -2646,6 +2679,9 @@ async fn should_drop_subagent(
 ///   and adds the subagent's `agent_id` (`resolveHookSessionId` returns
 ///   `meta.parentSessionId`, `buildAgentTrigger` sets `agent_id`;
 ///   `@tencent-ai/codebuddy-code` 2.183.0, `dist/codebuddy.js`).
+/// - MiniMax Code (`mcode`) runs `.claude-plugin` hooks in Claude Code's format
+///   and reports `SubagentStart`, `SubagentStop`, and subagent events under the
+///   parent session's `session_id` (`@minimax-ai/code` 0.8.3).
 /// - Cline marks every event of a subagent with its `parent_agent_id`
 ///   ([`body_is_subagent`]), so there is no unmarked tail for the set to
 ///   catch, and it builds a delegated agent with its parent runtime's
@@ -2660,6 +2696,7 @@ fn subagent_event_seeds_session(agent: AgentKind) -> bool {
             | AgentKind::QwenCode
             | AgentKind::KimiCode
             | AgentKind::CodeBuddy
+            | AgentKind::MinimaxCode
             | AgentKind::Cline
     )
 }
@@ -6989,10 +7026,22 @@ const DURABLE_BODY_SCRUB_OVERLAP_BYTES: usize = 64 * 1024;
 /// configured (`sanitizer.has_extra_patterns()`), the bounded pre-slice is
 /// bypassed and the full excerpt is scrubbed so multi-line delimited blocks or
 /// end-anchored (`$`) custom rules cannot miss context past `cap + 64 KiB`.
-fn durable_body(event: HookEvent, excerpt: Option<&str>, sanitizer: &Sanitizer) -> String {
+///
+/// A Stop carrying an accepted assistant excerpt passes its configured cap as
+/// `assistant_cap` (#2998): that body keeps head and tail up to the cap,
+/// scrubbed through the same bounded windows as a long prompt.
+fn durable_body(
+    event: HookEvent,
+    excerpt: Option<&str>,
+    assistant_cap: Option<usize>,
+    sanitizer: &Sanitizer,
+) -> String {
     let Some(excerpt) = excerpt else {
         return String::new();
     };
+    if let Some(cap) = assistant_cap.filter(|_| event == HookEvent::Stop) {
+        return durable_prompt_body(excerpt, cap, sanitizer);
+    }
     let cap = durable_body_cap(event);
     if event == HookEvent::UserPrompt {
         return durable_prompt_body(excerpt, cap, sanitizer);
@@ -7294,6 +7343,19 @@ async fn process_authorized(
     // shared, as before. The same value owns the SessionEnd handoff below, so
     // the session and its baton can never disagree about who they belong to.
     let owner_stamp = owner_stamp_for_event(state, actor.as_ref()).await;
+    // A second end can still see an open session until the first commits
+    // its watermark and handoff. Serialize ends by session even without a
+    // shared ingest key. Always take this gate before the project key.
+    let _end_guard = if env.event == HookEvent::SessionEnd {
+        Some(
+            state
+                .ingest_gates
+                .lock_scope(IngestGateKey::SessionEnd(session_id))
+                .await,
+        )
+    } else {
+        None
+    };
     // A keyed event claims its project-scoped key in the same transaction as
     // the observation. A pending replay resumes the downstream wiki/handoff
     // effects without duplicating the observation; only a delivery whose
@@ -7329,7 +7391,7 @@ async fn process_authorized(
     // `other` (see `HookEvent::to_observation_kind`), so the recap never takes
     // it for a boundary of the session's own compaction.
     let subagent_compaction = is_subagent_compaction(&env);
-    let (admission, log_title, _ingest_guard) = loop {
+    let (admission, log_title, ingest_guard) = loop {
         // Rebuild both records on retry: the store validates and persists this
         // exact scope pair atomically with the keyed observation claim.
         let new_session = NewSession {
@@ -7364,7 +7426,12 @@ async fn process_authorized(
             extension: env.extension.clone(),
             source_event: env.source_event.clone(),
             title,
-            body: durable_body(env.event, env.body_excerpt.as_deref(), &state.sanitizer),
+            body: durable_body(
+                env.event,
+                env.body_excerpt.as_deref(),
+                env.assistant_excerpt_cap,
+                &state.sanitizer,
+            ),
             importance: importance_for(env.event),
             occurred_at: env.occurred_at_micros(),
             file_path: env.file_path.clone(),
@@ -7474,7 +7541,7 @@ async fn process_authorized(
             })
             .ok()
     });
-    let (admitted, ingest) = match admission {
+    let (admitted, ingest, display_name_updated) = match admission {
         HookSessionAdmission::InvalidMissingEnd => {
             info!(session = %session_id, "ignoring missing SessionEnd");
             return Ok(HookProcessingOutcome::IgnoredEnd);
@@ -7493,7 +7560,7 @@ async fn process_authorized(
             match if state.skip_wiki_checkpoints {
                 Ok(None)
             } else {
-                state.wiki.commit_all(&commit_msg)
+                state.wiki.commit_all_async(commit_msg).await
             } {
                 Ok(Some(oid)) => {
                     recovered = true;
@@ -7533,9 +7600,21 @@ async fn process_authorized(
                 HookProcessingOutcome::IgnoredEnd
             });
         }
-        HookSessionAdmission::Observation { session, ingest }
-        | HookSessionAdmission::EndOpen { session, ingest }
-        | HookSessionAdmission::ReEnd { session, ingest } => (session, ingest),
+        HookSessionAdmission::Observation {
+            session,
+            ingest,
+            display_name_updated,
+        }
+        | HookSessionAdmission::EndOpen {
+            session,
+            ingest,
+            display_name_updated,
+        }
+        | HookSessionAdmission::ReEnd {
+            session,
+            ingest,
+            display_name_updated,
+        } => (session, ingest, display_name_updated),
     };
     if ingest == IngestObservationOutcome::AlreadyComplete {
         return Ok(HookProcessingOutcome::Replayed);
@@ -7626,17 +7705,15 @@ async fn process_authorized(
         );
     }
 
-    // Append the log line to the per-project log.md.
-    if let Err(e) = log::append_event(
-        &state.wiki,
-        ws,
-        proj,
-        Timestamp::now(),
-        env.event,
-        log_title.as_str(),
-    ) {
-        warn!(error = %e, "log.md append failed");
-    }
+    let wiki = state.wiki.clone();
+    let when = Timestamp::now();
+    let event = env.event;
+    let _ingest_guard = state
+        .ingest_gates
+        .append_ledger(ingest_guard, move || {
+            log::append_event(&wiki, ws, proj, when, event, &log_title)
+        })
+        .await?;
 
     // On PreCompact, refresh `sessions/<id>.md` so the wiki captures
     // the working state before the agent's compaction throws it out
@@ -7681,6 +7758,7 @@ async fn process_authorized(
         }
         label => label,
     };
+    let mut checkpoint_wrote_page = false;
     if let Some(checkpoint_label) = checkpoint_label {
         match write_checkpoint_page(
             state,
@@ -7700,6 +7778,7 @@ async fn process_authorized(
             // ingest key stays incomplete, so the redelivery resumes here and
             // queues the rewrite instead of losing it, as SessionEnd does.
             Ok(true) => {
+                checkpoint_wrote_page = true;
                 enqueue_session_checkpoint_consolidation(state, session_id, ws, proj).await?;
             }
             Ok(false) => {}
@@ -7821,6 +7900,22 @@ async fn process_authorized(
             None
         };
         if turn_checkpoint && checkpoint_scope.is_none() {
+            // The session ended before this checkpoint arrived, so nothing
+            // below runs, but a rename it carried is already stored and the
+            // page the end wrote still has the old title. OpenCode and
+            // Antigravity report renames only on these checkpoint stops.
+            if display_name_updated || outcome == HookProcessingOutcome::Resumed {
+                refresh_session_page_after_rename(
+                    state,
+                    ws,
+                    proj,
+                    session_id,
+                    admitted.agent_kind(),
+                    session_actor.clone(),
+                    display_name_updated,
+                )
+                .await;
+            }
             if let Some(key) = ingest_key {
                 state.writer.complete_observation_ingest(proj, key).await?;
             }
@@ -7864,7 +7959,7 @@ async fn process_authorized(
                     match if state.skip_wiki_checkpoints {
                         Ok(None)
                     } else {
-                        state.wiki.commit_all(&commit_msg)
+                        state.wiki.commit_all_async(commit_msg).await
                     } {
                         Ok(Some(oid)) => debug!(commit = %oid, "lifecycle-only log auto-commit"),
                         Ok(None) => debug!("wiki clean after lifecycle-only SessionEnd"),
@@ -8102,7 +8197,7 @@ async fn process_authorized(
         // The benchmark escape skips the commit; everything the index and the
         // page reader use has already landed (markdown + store transaction).
         if !state.skip_wiki_checkpoints {
-            match state.wiki.commit_all(&commit_msg) {
+            match state.wiki.commit_all_async(commit_msg).await {
                 Ok(Some(oid)) => debug!(commit = %oid, "wiki auto-commit"),
                 Ok(None) => debug!("wiki clean; no auto-commit"),
                 Err(e) => warn!(error = %e, "auto-commit failed"),
@@ -8168,11 +8263,272 @@ async fn process_authorized(
         }
     }
 
+    if (display_name_updated || outcome == HookProcessingOutcome::Resumed)
+        && !checkpoint_wrote_page
+        && !turn_checkpoint
+        && !matches!(env.event, HookEvent::SessionEnd)
+    {
+        refresh_session_page_after_rename(
+            state,
+            ws,
+            proj,
+            session_id,
+            admitted.agent_kind(),
+            session_actor.clone(),
+            display_name_updated,
+        )
+        .await;
+    }
+
     if let Some(key) = ingest_key {
         state.writer.complete_observation_ingest(proj, key).await?;
     }
 
     Ok(outcome)
+}
+
+/// Retitles an already-written session page after a rename. A failure is
+/// logged and dropped: the hook has already stored the rename, and the next
+/// refresh or consolidation picks it up.
+async fn refresh_session_page_after_rename(
+    state: &HookState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    session_id: SessionId,
+    agent_kind: AgentKind,
+    actor: ai_memory_core::ActorContext,
+    display_name_updated: bool,
+) {
+    if let Err(e) = refresh_existing_session_page_on_rename(
+        state,
+        ws,
+        proj,
+        session_id,
+        agent_kind,
+        actor,
+        display_name_updated,
+    )
+    .await
+    {
+        warn!(
+            session = %session_id,
+            error = %e,
+            "session page rename refresh failed; continuing"
+        );
+    }
+}
+
+/// When `_ai_memory_session_name` advances `sessions.display_name` (or an
+/// interrupted rename event resumes) and `sessions/<id>.md` already exists in
+/// `(ws, proj)`, refresh its generated title (#2805):
+/// - Agent-curated pages (`consolidated_by == "agent"`) are never modified.
+/// - Rule-based pages (`consolidated != true`) are re-synthesized with the new
+///   title and observation snapshot without escalating `trust_class`.
+/// - LLM-consolidated non-agent pages (`consolidated == true`) keep their
+///   compiled body, frontmatter, citations and trust class while updating only
+///   `title` and a leading `# ` H1.
+async fn refresh_existing_session_page_on_rename(
+    state: &HookState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    session_id: SessionId,
+    agent_kind: AgentKind,
+    actor: ai_memory_core::ActorContext,
+    display_name_updated: bool,
+) -> anyhow::Result<()> {
+    let path = PagePath::new(format!("sessions/{session_id}.md"))?;
+    let Some(mut seen_id) = state
+        .reader
+        .latest_page_id_by_ids(ws, proj, path.as_str().to_owned())
+        .await?
+    else {
+        return Ok(());
+    };
+    let Some(explicit_title) = state
+        .reader
+        .session_display_name_in_scope(ws, proj, session_id)
+        .await?
+    else {
+        return Ok(());
+    };
+
+    const ATTEMPTS: usize = 3;
+    for _ in 0..ATTEMPTS {
+        let md = match state.wiki.read_page(ws, proj, &path) {
+            Ok(md) => md,
+            Err(ai_memory_wiki::WikiError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if md
+            .frontmatter
+            .get("consolidated_by")
+            .and_then(serde_json::Value::as_str)
+            == Some("agent")
+        {
+            return Ok(());
+        }
+
+        let is_consolidated = md
+            .frontmatter
+            .get("consolidated")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+
+        let (req, final_title) = if is_consolidated {
+            let mut new_title = explicit_title.clone();
+            let mut new_body = ai_memory_consolidate::sync_leading_h1(&md.body, &new_title);
+            let existing = ai_memory_consolidate::existing_session_page_titles(
+                &state.reader,
+                ws,
+                proj,
+                &actor,
+                session_id,
+            )
+            .await;
+            if let Some((disambig_title, disambig_body)) =
+                ai_memory_consolidate::disambiguate_colliding_session_title(
+                    &new_title, &new_body, &existing, session_id,
+                )
+            {
+                new_title = disambig_title;
+                new_body = disambig_body;
+            }
+            if md
+                .frontmatter
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                == Some(new_title.as_str())
+                && new_body == md.body
+            {
+                return Ok(());
+            }
+            let tier = md
+                .frontmatter
+                .get("tier")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| s.parse::<ai_memory_core::Tier>().ok())
+                .unwrap_or(ai_memory_core::Tier::Episodic);
+            let pinned = md
+                .frontmatter
+                .get("pinned")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let mut frontmatter = md.frontmatter;
+            frontmatter["title"] = serde_json::Value::String(new_title.clone());
+            let evidence = state.reader.page_evidence_by_id(ws, proj, seen_id).await?;
+            (
+                ai_memory_wiki::WritePageRequest {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: path.clone(),
+                    frontmatter,
+                    body: new_body,
+                    tier,
+                    pinned,
+                    title: Some(new_title.clone()),
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: actor.clone(),
+                    evidence,
+                    trust_class: None,
+                },
+                new_title,
+            )
+        } else {
+            // Only re-synthesize an ordinary rule-based page when this event
+            // actually updated `display_name`, or when a resumed delivery still
+            // sees an outdated title on disk.
+            if !display_name_updated {
+                let existing = ai_memory_consolidate::existing_session_page_titles(
+                    &state.reader,
+                    ws,
+                    proj,
+                    &actor,
+                    session_id,
+                )
+                .await;
+                let expected_title = ai_memory_consolidate::disambiguate_colliding_session_title(
+                    &explicit_title,
+                    "",
+                    &existing,
+                    session_id,
+                )
+                .map_or_else(|| explicit_title.clone(), |(t, _)| t);
+                if md
+                    .frontmatter
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(expected_title.as_str())
+                {
+                    return Ok(());
+                }
+            }
+            let digest = SessionDigest::load(&state.reader, ws, proj, session_id).await?;
+            if !digest.is_substantive() {
+                return Ok(());
+            }
+            let mut new_page = synthesize_session_page(ws, proj, session_id, agent_kind, &digest);
+            crate::synth::disambiguate_session_page_title(
+                &state.reader,
+                &actor,
+                session_id,
+                &mut new_page,
+            )
+            .await;
+            let title = new_page.title.clone();
+            (
+                ai_memory_wiki::WritePageRequest {
+                    workspace_id: new_page.workspace_id,
+                    project_id: new_page.project_id,
+                    path: new_page.path,
+                    frontmatter: new_page.frontmatter_json,
+                    body: new_page.body,
+                    tier: new_page.tier,
+                    pinned: new_page.pinned,
+                    title: None,
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: actor.clone(),
+                    evidence: Vec::new(),
+                    trust_class: new_page.trust_class,
+                },
+                title,
+            )
+        };
+
+        match state
+            .wiki
+            .write_page_if_non_escalating(req, ai_memory_store::PagePrecondition::Latest(seen_id))
+            .await?
+        {
+            ai_memory_wiki::ConditionalWrite::Written(_) => {
+                if !state.skip_wiki_checkpoints {
+                    let commit_msg = format!(
+                        "rename session {}: {}",
+                        short_id(&session_id.to_string()),
+                        final_title.chars().take(60).collect::<String>(),
+                    );
+                    if let Err(e) = state.wiki.commit_all_async(commit_msg).await {
+                        warn!(error = %e, "session rename auto-commit failed");
+                    }
+                }
+                return Ok(());
+            }
+            ai_memory_wiki::ConditionalWrite::Mismatch {
+                current: Some(next_id),
+            } => {
+                seen_id = next_id;
+            }
+            ai_memory_wiki::ConditionalWrite::Mismatch { current: None } => {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parse the persisted owner without turning corrupt owned data into shared
@@ -8687,11 +9043,12 @@ async fn write_checkpoint_page(
 
     let _ = state
         .wiki
-        .commit_all(&format!(
+        .commit_all_async(format!(
             "{}(session {}): checkpoint",
             checkpoint_label,
             short_id(&session_id.to_string()),
         ))
+        .await
         .map_err(|e| {
             tracing::warn!(error = %e, "{}: checkpoint auto-commit failed", checkpoint_label);
             e
@@ -8949,7 +9306,11 @@ pub(crate) mod tests {
                     subject: Some(format!("subject {i}")),
                     body: format!("please do task {i}"),
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
+                    to_environment: None,
                     evidence: None,
+                    expires_at: None,
+                    broadcast: false,
                 })
                 .await
                 .unwrap();
@@ -9068,6 +9429,7 @@ pub(crate) mod tests {
                     project_id: state.project_id,
                     claiming_agent: AgentKind::ClaudeCode,
                     claiming_session: None,
+                    claiming_environment: None,
                     claiming_user: None,
                 },
                 None,
@@ -9277,6 +9639,7 @@ pub(crate) mod tests {
                     project_id: state.project_id,
                     claiming_agent: AgentKind::ClaudeCode,
                     claiming_session: None,
+                    claiming_environment: None,
                     claiming_user: None,
                 },
                 None,
@@ -9427,7 +9790,11 @@ pub(crate) mod tests {
                 subject: None,
                 body: "for session a".into(),
                 nature: ai_memory_core::MessageNature::Unknown,
+                intent: None,
+                to_environment: None,
                 evidence: None,
+                expires_at: None,
+                broadcast: false,
             })
             .await
             .unwrap();
@@ -14816,6 +15183,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn canceled_ledger_append_keeps_both_gates_until_the_write_finishes() {
+        let gates = IngestGates::default();
+        let project = ProjectId::new();
+        let guard = gates.lock(project, "event").await;
+        let key = tokio::sync::OwnedMutexGuard::mutex(&guard).clone();
+        let worker = std::thread::current().id();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+
+        let writer = gates.clone();
+        let delivery = tokio::spawn(async move {
+            writer
+                .append_ledger(Some(guard), move || {
+                    // On a current-thread runtime an inline write would
+                    // prevent the waiter below from releasing it.
+                    assert_ne!(std::thread::current().id(), worker);
+                    entered.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        assert!(!delivery.is_finished());
+        delivery.abort();
+        assert!(delivery.await.unwrap_err().is_cancelled());
+        assert!(key.try_lock().is_err());
+        assert!(gates.ledger.try_lock().is_err());
+
+        release.send(()).unwrap();
+        let _retry = key.lock().await;
+        let _turn = gates.ledger.lock().await;
+    }
+
+    #[tokio::test]
+    async fn ledger_io_error_leaves_the_ingest_gate_held_for_downstream_effects() {
+        let gates = IngestGates::default();
+        let guard = gates.lock(ProjectId::new(), "event").await;
+        let key = tokio::sync::OwnedMutexGuard::mutex(&guard).clone();
+        let held = gates
+            .append_ledger(Some(guard), || Err(std::io::Error::other("write failed")))
+            .await
+            .unwrap();
+        assert!(key.try_lock().is_err());
+        drop(held);
+        assert!(key.try_lock().is_ok());
+    }
+
+    #[tokio::test]
     async fn replayed_ingest_key_does_not_duplicate_observation() {
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
@@ -16713,6 +17129,52 @@ pub(crate) mod tests {
         assert!(!any_file_contains(tmp.path(), b"_ai_memory_assistant"));
     }
 
+    /// The batch route (spool drain, relay) behind the real client transform
+    /// stores a long reply up to `assistant_excerpt_max_bytes`, head and tail
+    /// kept; the 2,000-byte default stays the stored ceiling (#2998).
+    #[tokio::test]
+    async fn batch_assistant_capture_honors_configured_cap_from_the_client_transform() {
+        let reply = format!("REPLY-START {} REPLY-END", "w".repeat(9_000));
+        for (cap, session) in [(8_000usize, "batch-cap-8k"), (2_000, "batch-cap-default")] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = make_state(&tmp).await;
+            state.capture_assistant_enabled = true;
+            state.assistant_excerpt_max_bytes = cap;
+            let state = Arc::new(state);
+
+            let items = vec![opted_in_stop_item(session, &reply)];
+            let response = handle_hook_batch(
+                State(state.clone()),
+                None,
+                None,
+                None,
+                HeaderMap::new(),
+                Json(items),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let observations = state
+                .reader
+                .observations_for_session(stop_session_id(session))
+                .await
+                .unwrap();
+            let stop = observations
+                .iter()
+                .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+                .expect("Stop persisted");
+            assert!(stop.body.len() <= cap, "{} > {cap}", stop.body.len());
+            assert!(
+                stop.body.len() > cap - 100,
+                "stored {} bytes under a {cap} cap",
+                stop.body.len()
+            );
+            assert!(stop.body.starts_with("REPLY-START"), "{:.40}", stop.body);
+            assert!(stop.body.ends_with("REPLY-END"), "head and tail are kept");
+        }
+    }
+
     #[tokio::test]
     async fn assistant_capture_stays_empty_when_server_disabled() {
         let tmp = TempDir::new().unwrap();
@@ -17234,6 +17696,41 @@ pub(crate) mod tests {
                 "tool_response": "subagent output",
             }),
             &["pre-tool-use", "post-tool-use"],
+        )
+        .await;
+    }
+
+    /// MiniMax Code fires Claude-format `.claude-plugin` subagent events under
+    /// the parent's `session_id`. They drop; the main session keeps its tail.
+    #[tokio::test]
+    async fn mcode_subagent_events_drop_without_dropping_the_main_tail() {
+        let session = SessionId::new();
+        assert_subagent_drop_keeps_the_parent(
+            "mcode",
+            session,
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "prompt": "Check the plugin hooks",
+                "tool_name": "bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_use_id": "call_main",
+                "tool_response": {"stdout": "ok\n", "stderr": "", "interrupted": false},
+            }),
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "agent_id": "mcode-subagent-1",
+                "agent_type": "Explore",
+                "tool_name": "read",
+                "tool_input": {"path": "Cargo.toml"},
+                "tool_use_id": "call_sub",
+                "tool_response": {"stdout": "[package]\n", "stderr": "", "interrupted": false},
+            }),
+            &[
+                "subagent-start",
+                "pre-tool-use",
+                "post-tool-use",
+                "subagent-stop",
+            ],
         )
         .await;
     }
@@ -25798,6 +26295,34 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn keyed_session_end_replay_waits_for_the_first_delivery_tail() {
+        assert_one_session_end(Some("same-end"), Some("same-end")).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_session_ends_with_different_keys_create_one_handoff() {
+        assert_one_session_end(Some("first-end"), Some("other-end")).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_session_ends_without_keys_create_one_handoff() {
+        assert_one_session_end(None, None).await;
+    }
+
+    #[tokio::test]
+    async fn ending_one_session_does_not_gate_another_session() {
+        let gates = IngestGates::default();
+        let _first = gates
+            .lock_scope(IngestGateKey::SessionEnd(SessionId::new()))
+            .await;
+        let _other = tokio::time::timeout(
+            Duration::from_secs(2),
+            gates.lock_scope(IngestGateKey::SessionEnd(SessionId::new())),
+        )
+        .await
+        .expect("unrelated session ends must progress independently");
+    }
+
+    async fn assert_one_session_end(first_key: Option<&str>, second_key: Option<&str>) {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let entered_hook = entered.clone();
@@ -25845,7 +26370,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let mut end = session_envelope("session-end", "gated-end", "/tmp/scratch");
-        end.ingest_key = Some("same-end".into());
+        end.ingest_key = first_key.map(str::to_owned);
         let first_state = state.clone();
         let first = tokio::spawn(async move {
             process_authorized(
@@ -25865,7 +26390,7 @@ pub(crate) mod tests {
             .expect("first SessionEnd reached the paused tail");
 
         let mut retry_end = session_envelope("session-end", "gated-end", "/tmp/scratch");
-        retry_end.ingest_key = Some("same-end".into());
+        retry_end.ingest_key = second_key.map(str::to_owned);
         let retry_state = state.clone();
         let mut retry = tokio::spawn(async move {
             process_authorized(
@@ -25882,7 +26407,7 @@ pub(crate) mod tests {
             tokio::time::timeout(Duration::from_millis(100), &mut retry)
                 .await
                 .is_err(),
-            "same keyed replay passed the gate before the first tail completed"
+            "overlapping end passed the gate before the first tail completed"
         );
         release.notify_one();
         first.await.unwrap().unwrap();
@@ -25905,17 +26430,17 @@ pub(crate) mod tests {
                 .filter(|observation| observation.kind == ObservationKind::SessionEnd)
                 .count(),
             1,
-            "same keyed replay duplicated SessionEnd"
+            "overlapping end duplicated SessionEnd"
         );
         assert_eq!(
             state.reader.reindex_target_status().await.unwrap().handoffs,
             1,
-            "same keyed replay created a second automatic handoff, including expired rows"
+            "overlapping end created a second automatic handoff, including expired rows"
         );
         assert_eq!(
             state.reader.status_counts().await.unwrap().pages_all,
             1,
-            "same keyed replay rewrote the summary page"
+            "overlapping end rewrote the summary page"
         );
     }
 
@@ -32393,7 +32918,7 @@ pub(crate) mod tests {
             "update the parser {} FINAL_CORRECTION: only touch the lexer",
             "a".repeat(20_000)
         );
-        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), None, &sanitizer);
         assert!(body.starts_with("update the parser"), "{body:.80}");
         assert!(
             body.ends_with("FINAL_CORRECTION: only touch the lexer"),
@@ -32403,7 +32928,7 @@ pub(crate) mod tests {
         assert!(body.len() <= cap, "body exceeded the cap: {}", body.len());
 
         let tool = format!("tool: Read\n---\n{} TOOL_END", "b".repeat(5_000));
-        let body = durable_body(HookEvent::PostToolUse, Some(&tool), &sanitizer);
+        let body = durable_body(HookEvent::PostToolUse, Some(&tool), None, &sanitizer);
         assert!(!body.contains("TOOL_END"), "tool excerpts stay prefix-only");
         assert!(body.ends_with('…'));
     }
@@ -32417,7 +32942,7 @@ pub(crate) mod tests {
         // Backslashes make `Sanitizer::scrub` build its shadow view too.
         let prompt = format!("START {} FINAL", "a\\b".repeat(2 * 1024 * 1024));
         let start = std::time::Instant::now();
-        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), None, &sanitizer);
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(1),
@@ -32446,7 +32971,7 @@ pub(crate) mod tests {
             prompt.replace_range(half - 10..half - 10 + secret.len(), &secret);
             let tail_cut = prompt.len() - half;
             prompt.replace_range(tail_cut - 10..tail_cut - 10 + secret.len(), &secret);
-            let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+            let body = durable_body(HookEvent::UserPrompt, Some(&prompt), None, &sanitizer);
             assert!(
                 !body.contains("ghp_") && !body.contains("Q7Q7Q7"),
                 "a secret fragment survived the cut of a {total}-byte prompt: {body:?}"
@@ -32505,7 +33030,7 @@ pub(crate) mod tests {
         // Include backslashes so `Sanitizer::scrub` builds the Shadow view too.
         let huge = format!("line\\n{}", "a\\b".repeat(2 * 1024 * 1024));
         let start = std::time::Instant::now();
-        let body = durable_body(HookEvent::PostToolUse, Some(&huge), &sanitizer);
+        let body = durable_body(HookEvent::PostToolUse, Some(&huge), None, &sanitizer);
         let elapsed = start.elapsed();
         assert!(
             body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
@@ -32626,7 +33151,7 @@ pub(crate) mod tests {
             "prefix BEGIN_CUSTOM_SECRET\nSENSITIVE_CUSTOM_PAYLOAD_MARKER\n{padding}\nEND_CUSTOM_SECRET\ntrailing"
         );
 
-        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), &sanitizer);
+        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), None, &sanitizer);
         assert!(
             !direct.contains("BEGIN_CUSTOM_SECRET")
                 && !direct.contains("SENSITIVE_CUSTOM_PAYLOAD_MARKER"),
@@ -32699,7 +33224,7 @@ pub(crate) mod tests {
         let payload =
             format!("prefix ANCHORED_SECRET_START SENSITIVE_ANCHORED_TOKEN {padding} END_MARKER");
 
-        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), &sanitizer);
+        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), None, &sanitizer);
         assert!(
             !direct.contains("ANCHORED_SECRET_START")
                 && !direct.contains("SENSITIVE_ANCHORED_TOKEN"),
@@ -33545,6 +34070,130 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A captured Stop reply is stored up to `assistant_excerpt_max_bytes`, not
+    /// the 2,000-byte tool excerpt cap; above the cap head and tail survive
+    /// (#2998).
+    #[tokio::test]
+    async fn stop_assistant_excerpt_is_stored_up_to_configured_cap() {
+        for (reply_len, cap) in [(9_000usize, 16_384usize), (9_000, 4_000)] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = make_state(&tmp).await;
+            state.capture_assistant_enabled = true;
+            state.assistant_excerpt_max_bytes = cap;
+            let session_id = "assistant-cap";
+            let reply = format!(
+                "START-MARKER {} END-MARKER",
+                "y".repeat(reply_len - "START-MARKER  END-MARKER".len())
+            );
+            let mut env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("claude-code".into()),
+                    capture_assistant: Some("1".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "session_id": session_id,
+                    "cwd": "/repo",
+                    "_ai_memory_assistant": { "version": 1, "excerpt": reply },
+                }),
+            );
+            crate::assistant_capture::apply_assistant_backstop(
+                &mut env,
+                state.capture_assistant_enabled,
+                state.assistant_excerpt_max_bytes,
+            );
+            process(&state, env, None, Vec::new()).await.unwrap();
+            let sid = resolve_session_id(&HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "session-start".into(),
+                    ..Default::default()
+                },
+                serde_json::json!({ "session_id": session_id }),
+            ))
+            .unwrap();
+            let observations = state.reader.observations_for_session(sid).await.unwrap();
+            let stop = observations
+                .iter()
+                .find(|o| o.kind == ObservationKind::Stop)
+                .expect("stop stored");
+            assert!(stop.body.len() <= cap, "{} > {cap}", stop.body.len());
+            assert!(stop.body.len() > 2_000, "stored {} bytes", stop.body.len());
+            assert!(stop.body.starts_with("START-MARKER"));
+            assert!(stop.body.ends_with("END-MARKER"));
+            if cap >= reply_len {
+                assert_eq!(stop.body, reply);
+            }
+        }
+    }
+
+    /// A Stop whose assistant excerpt the backstop declines (server capture
+    /// off) keeps the old durable body: head-only, cut at the tool excerpt cap,
+    /// whatever `assistant_excerpt_max_bytes` says (#2998).
+    #[tokio::test]
+    async fn stop_without_accepted_assistant_excerpt_keeps_tool_excerpt_cap() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.capture_assistant_enabled = false;
+        state.assistant_excerpt_max_bytes = 16_384;
+        let session_id = "assistant-declined";
+        let details = format!(
+            "DETAILS-START {} DETAILS-END",
+            "z".repeat(9_000 - "DETAILS-START  DETAILS-END".len())
+        );
+        let mut env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "stop".into(),
+                agent: Some("claude-code".into()),
+                capture_assistant: Some("1".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": "/repo",
+                "hook_event_name": "StopFailure",
+                "error": "rate_limit",
+                "error_details": details,
+                "_ai_memory_assistant": { "version": 1, "excerpt": "ASSISTANT-REPLY" },
+            }),
+        );
+        crate::assistant_capture::apply_assistant_backstop(
+            &mut env,
+            state.capture_assistant_enabled,
+            state.assistant_excerpt_max_bytes,
+        );
+        assert!(env.assistant_excerpt_cap.is_none());
+        assert!(
+            env.body_excerpt
+                .as_deref()
+                .is_some_and(|body| body.len() > crate::payload::TOOL_EXCERPT_MAX_BYTES)
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+        let sid = resolve_session_id(&HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-start".into(),
+                ..Default::default()
+            },
+            serde_json::json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        let observations = state.reader.observations_for_session(sid).await.unwrap();
+        let stop = observations
+            .iter()
+            .find(|o| o.kind == ObservationKind::Stop)
+            .expect("stop stored");
+        assert!(
+            stop.body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+            "stored {} bytes",
+            stop.body.len()
+        );
+        assert!(stop.body.len() > 1_000, "stored {} bytes", stop.body.len());
+        assert!(stop.body.starts_with("error: rate_limit"));
+        assert!(stop.body.contains("DETAILS-START"));
+        assert!(!stop.body.contains("DETAILS-END"), "head-only cut");
+        assert!(!stop.body.contains("ASSISTANT-REPLY"));
     }
 
     /// An oversized prompt is stored and indexed within the cap: its head and
@@ -36426,6 +37075,891 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_ne!(ordinary, (state.workspace_id, state.project_id));
+    }
+
+    fn named_hook_envelope(
+        agent: &str,
+        event: &str,
+        sid: &str,
+        cwd: &str,
+        mut body: serde_json::Value,
+        session_name: Option<(&str, &str)>,
+    ) -> HookEnvelope {
+        body["session_id"] = serde_json::Value::String(sid.to_string());
+        body["cwd"] = serde_json::Value::String(cwd.to_string());
+        if let Some((name, updated_at)) = session_name {
+            body[crate::session_name::MARKER] = serde_json::json!({
+                "name": name,
+                "updated_at": updated_at,
+            });
+        }
+        HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: event.into(),
+                agent: Some(agent.into()),
+                workspace: Some("default".into()),
+                project: Some("scratch".into()),
+                ..Default::default()
+            },
+            body,
+        )
+    }
+
+    #[tokio::test]
+    async fn explicit_session_name_titles_parent_and_children_with_machine_prompts_and_is_searchable()
+     {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.wiki = state.wiki.with_store_reader(state.reader.clone());
+
+        let parent_raw = "11111111-1111-4111-8111-111111111111";
+        let child_a_raw = "22222222-2222-4222-8222-222222222222";
+        let child_b_raw = "33333333-3333-4333-8333-333333333333";
+        let unnamed_raw = "44444444-4444-4444-8444-444444444444";
+
+        // Parent (Antigravity CLI): named in client, receives only T3 completion
+        // notices whose first 80 chars end mid-task-ID.
+        let completion_notice = "Delegated task node:delegated-task:command%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee completed with status ok";
+        process(
+            &state,
+            named_hook_envelope(
+                "antigravity-cli",
+                "session-start",
+                parent_raw,
+                "/repo/app",
+                serde_json::json!({}),
+                Some(("Coordinate runtime audit", "2026-12-10T10:00:00Z")),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            named_hook_envelope(
+                "antigravity-cli",
+                "user-prompt-submit",
+                parent_raw,
+                "/repo/app",
+                serde_json::json!({ "prompt": completion_notice }),
+                None,
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            named_hook_envelope(
+                "antigravity-cli",
+                "session-end",
+                parent_raw,
+                "/repo/app",
+                serde_json::json!({}),
+                None,
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        // Two named OpenCode children and one unnamed OpenCode child, each
+        // receiving only the subagent preamble prompt.
+        let subagent_prompt = "You are a subagent spawned by another session.";
+        for (raw_id, explicit_name) in [
+            (
+                child_a_raw,
+                Some(("Inspect the runtime API", "2026-12-10T10:01:00Z")),
+            ),
+            (
+                child_b_raw,
+                Some(("Check build and packaging", "2026-12-10T10:02:00Z")),
+            ),
+            (unnamed_raw, None),
+        ] {
+            process(
+                &state,
+                named_hook_envelope(
+                    "opencode",
+                    "session-start",
+                    raw_id,
+                    "/repo/app",
+                    serde_json::json!({ "title": "New session" }),
+                    explicit_name,
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            process(
+                &state,
+                named_hook_envelope(
+                    "opencode",
+                    "user-prompt-submit",
+                    raw_id,
+                    "/repo/app",
+                    serde_json::json!({ "prompt": subagent_prompt }),
+                    None,
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            process(
+                &state,
+                named_hook_envelope(
+                    "opencode",
+                    "session-end",
+                    raw_id,
+                    "/repo/app",
+                    serde_json::json!({}),
+                    None,
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let parent_sid = SessionId::from_native(parent_raw);
+        let child_a_sid = SessionId::from_native(child_a_raw);
+        let child_b_sid = SessionId::from_native(child_b_raw);
+        let unnamed_sid = SessionId::from_native(unnamed_raw);
+
+        for (sid, expected_title) in [
+            (parent_sid, "Coordinate runtime audit".to_string()),
+            (child_a_sid, "Inspect the runtime API".to_string()),
+            (child_b_sid, "Check build and packaging".to_string()),
+            (unnamed_sid, format!("Session {unnamed_sid}")),
+        ] {
+            let path = PagePath::new(format!("sessions/{sid}.md")).unwrap();
+            let md = state
+                .wiki
+                .read_page(state.workspace_id, state.project_id, &path)
+                .unwrap();
+            assert_eq!(md.frontmatter["title"], expected_title);
+            assert_eq!(md.frontmatter["session_id"], sid.to_string());
+            assert!(
+                md.body.starts_with(&format!("# {expected_title}\n")),
+                "unexpected leading H1: {}",
+                md.body
+            );
+        }
+
+        for (query, expected_sid, expected_title) in [
+            (
+                "Coordinate runtime audit",
+                parent_sid,
+                "Coordinate runtime audit",
+            ),
+            (
+                "Inspect runtime API",
+                child_a_sid,
+                "Inspect the runtime API",
+            ),
+            (
+                "Check build packaging",
+                child_b_sid,
+                "Check build and packaging",
+            ),
+        ] {
+            let hits = state
+                .reader
+                .search_pages_for_project(
+                    state.workspace_id,
+                    state.project_id,
+                    query.to_string(),
+                    5,
+                    None,
+                )
+                .await
+                .unwrap();
+            let expected_path = format!("sessions/{expected_sid}.md");
+            assert!(
+                hits.iter()
+                    .any(|h| h.path.as_str() == expected_path && h.title == expected_title),
+                "query {query:?} must find {expected_path} titled {expected_title:?}; hits={hits:?}"
+            );
+        }
+    }
+
+    /// OpenCode and Antigravity report a rename on a turn-checkpoint `stop`.
+    /// One that arrives after the session ended finds no open session to
+    /// checkpoint and returns early; the rename it stored must still reach the
+    /// page the end wrote, as it does for any other harness's `stop`.
+    #[tokio::test]
+    async fn late_rename_on_a_checkpoint_stop_after_the_session_ended_refreshes_the_page() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.wiki = state.wiki.with_store_reader(state.reader.clone());
+
+        for (agent, raw, checkpoint) in [
+            (
+                "opencode",
+                "77777777-7777-4777-8777-777777777777",
+                serde_json::json!({ "turn_checkpoint": true }),
+            ),
+            (
+                "antigravity-cli",
+                "88888888-8888-4888-8888-888888888888",
+                serde_json::json!({
+                    "fullyIdle": true,
+                    "terminationReason": "TERMINATION_REASON_MODEL_STOP",
+                }),
+            ),
+        ] {
+            let sid = SessionId::from_native(raw);
+            let initial = format!("Initial {agent} prompt");
+            let renamed = format!("Renamed {agent} thread");
+            for (event, body) in [
+                (
+                    "user-prompt-submit",
+                    serde_json::json!({ "prompt": initial }),
+                ),
+                ("session-end", serde_json::json!({})),
+            ] {
+                process(
+                    &state,
+                    named_hook_envelope(agent, event, raw, "/repo/app", body, None),
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            }
+            let path = PagePath::new(format!("sessions/{sid}.md")).unwrap();
+            let title = || {
+                state
+                    .wiki
+                    .read_page(state.workspace_id, state.project_id, &path)
+                    .unwrap()
+                    .frontmatter["title"]
+                    .clone()
+            };
+            assert_eq!(title(), initial.as_str(), "{agent}");
+
+            process(
+                &state,
+                named_hook_envelope(
+                    agent,
+                    "stop",
+                    raw,
+                    "/repo/app",
+                    checkpoint.clone(),
+                    Some((renamed.as_str(), "2026-12-10T12:00:00Z")),
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(title(), renamed.as_str(), "{agent}");
+
+            // Control: a checkpoint `stop` with no rename leaves the page alone.
+            process(
+                &state,
+                named_hook_envelope(agent, "stop", raw, "/repo/app", checkpoint, None),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(title(), renamed.as_str(), "{agent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_session_rename_refreshes_generated_pages_respects_monotonic_revision_and_protects_curated_pages()
+     {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.wiki = state.wiki.with_store_reader(state.reader.clone());
+
+        // 1. Rule-based session page: written unnamed, updated by a delayed newer
+        //    `_ai_memory_session_name` on `stop`, and unaffected by an older revision.
+        let rule_raw = "55555555-5555-4555-8555-555555555555";
+        let rule_sid = SessionId::from_native(rule_raw);
+        process(
+            &state,
+            named_hook_envelope(
+                "codex",
+                "user-prompt-submit",
+                rule_raw,
+                "/repo/app",
+                serde_json::json!({ "prompt": "Initial prompt text" }),
+                None,
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            named_hook_envelope(
+                "codex",
+                "session-end",
+                rule_raw,
+                "/repo/app",
+                serde_json::json!({}),
+                None,
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let rule_path = PagePath::new(format!("sessions/{rule_sid}.md")).unwrap();
+        assert_eq!(
+            state
+                .wiki
+                .read_page(state.workspace_id, state.project_id, &rule_path)
+                .unwrap()
+                .frontmatter["title"],
+            "Initial prompt text"
+        );
+
+        // Delayed newer rename on `stop` updates the already-written rule-based page.
+        process(
+            &state,
+            named_hook_envelope(
+                "codex",
+                "stop",
+                rule_raw,
+                "/repo/app",
+                serde_json::json!({}),
+                Some(("Fix\nwebhook   retries", "2026-12-10T12:00:00Z")),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let refreshed = state
+            .wiki
+            .read_page(state.workspace_id, state.project_id, &rule_path)
+            .unwrap();
+        assert_eq!(refreshed.frontmatter["title"], "Fix webhook retries");
+        assert!(refreshed.body.starts_with("# Fix webhook retries\n"));
+
+        // Older `updated_at` revision is ignored.
+        process(
+            &state,
+            named_hook_envelope(
+                "codex",
+                "stop",
+                rule_raw,
+                "/repo/app",
+                serde_json::json!({}),
+                Some(("Stale thread title", "2026-12-10T11:00:00Z")),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state
+                .wiki
+                .read_page(state.workspace_id, state.project_id, &rule_path)
+                .unwrap()
+                .frontmatter["title"],
+            "Fix webhook retries"
+        );
+
+        // 2. LLM-consolidated non-agent page: delayed rename updates `title` and
+        //    leading `# ` H1 while preserving compiled prose and citations.
+        let llm_raw = "66666666-6666-4666-8666-666666666666";
+        let llm_sid = SessionId::from_native(llm_raw);
+        process(
+            &state,
+            named_hook_envelope(
+                "codex",
+                "user-prompt-submit",
+                llm_raw,
+                "/repo/app",
+                serde_json::json!({ "prompt": "Investigate queue stall" }),
+                None,
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let llm_path = PagePath::new(format!("sessions/{llm_sid}.md")).unwrap();
+        let consolidated_page_id = state
+            .wiki
+            .write_page(ai_memory_wiki::WritePageRequest {
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                path: llm_path.clone(),
+                frontmatter: serde_json::json!({
+                    "title": "Model Invented Title",
+                    "session_id": llm_sid.to_string(),
+                    "agent": "codex",
+                    "tier": "episodic",
+                    "consolidated": true,
+                }),
+                body: "# Model Invented Title\n\nCompiled LLM narrative stays intact.\n".into(),
+                tier: ai_memory_core::Tier::Episodic,
+                pinned: false,
+                title: Some("Model Invented Title".into()),
+                admission_ctx: None,
+                author_id: None,
+                actor: ai_memory_core::ActorContext::anonymous(),
+                evidence: vec![ai_memory_core::PageEvidence {
+                    kind: ai_memory_core::PageEvidenceKind::Session,
+                    source_id: llm_sid.to_string(),
+                    observations: ai_memory_core::SourceObservations::WholeSession,
+                }],
+                trust_class: Some(ai_memory_core::TrustClass::ToolResult),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !state
+                .reader
+                .page_evidence_by_id(state.workspace_id, state.project_id, consolidated_page_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        process(
+            &state,
+            named_hook_envelope(
+                "codex",
+                "stop",
+                llm_raw,
+                "/repo/app",
+                serde_json::json!({}),
+                Some(("Codex thread rename", "2026-12-10T12:05:00Z")),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let retitled_llm = state
+            .wiki
+            .read_page(state.workspace_id, state.project_id, &llm_path)
+            .unwrap();
+        assert_eq!(retitled_llm.frontmatter["title"], "Codex thread rename");
+        assert_eq!(retitled_llm.frontmatter["consolidated"], true);
+        assert!(retitled_llm.body.starts_with("# Codex thread rename\n"));
+        assert!(
+            retitled_llm
+                .body
+                .contains("Compiled LLM narrative stays intact.")
+        );
+        let new_llm_id = state
+            .reader
+            .latest_page_id_by_ids(state.workspace_id, state.project_id, llm_path.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !state
+                .reader
+                .page_evidence_by_id(state.workspace_id, state.project_id, new_llm_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "retitling a consolidated page must preserve its recorded citations"
+        );
+        assert_eq!(
+            state.reader.page_trust_class(new_llm_id).await.unwrap(),
+            Some(ai_memory_core::TrustClass::ToolResult),
+            "rename refresh must never escalate trust_class"
+        );
+
+        // 3. Curated `consolidated_by: "agent"` page is never overwritten by a
+        //    delayed rename or `SessionEnd`.
+        let agent_raw = "77777777-7777-4777-8777-777777777777";
+        let agent_sid = SessionId::from_native(agent_raw);
+        process(
+            &state,
+            named_hook_envelope(
+                "claude-code",
+                "user-prompt-submit",
+                agent_raw,
+                "/repo/app",
+                serde_json::json!({ "prompt": "Work on curated summary" }),
+                None,
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let agent_path = PagePath::new(format!("sessions/{agent_sid}.md")).unwrap();
+        state
+            .wiki
+            .write_page(ai_memory_wiki::WritePageRequest {
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                path: agent_path.clone(),
+                frontmatter: serde_json::json!({
+                    "title": "Curated by agent",
+                    "session_id": agent_sid.to_string(),
+                    "agent": "claude-code",
+                    "tier": "episodic",
+                    "consolidated": true,
+                    "consolidated_by": "agent",
+                }),
+                body: "# Curated by agent\n\nHand-written summary.\n".into(),
+                tier: ai_memory_core::Tier::Episodic,
+                pinned: false,
+                title: Some("Curated by agent".into()),
+                admission_ctx: None,
+                author_id: None,
+                actor: ai_memory_core::ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: Some(ai_memory_core::TrustClass::ModelGenerated),
+            })
+            .await
+            .unwrap();
+        for event in ["stop", "session-end"] {
+            process(
+                &state,
+                named_hook_envelope(
+                    "claude-code",
+                    event,
+                    agent_raw,
+                    "/repo/app",
+                    serde_json::json!({}),
+                    Some(("Harness override attempt", "2026-12-10T12:15:00Z")),
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let curated = state
+            .wiki
+            .read_page(state.workspace_id, state.project_id, &agent_path)
+            .unwrap();
+        assert_eq!(curated.frontmatter["title"], "Curated by agent");
+        assert_eq!(
+            curated.body,
+            "# Curated by agent\n\nHand-written summary.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_explicit_session_names_disambiguate_with_short_session_id() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.wiki = state.wiki.with_store_reader(state.reader.clone());
+
+        let first_raw = "88888888-1111-4888-8888-111111111111";
+        let second_raw = "99999999-2222-4999-8999-222222222222";
+        for raw in [first_raw, second_raw] {
+            process(
+                &state,
+                named_hook_envelope(
+                    "opencode",
+                    "user-prompt-submit",
+                    raw,
+                    "/repo/app",
+                    serde_json::json!({ "prompt": "run checks" }),
+                    Some(("Shared thread title", "2026-12-10T13:00:00Z")),
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            process(
+                &state,
+                named_hook_envelope(
+                    "opencode",
+                    "session-end",
+                    raw,
+                    "/repo/app",
+                    serde_json::json!({}),
+                    None,
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let first_sid = SessionId::from_native(first_raw);
+        let second_sid = SessionId::from_native(second_raw);
+        let first_md = state
+            .wiki
+            .read_page(
+                state.workspace_id,
+                state.project_id,
+                &PagePath::new(format!("sessions/{first_sid}.md")).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(first_md.frontmatter["title"], "Shared thread title");
+
+        let expected_second = format!(
+            "Shared thread title (session {})",
+            short_id(&second_sid.to_string())
+        );
+        let second_md = state
+            .wiki
+            .read_page(
+                state.workspace_id,
+                state.project_id,
+                &PagePath::new(format!("sessions/{second_sid}.md")).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(second_md.frontmatter["title"], expected_second);
+        assert!(
+            second_md
+                .body
+                .starts_with(&format!("# {expected_second}\n"))
+        );
+    }
+
+    /// Adversarial scope-isolation guard (`docs/security-boundaries.md` Row 4d2):
+    /// a session named in project A that visits or transfers to project B never
+    /// leaks project A's `display_name` into project B's `sessions/<id>.md` title.
+    #[tokio::test]
+    async fn explicit_session_name_never_leaks_across_visiting_or_moved_projects() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.wiki = state.wiki.with_store_reader(state.reader.clone());
+        let proj_a = state
+            .writer
+            .get_or_create_project(state.workspace_id, "alpha", None)
+            .await
+            .unwrap();
+        let proj_b = state
+            .writer
+            .get_or_create_project(state.workspace_id, "beta", None)
+            .await
+            .unwrap();
+
+        let scoped_env = |project: &str,
+                          event: &str,
+                          sid: &str,
+                          cwd: &str,
+                          mut body: serde_json::Value,
+                          name: Option<(&str, &str)>,
+                          key: Option<&str>| {
+            body["session_id"] = serde_json::Value::String(sid.to_string());
+            body["cwd"] = serde_json::Value::String(cwd.to_string());
+            if let Some((n, ts)) = name {
+                body[crate::session_name::MARKER] = serde_json::json!({
+                    "name": n,
+                    "updated_at": ts,
+                });
+            }
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: event.into(),
+                    agent: Some("opencode".into()),
+                    workspace: Some("default".into()),
+                    project: Some(project.into()),
+                    ingest_key: key.map(str::to_string),
+                    ..Default::default()
+                },
+                body,
+            )
+        };
+
+        // Case 1: Visiting session (owned + named in `alpha`, visits `beta`).
+        let visit_raw = "aaaaaaaa-aaaa-4aaa-8aaa-111111111111";
+        let visit_sid = SessionId::from_native(visit_raw);
+        process(
+            &state,
+            scoped_env(
+                "alpha",
+                "user-prompt-submit",
+                visit_raw,
+                "/repo/alpha",
+                serde_json::json!({ "prompt": "Alpha fallback prompt" }),
+                Some(("Confidential Alpha Thread", "2026-12-10T14:00:00Z")),
+                Some("visit-1"),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            scoped_env(
+                "beta",
+                "user-prompt-submit",
+                visit_raw,
+                "/repo/beta",
+                serde_json::json!({ "prompt": "Beta visiting prompt" }),
+                None,
+                Some("visit-2"),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        // Record a visiting observation directly in `beta` while `sessions` row
+        // remains owned by `alpha`, then verify `beta` cannot read `alpha`'s
+        // `display_name` through either `SessionDigest::load` or
+        // `read_session_observations_in_scope`.
+        state
+            .writer
+            .insert_observation(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: visit_sid,
+                    workspace_id: state.workspace_id,
+                    project_id: proj_b,
+                    kind: ai_memory_core::ObservationKind::UserPrompt,
+                    title: "Beta visiting prompt".into(),
+                    body: "Beta visiting prompt".into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 8,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            SessionDigest::load(&state.reader, state.workspace_id, proj_b, visit_sid).await,
+            Err(StoreError::SessionCollision)
+        ));
+        assert_eq!(
+            state
+                .reader
+                .read_session_observations_in_scope(state.workspace_id, proj_b, visit_sid, |snap| {
+                    snap.display_name()
+                })
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Control: ending in `alpha` uses `alpha`'s `display_name`.
+        process(
+            &state,
+            scoped_env(
+                "alpha",
+                "session-end",
+                visit_raw,
+                "/repo/alpha",
+                serde_json::json!({}),
+                None,
+                Some("visit-end"),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let alpha_md = state
+            .wiki
+            .read_page(
+                state.workspace_id,
+                proj_a,
+                &PagePath::new(format!("sessions/{visit_sid}.md")).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(alpha_md.frontmatter["title"], "Confidential Alpha Thread");
+
+        // Case 2: Transferred session (`moved_from_cwd` rebinds from `alpha` to `beta`,
+        // clearing `alpha`'s `display_name` via V97 so `beta`'s page never inherits it).
+        let move_raw = "bbbbbbbb-bbbb-4bbb-8bbb-222222222222";
+        let move_sid = SessionId::from_native(move_raw);
+        process(
+            &state,
+            scoped_env(
+                "alpha",
+                "session-start",
+                move_raw,
+                "/repo/alpha",
+                serde_json::json!({}),
+                Some(("Private Alpha Before Move", "2026-12-10T14:05:00Z")),
+                Some("move-1"),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            scoped_env(
+                "beta",
+                "session-start",
+                move_raw,
+                "/repo/beta",
+                serde_json::json!({
+                    "session_moved": true,
+                    "session_moved_from_cwd": "/repo/alpha",
+                }),
+                None,
+                Some("move-2"),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            scoped_env(
+                "beta",
+                "user-prompt-submit",
+                move_raw,
+                "/repo/beta",
+                serde_json::json!({ "prompt": "Work inside beta after move" }),
+                None,
+                Some("move-3"),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            scoped_env(
+                "beta",
+                "session-end",
+                move_raw,
+                "/repo/beta",
+                serde_json::json!({}),
+                None,
+                Some("move-end"),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let moved_beta_md = state
+            .wiki
+            .read_page(
+                state.workspace_id,
+                proj_b,
+                &PagePath::new(format!("sessions/{move_sid}.md")).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            moved_beta_md.frontmatter["title"],
+            "Work inside beta after move"
+        );
+        assert!(!moved_beta_md.body.contains("Private Alpha Before Move"));
     }
 }
 

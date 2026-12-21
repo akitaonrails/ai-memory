@@ -40,6 +40,7 @@ pub(crate) struct MockState {
     pub(crate) requests: Vec<String>,
     pub(crate) write_calls: usize,
     pub(crate) failure: Option<Failure>,
+    pub(crate) fail_read_page: bool,
     /// Advertise `create_only` in `tools/list` (a 3.0+ server).
     pub(crate) conditional: bool,
     pub(crate) batch: bool,
@@ -182,6 +183,10 @@ fn handle(state: &Mutex<MockState>, path: &str, body: &[u8]) -> (&'static str, V
                         )
                     }
                 }
+                "memory_read_page" if state.fail_read_page => (
+                    "503 Service Unavailable",
+                    json!({"error": "temporarily unavailable"}),
+                ),
                 "memory_read_page" => {
                     let key = (
                         scope.0,

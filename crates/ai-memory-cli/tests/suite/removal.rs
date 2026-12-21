@@ -57,10 +57,19 @@ fn command_with_home(home: &Path) -> Command {
         // variables, so none of them may point outside the sandbox.
         .env_remove("CODEX_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
-        .env_remove("PI_CONFIG_DIR");
+        .env_remove("PI_CONFIG_DIR")
+        .env_remove("MINIMAX_DATA_DIR");
+    // uninstall also cleans its working directory: the CLAUDE.md / AGENTS.md
+    // routing block, project hooks and skills. Start in an empty directory in
+    // the sandbox so a run from the workspace root cannot strip the checkout's
+    // own AGENTS.md; tests that need a project still set `current_dir`.
+    let cwd = home.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    command.current_dir(cwd);
     command
 }
 
@@ -2970,4 +2979,172 @@ fn muse_install_and_uninstall_round_trip_preserves_user_entries() {
         removed["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
         "/usr/local/bin/guard.sh"
     );
+}
+
+/// Re-running `install-hooks --agent mcode` after an upgrade rewrites the
+/// plugin manifest's `version`. The prior copy must not be left inside the
+/// plugin directory: `uninstall` deletes only the two files it owns, so a
+/// sibling `.bak-<ts>` would keep `plugins/ai-memory/` from being pruned.
+#[test]
+fn mcode_reinstall_keeps_backups_out_of_the_plugin_directory_so_uninstall_prunes_it() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let relocated = home.path().join("custom-minimax");
+    let install = || {
+        let out = command_with_home(home.path())
+            .env("MINIMAX_DATA_DIR", &relocated)
+            .args(["install-hooks", "--agent", "mcode", "--apply"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install-hooks failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    install();
+    let plugin_root = relocated.join("plugins/ai-memory");
+    let manifest_path = plugin_root.join(".claude-plugin/plugin.json");
+
+    // An install from an older release: same manifest, older version.
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["version"] = serde_json::Value::from("0.0.1");
+    write_file(&manifest_path, &manifest.to_string());
+    install();
+
+    fn backups_under(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            if path.is_dir() {
+                backups_under(&path, out);
+            } else if path.to_string_lossy().contains(".bak-") {
+                out.push(path);
+            }
+        }
+    }
+    let mut stray = Vec::new();
+    backups_under(&plugin_root, &mut stray);
+    assert!(stray.is_empty(), "backups inside the plugin: {stray:?}");
+    // The prior manifest is still recoverable, from the data dir.
+    let kept = std::fs::read_dir(home.path().join(".ai-memory-data/backups/mcode-plugin"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        kept.iter()
+            .any(|name| name.starts_with("mcode-plugin-manifest-") && name.ends_with(".json")),
+        "{kept:?}"
+    );
+
+    let uninstall = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(
+        !plugin_root.exists(),
+        "owned plugins/ai-memory directory must be pruned after an upgrade"
+    );
+}
+
+#[test]
+fn mcode_uninstall_removes_owned_plugin_directory_and_preserves_shared_plugin() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let relocated = home.path().join("custom-minimax");
+
+    // 1. Exclusively ai-memory-owned plugin under relocated MINIMAX_DATA_DIR:
+    //    `uninstall` removes MCP, deletes both plugin files, and prunes
+    //    `hooks/`, `.claude-plugin/`, and `plugins/ai-memory/`.
+    for args in [
+        &["install-mcp", "--client", "mcode", "--apply"][..],
+        &["install-hooks", "--agent", "mcode", "--apply"][..],
+    ] {
+        let out = command_with_home(home.path())
+            .env("MINIMAX_DATA_DIR", &relocated)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mcp_path = relocated.join("mcp.json");
+    let plugin_root = relocated.join("plugins/ai-memory");
+    let hooks_path = plugin_root.join("hooks/hooks.json");
+    let manifest_path = plugin_root.join(".claude-plugin/plugin.json");
+    assert!(mcp_path.exists());
+    assert!(hooks_path.exists());
+    assert!(manifest_path.exists());
+
+    let uninstall = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(!hooks_path.exists());
+    assert!(!manifest_path.exists());
+    assert!(
+        !plugin_root.exists(),
+        "owned plugins/ai-memory directory must be pruned"
+    );
+    let mcp_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    assert!(mcp_after["mcpServers"].get("ai-memory").is_none());
+
+    // 2. Third-party hook in `hooks.json` (or custom manifest key): `uninstall`
+    //    strips only ai-memory's entries and keeps `hooks.json` + `plugin.json`.
+    write_file(
+        &hooks_path,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/usr/local/bin/guard.sh","timeout":5}]}]}}"#,
+    );
+    let install = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["install-hooks", "--agent", "mcode", "--apply"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+    write_file(
+        &manifest_path,
+        r#"{"name":"ai-memory","version":"0.1.0","description":"shared","author":"team"}"#,
+    );
+
+    let uninstall_shared = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall_shared.status.success(),
+        "shared uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall_shared.stderr)
+    );
+    assert!(hooks_path.exists(), "shared hooks.json must be preserved");
+    assert!(
+        manifest_path.exists(),
+        "shared plugin.json must be preserved"
+    );
+    let hooks_text = std::fs::read_to_string(&hooks_path).unwrap();
+    assert!(!hooks_text.contains("--agent mcode"), "{hooks_text}");
+    let hooks_json: serde_json::Value = serde_json::from_str(&hooks_text).unwrap();
+    assert_eq!(
+        hooks_json["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "/usr/local/bin/guard.sh"
+    );
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest_json["author"], "team");
 }

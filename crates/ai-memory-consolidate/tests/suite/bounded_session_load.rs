@@ -200,6 +200,11 @@ fn fixture_row(idx: usize, total: usize, bulk: bool) -> (&'static str, String, S
     }
 }
 
+const FIXTURE_PAGES: [(&str, &str); 2] = [
+    ("concepts/alpha.md", "Alpha concept"),
+    ("decisions/bravo.md", "Bravo decision"),
+];
+
 /// Seed one session of `count` observations directly in SQLite (one
 /// transaction, explicit `created_at` one minute apart, a deliberate tie
 /// between rows 77 and 78 to pin the `(created_at, rowid)` order) plus the
@@ -310,10 +315,7 @@ async fn seeded_fixture_uniform(
         .await
         .unwrap();
     }
-    for (path, title) in [
-        ("concepts/alpha.md", "Alpha concept"),
-        ("decisions/bravo.md", "Bravo decision"),
-    ] {
+    for (path, title) in FIXTURE_PAGES {
         wiki.write_page(WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -336,6 +338,26 @@ async fn seeded_fixture_uniform(
     (store, wiki, ws, proj, sid)
 }
 
+/// The prompt needs the fixture paths for wikilinks. The shared collision
+/// check still works on plain titles, independent of the prompt formatting.
+fn fixture_prompt_titles(titles: Vec<String>) -> Vec<String> {
+    let mut pages: Vec<(usize, String)> = titles
+        .into_iter()
+        .map(|title| {
+            let (index, (path, _)) = FIXTURE_PAGES
+                .iter()
+                .enumerate()
+                .find(|(_, (_, name))| *name == title)
+                .expect("only the other pages' plain titles belong in the collision check");
+            (index, format!("{title} (path: {path})"))
+        })
+        .collect();
+    // The collision set is unordered (#3004); the prompt lists the briefing's
+    // newest pages first, and the fixture writes them in `FIXTURE_PAGES` order.
+    pages.sort_by_key(|page| std::cmp::Reverse(page.0));
+    pages.into_iter().map(|(_, line)| line).collect()
+}
+
 /// The inputs the production builders read, computed the same way the
 /// production code does: current session-page body, per-call instructions
 /// (unchanged by scrub/clip/trim for this plain text) and the
@@ -355,7 +377,7 @@ async fn builder_inputs(
     let instructions: Option<String> = Some("Prefer concise titles.".to_string());
     let titles =
         existing_session_page_titles(reader, ws, proj, &ActorContext::anonymous(), sid).await;
-    (current_body, instructions, titles)
+    (current_body, instructions, fixture_prompt_titles(titles))
 }
 
 /// Byte-identical prompts: the oracle (old full-load code) and the bounded
@@ -504,6 +526,7 @@ async fn batch_prompt_is_byte_identical_to_the_old_full_load_path() {
 
         let observations = store.reader.observations_for_session(sid).await.unwrap();
         let titles = existing_session_page_titles(&store.reader, ws, proj, &actor, sid).await;
+        let titles = fixture_prompt_titles(titles);
         let oracle = oracle_batch_request(
             sid,
             &observations,

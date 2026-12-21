@@ -21,7 +21,8 @@ so Codex can load the full `AGENTS.md`, which exceeds its default 32 KiB
 budget. Codex loads project configuration only for trusted projects; see
 [Codex configuration](https://developers.openai.com/codex/config-basic/).
 This setting applies to this checkout and keeps `AGENTS.md` as the canonical
-instruction file.
+instruction file. The `agents_md_chains_fit_the_codex_project_doc_budget` test
+fails when the instructions Codex loads in any directory outgrow that budget.
 
 ## Commit attribution
 
@@ -70,6 +71,12 @@ If `cargo-deny` or `cargo-audit` are not installed:
 cargo install cargo-deny cargo-audit
 ```
 
+If CLI integration tests fail with `could not locate hooks directory` and
+your `CARGO_TARGET_DIR` is outside the checkout, run `cargo tf --target-dir target`
+from the repository root. The CLI looks for the checkout's `hooks/` bundle
+relative to the built executable. This override puts the binary back under
+`target/debug/` for that command only. The same flag works with `cargo test`.
+
 ### The everyday loop
 
 ```bash
@@ -90,9 +97,10 @@ Install the hook once per clone with `scripts/install-git-hooks.sh` (from Git
 Bash on Windows). It can run from the main checkout or a linked worktree;
 both use the shared repository hook directory. Reinstallation replaces
 ai-memory's managed block in place, preserving surrounding user commands and
-their order. If `core.hooksPath` is set, the installer stops before writing;
-integrate the block through your existing hook manager instead. Incomplete or
-duplicate managed markers also stop installation and leave the hook unchanged.
+their order in Bash and POSIX shell hooks. If `core.hooksPath` is set, the
+installer stops before writing. Integrate the block through your existing
+hook manager instead. Incomplete or duplicate managed markers also stop
+installation and leave the hook unchanged.
 Bypass it on a work-in-progress branch with `git push --no-verify`.
 
 The managed test block clears Git's repository environment and disables global

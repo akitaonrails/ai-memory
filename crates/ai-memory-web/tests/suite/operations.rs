@@ -710,6 +710,7 @@ async fn operations_pending_mail_is_filtered_before_history_pagination() {
                         project_id: project,
                         claiming_agent: AgentKind::Codex,
                         claiming_session: None,
+                        claiming_environment: None,
                         claiming_user: None,
                     },
                     Some(row["message_id"].as_str().unwrap().parse().unwrap()),
@@ -784,6 +785,61 @@ async fn operations_pending_mail_is_filtered_before_history_pagination() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn operations_pending_mail_skips_expired_messages_before_pagination() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    let app = router(store.reader.clone(), wiki);
+    let live = queue_message(&app).await;
+    // A full page of newer messages expires before the next forget sweep.
+    for _ in 0..50 {
+        queue_message(&app).await;
+    }
+    let live_id = live.parse::<ai_memory_core::MessageId>().unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1 WHERE id <> ?2",
+            rusqlite::params![
+                jiff::Timestamp::now().as_microsecond() - 1,
+                live_id.as_bytes()
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, project)
+            .await
+            .unwrap(),
+        1
+    );
+
+    for suffix in ["", "&state=pending", "&box=outbox&state=pending", "&state="] {
+        let request = Request::builder()
+            .uri(format!("/inbox?workspace=team&project=app{suffix}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = text(response).await;
+        let rows = page.matches(r#"class="mail-row""#).count();
+        if suffix == "&state=" {
+            assert_eq!(rows, 50, "all history still includes unswept mail");
+            assert_eq!(page.matches(r#"data-state="expired""#).count(), 50);
+            assert!(!page.contains(r#"data-message-action="begin""#));
+        } else {
+            assert_eq!(
+                rows, 1,
+                "pending rows should match the badge for {suffix:?}"
+            );
+            assert!(page.contains(&live), "the live message belongs on page one");
+            if suffix.is_empty() {
+                assert!(page.contains(r#"data-message-action="begin""#));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1423,8 +1479,10 @@ async fn operations_legacy_login_requires_an_explicit_nonpersistent_write_token(
 
 #[tokio::test]
 async fn operations_response_search_and_pagination_cover_the_full_project_and_session() {
+    use ai_memory_core::{TokenCallContext, TokenToolRef, TokenToolRelation};
+
     let (_tmp, store, wiki, _, _, sid) = fixture().await;
-    let calls = (0..57)
+    let mut calls: Vec<TokenCall> = (0..57)
         .map(|n| TokenCall {
             context: None,
             call_id: format!("response-{n}"),
@@ -1439,12 +1497,27 @@ async fn operations_response_search_and_pagination_cover_the_full_project_and_se
             }),
         })
         .collect();
+    // Capture accepts up to 64 characters for both labels, even when their
+    // UTF-8 encodings exceed the length of the dashboard's text fields.
+    let label = "工具".repeat(32);
+    let encoded = crate::templates::encode_segment(&label);
+    calls[0].model = Some(label.clone());
+    calls[0].context = Some(TokenCallContext {
+        tools: vec![TokenToolRef {
+            id: "tool-1".into(),
+            name: label,
+            relation: TokenToolRelation::Requested,
+            is_error: None,
+        }],
+        ..Default::default()
+    });
     store.writer.upsert_token_calls(sid, calls).await.unwrap();
     let app = router(store.reader.clone(), wiki);
     for base in ["/w/team/app".into(), format!("/w/team/app/s/{sid}")] {
         for (query, count, contains) in [
             ("", 50, false),
             ("?calls_q=unique-tiny-model", 1, true),
+            (&format!("?calls_model={encoded}"), 1, false),
             ("?calls_offset=50", 7, true),
             ("?calls_signal=signals", 0, false),
         ] {
@@ -1471,12 +1544,31 @@ async fn operations_response_search_and_pagination_cover_the_full_project_and_se
                 .next()
                 .unwrap();
             assert_eq!(results.contains("unique-tiny-model"), contains);
+            if query.is_empty() {
+                let filter = format!("calls_tool={encoded}");
+                let link = results
+                    .split("href=\"")
+                    .filter_map(|part| part.split_once('"'))
+                    .map(|(href, _)| href)
+                    .find(|href| href.contains(&filter))
+                    .expect("link to this tool");
+                let link = link.replace("&#38;", "&").replace("&amp;", "&");
+                let (href, _) = link.split_once('#').unwrap();
+                let uri = format!("/{href}");
+                let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+                let filtered = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(filtered.status(), StatusCode::OK, "{base} tool link");
+                assert_eq!(text(filtered).await.matches("<tr data-call-row").count(), 1);
+            }
         }
         for query in [
             "?calls_sort=unknown",
             "?calls_signal=unknown",
             "?calls_agent=invalid",
             "?calls_session=not-uuid",
+            &format!("?calls_tool={}", "a".repeat(129)),
+            &format!("?calls_model={}", "a".repeat(129)),
+            &format!("?calls_turn={encoded}"),
             "?calls_from=tomorrow",
             "?calls_from=2026-10-02&calls_until=2026-10-01",
         ] {
@@ -1514,6 +1606,7 @@ fn codex_claim(
         project_id: project,
         claiming_agent: AgentKind::Codex,
         claiming_session: None,
+        claiming_environment: None,
         claiming_user: None,
     }
 }
@@ -1527,6 +1620,56 @@ async fn queue_message(app: &axum::Router) -> String {
     assert_eq!(response.status(), StatusCode::CREATED);
     let created: Value = serde_json::from_str(&text(response).await).unwrap();
     created["message_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn inbox_counts_all_held_messages_beyond_the_history_limit() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    let app = router(store.reader.clone(), wiki);
+    for _ in 0..101 {
+        let id = queue_message(&app).await.parse().unwrap();
+        store
+            .writer
+            .begin_message_edit(ws, project, id)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    queue_message(&app).await;
+
+    for (name, expected) in [("app", true), ("other", false)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/inbox?workspace=team&project={name}&state=pending"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = text(response).await;
+        assert_eq!(page.contains("held for editing"), expected, "{name}");
+        if expected {
+            assert!(page.contains("101 held for editing"));
+        }
+    }
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, project)
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1848,7 +1991,11 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             subject: Some("from the source project".into()),
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap()
@@ -1979,4 +2126,281 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         .unwrap()
         .unwrap();
     assert_eq!(popped.body, "Edited request.");
+}
+
+fn as_proxy(builder: axum::http::request::Builder, payload: &Value) -> Request<Body> {
+    builder
+        .extension(AuthLevel::User)
+        .extension(ActorContext {
+            user: Some("carol-proxied".into()),
+            ..ActorContext::default()
+        })
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
+async fn add_operator(store: &Store, username: &str) -> ai_memory_core::UserId {
+    store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: username.into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+}
+
+/// #3060: a trusted-proxy user (`AuthLevel::User` without a database user,
+/// `ScopeCaller::ProxyUser`) can compose, hold, rewrite and release mail on an
+/// ordinary project from the browser, as it can through `/messages/send`.
+#[tokio::test]
+async fn operations_edit_admits_a_trusted_proxy_user_on_an_open_project() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    add_operator(&store, "alice").await;
+    let app = router(store.reader.clone(), wiki);
+
+    let sent = app
+        .clone()
+        .oneshot(as_proxy(send(), &body()))
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::CREATED);
+    let sent: Value = serde_json::from_str(&text(sent).await).unwrap();
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    let scope = json!({"workspace": "team", "project": "app"});
+    let mut edited = scope.clone();
+    edited["subject"] = json!("Proxy subject");
+    edited["body"] = json!("Proxy request.");
+    for (action, payload) in [
+        ("edit", &scope),
+        ("save", &edited),
+        ("edit", &scope),
+        ("release", &scope),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(as_proxy(edit(&id, action), payload))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "{action}"
+        );
+    }
+    let popped = store
+        .writer
+        .pop_message(codex_claim(ws, project), Some(id.parse().unwrap()))
+        .await
+        .unwrap()
+        .expect("the released message is back in the queue");
+    assert_eq!(popped.body, "Proxy request.");
+    assert_eq!(popped.subject.as_deref(), Some("Proxy subject"));
+}
+
+type Coordinate = (ai_memory_core::WorkspaceId, ai_memory_core::ProjectId);
+
+async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String {
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: from.0,
+            from_project_id: from.1,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: to.0,
+            to_project_id: to.1,
+            to_agent: Some(AgentKind::Codex),
+            to_session: None,
+            to_environment: None,
+            subject: Some("queued".into()),
+            body: "do the thing".into(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            evidence: None,
+            intent: None,
+            expires_at: None,
+            broadcast: false,
+        })
+        .await
+        .unwrap()
+        .to_string()
+}
+
+/// #3060: admitting a trusted-proxy user to browser mailbox writes must not
+/// make it unrestricted. It stays out of private profiles, mail sent from
+/// one, and the reserved workspace profile, while a database user still needs
+/// a grant on a restricted project and an anonymous caller still signs in.
+#[tokio::test]
+async fn operations_edit_keeps_a_trusted_proxy_user_out_of_private_and_reserved_scopes() {
+    use ai_memory_core::profile::{
+        EffectiveProfileShare, WORKSPACE_PROFILE_PROJECT, user_profile_project,
+    };
+
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    let alice = add_operator(&store, "alice").await;
+    let locked = store
+        .writer
+        .get_or_create_project(ws, "locked", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .set_access_mode(locked, ai_memory_store::AccessMode::Restricted)
+        .await
+        .unwrap();
+    let alice_profile = ai_memory_store::create_profile_scope(
+        &store.reader,
+        &store.writer,
+        EffectiveProfileShare::User,
+        ws,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    let alice_profile = (alice_profile.workspace_id, alice_profile.project_id);
+    let ws_profile = store
+        .writer
+        .get_or_create_project(ws, WORKSPACE_PROFILE_PROJECT, None)
+        .await
+        .unwrap();
+    let app = router(store.reader.clone(), wiki);
+    let status = |request: Request<Body>| {
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let as_alice = |id: &str, action: &str, payload: &Value| {
+        edit(id, action)
+            .extension(AuthLevel::User)
+            .extension(AuthorizedViewer(alice))
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+
+    let scope = json!({"workspace": "team", "project": "app"});
+    let open_mail = insert_mail(&store, (ws, project), (ws, project)).await;
+    for action in ["edit", "save", "release"] {
+        assert_eq!(
+            status(
+                edit(&open_mail, action)
+                    .body(Body::from(scope.to_string()))
+                    .unwrap()
+            )
+            .await,
+            StatusCode::UNAUTHORIZED,
+            "{action}: an anonymous caller must sign in"
+        );
+    }
+
+    let locked_mail = insert_mail(&store, (ws, locked), (ws, locked)).await;
+    let locked_scope = json!({"workspace": "team", "project": "locked"});
+    assert_eq!(
+        status(as_alice(&locked_mail, "edit", &locked_scope)).await,
+        StatusCode::FORBIDDEN,
+        "a database user without a grant cannot hold restricted mail"
+    );
+    store
+        .writer
+        .grant_memory(alice, locked, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(as_alice(&locked_mail, "edit", &locked_scope)).await,
+        StatusCode::OK,
+        "a write grant admits the same database user"
+    );
+
+    let profile_scope = json!({"workspace": "default", "project": user_profile_project(alice)});
+    let ws_profile_scope = json!({"workspace": "team", "project": WORKSPACE_PROFILE_PROJECT});
+    let into_profile = insert_mail(&store, alice_profile, alice_profile).await;
+    let from_profile = insert_mail(&store, alice_profile, (ws, project)).await;
+    let into_ws_profile = insert_mail(&store, (ws, ws_profile), (ws, ws_profile)).await;
+    for (case, id, payload) in [
+        ("a private profile mailbox", &into_profile, &profile_scope),
+        ("mail sent from a private profile", &from_profile, &scope),
+        (
+            "the reserved workspace profile",
+            &into_ws_profile,
+            &ws_profile_scope,
+        ),
+    ] {
+        for action in ["edit", "save", "release"] {
+            assert_eq!(
+                status(as_proxy(edit(id, action), payload)).await,
+                StatusCode::FORBIDDEN,
+                "{action}: a proxy user cannot touch {case}"
+            );
+        }
+    }
+    for ((mailbox_ws, mailbox), pending) in [
+        (alice_profile, 1),
+        ((ws, project), 2),
+        ((ws, ws_profile), 1),
+    ] {
+        assert_eq!(
+            store
+                .reader
+                .pending_message_count(mailbox_ws, mailbox)
+                .await
+                .unwrap(),
+            pending,
+            "the refused requests left the mail queued"
+        );
+    }
+
+    assert_eq!(
+        status(as_proxy(edit(&open_mail, "edit"), &scope)).await,
+        StatusCode::OK,
+        "the same proxy user can still hold mail on the open project"
+    );
+    assert_eq!(
+        status(as_alice(&into_profile, "edit", &profile_scope)).await,
+        StatusCode::OK,
+        "the profile's owner can hold mail in it"
+    );
+
+    // The composer shares the gate: a proxy user cannot send from or into a
+    // private profile either, while the open project stays reachable.
+    let profile_project = user_profile_project(alice);
+    let mut from_private = body();
+    from_private["from_workspace"] = json!("default");
+    from_private["from_project"] = json!(profile_project);
+    let mut into_private = body();
+    into_private["to_workspace"] = json!("default");
+    into_private["to_project"] = json!(profile_project);
+    for (case, payload) in [
+        ("from a private profile", &from_private),
+        ("into a private profile", &into_private),
+    ] {
+        assert_eq!(
+            status(as_proxy(send(), payload)).await,
+            StatusCode::FORBIDDEN,
+            "a proxy user cannot compose {case}"
+        );
+    }
+    assert_eq!(
+        status(as_proxy(send(), &body())).await,
+        StatusCode::CREATED,
+        "the same proxy user can compose on the open project"
+    );
+
+    // Root keeps its unrestricted mailbox access on a restricted project it
+    // holds no grant for.
+    let root_locked = insert_mail(&store, (ws, locked), (ws, locked)).await;
+    assert_eq!(
+        status(
+            edit(&root_locked, "edit")
+                .extension(AuthLevel::Root)
+                .body(Body::from(locked_scope.to_string()))
+                .unwrap()
+        )
+        .await,
+        StatusCode::OK,
+        "root holds restricted mail without a grant"
+    );
 }

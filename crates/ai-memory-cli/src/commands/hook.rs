@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, ManagedRunId, SessionId};
+use ai_memory_core::{AgentKind, ManagedRunId, SessionId, lower_hex};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::{
     CaptureDecision, CaptureDisposition, CaptureMode, CapturePolicy, CaptureSource, FILE_FIELD_KEY,
@@ -44,7 +44,7 @@ use super::hook_capture::{
 };
 use super::hook_drain_process;
 use super::hook_spool;
-use super::path_util::{home_dir, strip_windows_verbatim_prefix};
+use super::path_util::{create_private_dir, home_dir, strip_windows_verbatim_prefix};
 
 // All drain/handoff timings default to the current short values and can be
 // overridden by whole-minute env vars for very high-latency or large-backlog
@@ -55,6 +55,9 @@ const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_START_BUDGET: Duration = Duration::from_secs(3);
 const DEFAULT_BACKGROUND_DRAIN_BUDGET: Duration = Duration::from_secs(5 * 60);
+/// The one direct delivery attempt for an event the spool could not take
+/// (#2952): within the per-event hook budget (invariant #5).
+const UNSPOOLED_DELIVERY_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_OVERRIDE_MINUTES: u64 = 60;
 
 const DRAIN_TIMEOUT_ENV: &str = "AI_MEMORY_HOOK_DRAIN_TIMEOUT_MINUTES";
@@ -196,6 +199,12 @@ fn compute_session_usage(
         AgentKind::AntigravityCli => {
             let session_id = session_id?;
             super::session_usage::read_antigravity_usage(data_dir, session_id)
+        }
+        AgentKind::Junie => {
+            let session_id = session_id?;
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, session_id)?;
+            super::session_usage::extract_junie_usage(&events)
         }
         _ => None,
     }
@@ -346,6 +355,11 @@ fn compute_backfill_usage(
         AgentKind::AntigravityCli => {
             super::session_usage::read_antigravity_usage(data_dir, old_session_id)
         }
+        AgentKind::Junie => {
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, old_session_id)?;
+            super::session_usage::extract_junie_usage(&events)
+        }
         _ => None,
     }
 }
@@ -397,10 +411,13 @@ fn dispatch_backfill_close(
         .filter(|cwd| !cwd.is_empty())
         .map_or_else(String::new, |cwd| format!("&cwd={}", url_encode(cwd)));
     let base = server_url.trim_end_matches('/');
-    let event_url = format!(
-        "{base}/hook?event=session-end&agent={agent}&session_id={session_id}{cwd_qs}",
-        agent = candidate.agent_kind.as_str(),
-        session_id = url_encode(&candidate.session_id),
+    let event_url = hook_url(
+        base,
+        &format!(
+            "/hook?event=session-end&agent={agent}&session_id={session_id}{cwd_qs}",
+            agent = candidate.agent_kind.as_str(),
+            session_id = url_encode(&candidate.session_id),
+        ),
     );
     let spool = hook_spool::spool_dir(dd);
     let entry = hook_spool::entry_for(event_url, payload, auth_token, oidc_present);
@@ -463,6 +480,9 @@ fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
 
 fn store_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
     let path = session_id_state_path(data_dir, agent);
+    if let Some(parent) = path.parent() {
+        let _ = create_private_dir(parent);
+    }
     let _ = ai_memory_wiki::write_atomic(&path, format!("{session_id}\n").as_bytes());
 }
 
@@ -525,10 +545,9 @@ fn briefed_marker_path(
 fn briefed_session_key(agent: &str, session_id: Option<&str>, cwd: Option<&str>) -> String {
     session_id.map_or_else(
         || {
-            format!(
-                "{:x}",
-                Sha256::digest(format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes())
-            )
+            lower_hex(Sha256::digest(
+                format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes(),
+            ))
         },
         sanitize_briefed_key,
     )
@@ -584,7 +603,7 @@ fn record_project_brief_state(path: &Path, routing_qs: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if routing_qs.len() > PROJECT_BRIEF_STATE_MAX_BYTES || fs::create_dir_all(parent).is_err() {
+    if routing_qs.len() > PROJECT_BRIEF_STATE_MAX_BYTES || create_private_dir(parent).is_err() {
         return;
     }
     let _ = fs::write(path, routing_qs);
@@ -622,7 +641,7 @@ fn mark_inbox_notice_shown(path: &Path, notice: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() {
+    if create_private_dir(parent).is_err() {
         return;
     }
     let bounded = &notice.as_bytes()[..notice.len().min(INBOX_NOTICE_STATE_MAX_BYTES)];
@@ -651,7 +670,7 @@ fn mark_attach_superseded_shown(path: &Path) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() || fs::write(path, b"1").is_err() {
+    if create_private_dir(parent).is_err() || fs::write(path, b"1").is_err() {
         return;
     }
     prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
@@ -704,6 +723,9 @@ fn attach_event_batches(
     batches
 }
 
+const MAX_ATTACH_PAGES_PER_STOP: usize = 1;
+const MAX_ATTACH_PAGES_PER_SESSION_END: usize = 4;
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_attached_claude_transcript(
     data_dir: &Path,
@@ -752,30 +774,6 @@ async fn sync_attached_claude_transcript(
         .or_else(home_dir)
         .unwrap_or_else(|| cwd_path.to_path_buf());
     let session_dir = claude_attach_session_dir(runtime_env, json, session_id);
-    let exported = match poll.source_cursor.as_deref() {
-        Some(cursor) => {
-            ai_memory_workstream::export_transcript_delta(
-                ai_memory_workstream::ManagedHarness::Claude,
-                &home_path,
-                cwd_path,
-                session_dir.as_deref(),
-                session_id,
-                cursor,
-            )
-            .await
-        }
-        None => {
-            ai_memory_workstream::export_transcript(
-                ai_memory_workstream::ManagedHarness::Claude,
-                &home_path,
-                cwd_path,
-                session_dir.as_deref(),
-                session_id,
-                None,
-            )
-            .await
-        }
-    };
     let finish_url = format!("{base}/workstream/runs/{run_id}/finish");
     let checkpoint = if complete {
         ai_memory_workstream::inspect_repository(cwd_path)
@@ -784,34 +782,171 @@ async fn sync_attached_claude_transcript(
     } else {
         ai_memory_core::WorkstreamCheckpoint::default()
     };
-    match exported {
-        Ok(transcript) => {
-            if transcript.events.iter().any(|e| {
-                ai_memory_core::NativeSessionIdentity::parse(&e.native_session_id, &sanitizer)
-                    .is_err()
-            }) {
-                return;
+    let mut window = super::transcript_capture::PageWindow::new(if complete {
+        MAX_ATTACH_PAGES_PER_SESSION_END
+    } else {
+        MAX_ATTACH_PAGES_PER_STOP
+    });
+    let capture = super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
+    let mut capture_state = capture.session_state();
+    let mut last_advanced_cursor = poll.source_cursor;
+    let mut losses = Vec::new();
+    let mut pages = 0_usize;
+
+    while window.allows(pages) {
+        pages += 1;
+        let exported = match last_advanced_cursor.as_deref() {
+            Some(cursor) => {
+                ai_memory_workstream::export_transcript_delta_page(
+                    ai_memory_workstream::ManagedHarness::Claude,
+                    &home_path,
+                    cwd_path,
+                    session_dir.as_deref(),
+                    session_id,
+                    cursor,
+                )
+                .await
             }
-            let capture =
-                super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
-            let events = capture.filter_ledger_events(transcript.events);
-            if !complete && events.is_empty() && transcript.source_cursor == poll.source_cursor {
-                return;
+            None => {
+                ai_memory_workstream::export_transcript_page(
+                    ai_memory_workstream::ManagedHarness::Claude,
+                    &home_path,
+                    cwd_path,
+                    session_dir.as_deref(),
+                    session_id,
+                    None,
+                )
+                .await
             }
-            let batches = attach_event_batches(events);
-            if batches.is_empty() {
+        };
+        match exported {
+            Ok(page) => {
+                if page.transcript.events.iter().any(|e| {
+                    ai_memory_core::NativeSessionIdentity::parse(&e.native_session_id, &sanitizer)
+                        .is_err()
+                }) {
+                    return;
+                }
+                for loss in page.transcript.losses {
+                    if !losses.contains(&loss) {
+                        losses.push(loss);
+                    }
+                }
+                let is_final_page = window.is_last(pages, page.has_more, &page.transcript.events);
+                if complete && is_final_page && page.has_more {
+                    let note = "native transcript import reached the per-hook window limit; cursor advanced and remaining events remain in the native transcript".to_string();
+                    if !losses.contains(&note) {
+                        losses.push(note);
+                    }
+                    let split = super::transcript_capture::SPLIT_TOOL_TURN_LOSS.to_string();
+                    if window.split_tool_turn() && !losses.contains(&split) {
+                        losses.push(split);
+                    }
+                }
+                let events = capture
+                    .filter_ledger_events_stateful(&mut capture_state, page.transcript.events);
+                let page_cursor = page
+                    .transcript
+                    .source_cursor
+                    .or_else(|| last_advanced_cursor.clone());
+                if !complete && events.is_empty() && page_cursor == last_advanced_cursor {
+                    return;
+                }
+                let batches = attach_event_batches(events);
+                let final_batch_complete = complete && is_final_page;
+                if batches.is_empty() {
+                    let request = ai_memory_core::FinishManagedRunRequest {
+                        native_session_id: Some(native_identity.as_str().to_owned()),
+                        source_cursor: page_cursor.clone(),
+                        events: Vec::new(),
+                        complete: final_batch_complete,
+                        checkpoint: if final_batch_complete {
+                            checkpoint.clone()
+                        } else {
+                            ai_memory_core::WorkstreamCheckpoint::default()
+                        },
+                        losses: if final_batch_complete {
+                            losses.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        exit_code: final_batch_complete.then_some(0),
+                    };
+                    if !post_workstream_finish(
+                        &client,
+                        &finish_url,
+                        bearer.as_deref(),
+                        handoff_timeout(),
+                        &request,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                } else {
+                    let mut iter = batches.into_iter().peekable();
+                    while let Some(batch) = iter.next() {
+                        let is_last = iter.peek().is_none();
+                        let batch_complete = final_batch_complete && is_last;
+                        let request = ai_memory_core::FinishManagedRunRequest {
+                            native_session_id: Some(native_identity.as_str().to_owned()),
+                            source_cursor: is_last.then(|| page_cursor.clone()).flatten(),
+                            events: batch,
+                            complete: batch_complete,
+                            checkpoint: if batch_complete {
+                                checkpoint.clone()
+                            } else {
+                                ai_memory_core::WorkstreamCheckpoint::default()
+                            },
+                            losses: if batch_complete {
+                                losses.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            exit_code: batch_complete.then_some(0),
+                        };
+                        if !post_workstream_finish(
+                            &client,
+                            &finish_url,
+                            bearer.as_deref(),
+                            handoff_timeout(),
+                            &request,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                }
+                last_advanced_cursor = page_cursor;
+                if is_final_page {
+                    return;
+                }
+            }
+            Err(error) if complete => {
+                if last_advanced_cursor.is_some()
+                    || ai_memory_workstream::native_session_exists(
+                        ai_memory_workstream::ManagedHarness::Claude,
+                        &home_path,
+                        cwd_path,
+                        session_dir.as_deref(),
+                        session_id,
+                    )
+                    .unwrap_or(true)
+                {
+                    let loss = format!("native transcript import failed: {error}");
+                    if !losses.contains(&loss) {
+                        losses.push(loss);
+                    }
+                }
                 let request = ai_memory_core::FinishManagedRunRequest {
                     native_session_id: Some(native_identity.into_string()),
-                    source_cursor: transcript.source_cursor.or(poll.source_cursor),
+                    source_cursor: last_advanced_cursor,
                     events: Vec::new(),
-                    complete,
+                    complete: true,
                     checkpoint,
-                    losses: if complete {
-                        transcript.losses
-                    } else {
-                        Vec::new()
-                    },
-                    exit_code: complete.then_some(0),
+                    losses,
+                    exit_code: Some(0),
                 };
                 let _ = post_workstream_finish(
                     &client,
@@ -823,67 +958,8 @@ async fn sync_attached_claude_transcript(
                 .await;
                 return;
             }
-            let mut iter = batches.into_iter().peekable();
-            while let Some(batch) = iter.next() {
-                let is_last = iter.peek().is_none();
-                let batch_complete = complete && is_last;
-                let request = ai_memory_core::FinishManagedRunRequest {
-                    native_session_id: Some(native_identity.as_str().to_owned()),
-                    source_cursor: is_last
-                        .then(|| {
-                            transcript
-                                .source_cursor
-                                .clone()
-                                .or_else(|| poll.source_cursor.clone())
-                        })
-                        .flatten(),
-                    events: batch,
-                    complete: batch_complete,
-                    checkpoint: if batch_complete {
-                        checkpoint.clone()
-                    } else {
-                        ai_memory_core::WorkstreamCheckpoint::default()
-                    },
-                    losses: if batch_complete {
-                        transcript.losses.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    exit_code: batch_complete.then_some(0),
-                };
-                if !post_workstream_finish(
-                    &client,
-                    &finish_url,
-                    bearer.as_deref(),
-                    handoff_timeout(),
-                    &request,
-                )
-                .await
-                {
-                    break;
-                }
-            }
+            Err(_) => return,
         }
-        Err(_) if complete => {
-            let request = ai_memory_core::FinishManagedRunRequest {
-                native_session_id: Some(native_identity.into_string()),
-                source_cursor: poll.source_cursor,
-                events: Vec::new(),
-                complete: true,
-                checkpoint,
-                losses: Vec::new(),
-                exit_code: Some(0),
-            };
-            let _ = post_workstream_finish(
-                &client,
-                &finish_url,
-                bearer.as_deref(),
-                handoff_timeout(),
-                &request,
-            )
-            .await;
-        }
-        Err(_) => {}
     }
 }
 
@@ -919,7 +995,7 @@ fn mark_briefed(path: &Path) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() || fs::write(path, b"").is_err() {
+    if create_private_dir(parent).is_err() || fs::write(path, b"").is_err() {
         return;
     }
     prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
@@ -956,7 +1032,10 @@ fn payload_has_session_id(raw: &serde_json::Value) -> bool {
 /// shares one stable id. Agents whose payloads always carry an id never touch
 /// this path.
 fn agent_needs_session_id_state(agent_kind: AgentKind) -> bool {
-    matches!(agent_kind, AgentKind::Devin | AgentKind::Zcode)
+    matches!(
+        agent_kind,
+        AgentKind::Devin | AgentKind::Zcode | AgentKind::Junie
+    )
 }
 
 fn session_id_query_suffix(
@@ -967,7 +1046,19 @@ fn session_id_query_suffix(
     session_id_pin: Option<&str>,
 ) -> String {
     let agent_kind = AgentKind::from_wire(agent);
-    if !agent_needs_session_id_state(agent_kind) || payload_has_session_id(raw) {
+    if !agent_needs_session_id_state(agent_kind) {
+        return String::new();
+    }
+    if payload_has_session_id(raw) {
+        // Junie sends `session_id` on `SessionStart` and `UserPromptSubmit`,
+        // while subsequent tool/stop/end events may omit it. Persist the
+        // native id whenever a payload carries one so later events without one
+        // stay correlated to the same session.
+        if agent_kind == AgentKind::Junie
+            && let (_, Some(native_id)) = canonical_context_for_agent(agent_kind, raw)
+        {
+            store_session_id(data_dir, agent_kind, &native_id);
+        }
         return String::new();
     }
     if let Some(session_id) = session_id_pin {
@@ -1032,6 +1123,14 @@ fn resolve_hook_cwd_with(
         extract_cwd(raw)
             .or_else(|| env_lookup(QODER_PROJECT_DIR_ENV))
             .filter(|s| !s.trim().is_empty())
+    } else if agent_kind == AgentKind::MinimaxCode {
+        // MiniMax Code exports `MINIMAX_PROJECT_DIR` into plugin hook
+        // subprocesses (`@minimax-ai/code` 0.8.3); its process cwd is never
+        // used as a fallback.
+        let mut env_lookup = env_lookup;
+        extract_cwd(raw)
+            .or_else(|| env_lookup(MINIMAX_PROJECT_DIR_ENV))
+            .filter(|s| !s.trim().is_empty())
     } else {
         extract_cwd(raw).filter(|s| !s.trim().is_empty())
     }
@@ -1045,6 +1144,9 @@ const QWEN_PROJECT_DIR_ENV: &str = "QWEN_PROJECT_DIR";
 
 /// The project directory Qoder exports to hook subprocesses.
 const QODER_PROJECT_DIR_ENV: &str = "QODER_PROJECT_DIR";
+
+/// The project directory MiniMax Code exports to plugin hook subprocesses.
+const MINIMAX_PROJECT_DIR_ENV: &str = "MINIMAX_PROJECT_DIR";
 
 fn cwd_query_suffix(
     agent: &str,
@@ -1180,10 +1282,6 @@ fn session_origin_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<S
         })
 }
 
-fn session_origin_query_suffix() -> String {
-    session_origin_query_suffix_with(env_lookup)
-}
-
 /// `&lineage=<key>` when the launcher set a valid `AI_MEMORY_LINEAGE` (#2702).
 /// An invalid value is never sent: the hook writes one bounded line to
 /// `diagnostics` (the value itself is not echoed) and carries on, so a typo
@@ -1316,7 +1414,7 @@ fn antigravity_conversation_start_marker(
 /// case is a repeated start, never a lost one).
 fn claim_conversation_start(marker: &Path) -> bool {
     if let Some(parent) = marker.parent() {
-        let _ = fs::create_dir_all(parent);
+        let _ = create_private_dir(parent);
     }
     match fs::OpenOptions::new()
         .write(true)
@@ -1342,7 +1440,12 @@ const MAX_ANTIGRAVITY_TRANSCRIPT_CURSORS: usize = 256;
 const MAX_ANTIGRAVITY_TRANSCRIPT_CURSOR_BYTES: u64 = 16 * 1024;
 /// Filesystem work for transcript recovery must not hold up the harness. A
 /// timeout leaves the cursor untouched, so the next hook retries the read.
+#[cfg(not(test))]
 const ANTIGRAVITY_TRANSCRIPT_READ_BUDGET: Duration = Duration::from_millis(100);
+// A late transcript worker defers prompts to the next hook. Give ordering
+// tests room for CI scheduling. The deadline test passes its own short budget.
+#[cfg(test)]
+const ANTIGRAVITY_TRANSCRIPT_READ_BUDGET: Duration = Duration::from_secs(5);
 
 /// `<data_dir>/hook-state/antigravity-transcripts/<conversationId>.json`.
 fn antigravity_transcript_cursor_path(data_dir: &Path, conversation: &str) -> PathBuf {
@@ -1417,7 +1520,7 @@ fn antigravity_prompt_ingest_key(
         || format!("offset:{}", prompt.line_offset),
         |step| format!("step:{step}"),
     );
-    let text = format!("{:x}", Sha256::digest(prompt.text.as_bytes()));
+    let text = lower_hex(Sha256::digest(prompt.text.as_bytes()));
     let created_at = prompt.created_at.as_deref().unwrap_or("");
     let mut hasher = Sha256::new();
     for part in [
@@ -1430,7 +1533,7 @@ fn antigravity_prompt_ingest_key(
         hasher.update(part.len().to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = lower_hex(hasher.finalize());
     format!("agy_{}", &digest[..60])
 }
 
@@ -1483,7 +1586,7 @@ fn native_tool_ingest_key(
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(lower_hex(hasher.finalize()))
 }
 
 /// Recovered Antigravity prompts (and optional turn-final reply) ready to
@@ -1493,6 +1596,8 @@ struct AntigravityPromptEvents {
     events: Vec<(String, String)>,
     /// Turn-final `PLANNER_RESPONSE` reply when `include_reply` was true.
     reply: Option<ai_memory_hooks::TranscriptReply>,
+    /// Session totals from a complete transcript when the status line was absent.
+    usage: Option<serde_json::Value>,
     /// Previous `last_reply_step` before this read, so `last_reply_step` is
     /// persisted only once the `Stop` entry itself is spooled.
     prior_last_reply_step: Option<u64>,
@@ -1590,6 +1695,7 @@ fn antigravity_transcript_prompt_events(
     raw: &serde_json::Value,
     extra_roots: Vec<PathBuf>,
     include_reply: bool,
+    include_usage: bool,
 ) -> Option<AntigravityPromptEvents> {
     let conversation = ai_memory_hooks::antigravity_conversation_id(raw)?.to_owned();
     let declared = raw.get("transcriptPath")?.as_str()?.to_owned();
@@ -1599,7 +1705,8 @@ fn antigravity_transcript_prompt_events(
     });
     let home = home?.to_owned();
     let cursor_path = antigravity_transcript_cursor_path(data_dir, &conversation);
-    let (cursor_path, prior_last_reply_step, prior_reply_offset, read) =
+    let started = std::time::Instant::now();
+    let (cursor_path, prior_last_reply_step, prior_reply_offset, read, transcript) =
         run_before_deadline(ANTIGRAVITY_TRANSCRIPT_READ_BUDGET, move || {
             let transcript = ai_memory_hooks::antigravity_transcript_path_with_roots(
                 &request,
@@ -1610,8 +1717,28 @@ fn antigravity_transcript_prompt_events(
             let prior_last_reply_step = cursor.last_reply_step;
             let prior_reply_offset = cursor.reply_offset;
             let read = ai_memory_hooks::read_transcript_turn(&transcript, &cursor, include_reply)?;
-            Some((cursor_path, prior_last_reply_step, prior_reply_offset, read))
+            Some((
+                cursor_path,
+                prior_last_reply_step,
+                prior_reply_offset,
+                read,
+                transcript,
+            ))
         })??;
+    // Preserve prompt and reply delivery even if the optional usage scan
+    // exhausts the remainder of this hook's existing transcript deadline.
+    let remaining_scan_bytes = read.remaining_scan_bytes;
+    let usage = (include_usage && remaining_scan_bytes > 0)
+        .then(|| {
+            let remaining = ANTIGRAVITY_TRANSCRIPT_READ_BUDGET.checked_sub(started.elapsed())?;
+            run_before_deadline(remaining, move || {
+                ai_memory_hooks::antigravity::read_transcript_usage(
+                    &transcript,
+                    remaining_scan_bytes,
+                )
+            })?
+        })
+        .flatten();
     let mut events = Vec::with_capacity(read.prompts.len());
     for prompt in &read.prompts {
         let mut body = serde_json::Map::new();
@@ -1634,6 +1761,7 @@ fn antigravity_transcript_prompt_events(
     Some(AntigravityPromptEvents {
         events,
         reply: read.reply,
+        usage,
         prior_last_reply_step,
         prior_reply_offset,
         cursor_path,
@@ -1687,10 +1815,13 @@ fn write_success_response<W: std::io::Write>(
     agent: AgentKind,
     event: HookEvent,
 ) -> std::io::Result<()> {
-    if agent == AgentKind::KiroCli {
+    if matches!(agent, AgentKind::KiroCli | AgentKind::Junie) {
         // Kiro adds successful SessionStart/UserPromptSubmit stdout to model
-        // context, and v2/v3 Stop parse stdout for a block decision. Capture-only
-        // hooks therefore stay silent unless SessionStart has real context.
+        // context, and v2/v3 Stop parse stdout for a block decision. Junie
+        // treats empty stdout as valid on every hook event and injects
+        // non-empty UserPromptSubmit/PreToolUse/PostToolUse/Stop stdout as
+        // context. Capture-only hooks therefore stay silent unless real
+        // context is emitted.
         Ok(())
     } else if matches!(
         agent,
@@ -1700,11 +1831,13 @@ fn write_success_response<W: std::io::Write>(
             | AgentKind::IbmBob
             | AgentKind::QwenCode
             | AgentKind::Qoder
+            | AgentKind::MinimaxCode
     ) && matches!(event, HookEvent::SessionStart | HookEvent::UserPrompt)
     {
         // Muse and IBM Bob add SessionStart and UserPromptSubmit stdout to the
         // turn as context, CodeBuddy and WorkBuddy append exit-0 stdout of both
-        // to the session, and Qwen Code injects both as tagged model context, so a
+        // to the session, and Qwen Code injects both as tagged model context,
+        // and MiniMax Code reads both as additional context, so a
         // capture-only reply stays empty rather than put `{}` in front of the
         // model on every prompt.
         Ok(())
@@ -1813,7 +1946,7 @@ fn unix_now_secs() -> u64 {
 /// failed write only means the request is not delivered.
 fn mark_recap_pending(path: &Path) {
     if let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_ok()
+        && create_private_dir(parent).is_ok()
     {
         let _ = fs::write(path, unix_now_secs().to_string());
     }
@@ -2055,8 +2188,7 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
 pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()> {
     if AgentKind::from_wire(&args.agent) == AgentKind::AntigravityCli && args.event == "statusline"
     {
-        let mut stdin_bytes = Vec::new();
-        std::io::stdin().read_to_end(&mut stdin_bytes).ok();
+        let stdin_bytes = read_capped_stdin(std::io::stdin());
         let runtime_env = RuntimeEnv::from_process();
         let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
         let code = run_antigravity_statusline(
@@ -2071,8 +2203,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         }
         return Ok(());
     }
-    let mut payload = String::new();
-    std::io::stdin().read_to_string(&mut payload).ok();
+    let payload = read_capped_stdin_string(std::io::stdin());
     let mut stdout = std::io::stdout();
     run_with_payload(
         data_dir,
@@ -2082,6 +2213,28 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         spawn_background_drainer,
     )
     .await
+}
+
+/// Cap on hook stdin. It matches the spool entry cap, because a payload past
+/// that size can be written to the spool but never read back, so the front
+/// door refuses to allocate for it instead of reading it whole and failing
+/// later.
+const MAX_HOOK_STDIN_BYTES: u64 = super::hook_spool::MAX_SPOOL_ENTRY_BYTES;
+
+/// Read hook stdin as bytes, bounded by [`MAX_HOOK_STDIN_BYTES`].
+fn read_capped_stdin<R: std::io::Read>(reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = reader.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf);
+    buf
+}
+
+/// Read hook stdin as a string, bounded by [`MAX_HOOK_STDIN_BYTES`].
+fn read_capped_stdin_string<R: std::io::Read>(reader: R) -> String {
+    let mut payload = String::new();
+    let _ = reader
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_string(&mut payload);
+    payload
 }
 
 /// Observe an Antigravity CLI `statusLine` payload on stdin, update the
@@ -2328,13 +2481,14 @@ where
     // Antigravity's PreInvocation fires before every model call; only
     // invocation zero, the start of a user turn, is a boundary.
     let antigravity = antigravity_boundary(agent_kind, &args.event, &json);
+    let runtime_lookup = |key: &str| runtime_env.var_os(key).and_then(|v| v.into_string().ok());
     let event_admits_capture = should_process_hook_event(agent_kind, &args.event, &json)
         && !is_redundant_cursor_copy(
             agent_kind,
             &json,
             super::install_hooks::cursor_native_hooks_installed,
         )
-        && !is_dropped_plugin_copy(&args, &json, env_lookup)
+        && !is_dropped_plugin_copy(&args, &json, runtime_lookup)
         && !hermes_delegated_child;
     if !event_admits_capture && !args.check_capture {
         write_success_response(stdout, agent_kind, hook_event)?;
@@ -2418,6 +2572,7 @@ where
         payload = serde_json::to_string(&json)?;
     }
     let (payload_cwd, canonical_session_id) = hook_context(&args.agent, &json);
+    let reported_cwd = reported_command_cwd(agent_kind, &json);
     // Hermes reports its own process cwd on every event, which for a gateway
     // is wherever the gateway started. The session's working directory is
     // `terminal.cwd`, which Hermes exports to hooks as `TERMINAL_CWD`, so that
@@ -2482,20 +2637,34 @@ where
     }
     let policy_cwd = tool_routing_cwd.or(payload_cwd);
     let inspection_cwd = policy_cwd.as_deref().map(lexical_capture_cwd);
+    // Relative arguments name files where the command ran, which can differ
+    // from the directory the event routes by; see `reported_command_cwd`.
+    let command_inspection_cwd = reported_cwd
+        .as_deref()
+        .map(lexical_capture_cwd)
+        .filter(|cwd| inspection_cwd.as_deref() != Some(cwd.as_str()));
     let policy = policy_cwd.as_deref().map(capture_policy);
     let decision = policy.as_ref().filter(|_| tool_event).map(|policy| {
         let agent = AgentKind::from_wire(&args.agent);
-        let inspection_cwd = inspection_cwd.as_deref().unwrap_or("");
-        let decision = policy.inspect(agent, &json, inspection_cwd);
-        // Another checkout's `ignore_paths` protect its files from a call
-        // made here too (`cat ../other/secret.env`).
-        if decision.protocol().disposition() == CaptureDisposition::Drop {
-            return decision;
-        }
         let own_marker = policy_cwd.as_deref().and_then(crate::marker::find_marker);
-        match foreign_capture_decision(agent, &json, inspection_cwd, own_marker.as_deref()) {
-            Some(foreign) => decision.stricter(foreign),
-            None => decision,
+        let inspect_from = |inspection_cwd: &str| {
+            let decision = policy.inspect(agent, &json, inspection_cwd);
+            // Another checkout's `ignore_paths` protect its files from a call
+            // made here too (`cat ../other/secret.env`).
+            if decision.protocol().disposition() == CaptureDisposition::Drop {
+                return decision;
+            }
+            match foreign_capture_decision(agent, &json, inspection_cwd, own_marker.as_deref()) {
+                Some(foreign) => decision.stricter(foreign),
+                None => decision,
+            }
+        };
+        let decision = inspect_from(inspection_cwd.as_deref().unwrap_or(""));
+        match command_inspection_cwd.as_deref() {
+            Some(command_cwd) if decision.protocol().disposition() != CaptureDisposition::Drop => {
+                decision.stricter(inspect_from(command_cwd))
+            }
+            _ => decision,
         }
     });
     let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
@@ -2766,21 +2935,15 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let invocation_env = |key: &str| {
-        runtime_env
-            .var_os(key)
-            .and_then(|value| value.into_string().ok())
-            .or_else(|| env_lookup(key))
-    };
     // The lineage rides with the managed-run id: every request this
     // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
     let managed_qs = format!(
         "{}{}",
-        managed_run_query_suffix_with(invocation_env),
-        lineage_query_suffix_with(invocation_env, &mut std::io::stderr()),
+        managed_run_query_suffix_with(runtime_lookup),
+        lineage_query_suffix_with(runtime_lookup, &mut std::io::stderr()),
     );
-    let session_origin_qs = session_origin_query_suffix();
-    let auto_handoff_qs = auto_handoff_query_suffix_with(env_lookup);
+    let session_origin_qs = session_origin_query_suffix_with(runtime_lookup);
+    let auto_handoff_qs = auto_handoff_query_suffix_with(runtime_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
 
     // Spool THIS event — an instant local write, never the network. The auth
@@ -2846,9 +3009,22 @@ where
                 &json,
                 extra_roots,
                 want_antigravity_reply,
+                hook_event == HookEvent::Stop
+                    && !antigravity_turn_only
+                    && !metadata_only
+                    && json.get("_ai_memory_usage").is_none()
+                    && ai_memory_hooks::antigravity_conversation_id(&json)
+                        == canonical_session_id.as_deref(),
             )
         })
         .flatten();
+        if let Some(usage) = antigravity_prompts
+            .as_mut()
+            .and_then(|prompts| prompts.usage.take())
+        {
+            json["_ai_memory_usage"] = usage;
+            payload_dirty = true;
+        }
         let mut pending_stop_cursor: Option<PendingStopCursor> = None;
         if want_antigravity_reply
             && let Some(prompts) = antigravity_prompts.as_mut()
@@ -2931,14 +3107,22 @@ where
             }
             let ingest_key =
                 native_tool_key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-            let event_url = format!(
-                "{base}/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
-                args.event, args.agent, hook_qs, capture_qs
+            let event_url = hook_url(
+                base,
+                &format!(
+                    "/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
+                    args.event, args.agent, hook_qs, capture_qs
+                ),
             );
             let entry =
                 hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
                     .routed_to(profile_name);
-            if hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_err() {
+            // A spool the hook may not write (a sandboxed harness, #2952)
+            // still gets the event delivered once, directly.
+            let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
+                .is_ok()
+                || hook_spool::deliver_unspooled(&entry, &dd, UNSPOOLED_DELIVERY_TIMEOUT).await;
+            if !queued {
                 eprintln!(
                     "{}",
                     crate::localization::process_diagnostic(
@@ -3313,7 +3497,11 @@ where
         }
         mark_briefed(&profile_path);
         if let Some(handoff) = handoff {
-            writeln!(stdout, "{handoff}")?;
+            if agent_kind == AgentKind::Junie {
+                writeln!(stdout, "{}", user_prompt_context_envelope(&handoff))?;
+            } else {
+                writeln!(stdout, "{handoff}")?;
+            }
         }
         // Never print the usual `{}` here: kimi injects any non-empty stdout
         // into the turn verbatim, so an envelope would become user-visible
@@ -3784,6 +3972,28 @@ pub(crate) fn tool_location_routing_cwd(
         .disposition()
         == CaptureDisposition::Keep;
     source_keeps.then(|| dir.to_string_lossy().into_owned())
+}
+
+/// The directory a tool call's relative arguments name files in, when the
+/// harness reports it as the payload's top-level `cwd` but the event may route
+/// by another directory: Cursor (#2546) and Antigravity (#2888) route by their
+/// first workspace root while `cwd` is where the command runs, and a Codex
+/// tool call made outside any checkout routes by the session's directory
+/// while `cwd` is the command's `workdir`. Capture policy judges a call from
+/// both directories and keeps the stricter decision, so `cat token.env` run in
+/// an ignored subdirectory drops whichever directory the event routes by.
+///
+/// `None` for a missing or relative `cwd`, and for Hermes, whose `cwd` is its
+/// own process directory rather than where its tools run.
+fn reported_command_cwd(agent: AgentKind, raw: &serde_json::Value) -> Option<String> {
+    if agent == AgentKind::Hermes {
+        return None;
+    }
+    raw.get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| Path::new(cwd).is_absolute())
+        .map(str::to_owned)
 }
 
 /// How many markers other than the event's own one tool call may make
@@ -4341,6 +4551,50 @@ fn resolve_data_dir_with(data_dir: Option<&Path>, runtime_env: &RuntimeEnv) -> P
 mod tests {
     use super::*;
 
+    /// The native hook's state writers create the directories they own
+    /// owner-only whatever the process umask, like the spool and the shell
+    /// bundle's `ai_memory_private_mkdir`; an existing directory keeps the
+    /// operator's mode.
+    #[cfg(unix)]
+    #[test]
+    fn native_hook_state_dirs_are_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = tempfile::tempdir().unwrap();
+
+        let data = tmp.path().join("fresh-data");
+        mark_briefed(&data.join("briefed").join("k1"));
+        store_session_id(&data, AgentKind::Zcode, "s-1");
+        record_project_brief_state(&data.join("project-brief").join("k1"), "q=1");
+        mark_inbox_notice_shown(&data.join("inbox-notice").join("k1"), "notice");
+        mark_attach_superseded_shown(&data.join("attach-superseded").join("k1"));
+        mark_recap_pending(&data.join("recap").join("k1"));
+        claim_conversation_start(&data.join("starts").join("k1"));
+        for dir in [
+            data.clone(),
+            data.join("briefed"),
+            data.join("hook-state"),
+            data.join("project-brief"),
+            data.join("inbox-notice"),
+            data.join("attach-superseded"),
+            data.join("recap"),
+            data.join("starts"),
+        ] {
+            assert_eq!(mode(&dir), 0o700, "{} is not owner-only", dir.display());
+        }
+
+        let existing = tmp.path().join("existing-data");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        mark_briefed(&existing.join("briefed").join("k1"));
+        assert_eq!(
+            mode(&existing),
+            0o755,
+            "an existing data dir keeps its mode"
+        );
+        assert_eq!(mode(&existing.join("briefed")), 0o700);
+    }
+
     #[test]
     fn lineage_env_forwards_only_a_valid_key() {
         let lookup = |value: Option<&'static str>| {
@@ -4387,6 +4641,34 @@ mod tests {
             assert!(text.contains(LINEAGE_ENV));
             assert!(!text.contains(bad), "the value is not echoed: {text}");
         }
+    }
+
+    #[test]
+    fn read_capped_stdin_stops_at_the_cap() {
+        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
+        let read = read_capped_stdin(std::io::Cursor::new(oversized));
+        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
+    }
+
+    #[test]
+    fn read_capped_stdin_keeps_a_normal_payload_intact() {
+        let payload = br#"{"agent":"claude-code","event":"user-prompt-submit"}"#.to_vec();
+        let read = read_capped_stdin(std::io::Cursor::new(payload.clone()));
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn read_capped_stdin_string_keeps_a_normal_payload_intact() {
+        let payload = r#"{"agent":"claude-code","event":"session-end"}"#;
+        let read = read_capped_stdin_string(std::io::Cursor::new(payload.as_bytes()));
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn read_capped_stdin_string_stops_at_the_cap() {
+        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
+        let read = read_capped_stdin_string(std::io::Cursor::new(oversized));
+        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
     }
 
     #[test]
@@ -4855,6 +5137,21 @@ mod tests {
             (AgentKind::Qoder, HookEvent::SessionStart, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::UserPrompt, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::PostToolUse, b"{}\n".as_slice()),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::SessionStart,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::UserPrompt,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
         ] {
             let mut output = Vec::new();
             write_success_response(&mut output, agent, event).unwrap();
@@ -5204,6 +5501,12 @@ mod tests {
             ("workbuddy", "session-start", serde_json::json!({})),
             ("ibm-bob", "session-start", serde_json::json!({})),
             ("qwen-code", "session-start", serde_json::json!({})),
+            ("mcode", "session-start", serde_json::json!({})),
+            (
+                "junie",
+                "user-prompt-submit",
+                serde_json::json!({"prompt": "continue"}),
+            ),
             ("claude-code", "session-start", serde_json::json!({})),
             ("codex", "session-start", serde_json::json!({})),
             (
@@ -5739,6 +6042,66 @@ mod tests {
     }
 
     #[test]
+    fn mcode_missing_cwd_uses_minimax_project_dir_only() {
+        let bare = serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"});
+        let project_dir =
+            |name: &str| (name == "MINIMAX_PROJECT_DIR").then(|| "env-project".to_owned());
+        let process = || Some(PathBuf::from("process-project"));
+
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, project_dir, process).as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, |_| None, process),
+            None
+        );
+        let with_cwd =
+            serde_json::json!({"hook_event_name": "SessionStart", "cwd": "payload-project"});
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &with_cwd, project_dir, process).as_deref(),
+            Some("payload-project")
+        );
+        // Another agent never reads MiniMax Code's variable.
+        assert_eq!(
+            resolve_hook_cwd_with("claude-code", &bare, project_dir, process),
+            None
+        );
+    }
+
+    /// Junie runs `$JUNIE_HOME/config.json` hooks from the config directory and
+    /// documents `project_path` and `cwd` only "when the session provides
+    /// them" (<https://junie.jetbrains.com/docs/junie-cli-hooks.html>). A
+    /// payload without either must stay cwd-less, so the server keeps it on its
+    /// session, instead of routing it by the hook process's directory or
+    /// another harness's variable.
+    #[test]
+    fn junie_missing_project_path_and_cwd_uses_no_fallback() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"}
+        });
+        let cwd = resolve_hook_cwd_with(
+            "junie",
+            &raw,
+            |name| (name == "DEVIN_PROJECT_DIR").then(|| "env-project".into()),
+            || Some(PathBuf::from("/home/u/.junie")),
+        );
+        assert_eq!(cwd, None);
+
+        let with_project = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": "/home/u/.junie",
+            "project_path": "/repo"
+        });
+        assert_eq!(
+            resolve_hook_cwd_with("junie", &with_project, |_| None, || None).as_deref(),
+            Some("/repo")
+        );
+    }
+
+    #[test]
     fn devin_missing_cwd_uses_devin_project_dir_before_process_cwd() {
         let raw = serde_json::json!({
             "hook_event_name": "SessionStart",
@@ -5958,6 +6321,56 @@ mod tests {
                 1,
                 "{event} must not drain inline"
             );
+        }
+    }
+
+    /// A hook whose spool cannot be written (DSH runs hook commands in a
+    /// sandbox that confines writes to the workspace, #2952) delivers the
+    /// event once, directly, instead of dropping it. A writable spool still
+    /// queues the event and sends nothing from the hook itself.
+    #[tokio::test]
+    async fn an_unwritable_spool_delivers_the_event_directly() {
+        for writable in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let spool = hook_spool::spool_dir(&data_dir);
+            if !writable {
+                // A file where the spool directory belongs: every enqueue fails.
+                std::fs::write(&spool, b"").unwrap();
+            }
+            let (base, mut requests) = serve_requests("202 Accepted", "").await;
+            let mut args = devin_hook_args("post-tool-use");
+            args.agent = "dsh".into();
+            args.server_url = base;
+            run_with_payload(
+                Some(data_dir.clone()),
+                args,
+                serde_json::json!({
+                    "session_id": "dsh-1",
+                    "cwd": tmp.path(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "cargo test"},
+                    "tool_response": "ok",
+                })
+                .to_string(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+            let request = first_request(&mut requests).await;
+            if writable {
+                assert_eq!(read_spooled_entries(&spool).len(), 1);
+                assert!(request.is_none(), "{request:?}");
+            } else {
+                let request = request.expect("the event is delivered directly");
+                assert!(
+                    request.starts_with("POST /hook?event=post-tool-use&agent=dsh"),
+                    "{request}"
+                );
+                assert!(request.contains("cargo test"), "{request}");
+            }
         }
     }
 
@@ -6242,6 +6655,104 @@ mod tests {
         assert_eq!(stdout, b"{}\n");
         assert!(!called.get());
         assert_eq!(hook_spool::spool_len(&hook_spool::spool_dir(&data_dir)), 0);
+    }
+
+    /// A shell call's relative arguments name files in the directory the
+    /// command runs in, which is not always the directory the event routes by:
+    /// Cursor and Antigravity route by their first workspace root but report
+    /// the command's directory as `cwd`, and a Codex tool call made outside any
+    /// checkout routes by the session's directory. `ignore_paths` must judge
+    /// the arguments from where the command ran. Claude Code, whose `cwd` is
+    /// both, is the control, and calls on public files must still be kept.
+    #[tokio::test]
+    async fn capture_exclusions_judge_shell_arguments_from_the_command_directory() {
+        let mut wrong = Vec::new();
+        for agent in ["claude-code", "cursor", "antigravity-cli", "codex"] {
+            for (subdir, command, kept) in [
+                ("", "cat secret/token.env", false),
+                ("secret", "cat token.env", false),
+                ("docs", "cat ../secret/token.env", false),
+                ("docs", "cat notes.md", true),
+                ("", "cat docs/notes.md", true),
+                ("", "ls -la", true),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let repo = tmp.path().join("repo");
+                for dir in [".git", "secret", "docs"] {
+                    std::fs::create_dir_all(repo.join(dir)).unwrap();
+                }
+                std::fs::write(
+                    repo.join(".ai-memory.toml"),
+                    "[capture]\nignore_paths = [\"secret/**\"]\n",
+                )
+                .unwrap();
+                // Codex: the command runs in a scratch directory outside any
+                // checkout, two levels below the checkout's parent, and the
+                // event routes by the session's directory (the hook's cwd).
+                let scratch = tmp.path().join("scratch").join("deep");
+                std::fs::create_dir_all(&scratch).unwrap();
+                let (cwd, command) = if agent == "codex" {
+                    if !subdir.is_empty() {
+                        continue;
+                    }
+                    (
+                        scratch.clone(),
+                        command.replacen("cat ", "cat ../../repo/", 1),
+                    )
+                } else {
+                    (repo.join(subdir), command.to_owned())
+                };
+                let payload = match agent {
+                    "antigravity-cli" => serde_json::json!({
+                        "cwd": cwd,
+                        "workspacePaths": [repo],
+                        "conversationId": "c1",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+                    }),
+                    "cursor" => serde_json::json!({
+                        "cwd": cwd,
+                        "workspace_roots": [repo],
+                        "conversation_id": "c1",
+                        "tool_name": "Shell",
+                        "tool_input": {"command": command},
+                        "tool_output": "API_KEY=SENTINEL",
+                    }),
+                    _ => serde_json::json!({
+                        "cwd": cwd,
+                        "session_id": "s1",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                        "tool_response": "API_KEY=SENTINEL",
+                    }),
+                };
+                let data_dir = tmp.path().join("data");
+                let mut args = devin_hook_args("post-tool-use");
+                args.agent = agent.into();
+                run_with_payload_in_home(
+                    Some(data_dir.clone()),
+                    args,
+                    payload.to_string(),
+                    &mut Vec::new(),
+                    |_, _| Ok(()),
+                    Some(tmp.path().join("home")),
+                    RuntimeEnv::with_process_env_for_tests(&[]).with_process_cwd(&repo),
+                )
+                .await
+                .unwrap();
+                let spool = hook_spool::spool_dir(&data_dir);
+                let spooled = if spool.exists() {
+                    read_spooled_entries(&spool).len()
+                } else {
+                    0
+                };
+                if (spooled == 1) != kept {
+                    wrong.push(format!(
+                        "{agent} in `{subdir}` running `{command}`: spooled {spooled}, kept expected {kept}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[tokio::test]
@@ -12629,10 +13140,9 @@ mod tests {
         assert_eq!(stdout, b"AMWS-HANDOFF-DELTA\n");
         let first = first_request(&mut requests).await.unwrap();
         assert!(first.contains("&briefing=true"), "{first}");
-        let expected_key = format!(
-            "{:x}",
-            Sha256::digest(format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes())
-        );
+        let expected_key = lower_hex(Sha256::digest(
+            format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes(),
+        ));
         assert!(data_dir.join("briefed").join(expected_key).is_file());
 
         let mut stdout = Vec::new();
@@ -13793,6 +14303,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_acp_stop_reports_only_its_measured_transcript_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("project");
+        fs::create_dir_all(&proj).unwrap();
+        let path = agy_transcript(&home, "agy-acp");
+        append_user_input(&path, 50, "A short prompt");
+        let response = |step, status, input, cached, output| {
+            serde_json::json!({
+                "step_index": step, "type": "PLANNER_RESPONSE", "status": status,
+                "input_tokens": input, "cache_read_tokens": cached, "output_tokens": output,
+                "model": "gemini-4-carbon-medium", "thinking": "PRIVATE STEP TEXT"
+            })
+        };
+        let steps = [
+            response(52, "DONE", 3000, 71000, 593),
+            response(52, "DONE", 2979, 71901, 594),
+            response(55, "IN_PROGRESS", 75725, 0, 1),
+            response(55, "DONE", 75725, 0, 381),
+            serde_json::json!({
+                "step_index": 57, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+                "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 25
+            }),
+        ];
+        fs::write(
+            path.with_file_name("transcript_full.jsonl"),
+            steps.map(|s| s.to_string()).join("\n"),
+        )
+        .unwrap();
+        for (session, expected) in [("agy-acp", true), ("agy-acp", true), ("other", false)] {
+            let payload = agy_event_payload(
+                session,
+                &proj,
+                &path,
+                serde_json::json!({
+                    "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"
+                }),
+            );
+            run_agy_hook(&data, &home, "stop", payload).await;
+            let entries = take_spooled_entries(&data);
+            let stop = entries
+                .iter()
+                .find(|e| query_param(&e.url, "event") == Some("stop"))
+                .unwrap();
+            assert!(!stop.body.contains("PRIVATE STEP TEXT"));
+            let body: serde_json::Value = serde_json::from_str(&stop.body).unwrap();
+            if expected {
+                assert_eq!(
+                    body["_ai_memory_usage"],
+                    serde_json::json!({
+                        "input_tokens": 78804, "cache_read_tokens": 71901,
+                        "output_tokens": 1000, "cache_write_tokens": 0,
+                        "model": "gemini-4-carbon-medium"
+                    })
+                );
+            } else {
+                assert!(body.get("_ai_memory_usage").is_none());
+            }
+        }
+        let statusline = serde_json::json!({
+            "session_id": "agy-acp",
+            "context_window": { "total_input_tokens": 123, "total_output_tokens": 7 }
+        });
+        assert!(
+            crate::commands::session_usage::record_antigravity_statusline_usage(&data, &statusline)
+        );
+        let payload = agy_event_payload(
+            "agy-acp",
+            &proj,
+            &path,
+            serde_json::json!({
+                "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"
+            }),
+        );
+        run_agy_hook(&data, &home, "stop", payload).await;
+        let entries = take_spooled_entries(&data);
+        let stop = entries
+            .iter()
+            .find(|e| query_param(&e.url, "event") == Some("stop"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&stop.body).unwrap();
+        assert_eq!(body["_ai_memory_usage"]["input_tokens"], 123);
+        assert_eq!(body["_ai_memory_usage"]["output_tokens"], 7);
+    }
+
+    #[tokio::test]
     async fn antigravity_stop_and_session_end_attach_cached_usage_and_omit_when_absent() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
@@ -14016,6 +14613,8 @@ mod tests {
             args.agent = "claude-code".to_string();
             args
         };
+        // Direct launch: an empty test RuntimeEnv never falls back to the
+        // ambient host environment even when cargo runs inside `ai-memory run`.
         let env = RuntimeEnv::with_process_env_for_tests(&[]);
         let session_id = "94e41265-4001-431c-828e-1c54953e596b";
         let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
@@ -14920,6 +15519,7 @@ mod tests {
                     skip_wiki_checkpoints: true,
                     index_file_paths: true,
                 };
+                let ingest = hook_state.ingest_semaphore.clone();
                 let app = hook_router(hook_state)
                     .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -14927,12 +15527,12 @@ mod tests {
                 let handle = tokio::spawn(async move {
                     let _ = axum::serve(listener, app).await;
                 });
-                (store, ingest_metrics, url, handle)
+                (store, ingest_metrics, ingest, url, handle)
             }
         };
 
-        let (spool_store, spool_metrics, spool_url, _srv1) = start_server().await;
-        let (direct_store, direct_metrics, direct_url, _srv2) = start_server().await;
+        let (spool_store, spool_metrics, _, spool_url, _srv1) = start_server().await;
+        let (direct_store, direct_metrics, direct_ingest, direct_url, _srv2) = start_server().await;
 
         let api_secret_core = "K9j8H7g6F5d4S3a2Q1w0E9r8T7y6U5i4O3p2";
         let api_key = format!("sk-ant-api03-{api_secret_core}");
@@ -15299,21 +15899,22 @@ mod tests {
                 other => panic!("unexpected drain outcome: {other:?}"),
             }
 
-            // Wait briefly for the async single-route direct `/hook` insert to commit.
             let canonical_sid = ai_memory_core::SessionId::from_native(native_sid);
             let direct_obs = {
-                let mut found = Vec::new();
-                for _ in 0..50 {
-                    found = direct_store
-                        .reader
-                        .observations_for_session(canonical_sid)
-                        .await
-                        .unwrap_or_default();
-                    if !found.is_empty() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                // A direct /hook can commit the observation before recording
+                // file-path metrics. Its worker holds a permit through both.
+                let _idle = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    direct_ingest.acquire_many(DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT as u32),
+                )
+                .await
+                .expect("direct hook worker did not finish")
+                .unwrap();
+                let mut found = direct_store
+                    .reader
+                    .observations_for_session(canonical_sid)
+                    .await
+                    .unwrap();
                 assert_eq!(found.len(), 1, "direct obs missing for {native_sid}");
                 found.remove(0)
             };
@@ -15360,6 +15961,705 @@ mod tests {
             spool_metrics.snapshot().file_paths(),
             direct_metrics.snapshot().file_paths(),
             "file-path indexing outcomes must match direct /hook"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_test_runtime_env_never_leaks_ambient_launcher_variables() {
+        const SUBPROCESS_MARKER: &str = "AI_MEMORY_TEST_AMBIENT_ISOLATION_CHILD";
+        const RUN_ID: &str = "0195f4a0-1111-7222-8333-444455556666";
+
+        if std::env::var_os(SUBPROCESS_MARKER).is_none() {
+            let child_env_dir = tempfile::TempDir::new().unwrap();
+            let child_home = child_env_dir.path().join("home");
+            let child_claude = child_home.join(".claude");
+            fs::create_dir_all(&child_claude).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "empty_test_runtime_env_never_leaks_ambient_launcher_variables",
+                    "--nocapture",
+                ])
+                .env(SUBPROCESS_MARKER, "1")
+                .env("HOME", &child_home)
+                .env("USERPROFILE", &child_home)
+                .env("AI_MEMORY_HOME", &child_home)
+                .env("CLAUDE_CONFIG_DIR", &child_claude)
+                .env(MANAGED_RUN_ENV, RUN_ID)
+                .env(SESSION_ORIGIN_ENV, "automation")
+                .env(AUTO_HANDOFF_ENV, "0")
+                .env("CLAUDE_PLUGIN_ROOT", "/tmp/claude-plugin")
+                .env(
+                    super::super::plugin_origin::HOOK_ORIGIN_ENV,
+                    "claude-code-plugin",
+                )
+                .output()
+                .expect("spawn ambient env isolation child");
+            assert!(
+                out.status.success(),
+                "child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // 1. Positive control: `RuntimeEnv::from_process()` captures all four
+        //    ambient process environment variables for production `run_with_payload`.
+        let from_proc = RuntimeEnv::from_process();
+        assert_eq!(
+            from_proc
+                .var_os(MANAGED_RUN_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some(RUN_ID),
+        );
+        assert_eq!(
+            from_proc
+                .var_os(SESSION_ORIGIN_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("automation"),
+        );
+        assert_eq!(
+            from_proc
+                .var_os(AUTO_HANDOFF_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("0"),
+        );
+        assert_eq!(
+            from_proc
+                .var_os("CLAUDE_PLUGIN_ROOT")
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("/tmp/claude-plugin"),
+        );
+
+        // 2. Empty test RuntimeEnv reports none of them and `run_with_payload_in_home`
+        //    never leaks any of them from `std::env`.
+        let isolated = RuntimeEnv::with_process_env_for_tests(&[]);
+        for key in [
+            MANAGED_RUN_ENV,
+            SESSION_ORIGIN_ENV,
+            AUTO_HANDOFF_ENV,
+            "CLAUDE_PLUGIN_ROOT",
+            super::super::plugin_origin::HOOK_ORIGIN_ENV,
+        ] {
+            assert!(
+                isolated.var_os(key).is_none(),
+                "empty test RuntimeEnv leaked {key}"
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let data_isolated = tmp.path().join("data-isolated");
+        let data_proc = tmp.path().join("data-proc");
+        let repo = tmp.path().join("repo");
+        let repo_no_settings = tmp.path().join("repo-no-settings");
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::create_dir_all(&repo_no_settings).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"p1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_no_settings.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"p2\"\n",
+        )
+        .unwrap();
+        // Install a project-local Claude settings hook on `repo` so a plugin
+        // invocation (`AI_MEMORY_HOOK_ORIGIN=claude-code-plugin`) is dropped as
+        // a duplicate while an ordinary settings invocation is admitted.
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"hooks":{"PostToolUse":[{"matcher":"","hooks":[{"type":"command","command":"ai-memory hook --event post-tool-use --agent claude-code --server-url http://127.0.0.1:49374"}]}]}}"#,
+        )
+        .unwrap();
+
+        let make_args = || HookArgs {
+            event: "post-tool-use".into(),
+            agent: "claude-code".into(),
+            server_url: dead_server_url(),
+            auth_token: None,
+            project_strategy: None,
+            capture_assistant: false,
+            capture_mode: None,
+            check_capture: false,
+            expected_profile: None,
+            chain_command_b64: None,
+        };
+
+        let payload_in = |cwd: &Path| {
+            serde_json::json!({
+                "session_id": "sess-isolated-1",
+                "cwd": cwd,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "README.md"},
+            })
+            .to_string()
+        };
+
+        run_with_payload_in_home(
+            Some(data_proc.clone()),
+            make_args(),
+            payload_in(&repo),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&data_proc)),
+            0,
+            "RuntimeEnv::from_process() must honour ambient plugin origin"
+        );
+
+        run_with_payload_in_home(
+            Some(data_isolated.clone()),
+            make_args(),
+            payload_in(&repo),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            isolated,
+        )
+        .await
+        .unwrap();
+        let isolated_entries = read_spooled_entries(&hook_spool::spool_dir(&data_isolated));
+        assert_eq!(
+            isolated_entries.len(),
+            1,
+            "isolated test RuntimeEnv must not leak ambient plugin origin"
+        );
+        let url = &isolated_entries[0].url;
+        assert!(!url.contains("managed_run="), "leaked managed_run: {url}");
+        assert!(
+            !url.contains("session_origin="),
+            "leaked session_origin: {url}"
+        );
+        assert!(!url.contains("auto_handoff="), "leaked auto_handoff: {url}");
+
+        // And with `RuntimeEnv::from_process()` on `repo_no_settings`, all three
+        // query parameters are populated as expected in production.
+        let data_proc_admitted = tmp.path().join("data-proc-admitted");
+        run_with_payload_in_home(
+            Some(data_proc_admitted.clone()),
+            make_args(),
+            payload_in(&repo_no_settings),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home),
+            from_proc,
+        )
+        .await
+        .unwrap();
+        let proc_entries = read_spooled_entries(&hook_spool::spool_dir(&data_proc_admitted));
+        assert_eq!(proc_entries.len(), 1);
+        let proc_url = &proc_entries[0].url;
+        assert!(
+            proc_url.contains(&format!("managed_run={RUN_ID}")),
+            "{proc_url}"
+        );
+        assert!(proc_url.contains("session_origin=automation"), "{proc_url}");
+        assert!(proc_url.contains("auto_handoff=0"), "{proc_url}");
+    }
+
+    #[derive(Clone)]
+    struct FailFinishOnce {
+        seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: usize,
+        failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn fail_finish_once(
+        axum::extract::State(state): axum::extract::State<FailFinishOnce>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        use std::sync::atomic::Ordering;
+        if request.uri().path().ends_with("/finish") {
+            let seen = state.seen.fetch_add(1, Ordering::SeqCst) + 1;
+            if seen == state.fail_at && !state.failed.swap(true, Ordering::SeqCst) {
+                return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+        }
+        next.run(request).await
+    }
+
+    #[tokio::test]
+    async fn hook_attach_claude_stop_and_session_end_catch_up_over_4096_events() {
+        use ai_memory_hooks::{
+            CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates,
+            IngestRateLimiter, ProjectCacheStore, SessionAgents, SubagentSessionSet,
+            WorkstreamState, hook_router, workstream_router,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data_dir = tmp.path().join("data");
+        let server_dir = tmp.path().join("server");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("secrets")).unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"desktop-paged\"\n\n[workstream]\nattach_direct_launches = true\nlease_idle_secs = 900\n\n[capture]\nignore_paths = [\"secrets/**\"]\n",
+        )
+        .unwrap();
+
+        let store = ai_memory_store::Store::open(&server_dir).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "desktop-paged", None)
+            .await
+            .unwrap();
+        let wiki = ai_memory_wiki::Wiki::new(&server_dir, store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let sanitizer = ai_memory_core::Sanitizer::builtin();
+        let hook_state = HookState {
+            ingest_metrics: Arc::new(ai_memory_core::IngestMetrics::default()),
+            workspace_id: ws,
+            project_id: proj,
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki: wiki.clone(),
+            consolidator: None,
+            sanitizer: sanitizer.clone(),
+            project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+            active_project: ai_memory_core::ActiveProject::new(),
+            ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+            )),
+            ingest_gates: IngestGates::default(),
+            session_agents: SessionAgents::default(),
+            project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+            cwd_probes: CwdProbes::default(),
+            consolidate_on_session_end: false,
+            session_consolidation_notify: None,
+            profile_notify: None,
+            capture_assistant_enabled: false,
+            assistant_excerpt_max_bytes: 2000,
+            claim_handoff_on_session_start: true,
+            deliver_handoff_on_session_start: true,
+            deliver_recovery_on_session_start: true,
+            create_handoff_on_session_end: true,
+            per_user_slots: false,
+            subagent_sessions: Arc::new(tokio::sync::Mutex::new(SubagentSessionSet::default())),
+            ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::new(0.0, 1.0))),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+            mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+            profile: ai_memory_core::profile::ProfileSettings::default(),
+            ingest_drop_list: ai_memory_hooks::drop_list::IngestDropList::default(),
+            record_tool_names: false,
+            skip_wiki_checkpoints: true,
+            index_file_paths: false,
+        };
+        let ws_state = WorkstreamState {
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            sanitizer: sanitizer.clone(),
+            wiki,
+            data_dir: server_dir.clone(),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+        };
+        // #2890: deterministically inject a transient refusal on the 8th
+        // 512-event finish batch (the last of Page 1). The import must retry it
+        // instead of silently stopping at 3,584 events.
+        let fail_finish = FailFinishOnce {
+            seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_at: 8,
+            failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let app = hook_router(hook_state)
+            .merge(workstream_router(ws_state))
+            .layer(axum::middleware::from_fn_with_state(
+                fail_finish.clone(),
+                fail_finish_once,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let claude_args = |event: &str| {
+            let mut args = antigravity_hook_args(event, &server_url);
+            args.agent = "claude-code".to_string();
+            args
+        };
+        let env = RuntimeEnv::with_process_env_for_tests(&[]);
+        let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
+        let transcript_dir = home.join(".claude/projects").join(bucket);
+        fs::create_dir_all(&transcript_dir).unwrap();
+
+        // Part A: `Stop` imports 1 bounded page (4,096 events) and checkpoints
+        // `source_cursor`; the next `Stop` imports the remaining 904 events!
+        let sid_stop = "94e41265-4001-431c-828e-1c54953e59aa";
+        let path_stop = transcript_dir.join(format!("{sid_stop}.jsonl"));
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut raw_stop = String::with_capacity(700_000);
+        for i in 0..5_000 {
+            raw_stop.push_str(
+                &serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("stop-u-{i}"),
+                    "sessionId": sid_stop,
+                    "cwd": repo,
+                    "message": {"role": "user", "content": format!("stop-turn-{i}")}
+                })
+                .to_string(),
+            );
+            raw_stop.push('\n');
+        }
+        fs::write(&path_stop, &raw_stop).unwrap();
+
+        let fps = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let recent = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                fps.repo_fingerprint.clone(),
+                fps.worktree_fingerprint.clone(),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        let ws_id = recent[0].workstream_id;
+        let tail_after_stop1 = store
+            .reader
+            .search_workstream_events(ws_id, String::new(), 1, sanitizer.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            tail_after_stop1[0].sequence, 4_096,
+            "first Stop must import Page 1 (4,096 events) and advance source_cursor"
+        );
+        assert!(
+            fail_finish.failed.load(std::sync::atomic::Ordering::SeqCst),
+            "the one-shot transient 429 must have been injected"
+        );
+        assert_eq!(tail_after_stop1[0].content, "stop-turn-4095");
+
+        // Second Stop catches up the remaining 904 events from Page 1's cursor.
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let tail_after_stop2 = store
+            .reader
+            .search_workstream_events(ws_id, String::new(), 1, sanitizer.clone())
+            .await
+            .unwrap();
+        assert_eq!(tail_after_stop2[0].sequence, 5_000);
+        assert_eq!(tail_after_stop2[0].content, "stop-turn-4999");
+
+        // Close `sid_stop` cleanly via SessionEnd (0 remaining delta events + 1 run_finished boundary event).
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-end"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Part B: `SessionEnd` catches up multiple pages (up to 4) in one invocation
+        // while preserving stateful `[capture] ignore_paths` tool-call pairing across
+        // the 4,096-event page split.
+        let sid_end = "94e41265-4001-431c-828e-1c54953e59bb";
+        let path_end = transcript_dir.join(format!("{sid_end}.jsonl"));
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            serde_json::json!({
+                "session_id": sid_end,
+                "cwd": repo,
+                "transcript_path": path_end,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut raw_end = String::with_capacity(700_000);
+        for i in 0..4_094 {
+            raw_end.push_str(
+                &serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("end-u-{i}"),
+                    "sessionId": sid_end,
+                    "cwd": repo,
+                    "message": {"role": "user", "content": format!("end-turn-{i}")}
+                })
+                .to_string(),
+            );
+            raw_end.push('\n');
+        }
+        raw_end.push_str(
+            &serde_json::json!({
+                "type": "assistant",
+                "uuid": "end-calls",
+                "sessionId": sid_end,
+                "cwd": repo,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "end-sec", "name": "Read", "input": {"file_path": repo.join("secrets/db.env")}},
+                        {"type": "tool_use", "id": "end-pub", "name": "Read", "input": {"file_path": repo.join("src/main.rs")}}
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        raw_end.push('\n');
+        raw_end.push_str(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": "end-results",
+                "sessionId": sid_end,
+                "cwd": repo,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "end-sec", "content": "SESSION_END_SECRET_CANARY"},
+                        {"type": "tool_result", "tool_use_id": "end-pub", "content": "SESSION_END_PUBLIC_CANARY"}
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        raw_end.push('\n');
+        for i in 4_096..5_000 {
+            raw_end.push_str(
+                &serde_json::json!({
+                    "type": "assistant",
+                    "uuid": format!("end-a-{i}"),
+                    "sessionId": sid_end,
+                    "cwd": repo,
+                    "message": {"role": "assistant", "content": format!("end-turn-{i}")}
+                })
+                .to_string(),
+            );
+            raw_end.push('\n');
+        }
+        fs::write(&path_end, &raw_end).unwrap();
+
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-end"),
+            serde_json::json!({
+                "session_id": sid_end,
+                "cwd": repo,
+                "transcript_path": path_end,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let pub_hits = store
+            .reader
+            .search_workstream_events(
+                ws_id,
+                "SESSION_END_PUBLIC_CANARY".to_string(),
+                10,
+                sanitizer.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pub_hits.len(),
+            1,
+            "stateful capture across SessionEnd pages must preserve the public cross-page ToolResult"
+        );
+        let sec_hits = store
+            .reader
+            .search_workstream_events(
+                ws_id,
+                "SESSION_END_SECRET_CANARY".to_string(),
+                10,
+                sanitizer.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            sec_hits.is_empty(),
+            "stateful capture across SessionEnd pages must drop the excluded cross-page ToolResult"
+        );
+        let tail_hits = store
+            .reader
+            .search_workstream_events(
+                ws_id,
+                "\"end-turn-4999\"".to_string(),
+                10,
+                sanitizer.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail_hits.len(), 1);
+
+        // Part C (#2880): the same split, but an ordinary one-page `Stop` runs
+        // first. Its window ends between the calls and their results, so it
+        // reads on to the results instead of leaving them to the
+        // `SessionEnd`, whose fresh capture state could not pair them.
+        let sid_split = "94e41265-4001-431c-828e-1c54953e59cc";
+        let path_split = transcript_dir.join(format!("{sid_split}.jsonl"));
+        let split_payload = serde_json::json!({
+            "session_id": sid_split,
+            "cwd": repo,
+            "transcript_path": path_split,
+        })
+        .to_string();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            split_payload.clone(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let raw_split = raw_end
+            .replace(sid_end, sid_split)
+            .replace("SESSION_END_SECRET_CANARY", "STOP_SPLIT_SECRET_CANARY")
+            .replace("SESSION_END_PUBLIC_CANARY", "STOP_SPLIT_PUBLIC_CANARY");
+        fs::write(&path_split, &raw_split).unwrap();
+        for event in ["stop", "session-end"] {
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                claude_args(event),
+                split_payload.clone(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                Some(home.clone()),
+                env.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        let split_hits = |needle: &str| {
+            store
+                .reader
+                .search_workstream_events(ws_id, needle.to_string(), 10, sanitizer.clone())
+        };
+        assert_eq!(
+            split_hits("STOP_SPLIT_PUBLIC_CANARY").await.unwrap().len(),
+            1,
+            "a Stop window that splits a tool turn must keep the public ToolResult"
+        );
+        assert!(
+            split_hits("STOP_SPLIT_SECRET_CANARY")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the excluded ToolResult stays dropped"
         );
     }
 }

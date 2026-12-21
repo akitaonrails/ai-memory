@@ -666,6 +666,117 @@ async fn move_project_refuses_a_private_profile() {
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+#[tokio::test]
+async fn move_project_refuses_global_scope() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let global = ai_memory_core::GLOBAL_SCOPE_PROJECT;
+    let ws_profile = ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT;
+
+    // Refuse by name before `_global` exists (422, not 404).
+    for project in [global, " _global "] {
+        let resp = post(
+            state.clone(),
+            "/admin/move-project",
+            json!({
+                "from_workspace": "default",
+                "project": project,
+                "to_workspace": "elsewhere",
+                "confirm": true,
+                "allow_lossy_merge": true,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let other_ws = store.writer.get_or_create_workspace("other").await.unwrap();
+    let default_global = store
+        .writer
+        .get_or_create_project(default_ws, global, None)
+        .await
+        .unwrap();
+    let other_global = store
+        .writer
+        .get_or_create_project(other_ws, global, None)
+        .await
+        .unwrap();
+
+    for body in [
+        json!({
+            "from_workspace": "default",
+            "project": "_global",
+            "to_workspace": "elsewhere",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "default",
+            "project_id": default_global.to_string(),
+            "to_workspace": "elsewhere",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "other",
+            "project": "_global",
+            "to_workspace": "default",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "other",
+            "project_id": other_global.to_string(),
+            "to_workspace": "default",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+    ] {
+        let resp = post(state.clone(), "/admin/move-project", body).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert!(
+        store
+            .reader
+            .find_project(default_ws, "_global".to_string())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .reader
+            .find_project(other_ws, "_global".to_string())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Control: a workspace `_profile` remains movable with its workspace.
+    store
+        .writer
+        .get_or_create_project(other_ws, ws_profile, None)
+        .await
+        .unwrap();
+    let ok = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "other",
+            "project": "_profile",
+            "to_workspace": "elsewhere",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
 /// The move carries the source page's existing embedding over instead of
 /// recomputing it. Proven by overwriting the source embedding with a
 /// recognisable marker vector: if the move re-embedded, the destination would
@@ -3100,6 +3211,45 @@ async fn rename_workspace_ok_collision_and_unknown() {
     }
 }
 
+/// Hook capture, the global preferences scope and the profiles find `default`
+/// by name, so the route refuses to rename it and leaves it in place (#2811).
+#[tokio::test]
+async fn rename_workspace_refuses_the_default_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(&store, &state.wiki, "default", "proj", "notes/a.md", "b").await;
+    let resp = post(
+        state,
+        "/admin/rename-workspace",
+        json!({"from":"default","to":"team"}),
+    )
+    .await;
+
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(resp).await;
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("default workspace cannot be renamed"),
+        "{error}"
+    );
+    assert!(
+        store
+            .reader
+            .find_workspace("default".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .reader
+            .find_workspace("team".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn rename_workspace_refreshes_scope_manifests() {
     let tmp = TempDir::new().unwrap();
@@ -3805,6 +3955,108 @@ async fn merge_project_refuses_open_sessions_and_foreign_ids() {
     )
     .await;
     assert_eq!(foreign_response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn merge_project_refuses_reserved_scopes() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let source = store
+        .writer
+        .get_or_create_project(ws, "source", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "target", None)
+        .await
+        .unwrap();
+    let private_profile = "_profile.00000000000000000000000000000001";
+
+    // Refuse by name before any reserved scope exists (422, not 404).
+    for reserved in [
+        ai_memory_core::GLOBAL_SCOPE_PROJECT,
+        " _global ",
+        ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        private_profile,
+    ] {
+        for confirm in [false, true] {
+            for body in [
+                json!({
+                    "workspace": "default",
+                    "from": reserved,
+                    "into": "target",
+                    "confirm": confirm,
+                }),
+                json!({
+                    "workspace": "default",
+                    "from": "source",
+                    "into": reserved,
+                    "confirm": confirm,
+                }),
+            ] {
+                let resp = post(state.clone(), "/admin/merge-project", body).await;
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+    }
+
+    // Refuse by project id once the reserved scopes exist.
+    for name in [
+        ai_memory_core::GLOBAL_SCOPE_PROJECT,
+        ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        private_profile,
+    ] {
+        let reserved = store
+            .writer
+            .get_or_create_project(ws, name, None)
+            .await
+            .unwrap();
+        for body in [
+            json!({
+                "workspace": "default",
+                "from_project_id": reserved.to_string(),
+                "into_project_id": source.to_string(),
+                "confirm": true,
+            }),
+            json!({
+                "workspace": "default",
+                "from_project_id": source.to_string(),
+                "into_project_id": reserved.to_string(),
+                "confirm": true,
+            }),
+        ] {
+            let resp = post(state.clone(), "/admin/merge-project", body).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert!(
+            store
+                .reader
+                .find_project(ws, name.to_string())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Control: ordinary projects in the same workspace still merge.
+    let ok = post(
+        state,
+        "/admin/merge-project",
+        json!({
+            "workspace": "default",
+            "from": "source",
+            "into": "target",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
 }
 
 #[tokio::test]

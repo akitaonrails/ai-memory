@@ -710,8 +710,40 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // string (`\\\"`) still reaches the rule with backslashes before its
     // quotes, so the quote around a key or value accepts them; a `.env`
     // nested that deep is not covered (#1963).
+    //
+    // A single quote works like an unescaped double one around a key or a
+    // value, as it does in the bare `token` rule and the env rules below, and
+    // the value still ends at the closing quote. Python prints a dict's
+    // strings in single quotes, and `console.log` formats an object with
+    // `util.inspect`, which does the same, so a script that prints its
+    // settings writes `{'password': '…'}` or `{ password: '…' }`.
+    // <https://docs.python.org/3/tutorial/datastructures.html#dictionaries>
+    // <https://nodejs.org/api/util.html#utilinspectobject-options>
+    //
+    // The separator also takes `=>`, as the env rules below do: Ruby and
+    // Elixir print a hash or map as `{"password" => "…"}` (`:password =>` for
+    // a Ruby symbol key), and PHP and Perl arrays use the same arrow. Without
+    // it the `=` matched, the `>` failed the value class, and the secret was
+    // stored in clear.
+    //
+    // A quoted value (plain `"…"` / `\"…\"` or `'…'`) reaches its closing
+    // quote, accepting non-whitespace symbols such as `@`, `#`, `$`, `!` and
+    // `;` while keeping the closing quote outside `secret` so JSON and dicts
+    // stay valid. Brackets and braces stay out so a lone `[REDACTED:…]`
+    // marker, a `[placeholder]` literal or a `${VAR}` / `{{VAR}}` template
+    // keeps its form; unquoted values stay on token68 so `(optional)` or
+    // `<token>` prose survives, and serve as the fallback for truncated
+    // quotes.
     (
-        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
+        r#"(?i)\b(?P<secret>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*\\*"(?:(?:basic|bearer|digest|token|apikey)\s+)?(?:[^\s"\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s"\\\[\]{}](?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s"\\\[\]{}]{8,}))\\*""#,
+        "auth_header",
+    ),
+    (
+        r#"(?i)\b(?P<secret>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*'(?:(?:basic|bearer|digest|token|apikey)\s+)?(?:[^\s'\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s'\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s'\\\[\]{}](?:[^\s'\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s'\\\[\]{}]{8,}))'"#,
+        "auth_header",
+    ),
+    (
+        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"|')?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
         "auth_header",
     ),
     // A bare `token` key: the rule above needs an auth word before `token`,
@@ -720,13 +752,22 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // Vault and many CLI config files use the same key. The key also names
     // tokenizer output and short literals, so the value floor is 32: longer
     // than a word, shorter than a generated credential. Like `auth_header`, a
-    // Tier-2 marker accompanied by unredacted token bytes is redacted whole,
-    // while a lone clean marker keeps its specific label. A `-` before the key
-    // makes it a header name such as `Continuation-Token`, which stays the
-    // rule above's call; the character before the key is context, not part
-    // of the redaction.
+    // quoted value takes symbols up to its closing quote while keeping that
+    // quote outside `secret`, a Tier-2 marker accompanied by unredacted token
+    // bytes is redacted whole, and a lone clean marker keeps its specific
+    // label. A `-` before the key makes it a header name such as
+    // `Continuation-Token`, which stays the rule above's call; the character
+    // before the key is context, not part of the redaction.
     (
-        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*[=:]\s*(?:\\*"|')?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{32,}))"#,
+        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*(?:=>|[=:])\s*\\*"(?:[^\s"\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s"\\\[\]{}](?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s"\\\[\]{}]{32,}))\\*""#,
+        "auth_header",
+    ),
+    (
+        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*(?:=>|[=:])\s*'(?:[^\s'\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s'\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s'\\\[\]{}](?:[^\s'\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s'\\\[\]{}]{32,}))'"#,
+        "auth_header",
+    ),
+    (
+        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"|')?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{32,}))"#,
         "auth_header",
     ),
     // Provider-specific env-var assignments (kept explicit for clarity
@@ -738,7 +779,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // closing quote (`"abc"tail`, shell concatenation) stays part of the
     // value; a JSON delimiter after the quote ends it.
     (
-        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY|AWS_BEARER_TOKEN_BEDROCK)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Generic env-var catch-all: any *_KEY / *_TOKEN / *_SECRET /
@@ -810,6 +851,7 @@ struct SanitizerInner {
     escapes: Regex,
 }
 
+#[derive(Clone)]
 struct Pattern {
     re: Regex,
     label: &'static str,
@@ -829,6 +871,126 @@ impl std::fmt::Debug for Sanitizer {
             .field("allowlist", &self.inner.allowlist.len())
             .finish()
     }
+}
+
+/// Maximum distinct `allow_text` entries accepted in one `write-page` request.
+pub const MAX_ALLOW_TEXT_ENTRIES: usize = 16;
+
+/// Minimum UTF-8 byte length of a trimmed, non-ignorable `allow_text` entry.
+pub const MIN_ALLOW_TEXT_BYTES: usize = 4;
+
+/// Minimum Unicode scalar count of a trimmed, non-ignorable `allow_text` entry.
+pub const MIN_ALLOW_TEXT_CHARS: usize = 4;
+
+/// Maximum UTF-8 byte length of a non-ignorable `allow_text` entry.
+pub const MAX_ALLOW_TEXT_BYTES: usize = 256;
+
+/// Validation error for per-write `allow_text` entries (`write-page --allow-text`, #2704).
+///
+/// Carries no raw entry text so formatting or logging an error never leaks a
+/// caller-supplied secret fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowTextError {
+    /// An entry is empty or contains only whitespace and default-ignorable characters.
+    Blank,
+    /// An entry contains a control or bidi-override character (`\r`, `\n`, `\0`, `\t`, etc.).
+    ControlChar,
+    /// An entry's non-ignorable trimmed length falls outside `4..=256` bytes (`>= 4` chars).
+    LengthOutOfBounds,
+    /// An entry contains no ASCII alphanumeric character (`A-Za-z0-9`).
+    MissingAsciiAlphanumeric,
+    /// More than [`MAX_ALLOW_TEXT_ENTRIES`] distinct entries were supplied.
+    TooManyEntries,
+}
+
+impl AllowTextError {
+    /// Human-readable error message safe for HTTP 422 responses.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Blank => "allow_text entries must not be blank",
+            Self::ControlChar => "allow_text entries must not contain control characters",
+            Self::LengthOutOfBounds => {
+                "allow_text entries must be 4..=256 bytes (at least 4 characters) after trimming"
+            }
+            Self::MissingAsciiAlphanumeric => {
+                "allow_text entries must contain at least one ASCII alphanumeric character"
+            }
+            Self::TooManyEntries => "allow_text accepts at most 16 entries per write",
+        }
+    }
+}
+
+impl std::fmt::Display for AllowTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for AllowTextError {}
+
+fn strip_default_ignorable(input: &str) -> String {
+    if input.contains(is_default_ignorable) {
+        input
+            .chars()
+            .filter(|c| !is_default_ignorable(*c))
+            .collect()
+    } else {
+        input.to_owned()
+    }
+}
+
+/// Validate, normalize (strip Unicode `Default_Ignorable_Code_Point` characters),
+/// and deduplicate per-write `allow_text` entries (#2704).
+///
+/// # Errors
+/// Returns [`AllowTextError`] when any entry contains a control character, is
+/// blank after stripping ignorable characters, has trimmed length outside
+/// `4..=256` bytes (`< 4` characters) or untrimmed non-ignorable length above
+/// `256` bytes, lacks an ASCII alphanumeric byte, or when more than
+/// [`MAX_ALLOW_TEXT_ENTRIES`] unique entries are supplied.
+pub fn validate_allow_text(entries: &[String]) -> Result<Vec<String>, AllowTextError> {
+    let mut deduped: Vec<String> = Vec::with_capacity(entries.len().min(MAX_ALLOW_TEXT_ENTRIES));
+    for entry in entries {
+        if entry
+            .chars()
+            .any(|c| c.is_control() || is_stripped_control(c))
+        {
+            return Err(AllowTextError::ControlChar);
+        }
+        let stripped = strip_default_ignorable(entry);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            return Err(AllowTextError::Blank);
+        }
+        if trimmed.len() < MIN_ALLOW_TEXT_BYTES
+            || trimmed.chars().count() < MIN_ALLOW_TEXT_CHARS
+            || trimmed.len() > MAX_ALLOW_TEXT_BYTES
+            || stripped.len() > MAX_ALLOW_TEXT_BYTES
+        {
+            return Err(AllowTextError::LengthOutOfBounds);
+        }
+        if !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return Err(AllowTextError::MissingAsciiAlphanumeric);
+        }
+        if !deduped.contains(&stripped) {
+            if deduped.len() == MAX_ALLOW_TEXT_ENTRIES {
+                return Err(AllowTextError::TooManyEntries);
+            }
+            deduped.push(stripped);
+        }
+    }
+    Ok(deduped)
+}
+
+/// What a one-write exemption changes, from [`Sanitizer::exemption_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExemptionReport {
+    /// Entries that keep no redaction on their own, in the order given.
+    pub unmatched: Vec<String>,
+    /// Redaction kinds the entries keep, with how many of each, in pattern
+    /// order.
+    pub kept: Vec<(&'static str, usize)>,
 }
 
 /// User-tunable sanitizer settings. Mirrors the `[sanitize]` section
@@ -876,11 +1038,13 @@ impl Sanitizer {
                 patterns,
                 // A blank entry is a substring of every match and would turn
                 // redaction off entirely. `Config::load` warns about it.
+                // Default-ignorable characters are stripped so `allowlist`
+                // entries match the stripped view in `allowlisted`.
                 allowlist: cfg
                     .allowlist
                     .iter()
+                    .map(|entry| strip_default_ignorable(entry))
                     .filter(|entry| !entry.trim().is_empty())
-                    .cloned()
                     .collect(),
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
             }),
@@ -904,6 +1068,107 @@ impl Sanitizer {
     #[must_use]
     pub fn has_extra_patterns(&self) -> bool {
         self.inner.patterns.len() > BUILTIN_PATTERNS.len()
+    }
+
+    /// A copy of this sanitizer that also exempts `entries`, for one reviewed
+    /// operator write (`write-page --allow-text`, #2704). An entry works like
+    /// a `[sanitize].allowlist` entry: a match that contains it is kept. Blank
+    /// or ignorable-only entries are dropped and a private key is still never
+    /// exempted. `self` is unchanged, so the exemption ends with the write that
+    /// uses the copy.
+    #[must_use]
+    pub fn with_extra_allowlist(&self, entries: &[String]) -> Self {
+        let mut allowlist = self.inner.allowlist.clone();
+        for entry in entries {
+            let clean = strip_default_ignorable(entry);
+            if !clean.trim().is_empty() && !allowlist.contains(&clean) {
+                allowlist.push(clean);
+            }
+        }
+        Self {
+            inner: Arc::new(SanitizerInner {
+                patterns: self.inner.patterns.clone(),
+                allowlist,
+                escapes: self.inner.escapes.clone(),
+            }),
+        }
+    }
+
+    /// What exempting `entries` changes when `texts` are scrubbed: the entries
+    /// that do not strictly reduce the total number of redactions on their own,
+    /// and how many net redactions of each kind the matched entries keep
+    /// together. Checking total redaction count prevents a Tier-2→Tier-3 or
+    /// overlapping-pattern cascade (where skipping an inner or outer rule leaves
+    /// another rule redacting the same secret) from counting as an exemption.
+    #[must_use]
+    pub fn exemption_report(&self, entries: &[String], texts: &[&str]) -> ExemptionReport {
+        let mut labels: Vec<&'static str> = Vec::new();
+        for pattern in &self.inner.patterns {
+            if !labels.contains(&pattern.label) {
+                labels.push(pattern.label);
+            }
+        }
+        let count_label = |outputs: &[String], label: &str| -> usize {
+            let marker = format!("[REDACTED:{label}]");
+            outputs.iter().map(|out| out.matches(&marker).count()).sum()
+        };
+        let total_redactions = |outputs: &[String]| -> usize {
+            labels.iter().map(|label| count_label(outputs, label)).sum()
+        };
+
+        let base: Vec<String> = texts.iter().map(|text| self.scrub(text)).collect();
+        let base_total = total_redactions(&base);
+        let mut unmatched = Vec::new();
+        let mut matched_entries = Vec::new();
+        for entry in entries {
+            let alone = self.with_extra_allowlist(std::slice::from_ref(entry));
+            let alone_outputs: Vec<String> = texts.iter().map(|text| alone.scrub(text)).collect();
+            if total_redactions(&alone_outputs) < base_total {
+                matched_entries.push(entry.clone());
+            } else {
+                unmatched.push(entry.clone());
+            }
+        }
+        if matched_entries.is_empty() {
+            return ExemptionReport {
+                unmatched,
+                kept: Vec::new(),
+            };
+        }
+
+        let exempt = self.with_extra_allowlist(&matched_entries);
+        let exempted: Vec<String> = texts.iter().map(|text| exempt.scrub(text)).collect();
+        let per_label: Vec<(&'static str, usize, usize)> = labels
+            .iter()
+            .map(|&label| {
+                (
+                    label,
+                    count_label(&base, label),
+                    count_label(&exempted, label),
+                )
+            })
+            .collect();
+        // If an entry skipped one rule on a span only for a later rule to redact
+        // it under a different label while genuinely exempting another span,
+        // absorb the shifted count so `kept` never exceeds the net reduction.
+        let mut shifted: usize = per_label
+            .iter()
+            .map(|&(_, before, after)| after.saturating_sub(before))
+            .sum();
+        let kept = per_label
+            .into_iter()
+            .filter_map(|(label, before, after)| {
+                let raw_drop = before.saturating_sub(after);
+                if raw_drop == 0 {
+                    return None;
+                }
+                let absorbed = raw_drop.min(shifted);
+                shifted -= absorbed;
+                let net = raw_drop - absorbed;
+                (net > 0).then_some((label, net))
+            })
+            .collect();
+        ExemptionReport { unmatched, kept }
     }
 
     /// Scrub a single string. Each match is replaced with
@@ -1196,6 +1461,31 @@ pub fn truncate_for_title(s: &str) -> String {
     }
 }
 
+/// A prompt line without its Markdown ATX heading marker (`# `..`###### `,
+/// plus an optional closing run of `#`), so a session titled from a heading
+/// prompt does not render its page H1 as `# # …` (#3005). Anything that is
+/// not an ATX heading, such as `#hashtag` or `####### seven`, comes back
+/// unchanged.
+#[must_use]
+pub fn strip_atx_heading(line: &str) -> &str {
+    let rest = line.trim_start();
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return line;
+    }
+    let text = &rest[hashes..];
+    if !text.is_empty() && !text.starts_with([' ', '\t']) {
+        return line;
+    }
+    let text = text.trim();
+    let open = text.trim_end_matches('#');
+    if open.is_empty() || open.ends_with([' ', '\t']) {
+        open.trim_end()
+    } else {
+        text
+    }
+}
+
 /// Truncate text to at most `max` UTF-8 bytes, reserving the ellipsis inside
 /// the requested cap and never splitting a code point.
 #[must_use]
@@ -1399,6 +1689,28 @@ mod tests {
             s().scrub(&format!("secret_key_base = '{secret}'")),
             "[REDACTED:env_secret]"
         );
+    }
+
+    /// `AWS_BEARER_TOKEN_BEDROCK` ends in `_BEDROCK`, outside every suffix the
+    /// generic env rule accepts, so a Bedrock API key exported in a shell
+    /// reached storage verbatim.
+    #[test]
+    fn scrubs_the_bedrock_api_key_variable() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "FAKEbedrock0000".repeat(6);
+        for input in [
+            format!("AWS_BEARER_TOKEN_BEDROCK={secret}"),
+            format!("export AWS_BEARER_TOKEN_BEDROCK={secret}"),
+            format!("$env:AWS_BEARER_TOKEN_BEDROCK = \"{secret}\""),
+            format!(r#"{{"AWS_BEARER_TOKEN_BEDROCK":"{secret}"}}"#),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(&secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:env_secret]"), "{input} -> {out}");
+        }
+        // The control: naming the variable without a value stays readable.
+        let keep = "set AWS_BEARER_TOKEN_BEDROCK before running llm-test";
+        assert_eq!(s().scrub(keep), keep);
     }
 
     /// The control: the name with no value assigned stays readable, and so
@@ -1886,6 +2198,42 @@ mod tests {
         assert_eq!(s().scrub(&non_matching), non_matching);
     }
 
+    /// Ruby, Elixir, PHP and Perl separate a key from its value with `=>`.
+    /// The env rules accepted it but the name-based rule did not, so a
+    /// lowercase `password` (no `_PASSWORD` suffix for the env rule to catch)
+    /// printed from a Ruby hash or a PHP config array was stored in clear.
+    #[test]
+    fn auth_header_pattern_accepts_a_hash_rocket_separator() {
+        let secret = "FAKEfake0123456789abcdef";
+        // Built at run time, under a name the secret scanner's keyword list
+        // does not hold, so gitleaks sees no credential-shaped literal.
+        let hex = "0123456789abcdef".repeat(3);
+        for text in [
+            format!(r#"{{"password" => "{secret}"}}"#),
+            format!("{{:password => '{secret}'}}"),
+            format!("$cfg = ['password' => '{secret}'];"),
+            format!("password => {secret}"),
+            format!(r#"%{{"apiKey" => "{secret}"}}"#),
+            format!("{{'clientSecret'=>'{secret}'}}"),
+            format!(r#"{{"token" => "{hex}"}}"#),
+        ] {
+            let out = s().scrub(&text);
+            assert!(out.contains("[REDACTED:"), "not redacted: {text} -> {out}");
+            assert!(
+                !out.contains(secret) && !out.contains(&hex),
+                "leaked: {text} -> {out}"
+            );
+        }
+        // The arrow does not widen what counts as a secret key: a non-secret
+        // key, and a short `token` value under the bare rule's floor, stay.
+        for text in [
+            r#"{"username" => "FAKEfake0123456789abcdef"}"#,
+            r#"{"token" => "short-value"}"#,
+        ] {
+            assert_eq!(s().scrub(text), text, "over-redacted: {text}");
+        }
+    }
+
     /// `-Key` and `-Token` suffixes are also used by non-secret headers:
     /// idempotency keys, pagination cursors, storage partition keys. Those
     /// carry no credential and stay useful when reading captured tool
@@ -2120,6 +2468,27 @@ mod tests {
             scrubbed.title
         );
         assert!(scrubbed.title.chars().count() <= 80);
+    }
+
+    #[test]
+    fn atx_heading_markers_are_stripped_and_anything_else_is_kept() {
+        for (line, want) in [
+            ("# AUDITORIA SEMANAL — logs", "AUDITORIA SEMANAL — logs"),
+            ("###### six", "six"),
+            ("   ## indented", "indented"),
+            ("#\ttab", "tab"),
+            ("## closed ##", "closed"),
+            ("# C# tips", "C# tips"),
+            ("# issue #42", "issue #42"),
+            ("#", ""),
+            ("# ##", ""),
+            ("#hashtag", "#hashtag"),
+            ("####### seven", "####### seven"),
+            ("fix #3005", "fix #3005"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(strip_atx_heading(line), want, "{line:?}");
+        }
     }
 
     #[test]
@@ -2361,6 +2730,62 @@ mod tests {
     /// stays under the length the secret scanner's private-key rule needs.
     const FAKE_KEY_LINE: &str = "b3BlbnNzaC1rZXktdjEAAAAA";
 
+    /// A string list from the shared vectors. An entry may be an array of
+    /// parts joined at run time, so a registry token shape (GitLab, npm, PyPI)
+    /// never sits in the fixture as one credential-shaped literal.
+    fn shared_vector_strings(vectors: &serde_json::Value, key: &str) -> Vec<String> {
+        vectors[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| match value.as_array() {
+                Some(parts) => parts.iter().map(|part| part.as_str().unwrap()).collect(),
+                None => value.as_str().unwrap().to_string(),
+            })
+            .collect()
+    }
+
+    /// The client scrub is held to every shared vector, so a built-in rule
+    /// with no vector is a rule the client is free to lack: that is how the
+    /// client fell behind the Stripe, Google, Slack, JWT, URL-credential and
+    /// env-assignment rules (#2963). Every rule here must match at least one
+    /// shared input; adding a rule means adding its vector, which then fails
+    /// the client's copy of `shared_sanitizer_vectors_hold` until the client
+    /// redacts it too.
+    #[test]
+    fn every_builtin_rule_has_a_shared_vector() {
+        // Credential paths name where a credential lives, not the credential.
+        // The client also runs its scrub over identities (`reject_sensitive`
+        // on a cwd), so mirroring them would refuse every event of a session
+        // started under `~/.ssh`; the server still redacts them on delivery.
+        const SERVER_ONLY: &[&str] = &["credential_path"];
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sanitizer_vectors.json"
+        ))
+        .unwrap();
+        let mut inputs = shared_vector_strings(&vectors, "credentials");
+        for key in ["credential_fields", "key_blocks"] {
+            for vector in vectors[key].as_array().unwrap() {
+                inputs.push(vector["input"].as_str().unwrap().to_string());
+            }
+        }
+        let mut missing = Vec::new();
+        for (pattern, label) in BUILTIN_PATTERNS {
+            if SERVER_ONLY.contains(label) {
+                continue;
+            }
+            let rule = Regex::new(pattern).unwrap();
+            if !inputs.iter().any(|input| rule.is_match(input)) {
+                missing.push(format!("{label}: {pattern}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "built-in rules with no vector in tests/fixtures/sanitizer_vectors.json:\n{}",
+            missing.join("\n")
+        );
+    }
+
     /// The vectors the client companion's scrub runs too
     /// (`companions/ai-memory-client`), so the two copies cannot drift.
     #[test]
@@ -2369,14 +2794,7 @@ mod tests {
             "../../../tests/fixtures/sanitizer_vectors.json"
         ))
         .unwrap();
-        let strings = |key: &str| -> Vec<String> {
-            vectors[key]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|value| value.as_str().unwrap().to_string())
-                .collect()
-        };
+        let strings = |key: &str| shared_vector_strings(&vectors, key);
         for secret in strings("credentials") {
             let (head, tail) = secret.split_at(secret.len() / 2);
             for invisible in strings("invisibles") {
@@ -2530,6 +2948,166 @@ mod tests {
         assert_eq!(sn.scrub(&complete), "[REDACTED:private_key]");
         let unterminated = format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n");
         assert_eq!(sn.scrub(&unterminated), "[REDACTED:private_key]\n");
+    }
+
+    /// The issue's example (#2704): `credential = keychain` reads as an
+    /// auth header, though the note names no secret.
+    const REVIEWED_NOTE: &str =
+        "before a merge, run the check script (git credential = keychain helper, read-only)";
+
+    #[test]
+    fn extra_allowlist_keeps_reviewed_text_for_that_copy_only() {
+        let base = Sanitizer::builtin();
+        assert!(base.scrub(REVIEWED_NOTE).contains("[REDACTED:auth_header]"));
+
+        let exempt = base.with_extra_allowlist(&["credential = keychain".to_string()]);
+        assert_eq!(exempt.scrub(REVIEWED_NOTE), REVIEWED_NOTE);
+        // The copy leaves the sanitizer it came from as it was.
+        assert!(base.scrub(REVIEWED_NOTE).contains("[REDACTED:auth_header]"));
+        // An unrelated secret in the same text is still redacted.
+        let token = "token=ghp_FAKEfakeFAKEfakeFAKEfake012345678";
+        assert_eq!(exempt.scrub(token), "token=[REDACTED:github_token]");
+    }
+
+    #[test]
+    fn extra_allowlist_drops_blank_entries_and_never_exempts_a_private_key() {
+        let base = Sanitizer::builtin();
+        let blank = base.with_extra_allowlist(&[String::new(), "  ".to_string()]);
+        assert_eq!(blank.scrub(REVIEWED_NOTE), base.scrub(REVIEWED_NOTE));
+
+        let key = format!(
+            "{}\n{FAKE_KEY_LINE}\n{}",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
+        );
+        let exempt = base.with_extra_allowlist(&["b3Bl".to_string()]);
+        assert_eq!(exempt.scrub(&key), "[REDACTED:private_key]");
+    }
+
+    #[test]
+    fn exemption_report_counts_kept_kinds_and_names_unmatched_entries() {
+        let base = Sanitizer::builtin();
+        let key = format!(
+            "{}\n{FAKE_KEY_LINE}\n{}",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
+        );
+        let texts = [REVIEWED_NOTE, key.as_str(), "plain title"];
+        let entries = [
+            "credential = keychain".to_string(),
+            "b3Bl".to_string(),
+            "not in any text".to_string(),
+        ];
+        let report = base.exemption_report(&entries, &texts);
+        assert_eq!(report.kept, vec![("auth_header", 1)]);
+        // A private key cannot be exempted, so its entry keeps nothing.
+        assert_eq!(report.unmatched, vec!["b3Bl", "not in any text"]);
+
+        let none = base.exemption_report(&["credential = keychain".to_string()], &["no match"]);
+        assert!(none.kept.is_empty());
+        assert_eq!(none.unmatched, vec!["credential = keychain"]);
+    }
+
+    #[test]
+    fn exemption_report_rejects_cascaded_redactions_that_do_not_reduce_total_markers() {
+        // Allowing an outer or prefix fragment skips one rule only for another
+        // tier or overlapping rule to redact the secret anyway: total
+        // `[REDACTED:...]` count does not decrease, so the entry must be
+        // reported as unmatched with zero kept redactions.
+        let base = Sanitizer::builtin();
+        for (entry, text) in [
+            (
+                "Bearer",
+                "Authorization: Bearer sk-FAKEfakeFAKEfakeFAKEfake123456",
+            ),
+            (
+                "prefix_",
+                "Authorization: prefix_sk-FAKEfakeFAKEfakeFAKEfake123456",
+            ),
+            (
+                "OPENAI_API_KEY",
+                "OPENAI_API_KEY=sk-FAKEfakeFAKEfakeFAKEfake123456",
+            ),
+        ] {
+            let report = base.exemption_report(&[entry.to_string()], &[text]);
+            assert_eq!(report.unmatched, vec![entry], "{text}");
+            assert!(report.kept.is_empty(), "{text}: {:?}", report.kept);
+        }
+    }
+
+    #[test]
+    fn validate_allow_text_enforces_count_length_ignorable_control_and_alphanumeric_bounds() {
+        assert_eq!(
+            validate_allow_text(&[
+                "credential = keychain".to_string(),
+                "credential\u{200b} = keychain".to_string(),
+            ]),
+            Ok(vec!["credential = keychain".to_string()])
+        );
+
+        // Blank or zero-width-only entries.
+        for blank in ["", "   ", "\u{200b}\u{200c}\u{feff}", "  \u{200b}  "] {
+            assert_eq!(
+                validate_allow_text(&[blank.to_string()]),
+                Err(AllowTextError::Blank),
+                "{blank:?}"
+            );
+        }
+
+        // Control and bidi-override characters.
+        for ctrl in [
+            "cred\nkeychain",
+            "cred\rkeychain",
+            "cred\0keychain",
+            "cred\tkeychain",
+            "cred\x1b[31mkey",
+            "cred\u{202e}keychain",
+        ] {
+            assert_eq!(
+                validate_allow_text(&[ctrl.to_string()]),
+                Err(AllowTextError::ControlChar),
+                "{ctrl:?}"
+            );
+        }
+
+        // Trimmed non-ignorable length must be 4..=256 bytes and >= 4 chars.
+        for short_or_long in [
+            "sk-",
+            "   abc   ",
+            "ab\u{200b}\u{200b}\u{200b}",
+            "aé", // 3 bytes, 2 chars
+            "éé", // 4 bytes, 2 chars (< 4 chars)
+            &"a".repeat(257),
+            &format!("{}abcd", " ".repeat(253)),
+        ] {
+            assert_eq!(
+                validate_allow_text(&[short_or_long.to_string()]),
+                Err(AllowTextError::LengthOutOfBounds),
+                "{short_or_long:?}"
+            );
+        }
+
+        // At least one ASCII alphanumeric character is required.
+        for non_alnum in ["====", ": == :", "----", "éééé", "🔑🔑🔑🔑"] {
+            assert_eq!(
+                validate_allow_text(&[non_alnum.to_string()]),
+                Err(AllowTextError::MissingAsciiAlphanumeric),
+                "{non_alnum:?}"
+            );
+        }
+
+        // At most 16 unique entries; duplicates within 16 collapse cleanly.
+        let sixteen: Vec<String> = (0..16).map(|i| format!("token_{i:02}")).collect();
+        let mut with_dups = sixteen.clone();
+        with_dups.push("token_00".to_string());
+        assert_eq!(validate_allow_text(&with_dups), Ok(sixteen.clone()));
+
+        let mut seventeen = sixteen;
+        seventeen.push("token_16".to_string());
+        assert_eq!(
+            validate_allow_text(&seventeen),
+            Err(AllowTextError::TooManyEntries)
+        );
     }
 
     #[test]
@@ -3029,6 +3607,235 @@ mod tests {
             r#"  "clientSecret": "${CLIENT_SECRET}","#,
         ] {
             assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// Python prints a dict, and `console.log` an object, with its strings in
+    /// single quotes. The rule took only double quotes around a key or value,
+    /// so a credential printed that way matched no pattern and was stored as
+    /// written.
+    #[test]
+    fn scrubs_single_quoted_auth_values() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "FAKEfake0123456789abcdef";
+        for input in [
+            // A Python dict as `print` writes it.
+            format!("{{'user': 'admin', 'password': '{secret}'}}"),
+            // A Node object as `console.log` writes it.
+            format!("{{ user: 'admin', password: '{secret}', port: 5432 }}"),
+            format!("{{ apiKey: '{secret}', accessToken: '{secret}' }}"),
+            // Python keyword arguments and Django's `DATABASES`.
+            format!("psycopg2.connect(host='db', password='{secret}')"),
+            format!("        'PASSWORD': '{secret}',"),
+            // Single-quoted YAML and shell.
+            format!("password: '{secret}'"),
+            format!("export PASSWORD='{secret}'"),
+            // A scheme inside the quotes.
+            format!("headers: {{ Authorization: 'Basic {secret}' }}"),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:auth_header]"), "{input} -> {out}");
+        }
+        // The value ends at its closing quote, so the rest of the dict stays.
+        let dict = format!("{{'user': 'admin', 'password': '{secret}', 'port': 5432}}");
+        assert_eq!(
+            s().scrub(&dict),
+            "{'user': 'admin', '[REDACTED:auth_header]', 'port': 5432}"
+        );
+        // A lone Tier-2 marker keeps its specific label, as in double quotes.
+        assert_eq!(
+            s().scrub("{ apiKey: 'sk-leak-0123456789abcdef0123' }"),
+            "{ apiKey: '[REDACTED:api_key]' }"
+        );
+    }
+
+    /// The control: a value under the floor, an auth word that is the value
+    /// or only part of a longer name, and an apostrophe in prose stay as
+    /// written.
+    #[test]
+    fn single_quoted_values_without_a_secret_survive() {
+        for keep in [
+            "fetch(url, { credentials: 'include' })",
+            "{ password: '' }",
+            "{ type: 'password', name: 'password', autocomplete: 'current-password' }",
+            "input[type='password']",
+            "passwordHint: 'Use 8 or more characters'",
+            "the user's password isn't 'hunter2'",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// Quoted credentials containing symbols such as `@`, `#`, `$`, `!` and `;`
+    /// were skipped when a symbol fell inside the first 8 characters (or 32
+    /// for bare `token`), and truncated at the symbol with the tail left in
+    /// clear when it fell later.
+    #[test]
+    fn scrubs_quoted_auth_and_token_values_with_symbols() {
+        // Low-entropy fake fixtures so gitleaks sees no credential-shaped literal.
+        let check = |input: &str, leaked: &[&str], expected: &str| {
+            let out = s().scrub(input);
+            assert_eq!(out, expected, "{input} -> {out}");
+            for part in leaked {
+                assert!(!out.contains(part), "{part} leaked: {input} -> {out}");
+            }
+            if input.starts_with(r#"{"stdout":"#) {
+                assert!(
+                    serde_json::from_str::<serde::de::IgnoredAny>(&out).is_ok(),
+                    "invalid JSON: {out}"
+                );
+            }
+        };
+
+        check(
+            r#"{"password":"p@ssw0rd!","host":"db"}"#,
+            &["p@ssw0rd!"],
+            r#"{"[REDACTED:auth_header]","host":"db"}"#,
+        );
+        check(
+            "{'user': 'admin', 'password': 'k#9Lm$2q', 'port': 5432}",
+            &["k#9Lm$2q"],
+            "{'user': 'admin', '[REDACTED:auth_header]', 'port': 5432}",
+        );
+        check(
+            r#"{"password":"11112222!rest","host":"db"}"#,
+            &["11112222", "!rest"],
+            r#"{"[REDACTED:auth_header]","host":"db"}"#,
+        );
+        check(
+            r#"{"clientSecret":"k#9Lm$2q","tenant":"common"}"#,
+            &["k#9Lm$2q"],
+            r#"{"[REDACTED:auth_header]","tenant":"common"}"#,
+        );
+        check(
+            r#"{"password" => "p@ssw0rd!", "host" => "db"}"#,
+            &["p@ssw0rd!"],
+            r#"{"[REDACTED:auth_header]", "host" => "db"}"#,
+        );
+        check(
+            r#"{"Authorization":"Basic p@ssw0rd!","ok":true}"#,
+            &["p@ssw0rd!"],
+            r#"{"[REDACTED:auth_header]","ok":true}"#,
+        );
+        check(
+            r#"{"stdout":"{\"password\":\"11112222!rest\",\"host\":\"db\"}\n","stderr":""}"#,
+            &["11112222", "!rest"],
+            r#"{"stdout":"{\"[REDACTED:auth_header]\",\"host\":\"db\"}\n","stderr":""}"#,
+        );
+        check(
+            r#"{"token":"00001111!22223333000011112222333","ok":true}"#,
+            &["00001111!22223333000011112222333"],
+            r#"{"[REDACTED:auth_header]","ok":true}"#,
+        );
+        check(
+            "{'token': '00001111!22223333000011112222333', 'ok': true}",
+            &["00001111!22223333000011112222333"],
+            "{'[REDACTED:auth_header]', 'ok': true}",
+        );
+        check(
+            r#"{"token":"00001111222233330000111122223333!rest","ok":true}"#,
+            &["0000111122223333", "!rest"],
+            r#"{"[REDACTED:auth_header]","ok":true}"#,
+        );
+        let head = "tid=aaa";
+        let mid = "proxy-ep=https://a.test";
+        let tail = "exp=1:aaa";
+        check(
+            &format!(r#"let token = "{head};{mid};{tail}";"#),
+            &[head, tail],
+            r#"let [REDACTED:auth_header]";"#,
+        );
+        check(
+            r#"{"apiKey":"prefix!sk-leak-0123456789abcdef0123"}"#,
+            &["prefix!", "0123456789"],
+            r#"{"[REDACTED:auth_header]"}"#,
+        );
+        check(
+            r#"{"apiKey":"sk-leak-0123456789abcdef0123!tail"}"#,
+            &["0123456789", "!tail"],
+            r#"{"[REDACTED:auth_header]"}"#,
+        );
+        check(
+            "{'apiKey': 'sk-leak-0123456789abcdef0123!tail'}",
+            &["0123456789", "!tail"],
+            "{'[REDACTED:auth_header]'}",
+        );
+    }
+
+    /// Brackets, braces, whitespace and short strings keep template
+    /// placeholders, lone Tier-2 markers and prose untouched even with symbols.
+    #[test]
+    fn quoted_values_with_symbols_preserve_placeholders_and_prose() {
+        for keep in [
+            r#"{"clientSecret": "${CLIENT_SECRET}"}"#,
+            r#"{"password": "{{DB_PASSWORD}}"}"#,
+            r#"{"password": "[redacted]"}"#,
+            r#"{"apiKey": "[REDACTED:api_key]"}"#,
+            r#"{"token": "[REDACTED:gitlab_token]"}"#,
+            r#"{"password": "Use 8 or more characters"}"#,
+            r#"{"password": "a!b@c#d"}"#,
+            r#"{"token": "short!12"}"#,
+            "credentials: (optional)",
+            "Authorization: <token>",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// The quoted rules scan a value up to its closing quote, so input full of
+    /// opened quotes that never close, or of keys whose values stop short of
+    /// the floor, is the worst case for them. The scrub must stay linear in
+    /// the input: an 8x larger input may cost at most 32x the time, well
+    /// short of the 64x a quadratic scan would need, and the hostile inputs
+    /// keep their bytes or lose only the secret.
+    #[test]
+    fn quoted_value_rules_stay_linear_on_hostile_input() {
+        let sanitizer = s();
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 6] = [
+            ("unclosed double quote", |n| {
+                format!("{{\"password\":\"{}", "a!".repeat(n / 2))
+            }),
+            ("unclosed single quote", |n| {
+                format!("{{'password': '{}", "a!".repeat(n / 2))
+            }),
+            ("keys under the floor", |n| {
+                "\"password\":\"a!".repeat(n / 14)
+            }),
+            ("bare token keys", |n| " token:'ab!".repeat(n / 11)),
+            ("escaped quotes", |n| {
+                format!("password:\\\\\\\"{}", "\\".repeat(n))
+            }),
+            ("many secrets", |n| {
+                "{\"password\":\"p@ss0000w0rd!\"}".repeat(n / 28)
+            }),
+        ];
+        let fastest = |input: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let out = sanitizer.scrub(input);
+                    (started.elapsed(), out)
+                })
+                .min_by_key(|(elapsed, _)| *elapsed)
+                .unwrap()
+        };
+        for (name, shape) in shapes {
+            let small = shape(32 * 1024);
+            let large = shape(256 * 1024);
+            let (small_time, _) = fastest(&small);
+            let (large_time, out) = fastest(&large);
+            assert!(
+                large_time < small_time * 32 + std::time::Duration::from_millis(50),
+                "{name}: 32 KiB took {small_time:?}, 256 KiB took {large_time:?}"
+            );
+            if name == "many secrets" {
+                assert!(!out.contains("p@ss0000w0rd!"), "{name} leaked");
+                assert!(out.contains("[REDACTED:auth_header]"), "{name}");
+            } else {
+                assert_eq!(out, large, "{name} must stay byte-identical");
+            }
         }
     }
 

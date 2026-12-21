@@ -194,9 +194,9 @@ Core design:
   plus bounded raw-observation fallback.
 - **LLM is opt-in.** Zero-LLM mode still captures, searches (FTS5), and
   writes rule-based summaries. Providers (Anthropic, Anthropic OAuth,
-  OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, Vertex AI, OpenCode,
-  OpenAI-compatible endpoints, Cursor Agent CLI) enable consolidation, lint,
-  and the auto-improvement loop.
+  OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, Vertex AI, Amazon
+  Bedrock, OpenCode, OpenAI-compatible endpoints, Cursor Agent CLI) enable
+  consolidation, lint, and the auto-improvement loop.
 - **Per-project isolation by construction**: every row and page is keyed
   by `(workspace_id, project_id, path)`, resolved from the caller's cwd,
   a `.ai-memory.toml` marker file, or explicit scope arguments.
@@ -213,7 +213,7 @@ or prompt routing for learning review.
   workspace resolver 3. The authoritative workspace version is
   `workspace.package.version` in `Cargo.toml`.
 - **Async runtime:** `tokio` (full features).
-- **MCP/HTTP:** `rmcp` 3.9 (server SDK; MCP 2026-07-28 plus the legacy
+- **MCP/HTTP:** `rmcp` 3.13 (server SDK; MCP 2026-07-28 plus the legacy
   initialize handshake) + `axum` 0.8 for MCP HTTP, hooks,
   admin, `/api/v1`, and the built-in `/web` UI; `tower` / `tower-http`.
 - **Store:** `rusqlite` (bundled SQLite, backup API), `refinery`

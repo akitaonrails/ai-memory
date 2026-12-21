@@ -1997,7 +1997,11 @@ async fn assert_messages_keep_canonical_twin_nonempty(mailbox: ai_memory_core::M
         subject: Some("pending work".into()),
         body: "The legacy project still owns this message.".into(),
         nature: MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
+        expires_at: None,
+        broadcast: false,
     };
     let unrelated = store
         .writer

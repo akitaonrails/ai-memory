@@ -344,10 +344,11 @@ Uma chave só é posta de lado quando a falha é daquela chave:
 | `400`, `401` ou `403` simples, `5xx`, erros de transporte | Não, o erro volta na hora |
 
 Um `401` simples mantém a regra acima: é uma chave a corrigir, não a contornar.
-Quando a pausa termina, a próxima chamada real testa a chave de novo, então uma
-primária recarregada volta a responder sem reiniciar. Quando todas as chaves
-estão em pausa, a chamada testa a primária e devolve o erro dela. As pausas
-ficam em memória; reiniciar as limpa.
+Falhas sobrepostas na mesma chave mantêm o prazo mais tardio da pausa. Quando a
+pausa termina, a próxima chamada real testa a chave de novo, então uma primária
+recarregada volta a responder sem reiniciar. Quando todas as chaves estão em
+pausa, a chamada testa a primária e devolve o erro dela. Reiniciar limpa as
+pausas.
 
 Cada nome é lido uma vez do retrato do ambiente que `Config::load` tira. Uma
 variável ausente ou vazia interrompe o `ai-memory serve` ao montar o embedder,

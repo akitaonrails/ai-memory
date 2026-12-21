@@ -259,6 +259,23 @@ describe("pages", () => {
       memory.pages.patch({ ...globalPatch, global: true, scope: OTHER }),
       ArgumentError,
     );
+    await memory.pages.patch({
+      path: "decisions/adr-1.md",
+      expectedPageId: payloads.PAGE_ID,
+      pinned: false,
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      path: "decisions/adr-1.md",
+      expected_page_id: payloads.PAGE_ID,
+      edits: [],
+      pinned: false,
+    });
+    await assert.rejects(
+      memory.pages.patch({ path: "decisions/adr-1.md", expectedPageId: payloads.PAGE_ID }),
+      ArgumentError,
+    );
   });
 
   it("read by path or query, never both, and decodes the page", async () => {
@@ -749,24 +766,53 @@ describe("handoffs", () => {
 });
 
 describe("messages", () => {
+  it("send marks broadcast mail and refuses it with toSession", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      broadcast: true,
+    }));
+    const sent = await memory.messages.send({ to: OTHER, broadcast: true, body: "for everyone" });
+    assert.equal(server.lastArgs()["broadcast"], true);
+    assert.equal(sent.broadcast, true);
+    await memory.messages.send({ to: OTHER, broadcast: false, body: "ordinary" });
+    assert.equal(server.lastArgs()["broadcast"], undefined);
+    await assert.rejects(
+      memory.messages.send({ to: OTHER, broadcast: true, toSession: "s", body: "b" }),
+      ArgumentError,
+    );
+    server.tools.set("memory_message_list", () => ({
+      messages: [{ ...payloads.messageRow, broadcast: true, claimed_by_caller: true }],
+    }));
+    const listed = await memory.messages.list();
+    assert.equal(listed.messages[0]?.broadcast, true);
+    assert.equal(listed.messages[0]?.claimedByCaller, true);
+  });
+
   it("send uses the client scope as sender and names the recipient", async () => {
     const { server, memory } = setup();
-    server.tools.set("memory_message_send", () => ({ message_id: payloads.MESSAGE_ID }));
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      expires_at: "2026-12-31T23:59:59.999999Z",
+    }));
     const sent = await memory.messages.send({
       to: OTHER,
       toAgent: "codex",
       toSession: "codex-session-a",
+      expiresAt: "2026-12-31",
       fromAgent: "claude-code",
       body: "please do X",
       subject: "hi",
       nature: "measured",
       evidence: "tests/export.test.ts:42",
+      intent: "information",
     });
     assert.deepEqual(server.lastArgs(), {
       to_workspace: "demo",
       to_project: "other",
       to_agent: "codex",
       to_session: "codex-session-a",
+      expires_at: "2026-12-31",
       from_workspace: "demo",
       from_project: "app",
       from_agent: "claude-code",
@@ -774,10 +820,31 @@ describe("messages", () => {
       subject: "hi",
       nature: "measured",
       evidence: "tests/export.test.ts:42",
+      intent: "information",
     });
     assert.equal(sent.messageId, payloads.MESSAGE_ID);
+    assert.equal(sent.expiresAt, "2026-12-31T23:59:59.999999Z");
+    assert.equal(sent.broadcast, false);
     assert.equal(sent.truncated, undefined);
     assert.equal(sent.truncatedFields, undefined);
+  });
+
+  it("routes to an environment label and declares one on list and pop", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      to_environment: "laptop",
+    }));
+    const sent = await memory.messages.send({ to: OTHER, toEnvironment: "laptop", body: "b" });
+    assert.equal(server.lastArgs()?.["to_environment"], "laptop");
+    assert.equal(sent.toEnvironment, "laptop");
+    server.tools.set("memory_message_pop", () => ({
+      message: { ...payloads.messageRow, to_environment: "laptop", state: "claimed" },
+    }));
+    const popped = await memory.messages.pop({ environment: "laptop" });
+    assert.equal(server.lastArgs()?.["environment"], "laptop");
+    assert.equal(popped.message?.toEnvironment, "laptop");
+    await assert.rejects(memory.messages.list({ environment: "laptop" }), /claimableOnly/);
   });
 
   it("send decodes the truncation report", async () => {
@@ -807,8 +874,13 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.body, "please do X");
     assert.equal(listed.messages[0]?.nature, "reported");
     assert.equal(listed.messages[0]?.evidence, "source message 42");
+    assert.equal(listed.messages[0]?.intent, "action_requested");
     assert.equal(listed.messages[0]?.toAgent, null);
     assert.equal(listed.messages[0]?.toSession, null);
+    assert.equal(listed.messages[0]?.toEnvironment, null);
+    assert.equal(listed.messages[0]?.expiresAt, null);
+    assert.equal(listed.messages[0]?.broadcast, false);
+    assert.equal(listed.messages[0]?.claimedByCaller, undefined);
     const paged = await memory.messages.list({
       box: "outbox",
       limit: 3,
@@ -823,6 +895,46 @@ describe("messages", () => {
     });
     assert.equal(paged.messages[0]?.body, "please do X");
     await assert.rejects(memory.messages.list({ afterId: "" }), ArgumentError);
+    await memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "codex-session-a" });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      claimable_only: true,
+      agent: "codex",
+      session_id: "codex-session-a",
+    });
+    await assert.rejects(memory.messages.list({ agent: "codex" }), ArgumentError);
+    await assert.rejects(
+      memory.messages.list({ claimableOnly: true, box: "outbox" }),
+      ArgumentError,
+    );
+    server.tools.set("memory_message_list", () => ({
+      receipt: {
+        message_id: payloads.MESSAGE_ID,
+        result: "claimed_by_caller",
+        claimed_at: "2026-12-19T10:00:00Z",
+      },
+    }));
+    const receipt = await memory.messages.receipt({
+      messageId: payloads.MESSAGE_ID,
+      sessionId: "codex-session-a",
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      receipt_for: payloads.MESSAGE_ID,
+      session_id: "codex-session-a",
+    });
+    assert.equal(receipt.result, "claimed_by_caller");
+    assert.equal(receipt.claimedAt, "2026-12-19T10:00:00Z");
+    server.tools.set("memory_message_list", () => ({
+      receipt: { message_id: payloads.MESSAGE_ID, result: "unknown" },
+    }));
+    const unknown = await memory.messages.receipt({ messageId: payloads.MESSAGE_ID });
+    assert.equal(unknown.result, "unknown");
+    assert.equal(unknown.claimedAt, undefined);
+    await assert.rejects(memory.messages.receipt({ messageId: "" }), ArgumentError);
+    server.tools.set("memory_message_list", () => ({ messages: [payloads.messageRow] }));
     const popped = await memory.messages.pop({
       messageId: payloads.MESSAGE_ID,
       agent: "codex",
@@ -885,6 +997,35 @@ describe("reads", () => {
     assert.equal(briefing.recentSessions[0]?.sessionId, "09db5007-256a-5d22-970e-c9deb0081218");
     assert.equal(briefing.recentSessions[0]?.ended, false);
     assert.equal(briefing.recentSessions[0]?.current, false);
+    assert.equal(briefing.recentSessions[0]?.leaseState, undefined);
+    assert.equal(briefing.observedAt, undefined);
+  });
+
+  it("briefing sends include_lease_state only when set and decodes lease states", async () => {
+    const { server, memory } = setup();
+    const [entry] = payloads.briefing.recent_sessions;
+    server.tools.set("memory_briefing", () => ({
+      ...payloads.briefing,
+      observed_at: "2026-10-13T15:30:00Z",
+      recent_sessions: [
+        { ...entry, lease_state: "current" },
+        { ...entry, lease_state: "expired" },
+        { ...entry, lease_state: "some-future-state" },
+      ],
+    }));
+    const briefing = await memory.briefing({ includeLeaseState: true });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      include_lease_state: true,
+    });
+    assert.equal(briefing.observedAt, "2026-10-13T15:30:00Z");
+    assert.deepEqual(
+      briefing.recentSessions.map((s) => s.leaseState),
+      ["current", "expired", "unknown"],
+    );
+    await memory.briefing({ includeLeaseState: false });
+    assert.deepEqual(server.lastArgs(), { workspace: "demo", project: "app" });
   });
 
   it("explore without a provider returns the briefing and a reason", async () => {
@@ -1155,6 +1296,7 @@ describe("wire names", () => {
           { op: "add_section", anchor: "## B", content: "c" },
           { op: "replace_section", anchor: "C", sectionSha256: "h", content: "d" },
         ],
+        pinned: true,
       }),
       memory.pages.patch({
         path: "global",
@@ -1185,7 +1327,12 @@ describe("wire names", () => {
       memory.query({ query: "q", global: true }),
       memory.status(),
       memory.recent({ limit: 1, pathPrefix: "decisions/" }),
-      memory.briefing({ recentPagesLimit: 1, recentSessionsLimit: 1, settledFirst: true }),
+      memory.briefing({
+        recentPagesLimit: 1,
+        recentSessionsLimit: 1,
+        settledFirst: true,
+        includeLeaseState: true,
+      }),
       memory.explore({ focus: "f", recentPagesLimit: 1, reasoning: "low" }),
       memory.observations({
         sessionId: "s",
@@ -1212,15 +1359,21 @@ describe("wire names", () => {
         to: OTHER,
         toAgent: "codex",
         toSession: "s",
+        expiresAt: "2999-01-01",
         from: SCOPE,
         fromAgent: "claude-code",
         body: "b",
         subject: "s",
         nature: "measured",
         evidence: "test:1",
+        intent: "action_requested",
       }),
+      memory.messages.send({ to: OTHER, from: SCOPE, broadcast: true, body: "b" }),
+      memory.messages.send({ to: OTHER, from: SCOPE, toEnvironment: "laptop", body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
-      memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
+      memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s", environment: "laptop" }),
+      memory.messages.receipt({ messageId: "m", agent: "codex", sessionId: "s" }),
+      memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s", environment: "laptop" }),
       memory.messages.cancel({ messageId: "m" }),
     ];
     await Promise.allSettled(calls);

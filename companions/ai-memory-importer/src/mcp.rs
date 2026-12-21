@@ -17,6 +17,16 @@ use crate::ImportClient;
 
 /// Bound on server text echoed to the terminal or a manifest.
 const ERROR_PREVIEW: usize = 300;
+/// Bound on an MCP, write-page, or hook-batch response body buffered from the
+/// server.
+///
+/// `Response::text`/`bytes`/`json` buffer whatever the peer sends, so a hostile
+/// or broken server could exhaust the importer; the relay caps its ack body the
+/// same way (`MAX_ACK_BYTES`). Four MiB clears the server's own 64 KiB
+/// `memory_read_page` cap with room for JSON framing.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Bound on the destination page-listing response body (`/api/v1/.../pages`).
+pub(crate) const MAX_LISTING_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// JSON-RPC `invalid_request`, the code a failed precondition carries.
 const INVALID_REQUEST: i64 = -32600;
 const MCP_SESSION_ID: &str = "mcp-session-id";
@@ -380,10 +390,7 @@ impl ImportClient {
             .await
             .map_err(|e| anyhow!("MCP {method} request failed: {e}"))?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
+        let text = read_capped_body(response, method).await?;
         if !status.is_success() {
             bail!("MCP {method} returned HTTP {status}: {}", preview(&text));
         }
@@ -449,10 +456,7 @@ impl ImportClient {
                     .ok_or_else(|| anyhow!("MCP initialize returned an invalid session id"))
             })
             .transpose()?;
-        let text = response
-            .text()
-            .await
-            .context("reading the MCP initialize response failed")?;
+        let text = read_capped_body(response, "initialize").await?;
         if !status.is_success() {
             bail!("MCP initialize returned HTTP {status}: {}", preview(&text));
         }
@@ -487,7 +491,9 @@ impl ImportClient {
                 .context("MCP initialized notification failed")?;
             if !response.status().is_success() {
                 let status = response.status();
-                let text = response.text().await.unwrap_or_default();
+                let text = read_capped_body(response, "initialized notification")
+                    .await
+                    .unwrap_or_default();
                 bail!(
                     "MCP initialized notification returned HTTP {status}: {}",
                     preview(&text)
@@ -501,6 +507,54 @@ impl ImportClient {
             .map_err(|_| anyhow!("MCP session state is unavailable"))? = Some(session.clone());
         Ok(session)
     }
+}
+
+/// Read a response body up to `limit` bytes, checking `Content-Length` up front
+/// and enforcing `limit` across streamed chunks.
+pub(crate) async fn read_capped_bytes(
+    mut response: reqwest::Response,
+    label: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        bail!("{label} response exceeds {limit} bytes");
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("reading the {label} response failed: {e}"))?;
+        let Some(chunk) = chunk else { break };
+        if body.len().saturating_add(chunk.len()) > limit {
+            bail!("{label} response exceeds {limit} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Read and deserialize a JSON response body up to `limit` bytes.
+pub(crate) async fn read_capped_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    label: &str,
+    limit: usize,
+) -> Result<T> {
+    let body = read_capped_bytes(response, label, limit).await?;
+    serde_json::from_slice(&body).map_err(|e| anyhow!("decoding the {label} response failed: {e}"))
+}
+
+/// Read an MCP response body, refusing one larger than [`MAX_RESPONSE_BYTES`].
+///
+/// The client cannot use `Response::text`/`bytes`, which buffer whatever the
+/// peer sends; `Response::chunk` bounds the read one chunk at a time.
+async fn read_capped_body(response: reqwest::Response, method: &str) -> Result<String> {
+    let label = format!("MCP {method}");
+    let body = read_capped_bytes(response, &label, MAX_RESPONSE_BYTES).await?;
+    String::from_utf8(body).map_err(|e| anyhow!("MCP {method} response was not UTF-8: {e}"))
 }
 
 /// The typed precondition failure in a JSON-RPC error, if that is what it is.
@@ -593,5 +647,222 @@ mod tests {
         let shown = preview(&format!("\u{1b}[31m{}", "x".repeat(1_000)));
         assert!(!shown.contains('\u{1b}'));
         assert_eq!(shown.chars().count(), ERROR_PREVIEW);
+    }
+
+    async fn drain_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = Vec::new();
+        let mut scratch = [0_u8; 4096];
+        let mut expected_total = None;
+        loop {
+            let n = stream.read(&mut scratch).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&scratch[..n]);
+            if expected_total.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let header_end = pos + 4;
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(header_end + content_len);
+            }
+            if let Some(total) = expected_total
+                && buf.len() >= total
+            {
+                break;
+            }
+        }
+        buf
+    }
+
+    async fn write_chunked_huge(stream: &mut tokio::net::TcpStream, total_bytes: usize) {
+        use tokio::io::AsyncWriteExt as _;
+
+        if stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let chunk = [b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < total_bytes {
+            let len = (total_bytes - sent).min(chunk.len());
+            let prefix = format!("{len:x}\r\n");
+            if stream.write_all(prefix.as_bytes()).await.is_err()
+                || stream.write_all(&chunk[..len]).await.is_err()
+                || stream.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+            sent += len;
+        }
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn write_content_length_huge(stream: &mut tokio::net::TcpStream, total_bytes: usize) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {total_bytes}\r\nconnection: close\r\n\r\n"
+        );
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let chunk = [b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < total_bytes {
+            let len = (total_bytes - sent).min(chunk.len());
+            if stream.write_all(&chunk[..len]).await.is_err() {
+                return;
+            }
+            sent += len;
+        }
+        let _ = stream.shutdown().await;
+    }
+
+    async fn write_json_response(
+        stream: &mut tokio::net::TcpStream,
+        extra_headers: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_response_body_is_refused() {
+        use tokio::net::TcpListener;
+
+        // Nine MiB is well over the 4 MiB MCP bound.
+        const HUGE: usize = 9 * 1024 * 1024;
+        let init_ok = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": {"name": "mock", "version": "3.7.4"}
+            }
+        })
+        .to_string();
+
+        // (1) Oversized `initialize` declared via Content-Length.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut stream).await;
+            write_content_length_huge(&mut stream, HUGE).await;
+        });
+        let (client, _) =
+            crate::ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+        let err = client
+            .mcp_request("tools/list", json!({}))
+            .await
+            .expect_err("Content-Length over cap must be refused");
+        assert!(
+            err.to_string().contains("MCP initialize response exceeds"),
+            "{err}"
+        );
+        server.await.unwrap();
+
+        // (2) Oversized `initialize` streamed via Transfer-Encoding: chunked.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut stream).await;
+            write_chunked_huge(&mut stream, HUGE).await;
+        });
+        let (client, _) =
+            crate::ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+        let err = client
+            .mcp_request("tools/list", json!({}))
+            .await
+            .expect_err("chunked body over cap must be refused");
+        assert!(
+            err.to_string().contains("MCP initialize response exceeds"),
+            "{err}"
+        );
+        server.await.unwrap();
+
+        // (3) Valid `initialize` + `notifications/initialized`, oversized `tools/list`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let init_body = init_ok.clone();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut s1).await;
+            write_json_response(&mut s1, "mcp-session-id: sess-1\r\n", &init_body).await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut s2).await;
+            write_json_response(&mut s2, "", "").await;
+
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut s3).await;
+            write_chunked_huge(&mut s3, HUGE).await;
+        });
+        let (client, _) =
+            crate::ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+        let err = client
+            .mcp_request("tools/list", json!({}))
+            .await
+            .expect_err("oversized post-initialize response must be refused");
+        assert!(
+            err.to_string().contains("MCP tools/list response exceeds"),
+            "{err}"
+        );
+        server.await.unwrap();
+
+        // (4) Control: legitimate under-cap JSON-RPC response succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut s1).await;
+            write_json_response(&mut s1, "mcp-session-id: sess-2\r\n", &init_ok).await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut s2).await;
+            write_json_response(&mut s2, "", "").await;
+
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = drain_http_request(&mut s3).await;
+            let tools = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": [{"name": "memory_write_page"}]}
+            })
+            .to_string();
+            write_json_response(&mut s3, "", &tools).await;
+        });
+        let (client, _) =
+            crate::ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+        let ok = client.mcp_request("tools/list", json!({})).await.unwrap();
+        assert_eq!(ok["tools"][0]["name"], "memory_write_page");
+        server.await.unwrap();
     }
 }

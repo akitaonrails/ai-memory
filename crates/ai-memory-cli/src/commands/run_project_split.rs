@@ -136,7 +136,7 @@ impl fmt::Display for ProjectSplit {
 impl std::error::Error for ProjectSplit {}
 
 fn today() -> String {
-    jiff::Zoned::now().strftime("%Y%m%d").to_string()
+    jiff::ZonedDateTime::now().strftime("%Y%m%d").to_string()
 }
 
 /// Ask on the terminal whether to apply the repair, defaulting to yes.

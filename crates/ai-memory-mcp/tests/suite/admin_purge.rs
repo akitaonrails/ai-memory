@@ -2390,7 +2390,11 @@ async fn purge_messages_previews_then_removes_only_old_finished_mail() {
         subject: None,
         body: body.into(),
         nature: ai_memory_core::MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
+        expires_at: None,
+        broadcast: false,
     };
     let old = store.writer.insert_message(send("old")).await.unwrap();
     store
@@ -2540,7 +2544,11 @@ async fn purge_messages_confirm_true_and_dry_run_true_still_only_previews() {
             subject: None,
             body: "old finished".into(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap();

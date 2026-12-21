@@ -7,6 +7,48 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::error::{LlmError, LlmResult};
 
+/// Upper bound on a credential file read. Credential JSON is small (even
+/// an ADC service-account key is a few KiB); the cap exists so a
+/// misconfigured path — a multi-GB file, a FIFO, a dangling symlink target —
+/// fails with a size error instead of an unbounded allocation. Bound the
+/// read itself (`take`), not a `metadata` length, which races a file that
+/// grows between stat and read. Mirrors `api_key_file`.
+pub(crate) const MAX_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Why a capped credential read failed, so each caller keeps its own
+/// error wording for the I/O case.
+#[derive(Debug)]
+pub(crate) enum CappedReadError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .map_err(CappedReadError::Io)?
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(CappedReadError::Io)?;
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(CappedReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
+/// [`read_capped`] for the shared auth file, with its error wording.
+fn read_auth_file(path: &Path) -> LlmResult<Vec<u8>> {
+    read_capped(path).map_err(|error| match error {
+        CappedReadError::TooLarge => LlmError::Auth(format!(
+            "auth file {} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
+            path.display()
+        )),
+        CappedReadError::Io(e) => LlmError::Auth(format!("read auth file {}: {e}", path.display())),
+    })
+}
+
 pub(crate) fn load_entry<T>(path: &Path, key: &str) -> LlmResult<Option<T>>
 where
     T: DeserializeOwned,
@@ -14,8 +56,7 @@ where
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = std::fs::read(path)
-        .map_err(|e| LlmError::Auth(format!("read auth file {}: {e}", path.display())))?;
+    let bytes = read_auth_file(path)?;
     let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|e| LlmError::Auth(format!("parse auth file {}: {e}", path.display())))?;
     let Some(entry) = value.as_object_mut().and_then(|obj| obj.remove(key)) else {
@@ -57,8 +98,7 @@ where
     T: Serialize,
 {
     let mut root = if path.exists() {
-        let bytes = std::fs::read(path)
-            .map_err(|e| LlmError::Auth(format!("read auth file {}: {e}", path.display())))?;
+        let bytes = read_auth_file(path)?;
         serde_json::from_slice::<serde_json::Value>(&bytes)
             .map_err(|e| LlmError::Auth(format!("parse auth file {}: {e}", path.display())))?
     } else {
@@ -112,18 +152,47 @@ fn write_auth_file(path: &Path, value: &serde_json::Value) -> LlmResult<()> {
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value)?;
     {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| LlmError::Auth(format!("chmod auth tmp {}: {e}", tmp.display())))?;
-        }
+        #[cfg(windows)]
+        let mut file = {
+            // Windows has no mode bits, so the temp file inherits its
+            // parent's access list; a read grant above the data dir would
+            // reach the token. Share mode 0 keeps every other opener out
+            // while this handle is held (changing the access list is not a
+            // shared-access request, so `icacls` still gets through), and
+            // the old contents are only truncated once the narrowing
+            // succeeded. Mirrors `config.rs` `write_secret_bytes`.
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&tmp)
+                .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
+            crate::owner_only::restrict_to_owner(&tmp)
+                .map_err(|e| LlmError::Auth(format!("restrict auth tmp {}: {e}", tmp.display())))?;
+            file.set_len(0)
+                .map_err(|e| LlmError::Auth(format!("truncate auth tmp {}: {e}", tmp.display())))?;
+            file
+        };
+        #[cfg(not(windows))]
+        let mut file = {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| LlmError::Auth(format!("open auth tmp {}: {e}", tmp.display())))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        LlmError::Auth(format!("chmod auth tmp {}: {e}", tmp.display()))
+                    })?;
+            }
+            file
+        };
         file.write_all(&bytes)
             .map_err(|e| LlmError::Auth(format!("write auth tmp {}: {e}", tmp.display())))?;
         file.sync_all()
@@ -166,6 +235,21 @@ mod tests {
             refresh: "refresh-y".into(),
             expires: 1_700_000_000_000,
         }
+    }
+
+    #[test]
+    fn read_capped_bounds_allocation_and_reports_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.json");
+        std::fs::write(&small, b"{}").unwrap();
+        assert_eq!(read_capped(&small).unwrap(), b"{}");
+
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b'x'; (MAX_CREDENTIAL_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(matches!(read_capped(&big), Err(CappedReadError::TooLarge)));
+
+        let missing = dir.path().join("missing.json");
+        assert!(matches!(read_capped(&missing), Err(CappedReadError::Io(_))));
     }
 
     #[test]
@@ -322,6 +406,98 @@ mod tests {
         assert!(path.exists());
         save_entry::<TestEntry>(&path, "test", None).unwrap();
         assert!(!path.exists(), "last-entry removal deletes the auth file");
+    }
+
+    /// The real data dir path is canonical, so on Windows it carries the
+    /// verbatim prefix; the restricted write must still succeed there.
+    #[cfg(windows)]
+    #[test]
+    fn saved_file_is_restricted_through_a_canonical_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        assert!(data.to_string_lossy().starts_with(r"\\?\"), "{data:?}");
+        let path = data.join("auth.json");
+        save_entry(&path, "test", Some(sample_entry())).unwrap();
+        assert!(path.exists());
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    /// A credential file beside a data dir another local account can read must
+    /// not carry that grant itself, and no staging file may outlive the write.
+    #[cfg(windows)]
+    #[test]
+    fn saved_file_drops_a_read_grant_inherited_from_above() {
+        use std::path::Path;
+
+        use crate::owner_only::{current_account_sid, windows_system32_tool};
+
+        fn allowed_sids(path: &Path) -> Vec<String> {
+            let scratch = tempfile::tempdir().unwrap();
+            let saved = scratch.path().join("acl.txt");
+            let output = std::process::Command::new(windows_system32_tool("icacls.exe"))
+                .arg(path)
+                .arg("/save")
+                .arg(&saved)
+                .arg("/q")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "icacls /save failed: {output:?}");
+            let raw = std::fs::read(&saved).unwrap();
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            let sddl = text.lines().nth(1).unwrap_or_default().to_owned();
+            let dacl = sddl.split("D:").nth(1).unwrap_or_default();
+            let dacl = dacl.split("S:").next().unwrap_or_default();
+            dacl.split('(')
+                .skip(1)
+                .filter_map(|ace| {
+                    let fields: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
+                    (fields.first() == Some(&"A")).then(|| fields.last().unwrap().to_string())
+                })
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let grant = std::process::Command::new(windows_system32_tool("icacls.exe"))
+            .arg(&data)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R", "/q"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "{grant:?}");
+        let control = data.join("control.txt");
+        std::fs::write(&control, "not a secret").unwrap();
+        assert!(
+            allowed_sids(&control)
+                .iter()
+                .any(|sid| sid == "BU" || sid == "S-1-5-32-545"),
+            "the test grant must reach a plain file in the data dir"
+        );
+
+        let path = data.join("auth.json");
+        save_entry(&path, "test", Some(sample_entry())).unwrap();
+
+        // `icacls /save` SDDL abbreviates the built-in local Administrator
+        // (`S-1-5-21-...-500`, which GitHub Actions Windows runners use) as `LA`.
+        let owner = current_account_sid().unwrap();
+        let owner = if owner.starts_with("S-1-5-21-") && owner.ends_with("-500") {
+            "LA".to_owned()
+        } else {
+            owner
+        };
+        let sids = allowed_sids(&path);
+        assert!(
+            !sids.is_empty() && sids.iter().all(|sid| *sid == owner),
+            "the auth file must be readable by the owner alone, got {sids:?}"
+        );
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "no staging file may outlive the write"
+        );
     }
 
     #[cfg(unix)]

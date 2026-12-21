@@ -161,6 +161,8 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | IBM Bob | Supported |
 | Qwen Code | Supported |
 | Qoder | Supported |
+| MiniMax Code | Supported |
+| Junie CLI | Supported |
 | VS Code Copilot | MCP-only |
 | Zed | MCP-only |
 | DeepSeek Harness (DSH) | Hooks + MCP |
@@ -418,7 +420,7 @@ docker run -d --name ai-memory \
 # 3. Wire your agent CLI in two commands. The wrapper takes care of
 #    mounts and each client's config-path detection. Re-run with
 #    `--agent codex`, `--agent command-code`, `--agent devin`, `--agent opencode`, `--agent gemini-cli`,
-#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent omp`,
+#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent mcode`, `--agent omp`,
 #    `--agent oh-my-pi`, `--client cursor`,
 #    `--client gemini-cli`, `--client grok`, `--client kiro-cli`,
 #    `--client cline`, `--client freebuff`, etc.
@@ -553,8 +555,9 @@ This flake ships a NixOS module (`nixosModules.default`) with a
 (`nologin`, no linger) plus a hardened systemd sandbox
 (`ProtectSystem = "strict"`, empty capability sets,
 `MemoryDenyWriteExecute`, `RestrictAddressFamilies`, and the rest; see
-[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). Packaged FHS units
-under `packaging/systemd/` keep their existing lighter hardening.
+[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). The packaged FHS
+system unit under `packaging/systemd/` carries the same sandbox; the user
+unit keeps the lighter set because a user manager cannot drop capabilities.
 The flake exports packages for `x86_64-linux`, `aarch64-linux`, and
 `aarch64-darwin`. Intel macOS remains supported by the release tarball and
 Homebrew, but not by the pinned Nixpkgs revision.
@@ -649,7 +652,8 @@ readable wiki pages; the next session starts with a handoff.
 - Run `ai-memory bootstrap` once when adopting an existing project with
   months of history.
 - Start the server with `--enable-web` for a read-only browser view of
-  the wiki, a link graph at `/web/graph`, a root/operator managed-workstream
+  the wiki with [Mermaid diagrams](docs/features.md#mermaid-diagrams-in-wiki-pages),
+  a link graph at `/web/graph`, a root/operator managed-workstream
   overview at `/web/workstreams`,
   and a JSON API under `/api/v1`. On a server with a bearer token
   and no user accounts (every fresh install), the browser asks for a username
@@ -747,7 +751,7 @@ identity/SSO, and offline-install questions specifically, see
 Optional. Everything works with zero LLM calls; adding a provider
 upgrades session summaries and enables semantic search. Anthropic,
 OpenAI (including OAuth), Codex CLI credential reuse, GitHub Copilot, Gemini
-(through AI Studio or Vertex AI), OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
+(through AI Studio or Vertex AI), Amazon Bedrock, OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
 any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, with optional rotating
 `llm_api_key_file`) are supported for consolidation; local in-process
 (`all-MiniLM-L6-v2` default, or checksum-pinned `multilingual-e5-small` or `bge-small-en-v1.5`),
@@ -755,8 +759,9 @@ OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
 and optional post-fusion reranking via zero-API local cross-encoder
 (`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
 Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
-explicit gateway), or any Cohere-style `/rerank` endpoint
-(`reranker = "rerank-api"`). Configuration lives
+explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
+direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+endpoint (`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 
 For optional synthesized query answers, operators can set

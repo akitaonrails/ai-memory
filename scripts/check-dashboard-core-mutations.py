@@ -35,8 +35,8 @@ CASES = [
     {
         "name": "advance-usage-before-enqueue", "file": "crates/ai-memory-cli/src/commands/hook.rs",
         "start": "        if !antigravity_turn_only {", "end": "        if let Some(prompts) = antigravity_prompts",
-        "before": "if hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_err()",
-        "after": "if { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }.is_err()",
+        "before": "let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))",
+        "after": "let queued = { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }",
         "command": ["cargo", "test", "-p", "ai-memory-cli", "--test", "suite", "native_hook_recovers_a_response_backlog_and_does_not_advance_on_spool_failure"],
     },
     {
@@ -97,29 +97,29 @@ CASES = [
     },
     {
         "name": "allow-the-wrong-harness-to-claim", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn pop_message_in_transaction(", "end": "/// Cancel",
-        "replacements": [("(to_agent IS NULL OR to_agent = ?3)", "(?3 IS NOT NULL)", 2), ("(to_agent IS NULL OR to_agent = ?4)", "(?4 IS NOT NULL)", 1)],
+        "start": "pub(crate) const CLAIMABLE_MESSAGE_PREDICATE", "end": "/// For a listing read",
+        "replacements": [("(to_agent IS NULL OR to_agent = :agent)", "(:agent IS NOT NULL)", 1)],
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "addressed_messages_are_claimed_once_only_by_the_selected_harness"],
     },
     {
         "name": "edit-mail-with-read-only-mailbox", "file": "crates/ai-memory-web/src/routes/inbox.rs",
         "start": "async fn editable_message(", "end": "/// Take a queued message",
-        "before": "&input.project,\n        writer.viewer,\n        ProjectAccess::Write",
-        "after": "&input.project,\n        writer.viewer,\n        ProjectAccess::Read",
+        "before": "&input.project,\n        writer.caller,\n        ProjectAccess::Write",
+        "after": "&input.project,\n        writer.caller,\n        ProjectAccess::Read",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_edit_needs_write_access_to_the_sender_project_too"],
     },
     {
         "name": "edit-mail-with-read-only-sender", "file": "crates/ai-memory-web/src/routes/inbox.rs",
         "start": "async fn editable_message(", "end": "/// Take a queued message",
-        "before": "&origin.project_name,\n        writer.viewer,\n        ProjectAccess::Write",
-        "after": "&origin.project_name,\n        writer.viewer,\n        ProjectAccess::Read",
+        "before": "&origin.project_name,\n        writer.caller,\n        ProjectAccess::Write",
+        "after": "&origin.project_name,\n        writer.caller,\n        ProjectAccess::Read",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_edit_needs_write_access_to_the_sender_project_too"],
     },
     {
         "name": "hold-foreign-mail-for-editing", "file": "crates/ai-memory-store/src/ops.rs",
         "start": "pub fn begin_message_edit(", "end": "/// Put an `editing` message",
-        "before": "to_workspace_id = ?2 AND to_project_id = ?3",
-        "after": "?2 IS NOT NULL AND ?3 IS NOT NULL",
+        "before": "to_workspace_id = :ws AND to_project_id = :proj",
+        "after": ":ws IS NOT NULL AND :proj IS NOT NULL",
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "a_message_being_edited_leaves_the_queue_until_it_is_saved"],
     },
     {
@@ -142,8 +142,8 @@ CASES = [
     },
     {
         "name": "claim-mail-held-for-editing", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn pop_message_in_transaction(", "end": "/// Cancel",
-        "replacements": [("state = 'pending'", "state IN ('pending', 'editing')", 3)],
+        "start": "pub(crate) const CLAIMABLE_MESSAGE_PREDICATE", "end": "/// For a listing read",
+        "replacements": [("state = 'pending'", "state IN ('pending', 'editing')", 1)],
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "a_message_being_edited_leaves_the_queue_until_it_is_saved"],
     },
 ]

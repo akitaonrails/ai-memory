@@ -35,12 +35,14 @@
   {% if last_href != "" %}<a href="{{ last_href }}" class="text-green" rel="last">{{ i18n.text("web-last") }}</a>{% else %}<span class="text-line">{{ i18n.text("web-last") }}</span>{% endif %}
   <form action="{{ session_href }}" method="get" class="flex items-center gap-2 ml-auto">
     <input type="hidden" name="limit" value="{{ limit }}">
+    <span id="scrub-filters" hidden>{% for (name, value) in response_fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}</span>
     <label for="scrub-at" class="text-muted">{{ i18n.text("web-jump-to") }}</label>
     <input id="scrub-range" type="range" min="1" max="{{ total }}" value="{{ jump_value }}" hidden aria-label="{{ i18n.text("web-scrub-through-the-session") }}" class="w-32 sm:w-48">
     <input id="scrub-at" name="at" type="number" min="1" max="{{ total }}" value="{{ jump_value }}"
            class="field-control w-20">
     <button type="submit" class="secondary-button">{{ i18n.text("web-go") }}</button>
   </form>
+  {% if full_bodies_href != "" %}<a id="full-bodies" href="{{ full_bodies_href }}" class="basis-full text-xs text-green">{{ i18n.text("web-show-full-observation-bodies") }}</a>{% endif %}
 </nav>
 
 {% if observations.is_empty() %}
@@ -51,7 +53,7 @@
   <li id="obs-{{ obs.position }}" data-position="{{ obs.position }}" tabindex="-1"
       class="observation-item rounded border border-line bg-surface p-3">
     <div class="flex flex-wrap items-center gap-2 mb-2 text-xs text-muted">
-      <a href="{{ session_href }}?at={{ obs.position }}&amp;limit={{ limit }}#obs-{{ obs.position }}" class="font-mono text-muted hover:text-green">#{{ obs.position }}</a>
+      <a href="{{ session_href }}?at={{ obs.position }}&amp;limit={{ limit }}{{ response_suffix }}#obs-{{ obs.position }}" class="font-mono text-muted hover:text-green">#{{ obs.position }}</a>
       <span class="badge">{{ obs.kind }}</span>
       <span class="font-medium text-text">{{ obs.title }}</span>
       <span class="ml-auto whitespace-nowrap" title="{{ obs.created_at }}">{{ obs.created_relative }}</span>
@@ -79,6 +81,25 @@
     at.addEventListener("input", function () { range.value = at.value; });
   }
   var items = Array.prototype.slice.call(document.querySelectorAll("li[data-position]"));
+  // Live response searches and paging also return the server-rendered
+  // timeline links. Keep the jump value, keyboard handlers and focus intact.
+  document.addEventListener("usage:response", function (event) {
+    var page = event.detail;
+    var fields = page.getElementById("scrub-filters");
+    if (!fields) return;
+    document.getElementById("scrub-filters").replaceWith(fields);
+    nav.querySelectorAll("a[rel]").forEach(function (link) {
+      var next = page.querySelector('#scrubber a[rel="' + link.rel + '"]');
+      if (next) link.setAttribute("href", next.getAttribute("href"));
+    });
+    var full = document.getElementById("full-bodies");
+    var nextFull = page.getElementById("full-bodies");
+    if (full && nextFull) full.setAttribute("href", nextFull.getAttribute("href"));
+    items.forEach(function (item) {
+      var next = page.getElementById(item.id);
+      if (next) item.querySelector("a").setAttribute("href", next.querySelector("a").getAttribute("href"));
+    });
+  });
   if (!items.length) return;
   var current = -1;
   var wanted = new URLSearchParams(location.search).get("at");

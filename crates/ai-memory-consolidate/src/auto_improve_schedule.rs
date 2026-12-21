@@ -165,6 +165,22 @@ pub async fn run_auto_improve_scheduler_tick(
     llms: &LlmProviders,
     settings: &ScheduledAutoImproveSettings,
 ) -> Result<ScheduledAutoImproveTickOutcome> {
+    run_auto_improve_scheduler_tick_until(reader, writer, wiki, llms, settings, || false).await
+}
+
+/// Like [`run_auto_improve_scheduler_tick`], stopping cooperatively between
+/// scopes and candidate sessions when `is_cancelled()` returns `true`.
+///
+/// # Errors
+/// Fails only when the scope list itself cannot be read.
+pub async fn run_auto_improve_scheduler_tick_until(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: &Wiki,
+    llms: &LlmProviders,
+    settings: &ScheduledAutoImproveSettings,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<ScheduledAutoImproveTickOutcome> {
     let scopes = reader.list_all_scopes().await?;
     let mut outcome = ScheduledAutoImproveTickOutcome {
         scopes: scopes.len(),
@@ -172,6 +188,9 @@ pub async fn run_auto_improve_scheduler_tick(
     };
 
     for scope in scopes {
+        if is_cancelled() {
+            break;
+        }
         if let Err(e) = writer
             .ensure_auto_improve_scheduler_state(scope.workspace_id, scope.project_id)
             .await
@@ -316,6 +335,9 @@ pub async fn run_auto_improve_scheduler_tick(
 
         outcome.scopes_with_candidates += 1;
         for candidate in candidates {
+            if is_cancelled() {
+                break;
+            }
             let claimed = match ctx
                 .writer
                 .claim_auto_improve_scheduler_session(

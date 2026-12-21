@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ai_memory_llm::{
-    AuthRequirement, CURSOR_DEFAULT_MODEL, Candidate, CredentialSource, CursorAuth, EmbedderChoice,
-    EmbedderConfig, ExtraHeaders, FallbackLlmProvider, LlmError, LlmProvider, LlmProviders,
-    LlmResult, LlmWorkload, OPENCODE_DEFAULT_MODEL, ProviderAuth, ProviderChoice, ProviderConfig,
-    ReasoningEffort, build_provider, cursor_executable,
+    AuthRequirement, BEDROCK_DEFAULT_MODEL, CURSOR_DEFAULT_MODEL, Candidate, CredentialSource,
+    CursorAuth, EmbedderChoice, EmbedderConfig, ExtraHeaders, FallbackLlmProvider, LlmError,
+    LlmProvider, LlmProviders, LlmResult, LlmWorkload, OPENCODE_DEFAULT_MODEL, ProviderAuth,
+    ProviderChoice, ProviderConfig, ReasoningEffort, build_provider, cursor_executable,
 };
 use anyhow::{Context, Result};
 use figment::{
@@ -320,8 +320,10 @@ pub struct RerankEndpointSettings {
     pub url: Option<String>,
     /// Model (or gateway alias) sent with every request.
     pub model: Option<String>,
-    /// Name of the environment variable holding the bearer credential,
-    /// never the credential itself. Required for a non-loopback URL.
+    /// Name of the environment variable holding the credential (sent as
+    /// `Authorization: Bearer` for `rerank-api` and `decisions-choice`, or
+    /// `x-goog-api-key` for `gemini-decisions`), never the credential itself.
+    /// Required for a non-loopback URL.
     pub api_key_env: Option<String>,
 }
 
@@ -562,7 +564,8 @@ pub struct Config {
     /// `max`, `ultra`, `persistent`. Each provider maps this to its
     /// native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`).
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
+    /// `generationConfig.thinkingConfig`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
     /// OpenAI-compat only: read the API key from this file instead of
     /// `LLM_API_KEY`, for gateways whose bearer token rotates under a running
@@ -734,20 +737,30 @@ pub struct Config {
     /// `?flavor=gemini` marker on the MCP URL is the equivalent opt-in for one
     /// client.
     pub gemini_safe_schemas: bool,
+    /// Reply shape `reranker = "llm"` asks its model for (#2985): `indexed`
+    /// (the default) emits one `{candidate, relevance}` object per hit,
+    /// `array` one number per hit in prompt order. Ignored, with a startup
+    /// warning, under any other reranker. Set with
+    /// `AI_MEMORY_RERANK_LLM_FORMAT`.
+    pub rerank_llm_format: ai_memory_llm::LlmRerankFormat,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
     /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
-    /// gateway named by `[rerank_endpoint]`; `rerank-api` posts to the
-    /// `/rerank` endpoint `[rerank_endpoint]` names; `local`
-    /// (alias `hs-rerank-1`) runs the pinned `hindsight-ai/hs-rerank-1`
-    /// cross-encoder in process with no API key or data egress.
+    /// gateway named by `[rerank_endpoint]`; `gemini-decisions` uses Google's
+    /// Gemini Decisions API (`gemini-decision-1`) with GEMINI_API_KEY or
+    /// GOOGLE_API_KEY, or the gateway named by `[rerank_endpoint]`;
+    /// `rerank-api` posts to the `/rerank` endpoint `[rerank_endpoint]` names;
+    /// `local` (alias `hs-rerank-1`) runs the pinned
+    /// `hindsight-ai/hs-rerank-1` cross-encoder in process with no API key or
+    /// data egress.
     /// Off by default; any failure preserves the fused, authority-adjusted order.
     /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
     /// `[rerank_endpoint]`: the explicit destination, model and credential
     /// for `reranker = "rerank-api"`, and the opt-in gateway for
-    /// `reranker = "decisions-choice"`. Unset by default; no field is ever
-    /// inferred from another provider's settings.
+    /// `reranker = "decisions-choice"` and `reranker = "gemini-decisions"`.
+    /// Unset by default; no field is ever inferred from another provider's
+    /// settings.
     pub rerank_endpoint: RerankEndpointSettings,
     /// Wall-clock budget, in seconds, for one rerank call before the search
     /// answers from the pre-rerank order. Defaults to
@@ -755,6 +768,20 @@ pub struct Config {
     /// LLM chain falls back across slow free-tier candidates (a hosted 503
     /// can take ~20s alone). Set with `AI_MEMORY_RERANK_TIMEOUT_SECS`.
     pub rerank_timeout_secs: u64,
+    /// How many candidates to fetch and score per requested hit, `1..=3`.
+    /// Defaults to `ai_memory_llm::reranker::RERANK_OVERFETCH` (3). Lower it to
+    /// shorten a slow rerank, at the cost of a narrower pool to promote from.
+    /// Set with `AI_MEMORY_RERANK_OVERFETCH`.
+    pub rerank_overfetch: usize,
+    /// Optional per-candidate character budget (`1..=8000`) for page body
+    /// prefixes sent to the reranker (`llm` and `rerank-api`) instead of the
+    /// short FTS snippet; client-visible snippets stay unchanged. Set with
+    /// `AI_MEMORY_RERANK_CANDIDATE_CHARS`.
+    pub rerank_candidate_chars: Option<usize>,
+    /// When `true` alongside `rerank_candidate_chars`, prepend the FTS snippet
+    /// ahead of the page body prefix separated by a blank line. Set with
+    /// `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
+    pub rerank_candidate_window: bool,
     /// Optional embedding provider (`openai`, `voyage`, `google` / `gemini`,
     /// or `openai-compat`).
     pub embedding_provider: Option<String>,
@@ -806,6 +833,14 @@ pub struct Config {
     /// `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX` (same raw-env overlay as
     /// `embedding_query_prefix`).
     pub embedding_document_prefix: Option<String>,
+    /// Per-request timeout, in seconds, for the HTTP embedders (`openai`,
+    /// `openai-compat`, `voyage`, `google`, `copilot`). Unset keeps each
+    /// embedder's own default: 120s for the hosted and OpenAI-compatible
+    /// embedders (room for a local engine to reload an unloaded model) and
+    /// the Copilot client's 300s. A search waits this long for the query
+    /// vector before it degrades to FTS5, so it is kept apart from
+    /// `llm_timeout_secs`. Set with `AI_MEMORY_EMBEDDING_TIMEOUT_SECS`.
+    pub embedding_timeout_secs: Option<u64>,
     /// `embedding_fallback_api_key_envs`: names of environment variables
     /// holding reserve API keys for the configured embedding provider, tried
     /// in order after its own key when that key reports exhausted credit or
@@ -875,6 +910,8 @@ pub struct Config {
     /// Session-start handoff delivery (design: #959). Default keeps today's
     /// automatic-claim behavior unchanged.
     pub handoff: HandoffSettings,
+    /// `[messaging]` cross-project inbox limits (#3011).
+    pub messaging: MessagingSettings,
     /// Session-start unfinished-session recovery delivery. Default keeps
     /// today's automatic delivery unchanged.
     pub recovery: RecoverySettings,
@@ -1024,6 +1061,9 @@ pub struct RuntimeEnv {
     appdata: Option<PathBuf>,
     google_cloud_project: Option<String>,
     google_cloud_location: Option<String>,
+    aws_bearer_token_bedrock: Option<SecretString>,
+    aws_region: Option<String>,
+    aws_default_region: Option<String>,
     hook_spool_max_attempts: Option<String>,
     run_require_server: Option<String>,
 }
@@ -1094,6 +1134,11 @@ impl RuntimeEnv {
             appdata: env_path("APPDATA"),
             google_cloud_project: env_string("GOOGLE_CLOUD_PROJECT"),
             google_cloud_location: env_string("GOOGLE_CLOUD_LOCATION"),
+            // The names the AWS SDKs and CLI read, so a shell already set up
+            // for Bedrock needs nothing ai-memory-specific.
+            aws_bearer_token_bedrock: env_secret("AWS_BEARER_TOKEN_BEDROCK"),
+            aws_region: env_string("AWS_REGION"),
+            aws_default_region: env_string("AWS_DEFAULT_REGION"),
             hook_spool_max_attempts: std::env::var("AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS").ok(),
             // A flat env var (not `AI_MEMORY_RUN__REQUIRE_SERVER`, which
             // figment's `__` split would map onto `run.require_server`) so it
@@ -1293,6 +1338,22 @@ impl RuntimeEnv {
     #[must_use]
     pub fn and_openai_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
         self.openai_api_key = Some(SecretString::from(api_key.into()));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gemini_api_key_for_tests(api_key: impl Into<String>) -> Self {
+        Self {
+            gemini_api_key: Some(SecretString::from(api_key.into())),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn and_gemini_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
+        self.gemini_api_key = Some(SecretString::from(api_key.into()));
         self
     }
 
@@ -1880,12 +1941,16 @@ impl Default for Config {
             gemini_safe_schemas: false,
             reranker: None,
             rerank_timeout_secs: ai_memory_llm::reranker::RERANK_TIMEOUT.as_secs(),
+            rerank_overfetch: ai_memory_llm::reranker::RERANK_OVERFETCH,
+            rerank_candidate_chars: None,
+            rerank_candidate_window: false,
             embedding_provider: None,
             embedding_model: None,
             embedding_dim: None,
             embedding_base_url: None,
             embedding_query_prefix: None,
             embedding_document_prefix: None,
+            embedding_timeout_secs: None,
             embedding_fallback_api_key_envs: Vec::new(),
             decay: DecaySettings::default(),
             maintenance: MaintenanceSettings::default(),
@@ -1900,6 +1965,7 @@ impl Default for Config {
             query_answer: QueryAnswerSettings::default(),
             auto_improve: AutoImproveSettings::default(),
             handoff: HandoffSettings::default(),
+            messaging: MessagingSettings::default(),
             recovery: RecoverySettings::default(),
             profile: ai_memory_core::profile::ProfileSettings::default(),
             sanitize: ai_memory_core::SanitizeConfig::default(),
@@ -1915,6 +1981,7 @@ impl Default for Config {
             cors_allow_origins: Vec::new(),
             admission_webhooks: Vec::new(),
             rerank_endpoint: RerankEndpointSettings::default(),
+            rerank_llm_format: ai_memory_llm::LlmRerankFormat::default(),
             runtime_env: RuntimeEnv::default(),
         }
     }
@@ -2146,6 +2213,35 @@ impl Default for HandoffSettings {
     }
 }
 
+/// `[messaging]` server-side cross-project inbox settings (#3011).
+///
+/// Not to be confused with a project marker's `[messaging]` table, which a
+/// repository uses for client-side notices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MessagingSettings {
+    /// Pending or held messages one recipient inbox may hold before new sends
+    /// are refused. Applies to every project inbox on this server. Must be
+    /// between 1 and [`ai_memory_core::INBOX_CAPACITY_CEILING`]. Lowering it
+    /// never removes mail: an inbox over the new capacity refuses sends until
+    /// it drains below it.
+    pub inbox_capacity: u64,
+    /// Client side (#3008): the environment label this machine declares
+    /// when `ai-memory message pop` and `message list --claimable-only` run
+    /// without `--environment`, so it receives mail sent `to_environment`
+    /// that label. Routing, not identity; the server never reads it.
+    pub environment: Option<String>,
+}
+
+impl Default for MessagingSettings {
+    fn default() -> Self {
+        Self {
+            inbox_capacity: ai_memory_core::DEFAULT_INBOX_CAPACITY,
+            environment: None,
+        }
+    }
+}
+
 /// `[recovery]` unfinished-session recovery delivery settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -2203,6 +2299,8 @@ pub struct AutoImproveSettings {
     pub min_confidence: f32,
     /// Approximate bytes/4 budget for the complete reviewer input.
     pub max_input_tokens: usize,
+    /// Maximum output tokens requested from the session reviewer.
+    pub max_output_tokens: u32,
     /// Maximum validated proposals returned from one run.
     pub max_proposals_per_run: usize,
     /// Maximum existing patchable pages included for patch proposals.
@@ -2330,6 +2428,7 @@ impl Default for AutoImproveSettings {
                 ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
             min_confidence: DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
             max_input_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
+            max_output_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
             max_patchable_pages: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PATCHABLE_PAGES,
             patchable_page_prefixes: default_patchable_page_prefixes(),
@@ -2613,6 +2712,14 @@ pub struct RetrievalSettings {
     /// equally-matching `tool_result` pages while still returning a
     /// `tool_result` page when it is the genuine match.
     pub tool_result_weight: f64,
+    /// Minimum cosine similarity a vector-stream hit needs to contribute to
+    /// RRF fusion. `0.0` (the default) keeps the previous behaviour: the
+    /// vector streams have no floor, so once any page has an embedding they
+    /// answer every query. A positive floor drops vector hits below it,
+    /// which matters for precision on queries with no lexical match. OFF by
+    /// default: the right value is corpus- and model-specific and must earn
+    /// a default on the retrieval eval.
+    pub vector_min_cosine: f64,
     /// Default number of hits `memory_query` returns when a call gives no
     /// explicit `limit` and the queried project carries no stored
     /// `default_result_limit` of its own (#2038). `None` (the default) keeps
@@ -2650,6 +2757,7 @@ impl Default for RetrievalSettings {
             feedback_demotion: base.feedback_demotion,
             query_signal_weight: base.query_signal_weight,
             tool_result_weight: base.tool_result_weight,
+            vector_min_cosine: base.vector_min_cosine,
             default_result_limit: None,
             min_relevance: None,
             record_history: false,
@@ -2677,6 +2785,9 @@ impl RetrievalSettings {
             feedback_demotion: self.feedback_demotion.max(0.0),
             query_signal_weight: self.query_signal_weight.max(0.0),
             tool_result_weight: self.tool_result_weight.clamp(0.0, 1.0),
+            // Only a positive floor filters anything (a negative one would
+            // keep every hit), so clamp to the range that means something.
+            vector_min_cosine: self.vector_min_cosine.clamp(0.0, 1.0),
         }
     }
 }
@@ -2967,6 +3078,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
+    /// Score candidates with one direct Gemini Decisions (`gemini-decision-1`) request.
+    GeminiDecisions,
     /// Score candidates with one request to the `[rerank_endpoint]` API.
     RerankApi,
     /// Score `(query, candidate)` pairs locally with `hindsight-ai/hs-rerank-1`.
@@ -3004,6 +3117,13 @@ impl Config {
             figment = figment.merge(Toml::file(&resolved_config_path));
         }
         figment = figment.merge(Env::prefixed("AI_MEMORY_").split("__"));
+        // Figment infers numbers and booleans, but "001" and "true" are
+        // literal routing labels. Leave quoted values to Figment as before.
+        if let Some(raw) = Env::var("AI_MEMORY_MESSAGING__ENVIRONMENT")
+            && let Ok(label) = ai_memory_core::EnvironmentLabel::parse(&raw)
+        {
+            figment = figment.merge(Serialized::default("messaging.environment", label.as_str()));
+        }
         // The environment is read once, here, and passed down as data —
         // never inside `overlay_embedding_prefixes` itself — so that
         // function stays directly testable without mutating process env or
@@ -3136,6 +3256,18 @@ impl Config {
             .unwrap_or_else(|| config.data_dir.clone());
 
         validate_run_profiles(&config.run)?;
+        if !(1..=ai_memory_core::INBOX_CAPACITY_CEILING).contains(&config.messaging.inbox_capacity)
+        {
+            anyhow::bail!(
+                "messaging.inbox_capacity must be between 1 and {}, got {}",
+                ai_memory_core::INBOX_CAPACITY_CEILING,
+                config.messaging.inbox_capacity
+            );
+        }
+        if let Some(label) = config.messaging.environment.as_deref() {
+            ai_memory_core::EnvironmentLabel::parse(label)
+                .map_err(|reason| anyhow::anyhow!("messaging.environment: {reason}"))?;
+        }
         if config.profile.max_output_tokens == 0 {
             anyhow::bail!("profile.max_output_tokens must be at least 1");
         }
@@ -3285,6 +3417,17 @@ impl Config {
                  it scales RRF ranking for tool_result pages (1 disables demotion)"
             );
         }
+        // `vector_min_cosine` is a similarity threshold. 0 turns it off and a
+        // negative floor would silently keep every hit, so anything outside
+        // 0..=1 (or NaN) is a typo: reject it instead of clamping it into a
+        // floor that never filters or always does.
+        let vector_min_cosine = config.retrieval.vector_min_cosine;
+        if !(0.0..=1.0).contains(&vector_min_cosine) {
+            anyhow::bail!(
+                "retrieval.vector_min_cosine must be between 0 and 1 (got {vector_min_cosine}); \
+                 it is the minimum cosine similarity a vector-stream hit needs (0 disables the floor)"
+            );
+        }
         config.ingest.drop_list = Box::new(
             ai_memory_hooks::IngestDropList::new(
                 config.ingest.drop_tool_use_id_prefixes.clone(),
@@ -3293,6 +3436,9 @@ impl Config {
             )
             .map_err(|message| anyhow::anyhow!(message))?,
         );
+        if config.auto_improve.max_output_tokens == 0 {
+            anyhow::bail!("auto_improve.max_output_tokens must be at least 1");
+        }
         // One scorer per gate: an operator who set both meant one of them, and
         // silently ignoring the builtin (as the gate does) would leave a config
         // that reads as if it ran both (#1638).
@@ -3487,11 +3633,42 @@ impl Config {
         }
         // Zero would time out every rerank before the provider is called,
         // silently turning reranking off while it still reports as enabled.
+        // Zero would time out every embedding request before it is sent,
+        // leaving hybrid search on FTS5 while it still reports as enabled.
+        if config.embedding_timeout_secs == Some(0) {
+            anyhow::bail!(
+                "embedding_timeout_secs must be at least 1 second (got 0); \
+                 AI_MEMORY_EMBEDDING_TIMEOUT_SECS is read in seconds"
+            );
+        }
         if config.rerank_timeout_secs == 0 {
             anyhow::bail!(
                 "rerank_timeout_secs must be at least 1 second (got {}); \
                  AI_MEMORY_RERANK_TIMEOUT_SECS is read in seconds",
                 config.rerank_timeout_secs
+            );
+        }
+        if !(1..=ai_memory_llm::reranker::RERANK_OVERFETCH).contains(&config.rerank_overfetch) {
+            anyhow::bail!(
+                "rerank_overfetch must be between 1 and 3 (got {}); \
+                 AI_MEMORY_RERANK_OVERFETCH is the number of candidates scored per requested hit",
+                config.rerank_overfetch
+            );
+        }
+        if let Some(chars) = config.rerank_candidate_chars
+            && !(1..=ai_memory_llm::reranker::RERANK_MAX_CANDIDATE_CHARS).contains(&chars)
+        {
+            anyhow::bail!(
+                "rerank_candidate_chars must be between 1 and {} (got {}); \
+                 AI_MEMORY_RERANK_CANDIDATE_CHARS sets the reranker page body budget",
+                ai_memory_llm::reranker::RERANK_MAX_CANDIDATE_CHARS,
+                chars
+            );
+        }
+        if config.rerank_candidate_window && config.rerank_candidate_chars.is_none() {
+            anyhow::bail!(
+                "rerank_candidate_window requires rerank_candidate_chars; \
+                 set AI_MEMORY_RERANK_CANDIDATE_CHARS alongside AI_MEMORY_RERANK_CANDIDATE_WINDOW"
             );
         }
         // Parsed (and discarded) here so a malformed header list is rejected
@@ -3625,7 +3802,7 @@ impl Config {
         let provider = provider_choice_from_str(provider_raw).ok_or_else(|| {
             LlmError::NotConfigured(format!(
                 "AI_MEMORY_LLM_PROVIDER={provider_raw} is not one of \
-                 anthropic|openai|gemini|vertex|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
+                 anthropic|openai|gemini|vertex|bedrock|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
             ))
         })?;
         self.make_provider_config(
@@ -3664,8 +3841,10 @@ impl Config {
                 }
                 ProviderChoice::OpenCode => OPENCODE_DEFAULT_MODEL.to_string(),
                 ProviderChoice::Cursor => CURSOR_DEFAULT_MODEL.to_string(),
+                ProviderChoice::Bedrock => BEDROCK_DEFAULT_MODEL.to_string(),
             },
         };
+        let base_url = self.provider_endpoint(provider, base_url)?;
         Ok(ProviderConfig {
             provider,
             model,
@@ -3762,7 +3941,7 @@ impl Config {
         let provider = provider_choice_from_str(provider_raw).ok_or_else(|| {
             LlmError::NotConfigured(format!(
                 "{path}.provider={provider_raw} is not one of \
-                 anthropic|openai|gemini|vertex|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
+                 anthropic|openai|gemini|vertex|bedrock|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
             ))
         })?;
         let model = non_empty(Some(profile.model.as_str()))
@@ -3952,13 +4131,17 @@ impl Config {
     ///
     /// # Errors
     /// Returns [`LlmError::NotConfigured`] for values other than `llm`,
-    /// `decisions-choice`, `local` / `hs-rerank-1` (case-insensitive), or empty.
+    /// `decisions-choice`, `gemini-decisions`, `rerank-api`, `local` /
+    /// `hs-rerank-1` (case-insensitive), or empty.
     pub fn reranker_choice(&self) -> LlmResult<Option<RerankerBackend>> {
         match non_empty(self.reranker.as_deref()) {
             None => Ok(None),
             Some(value) if value.eq_ignore_ascii_case("llm") => Ok(Some(RerankerBackend::Llm)),
             Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
                 Ok(Some(RerankerBackend::DecisionsChoice))
+            }
+            Some(value) if value.eq_ignore_ascii_case("gemini-decisions") => {
+                Ok(Some(RerankerBackend::GeminiDecisions))
             }
             Some(value) if value.eq_ignore_ascii_case("rerank-api") => {
                 Ok(Some(RerankerBackend::RerankApi))
@@ -3972,7 +4155,7 @@ impl Config {
             Some(other) => {
                 let other = other.to_ascii_lowercase();
                 Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `rerank-api`, or `local`)"
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`)"
                 )))
             }
         }
@@ -4179,6 +4362,7 @@ impl Config {
             defaulted,
             query_prefix,
             document_prefix,
+            timeout_secs: self.embedding_timeout_secs,
         }))
     }
 
@@ -4255,6 +4439,7 @@ impl Config {
             ProviderChoice::OpenCode => self.runtime_env.opencode_api_key.clone(),
             ProviderChoice::Cursor => None,
             ProviderChoice::Vertex => None,
+            ProviderChoice::Bedrock => self.runtime_env.aws_bearer_token_bedrock.clone(),
         }
     }
 
@@ -4475,9 +4660,31 @@ impl Config {
     /// [`Self::provider_config`] does, so `llm-test` exercises the endpoint
     /// `serve` will use — including an `opencode` override onto Zen, and the
     /// same refusal to inherit an ambient `LLM_BASE_URL`.
-    #[must_use]
-    pub fn llm_test_base_url(&self, provider: ProviderChoice) -> Option<String> {
-        self.resolve_base_url(provider)
+    ///
+    /// # Errors
+    /// Returns [`LlmError::NotConfigured`] when `bedrock` would build its
+    /// endpoint from an `AWS_REGION` that is not a region name.
+    pub fn llm_test_base_url(&self, provider: ProviderChoice) -> LlmResult<Option<String>> {
+        self.provider_endpoint(provider, self.resolve_base_url(provider))
+    }
+
+    /// The endpoint a provider gets when no base URL was configured for it.
+    /// Only `bedrock` has one to derive: its host names the AWS region, read
+    /// from `AWS_REGION`, else `AWS_DEFAULT_REGION`, as the AWS SDKs do. An
+    /// explicit base URL (a FIPS or VPC endpoint) wins over the region.
+    fn provider_endpoint(
+        &self,
+        provider: ProviderChoice,
+        base_url: Option<String>,
+    ) -> LlmResult<Option<String>> {
+        if provider != ProviderChoice::Bedrock || base_url.is_some() {
+            return Ok(base_url);
+        }
+        let env = &self.runtime_env;
+        non_empty(env.aws_region.as_deref())
+            .or_else(|| non_empty(env.aws_default_region.as_deref()))
+            .map(ai_memory_llm::bedrock_runtime_base_url)
+            .transpose()
     }
 }
 
@@ -4539,6 +4746,7 @@ fn provider_choice_from_str(raw: &str) -> Option<ProviderChoice> {
         "opencode" | "opencode-zen" | "opencode_zen" => ProviderChoice::OpenCode,
         "cursor" => ProviderChoice::Cursor,
         "vertex" | "vertex-ai" | "vertex_ai" => ProviderChoice::Vertex,
+        "bedrock" | "aws-bedrock" | "aws_bedrock" | "amazon-bedrock" => ProviderChoice::Bedrock,
         _ => return None,
     })
 }
@@ -5548,6 +5756,83 @@ mod tests {
     }
 
     #[test]
+    fn messaging_environment_is_optional_and_validated_at_load() {
+        assert_eq!(load_with_toml("").unwrap().messaging.environment, None);
+        let cfg = load_with_toml("[messaging]\nenvironment = \"laptop\"\n").unwrap();
+        assert_eq!(cfg.messaging.environment.as_deref(), Some("laptop"));
+        for bad in ["Laptop", "has space", ""] {
+            let err = load_with_toml(&format!("[messaging]\nenvironment = \"{bad}\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("messaging.environment"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn messaging_environment_env_preserves_literal_labels() {
+        // Exercise the actual Env provider without changing the test runner's environment.
+        const CHILD: &str = "TEST_EXPECTED_MESSAGING_LABEL";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let cfg = load_with_toml("[messaging]\nenvironment = \"desktop\"\n").unwrap();
+            assert_eq!(
+                cfg.messaging.environment.as_deref(),
+                Some(expected.as_str())
+            );
+            println!("label={expected}");
+            return;
+        }
+
+        const KEY: &str = "AI_MEMORY_MESSAGING__ENVIRONMENT";
+        const MIXED: &str = "AI_MEMORY_messaging__environment";
+        for (key, raw, expected) in [
+            (KEY, "001", "001"),
+            (KEY, "1.2", "1.2"),
+            (KEY, "true", "true"),
+            (KEY, "\"laptop\"", "laptop"),
+            (MIXED, "001", "001"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::messaging_environment_env_preserves_literal_labels",
+                    "--nocapture",
+                ])
+                .env(CHILD, expected)
+                .env_remove(KEY)
+                .env_remove(MIXED)
+                .env(key, raw)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains(&format!("label={expected}")),
+                "{raw}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn messaging_inbox_capacity_defaults_loads_and_stays_under_the_ceiling() {
+        let cfg = load_with_toml("").unwrap();
+        assert_eq!(
+            cfg.messaging.inbox_capacity,
+            ai_memory_core::DEFAULT_INBOX_CAPACITY
+        );
+        let cfg = load_with_toml("[messaging]\ninbox_capacity = 1024\n").unwrap();
+        assert_eq!(cfg.messaging.inbox_capacity, 1024);
+        let ceiling = ai_memory_core::INBOX_CAPACITY_CEILING;
+        let cfg = load_with_toml(&format!("[messaging]\ninbox_capacity = {ceiling}\n")).unwrap();
+        assert_eq!(cfg.messaging.inbox_capacity, ceiling);
+        for bad in [0, ceiling + 1] {
+            let err = load_with_toml(&format!("[messaging]\ninbox_capacity = {bad}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("messaging.inbox_capacity"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn llm_scheduler_limits_load_and_validate_per_project_cap() {
         let cfg =
             load_with_toml("llm_max_concurrent = 8\nllm_max_background_per_project = 3\n").unwrap();
@@ -5586,6 +5871,15 @@ mod tests {
         assert_eq!(cfg.profile.max_output_tokens, 4_000);
         let error = load_with_toml("[profile]\nmax_output_tokens = 0\n").unwrap_err();
         assert!(error.to_string().contains("must be at least 1"), "{error}");
+    }
+
+    #[test]
+    fn auto_improve_rejects_zero_output_budget() {
+        let error = load_with_toml("[auto_improve]\nmax_output_tokens = 0\n").unwrap_err();
+        assert!(
+            error.to_string().contains("auto_improve.max_output_tokens"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -5951,6 +6245,7 @@ mod tests {
             DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE
         );
         assert_eq!(cfg.auto_improve.max_input_tokens, 24_000);
+        assert_eq!(cfg.auto_improve.max_output_tokens, 16_000);
         assert_eq!(cfg.auto_improve.max_proposals_per_run, 5);
         assert_eq!(cfg.auto_improve.max_patchable_pages, 8);
         assert_eq!(cfg.auto_improve.max_patchable_body_chars, 8_000);
@@ -6198,6 +6493,37 @@ mod tests {
                 .expect_err("out-of-range tool_result_weight must fail closed");
             assert!(
                 err.to_string().contains("retrieval.tool_result_weight"),
+                "unexpected error for {invalid}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_validates_vector_min_cosine_bounds() {
+        assert_eq!(Config::default().retrieval.vector_min_cosine, 0.0);
+
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        for valid in [0.0, 0.5, 1.0] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\nvector_min_cosine = {valid}\n"),
+            )
+            .unwrap();
+            let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(cfg.retrieval.vector_min_cosine, valid);
+            assert_eq!(cfg.retrieval.tuning().vector_min_cosine, valid);
+        }
+        for invalid in ["-0.5", "1.5", "nan"] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\nvector_min_cosine = {invalid}\n"),
+            )
+            .unwrap();
+            let err = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect_err("out-of-range vector_min_cosine must fail closed");
+            assert!(
+                err.to_string().contains("retrieval.vector_min_cosine"),
                 "unexpected error for {invalid}: {err:#}"
             );
         }
@@ -7855,6 +8181,96 @@ input_token_safety_margin = {margin}
         assert_eq!(cfg.rerank_timeout_secs, 60);
     }
 
+    /// Unset keeps every embedder's own default (`None` reaches the
+    /// factory); a configured value reaches `EmbedderConfig`, and zero is
+    /// refused at load.
+    #[test]
+    fn load_round_trips_the_embedding_timeout_and_rejects_zero() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "embedding_provider = \"openai-compat\"\nembedding_base_url = \"http://127.0.0.1:11434/v1\"\nembedding_model = \"m\"\nembedding_dim = 8\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(cfg.embedding_timeout_secs, None);
+        let embedder = cfg.embedder_config().unwrap().unwrap();
+        assert_eq!(
+            embedder.timeout_secs, None,
+            "unset must keep the embedder default"
+        );
+
+        std::fs::write(&config_path, "embedding_provider = \"openai-compat\"\nembedding_base_url = \"http://127.0.0.1:11434/v1\"\nembedding_model = \"m\"\nembedding_dim = 8\nembedding_timeout_secs = 15\nllm_timeout_secs = 900\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        let embedder = cfg.embedder_config().unwrap().unwrap();
+        assert_eq!(
+            embedder.timeout_secs,
+            Some(15),
+            "the embedding timeout, not llm_timeout_secs, reaches the embedder"
+        );
+
+        std::fs::write(&config_path, "embedding_timeout_secs = 0\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect_err("a zero embedding timeout must fail closed");
+        assert!(
+            error.to_string().contains("embedding_timeout_secs"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn load_defaults_round_trips_and_bounds_the_rerank_overfetch() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        assert_eq!(load("").unwrap().rerank_overfetch, 3);
+        for value in 1..=3 {
+            let cfg = load(&format!("rerank_overfetch = {value}\n")).unwrap();
+            assert_eq!(cfg.rerank_overfetch, value);
+        }
+        for value in [0, 4] {
+            let error = load(&format!("rerank_overfetch = {value}\n"))
+                .expect_err("an out-of-range multiplier must fail closed");
+            assert!(
+                error.to_string().contains("rerank_overfetch"),
+                "unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_defaults_round_trips_and_bounds_rerank_candidate_chars() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        let def = load("").unwrap();
+        assert_eq!(def.rerank_candidate_chars, None);
+        assert!(!def.rerank_candidate_window);
+
+        let configured =
+            load("rerank_candidate_chars = 2000\nrerank_candidate_window = true\n").unwrap();
+        assert_eq!(configured.rerank_candidate_chars, Some(2_000));
+        assert!(configured.rerank_candidate_window);
+
+        for value in [0, 8_001] {
+            let error = load(&format!("rerank_candidate_chars = {value}\n"))
+                .expect_err("out-of-range rerank_candidate_chars must fail closed");
+            assert!(
+                error.to_string().contains("rerank_candidate_chars"),
+                "unexpected error: {error:#}"
+            );
+        }
+        let window_err = load("rerank_candidate_window = true\n")
+            .expect_err("rerank_candidate_window without rerank_candidate_chars must fail closed");
+        assert!(
+            window_err.to_string().contains("rerank_candidate_window"),
+            "unexpected error: {window_err:#}"
+        );
+    }
+
     #[test]
     fn load_rejects_a_zero_rerank_timeout() {
         let tmp = TempDir::new().unwrap();
@@ -7864,6 +8280,34 @@ input_token_safety_margin = {margin}
             .expect_err("a zero rerank budget must fail closed");
         assert!(
             error.to_string().contains("rerank_timeout_secs"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// #2985: the LLM reranker's reply shape defaults to `indexed`, loads
+    /// `array`, and refuses any other value at startup.
+    #[test]
+    fn load_defaults_and_bounds_the_rerank_llm_format() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        assert_eq!(
+            load("").unwrap().rerank_llm_format,
+            ai_memory_llm::LlmRerankFormat::Indexed
+        );
+        assert_eq!(
+            load("rerank_llm_format = \"array\"\n")
+                .unwrap()
+                .rerank_llm_format,
+            ai_memory_llm::LlmRerankFormat::Array
+        );
+        let error = load("rerank_llm_format = \"compact\"\n")
+            .expect_err("an unknown reply shape must fail closed");
+        assert!(
+            format!("{error:#}").contains("rerank_llm_format"),
             "unexpected error: {error:#}"
         );
     }
@@ -8345,7 +8789,23 @@ input_token_safety_margin = {margin}
                 Some(RerankerBackend::RerankApi)
             );
         }
-        for value in ["cross-encoder", "rerank_api", "cohere", "rerank"] {
+        for value in ["gemini-decisions", "GEMINI-DECISIONS", " Gemini-Decisions "] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(
+                cfg.reranker_choice().unwrap(),
+                Some(RerankerBackend::GeminiDecisions)
+            );
+        }
+        for value in [
+            "cross-encoder",
+            "rerank_api",
+            "cohere",
+            "rerank",
+            "gemini_decisions",
+        ] {
             let cfg = Config {
                 reranker: Some(value.into()),
                 ..Config::default()
@@ -8357,8 +8817,9 @@ input_token_safety_margin = {margin}
                 "{err}"
             );
             assert!(
-                err.to_string()
-                    .contains("only `llm`, `decisions-choice`, `rerank-api`, or `local`"),
+                err.to_string().contains(
+                    "only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`"
+                ),
                 "{err}"
             );
         }
@@ -8490,6 +8951,7 @@ input_token_safety_margin = {margin}
             min_session_duration_secs = 45
             min_confidence = 0.9
             max_input_tokens = 12000
+            max_output_tokens = 28000
             max_proposals_per_run = 2
             max_patchable_pages = 3
             max_patchable_body_chars = 4096
@@ -8550,6 +9012,7 @@ input_token_safety_margin = {margin}
         assert_eq!(cfg.auto_improve.min_session_duration_secs, 45);
         assert_eq!(cfg.auto_improve.min_confidence, 0.9);
         assert_eq!(cfg.auto_improve.max_input_tokens, 12_000);
+        assert_eq!(cfg.auto_improve.max_output_tokens, 28_000);
         assert_eq!(cfg.auto_improve.max_proposals_per_run, 2);
         assert_eq!(cfg.auto_improve.max_patchable_pages, 3);
         assert_eq!(cfg.auto_improve.max_patchable_body_chars, 4_096);
@@ -9644,6 +10107,29 @@ input_token_safety_margin = {margin}
         assert_eq!(provider.reasoning_effort, effort);
     }
 
+    #[rstest]
+    #[case::gemini_low("gemini", Some(ReasoningEffort::Low))]
+    #[case::vertex_xhigh("vertex", Some(ReasoningEffort::XHigh))]
+    #[case::gemini_unset("gemini", None)]
+    fn gemini_and_vertex_provider_config_forward_reasoning_effort(
+        #[case] provider_name: &str,
+        #[case] effort: Option<ReasoningEffort>,
+    ) {
+        let cfg = Config {
+            llm_provider: Some(provider_name.into()),
+            llm_model: Some("gemini-4-hydrogen".into()),
+            llm_reasoning_effort: effort,
+            runtime_env: RuntimeEnv {
+                gemini_api_key: Some(SecretString::from("synthetic-key")),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(provider.reasoning_effort, effort);
+    }
+
     #[test]
     fn codex_provider_uses_codex_home_auth_and_default_model() {
         let tmp = TempDir::new().unwrap();
@@ -9980,6 +10466,158 @@ input_token_safety_margin = {margin}
         assert_eq!(auth.project, None);
         assert_eq!(auth.location, "us-central1");
         assert_eq!(provider.auth.source(), CredentialSource::TokenFile);
+    }
+
+    fn bedrock_config(runtime_env: RuntimeEnv) -> Config {
+        Config {
+            llm_provider: Some("bedrock".into()),
+            llm_model: Some("global.anthropic.claude-haiku-5-5".into()),
+            runtime_env: RuntimeEnv {
+                aws_bearer_token_bedrock: Some(SecretString::from("bedrock-key")),
+                ..runtime_env
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn bedrock_provider_reads_its_key_and_region_from_the_aws_env() {
+        let cfg = bedrock_config(RuntimeEnv {
+            aws_region: Some("eu-central-1".into()),
+            aws_default_region: Some("us-west-2".into()),
+            ..RuntimeEnv::default()
+        });
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+
+        assert_eq!(provider.provider, ProviderChoice::Bedrock);
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://bedrock-runtime.eu-central-1.amazonaws.com"),
+            "AWS_REGION wins over AWS_DEFAULT_REGION, as in the AWS SDKs"
+        );
+        assert_eq!(
+            provider.auth.require_api_key().unwrap().expose_secret(),
+            "bedrock-key"
+        );
+        assert_eq!(
+            provider.auth.source(),
+            CredentialSource::Environment {
+                name: "AWS_BEARER_TOKEN_BEDROCK"
+            }
+        );
+    }
+
+    #[test]
+    fn bedrock_provider_falls_back_to_aws_default_region() {
+        let cfg = bedrock_config(RuntimeEnv {
+            aws_default_region: Some("us-west-2".into()),
+            ..RuntimeEnv::default()
+        });
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://bedrock-runtime.us-west-2.amazonaws.com")
+        );
+    }
+
+    /// A FIPS, VPC or other private endpoint is set as a base URL, which wins
+    /// over the region.
+    #[test]
+    fn an_explicit_base_url_wins_over_the_bedrock_region() {
+        let cfg = Config {
+            llm_base_url: Some("https://bedrock-runtime-fips.us-east-1.amazonaws.com".into()),
+            ..bedrock_config(RuntimeEnv {
+                aws_region: Some("eu-central-1".into()),
+                ..RuntimeEnv::default()
+            })
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://bedrock-runtime-fips.us-east-1.amazonaws.com")
+        );
+    }
+
+    /// The region is spliced into the host the key is sent to.
+    #[test]
+    fn a_bedrock_region_that_is_not_a_region_name_is_refused() {
+        let cfg = bedrock_config(RuntimeEnv {
+            aws_region: Some("evil.example/x#".into()),
+            ..RuntimeEnv::default()
+        });
+
+        let error = cfg.llm_provider_config().unwrap_err().to_string();
+
+        assert!(error.contains("not a region name"), "{error}");
+        assert!(
+            cfg.llm_test_base_url(ProviderChoice::Bedrock).is_err(),
+            "llm-test resolves the endpoint the same way"
+        );
+    }
+
+    #[test]
+    fn bedrock_without_a_region_fails_when_the_provider_is_built() {
+        let cfg = bedrock_config(RuntimeEnv::default());
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(provider.base_url, None);
+        let error = match build_provider(provider) {
+            Ok(_) => panic!("bedrock must not build without a region"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("AWS_REGION"), "{error}");
+    }
+
+    #[test]
+    fn bedrock_defaults_to_gpt_6_luna_through_the_global_profile() {
+        let cfg = Config {
+            llm_model: None,
+            ..bedrock_config(RuntimeEnv {
+                aws_region: Some("us-east-1".into()),
+                ..RuntimeEnv::default()
+            })
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+
+        assert_eq!(provider.model, "global.openai.gpt-6-luna");
+        assert_eq!(provider.model, BEDROCK_DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn a_bedrock_fallback_takes_its_key_from_api_key_env_and_its_host_from_the_region() {
+        let cfg = Config {
+            runtime_env: RuntimeEnv {
+                aws_region: Some("ap-northeast-1".into()),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+        let profile = FallbackProfile {
+            provider: "aws-bedrock".into(),
+            model: "amazon.nova-lite-v1:0".into(),
+            api_key_env: Some("BEDROCK_FALLBACK_KEY".into()),
+            ..FallbackProfile::default()
+        };
+
+        let provider_cfg = cfg
+            .fallback_provider_config(0, &profile, Some(SecretString::from("fallback-key")))
+            .unwrap();
+
+        assert_eq!(provider_cfg.provider, ProviderChoice::Bedrock);
+        assert_eq!(
+            provider_cfg.base_url.as_deref(),
+            Some("https://bedrock-runtime.ap-northeast-1.amazonaws.com")
+        );
+        assert_eq!(
+            provider_cfg.auth.require_api_key().unwrap().expose_secret(),
+            "fallback-key"
+        );
     }
 
     #[test]
@@ -11385,9 +12023,10 @@ fn llm_test_base_url_resolves_per_provider_like_serve_does() {
         },
         ..Config::default()
     };
-    assert_eq!(cfg.llm_test_base_url(ProviderChoice::Gemini), None);
+    assert_eq!(cfg.llm_test_base_url(ProviderChoice::Gemini).unwrap(), None);
     assert_eq!(
         cfg.llm_test_base_url(ProviderChoice::OpenAiCompat)
+            .unwrap()
             .as_deref(),
         Some("http://localhost:11434")
     );

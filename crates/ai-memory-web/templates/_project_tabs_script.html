@@ -22,7 +22,12 @@
     show(tab,!!activePanel&&activePanel.id!==tab.getAttribute("aria-controls"));
   }
   function select(tab){
-    if(tab.href!==location.href)history.pushState(null,"",tab.href);
+    // Live refresh reads the current URL. Keep the filters and page it needs,
+    // but drop any fragment that would reopen the previous panel on reload.
+    var url=new URL(location.href);
+    url.searchParams.set("tab",tab.dataset.projectTab);
+    url.hash="";
+    if(url.href!==location.href)history.pushState(null,"",url);
     show(tab,true);
   }
   tabs.forEach(function(tab,index){

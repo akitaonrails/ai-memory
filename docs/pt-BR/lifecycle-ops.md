@@ -11,9 +11,9 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `purge-project --confirm` | ✅ sim | os dados do único projeto, **além de** qualquer observação carimbada em um projeto diferente por uma das sessões deste projeto (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que as sessões deste projeto tenham criado ou aceitado | não | Exclui a raiz da wiki com namespace por UUID e os segmentos brutos do workstream. Recusa com `409` enquanto um workstream gerenciado sob o projeto mantiver um lease de execução ativo; `--force` substitui. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
 | `purge-session --session-id --confirm` | ✅ sim | os dados da única sessão, **além de** qualquer observação carimbada em um projeto diferente por esta sessão (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que esta sessão tenha criado ou aceitado | não | Exclui uma sessão por UUID: sua linha, suas observações, os handoffs que ela **criou**, sua página `sessions/<id>.md` e cada versão substituída, seus embeddings e suas execuções de auto-aprimoramento. Escopo estrito: uma sessão que não pertença ao espaço de trabalho/projeto nomeado resulta em um `404` e nada é excluído. Handoffs que a sessão apenas *aceitou* são mantidos: esse texto pertence à sessão que o escreveu. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
 | `handoffs --expire-all --confirm` | ✅ sim | não (apenas mudança de estado) | não (mas nada é destruído) | Marca cada handoff **aberto** no escopo como `expired` para que pare de ser oferecido a um agente. Linhas, resumos e proveniência são mantidos e permanecem visíveis no log de auditoria. Ao contrário da varredura automática, ele **não** poupa handoffs manuais ou de outro diretório. Um backlog restante é composto exatamente por esses, portanto, respeitar as isenções não limparia nada. `--older-than-days N` mantém bastões recentes. Escopo do proprietário: nunca toca no bastão de outro usuário. |
-| `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualiza `projects.name` e resolve novamente os links que nomeiam a coordenada antiga ou a nova do projeto. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. |
+| `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualiza `projects.name` e resolve novamente os links que nomeiam a coordenada antiga ou a nova do projeto. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. Recusa escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) nas duas direções. |
 | `repair-split --project-id --from-project-id` | ✅ sim | não | parcialmente (renomear de volta; a identidade permanece movida) | Move a identidade de repositório de um projeto vazio para o projeto que contém as sessões do checkout e arquiva o vazio (#1993). Recusa quando o vazio tem sessões, páginas ou uma execução ativa. |
-| `/admin/rename-workspace` | ✅ sim | não | sim (renomear de volta) | Atualiza `workspaces.name` e resolve novamente os links que nomeiam o nome antigo ou o novo do espaço de trabalho; atualiza manifestos de escopo `_meta.md` e cria pontos de verificação na árvore da wiki. |
+| `/admin/rename-workspace` | ✅ sim | não | sim (renomear de volta) | Atualiza `workspaces.name` e resolve novamente os links que nomeiam o nome antigo ou o novo do espaço de trabalho; atualiza manifestos de escopo `_meta.md` e cria pontos de verificação na árvore da wiki. Recusa o espaço de trabalho `default`. |
 | `/admin/delete-workspace` | ✅ sim | o espaço de trabalho e cada projeto filho, **além de** qualquer observação carimbada em um espaço de trabalho diferente por uma das sessões deste espaço de trabalho (em cascata, independentemente do `workspace_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um espaço de trabalho diferente que as sessões deste espaço de trabalho tenham criado ou aceitado | não | Executa a admissão `purge_workspace` primeiro, exclui linhas do SQLite em uma única cascata, remove o diretório do espaço de trabalho com chave UUID e segmentos brutos do workstream gerenciado, relata falhas parciais do sistema de arquivos e despacha notificação de espelho após o trabalho durável. Exclusão lógica por padrão; `"compact": true` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). `"dry_run": true` pré-visualiza as mesmas contagens, incluindo as entre espaços de trabalho, sem excluir nada (veja abaixo). |
 | `move-project --confirm` | ✅ sim | origem apenas no caso de mesclagem (um webhook `purge_project` com política `Reject` ainda pode abortar a desmontagem de origem deixando tudo intacto) | não | Destino novo → **movimentação real** sem perdas (recarimbar `workspace_id`, manter `project_id`, renomear o diretório): sessões/observações/handoffs + histórico sobrevivem. Destino com um projeto de mesmo nome → **mesclagem com cópia e expurgo (copy+purge merge)**: apenas as páginas mais recentes migram. Um projeto de destino existente com o mesmo nome torna isso uma **mesclagem com cópia e expurgo**, o que exclui as sessões, observações, handoffs e versões de página mais antigas da origem: agora também precisa de `--allow-lossy-merge`, e sem ele o servidor responde `409` nomeando as contagens que descartaria (#1713). |
 | `merge-project [--confirm]` | ✅ sim | não | não | Reparação de identidade sem perdas no mesmo espaço de trabalho. O padrão é uma simulação (dry run) na transação do escritor. `--confirm` recarimba cada linha que carrega histórico e remove a origem somente após os arquivos de destino serem instalados; sessões abertas e execuções gerenciadas ativas recusam. Corpos no mesmo caminho são anexados em uma nova versão de destino sinalizada como obsoleta (stale) enquanto ambos os históricos permanecem acessíveis. |
@@ -412,7 +412,8 @@ O que acontece:
 1. Pesquisa `(workspace_id, project_id)` pelo nome atual. 404 se não
    encontrar.
 2. Valida o novo nome: não vazio, sem `/`, sem espaços em branco no
-   início ou fim. 422 em entrada inválida.
+   início ou fim. Nem o nome atual nem o novo podem ser um escopo reservado
+   (`_global`, `_profile`, `_profile.<id do usuário>`). 422 em entrada inválida.
 3. `UPDATE projects SET name = ? WHERE id = ?`. Violação de UNIQUE
    no índice `(workspace_id, name)` → 422 com "name taken".
    Na mesma transação, resolve novamente os links que nomeiam a coordenada
@@ -435,10 +436,18 @@ Uma solicitação direta a `/admin/rename-project` não pode atualizar registros
 o próximo `run` gerenciado bem-sucedido a partir de um checkout atualiza
 seu link.
 
+Escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) não
+podem ser renomeados para outro nome nem usados como destino (`422`): as
+buscas os encontram estritamente pelo nome, e `default/_global` é aberto para
+leitura por construção mesmo quando uma linha de projeto tem
+`access_mode = 'restricted'`. Renomear `_global` para outro nome isolaria as
+preferências globais, e renomear um projeto restrito para `_global` tornaria
+suas páginas legíveis por todos (#3017).
+
 Modos de falha:
 
 - **Nome `to` já existe neste espaço de trabalho** → 422.
-- **`to` inválido (vazio, barra, espaços em branco)** → 422.
+- **`to` inválido (vazio, barra, espaços em branco), ou `from` ou `to` um escopo reservado `_global` / `_profile*`** → 422.
 - **Origem `from` não encontrada** → 404.
 - **Atualização de manifesto/ponto de verificação falhou após a confirmação** → 200 com
   `manifest_warning`; a renomeação no SQL permanece confirmada e o backfill
@@ -458,15 +467,23 @@ atualiza manifestos de escopo `_meta.md` com `Wiki::backfill_scope_manifests()` 
 retorna `manifests_refreshed` mais um ponto de verificação pós-renomeação quando a árvore da wiki
 for alterada.
 
+O espaço de trabalho `default` não pode ser renomeado: a requisição responde
+`422`. A captura de hook de um checkout sem espaço de trabalho no marcador, o
+escopo de preferências globais e os perfis encontram esse espaço de trabalho
+pelo nome, então um `default` renomeado os deixaria no espaço de trabalho
+renomeado enquanto a próxima captura recriaria um `default` vazio (#2811).
+Renomear outro espaço de trabalho para `default` continua funcionando quando
+nenhum espaço de trabalho tem esse nome.
+
 A mesma transação resolve novamente cada link que nomeia o espaço de trabalho
 pelo nome antigo ou pelo novo, para que o grafo de links ativo coincida com uma
 reindexação limpa da wiki inalterada (#2731). Um link
 `[[<old>/<project>:path]]` fica sem resolução, já que nenhum espaço de trabalho
 tem mais esse nome, e um link `[[<new>/<project>:path]]` escrito antes da
 renomeação alcança sua página. Um link `[[_global:path]]` nomeia o espaço de
-trabalho `default`, então segue a mesma regra quando uma renomeação envolve o
-nome `default`. Links simples e os demais links só com projeto resolvem pelo
-espaço de trabalho da própria página que os contém e não mudam.
+trabalho `default`, então segue a mesma regra quando um espaço de trabalho é
+renomeado para `default`. Links simples e os demais links só com projeto
+resolvem pelo espaço de trabalho da própria página que os contém e não mudam.
 
 Se a atualização do manifesto falhar após a renomeação no SQLite ter sido confirmada, a renomeação
 ainda retorna `200 OK` com `manifests_refreshed: 0` e uma string `manifest_warning`
@@ -477,6 +494,7 @@ de verificação emitido se precisarem reparar desvios no `_meta.md`.
 Modos de falha:
 
 - **Origem `from` não encontrada** → 404.
+- **Origem `from` é `default`** → 422.
 - **Nome `to` já existe ou é inválido** → 422.
 - **Atualização de manifesto falhou após a confirmação** → 200 com `manifest_warning` e
   renomeação confirmada no banco de dados.
@@ -582,8 +600,15 @@ perfil que não resolve falha o comando antes de qualquer envio, e
 `AI_MEMORY_SERVER_URL` continua selecionando o servidor para um único comando.
 
 O escritor verifica ambos os conjuntos de páginas mais recentes sob a transação. Ele recusa se
-a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Uma
-colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
+a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Escopos reservados (`_global`, `_profile`, `_profile.<user id>`) são recusados
+como origem ou destino com `422` (simulação e `--confirm`, por nome ou por id
+do projeto), para que uma mesclagem não exponha um projeto `restricted` nem
+promova concessões de projeto para um escopo compartilhado aberto à leitura,
+não mova um perfil privado para um projeto comum alcançável por concessões de
+espaço de trabalho e não deixe preferências ou entradas de perfil
+compartilhadas órfãs.
+
+Uma colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
 marcador `<!-- ai-memory:merged-from workspace/source -->` e o corpo de origem.
 O frontmatter de destino prevalece; `expires_at`/`stale_after` sobrevivem apenas quando ambos
 os lados estavam expirando. Sua classe de confiança (#2164) é a menos confiável dos dois lados,
@@ -627,6 +652,16 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Move um projeto para um espaço de trabalho **diferente**. Diferente de `rename-project`
 (uma atualização de coluna no mesmo espaço de trabalho), este cruza o limite do espaço de trabalho.
+
+O escopo de preferências `_global` e perfis privados (`_profile.<user id>`)
+não podem ser movidos entre espaços de trabalho: `POST /admin/move-project`
+recusa ambos (por nome ou `project_id`) com `422`, e
+`ai_memory_store::ops::move_project_workspace` recusa ambos com
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` verifica todos
+os projetos de origem antes e recusa com `422`, sem mover nada, quando o espaço
+de trabalho de origem contém algum deles. Um `_profile` de espaço de trabalho
+continua podendo ser movido com seu espaço de trabalho.
+
 O destino decide qual das duas estratégias é executada, relatada como
 `moved_via` na resposta:
 
@@ -655,7 +690,7 @@ uma recarimbagem de baixo nível:
    de página, observações de origem registradas nas páginas (`page_sources`), histórico
    de recuperação (`retrieval_history`), registros de descarte de expurgo e as evidências de perfil). Sessões, execuções e
    eventos nativos de workstream permanecem vinculados
-   por meio de `workstream_id`, e `page_embeddings` por meio de `page_id`, de modo que nenhuma dessas linhas precise de uma nova carimbagem direta. As linhas de `links` também permanecem vinculadas por `page_id`, mas uma aresta entre projetos apenas por nome de projeto (`[[project:path]]`, sem workspace) resolve contra o workspace da própria página de origem; a mesma transação resolve novamente essas arestas nos workspaces de origem e de destino contra o projeto movido — religando ao projeto de destino ou marcando como não resolvida onde ausente — para que o grafo ativo coincida com uma reindexação limpa do Markdown inalterado (#2264). Arestas explícitas qualificadas com workspace e arestas simples no mesmo projeto não são afetadas.
+   por meio de `workstream_id`, e `page_embeddings` por meio de `page_id`, de modo que nenhuma dessas linhas precise de uma nova carimbagem direta. As linhas de `links` também permanecem vinculadas por `page_id`, mas uma aresta entre projetos apenas por nome de projeto (`[[project:path]]`, sem workspace) resolve contra o workspace da própria página de origem; a mesma transação resolve novamente essas arestas nos workspaces de origem e de destino contra o projeto movido — religando ao projeto de destino ou marcando como não resolvida onde ausente — para que o grafo ativo coincida com uma reindexação limpa do Markdown inalterado (#2264). Uma aresta qualificada com workspace que nomeia o projeto movido, pelo nome antigo ou pelo novo nome do workspace, é resolvida novamente da mesma forma, onde quer que esteja a sua página de origem (#2692). Arestas simples no mesmo projeto e arestas qualificadas com workspace que nomeiam outro projeto não são afetadas.
 
 Após uma movimentação real bem-sucedida na CLI, ou uma movimentação com cópia e expurgo concluída, o cliente
 reindexa a chave de seu link local de checkout em `show`. Links de destino existentes prevalecem durante uma
@@ -1036,6 +1071,23 @@ limitados usando `observation_prune_batch`. As chamadas (`token_calls`) e os
 totais de uso da sessão (`session_usage`) permanecem intactos. Uma execução de
 simulação (`--dry-run` / `dry_run=true`) relata as referências correspondentes em
 `token_call_tools_prunable` sem excluir nada.
+
+### Mensagens expiradas na caixa de entrada (`forget-sweep`)
+
+Uma mensagem enviada com `expires_at` (#2857) deixa de ser entregue nesse
+instante. A varredura de esquecimento do projeto destinatário então a apaga
+enquanto ainda está pendente e informa quantas em `expired_messages`; um dry run
+as conta sem apagar. Mensagens reivindicadas, canceladas ou em edição não são
+tocadas: as reivindicadas e canceladas ficam até `ai-memory message purge`
+removê-las. Esta etapa está sempre ligada e não muda nada para mensagens
+enviadas sem expiração.
+
+Uma transmissão (#2855) continua pendente depois que sessões a reivindicam,
+então a varredura a apaga quando expira, não importa quantas sessões a
+retiraram, e os recibos por sessão (`agent_message_receipts`) vão junto. Um
+recibo também sai com sua sessão (`purge-session`) e com sua mensagem no
+`message purge` e no `purge-project`; o `merge-project` leva os recibos junto
+com as mensagens.
 
 ### `backfill-session-summaries`
 
@@ -1660,6 +1712,48 @@ alternativa levantada pela issue — manter um artefato de reconstrução falha
 identificado e um sinalizador explícito para descartá-lo — acrescentaria
 superfície para o operador e um novo estado em disco sem ganho sobre uma
 reconstrução que simplesmente nunca suja o banco ativo.
+
+### Reparo do índice de links na inicialização
+
+O índice de links guarda os links que o Markdown de cada página produz, e uma
+gravação cujo conteúdo é igual ao da versão mais recente não é reindexada.
+Então, quando o leitor de links muda o que registra, as páginas que ninguém
+edita manteriam as linhas que o leitor antigo gravou. Antes do #3041, o leitor
+tratava como links os wikilinks dentro de blocos de código indentados, de
+blocos cercados dentro de citações e de trechos de código inline que cruzam uma
+quebra de linha, e essas linhas apareciam como backlinks e arestas do grafo a
+mais. Antes do #3070, ele mantinha literais as referências de caractere no
+destino de um link Markdown, então `[R&D](notes/r&amp;d.md)` apontava para
+`notes/r&amp;d.md` enquanto a página web abria `notes/r&d.md`.
+
+O `serve` corrige isso uma vez por versão do leitor, em segundo plano, logo
+depois da inicialização. Ele percorre a versão mais recente de cada página em
+todos os workspaces e projetos, incluindo `_global` e os escopos de perfil,
+deriva de novo os links da página a partir do corpo e do frontmatter guardados
+no SQLite e substitui as linhas de link dessa página só quando elas diferem.
+Cada lote de páginas é uma transação do escritor, então as gravações em
+andamento se intercalam com ele. Linhas de página, versões, cadeias de
+substituição, arquivos e o histórico git da wiki não são tocados. O log
+registra o resultado: `link index repair completed`, com as páginas lidas e
+alteradas e as linhas removidas e adicionadas.
+
+A versão do leitor fica registrada na tabela `backfill_watermarks`
+(`link_index_scanner_version`) só depois que uma passada chega à última página
+sem nenhuma falha. Uma passada interrompida por um desligamento ou uma queda
+não registra nada, e o mesmo vale para uma que pulou uma página que não
+conseguiu ler (registrada como aviso com o nome da página). A próxima
+inicialização então lê tudo de novo desde o começo; as páginas já corrigidas
+custam uma leitura e nenhuma gravação. Um banco sem páginas registra a versão
+sem trabalho, e depois de registrada as próximas inicializações pulam a
+leitura. Medido em um banco sintético: 5.000 páginas levaram 0,3 s com todas
+alteradas e 0,06 s com nenhuma, 50.000 páginas levaram 3 s e 0,6 s, e uma
+gravação na fila atrás de um lote esperou no máximo 12 ms.
+
+Para corrigir uma página manualmente, reindexe-a: salve o arquivo (o observador
+o detecta) ou deixe a passada de reconciliação lê-lo. Uma reindexação cujo
+arquivo é igual à versão mais recente não grava versão nova, mas ainda atualiza
+as linhas de link daquela página. O `ai-memory reindex` reconstrói todas as
+linhas de link, já que só roda sobre um banco de dados limpo.
 
 ### Consolidação map-reduce (opcional)
 

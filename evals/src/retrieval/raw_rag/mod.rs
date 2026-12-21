@@ -181,9 +181,6 @@ fn check_embedding_input(tokenizer: &Tokenizer, text: &str) -> Result<()> {
 pub(super) async fn run(run: &RunContext<'_>) -> Result<report::Report> {
     let args = &run.args.raw_rag;
     args.validate()?;
-    if run.questions.is_empty() {
-        bail!("Raw-RAG needs at least one scored question");
-    }
     if run.args.ks.is_empty()
         || run
             .args

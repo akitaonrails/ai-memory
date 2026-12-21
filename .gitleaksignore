@@ -61,3 +61,10 @@ abc9dc843abb60129d41bf639e401c6cbf9cb6bf:crates/ai-memory-llm/tests/support/vert
 # alone matches generic-api-key. Neither value was ever a credential.
 e2553cf4dad8321e8d8d271ac1eeddbc0b99b979:crates/ai-memory-cli/src/commands/hook.rs:generic-api-key:14851
 e2553cf4dad8321e8d8d271ac1eeddbc0b99b979:crates/ai-memory-hooks/src/payload.rs:generic-api-key:8156
+# Synthetic private-key header/footer test fixture in #2780 (split with concat! since); contains no credential material.
+2d51ea164d044b0cc9ad1ce2f62381bfd846cb69:crates/ai-memory-core/src/sanitize.rs:private-key:2621
+# Synthetic 48-character hex value in the #2823 hash-rocket sanitizer test,
+# assigned to a variable named `token`; the test now builds it at run time
+# under another name. Never a credential.
+d764abb1cc646492e4a3159406c217373ad85596:crates/ai-memory-core/src/sanitize.rs:generic-api-key:1915
+a0e00d8cd971bb5089b69cd159a2ff3b68c698ea:crates/ai-memory-core/src/sanitize.rs:generic-api-key:1912

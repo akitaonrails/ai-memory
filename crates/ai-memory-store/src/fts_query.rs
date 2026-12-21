@@ -125,6 +125,12 @@ impl Default for FtsStopwords {
 pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
     let bounded = bounded_query_text(raw);
     let raw = bounded.as_ref();
+    // Splitting a NEAR group quotes its opening parenthesis and distance
+    // comma as punctuation. Let SQLite validate the whole expression first.
+    // https://www.sqlite.org/fts5.html#fts5_near_queries
+    if let Some(query) = prepare_near_query(raw) {
+        return query;
+    }
     let explicit_syntax = raw.contains('"')
         || raw.contains('(')
         || raw.contains(')')
@@ -206,6 +212,44 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         .join(" OR ")
 }
 
+fn prepare_near_query(raw: &str) -> Option<String> {
+    if !raw.match_indices("NEAR").any(|(start, operator)| {
+        let before = &raw[..start];
+        let after = &raw[start + operator.len()..];
+        (before.is_empty() || before.ends_with(['(', ':']) || before.ends_with(char::is_whitespace))
+            && after.trim_start().starts_with('(')
+            && before.matches('"').count().is_multiple_of(2)
+    }) {
+        return None;
+    }
+
+    // Keep the same column sets as prepare_fts5_token, including on a
+    // sibling of the NEAR group. Leave unfamiliar column syntax to the
+    // normal quoting path. Colons inside a phrase are literal text.
+    let mut query = String::new();
+    for token in fts5_query_tokens(raw) {
+        if !query.is_empty() {
+            query.push(' ');
+        }
+        let inner = token.trim_start_matches('(');
+        query.push_str(&token[..token.len() - inner.len()]);
+        let term = if let Some((column, term)) = inner.split_once(':')
+            && let Some(columns) = content_column_set(column)
+        {
+            query.push_str(columns);
+            query.push(':');
+            term
+        } else {
+            inner
+        };
+        if term.split('"').step_by(2).any(|s| s.contains(':')) {
+            return None;
+        }
+        query.push_str(term);
+    }
+    fts5_query_parses(&query).then_some(query)
+}
+
 fn fts5_query_tokens(raw: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut quotes_left = raw.bytes().filter(|byte| *byte == b'"').count();
@@ -251,8 +295,12 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 /// A MATCH expression for the CJK/Arabic portion of a bounded user query.
 ///
 /// `None` is the important common case: callers then execute the existing SQL
-/// byte-for-byte. A multi-scalar CJK run becomes an exact phrase of overlapping
-/// bigrams; a single scalar uses the unigram fallback. Arabic-script and
+/// byte-for-byte. A two-scalar CJK run becomes its bigram phrase; a run of
+/// three or more scalars emits the contiguous bigram phrase alongside up to
+/// [`MAX_CJK_BIGRAM_OR_TERMS`] deduplicated overlapping bigram `OR` terms so
+/// unspaced natural-language questions still score lexical hits while exact
+/// phrases rank ahead of partial matches; a single scalar uses the unigram
+/// fallback. Arabic-script and
 /// Arabic-Indic numeral runs become normalized terms; ASCII digit runs are also
 /// carried alongside an Arabic query so cross-script numeral queries (such as
 /// `"ادارة 2026"` against `"٢٠٢٦"`) hit the normalized index without adding
@@ -269,7 +317,8 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 /// Quoted queries also stay on the primary stream: extracting each CJK run
 /// independently would discard the phrase's order and adjacency constraints.
 ///
-/// A leading `title:` / `body:` qualifier is carried onto the run's phrase.
+/// A leading `title:` / `body:` qualifier is carried onto every phrase emitted
+/// for the run.
 /// This stream is auxiliary — callers UNION it into the primary stream — so a
 /// qualifier dropped here searches every column of `pages_cjk_fts`, including
 /// `path_search`, and the union widens a query the user deliberately narrowed.
@@ -279,6 +328,7 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
     let bounded = bounded_query_text(raw);
     if bounded.contains('"')
+        || prepare_near_query(&bounded).is_some()
         || bounded
             .split_whitespace()
             .any(|t| matches!(t, "AND" | "NOT" | "NEAR"))
@@ -286,6 +336,8 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
         return None;
     }
     let mut phrases = Vec::new();
+    let mut seen_phrases = HashSet::new();
+    let mut expanded_bigrams = 0usize;
     let mut arabic_terms = Vec::new();
     let mut ascii_digit_phrases = Vec::new();
     let mut has_arabic_query = false;
@@ -303,10 +355,22 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
             if is_cjk(ch) {
                 run.push(ch);
             } else {
-                append_cjk_query(&mut phrases, &mut run, column);
+                append_cjk_query(
+                    &mut phrases,
+                    &mut seen_phrases,
+                    &mut expanded_bigrams,
+                    &mut run,
+                    column,
+                );
             }
         }
-        append_cjk_query(&mut phrases, &mut run, column);
+        append_cjk_query(
+            &mut phrases,
+            &mut seen_phrases,
+            &mut expanded_bigrams,
+            &mut run,
+            column,
+        );
 
         let prefix = column.map_or_else(String::new, |c| format!("{c}:"));
         let mut ascii_digits = Vec::new();
@@ -314,7 +378,11 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
         if !arabic_terms.is_empty() {
             has_arabic_query = true;
             for norm in arabic_terms.drain(..) {
-                phrases.push(format!("{prefix}\"{norm}\""));
+                push_unique_cjk_phrase(
+                    &mut phrases,
+                    &mut seen_phrases,
+                    format!("{prefix}\"{norm}\""),
+                );
             }
         }
         for digits in ascii_digits {
@@ -322,7 +390,9 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
         }
     }
     if has_arabic_query {
-        phrases.extend(ascii_digit_phrases);
+        for digit_phrase in ascii_digit_phrases {
+            push_unique_cjk_phrase(&mut phrases, &mut seen_phrases, digit_phrase);
+        }
     }
     (!phrases.is_empty()).then(|| phrases.join(" OR "))
 }
@@ -434,20 +504,60 @@ fn append_cjk_terms(terms: &mut Vec<String>, run: &mut Vec<char>) {
     run.clear();
 }
 
-fn append_cjk_query(phrases: &mut Vec<String>, run: &mut Vec<char>, column: Option<&str>) {
+/// Cap on individual bigram `OR` terms expanded out of runs of 3+ CJK scalars.
+///
+/// `fts5Bm25GetData` scans the FTS5 index once per distinct phrase in the MATCH
+/// expression to compute document frequency. A 4 KiB all-CJK query can carry
+/// ~1,364 overlapping bigrams; capping expanded bigram `OR` terms at 64 keeps
+/// multi-sentence CJK questions covered while bounding worst-case BM25 fan-out.
+const MAX_CJK_BIGRAM_OR_TERMS: usize = 64;
+
+/// Total phrase ceiling on a single auxiliary CJK/Arabic MATCH expression.
+const MAX_CJK_QUERY_PHRASES: usize = 128;
+
+fn push_unique_cjk_phrase(
+    phrases: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    term: String,
+) -> bool {
+    if phrases.len() >= MAX_CJK_QUERY_PHRASES || !seen.insert(term.clone()) {
+        return false;
+    }
+    phrases.push(term);
+    true
+}
+
+fn append_cjk_query(
+    phrases: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    expanded_bigrams: &mut usize,
+    run: &mut Vec<char>,
+    column: Option<&str>,
+) {
     if run.is_empty() {
         return;
     }
     let prefix = column.map_or_else(String::new, |column| format!("{column}:"));
     if run.len() == 1 {
-        phrases.push(format!("{prefix}\"{}\"", run[0]));
+        push_unique_cjk_phrase(phrases, seen, format!("{prefix}\"{}\"", run[0]));
+    } else if run.len() == 2 {
+        push_unique_cjk_phrase(phrases, seen, format!("{prefix}\"{}{}\"", run[0], run[1]));
     } else {
         let bigrams = run
             .windows(2)
             .map(|pair| pair.iter().collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" ");
-        phrases.push(format!("{prefix}\"{bigrams}\""));
+            .collect::<Vec<_>>();
+        push_unique_cjk_phrase(phrases, seen, format!("{prefix}\"{}\"", bigrams.join(" ")));
+        for bigram in bigrams {
+            if *expanded_bigrams >= MAX_CJK_BIGRAM_OR_TERMS
+                || phrases.len() >= MAX_CJK_QUERY_PHRASES
+            {
+                break;
+            }
+            if push_unique_cjk_phrase(phrases, seen, format!("{prefix}\"{bigram}\"")) {
+                *expanded_bigrams += 1;
+            }
+        }
     }
     run.clear();
 }
@@ -717,10 +827,18 @@ mod tests {
     }
 
     #[test]
-    fn cjk_queries_require_adjacent_bigrams() {
+    fn cjk_queries_combine_adjacent_phrase_with_deduped_bigram_terms() {
         assert_eq!(
             prepare_cjk_fts5_query("支付服务 status"),
-            Some("\"支付 付服 服务\"".to_string())
+            Some("\"支付 付服 服务\" OR \"支付\" OR \"付服\" OR \"服务\"".to_string())
+        );
+        assert_eq!(
+            prepare_cjk_fts5_query("二运行"),
+            Some("\"二运 运行\" OR \"二运\" OR \"运行\"".to_string())
+        );
+        assert_eq!(
+            prepare_cjk_fts5_query("支付 支付服务"),
+            Some("\"支付\" OR \"支付 付服 服务\" OR \"付服\" OR \"服务\"".to_string())
         );
         assert_eq!(
             prepare_cjk_fts5_query("支 / 韓"),
@@ -730,11 +848,37 @@ mod tests {
     }
 
     #[test]
+    fn near_groups_preserve_valid_fts5_syntax() {
+        for query in [
+            "NEAR(alpha beta)",
+            "NEAR (alpha beta, 2)",
+            "NEAR(\"alpha: beta\" gamma, 3)",
+            "(NEAR(東京 大阪, 0) OR 京都)",
+        ] {
+            assert_parses(query);
+            assert_eq!(prepare_fts5_query(query), query);
+            assert_eq!(prepare_cjk_fts5_query(query), None);
+        }
+        assert_eq!(
+            prepare_fts5_query("(title:gateway OR body:NEAR(\"alpha beta\" gamma, 3))"),
+            "({title title_parts}:gateway OR {body body_parts}:NEAR(\"alpha beta\" gamma, 3))"
+        );
+        assert!(super::prepare_near_query("BODY:NEAR(alpha beta)").is_none());
+        assert_eq!(
+            prepare_fts5_query("title:\"a NEAR(b)\""),
+            "{title title_parts}:\"a NEAR(b)\""
+        );
+        assert_eq!(prepare_cjk_fts5_query("NEAR(大阪"), Some("\"大阪\"".into()));
+        assert_parses(&prepare_fts5_query("NEAR(大阪"));
+    }
+
+    #[test]
     fn cjk_stream_declines_a_query_the_expander_would_invert() {
         assert_eq!(prepare_cjk_fts5_query("東京 NOT 大阪"), None);
         assert_eq!(prepare_cjk_fts5_query("東京 AND 大阪"), None);
         assert_eq!(prepare_cjk_fts5_query("東京 NEAR 大阪"), None);
         assert_eq!(prepare_cjk_fts5_query("\"東京 大阪\""), None);
+        assert_eq!(prepare_cjk_fts5_query("\"设备\" OR \"环境\""), None);
         assert_eq!(prepare_cjk_fts5_query("title:\"東京 大阪\""), None);
         // Control: `OR` is the one operator the run expander reproduces, so
         // the auxiliary stream still runs for it — and a lowercase `not` is
@@ -748,7 +892,10 @@ mod tests {
     #[test]
     fn cjk_queries_keep_a_known_column_filter() {
         let title = prepare_cjk_fts5_query("title:支付服务").unwrap();
-        assert_eq!(title, "title:\"支付 付服 服务\"");
+        assert_eq!(
+            title,
+            "title:\"支付 付服 服务\" OR title:\"支付\" OR title:\"付服\" OR title:\"服务\""
+        );
         assert_parses(&title);
         for query in ["(title:支付服务)", "((title:支付服务))"] {
             let grouped = prepare_cjk_fts5_query(query).unwrap();
@@ -756,7 +903,10 @@ mod tests {
             assert_parses(&grouped);
         }
         let body = prepare_cjk_fts5_query("body:支付服务").unwrap();
-        assert_eq!(body, "body:\"支付 付服 服务\"");
+        assert_eq!(
+            body,
+            "body:\"支付 付服 服务\" OR body:\"支付\" OR body:\"付服\" OR body:\"服务\""
+        );
         assert_parses(&body);
         for query in ["(body:支付服务)", "((body:支付服务))"] {
             let grouped = prepare_cjk_fts5_query(query).unwrap();
@@ -774,10 +924,13 @@ mod tests {
         // neutralises it, rather than being emitted as invalid syntax.
         assert_eq!(
             prepare_cjk_fts5_query("支付服务"),
-            Some("\"支付 付服 服务\"".to_string())
+            Some("\"支付 付服 服务\" OR \"支付\" OR \"付服\" OR \"服务\"".to_string())
         );
         let unknown = prepare_cjk_fts5_query("author:支付服务").unwrap();
-        assert_eq!(unknown, "\"支付 付服 服务\"");
+        assert_eq!(
+            unknown,
+            "\"支付 付服 服务\" OR \"支付\" OR \"付服\" OR \"服务\""
+        );
         assert_parses(&unknown);
     }
 
@@ -802,7 +955,31 @@ mod tests {
             "expanded query was {} bytes",
             query.len()
         );
+        assert_eq!(query.split(" OR ").count(), 2);
         assert_parses(&query);
+
+        let distinct: String = (0..2_000u32)
+            .map(|i| char::from_u32(0x4e00 + i).unwrap())
+            .collect();
+        let distinct_query = prepare_cjk_fts5_query(&distinct).unwrap();
+        assert!(
+            distinct_query.len() < 12_500,
+            "distinct CJK expanded query was {} bytes",
+            distinct_query.len()
+        );
+        assert_eq!(
+            distinct_query.split(" OR ").count(),
+            1 + MAX_CJK_BIGRAM_OR_TERMS
+        );
+        assert_parses(&distinct_query);
+
+        let unigrams: String = (0..2_000u32)
+            .map(|i| char::from_u32(0x4e00 + i).unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let unigram_query = prepare_cjk_fts5_query(&unigrams).unwrap();
+        assert_eq!(unigram_query.split(" OR ").count(), MAX_CJK_QUERY_PHRASES);
+        assert_parses(&unigram_query);
     }
 
     #[test]

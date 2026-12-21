@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
-use quick_xml::name::ResolveResult;
+use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::NsReader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -311,12 +311,17 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
             manifest.write(manifest_path)?;
         }
         Err(error) if error.downcast_ref::<PreconditionFailed>().is_some() => {
-            let current = client
+            let current = match client
                 .mcp_read_page(&plan.workspace, &plan.project, None, &plan.destination_path)
                 .await
-                .with_context(|| {
-                    format!("reading {} after a refused write", plan.destination_path)
-                })?;
+                .with_context(|| format!("reading {} after a refused write", plan.destination_path))
+            {
+                Ok(current) => current,
+                Err(error) => {
+                    manifest.fail(manifest_path, &error)?;
+                    return Err(error);
+                }
+            };
             if let Some(error) = current.unverifiable(&plan.destination_path) {
                 manifest.fail(manifest_path, &error)?;
                 return Err(error);
@@ -1063,6 +1068,12 @@ fn extract_xlsx_sheet_with_limit(
                 row_cells = Some(0);
                 next_column = 0;
             }
+            Event::Empty(tag) if tag.local_name().as_ref() == "row" => {
+                if row_cells.is_some() {
+                    bail!("nested XLSX row");
+                }
+                push_bounded_with_limit(output, "    \n", max_output_bytes)?;
+            }
             Event::Start(tag) if tag.local_name().as_ref() == "c" => {
                 if cell.is_some() {
                     bail!("nested XLSX cell");
@@ -1240,6 +1251,14 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
+    // A separator line holding only spaces or a tab still ends a cue; read as
+    // text it merged two cues and leaked the next one's number and timing
+    // line into the transcript.
+    let normalized = normalized
+        .split('\n')
+        .map(|line| if line.trim().is_empty() { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
     for (block_index, block) in normalized.split("\n\n").enumerate() {
         // Blocks can be separated by more than one blank line (WebVTT allows
         // any number: https://www.w3.org/TR/webvtt1/#file-structure), so
@@ -1255,12 +1274,6 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         if webvtt && block_index == 0 && first.starts_with("WEBVTT") {
             continue;
         }
-        // A cue identifier may start with NOTE; only a complete NOTE token
-        // introduces a comment: https://www.w3.org/TR/webvtt1/#webvtt-comment-block
-        let comment = first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t");
-        if webvtt && (matches!(first, "STYLE" | "REGION") || comment) {
-            continue;
-        }
         let timing_index = if is_timing_line(first) {
             Some(0)
         } else if lines.get(1).is_some_and(|line| is_timing_line(line)) {
@@ -1268,6 +1281,12 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         } else {
             None
         };
+        // A timing line on line two makes the first line a cue identifier,
+        // even when it looks like metadata. https://www.w3.org/TR/webvtt1/#collect-a-webvtt-block
+        let comment = first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t");
+        if webvtt && timing_index.is_none() && (matches!(first, "STYLE" | "REGION") || comment) {
+            continue;
+        }
         let payload_start = timing_index.map_or(0, |index| index + 1);
         for line in &lines[payload_start..] {
             if line.is_empty() {
@@ -1333,6 +1352,11 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
 
 fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
+    // SubRip also accepts uppercase emphasis tags. Match the whole tag
+    // so comparisons like `A < B > C` survive.
+    if !webvtt && matches!(value, "B" | "I" | "U") {
+        return true;
+    }
     // SubRip uses font tags for text styling and allows HTML-like attributes.
     // Match the complete tag name so literal text such as `<font-size>` stays.
     if !webvtt
@@ -1422,15 +1446,57 @@ fn read_zip_entry<R: Read + std::io::Seek>(
     })?))
 }
 
+fn is_markup_compatibility(reader: &NsReader<&[u8]>, name: QName<'_>) -> Result<bool> {
+    let (ResolveResult::Bound(namespace), _) = reader.resolver().resolve_element(name) else {
+        return Ok(false);
+    };
+    let uri = quick_xml::escape::unescape(namespace.as_ref())
+        .context("decode Office markup compatibility namespace")?;
+    Ok(uri == "http://schemas.openxmlformats.org/markup-compatibility/2006")
+}
+
 fn xml_text(xml: &str) -> Result<String> {
-    let mut reader = XmlReader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut output = String::new();
     let mut text_depth = 0_usize;
     let mut skipped_depth = 0_usize;
+    // A text box can appear twice, as a modern drawing and its legacy fallback.
+    // Keep the first branch with text in each (possibly nested) block. A
+    // picture or paragraph separators alone must not hide a readable fallback.
+    let mut alternatives = Vec::new();
+    let mut last_text_end = 0;
     loop {
-        match reader.read_event().context("parse Office XML")? {
+        let before = output.len();
+        let event = reader.read_event().context("parse Office XML")?;
+        match event {
             Event::Start(_) if skipped_depth > 0 => skipped_depth += 1,
+            Event::End(_) if skipped_depth > 0 => skipped_depth -= 1,
+            Event::Start(tag)
+                if tag.local_name().as_ref() == "AlternateContent"
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                alternatives.push(output.len());
+            }
+            Event::End(tag)
+                if tag.local_name().as_ref() == "AlternateContent"
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                alternatives.pop();
+            }
+            Event::Start(ref tag) | Event::Empty(ref tag)
+                if skipped_depth == 0
+                    && matches!(tag.local_name().as_ref(), "Choice" | "Fallback")
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                if let Some(&start) = alternatives.last() {
+                    if last_text_end <= start {
+                        output.truncate(start);
+                    } else if matches!(event, Event::Start(_)) {
+                        skipped_depth = 1;
+                    }
+                }
+            }
             // These tab lists define paragraph layout, not tab characters:
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tabs
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.tabstoplist
@@ -1444,7 +1510,6 @@ fn xml_text(xml: &str) -> Result<String> {
             {
                 skipped_depth = 1;
             }
-            Event::End(_) if skipped_depth > 0 => skipped_depth -= 1,
             Event::Start(tag) if tag.local_name().as_ref() == "t" => text_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "t" => {
                 text_depth = text_depth.saturating_sub(1);
@@ -1466,7 +1531,9 @@ fn xml_text(xml: &str) -> Result<String> {
             Event::Start(tag) | Event::Empty(tag) if skipped_depth == 0 => {
                 match tag.local_name().as_ref() {
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
-                    "tab" => push_bounded(&mut output, "\t")?,
+                    // A Word positional tab advances the text even without a tab stop.
+                    // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.positionaltab
+                    "tab" | "ptab" => push_bounded(&mut output, "\t")?,
                     // Word can encode a visible hyphen outside its text nodes.
                     // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.nobreakhyphen
                     "noBreakHyphen" => push_bounded(&mut output, "\u{2011}")?,
@@ -1480,6 +1547,10 @@ fn xml_text(xml: &str) -> Result<String> {
             },
             Event::Eof => break,
             _ => {}
+        }
+        if !alternatives.is_empty() && output.len() > before && !output[before..].trim().is_empty()
+        {
+            last_text_end = output.len();
         }
     }
     Ok(normalize_text(&output))
@@ -1876,6 +1947,93 @@ mod tests {
     }
 
     #[test]
+    fn docx_alternate_content_keeps_one_copy_per_text_box() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("boxes.docx");
+        let text_box = r#"<mc:AlternateContent>
+            <mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent>
+                <w:p><w:r><w:t>Order &amp; delivery</w:t></w:r></w:p>
+            </w:txbxContent></wps:txbx></w:drawing></mc:Choice>
+            <mc:Fallback><w:pict><v:textbox><w:txbxContent>
+                <w:p><w:r><w:t>Order &amp; delivery</w:t></w:r></w:p>
+            </w:txbxContent></v:textbox></w:pict></mc:Fallback>
+        </mc:AlternateContent>"#;
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                xmlns:v="urn:schemas-microsoft-com:vml">
+                <w:body><w:p><w:r>{text_box}{text_box}</w:r></w:p></w:body>
+            </w:document>"#
+        );
+        write_zip(&file, &[("word/document.xml", &xml)]);
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert_eq!(plan.body.matches("Order & delivery").count(), 2);
+    }
+
+    #[test]
+    fn office_alternate_content_prefers_the_first_branch_with_text() {
+        let xml = r#"<p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:m="http://schemas.openxmlformats.org/markup-compatibility/200&#54;">
+            <m:AlternateContent>
+                <m:Choice Requires="p"><p:pic/></m:Choice>
+                <m:Fallback><a:p><a:r><a:t>Caption</a:t></a:r></a:p></m:Fallback>
+            </m:AlternateContent>
+            <m:AlternateContent>
+                <m:Choice Requires="p"><a:p><a:r><a:t>Label</a:t></a:r></a:p></m:Choice>
+                <m:Choice Requires="a"><a:p><a:r><a:t>Other</a:t></a:r></a:p></m:Choice>
+                <m:Fallback><a:p><a:r><a:t>Old</a:t></a:r></a:p></m:Fallback>
+            </m:AlternateContent>
+            <a:p><a:r><a:t>Label</a:t></a:r></a:p>
+        </p:sp>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Caption\nLabel\nLabel");
+        let unrelated = xml.replace("markup-compatibility", "custom");
+        assert_eq!(
+            xml_text(&unrelated).unwrap(),
+            "Caption\nLabel\nOther\nOld\nLabel"
+        );
+    }
+
+    #[test]
+    fn office_empty_fallback_drops_picture_only_paragraph_separators() {
+        for fallback in ["<mc:Fallback></mc:Fallback>", "<mc:Fallback/>"] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+                    <w:p><w:r><w:t>Before</w:t></w:r></w:p>
+                    <mc:AlternateContent>
+                        <mc:Choice Requires="w"><w:p><w:r><w:drawing/></w:r></w:p></mc:Choice>
+                        {fallback}
+                    </mc:AlternateContent>
+                    <w:p><w:r><w:t>After</w:t></w:r></w:p>
+                </w:document>"#
+            );
+            assert_eq!(xml_text(&xml).unwrap(), "Before\nAfter", "{fallback}");
+        }
+    }
+
+    #[test]
+    fn office_alternate_content_selects_nested_branches_independently() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+            <mc:AlternateContent>
+                <mc:Choice Requires="w">
+                    <w:p><w:r><w:t>Outer</w:t></w:r></w:p>
+                    <mc:AlternateContent>
+                        <mc:Choice Requires="w">
+                            <w:p><w:del><w:r><w:delText>Gone</w:delText></w:r></w:del></w:p>
+                        </mc:Choice>
+                        <mc:Fallback><w:p><w:r><w:t>Inner</w:t></w:r></w:p></mc:Fallback>
+                    </mc:AlternateContent>
+                </mc:Choice>
+                <mc:Fallback><w:p><w:r><w:t>Old</w:t></w:r></w:p></mc:Fallback>
+            </mc:AlternateContent>
+        </w:document>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Outer\nInner");
+    }
+
+    #[test]
     fn docx_keeps_move_destination_without_duplicating_source() {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("moved.docx");
@@ -1962,7 +2120,12 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("separators.docx");
         for line_break in ["<w:br/>", "<w:br></w:br>", "<w:cr/>", "<w:cr></w:cr>"] {
-            for tab in ["<w:tab/>", "<w:tab></w:tab>"] {
+            for tab in [
+                "<w:tab/>",
+                "<w:tab></w:tab>",
+                r#"<w:ptab w:alignment="right" w:relativeTo="margin" w:leader="none"/>"#,
+                r#"<w:ptab w:alignment="right" w:relativeTo="margin" w:leader="none"></w:ptab>"#,
+            ] {
                 let document = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First line</w:t>{line_break}<w:t>Host</w:t>{tab}<w:t>8443 token=abcdefghijklmnop</w:t></w:r></w:p><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="left" w:pos="1440"></w:tab></w:tabs></w:pPr><w:r><w:t>Kept</w:t></w:r><w:del><w:r><w:delText>DELETED_SENTINEL</w:delText>{line_break}{tab}</w:r></w:del><w:r><w:instrText>FIELD_SENTINEL</w:instrText><w:t> together</w:t></w:r></w:p></w:body></w:document>"#
                 );
@@ -2279,6 +2442,48 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_explicit_empty_row_preserves_spacing() {
+        for empty_row in [r#"<row r="2"></row>"#, r#"<row r="2"/>"#] {
+            let sheet = format!(
+                r#"<worksheet><sheetData>
+                    <row r="1"><c r="A1"><v>10</v></c></row>
+                    {empty_row}
+                    <row r="3"><c r="A3"><v>30</v></c></row>
+                </sheetData></worksheet>"#
+            );
+            let mut cells = 0;
+            let mut output = String::new();
+            assert!(extract_xlsx_sheet(&sheet, &[], &mut cells, &mut output).unwrap());
+            assert_eq!(output, "    10\n    \n    30\n", "{empty_row}");
+            assert_eq!(cells, 2, "{empty_row}");
+        }
+    }
+
+    #[test]
+    fn xlsx_explicit_empty_row_respects_nesting_and_output_limit() {
+        for empty_row in ["<row></row>", "<row/>"] {
+            let nested =
+                format!("<worksheet><sheetData><row>{empty_row}</row></sheetData></worksheet>");
+            assert!(
+                extract_xlsx_sheet(&nested, &[], &mut 0, &mut String::new())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nested XLSX row"),
+                "{empty_row}"
+            );
+
+            let sheet = format!("<worksheet><sheetData>{empty_row}</sheetData></worksheet>");
+            assert!(
+                extract_xlsx_sheet_with_limit(&sheet, &[], &mut 0, &mut String::new(), 4)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("4-byte working limit"),
+                "{empty_row}"
+            );
+        }
+    }
+
+    #[test]
     fn xlsx_column_index_reads_a1_references() {
         assert_eq!(xlsx_column_index("A1"), Some(0));
         assert_eq!(xlsx_column_index("C2"), Some(2));
@@ -2578,6 +2783,26 @@ mod tests {
     }
 
     #[test]
+    fn a_whitespace_only_separator_line_still_ends_a_cue() {
+        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n \n2\n00:00:03,000 --> 00:00:04,000\nWorld\n";
+        assert_eq!(
+            extract_transcript(srt, false).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+        let vtt =
+            b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n\t\n2\n00:02.000 --> 00:03.000\nWorld\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+        let crlf = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n  \r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nWorld\r\n";
+        assert_eq!(
+            extract_transcript(crlf, false).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+    }
+
+    #[test]
     fn webvtt_decodes_character_references_in_cue_text() {
         for (payload, expected) in [
             (
@@ -2644,6 +2869,19 @@ mod tests {
     }
 
     #[test]
+    fn subrip_matches_emphasis_tags_case_insensitively() {
+        let cue = "<B>WARNING</b> <i>Recheck</I> <U>today</U>. <Button> <I-tag> 1 < 2";
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{cue}\n");
+        assert_eq!(
+            extract_transcript(input.as_bytes(), false).unwrap().trim(),
+            "WARNING Recheck today. <Button> <I-tag> 1 < 2"
+        );
+        let comparisons = "A < B > C. A < I > C. A < U > C.";
+        assert_eq!(clean_transcript_markup(comparisons, false), comparisons);
+        assert_eq!(clean_transcript_markup("<B>Text</B>", true), "<B>Text</B>");
+    }
+
+    #[test]
     fn srt_strips_font_formatting_from_the_document_plan() {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("captions.srt");
@@ -2689,6 +2927,22 @@ mod tests {
         assert!(payload.len() < MAX_WORKING_TEXT_BYTES);
         let input = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{payload}\n");
         assert!(extract_transcript(input.as_bytes(), true).is_err());
+    }
+
+    #[test]
+    fn webvtt_distinguishes_cue_identifiers_from_metadata_blocks() {
+        let vtt = b"WEBVTT\n\n\
+            STYLE\n::cue { color: lime; }\n\n\
+            REGION\nid:intro\nwidth:40%\n\n\
+            NOTE a comment\nNot spoken\n\n\
+            STYLE\n00:00.000 --> 00:01.000\nFirst\n\n\
+            REGION\n00:01.000 --> 00:02.000\nSecond\n\n\
+            NOTE\n00:02.000 --> 00:03.000\nThird\n\n\
+            NOTE followup\n00:03.000 --> 00:04.000\nFourth\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "First\n\nSecond\n\nThird\n\nFourth"
+        );
     }
 
     #[test]
@@ -2891,6 +3145,44 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(recorded["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_failed_rerun_read_marks_the_document_manifest_failed() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("notes.md");
+        fs::write(&file, "# Notes\n\nOne durable fact.").unwrap();
+        let server = MockServer::start(&[("w", "p")]);
+        let manifest = temp.path().join("manifest.json");
+        let recorded = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap()
+        };
+
+        run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap();
+        let page_id = recorded()["page_id"].clone();
+        server.state().fail_read_page = true;
+        let error = run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("503"), "{error:#}");
+        let failure = recorded();
+        assert_eq!(failure["status"], "failed");
+        assert!(failure["error"].as_str().unwrap().contains("refused write"));
+        assert!(
+            failure["error"].as_str().unwrap().contains("503"),
+            "{failure}"
+        );
+        assert_eq!(server.state().stored_versions(), 1);
+
+        server.state().fail_read_page = false;
+        run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap();
+        assert_eq!(recorded()["status"], "present");
+        assert_eq!(recorded()["page_id"], page_id);
+        assert_eq!(server.state().stored_versions(), 1);
     }
 
     /// The server returns 12,000 characters of a body unless asked for more,

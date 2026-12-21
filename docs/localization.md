@@ -2,8 +2,10 @@
 
 The built-in web interface and human CLI output support English (`en`),
 Brazilian Portuguese (`pt-BR`) and Argentine Spanish (`es-AR`). English remains
-the CLI default. Every Spanish locale (`es`, `es-MX`, `es_ES.UTF-8` and so on)
-gets the `es-AR` catalog, since it is the only Spanish one.
+the CLI default. A regional tag selects its language's one catalog, wherever a
+language is read: `en-AU` or `en_CA.UTF-8` gives English, `pt-PT` gives
+Brazilian Portuguese, and every Spanish locale (`es`, `es-MX`, `es_ES.UTF-8` and
+so on) gets the `es-AR` catalog.
 
 ```sh
 ai-memory --language pt-BR status

@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ai_memory_core::{
     AgentKind, AgentMessage, AutoImproveProposalId, AutoImproveRunId, FAILED_TOOL_OUTCOME_LINE,
@@ -770,6 +771,16 @@ fn id_values_clause(page_ids: &[PageId]) -> (String, Vec<Value>) {
     (values_clause, sql_params)
 }
 
+/// Drop fused hits whose authority row could not be resolved. Without it a
+/// hit is returned with the placeholder `ModelGenerated` trust class and no
+/// `tool_result` demotion, which is worse than dropping the hit.
+fn retain_hits_with_authority(
+    out: &mut Vec<(PageHit, Option<SearchExplain>)>,
+    authorities: &std::collections::HashMap<PageId, PageAuthority>,
+) {
+    out.retain(|(hit, _)| authorities.contains_key(&hit.id));
+}
+
 fn rerank_page_hits(
     candidates: Vec<(PageHit, PageAuthority)>,
     limit: usize,
@@ -848,6 +859,8 @@ fn fuse_page_candidate_streams(
             .partial_cmp(&b.0.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
+            // Versions can share a path. Break ties before assigning FTS ranks.
+            .then_with(|| a.0.id.as_bytes().cmp(b.0.id.as_bytes()))
     });
     out.truncate(limit);
     out
@@ -1303,7 +1316,8 @@ pub struct HybridSearchOutcome {
     pub timings: Option<StreamTimings>,
     /// Whether page FTS, the entity stream or the observation stream found a
     /// page in any scope. When false, every hit came from the vector streams
-    /// (which have no similarity floor) or their graph neighbours, so the
+    /// (which have no similarity floor unless `vector_min_cosine` sets one)
+    /// or their graph neighbours, so the
     /// compiled wiki holds nothing that matches the query's own terms.
     pub lexical_match: bool,
     /// Owning `(workspace_id, project_id)` of each returned hit by `PageId`,
@@ -1340,6 +1354,10 @@ pub struct StreamTimings {
     /// reranker; the store never sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank_ms: Option<f64>,
+    /// How many candidates were selected for the reranker. Filled by the MCP
+    /// layer, like `rerank_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_candidates: Option<usize>,
 }
 
 impl StreamTimings {
@@ -1728,6 +1746,34 @@ pub struct SessionActivity {
     /// one per turn; work after the newest one is not covered by it.
     pub handed_off: bool,
 }
+
+/// Lease state of the one managed run (`ai-memory run`) a recent session
+/// belongs to, observed at a caller-supplied server time (#3013). It answers
+/// "does the run's lease still hold?", never "is the session making
+/// progress?": a current lease cannot show progress, and an expired one alone
+/// is no reason to reassign work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedRunLeaseState {
+    /// The run finished, even if its lease deadline has since passed.
+    Finished,
+    /// The run expired, or it is stored as active with a lease deadline at or
+    /// before the observation time.
+    Expired,
+    /// The run is stored as active and its lease extends past the
+    /// observation time.
+    Current,
+    /// No single run can be named: no run, a run the caller cannot see, a
+    /// native session id that was carried over rather than linked during the
+    /// run, several runs sharing the native id, or too many candidate runs
+    /// to check.
+    Unknown,
+}
+
+/// Upper bound on the managed runs [`ReaderPool::managed_run_lease_states`]
+/// reads for one briefing. Past it every session reads `unknown` rather than
+/// risk naming one run while a second, unread run shares its native id.
+pub const MANAGED_RUN_LEASE_CANDIDATES_MAX: usize = 512;
 
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
 /// and [`ReaderPool::session_summary_scoped`].
@@ -2462,6 +2508,9 @@ pub struct EmbeddingTripleCount {
     pub dim: u32,
     /// Rows using this triple.
     pub count: u64,
+    /// Rows using this triple whose page is the latest version. The rest
+    /// belong to superseded versions, which vector search never reads.
+    pub latest_count: u64,
 }
 
 /// Rolling activity counters over a fixed time window. Surfaced by
@@ -4917,6 +4966,9 @@ impl ReaderPool {
         // factor keeps maintained pages' bounded advantage at T, plus the
         // bounded `tool_result` trust multiplier (#2164).
         let tool_result_weight = self.tuning.effective_tool_result_weight();
+        // Same rule as the hybrid path: a fused id whose version row the
+        // authority read did not return would keep the placeholder trust class.
+        retain_hits_with_authority(&mut out, &authorities);
         for (hit, details) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let (factor, trust_weight) =
@@ -6063,6 +6115,109 @@ impl ReaderPool {
         .await
     }
 
+    /// Explicit harness session label (`sessions.display_name`, #1948/#2805)
+    /// owned by `(workspace_id, project_id)`, collapsed to a single line.
+    ///
+    /// Bound to `(workspace_id, project_id)` per security boundary Row 4d2: a
+    /// session owned by another project returns `None`.
+    ///
+    /// # Errors
+    /// Propagates any pool or SQL error.
+    pub async fn session_display_name_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<Option<String>> {
+        self.with_conn(move |conn| {
+            query_session_display_name(
+                conn,
+                session_id.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            )
+        })
+        .await
+    }
+
+    /// Read the recorded [`ai_memory_core::PageEvidence`] and `page_sources`
+    /// rows for `page_id` inside `(workspace_id, project_id)` so a metadata-only
+    /// retitle of an already-consolidated session page preserves its citations.
+    ///
+    /// Joins `pages` on `(id, workspace_id, project_id)` so a foreign project's
+    /// `page_id` is refused and returns an empty vector.
+    ///
+    /// # Errors
+    /// Propagates any pool or SQL error.
+    pub async fn page_evidence_by_id(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_id: PageId,
+    ) -> StoreResult<Vec<ai_memory_core::PageEvidence>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT pe.source_kind, pe.source_id \
+                 FROM page_evidence pe \
+                 JOIN pages p ON p.id = pe.page_id \
+                 WHERE pe.page_id = ?1 AND p.workspace_id = ?2 AND p.project_id = ?3 \
+                 ORDER BY pe.created_at ASC, pe.source_kind ASC, pe.source_id ASC",
+            )?;
+            let raw_rows: Vec<(String, String)> = stmt
+                .query_map(
+                    params![
+                        page_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            if raw_rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut src_stmt = conn.prepare_cached(
+                "SELECT observation_id FROM page_sources \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND page_id = ?3 \
+                 ORDER BY created_at ASC, observation_id ASC",
+            )?;
+            let raw_obs: Vec<Vec<u8>> = src_stmt
+                .query_map(
+                    params![
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        page_id.as_bytes(),
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut source_obs = Vec::with_capacity(raw_obs.len());
+            for blob in raw_obs {
+                source_obs.push(ObservationId::from_slice(&blob)?);
+            }
+            let mut out = Vec::with_capacity(raw_rows.len());
+            for (kind_str, source_id) in raw_rows {
+                let Ok(kind) = kind_str.parse::<ai_memory_core::PageEvidenceKind>() else {
+                    continue;
+                };
+                let observations = if kind == ai_memory_core::PageEvidenceKind::Session
+                    && !source_obs.is_empty()
+                {
+                    ai_memory_core::SourceObservations::Listed(source_obs.clone())
+                } else {
+                    ai_memory_core::SourceObservations::Unrecorded
+                };
+                out.push(ai_memory_core::PageEvidence {
+                    kind,
+                    source_id,
+                    observations,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Page through one session's raw observations as seen from one scope.
     ///
     /// Only the rows that landed in `(workspace_id, project_id)` are returned:
@@ -6072,7 +6227,7 @@ impl ReaderPool {
     /// caller can tell a short session from a partially visible one. `total`
     /// counts the in-scope rows matching the page's kind and query filters, so
     /// paginating needs no second round-trip; a zero `limit` returns no rows
-    /// but still reports both counts.
+    /// but still reports both counts. The counts and records use one snapshot.
     ///
     /// The query goes through the same FTS5 normalization as
     /// [`Self::search_observations_for_project`] and is dropped when nothing
@@ -6106,6 +6261,7 @@ impl ReaderPool {
         };
         let (limit, offset) = (page.limit, page.offset);
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             // `?` is positional-by-order: session, scope, then the optional
             // MATCH term and kind list, then LIMIT/OFFSET on the page query.
             let mut sql_params: Vec<Value> = Vec::with_capacity(kinds.len() + 6);
@@ -6150,12 +6306,12 @@ impl ReaderPool {
                 predicate.push(')');
             }
 
-            let total: i64 = conn.query_row(
+            let total: i64 = tx.query_row(
                 &format!("SELECT COUNT(*) {source}{predicate}"),
                 params_from_iter(sql_params.iter()),
                 |row| row.get(0),
             )?;
-            let elided: i64 = conn.query_row(
+            let elided: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM observations \
                  WHERE session_id = ?1 AND NOT (workspace_id = ?2 AND project_id = ?3)",
                 params![
@@ -6179,7 +6335,7 @@ impl ReaderPool {
                      ORDER BY observations.created_at {direction}, observations.id {direction} \
                      LIMIT ? OFFSET ?"
                 );
-                let mut stmt = conn.prepare(&sql)?;
+                let mut stmt = tx.prepare(&sql)?;
                 let rows = stmt.query_map(
                     params_from_iter(sql_params.iter()),
                     row_to_observation_record,
@@ -6443,6 +6599,9 @@ impl ReaderPool {
         query: TokenCallQuery,
     ) -> StoreResult<TokenUsageReport> {
         self.with_conn(move |conn| {
+            // A live response can arrive between the scope totals, matching
+            // counts, page and tool lookups. Keep the whole report on one snapshot.
+            let tx = conn.unchecked_transaction()?;
             let (mode, actor) = match owner {
                 OwnerFilter::Any => (0, String::new()),
                 OwnerFilter::User(a) => (1, a),
@@ -6455,7 +6614,7 @@ impl ReaderPool {
             let session_bytes = session.map(|id| id.as_bytes().to_vec());
             let params =
                 rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor, session_bytes];
-            let mut report = conn.query_row(
+            let mut report = tx.query_row(
                 &format!(
                     "SELECT COUNT(*), COALESCE(SUM(c.input_tokens), 0), \
                          COALESCE(SUM(c.output_tokens), 0), \
@@ -6480,7 +6639,8 @@ impl ReaderPool {
             let context = "(c.input_tokens + c.cache_write_tokens + c.cache_read_tokens)";
             let mean = (report.input + report.output + report.cache_write + report.cache_read)
                 .checked_div(report.call_count).unwrap_or(0);
-            let filtered = format!("{from} AND (?6 = '' OR instr(lower(c.call_id || ' ' || COALESCE(c.native_response_id,'') || ' ' || s.agent_kind || ' ' || replace(s.agent_kind,'-',' ') || ' ' || COALESCE(c.model,'')), ?6) > 0) \
+            let haystack = "lower(c.call_id || ' ' || COALESCE(c.native_response_id,'') || ' ' || s.agent_kind || ' ' || replace(s.agent_kind,'-',' ') || ' ' || COALESCE(c.model,''))";
+            let filtered = format!("{from} AND (?6 = '' OR instr({haystack}, lower(?6)) > 0 OR instr({haystack}, ?17) > 0) \
                 AND (?7 = 0 OR {context} >= 100000 OR c.output_tokens >= 20000 OR (?8 >= 5 AND {total} > ?9)) \
                 AND (?10 IS NULL OR COALESCE(c.model,'Not reported')=?10) \
                 AND (?11 IS NULL OR s.agent_kind=?11) AND (?12 IS NULL OR s.id=?12) \
@@ -6488,19 +6648,23 @@ impl ReaderPool {
                 AND (?14 IS NULL OR COALESCE(c.response_at,c.observed_at)<?14) \
                 AND (?15 IS NULL OR c.turn_id=?15) \
                 AND (?16 IS NULL OR EXISTS(SELECT 1 FROM token_call_tools t WHERE t.session_id=c.session_id AND t.call_id=c.call_id AND t.tool_name=?16))");
-            let search = query.search.chars().take(256).collect::<String>().to_lowercase();
+            // SQLite's lower() folds ASCII only. Match the query lowered the same
+            // way (a pasted `Écho` finds `Écho`) or fully lowered in Rust (a
+            // typed `ÉCHO` still finds a stored `écho`).
+            let search = query.search.chars().take(256).collect::<String>();
+            let search_folded = search.to_lowercase();
             let filter_session = query.session_id.map(|s| s.as_bytes().to_vec());
             let filter_agent = query.agent.map(AgentKind::as_str);
             let filtered_params = rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor,
                 session_bytes, search, query.signals_only, report.call_count, mean.saturating_mul(3),
-                query.model,filter_agent,filter_session,query.from_us,query.until_us,query.turn_id,query.tool];
-            (report.matching_calls,report.matching_tokens) = conn.query_row(&format!("SELECT COUNT(*),COALESCE(SUM({total}),0){filtered}"), filtered_params, |r| Ok((r.get(0)?,r.get(1)?)))?;
+                query.model,filter_agent,filter_session,query.from_us,query.until_us,query.turn_id,query.tool,search_folded];
+            (report.matching_calls,report.matching_tokens) = tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM({total}),0){filtered}"), filtered_params, |r| Ok((r.get(0)?,r.get(1)?)))?;
             let order = match query.order {
                 TokenCallOrder::Largest => format!("{total} DESC, c.observed_at DESC"),
                 TokenCallOrder::Recent => format!("COALESCE(c.response_at,c.observed_at) DESC, {total} DESC"),
             };
             let offset = query.offset.min(i64::MAX as usize);
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT c.call_id, s.id, s.agent_kind, COALESCE(c.model, 'Not reported'), \
                         c.input_tokens, c.output_tokens, c.cache_write_tokens, \
                         c.cache_read_tokens, c.observed_at, c.turn_id,c.native_response_id,c.response_at {filtered} \
@@ -6538,7 +6702,7 @@ impl ReaderPool {
             }
             if !keys.is_empty() {
                 let pairs=std::iter::repeat_n("(?,?)",report.calls.len()).collect::<Vec<_>>().join(",");
-                let mut tools=conn.prepare(&format!("SELECT session_id,call_id,tool_id,tool_name,relation,is_error FROM token_call_tools WHERE (session_id,call_id) IN ({pairs}) ORDER BY session_id,call_id,tool_id,relation"))?;
+                let mut tools=tx.prepare(&format!("SELECT session_id,call_id,tool_id,tool_name,relation,is_error FROM token_call_tools WHERE (session_id,call_id) IN ({pairs}) ORDER BY session_id,call_id,tool_id,relation"))?;
                 let rows=tools.query_map(params_from_iter(keys),|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<bool>>(5)?)))?;
                 for row in rows {
                     let (sid,call_id,id,name,relation,is_error)=row?;
@@ -7141,6 +7305,107 @@ impl ReaderPool {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Lease state of the managed run each of `sessions` belongs to, in the
+    /// same order, observed at `now` (#3013).
+    ///
+    /// A session is matched to a run only inside the resolved `(workspace,
+    /// project)`, through the run's workstream, with the same harness and a
+    /// native session id that hashes to the session id. Runs the
+    /// `owner_filter` hides are never read, so a caller learns nothing about
+    /// another operator's run. Exactly one matching run, linked to the native
+    /// session during that run, yields a state; zero or several matches, a
+    /// carried-over id (`native_session_linked_at IS NULL`), or more than
+    /// [`MANAGED_RUN_LEASE_CANDIDATES_MAX`] candidates yield `Unknown`. The
+    /// read never chooses between runs by timestamp and never writes.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn managed_run_lease_states(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        sessions: Vec<(SessionId, String)>,
+        now: jiff::Timestamp,
+    ) -> StoreResult<Vec<ManagedRunLeaseState>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let owner_clause = match &owner_filter {
+                OwnerFilter::Any => "",
+                OwnerFilter::User(_) => " AND (r.owner_user IS NULL OR r.owner_user = :actor)",
+                OwnerFilter::Unattributed => " AND r.owner_user IS NULL",
+            };
+            let sql = format!(
+                "SELECT r.agent_kind, r.native_session_id, \
+                        r.native_session_linked_at IS NOT NULL, r.state, r.lease_expires_at \
+                 FROM managed_runs r \
+                 JOIN workstreams w ON w.id = r.workstream_id \
+                 WHERE w.workspace_id = :ws AND w.project_id = :proj \
+                   AND r.native_session_id IS NOT NULL \
+                   AND r.agent_kind IN (SELECT value FROM json_each(:kinds)){owner_clause} \
+                 ORDER BY r.rowid DESC \
+                 LIMIT :limit"
+            );
+            let mut kinds: Vec<&str> = sessions.iter().map(|(_, kind)| kind.as_str()).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let kinds = serde_json::to_string(&kinds)?;
+            let ws_bytes = workspace_id.as_bytes();
+            let proj_bytes = project_id.as_bytes();
+            let limit = i64::try_from(MANAGED_RUN_LEASE_CANDIDATES_MAX + 1).unwrap_or(i64::MAX);
+            let mut named: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                (":ws", &ws_bytes as &dyn rusqlite::ToSql),
+                (":proj", &proj_bytes),
+                (":kinds", &kinds),
+                (":limit", &limit),
+            ];
+            if let OwnerFilter::User(user) = &owner_filter {
+                named.push((":actor", user));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(named.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.len() > MANAGED_RUN_LEASE_CANDIDATES_MAX {
+                return Ok(vec![ManagedRunLeaseState::Unknown; sessions.len()]);
+            }
+            let now_us = now.as_microsecond();
+            Ok(sessions
+                .iter()
+                .map(|(session_id, agent_kind)| {
+                    let mut matches = rows.iter().filter(|(kind, native, ..)| {
+                        kind == agent_kind && SessionId::from_native(native) == *session_id
+                    });
+                    let (Some(run), None) = (matches.next(), matches.next()) else {
+                        return ManagedRunLeaseState::Unknown;
+                    };
+                    let (_, _, linked, state, lease_expires_at) = run;
+                    match (*linked, state.as_str()) {
+                        (false, _) => ManagedRunLeaseState::Unknown,
+                        (true, "finished") => ManagedRunLeaseState::Finished,
+                        (true, "expired") => ManagedRunLeaseState::Expired,
+                        (true, "active") if *lease_expires_at > now_us => {
+                            ManagedRunLeaseState::Current
+                        }
+                        (true, "active") => ManagedRunLeaseState::Expired,
+                        (true, _) => ManagedRunLeaseState::Unknown,
+                    }
+                })
+                .collect())
         })
         .await
     }
@@ -10050,6 +10315,15 @@ impl ReaderPool {
             timings.vector_ms = elapsed_ms(started);
         }
 
+        // Opt-in similarity floor: a vector hit below it contributes nothing
+        // to fusion (and does not seed graph expansion), which keeps an
+        // orthogonal or unrelated embedding from answering every query.
+        if tuning.vector_min_cosine > 0.0 {
+            let floor = tuning.vector_min_cosine as f32;
+            vec_hits.retain(|(_, _, cosine)| *cosine >= floor);
+            abstract_hits.retain(|(_, _, cosine)| *cosine >= floor);
+        }
+
         let mut seed_seen = std::collections::HashSet::new();
         let mut seed_ids = Vec::new();
         let mut seed_paths = explain.then(Vec::new);
@@ -10112,7 +10386,8 @@ impl ReaderPool {
         };
 
         // Whether a stream that matches the query's own terms found a page.
-        // The vector streams have no similarity floor, so once any page has
+        // Unless `vector_min_cosine` sets a floor, the vector streams have
+        // none, so once any page has
         // an embedding they answer every query, and graph expansion follows
         // their seeds: a result without one of these is not a match.
         let lexical_match =
@@ -10401,6 +10676,11 @@ impl ReaderPool {
             std::collections::HashMap::new()
         };
         let tool_result_weight = tuning.effective_tool_result_weight();
+        // A hit the authority query could not resolve (deleted, or rotated
+        // non-latest, between the stream read and this lookup) has no trust
+        // class and no authority factor: keeping it would return it labelled
+        // `ModelGenerated` and skip the tool_result demotion. Drop it instead.
+        retain_hits_with_authority(&mut out, &authorities);
         for (hit, explain) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let base = authority.factor_for(session_recall, tuning.session_recall_bonus);
@@ -10474,6 +10754,8 @@ impl ReaderPool {
                 // two streams each contribute a rank-1 hit) previously fell
                 // back to HashMap iteration order.
                 .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
+                // Match the multi-scope merge order before truncating tied versions.
+                .then_with(|| a.0.id.as_bytes().cmp(b.0.id.as_bytes()))
         });
         out.truncate(limit);
         // Label the superseded versions among the final hits so the caller can
@@ -10861,54 +11143,211 @@ impl ReaderPool {
         limit: usize,
         after: Option<MessageId>,
     ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(workspace_id, project_id, mailbox, limit, after, None, None)
+            .await
+    }
+
+    /// [`Self::list_messages_after`] for the inbox, read on behalf of
+    /// `viewer`: each broadcast message (#2855) carries `claimed_by_caller`,
+    /// whether that session already claimed it. The caller has already
+    /// checked that `viewer` is a session it may act as.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_inbox_as(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        limit: usize,
+        after: Option<MessageId>,
+        viewer: SessionId,
+    ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(
+            workspace_id,
+            project_id,
+            MessageBox::Inbox,
+            limit,
+            after,
+            None,
+            Some(viewer),
+        )
+        .await
+    }
+
+    /// Page the inbox mail one claimant could pop (#2856): exactly the rows
+    /// `memory_message_pop` would accept from `claim.claiming_agent` and
+    /// `claim.claiming_session`, because the filter is the pop's own
+    /// [`crate::ops::CLAIMABLE_MESSAGE_PREDICATE`]. Ordering and the `after`
+    /// cursor behave as in [`Self::list_messages_after`].
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_claimable_messages(
+        &self,
+        claim: ai_memory_core::MessageClaim,
+        limit: usize,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(
+            claim.workspace_id,
+            claim.project_id,
+            MessageBox::Inbox,
+            limit,
+            after,
+            Some((
+                claim.claiming_agent,
+                claim.claiming_session,
+                claim.claiming_environment,
+            )),
+            claim.claiming_session,
+        )
+        .await
+    }
+
+    /// When `claim`'s session and operator claimed message `id` in the
+    /// `claim` inbox (#3012): the claim time of a claim-once message that
+    /// session took, or of that session's receipt for a broadcast. `None`
+    /// covers every other case alike (claimed by another session or operator,
+    /// still pending, cancelled, expired, purged, never existed, or in another
+    /// project), so a caller learns nothing about mail it did not claim.
+    ///
+    /// A claim without a session proves nothing and always reads `None`, as
+    /// does a claim recorded before the claiming session's row existed. The
+    /// operator must match too, null-safe, so a session another operator can
+    /// see (one with no recorded operator) does not lend its claims.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn message_claim_receipt(
+        &self,
+        claim: ai_memory_core::MessageClaim,
+        id: MessageId,
+    ) -> StoreResult<Option<jiff::Timestamp>> {
+        let Some(session) = claim.claiming_session else {
+            return Ok(None);
+        };
+        self.with_conn(move |conn| {
+            let params = rusqlite::named_params! {
+                ":id": id.as_bytes(),
+                ":ws": claim.workspace_id.as_bytes(),
+                ":proj": claim.project_id.as_bytes(),
+                ":session": session.as_bytes(),
+                ":user": claim.claiming_user.as_deref(),
+                ":now": jiff::Timestamp::now().as_microsecond(),
+            };
+            let claimed_at: Option<i64> = conn
+                .query_row(
+                    "SELECT claimed_at FROM agent_messages \
+                     WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                       AND broadcast = 0 AND state = 'claimed' \
+                       AND claimed_by_session = :session AND claimed_by_user IS :user \
+                     UNION ALL \
+                     SELECT r.claimed_at FROM agent_message_receipts r \
+                     JOIN agent_messages m ON m.id = r.message_id \
+                     WHERE m.id = :id AND m.to_workspace_id = :ws AND m.to_project_id = :proj \
+                       AND m.broadcast = 1 AND m.state != 'cancelled' \
+                       AND (m.expires_at IS NULL OR m.expires_at > :now) \
+                       AND r.session_id = :session AND r.claimed_by_user IS :user \
+                     LIMIT 1",
+                    params,
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten();
+            claimed_at
+                .map(|us| {
+                    jiff::Timestamp::from_microsecond(us).map_err(|e| {
+                        StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(format!(
+                            "bad claimed_at: {e}"
+                        )))
+                    })
+                })
+                .transpose()
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn message_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        mailbox: MessageBox,
+        limit: usize,
+        after: Option<MessageId>,
+        claimant: Option<(
+            AgentKind,
+            Option<SessionId>,
+            Option<ai_memory_core::EnvironmentLabel>,
+        )>,
+        viewer: Option<SessionId>,
+    ) -> StoreResult<Vec<AgentMessage>> {
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
             // Scope by the coordinate that owns this side of the mailbox: a
             // project only ever sees mail TO it (inbox) or FROM it (outbox).
             let predicate = match mailbox {
-                MessageBox::Inbox => "to_workspace_id = ?1 AND to_project_id = ?2",
-                MessageBox::Outbox => "from_workspace_id = ?1 AND from_project_id = ?2",
+                MessageBox::Inbox => "to_workspace_id = :ws AND to_project_id = :proj",
+                MessageBox::Outbox => "from_workspace_id = :ws AND from_project_id = :proj",
             };
+            // Expired mail is no longer deliverable on either side (#2857). A
+            // claimant's view is the pop predicate itself, which implies
+            // `state = 'pending'` and the expiry check.
+            let unexpired = if claimant.is_some() {
+                crate::ops::CLAIMABLE_MESSAGE_PREDICATE
+            } else {
+                crate::ops::UNEXPIRED_MESSAGE_PREDICATE
+            };
+            let cursor = if after.is_some() {
+                format!(
+                    " AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
+                       WHERE id = :after AND {predicate})"
+                )
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT {cols}, {claimed} FROM agent_messages \
+                 WHERE {predicate} AND state = 'pending' AND {unexpired}{cursor} \
+                 ORDER BY created_at ASC, id ASC LIMIT {limit}",
+                cols = crate::ops::MESSAGE_COLUMNS,
+                claimed = crate::ops::CLAIMED_BY_VIEWER_COLUMN,
+            );
+            let now = jiff::Timestamp::now().as_microsecond();
+            let after = after.map(|id| *id.as_bytes());
+            let viewer = viewer.map(|s| *s.as_bytes());
+            let mut binds: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                (":ws", workspace_id.as_bytes() as &dyn rusqlite::ToSql),
+                (":proj", project_id.as_bytes()),
+                (":now", &now),
+                (":viewer", &viewer),
+            ];
+            if let Some(after) = after.as_ref() {
+                binds.push((":after", after));
+            }
+            let agent = claimant.as_ref().map(|(agent, _, _)| agent.as_str());
+            let session = claimant
+                .as_ref()
+                .and_then(|(_, session, _)| session.map(|s| *s.as_bytes()));
+            let environment = claimant.as_ref().and_then(|(_, _, environment)| {
+                environment.as_ref().map(|e| e.as_str().to_owned())
+            });
+            if claimant.is_some() {
+                binds.push((":agent", &agent));
+                binds.push((":session", &session));
+                binds.push((":environment", &environment));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(binds.as_slice(), |row| {
+                let claimed: Option<bool> = row.get(crate::ops::MESSAGE_COLUMN_COUNT)?;
+                Ok(crate::ops::row_to_agent_message(row)?.map(|mut message| {
+                    message.claimed_by_caller = claimed;
+                    message
+                }))
+            })?;
             let mut out = Vec::new();
-            match after {
-                Some(after) => {
-                    let sql = format!(
-                        "SELECT {cols} FROM agent_messages \
-                         WHERE {predicate} AND state = 'pending' \
-                           AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
-                               WHERE id = ?3 AND {predicate}) \
-                         ORDER BY created_at ASC, id ASC LIMIT {limit}",
-                        cols = crate::ops::MESSAGE_COLUMNS,
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let rows = stmt.query_map(
-                        params![
-                            workspace_id.as_bytes(),
-                            project_id.as_bytes(),
-                            &after.as_bytes()[..]
-                        ],
-                        crate::ops::row_to_agent_message,
-                    )?;
-                    for row in rows {
-                        out.push(row??);
-                    }
-                }
-                None => {
-                    let sql = format!(
-                        "SELECT {cols} FROM agent_messages \
-                         WHERE {predicate} AND state = 'pending' \
-                         ORDER BY created_at ASC, id ASC LIMIT {limit}",
-                        cols = crate::ops::MESSAGE_COLUMNS,
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let rows = stmt.query_map(
-                        params![workspace_id.as_bytes(), project_id.as_bytes()],
-                        crate::ops::row_to_agent_message,
-                    )?;
-                    for row in rows {
-                        out.push(row??);
-                    }
-                }
+            for row in rows {
+                out.push(row??);
             }
             Ok(out)
         })
@@ -10936,10 +11375,12 @@ impl ReaderPool {
                  FROM agent_messages m \
                  JOIN projects p ON p.id = m.to_project_id AND p.workspace_id = m.to_workspace_id \
                  JOIN workspaces w ON w.id = p.workspace_id \
-                 WHERE m.state = 'pending'{visible} \
+                 WHERE m.state = 'pending' \
+                   AND (m.expires_at IS NULL OR m.expires_at > ?1){visible} \
                  GROUP BY p.id"
             ))?;
-            let rows = stmt.query_map([], |row| {
+            let now = jiff::Timestamp::now().as_microsecond();
+            let rows = stmt.query_map([now], |row| {
                 let pending: i64 = row.get(2)?;
                 Ok(InboxCount {
                     workspace_name: row.get(0)?,
@@ -10984,6 +11425,7 @@ impl ReaderPool {
                 "SELECT m.*, sw.name, sp.name \
                  FROM (SELECT {columns} FROM agent_messages \
                        WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                         AND (expires_at IS NULL OR expires_at > ?3) \
                        ORDER BY created_at ASC LIMIT {limit}) m \
                  LEFT JOIN projects sp ON sp.id = m.from_project_id \
                                       AND sp.workspace_id = m.from_workspace_id{sender_visible} \
@@ -10991,7 +11433,11 @@ impl ReaderPool {
                  ORDER BY m.created_at ASC"
             ))?;
             let rows = stmt.query_map(
-                params![workspace_id.as_bytes(), project_id.as_bytes()],
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    jiff::Timestamp::now().as_microsecond()
+                ],
                 |row| {
                     let message = crate::ops::row_to_agent_message(row)?;
                     let workspace: Option<String> = row.get(sender_at)?;
@@ -11044,12 +11490,37 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<u64> {
         self.with_conn(move |conn| {
+            let now = jiff::Timestamp::now().as_microsecond();
             count_bound(
                 conn,
                 "SELECT COUNT(*) FROM agent_messages \
-                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending'",
-                &[workspace_id.as_bytes(), project_id.as_bytes()],
+                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                   AND (expires_at IS NULL OR expires_at > ?3)",
+                &[workspace_id.as_bytes(), project_id.as_bytes(), &now],
             )
+        })
+        .await
+    }
+
+    /// How many messages count against a recipient inbox's capacity (#3011):
+    /// pending and held messages that have not expired, the same count the
+    /// send-time capacity check makes.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn inbox_capacity_used(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<u64> {
+        self.with_conn(move |conn| {
+            let now = jiff::Timestamp::now().as_microsecond();
+            Ok(crate::ops::inbox_capacity_used(
+                conn,
+                &workspace_id,
+                &project_id,
+                now,
+            )?)
         })
         .await
     }
@@ -11264,10 +11735,25 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn snapshot_to(&self, dest_path: PathBuf) -> StoreResult<()> {
         self.with_conn(move |conn| {
-            conn.backup(rusqlite::MAIN_DB, &dest_path, rusqlite::backup::NO_PROGRESS)
-                .map_err(StoreError::from)
+            Self::snapshot_connection_to(conn, &dest_path, &AtomicBool::new(false))
         })
         .await
+    }
+
+    /// Copy from an already checked-out reader, for callers holding the
+    /// wiki and ledger locks inside [`Self::with_conn`]. The copy stops
+    /// between steps once `cancelled` is set, so a caller whose request
+    /// went away does not keep those locks for the rest of a long copy.
+    ///
+    /// # Errors
+    /// Propagates errors reading the source or writing the snapshot, and
+    /// returns an [`std::io::ErrorKind::Interrupted`] error when cancelled.
+    pub fn snapshot_connection_to(
+        conn: &Connection,
+        dest_path: &Path,
+        cancelled: &AtomicBool,
+    ) -> StoreResult<()> {
+        snapshot_database(conn, dest_path, cancelled, |_| {})
     }
 
     /// Assemble a [`BriefingSnapshot`] — pure SQL aggregation across
@@ -11561,8 +12047,9 @@ impl ReaderPool {
             let pending_message_count = count_bound(
                 conn,
                 "SELECT COUNT(*) FROM agent_messages \
-                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending'",
-                &[workspace_id.as_bytes(), project_id.as_bytes()],
+                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                   AND (expires_at IS NULL OR expires_at > ?3)",
+                &[workspace_id.as_bytes(), project_id.as_bytes(), &now_us],
             )?;
 
             let mut rules_stmt = conn.prepare_cached(&format!(
@@ -13988,8 +14475,8 @@ impl ReaderPool {
 
     /// Latest unexpired page summaries for the legacy JSON recent route.
     ///
-    /// The caller authorizes the scope IDs. Requiring the exact URL names
-    /// keeps the same name matching as [`Self::list_unexpired_pages`].
+    /// The caller authorizes the scope IDs and passes their stored names,
+    /// which keeps the same name matching as [`Self::list_unexpired_pages`].
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -14537,6 +15024,102 @@ impl ReaderPool {
         .await
     }
 
+    /// Return `(title, path)` for every latest unexpired page in this scope,
+    /// unbounded and in no particular order. The session-page title collision
+    /// guard needs the whole set: the briefing's recent-pages slice is capped
+    /// at 100 rows by `updated_at`, so an older page that carries the same
+    /// title would never be seen there. Pages are shared across operators
+    /// (never filtered by owner), matching what the briefing and the
+    /// duplicate-title lint see.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_titles_and_paths(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<(String, String)>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT title, path FROM pages \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{ttl}",
+                ttl = not_expired("pages", "?3"),
+            ))?;
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes(), now_us()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            let mut found = Vec::new();
+            for r in rows {
+                found.push(r?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// Return `(title, path)` for every latest unexpired page in this scope
+    /// whose title equals one of `titles`, ignoring ASCII case, in a single
+    /// query. Consolidation and auto-improve use it to repoint a generated
+    /// `[[Title]]` wikilink at the one page that carries that title (#2869).
+    ///
+    /// A `restricted` project reports nothing, exactly as
+    /// [`Self::existing_latest_paths`] does, for the same reason.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_paths_by_titles(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        titles: Vec<String>,
+    ) -> StoreResult<Vec<(String, String)>> {
+        if titles.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let mut distinct: Vec<String> = titles;
+            distinct.sort();
+            distinct.dedup();
+            let placeholders = std::iter::repeat_n("?", distinct.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ttl = not_expired("pg", "?3");
+            let sql = format!(
+                "SELECT pg.title, pg.path FROM pages pg \
+                 JOIN projects p ON p.id = pg.project_id \
+                 JOIN workspaces w ON w.id = p.workspace_id \
+                 WHERE pg.workspace_id = ?1 AND pg.project_id = ?2 AND pg.is_latest = 1{ttl} \
+                   AND (p.access_mode <> 'restricted' \
+                        OR (w.name = '{global_ws}' AND p.name = '{global_proj}')) \
+                   AND pg.title COLLATE NOCASE IN ({placeholders}) \
+                 ORDER BY pg.path",
+                global_ws = ai_memory_core::DEFAULT_WORKSPACE_NAME,
+                global_proj = ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let ws_bytes = workspace_id.as_bytes();
+            let proj_bytes = project_id.as_bytes();
+            let now = now_us();
+            let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(distinct.len() + 3);
+            binds.push(ws_bytes as &dyn rusqlite::ToSql);
+            binds.push(proj_bytes as &dyn rusqlite::ToSql);
+            binds.push(&now as &dyn rusqlite::ToSql);
+            for t in &distinct {
+                binds.push(t as &dyn rusqlite::ToSql);
+            }
+            let rows = stmt.query_map(binds.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut found = Vec::new();
+            for r in rows {
+                found.push(r?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     /// Return whether the latest version of one fully scoped page is expired.
     /// Returns `None` when the path has no latest indexed row.
     ///
@@ -14971,6 +15554,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 proposals_by_operation: auto_improve_group_counts(
                     conn,
@@ -14978,6 +15562,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
+                    None,
                     None,
                 )?,
                 proposals_by_edit_mode: auto_improve_group_counts(
@@ -14987,6 +15572,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 proposals_by_kind: auto_improve_group_counts(
                     conn,
@@ -14995,6 +15581,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 maintenance_proposals_by_kind: auto_improve_group_counts(
                     conn,
@@ -15002,6 +15589,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
+                    None,
                     Some("kind IN ('curator_report', 'auto_improve_report')"),
                 )?,
                 top_targets: auto_improve_group_counts(
@@ -15010,11 +15598,9 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
-                    Some("kind NOT IN ('curator_report', 'auto_improve_report')"),
-                )?
-                .into_iter()
-                .take(usize::try_from(top_limit).unwrap_or(usize::MAX))
-                .collect(),
+                    Some(top_limit),
+                    None,
+                )?,
                 rejections_by_reason: auto_improve_rejection_group_counts(
                     conn,
                     "r.reason",
@@ -16071,10 +16657,11 @@ impl ReaderPool {
     ) -> StoreResult<DerivedIndexStatus> {
         self.with_conn(move |conn| {
             let mut triples_stmt = conn.prepare(
-                "SELECT provider, model, dim, COUNT(*) \
-                 FROM page_embeddings \
-                 GROUP BY provider, model, dim \
-                 ORDER BY COUNT(*) DESC, provider, model, dim",
+                "SELECT pe.provider, pe.model, pe.dim, COUNT(*), COUNT(pg.id) \
+                 FROM page_embeddings pe \
+                 LEFT JOIN pages pg ON pg.id = pe.page_id AND pg.is_latest = 1 \
+                 GROUP BY pe.provider, pe.model, pe.dim \
+                 ORDER BY COUNT(*) DESC, pe.provider, pe.model, pe.dim",
             )?;
             let embedding_triples = triples_stmt
                 .query_map([], |row| {
@@ -16082,11 +16669,13 @@ impl ReaderPool {
                     let model: String = row.get(1)?;
                     let dim: i64 = row.get(2)?;
                     let count: i64 = row.get(3)?;
+                    let latest_count: i64 = row.get(4)?;
                     Ok(EmbeddingTripleCount {
                         provider,
                         model,
                         dim: u32::try_from(dim.max(0)).unwrap_or(0),
                         count: u64::try_from(count.max(0)).unwrap_or(0),
+                        latest_count: u64::try_from(latest_count.max(0)).unwrap_or(0),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -17487,6 +18076,22 @@ impl SessionObservationSnapshot<'_> {
         )?)
     }
 
+    /// The harness-reported session name (#1948/#2805), collapsed to a single
+    /// line for `# {title}` Markdown headings, only when the session row belongs
+    /// to this snapshot's scope: a visiting scope never reads another project's
+    /// label, matching security boundary Row 4d2.
+    ///
+    /// # Errors
+    /// Propagates any SQL error.
+    pub fn display_name(&self) -> StoreResult<Option<String>> {
+        query_session_display_name(
+            self.conn,
+            &self.session_id,
+            &self.workspace_id,
+            &self.project_id,
+        )
+    }
+
     /// Row count and the session's first and last `created_at` in one
     /// aggregate pass, without reading a row.
     ///
@@ -17568,7 +18173,10 @@ impl SessionObservationSnapshot<'_> {
         // leading-shape test, not SQL-expressible, and a session's titles are
         // bounded and small, so windowing happens in Rust over the kept set.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title FROM observations \
+            "SELECT title, \
+                    CASE WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                         THEN substr(body, 1, 1024) END \
+             FROM observations \
              WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?3 AND project_id = ?4 \
              ORDER BY created_at ASC, rowid ASC",
@@ -17580,12 +18188,17 @@ impl SessionObservationSnapshot<'_> {
                 self.workspace_id,
                 self.project_id,
             ],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )?;
         let mut titles = Vec::new();
-        for title in rows {
-            let title = title?;
-            if !ai_memory_core::looks_like_machine_turn(&title) {
+        for entry in rows {
+            let (title, body_prefix) = entry?;
+            let is_machine = ai_memory_core::looks_like_machine_turn(&title)
+                || body_prefix
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .is_some_and(ai_memory_core::looks_like_machine_turn);
+            if !is_machine {
                 titles.push(title);
             }
         }
@@ -17623,7 +18236,12 @@ impl SessionObservationSnapshot<'_> {
         mut visit: impl FnMut(&str, Option<&str>) -> bool,
     ) -> StoreResult<()> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title, CASE WHEN instr(title, ?3) > 0 THEN body END \
+            "SELECT title, \
+                    CASE \
+                        WHEN instr(title, ?3) > 0 THEN body \
+                        WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                             THEN substr(body, 1, 1024) \
+                    END \
              FROM observations WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?4 AND project_id = ?5 \
              ORDER BY created_at ASC, rowid ASC",
@@ -18193,6 +18811,7 @@ fn auto_improve_group_counts(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     since_created_at: i64,
+    limit: Option<i64>,
     extra_where: Option<&str>,
 ) -> rusqlite::Result<Vec<AutoImproveTelemetryCount>> {
     let learning_filter = "kind NOT IN ('curator_report', 'auto_improve_report')";
@@ -18201,14 +18820,17 @@ fn auto_improve_group_counts(
         "SELECT COALESCE({column}, '(none)') AS key, COUNT(*) AS count
          FROM auto_improve_proposals
          WHERE workspace_id = ?1 AND project_id = ?2 AND staged_at >= ?3 AND {filter}
-         GROUP BY key ORDER BY count DESC, key ASC"
+         GROUP BY key ORDER BY count DESC, key ASC LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
         params![
             workspace_id.as_bytes(),
             project_id.as_bytes(),
-            since_created_at
+            since_created_at,
+            // SQLite treats a negative limit as unbounded. Only target paths
+            // are a top-N list. The other breakdowns must include every group.
+            limit.unwrap_or(-1)
         ],
         telemetry_count_from_row,
     )?;
@@ -19040,6 +19662,43 @@ fn checkin(inner: &Inner, (conn, generation): (Connection, u64)) {
     }
 }
 
+fn snapshot_database(
+    conn: &Connection,
+    dest_path: &Path,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(rusqlite::backup::Progress),
+) -> StoreResult<()> {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let tx = conn.unchecked_transaction()?;
+    // BEGIN is deferred. Read the source before the first backup step so
+    // subsequent WAL commits cannot restart the copy between steps (#2900).
+    tx.query_row("PRAGMA main.schema_version", [], |_| Ok(()))?;
+    let mut dest = Connection::open(dest_path)?;
+    let backup = Backup::new_with_names(&tx, rusqlite::MAIN_DB, &mut dest, rusqlite::MAIN_DB)?;
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "database snapshot cancelled",
+            )));
+        }
+        let step = backup.step(100)?;
+        progress(backup.progress());
+        let code = match step {
+            StepResult::More => continue,
+            StepResult::Done => break,
+            StepResult::Busy => rusqlite::ffi::SQLITE_BUSY,
+            // `Locked`, and any result a later rusqlite adds.
+            _ => rusqlite::ffi::SQLITE_LOCKED,
+        };
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).into());
+    }
+    drop(backup);
+    tx.commit()?;
+    Ok(())
+}
+
 fn open_read_only(path: &Path) -> StoreResult<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
@@ -19051,6 +19710,295 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hits_without_an_authority_row_are_dropped() {
+        use super::{
+            PageAuthority, PageHit, PageId, PagePath, SearchExplain, TrustClass,
+            retain_hits_with_authority,
+        };
+
+        // A fused hit whose authority row could not be resolved (the page
+        // was deleted or rotated non-latest between the stream read and the
+        // authority lookup) has no trust class and no demotion factor;
+        // retaining it would return it labelled ModelGenerated.
+        let keep_id = PageId::new();
+        let drop_id = PageId::new();
+        let mut out: Vec<(PageHit, Option<SearchExplain>)> = vec![
+            (
+                PageHit {
+                    id: keep_id,
+                    path: PagePath::new("notes/keep.md").unwrap(),
+                    title: "Keep".into(),
+                    snippet: String::new(),
+                    rank: -1.0,
+                    superseded: false,
+                    pinned: false,
+                    trust_class: TrustClass::ModelGenerated,
+                },
+                None,
+            ),
+            (
+                PageHit {
+                    id: drop_id,
+                    path: PagePath::new("notes/drop.md").unwrap(),
+                    title: "Drop".into(),
+                    snippet: String::new(),
+                    rank: -2.0,
+                    superseded: false,
+                    pinned: false,
+                    trust_class: TrustClass::ModelGenerated,
+                },
+                None,
+            ),
+        ];
+        let mut authorities = std::collections::HashMap::new();
+        authorities.insert(
+            keep_id,
+            PageAuthority::from_stored(
+                "notes/keep.md",
+                "note",
+                "semantic",
+                false,
+                "{}",
+                TrustClass::ModelGenerated,
+            ),
+        );
+        retain_hits_with_authority(&mut out, &authorities);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.id, keep_id);
+    }
+
+    #[test]
+    fn online_snapshot_keeps_its_first_read_across_wal_commits() {
+        use rusqlite::{Connection, backup::Progress};
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.sqlite");
+        let dest = tmp.path().join("backup.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        // Force multiple 100-page backup steps, regardless of page size.
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE probe(value INTEGER, padding BLOB);
+                 INSERT INTO probe SELECT 0, zeroblob(200 * page_size) FROM pragma_page_size;",
+            )
+            .unwrap();
+        let reader = super::open_read_only(&path).unwrap();
+        let mut wrote = false;
+        let mut remaining = Vec::new();
+        super::snapshot_database(&reader, &dest, &AtomicBool::new(false), |step: Progress| {
+            remaining.push(step.remaining);
+            if step.remaining > 0 && !wrote {
+                wrote = true;
+                writer.execute("UPDATE probe SET value = 1", []).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(wrote);
+        // A restarted copy starts over, so its remaining count goes back up.
+        assert!(
+            remaining.windows(2).all(|pair| pair[1] < pair[0]),
+            "the copy restarted: {remaining:?}"
+        );
+        let value = |conn: &Connection| {
+            conn.query_row("SELECT value FROM probe", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert!(reader.is_autocommit());
+        assert_eq!(value(&reader), 1);
+        assert_eq!(value(&Connection::open(&dest).unwrap()), 0);
+        // A failed copy must also return the reader to the pool unpinned.
+        assert!(
+            super::ReaderPool::snapshot_connection_to(&reader, tmp.path(), &AtomicBool::new(false))
+                .is_err()
+        );
+        assert!(reader.is_autocommit());
+    }
+
+    /// #2900: a cancelled backup stops at the next step instead of copying
+    /// the rest of the database while its caller keeps the wiki locks.
+    #[test]
+    fn online_snapshot_stops_between_steps_once_cancelled() {
+        use rusqlite::Connection;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE probe(padding BLOB);
+                 INSERT INTO probe SELECT zeroblob(500 * page_size) FROM pragma_page_size;",
+            )
+            .unwrap();
+        let reader = super::open_read_only(&path).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut steps = 0;
+        let err = super::snapshot_database(
+            &reader,
+            &tmp.path().join("backup.sqlite"),
+            &cancelled,
+            |_| {
+                steps += 1;
+                cancelled.store(true, Ordering::Relaxed);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, crate::StoreError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted),
+            "{err}"
+        );
+        assert_eq!(steps, 1);
+        assert!(reader.is_autocommit());
+
+        // Control: an uncancelled copy of the same store completes.
+        let dest = tmp.path().join("complete.sqlite");
+        super::ReaderPool::snapshot_connection_to(&reader, &dest, &AtomicBool::new(false)).unwrap();
+        let rows: i64 = Connection::open(&dest)
+            .unwrap()
+            .query_row("SELECT count(*) FROM probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn token_usage_totals_and_responses_share_a_snapshot() {
+        use crate::integration::{scope, session};
+        use ai_memory_core::TokenCall;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (ws, project) = scope(&store, "local", "app").await;
+        let sid = session(&store, ws, project).await;
+        let call = TokenCall {
+            call_id: "concurrent".into(),
+            input_tokens: 100,
+            output_tokens: 30,
+            cache_read_tokens: 20,
+            cache_write_tokens: 10,
+            model: None,
+            context: None,
+        };
+
+        // The filtered count is the first query to read call_id.
+        // Commit a live response between those reads without relying on timing.
+        let mut pending = Some((Arc::clone(&store), call));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "token_calls",
+                    column_name: "call_id",
+                } = context.action
+                    && let Some((store, call)) = pending.take()
+                {
+                    runtime
+                        .block_on(store.writer.upsert_token_calls(sid, vec![call]))
+                        .unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let read = || {
+            store
+                .reader
+                .token_usage_report(ws, project, OwnerFilter::Any)
+        };
+        let before = read().await.unwrap();
+        let after = read().await.unwrap();
+        let totals = |r: &super::TokenUsageReport| {
+            (
+                r.call_count,
+                r.matching_calls,
+                r.matching_tokens,
+                r.calls.len(),
+            )
+        };
+        assert_eq!(totals(&before), (0, 0, 0, 0));
+        assert_eq!(totals(&after), (1, 1, 160, 1));
+        assert_eq!(after.calls[0].call_id, "concurrent");
+    }
+
+    #[tokio::test]
+    async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
+        use crate::integration::{observe, scope, session};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (ws, project) = scope(&store, "local", "app").await;
+        let session = session(&store, ws, project).await;
+        let (_, other) = scope(&store, "local", "other").await;
+        observe(&store, ws, other, session, "other project").await;
+        let page = super::ObservationPage {
+            limit: 10,
+            offset: 0,
+            order: super::ObservationOrder::Asc,
+            kinds: None,
+            query: None,
+        };
+
+        // Both counts are already done when the detail query first reads the
+        // body column. Commit a normal write at that point on the writer actor.
+        let mut writer = Some(Arc::clone(&store));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "observations",
+                    column_name: "body",
+                } = context.action
+                    && let Some(store) = writer.take()
+                {
+                    runtime.block_on(observe(
+                        &store,
+                        ws,
+                        project,
+                        session,
+                        "concurrent observation",
+                    ));
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let before = store
+            .reader
+            .session_observations_scoped(ws, project, session, page.clone())
+            .await
+            .unwrap();
+        let after = store
+            .reader
+            .session_observations_scoped(ws, project, session, page)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                before.total,
+                before.records.len(),
+                before.elided_other_scope
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(
+            (after.total, after.records.len(), after.elided_other_scope),
+            (1, 1, 1)
+        );
+        assert_eq!(after.records[0].body, "concurrent observation");
+    }
 
     #[tokio::test]
     async fn reader_connections_configure_cache_mmap_and_temp_store() {
@@ -20820,5 +21768,319 @@ mod tests {
             !by_path.contains_key("concepts/no-evidence.md"),
             "a page with no session evidence must be absent, not defaulted"
         );
+    }
+
+    #[tokio::test]
+    async fn session_display_name_normalizes_whitespace_and_stays_bound_to_owning_scope() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj_a = store
+            .writer
+            .get_or_create_project(ws, "alpha", None)
+            .await
+            .unwrap();
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "beta", None)
+            .await
+            .unwrap();
+        let sid = SessionId::new();
+        let session = NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj_a,
+            agent_kind: AgentKind::OpenCode,
+            cwd: Some("/repo/alpha".into()),
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        };
+        let obs = ai_memory_core::Sanitized::new(
+            ai_memory_core::NewObservation {
+                occurred_at: None,
+                session_id: sid,
+                workspace_id: ws,
+                project_id: proj_a,
+                kind: ai_memory_core::ObservationKind::UserPrompt,
+                title: "prompt".into(),
+                body: "body".into(),
+                file_path: None,
+                extension: None,
+                source_event: None,
+                importance: 5,
+                trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        );
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                session,
+                obs,
+                OwnerFilter::Any,
+                Some("k1".into()),
+                None,
+                Some(ai_memory_core::SessionDisplayName {
+                    name: "  Inspect\nthe\truntime\r\n  API  ".into(),
+                    updated_ns: 100,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let in_a = store
+            .reader
+            .read_session_observations(ws, proj_a, sid, |snap| snap.display_name())
+            .await
+            .unwrap();
+        assert_eq!(in_a.as_deref(), Some("Inspect the runtime API"));
+        assert_eq!(
+            store
+                .reader
+                .session_display_name_in_scope(ws, proj_a, sid)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Inspect the runtime API")
+        );
+        assert_eq!(
+            super::normalize_session_display_name_title(" \n\t\r "),
+            None
+        );
+
+        // Adversarial scope isolation (Row 4d2): even when the same `SessionId`
+        // holds a visiting observation in project B, project B's snapshot and
+        // scoped lookup must never read project A's `display_name`.
+        store
+            .writer
+            .insert_observation(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj_b,
+                    kind: ai_memory_core::ObservationKind::UserPrompt,
+                    title: "visiting".into(),
+                    body: "visiting".into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 5,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        let in_b = store
+            .reader
+            .read_session_observations_in_scope(ws, proj_b, sid, |snap| snap.display_name())
+            .await
+            .unwrap();
+        assert_eq!(in_b, None);
+        assert_eq!(
+            store
+                .reader
+                .session_display_name_in_scope(ws, proj_b, sid)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn page_evidence_by_id_refuses_foreign_scope_page_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj_a = store
+            .writer
+            .get_or_create_project(ws, "alpha", None)
+            .await
+            .unwrap();
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "beta", None)
+            .await
+            .unwrap();
+        let other_ws = store.writer.get_or_create_workspace("other").await.unwrap();
+        let sid = SessionId::new();
+        let session = NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj_a,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        };
+        store.writer.begin_session(session).await.unwrap();
+        let obs_id = store
+            .writer
+            .insert_observation(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj_a,
+                    kind: ai_memory_core::ObservationKind::UserPrompt,
+                    title: "prompt".into(),
+                    body: "body".into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 5,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+
+        let mut page = evidence_test_page(ws, proj_a, "sessions/alpha.md");
+        page.evidence = vec![PageEvidence {
+            kind: PageEvidenceKind::Session,
+            source_id: sid.to_string(),
+            observations: ai_memory_core::SourceObservations::Listed(vec![obs_id]),
+        }];
+        let page_id = store.writer.upsert_page(page).await.unwrap();
+
+        // Control: owning `(ws, proj_a)` reads the evidence and listed observations.
+        let owned = store
+            .reader
+            .page_evidence_by_id(ws, proj_a, page_id)
+            .await
+            .unwrap();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].kind, PageEvidenceKind::Session);
+        assert_eq!(owned[0].source_id, sid.to_string());
+        assert_eq!(
+            owned[0].observations,
+            ai_memory_core::SourceObservations::Listed(vec![obs_id])
+        );
+
+        // Violation: sibling project or foreign workspace supplying `page_id` gets no rows.
+        assert!(
+            store
+                .reader
+                .page_evidence_by_id(ws, proj_b, page_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "foreign project must not read another project's page_evidence"
+        );
+        assert!(
+            store
+                .reader
+                .page_evidence_by_id(other_ws, proj_a, page_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "foreign workspace must not read another workspace's page_evidence"
+        );
+    }
+}
+
+fn normalize_session_display_name_title(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn query_session_display_name(
+    conn: &Connection,
+    session_id: &[u8],
+    workspace_id: &[u8],
+    project_id: &[u8],
+) -> StoreResult<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT display_name FROM sessions \
+             WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+            params![session_id, workspace_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .and_then(normalize_session_display_name_title))
+}
+
+impl ReaderPool {
+    /// Return up to `max_chars` leading characters of each page version's stored
+    /// body in `ids`. Callers pass ids of hits already authorized for the same
+    /// caller; unknown ids are skipped.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_body_prefixes(
+        &self,
+        ids: Vec<PageId>,
+        max_chars: usize,
+    ) -> StoreResult<std::collections::HashMap<PageId, String>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare("SELECT body FROM pages WHERE id = ?1")?;
+            let mut out = std::collections::HashMap::new();
+            for id in ids {
+                let body: Option<String> = stmt
+                    .query_row(params![id.as_bytes()], |row| row.get(0))
+                    .optional()?;
+                if let Some(body) = body {
+                    out.insert(id, body.chars().take(max_chars).collect());
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod candidate_chars_tests {
+    use super::*;
+    use crate::Store;
+
+    #[tokio::test]
+    async fn page_body_prefixes_respects_char_boundaries_and_skips_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = WorkspaceId::new();
+        let proj = ProjectId::new();
+        let pid = PageId::new();
+        let missing = PageId::new();
+        let now = now_us();
+        {
+            let conn =
+                rusqlite::Connection::open(tmp.path().join("db").join(crate::DB_FILENAME)).unwrap();
+            conn.execute(
+                "INSERT INTO workspaces(id, name, created_at) VALUES(?1, 'w', ?2)",
+                params![ws.as_bytes(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects(id, workspace_id, name, created_at) VALUES(?1, ?2, 'p', ?3)",
+                params![proj.as_bytes(), ws.as_bytes(), now],
+            )
+            .unwrap();
+            let body = "Ж".repeat(2_500);
+            conn.execute(
+                "INSERT INTO pages(id, workspace_id, project_id, path, title, tier, body, body_sha256, is_latest, created_at, updated_at, expires_at, trust_class)
+                 VALUES(?1, ?2, ?3, 'notes/a.md', 'A', 'semantic', ?4, 'sha', 1, ?5, ?5, NULL, 'operator_authored')",
+                params![pid.as_bytes(), ws.as_bytes(), proj.as_bytes(), body, now],
+            )
+            .unwrap();
+        }
+        let prefixes = store
+            .reader
+            .page_body_prefixes(vec![pid, missing], 2_000)
+            .await
+            .unwrap();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(prefixes.get(&pid).unwrap().chars().count(), 2_000);
+        assert!(!prefixes.contains_key(&missing));
     }
 }

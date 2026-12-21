@@ -215,6 +215,9 @@ pub(crate) fn installed_hook_url(config: &Config, args: &InstallHooksArgs) -> Op
         (AgentChoice::Codex, None) => {
             fs::read_to_string(codex_hooks_path(&config.runtime_env).ok()?).ok()?
         }
+        (AgentChoice::Mcode, None) => {
+            fs::read_to_string(mcode_hooks_path(&config.runtime_env).ok()?).ok()?
+        }
         // DSH's hook config is the `hooks.json` its `--apply` generates beside
         // the staged scripts, which DSH's patch points at.
         (AgentChoice::Dsh, None) => fs::read_to_string(
@@ -766,6 +769,43 @@ pub(crate) fn qoder_settings_path() -> anyhow::Result<std::path::PathBuf> {
         .join("settings.json"))
 }
 
+/// Directory name of the local plugin ai-memory installs for MiniMax Code.
+const MCODE_PLUGIN_NAME: &str = "ai-memory";
+
+/// `<MiniMax data dir>/plugins/ai-memory/hooks/hooks.json` — the hook file of
+/// the local plugin ai-memory installs for MiniMax Code. The data dir is
+/// `$MINIMAX_DATA_DIR`, otherwise `~/.minimax`. mcode discovers and enables
+/// every plugin directory under `plugins/` on its own, and loads its hooks in
+/// the TUI, `mcode exec` and `mcode acp` alike.
+pub(crate) fn mcode_hooks_path(
+    env: &crate::config::RuntimeEnv,
+) -> anyhow::Result<std::path::PathBuf> {
+    mcode_hooks_path_in(env.var_os(install_mcp::MINIMAX_DATA_DIR_ENV))
+}
+
+/// [`mcode_hooks_path`] with the `MINIMAX_DATA_DIR` value passed in.
+pub(crate) fn mcode_hooks_path_in(
+    env_override: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(install_mcp::minimax_data_dir_in(env_override)?
+        .join("plugins")
+        .join(MCODE_PLUGIN_NAME)
+        .join("hooks")
+        .join("hooks.json"))
+}
+
+/// `$JUNIE_HOME/config.json` (default `~/.junie/config.json`) — JetBrains
+/// Junie CLI's user configuration, where lifecycle hooks live under `hooks`.
+pub(crate) fn junie_config_path() -> anyhow::Result<std::path::PathBuf> {
+    junie_config_path_in(std::env::var_os("JUNIE_HOME"))
+}
+
+pub(crate) fn junie_config_path_in(
+    env_override: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(super::install_mcp::junie_home_in(env_override)?.join("config.json"))
+}
+
 /// `~/.config/zero/hooks.json` — Zero's user-level lifecycle hook config
 /// (issue #156). Zero resolves it under `$XDG_CONFIG_HOME` falling back to
 /// `~/.config`; like the OpenCode plugin path below we target the default
@@ -992,10 +1032,17 @@ fn run_with_hook_connection(
         (agent, None) => super::opencode_dialect::resolve_agent(agent, &child_env)?,
         (agent, Some(_)) => agent,
     };
+    // #3062: a Claude Code older than the `Interrupt` event warns about it in
+    // a dialog at every launch, so ask the installed `claude` first.
+    let claude_interrupt = if args.agent == AgentChoice::ClaudeCode {
+        claude_interrupt_hook(i18n, &child_env)
+    } else {
+        true
+    };
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
     let inferred = if preserved_hook_url.is_none() && (needs_inferred_url || needs_inferred_token) {
-        infer_installed_mcp_config(i18n, args.agent, mcp_config_path)?
+        infer_installed_mcp_config(i18n, &config.runtime_env, args.agent, mcp_config_path)?
     } else {
         None
     };
@@ -1105,8 +1152,8 @@ fn run_with_hook_connection(
     };
     // The inline bearer masked for any path that PRINTS the rendered block to
     // the terminal instead of writing it to a config file: every agent's
-    // preview (no `--apply`), and Hermes/Pool on `--apply` too — they have no
-    // file to write and print the ready-to-paste block, so a token embedded as
+    // preview (no `--apply`), Pool, and the Hermes store-failure fallback.
+    // These print the ready-to-paste block, so a token embedded as
     // the #552 store-failure fallback would otherwise land in the scrollback, a
     // CI log or an agent transcript (GHSA-6pmr-q79m-87vp items 1 and 2).
     let printed_auth_owned = auth.map(mask_secret);
@@ -1173,6 +1220,18 @@ fn run_with_hook_connection(
     // Muse's settings file follows XDG_CONFIG_HOME, resolved the same way.
     if args.apply && args.agent == AgentChoice::Muse && args.config_file.is_none() {
         args.config_file = Some(muse_settings_path(&config.runtime_env)?);
+    }
+    // MiniMax Code's plugin hooks file follows MINIMAX_DATA_DIR, resolved the same way.
+    if args.apply && args.agent == AgentChoice::Mcode && args.config_file.is_none() {
+        args.config_file = Some(mcode_hooks_path(&config.runtime_env)?);
+    }
+    if args.apply && args.agent == AgentChoice::Hermes && args.config_file.is_none() {
+        let env = &config.runtime_env;
+        args.config_file = Some(
+            super::path_util::hermes_home(env, env.home_dir().map(Path::new))
+                .context("could not locate the Hermes home for config.yaml")?
+                .join("config.yaml"),
+        );
     }
     // Preserve an existing `--capture-assistant` opt-in on a bare re-apply. There
     // is no negative flag, so a re-run without `--capture-assistant` (notably the
@@ -1259,6 +1318,7 @@ fn run_with_hook_connection(
                     auth,
                     &config.data_dir,
                     &args,
+                    claude_interrupt,
                 )
             }
             AgentChoice::Codex => {
@@ -1342,18 +1402,55 @@ fn run_with_hook_connection(
             }
             AgentChoice::Zero => apply_to_zero_hooks(&server_url, auth, &config.data_dir, &args),
             AgentChoice::Zcode => apply_to_zcode_hooks(&server_url, auth, &config.data_dir, &args),
-            // Nothing to write or stage: the block invokes the native `hook`
-            // subcommand, and the Hermes `config.yaml` is a YAML file the
-            // operator also edits (and Hermes itself gates hooks behind an
-            // acceptance prompt). `--apply` prints the same ready-to-paste
-            // block a preview does.
-            AgentChoice::Hermes => render_hermes(
-                &server_url,
-                printed_auth,
-                &config.data_dir,
-                args.project_strategy.and_then(ProjectStrategyArg::baked),
-                hermes_plugin_dir(&config.runtime_env).as_deref(),
-            ),
+            AgentChoice::Hermes => {
+                let path = args
+                    .config_file
+                    .as_deref()
+                    .context("could not locate the Hermes home for config.yaml")?;
+                let plugin = hermes_plugin_for_config(&config.runtime_env, Some(path));
+                let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
+                // Keep the masked preview fallback when the credential store
+                // failed. Never put an inline token in a Hermes command.
+                if printed_auth.is_some() {
+                    eprintln!(
+                        "{}",
+                        crate::localization::diagnostic(
+                            i18n,
+                            "Could not store the hook credential. Leaving Hermes config.yaml unchanged."
+                        )
+                    );
+                    return render_hermes(
+                        &server_url,
+                        printed_auth,
+                        &config.data_dir,
+                        strategy,
+                        plugin.as_deref(),
+                    );
+                }
+                // Writing the profile can create a missing parent of the
+                // data dir. Use the same spelling on the first and later runs.
+                let data_dir = super::path_util::canonical_prefix(&config.data_dir);
+                let block = super::render_shared::build_hermes_hooks_yaml(
+                    &server_url,
+                    None,
+                    Some(&data_dir),
+                    strategy,
+                    hermes_hook_set(plugin.as_deref()),
+                );
+                let outcome = apply_atomic(path, |existing| {
+                    super::hermes_config::merge(existing, "hooks", &block)
+                })?;
+                println!(
+                    "✓ {} {}. {}",
+                    outcome.verb(),
+                    super::show::terminal_text(&path.display().to_string()),
+                    crate::localization::diagnostic(
+                        i18n,
+                        "Approve the hooks in Hermes and restart the gateway."
+                    )
+                );
+                Ok(())
+            }
             AgentChoice::Devin => {
                 let hooks_dir =
                     resolve_hooks_dir(args.hooks_dir.as_deref(), args.agent, &config.data_dir)?;
@@ -1497,6 +1594,20 @@ fn run_with_hook_connection(
                 };
                 apply_to_qoder_settings(&path, &server_url, auth, &config.data_dir, &args)
             }
+            AgentChoice::Mcode => {
+                let path = match &args.config_file {
+                    Some(path) => path.clone(),
+                    None => mcode_hooks_path(&config.runtime_env)?,
+                };
+                apply_to_mcode_plugin(&path, &server_url, auth, &config.data_dir, &args)
+            }
+            AgentChoice::Junie => {
+                let path = match &args.config_file {
+                    Some(path) => path.clone(),
+                    None => junie_config_path_in(config.runtime_env.var_os("JUNIE_HOME"))?,
+                };
+                apply_to_junie_config(&path, &server_url, auth, &config.data_dir, &args)
+            }
         };
     }
     let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
@@ -1558,6 +1669,7 @@ fn run_with_hook_connection(
                 ClaudeCaptureScope {
                     assistant: args.capture_assistant,
                     prompts: install_claude_prompt_capture(&args),
+                    interrupt: claude_interrupt,
                 },
             )
         }
@@ -1638,9 +1750,9 @@ fn run_with_hook_connection(
         AgentChoice::Hermes => render_hermes(
             &server_url,
             auth,
-            &config.data_dir,
+            &super::path_util::canonical_prefix(&config.data_dir),
             strategy,
-            hermes_plugin_dir(&config.runtime_env).as_deref(),
+            hermes_plugin_for_config(&config.runtime_env, args.config_file.as_deref()).as_deref(),
         ),
         AgentChoice::Devin => {
             let hooks_dir =
@@ -1744,6 +1856,20 @@ fn run_with_hook_connection(
         ),
         AgentChoice::QwenCode => render_qwen_code(&server_url, auth, &config.data_dir, strategy),
         AgentChoice::Qoder => render_qoder(&server_url, auth, &config.data_dir, strategy),
+        AgentChoice::Mcode => render_mcode(
+            &server_url,
+            auth,
+            &config.data_dir,
+            strategy,
+            args.absolute_paths,
+        ),
+        AgentChoice::Junie => render_junie(
+            &server_url,
+            auth,
+            &config.data_dir,
+            strategy,
+            args.capture_assistant,
+        ),
     }
 }
 
@@ -1939,9 +2065,7 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Grok => grok_hooks_path().ok()?,
             AgentChoice::Zero => zero_hooks_path().ok()?,
             AgentChoice::Zcode => zcode_config_path().ok()?,
-            // Hermes' hook config is its home's `config.yaml`, which ai-memory
-            // never writes, so there is no install-owned file to recover a
-            // baked project strategy from.
+            // Resolved into args.config_file before apply, like Codex.
             AgentChoice::Hermes => return None,
             AgentChoice::Devin => devin_config_path().ok()?,
             AgentChoice::KimiCode => kimi_code_config_path().ok()?,
@@ -1966,6 +2090,9 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Cline => return None,
             AgentChoice::QwenCode => qwen_code_settings_path().ok()?,
             AgentChoice::Qoder => qoder_settings_path().ok()?,
+            // `run` resolves it into `args.config_file` before any caller.
+            AgentChoice::Mcode => return None,
+            AgentChoice::Junie => junie_config_path().ok()?,
         }
     };
     std::fs::read_to_string(path).ok()
@@ -1992,6 +2119,10 @@ pub(crate) fn generated_integration_content_is_owned(agent: AgentChoice, existin
 /// TypeScript files carry an explicit ownership header.
 fn baked_project_strategy(agent: AgentChoice, existing: &str) -> Option<ProjectStrategyArg> {
     match agent {
+        AgentChoice::Hermes => {
+            let root: serde_json::Value = serde_saphyr::from_str(existing).ok()?;
+            project_strategy_from_json(root.get("hooks")?)
+        }
         AgentChoice::OpenCode
         | AgentChoice::OpenCode2
         | AgentChoice::Pi
@@ -2204,6 +2335,7 @@ fn infer_first_toml_mcp_config(
 
 fn infer_installed_mcp_config(
     i18n: &ai_memory_core::i18n::Localizer,
+    env: &crate::config::RuntimeEnv,
     agent: AgentChoice,
     config_path: Option<&Path>,
 ) -> Result<Option<InferredMcpConfig>> {
@@ -2212,6 +2344,9 @@ fn infer_installed_mcp_config(
     };
     let path = match config_path {
         Some(path) => path.to_path_buf(),
+        None if !env.process_env().is_empty() => {
+            install_mcp::mcp_config_path_with(client, &|name| env.var_os(name))?
+        }
         None => install_mcp::mcp_config_path(client)?,
     };
     if agent == AgentChoice::Grok {
@@ -2236,11 +2371,9 @@ fn infer_installed_mcp_config(
         return Ok(None);
     };
     match client {
-        McpClient::ClaudeCode | McpClient::WorkBuddy => Ok(infer_json_mcp_config(
-            &content,
-            &["mcpServers", "ai-memory"],
-            "url",
-        )),
+        McpClient::ClaudeCode | McpClient::WorkBuddy | McpClient::Mcode | McpClient::Junie => Ok(
+            infer_json_mcp_config(&content, &["mcpServers", "ai-memory"], "url"),
+        ),
         // Codex uses `http_headers`; Grok uses `headers`. The shared TOML
         // inferencer accepts both.
         McpClient::Codex => Ok(infer_toml_mcp_config(&content)),
@@ -2294,9 +2427,7 @@ fn infer_installed_mcp_config(
             "url",
         )),
         McpClient::Pi => Ok(None),
-        // DeepSeek Harness has no fixed MCP config file, and Hermes' is YAML
-        // ai-memory never writes; no AgentChoice counterpart routes either
-        // here, so this arm only satisfies exhaustiveness.
+        // Neither agent infers hook settings from an MCP entry.
         McpClient::Dsh | McpClient::Hermes => Ok(None),
         McpClient::AntigravityCli => Ok(infer_json_mcp_config(
             &content,
@@ -2427,9 +2558,7 @@ pub(crate) fn mcp_client_for_agent(agent: AgentChoice) -> Option<McpClient> {
         // no `McpClient::Zcode` whose config the installer could scrape a
         // server URL or token from.
         AgentChoice::Zcode => None,
-        // `install-mcp --client hermes` is print-only: ai-memory never writes
-        // Hermes' `config.yaml`, so there is no entry of its own to infer a
-        // server URL or token from.
+        // The Hermes stdio bridge reads the same config as the native hooks.
         AgentChoice::Hermes => None,
         AgentChoice::CopilotCli => Some(McpClient::CopilotCli),
         AgentChoice::Droid => Some(McpClient::Droid),
@@ -2445,6 +2574,8 @@ pub(crate) fn mcp_client_for_agent(agent: AgentChoice) -> Option<McpClient> {
         AgentChoice::Cline => Some(McpClient::Cline),
         AgentChoice::QwenCode => Some(McpClient::QwenCode),
         AgentChoice::Qoder => Some(McpClient::Qoder),
+        AgentChoice::Mcode => Some(McpClient::Mcode),
+        AgentChoice::Junie => Some(McpClient::Junie),
     }
 }
 
@@ -2478,6 +2609,7 @@ pub(crate) fn hook_config_target_with(
         AgentChoice::CopilotCli => copilot_cli_hooks_path_in(env("COPILOT_HOME")),
         AgentChoice::GeminiCli => gemini_settings_path_in(env("GEMINI_CLI_HOME")),
         AgentChoice::QwenCode => qwen_code_settings_path_in(env("QWEN_HOME")),
+        AgentChoice::Junie => junie_config_path_in(env("JUNIE_HOME")),
         AgentChoice::Cline => cline_hooks_path_in(env("HOME")),
         other => anyhow::bail!(
             "{} is not auto-wired by `ai-memory run`",
@@ -2520,6 +2652,7 @@ fn infer_json_mcp_config(
     let hook_server_url = entry
         .get(url_key)
         .and_then(|v| v.as_str())
+        .or_else(|| install_mcp::bridge_entry_url(entry))
         .and_then(hook_server_url_from_mcp_url);
     let auth_token = entry
         .get("headers")
@@ -2825,6 +2958,7 @@ fn capture_assistant_agent_supported(agent: AgentChoice) -> bool {
             | AgentChoice::OpenCode2
             | AgentChoice::Pi
             | AgentChoice::AntigravityCli
+            | AgentChoice::Junie
     )
 }
 
@@ -2834,6 +2968,43 @@ fn capture_assistant_allowed(agent: AgentChoice) -> bool {
 
 fn prompt_capture_options_allowed(agent: AgentChoice) -> bool {
     agent == AgentChoice::ClaudeCode
+}
+
+/// Drop `Interrupt` from a rendered Claude Code payload when the installed
+/// Claude Code predates it (#3062).
+fn configure_claude_interrupt(
+    mut payload: serde_json::Value,
+    interrupt: bool,
+) -> serde_json::Value {
+    if !interrupt
+        && let Some(hooks) = payload
+            .get_mut("hooks")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        hooks.remove(super::claude_version::INTERRUPT_EVENT);
+    }
+    payload
+}
+
+/// Whether to wire Claude Code's `Interrupt` event, saying so when the
+/// installed Claude Code is too old for it.
+fn claude_interrupt_hook(
+    i18n: &ai_memory_core::i18n::Localizer,
+    env: &super::run::EffectiveChildEnv,
+) -> bool {
+    match super::claude_version::interrupt_hook(env) {
+        super::claude_version::InterruptHook::Install => true,
+        super::claude_version::InterruptHook::Skip { version } => {
+            eprintln!(
+                "{}",
+                i18n.format(
+                    "cli-install-hooks-claude-interrupt-skipped",
+                    &[("value0", version)]
+                )
+            );
+            false
+        }
+    }
 }
 
 fn configure_claude_prompt_capture(
@@ -2860,9 +3031,12 @@ fn apply_to_claude_code_settings(
     auth_token: Option<&str>,
     data_dir: &Path,
     args: &InstallHooksArgs,
+    interrupt: bool,
 ) -> Result<()> {
     let staged = stage_hook_scripts(i18n, hooks_dir, "claude-code", data_dir)?;
-    apply_to_claude_code_settings_with_staged(&staged, server_url, auth_token, data_dir, args)
+    apply_to_claude_code_settings_with_staged(
+        &staged, server_url, auth_token, data_dir, args, interrupt,
+    )
 }
 
 #[cfg(test)]
@@ -2875,22 +3049,49 @@ fn apply_to_claude_code_settings_in(
     staging_data_local: &Path,
     args: &InstallHooksArgs,
 ) -> Result<()> {
+    apply_to_claude_code_settings_in_with_interrupt(
+        i18n,
+        hooks_dir,
+        server_url,
+        auth_token,
+        data_dir,
+        staging_data_local,
+        args,
+        true,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn apply_to_claude_code_settings_in_with_interrupt(
+    i18n: &ai_memory_core::i18n::Localizer,
+    hooks_dir: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    staging_data_local: &Path,
+    args: &InstallHooksArgs,
+    interrupt: bool,
+) -> Result<()> {
     let staged = stage_hook_scripts_in(i18n, hooks_dir, "claude-code", staging_data_local)?;
     let command_dir = staged_command_dir(&staged, "claude-code");
     let capture_prompts = install_claude_prompt_capture(args);
-    let payload = configure_claude_prompt_capture(
-        crate::commands::render_shared::build_claude_code_script_payload_for_test(
-            &command_dir,
-            server_url,
-            auth_token,
-            Some(data_dir),
-            args.project_strategy.and_then(ProjectStrategyArg::baked),
-            args.capture_assistant,
-            args.absolute_paths,
+    let payload = configure_claude_interrupt(
+        configure_claude_prompt_capture(
+            crate::commands::render_shared::build_claude_code_script_payload_for_test(
+                &command_dir,
+                server_url,
+                auth_token,
+                Some(data_dir),
+                args.project_strategy.and_then(ProjectStrategyArg::baked),
+                args.capture_assistant,
+                args.absolute_paths,
+            ),
+            capture_prompts,
         ),
-        capture_prompts,
+        interrupt,
     );
-    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts)
+    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts, interrupt)
 }
 
 fn apply_to_claude_code_settings_with_staged(
@@ -2899,22 +3100,26 @@ fn apply_to_claude_code_settings_with_staged(
     auth_token: Option<&str>,
     data_dir: &Path,
     args: &InstallHooksArgs,
+    interrupt: bool,
 ) -> Result<()> {
     let command_dir = staged_command_dir(staged, "claude-code");
     let capture_prompts = install_claude_prompt_capture(args);
-    let payload = configure_claude_prompt_capture(
-        build_claude_code_payload_with_data_dir(
-            &command_dir,
-            server_url,
-            auth_token,
-            Some(data_dir),
-            args.project_strategy.and_then(ProjectStrategyArg::baked),
-            args.capture_assistant,
-            args.absolute_paths,
+    let payload = configure_claude_interrupt(
+        configure_claude_prompt_capture(
+            build_claude_code_payload_with_data_dir(
+                &command_dir,
+                server_url,
+                auth_token,
+                Some(data_dir),
+                args.project_strategy.and_then(ProjectStrategyArg::baked),
+                args.capture_assistant,
+                args.absolute_paths,
+            ),
+            capture_prompts,
         ),
-        capture_prompts,
+        interrupt,
     );
-    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts)
+    apply_to_claude_code_settings_with_payload(payload, args, data_dir, capture_prompts, interrupt)
 }
 
 fn apply_to_claude_code_settings_with_payload(
@@ -2922,6 +3127,7 @@ fn apply_to_claude_code_settings_with_payload(
     args: &InstallHooksArgs,
     data_dir: &Path,
     capture_prompts: bool,
+    interrupt: bool,
 ) -> Result<()> {
     let path = claude_settings_target(args)?;
     let our_hooks = payload
@@ -2948,6 +3154,12 @@ fn apply_to_claude_code_settings_with_payload(
             }
             if !capture_prompts {
                 remove_ai_memory_event_hooks(hooks, CLAUDE_PROMPT_EVENT);
+            }
+            // An install written before #3062 wired `Interrupt` whatever the
+            // Claude Code version: drop only ai-memory's entry, so the next
+            // run after a Claude Code update adds it back.
+            if !interrupt {
+                remove_ai_memory_event_hooks(hooks, super::claude_version::INTERRUPT_EVENT);
             }
             Ok(())
         })
@@ -3925,6 +4137,15 @@ fn apply_to_antigravity_settings(
     Ok(())
 }
 
+/// Whether a hook command string names an ai-memory binary: `ai-memory`, the
+/// crate's `ai_memory` spelling, or the Windows 8.3 short name `AI-MEM~N` that
+/// Antigravity's unquoted `cmd /c` commands use for a spaced path (#2353).
+/// Callers still gate on the hook argv signature; this only names the binary.
+pub(crate) fn command_names_ai_memory_binary(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.contains("ai-memory") || lower.contains("ai_memory") || lower.contains("ai-mem~")
+}
+
 /// Recognize an ai-memory Antigravity CLI `statusLine.command` string.
 ///
 /// Returns `None` if `command` is not an ai-memory statusline wrapper.
@@ -3933,7 +4154,7 @@ fn apply_to_antigravity_settings(
 /// pre-existing user `statusLine` command via `--chain-command-b64`.
 pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
     use base64::Engine as _;
-    let is_ours = command.contains("ai-memory")
+    let is_ours = command_names_ai_memory_binary(command)
         && command.contains("hook")
         && (command.contains("--event statusline --agent antigravity-cli")
             || command.contains("--agent antigravity-cli --event statusline"));
@@ -5017,6 +5238,11 @@ const OPENCODE2_BINDING: &str = r#"
     // SHA-256 digest of the compaction checkpoint each root session's anchor
     // was armed for.
     const anchorCheckpoints = new Map<SessionID, string>();
+    // The text parts the latest `context` request of each root session added
+    // to `system`. OpenCode builds the compaction request from the same base
+    // `system` but runs only the `compaction` hook on it, so the compaction
+    // hook repeats these parts to keep the cached prefix (#3063).
+    const contextSystem = new Map<SessionID, string[]>();
     const SESSION_MARKER_CAP = 512;
     // Stops listening on unload. Deliveries keep `hookAbort` until the queued
     // events have had their drain budget.
@@ -5183,6 +5409,7 @@ const OPENCODE2_BINDING: &str = r#"
       recapFetches.delete(id);
       anchorFetches.delete(id);
       anchorCheckpoints.delete(id);
+      contextSystem.delete(id);
     }
 
     // After a compaction OpenCode opens the history with the checkpoint, a
@@ -5396,12 +5623,15 @@ const OPENCODE2_BINDING: &str = r#"
         // model requests stop re-asking the server.
         if (failures < HANDOFF_MAX_ATTEMPTS) handoffFetches.delete(id);
       }
+      const added: string[] = [];
       if (handoff) {
         event.system.push({ type: "text", text: handoff });
+        added.push(handoff);
       }
       const recap = await recapFetches.get(id);
       if (recap) {
         event.system.push({ type: "text", text: recap });
+        added.push(recap);
       }
       // Armed from the checkpoint in this request, not on
       // `session.compaction.ended`: OpenCode runs the first request after a
@@ -5416,15 +5646,32 @@ const OPENCODE2_BINDING: &str = r#"
       const anchor = await anchorFetches.get(id);
       if (anchor) {
         event.system.push({ type: "text", text: anchor });
+        added.push(anchor);
       }
+      contextSystem.set(id, added);
     });
-    // The compaction request's own system parts: one line so the summary
-    // keeps the session id. It adds no heading, so the template's `##`
-    // sections stay as the compaction agent writes them.
+    // OpenCode sends the compaction request with the whole conversation so it
+    // reads the agent loop's prompt cache, which matches on the prefix, and
+    // `system` comes first. It runs only this hook on that request
+    // (https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/session/model-request.ts,
+    // `requests.compaction`; https://opencode.ai/docs/compaction/#how-it-works),
+    // so it repeats the parts the latest `context` request added, in the same
+    // order, and appends the session-id note as a message after the
+    // conversation instead of a `system` part. OpenCode appends its summary
+    // prompt after the hook (`session/compaction.ts`, `summarize`). The note
+    // adds no heading, so the template's `##` sections stay as the compaction
+    // agent writes them (#3063).
     const compactionRegistration = await ctx.session.hook("compaction", async (event) => {
       const session = await ensureSession(event.sessionID);
-      if (!session || session.parentID || !recordsSession(session.location.directory)) return;
-      event.system.push({ type: "text", text: compactionNote(event.sessionID) });
+      if (!session || session.parentID) return;
+      for (const text of contextSystem.get(event.sessionID) ?? []) {
+        event.system.push({ type: "text", text });
+      }
+      if (!recordsSession(session.location.directory)) return;
+      event.messages.push({
+        role: "user",
+        content: [{ type: "text", text: compactionNote(event.sessionID) }],
+      } as (typeof event.messages)[number]);
     });
     const beforeRegistration = await ctx.tool.hook("execute.before", async (event) => {
       const session = await ensureSession(event.sessionID);
@@ -5801,8 +6048,17 @@ function identityStyleParam(style: string | undefined): "path" | "host_path" {
   return style?.trim() === "host_path" ? "host_path" : "path";
 }
 
+const remoteIdentityCache = new Map<string, string | undefined>();
+
 function discoverRemoteIdentity(cwd: string | undefined): string | undefined {
   if (!cwd) return undefined;
+  if (remoteIdentityCache.has(cwd)) return remoteIdentityCache.get(cwd);
+  const identity = gitRemoteIdentity(cwd);
+  remoteIdentityCache.set(cwd, identity);
+  return identity;
+}
+
+function gitRemoteIdentity(cwd: string): string | undefined {
   for (const name of ["upstream", "origin"]) {
     try {
       const remote = execFileSync("git", ["-C", cwd, "config", "--get", `remote.${name}.url`], {
@@ -7183,7 +7439,31 @@ fn build_pi_extension_with_options(
         pi_mcp_bridge_source(tool_options),
         capture_source,
     );
-    let mut lifecycle = build_omp_extension(server_url, auth_token, project_strategy, capture_mode)
+    // Pi has no speculative background compaction (`session.compacting`); keep
+    // both `session_before_compact` and `session_compact` there while OMP
+    // registers `session_compact` alone
+    // (https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md).
+    const OMP_COMPACT_HOOK: &str = r#"  // Register `session_compact` alone: `session_before_compact` disables OMP
+  // speculative background compaction, and `session.compacting` fires during
+  // speculative summarization on a side snapshot (`[threshold - lead,
+  // threshold)`) that may take >1s or be discarded without committing
+  // (https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md).
+  api.on("session_compact", (_event: any, ctx: any) => {
+    postPreCompact(ctx);
+  });"#;
+    const PI_COMPACT_HOOKS: &str = r#"  api.on("session_before_compact", (_event: any, ctx: any) => {
+    postPreCompact(ctx);
+  });
+
+  api.on("session_compact", (_event: any, ctx: any) => {
+    postPreCompact(ctx);
+  });"#;
+    let omp = build_omp_extension(server_url, auth_token, project_strategy, capture_mode);
+    debug_assert_eq!(omp.matches(OMP_NEW_SESSION_HOOKS).count(), 1);
+    debug_assert_eq!(omp.matches(OMP_COMPACT_HOOK).count(), 1);
+    let mut lifecycle = omp
+        .replacen(OMP_NEW_SESSION_HOOKS, "", 1)
+        .replacen(OMP_COMPACT_HOOK, PI_COMPACT_HOOKS, 1)
         .replace(
             "install-hooks --agent omp --apply",
             "install-hooks --agent pi --apply",
@@ -7193,14 +7473,6 @@ fn build_pi_extension_with_options(
         .replace(
             "postHook(\"session-end\", sessionPayload(ctx));",
             "postHook(\"session-end\", piSessionPayload(ctx));",
-        )
-        .replace(
-            r#"
-  api.on("session.compacting", (_event: any, ctx: any) => {
-    postPreCompact(ctx);
-  });
-"#,
-            "\n",
         )
         .replace(
             "export default function AiMemoryExtension(api: any): void {",
@@ -7515,6 +7787,26 @@ async function bootstrapMcpBridge(pi: any): Promise<void> {
 }
 "#;
 
+const OMP_NEW_SESSION_HOOKS: &str = r#"  // /new switches in place. The cancellable pre-event still sees the old
+  // session manager, while the committed event only sees the new one.
+  let outgoing: Record<string, unknown> | undefined;
+  api.on("session_before_switch", (event: any, ctx: any) => {
+    outgoing = event?.reason === "new" ? sessionPayload(ctx) : undefined;
+  });
+  api.on("session_switch", (event: any, ctx: any) => {
+    const previous = outgoing;
+    outgoing = undefined;
+    const id = sessionID(ctx);
+    if (event?.reason !== "new" || !id || !previous ||
+        typeof previous.sessionID !== "string" || previous.sessionID === id ||
+        !startedSessions.has(previous.sessionID)) return;
+    postHook("session-end", previous);
+    noteSubagent(ctx);
+    startSession(ctx);
+  });
+
+"#;
+
 fn build_omp_extension(
     server_url: &str,
     auth_token: Option<&str>,
@@ -7814,7 +8106,7 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
 }}
 
 export default function AiMemoryExtension(api: any): void {{
-  api.on("session_start", (_event: any, ctx: any) => {{
+{OMP_NEW_SESSION_HOOKS}  api.on("session_start", (_event: any, ctx: any) => {{
     noteSubagent(ctx);
     startSession(ctx);
   }});
@@ -7867,15 +8159,12 @@ export default function AiMemoryExtension(api: any): void {{
     }});
   }});
 
-  api.on("session_before_compact", (_event: any, ctx: any) => {{
-    postPreCompact(ctx);
-  }});
-
+  // Register `session_compact` alone: `session_before_compact` disables OMP
+  // speculative background compaction, and `session.compacting` fires during
+  // speculative summarization on a side snapshot (`[threshold - lead,
+  // threshold)`) that may take >1s or be discarded without committing
+  // (https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md).
   api.on("session_compact", (_event: any, ctx: any) => {{
-    postPreCompact(ctx);
-  }});
-
-  api.on("session.compacting", (_event: any, ctx: any) => {{
     postPreCompact(ctx);
   }});
 
@@ -8366,6 +8655,9 @@ struct ClaudeCaptureScope {
     /// Include the `UserPromptSubmit` hook. When false the entry is omitted
     /// entirely, so the agent never emits prompt text at all.
     prompts: bool,
+    /// Include the `Interrupt` hook; false for a Claude Code older than
+    /// v2.1.335, which does not know the event (#3062).
+    interrupt: bool,
 }
 
 /// The settings file a Claude Code preview is rendered for, and the scope that
@@ -8393,6 +8685,7 @@ fn render_claude_code(
     let ClaudeCaptureScope {
         assistant: capture_assistant,
         prompts: capture_prompts,
+        interrupt,
     } = capture;
     // A preview never persists the bearer (#552), so it would land inline in
     // the snippet — and project scope tells the operator to paste that snippet
@@ -8404,7 +8697,9 @@ fn render_claude_code(
     // that exists only on the host's filesystem — bailing would
     // sabotage the docker-only flow `setup-agent` enables.
     for (event, script) in super::render_shared::CLAUDE_CODE_EVENTS {
-        if !capture_prompts && event == CLAUDE_PROMPT_EVENT {
+        if (!capture_prompts && event == CLAUDE_PROMPT_EVENT)
+            || (!interrupt && event == super::claude_version::INTERRUPT_EVENT)
+        {
             continue;
         }
         let script = hook_script_for_claude_code(script);
@@ -8419,17 +8714,20 @@ fn render_claude_code(
             );
         }
     }
-    let payload = configure_claude_prompt_capture(
-        build_claude_code_payload_with_data_dir(
-            hooks_dir,
-            server_url,
-            auth_token,
-            Some(data_dir),
-            project_strategy,
-            capture_assistant,
-            absolute_paths,
+    let payload = configure_claude_interrupt(
+        configure_claude_prompt_capture(
+            build_claude_code_payload_with_data_dir(
+                hooks_dir,
+                server_url,
+                auth_token,
+                Some(data_dir),
+                project_strategy,
+                capture_assistant,
+                absolute_paths,
+            ),
+            capture_prompts,
         ),
-        capture_prompts,
+        interrupt,
     );
     let serialized =
         serde_json::to_string_pretty(&payload).context("serializing claude code hook config")?;
@@ -8929,6 +9227,16 @@ pub(crate) fn hermes_plugin_dir(env: &crate::config::RuntimeEnv) -> Option<PathB
     Some(hermes_plugin_dir_in(home))
 }
 
+fn hermes_plugin_for_config(
+    env: &crate::config::RuntimeEnv,
+    config_file: Option<&Path>,
+) -> Option<PathBuf> {
+    config_file
+        .and_then(Path::parent)
+        .map(|dir| hermes_plugin_dir_in(dir.to_owned()))
+        .or_else(|| hermes_plugin_dir(env))
+}
+
 fn hermes_plugin_dir_in(hermes_home: PathBuf) -> PathBuf {
     hermes_home.join("plugins").join("ai-memory")
 }
@@ -8947,12 +9255,7 @@ pub(crate) fn hermes_hook_set(plugin_dir: Option<&Path>) -> HermesHookSet {
 /// `install-hooks --agent hermes`: print the ready-to-paste `hooks:` block for
 /// the Hermes home's `config.yaml`.
 ///
-/// ai-memory deliberately does not write that file. It is YAML the operator
-/// also edits (comments, other hooks) and would have to be spliced, and Hermes
-/// gates user hooks behind its own acceptance prompt (`hooks_auto_accept`
-/// asks before registering one), so entries appearing silently would fight
-/// both. There is nothing to stage either: the block invokes the native `hook`
-/// subcommand, not a `.sh` bundle.
+/// A preview never changes the profile. Hermes handles hook approval itself.
 fn render_hermes(
     server_url: &str,
     auth_token: Option<&str>,
@@ -8994,9 +9297,9 @@ fn render_hermes_output(
     out.push_str("# (`$HERMES_HOME/config.yaml`, else `~/.hermes/config.yaml`;\n");
     out.push_str("#  `%LOCALAPPDATA%\\hermes\\config.yaml` on Windows), and let Hermes\n");
     out.push_str("# accept it when it prompts (or set `hooks_auto_accept: true`).\n");
-    out.push_str("# ai-memory does not write that file: it is YAML you also edit, and\n");
-    out.push_str("# it would have to be spliced. Restart Hermes (and its gateway) to\n");
-    out.push_str("# load it.\n");
+    if auth_token.is_none() {
+        out.push_str("# Use --apply to add missing hooks. Restart Hermes and its gateway.\n");
+    }
     out.push_str(&format!("# AI-memory server URL: {server_url}\n"));
     if auth_token.is_some() {
         out.push_str("# Auth: this snippet embeds the token in each hook command —\n");
@@ -9036,8 +9339,11 @@ pub(crate) fn hermes_hook_set_notes(hook_set: HermesHookSet, plugin_dir: Option<
              #       on_session_end marks a turn\n\
              #       (Hermes fires it after every turn) and on_session_finalize\n\
              #       ends the session.\n\
-             # NOTE: a gateway session that expires idle is never finalized;\n\
-             #       close it with `ai-memory finalize-session --agent hermes`.\n\
+             # NOTE: Hermes sends no final event on gateway idle expiry.\n\
+             #       `ai-memory finalize-session --agent hermes` closes the\n\
+             #       latest match. Add `--session-id <id>` to select one.\n\
+             #       For automatic closure across all agents, configure\n\
+             #       `[sessions] idle_end_after_hours` on the server.\n\
              # NOTE: if you install the ai-memory memory-provider plugin\n\
              #       ({plugin}), keep only pre_tool_call and\n\
              #       post_tool_call: the plugin covers the rest. A plugin\n\
@@ -9430,6 +9736,98 @@ fn render_qoder(
     Ok(())
 }
 
+/// Merge ai-memory's entries into the `hooks` key of JetBrains Junie CLI's
+/// `config.json` (`$JUNIE_HOME/config.json`, default `~/.junie/config.json`),
+/// keeping every other key and every other hook, idempotently.
+fn apply_to_junie_config(
+    path: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    args: &InstallHooksArgs,
+) -> Result<()> {
+    let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
+    let payload = super::render_shared::build_junie_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        strategy,
+        args.capture_assistant,
+    );
+    let our_hooks = payload
+        .get("hooks")
+        .and_then(serde_json::Value::as_object)
+        .context("internal: build_junie_hooks_payload didn't return a hooks object")?;
+    let outcome = apply_atomic(path, |existing| {
+        mutate_json(existing, |root| {
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .context("`hooks` is present in the Junie config.json but not an object")?;
+            for (event, value) in our_hooks {
+                overlay_event_hooks(hooks, event, value);
+            }
+            Ok(())
+        })
+    })?;
+    println!(
+        "✓ {} {} ({})",
+        outcome.verb(),
+        path.display(),
+        match outcome {
+            ApplyOutcome::Created => "new file",
+            ApplyOutcome::Updated => "backup written next to it",
+            ApplyOutcome::NoOp => "already up to date",
+        }
+    );
+    print!("{JUNIE_INSTALL_NOTES}");
+    Ok(())
+}
+
+const JUNIE_INSTALL_NOTES: &str = "\
+# NOTE: Junie CLI ignores project-local .junie/config.json hooks by default for
+#       safety; hooks live in ~/.junie/config.json (or $JUNIE_HOME/config.json)
+#       and reload automatically across open sessions.
+# NOTE: Junie runs SessionStart in the background and ignores its stdout, so
+#       ai-memory delivers handoffs and recaps on UserPromptSubmit (interactive
+#       TUI). In headless (--task) or ACP sessions, fetch handoffs via MCP
+#       (`memory_handoff_accept`).
+";
+
+/// Print the `hooks` block for `$JUNIE_HOME/config.json` (dry-run counterpart
+/// of [`apply_to_junie_config`]).
+fn render_junie(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    project_strategy: Option<&str>,
+    capture_assistant: bool,
+) -> Result<()> {
+    let payload = super::render_shared::build_junie_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        project_strategy,
+        capture_assistant,
+    );
+    let serialized =
+        serde_json::to_string_pretty(&payload["hooks"]).context("serializing junie hook config")?;
+    println!("# JetBrains Junie CLI hook config — merge under the `hooks` key of");
+    println!("# ~/.junie/config.json (or $JUNIE_HOME/config.json), or re-run with");
+    println!("# --apply to merge it in place.");
+    println!("# AI-memory server URL: {server_url}");
+    if auth_token.is_some() {
+        println!("# Auth: this printed snippet embeds the token in each hook command —");
+        println!("#       treat config.json as sensitive (chmod 600). `--apply` stores it");
+        println!("#       under the data dir instead.");
+    }
+    print!("{JUNIE_INSTALL_NOTES}");
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
 /// Merge ai-memory's entries into IBM Bob's global settings, preserving every
 /// unrelated setting and hook. Bob IDE and Bob Shell both read this file.
 fn apply_to_ibm_bob_settings(
@@ -9597,6 +9995,154 @@ fn render_qwen_code(
     print!("{QWEN_CODE_INSTALL_NOTES}");
     println!();
     println!("{serialized}");
+    Ok(())
+}
+
+/// Install ai-memory as a local MiniMax Code plugin: write the
+/// `.claude-plugin/plugin.json` manifest and merge ai-memory's entries into the
+/// `hooks` key of the plugin's `hooks/hooks.json`, keeping every other hook,
+/// idempotently. `hooks_path` is that `hooks.json`; the plugin directory is two
+/// levels above it.
+fn apply_to_mcode_plugin(
+    hooks_path: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    args: &InstallHooksArgs,
+) -> Result<()> {
+    let plugin_root = hooks_path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .context("the MiniMax Code hooks.json path has no plugin directory above it")?;
+    let manifest_path = plugin_root.join(".claude-plugin").join("plugin.json");
+    let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
+    let payload = super::render_shared::build_mcode_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        strategy,
+        args.absolute_paths,
+    );
+    let our_hooks = payload
+        .get("hooks")
+        .and_then(serde_json::Value::as_object)
+        .context("internal: build_mcode_hooks_payload didn't return a hooks object")?;
+    // mcode loads `<data dir>/plugins/ai-memory/` as a plugin and `uninstall`
+    // deletes only the two files it owns there, so a sibling `.bak-<ts>` would
+    // stay in the plugin and keep its directory from being pruned.
+    let backup = |stem: &str| PrivateBackup {
+        dir: data_dir.join("backups").join("mcode-plugin"),
+        stem: stem.to_owned(),
+    };
+    let manifest_backup = backup("mcode-plugin-manifest");
+    let hooks_backup = backup("mcode-hooks");
+    let manifest_outcome =
+        apply_atomic_with_backup(&manifest_path, Some(&manifest_backup), |existing| {
+            mutate_json(existing, |root| {
+                for (key, value) in mcode_plugin_manifest() {
+                    root.insert(key.to_owned(), serde_json::Value::from(value));
+                }
+                Ok(())
+            })
+        })?;
+    let hooks_outcome = apply_atomic_with_backup(hooks_path, Some(&hooks_backup), |existing| {
+        mutate_json(existing, |root| {
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .context("`hooks` is present in the MiniMax Code hooks.json but not an object")?;
+            for (event, value) in our_hooks {
+                overlay_event_hooks(hooks, event, value);
+            }
+            Ok(())
+        })
+    })?;
+    let backup_note = format!("backup written under {}", manifest_backup.dir.display());
+    for (path, outcome) in [
+        (&manifest_path, manifest_outcome),
+        (&hooks_path.to_path_buf(), hooks_outcome),
+    ] {
+        println!(
+            "✓ {} {} ({})",
+            outcome.verb(),
+            path.display(),
+            match outcome {
+                ApplyOutcome::Created => "new file",
+                ApplyOutcome::Updated => backup_note.as_str(),
+                ApplyOutcome::NoOp => "already up to date",
+            }
+        );
+    }
+    print!("{MCODE_INSTALL_NOTES}");
+    Ok(())
+}
+
+/// The keys ai-memory owns in its MiniMax Code plugin manifest. mcode reads a
+/// `.claude-plugin/plugin.json` in the Claude Code plugin format.
+fn mcode_plugin_manifest() -> [(&'static str, &'static str); 3] {
+    [
+        ("name", MCODE_PLUGIN_NAME),
+        ("version", env!("CARGO_PKG_VERSION")),
+        (
+            "description",
+            "ai-memory lifecycle hooks: capture and handoff for MiniMax Code",
+        ),
+    ]
+}
+
+const MCODE_INSTALL_NOTES: &str = "\
+# NOTE: MiniMax Code enables every plugin under <data dir>/plugins on its own and
+#       loads its hooks in the TUI, `mcode exec` and `mcode acp`.
+# NOTE: mcode injects SessionStart stdout into the session, so the prior
+#       session's handoff is delivered automatically.
+# NOTE: mcode fires SessionEnd only when a session is archived or has idled for
+#       30 minutes; close a finished session with
+#       `ai-memory finalize-session --agent mcode`.
+# NOTE: start a new mcode session for it to load the new hooks.
+";
+
+/// Print the plugin manifest and `hooks/hooks.json` for the MiniMax Code
+/// plugin (dry-run counterpart of [`apply_to_mcode_plugin`]).
+fn render_mcode(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    project_strategy: Option<&str>,
+    absolute_paths: bool,
+) -> Result<()> {
+    let payload = super::render_shared::build_mcode_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        project_strategy,
+        absolute_paths,
+    );
+    let manifest: serde_json::Map<String, serde_json::Value> = mcode_plugin_manifest()
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), serde_json::Value::from(value)))
+        .collect();
+    let manifest =
+        serde_json::to_string_pretty(&manifest).context("serializing mcode plugin manifest")?;
+    let hooks = serde_json::to_string_pretty(&serde_json::json!({ "hooks": payload["hooks"] }))
+        .context("serializing mcode hook config")?;
+    println!("# MiniMax Code plugin — write these two files under");
+    println!("# ~/.minimax/plugins/ai-memory/ ($MINIMAX_DATA_DIR/plugins/ai-memory/),");
+    println!("# or re-run with --apply to write them in place.");
+    println!("# AI-memory server URL: {server_url}");
+    if auth_token.is_some() {
+        println!("# Auth: this printed snippet embeds the token in each hook command —");
+        println!("#       treat hooks.json as sensitive (chmod 600). `--apply` stores it");
+        println!("#       under the data dir instead.");
+    }
+    print!("{MCODE_INSTALL_NOTES}");
+    println!();
+    println!("# .claude-plugin/plugin.json");
+    println!("{manifest}");
+    println!();
+    println!("# hooks/hooks.json");
+    println!("{hooks}");
     Ok(())
 }
 
@@ -10982,6 +11528,7 @@ mod tests {
                 AgentChoice::OpenCode2 => "OpenCode 2",
                 AgentChoice::Pi => "Pi",
                 AgentChoice::AntigravityCli => "Antigravity CLI",
+                AgentChoice::Junie => "Junie",
                 other => panic!(
                     "update capture_assistant locale/help sync contract for newly supported {other:?}"
                 ),
@@ -11705,6 +12252,111 @@ mod tests {
     }
 
     #[test]
+    fn mcode_apply_writes_a_local_plugin_and_merges_its_hooks_idempotently() {
+        let minimax = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let hooks_path = mcode_hooks_path_in(Some(minimax.path().as_os_str().to_owned())).unwrap();
+        assert_eq!(
+            hooks_path,
+            minimax.path().join("plugins/ai-memory/hooks/hooks.json")
+        );
+        // A hook the user added to the same file must survive the merge.
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        fs::write(
+            &hooks_path,
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": "/usr/local/bin/guard.sh"}]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = InstallHooksArgs {
+            absolute_paths: false,
+            agent: AgentChoice::Mcode,
+            config_file: Some(hooks_path.clone()),
+            ..default_hook_args()
+        };
+
+        apply_to_mcode_plugin(&hooks_path, "http://memory:49374", None, data.path(), &args)
+            .unwrap();
+        let manifest_path = minimax
+            .path()
+            .join("plugins/ai-memory/.claude-plugin/plugin.json");
+        let first_hooks = fs::read_to_string(&hooks_path).unwrap();
+        let first_manifest = fs::read_to_string(&manifest_path).unwrap();
+        apply_to_mcode_plugin(&hooks_path, "http://memory:49374", None, data.path(), &args)
+            .unwrap();
+        assert_eq!(
+            first_hooks,
+            fs::read_to_string(&hooks_path).unwrap(),
+            "re-apply is a no-op"
+        );
+        assert_eq!(first_manifest, fs::read_to_string(&manifest_path).unwrap());
+
+        let manifest: serde_json::Value = serde_json::from_str(&first_manifest).unwrap();
+        assert_eq!(manifest["name"], "ai-memory");
+        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+
+        let root: serde_json::Value = serde_json::from_str(&first_hooks).unwrap();
+        let events = root["hooks"].as_object().unwrap();
+        // mcode rejects an event outside its list and fails nothing else, so
+        // only events it fires are wired.
+        assert_eq!(
+            events.len(),
+            super::super::render_shared::MCODE_EVENTS.len()
+        );
+        for (event, script) in super::super::render_shared::MCODE_EVENTS {
+            let entries = root["hooks"][event].as_array().unwrap();
+            let ours: Vec<_> = entries
+                .iter()
+                .filter(|entry| is_ai_memory_hook_entry(entry))
+                .collect();
+            assert_eq!(ours.len(), 1, "{event}: exactly one ai-memory entry");
+            let handler = &ours[0]["hooks"][0];
+            assert_eq!(handler["type"], "command", "{event}");
+            // mcode drops a handler whose timeout is not an integer of 1-10 s.
+            let timeout = handler["timeout"].as_u64().expect("integer timeout");
+            assert!((1..=10).contains(&timeout), "{event}: {timeout}");
+            let command = handler["command"].as_str().unwrap();
+            let stem = script.trim_end_matches(".sh");
+            assert!(
+                command.contains(&format!(" hook --event {stem} --agent mcode --server-url ")),
+                "{event}: {command}"
+            );
+            assert!(
+                !command.contains(".sh"),
+                "{event}: no script bundle: {command}"
+            );
+        }
+        let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "/usr/local/bin/guard.sh");
+    }
+
+    #[test]
+    fn mcode_apply_refuses_a_hooks_path_with_no_plugin_directory() {
+        let data = TempDir::new().unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::Mcode,
+            ..default_hook_args()
+        };
+        let error = apply_to_mcode_plugin(
+            Path::new("hooks.json"),
+            "http://memory:49374",
+            None,
+            data.path(),
+            &args,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no plugin directory"), "{error}");
+    }
+
+    #[test]
     fn qoder_apply_merges_native_hooks_and_preserves_shared_settings() {
         let home = TempDir::new().unwrap();
         let data = TempDir::new().unwrap();
@@ -12244,6 +12896,7 @@ mod tests {
         .unwrap();
         let inferred = infer_installed_mcp_config(
             &ai_memory_core::i18n::Localizer::default(),
+            &crate::config::RuntimeEnv::default(),
             AgentChoice::Droid,
             Some(&mcp),
         )
@@ -12258,6 +12911,47 @@ mod tests {
             mcp_client_for_agent(AgentChoice::Droid),
             Some(McpClient::Droid)
         );
+    }
+
+    #[test]
+    fn json_mcp_inference_recovers_server_url_from_stdio_mcp_bridge_entry() {
+        let dir = TempDir::new().unwrap();
+        let mcp = dir.path().join("mcp.json");
+        fs::write(
+            &mcp,
+            serde_json::json!({"mcpServers": {"ai-memory": {
+                "type": "stdio",
+                "command": "ai-memory",
+                "args": [
+                    "mcp-bridge",
+                    "--no-session-id",
+                    "--server-url",
+                    "https://memory.example/mcp"
+                ]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        for agent in [
+            AgentChoice::Mcode,
+            AgentChoice::QwenCode,
+            AgentChoice::ClaudeCode,
+        ] {
+            let inferred = infer_installed_mcp_config(
+                &ai_memory_core::i18n::Localizer::default(),
+                &crate::config::RuntimeEnv::default(),
+                agent,
+                Some(&mcp),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                inferred.hook_server_url.as_deref(),
+                Some("https://memory.example"),
+                "{agent:?}"
+            );
+            assert_eq!(inferred.auth_token, None, "{agent:?}");
+        }
     }
 
     fn default_hook_args() -> InstallHooksArgs {
@@ -12451,6 +13145,7 @@ mod tests {
             AgentChoice::Codex,
             AgentChoice::Cursor,
             AgentChoice::GeminiCli,
+            AgentChoice::Junie,
             AgentChoice::AntigravityCli,
             AgentChoice::Grok,
             AgentChoice::Zero,
@@ -13202,8 +13897,7 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
     }
 
     /// Without the community plugin, Hermes' output wires the whole lifecycle
-    /// natively and still states the manual paste step (ai-memory does not
-    /// write `~/.hermes/config.yaml`).
+    /// natively and offers both preview and apply.
     #[test]
     fn render_hermes_output_wires_the_lifecycle_without_the_plugin() {
         let tmp = tempfile::tempdir().unwrap();
@@ -13216,7 +13910,7 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
             Some(&plugin),
         );
         assert!(out.contains("~/.hermes/config.yaml"));
-        assert!(out.contains("ai-memory does not"));
+        assert!(out.contains("--apply"));
         assert!(out.contains("hooks:\n"));
         assert!(out.contains("--agent hermes"));
         assert!(out.contains("without a shell"));
@@ -13233,6 +13927,9 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert!(out.contains("--event session-end "));
         assert!(out.contains("--event user-prompt-submit "));
         assert!(out.contains("finalize-session --agent hermes"));
+        assert!(out.contains("--session-id <id>"));
+        assert!(out.contains("[sessions] idle_end_after_hours"));
+        assert!(out.contains("across all agents"));
         // The operator learns what to drop if the plugin arrives later.
         assert!(out.contains(&plugin.display().to_string()));
         // The check cannot see a plugin installed under another profile.
@@ -15727,9 +16424,15 @@ model = "gpt-5"
         assert!(!plugin.contains("anchorFetches.delete(event.data.sessionID);"));
         assert!(plugin.contains("event.system.push({ type: \"text\", text: anchor });"));
         assert!(plugin.contains("ctx.session.hook(\"compaction\""));
-        assert!(plugin.contains(
+        assert!(!plugin.contains(
             "event.system.push({ type: \"text\", text: compactionNote(event.sessionID) });"
         ));
+        assert!(
+            plugin
+                .contains("content: [{ type: \"text\", text: compactionNote(event.sessionID) }],")
+        );
+        assert!(plugin.contains("for (const text of contextSystem.get(event.sessionID) ?? []) {"));
+        assert!(plugin.contains("contextSystem.delete(id);"));
         assert!(plugin.contains("compactionRegistration,"));
         assert!(!plugin.contains("experimental."));
     }
@@ -16522,6 +17225,19 @@ model = "gpt-5"
         assert!(
             !extension.contains("api.on(\"session_shutdown\", (_event: any, ctx: any) => {"),
             "session_shutdown must not regress to the sync fire-and-forget form: {extension}"
+        );
+        // OMP skips speculative compaction while any extension registers
+        // `session_before_compact`, and `session.compacting` fires during
+        // speculative summarization on a side snapshot (`docs/compaction.md`),
+        // so OMP registers `session_compact` alone.
+        assert!(extension.contains("api.on(\"session_compact\""));
+        assert!(
+            !extension.contains("api.on(\"session_before_compact\""),
+            "session_before_compact disables OMP speculative compaction: {extension}"
+        );
+        assert!(
+            !extension.contains("api.on(\"session.compacting\""),
+            "session.compacting fires on speculative OMP snapshots: {extension}"
         );
     }
 
@@ -17502,6 +18218,59 @@ process.stdout.write(JSON.stringify({
             assert_eq!(run["scoped"], "OTHER-PROJECT-HANDOFF", "{run}");
         }
 
+        #[test]
+        fn omp_new_session_finishes_only_the_confirmed_outgoing_session() {
+            if !node_strips_types() {
+                eprintln!("skipping: node lacks --experimental-strip-types");
+                return;
+            }
+            let tmp = TempDir::new().unwrap();
+            let run = run_harness(
+                &tmp,
+                extension_under_test(),
+                r#"import extension from "./ext.template.ts";
+const events: any[] = [];
+globalThis.fetch = async (url: any, init: any) => {
+  const payload = JSON.parse(init.body);
+  events.push([new URL(url).searchParams.get("event"), payload.sessionID, payload.cwd]);
+  return new Response(null, { status: 204 });
+};
+const handlers: Record<string, any> = {};
+extension({ on: (event: string, fn: any) => { handlers[event] = fn; } });
+const root = process.argv[2];
+const ctx = (id: string) => ({ cwd: root + "/" + id, sessionManager: { getSessionId: () => id } });
+const fire = (event: string, id: string, reason?: string) => handlers[event]?.({ reason }, ctx(id));
+await fire("session_start", "first");
+await fire("session_before_switch", "first", "new"); // canceled
+await fire("session_before_switch", "first", "new");
+await fire("session_switch", "first", "new"); // same ID
+await fire("session_before_switch", "first", "resume");
+await fire("session_switch", "other", "resume");
+await fire("session_before_switch", "first", "fork");
+await fire("session_switch", "other", "fork");
+await fire("session_before_switch", "first", "new");
+await fire("session_switch", "second", "new");
+await fire("session_before_switch", "second", "resume");
+await fire("session_switch", "first", "resume");
+await fire("agent_end", "first"); // resume an ended ID without another SessionStart
+await fire("session_shutdown", "first");
+console.log(JSON.stringify(events));
+"#,
+                tmp.path(),
+            );
+            let dir = tmp.path().to_string_lossy();
+            assert_eq!(
+                run,
+                serde_json::json!([
+                    ["session-start", "first", format!("{dir}/first")],
+                    ["session-end", "first", format!("{dir}/first")],
+                    ["session-start", "second", format!("{dir}/second")],
+                    ["stop", "first", format!("{dir}/first")],
+                    ["session-end", "first", format!("{dir}/first")],
+                ])
+            );
+        }
+
         /// Drives one top-level OMP session the way OMP reports it
         /// (`ctx.agent`, `docs/extensions.md` "Handler context"): its advisor's
         /// tool calls, a task subagent, a `/tan` clone, a revived subagent this
@@ -18094,6 +18863,8 @@ process.stdout.write(JSON.stringify({
         assert!(extension.contains("pi.on(\"session_before_compact\""));
         assert!(extension.contains("pi.on(\"session_compact\""));
         assert!(!extension.contains("pi.on(\"session.compacting\""));
+        assert!(!extension.contains("session_before_switch"));
+        assert!(!extension.contains("session_switch"));
         assert!(extension.contains("pi.on(\"agent_end\""));
         assert!(extension.contains("pi.on(\"session_shutdown\""));
         assert!(extension.contains("postHook(\"session-start\""));
@@ -20149,6 +20920,22 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
         );
     }
 
+    #[test]
+    fn antigravity_statusline_recognizes_a_short_path_binary() {
+        let short = concat!(
+            r"C:\PROGRA~1\AI-MEM~1\AI-MEM~1.EXE --data-dir C:\Users\JANEDO~1\AppData\Local\AI-MEM~1",
+            " hook --event statusline --agent antigravity-cli --chain-command-b64 ZWNobyBvaw==",
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command(short),
+            Some(Some("echo ok".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command("my-status hook --event statusline"),
+            None
+        );
+    }
+
     // ----------------------------------------------------------------
     // Kimi Code tests
     // ----------------------------------------------------------------
@@ -20452,6 +21239,145 @@ command = "AI_MEMORY_HOOK_URL=http://old:1 /old/ai-memory/hooks/kimi-code/sessio
 
     /// The test-only Claude Code wrapper must stage scripts under its injected
     /// data-local root and wire that stable path into the generated config.
+    fn claude_interrupt_commands(settings: &Path) -> Vec<String> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+        parsed
+            .pointer("/hooks/Interrupt")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group.get("hooks").and_then(serde_json::Value::as_array))
+            .flatten()
+            .filter_map(|hook| hook.get("command").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// #3062 upgrade path: an install written before the version check wired
+    /// `Interrupt` for every Claude Code. Re-applying for one that predates
+    /// the event removes ai-memory's entry and keeps the user's own; the
+    /// apply after a Claude Code update adds ai-memory's back.
+    #[test]
+    fn claude_apply_for_a_claude_code_without_interrupt_drops_only_our_entry() {
+        let hooks_tmp = TempDir::new().unwrap();
+        stub_scripts(
+            hooks_tmp.path(),
+            &[
+                "session-start.sh",
+                "session-end.sh",
+                "user-prompt-submit.sh",
+                "pre-tool-use.sh",
+                "post-tool-use.sh",
+                "pre-compact.sh",
+                "stop.sh",
+            ],
+        );
+        let config_tmp = TempDir::new().unwrap();
+        let settings = config_tmp.path().join("settings.json");
+        let staging_tmp = TempDir::new().unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::ClaudeCode,
+            hooks_dir: Some(hooks_tmp.path().to_path_buf()),
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(settings.clone()),
+            ..default_hook_args()
+        };
+        let apply = |interrupt: bool| {
+            apply_to_claude_code_settings_in_with_interrupt(
+                &ai_memory_core::i18n::Localizer::default(),
+                hooks_tmp.path(),
+                "http://127.0.0.1:49374",
+                None,
+                config_tmp.path(),
+                staging_tmp.path(),
+                &args,
+                interrupt,
+            )
+            .unwrap();
+        };
+
+        // What an older ai-memory left: its own Interrupt entry, next to one
+        // the user wired by hand.
+        apply(true);
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        parsed["hooks"]["Interrupt"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "hooks": [{"type": "command", "command": "/usr/local/bin/my-interrupt"}]
+            }));
+        std::fs::write(&settings, serde_json::to_string_pretty(&parsed).unwrap()).unwrap();
+        assert_eq!(claude_interrupt_commands(&settings).len(), 2, "fixture");
+
+        apply(false);
+        assert_eq!(
+            claude_interrupt_commands(&settings),
+            ["/usr/local/bin/my-interrupt"]
+        );
+        let written = std::fs::read_to_string(&settings).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+        for event in ["Stop", "StopFailure", "SessionEnd"] {
+            assert!(
+                parsed.pointer(&format!("/hooks/{event}/0")).is_some(),
+                "{event}: {written}"
+            );
+        }
+
+        apply(true);
+        let commands = claude_interrupt_commands(&settings);
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands.iter().any(|c| c.contains("stop")), "{commands:?}");
+    }
+
+    /// #3062 end to end: `install-hooks` asks the `claude` on the captured
+    /// `PATH` and wires `Interrupt` only for v2.1.335 and later.
+    #[cfg(unix)]
+    #[test]
+    fn claude_apply_wires_interrupt_by_the_installed_claude_code_version() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (printed, wired) in [
+            ("2.1.332 (Claude Code)", false),
+            ("2.1.335 (Claude Code)", true),
+        ] {
+            let home = TempDir::new().unwrap();
+            let bin = TempDir::new().unwrap();
+            let claude = bin.path().join("claude");
+            std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s\\n' '{printed}'\n")).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let cfg_dir = TempDir::new().unwrap();
+            let settings = cfg_dir.path().join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let mut config =
+                crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+            config.runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+                "PATH",
+                bin.path().to_str().unwrap(),
+            )]);
+            let args = InstallHooksArgs {
+                agent: AgentChoice::ClaudeCode,
+                server_url: Some("http://127.0.0.1:49374".to_string()),
+                config_file: Some(settings.clone()),
+                hooks_dir: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks"),
+                ),
+                ..default_hook_args()
+            };
+
+            run(&config, args).expect("apply should succeed");
+
+            let written = std::fs::read_to_string(&settings).unwrap();
+            assert_eq!(
+                !claude_interrupt_commands(&settings).is_empty(),
+                wired,
+                "{printed}: {written}"
+            );
+            assert!(written.contains("\"Stop\""), "{printed}: {written}");
+        }
+    }
+
     #[test]
     fn claude_code_apply_stages_into_injected_dir() {
         let hooks_tmp = TempDir::new().unwrap();
@@ -21921,6 +22847,9 @@ mod identity_parity_tests {
 
     #[test]
     fn shell_home_route_runtime_fixture_agrees() {
+        if Command::new("sh").arg("-c").arg("true").status().is_err() {
+            return;
+        }
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -22310,6 +23239,64 @@ mod identity_parity_tests {
             "{cleared}"
         );
         assert!(!cleared.contains("briefing_extra_scopes"), "{cleared}");
+    }
+
+    /// OMP calls the marker and identity helpers synchronously on every hook,
+    /// so an uncached `git config` spawn per call blocked its UI thread.
+    #[test]
+    fn generated_typescript_caches_remote_identity_per_cwd() {
+        if !Command::new("node")
+            .args(["--experimental-strip-types", "-e", "0"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let non_git = tmp.path().join("non-git");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&non_git).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", "git@github.com:acme/api.git"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let module = tmp.path().join("remote-identity-cache.ts");
+        let source = format!(
+            "import {{ execFileSync }} from \"node:child_process\";\nimport {{ closeSync, existsSync, openSync, readFileSync, readSync, statSync }} from \"node:fs\";\nimport {{ basename, dirname, join, resolve, sep }} from \"node:path\";\nimport {{ homedir }} from \"node:os\";\nfunction tomlKey(text:string,key:string):string|undefined{{const m=new RegExp(`^\\\\s*${{key}}\\\\s*=\\\\s*\"([^\"]*)\"`,`m`).exec(text);return m?.[1];}}\n{}\n{}\nconst repo={};const nonGit={};const first=discoverRemoteIdentity(repo);execFileSync(\"git\",[\"-C\",repo,\"remote\",\"set-url\",\"origin\",\"git@github.com:acme/other.git\"]);const missFirst=discoverRemoteIdentity(nonGit);execFileSync(\"git\",[\"-C\",nonGit,\"init\",\"-q\"]);execFileSync(\"git\",[\"-C\",nonGit,\"remote\",\"add\",\"origin\",\"git@github.com:acme/late.git\"]);process.stdout.write(`${{first}} ${{discoverRemoteIdentity(repo)}} ${{String(missFirst)}} ${{String(discoverRemoteIdentity(nonGit))}}`);",
+            super::TS_REPO_ROOT_PROJECT,
+            super::ts_apply_marker_params(None, true),
+            serde_json::to_string(&repo.to_string_lossy()).unwrap(),
+            serde_json::to_string(&non_git.to_string_lossy()).unwrap(),
+        );
+        std::fs::write(&module, source).unwrap();
+        let output = Command::new("node")
+            .args(["--experimental-strip-types", "--no-warnings"])
+            .arg(&module)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "github.com/acme/api github.com/acme/api undefined undefined"
+        );
     }
 
     #[test]

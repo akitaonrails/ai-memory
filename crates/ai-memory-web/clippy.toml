@@ -7,6 +7,7 @@ disallowed-methods = [
     { path = "ai_memory_wiki::Wiki::apply_batch", reason = "the web surface is read-only" },
     { path = "ai_memory_wiki::Wiki::append_under_project", reason = "the web surface is read-only" },
     { path = "ai_memory_wiki::Wiki::commit_all", reason = "the web surface is read-only" },
+    { path = "ai_memory_wiki::Wiki::commit_all_async", reason = "the web surface is read-only" },
     { path = "ai_memory_wiki::Wiki::ensure_upgrade_baseline_checkpoint", reason = "the web surface is read-only" },
     { path = "ai_memory_wiki::Wiki::move_project_workspace", reason = "the web surface is read-only" },
     { path = "ai_memory_wiki::Wiki::move_session_page", reason = "the web surface is read-only" },

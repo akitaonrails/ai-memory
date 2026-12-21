@@ -190,3 +190,39 @@ async fn include_superseded_on_returns_both_versions_marked() {
         "the historical hit must be labelled superseded"
     );
 }
+
+#[tokio::test]
+async fn tied_versions_keep_the_same_order_at_the_limit() {
+    let (_tmp, store, ws, proj, v1, v2) = store_with_superseded_page().await;
+    let mut next = page(ws, proj, "notes/db.md", "DB", "旧设置设备环境说明");
+    next.entities = vec!["sqlite".into()];
+    let v3 = store.writer.upsert_page(next).await.unwrap();
+
+    // Each query gives two versions one first-place vote each. The first
+    // tie is between FTS and entity hits, the second between the Unicode
+    // and CJK hits that determine the FTS order before hybrid fusion.
+    for (query, other) in [("sqlite", v2), ("postgres 设备环境", v1)] {
+        let search = |limit| {
+            store.reader.hybrid_search(
+                ws,
+                proj,
+                query.into(),
+                None,
+                String::new(),
+                String::new(),
+                0,
+                limit,
+                None,
+                true,
+            )
+        };
+        let mut expected = [other, v3];
+        expected.sort_by_key(|id| *id.as_bytes());
+        let both = search(2).await.unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!([both[0].id, both[1].id], expected, "{query}");
+        for _ in 0..24 {
+            assert_eq!(search(1).await.unwrap()[0].id, expected[0], "{query}");
+        }
+    }
+}

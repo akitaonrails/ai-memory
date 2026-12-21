@@ -48,7 +48,8 @@ same scoping a native hook resolves.
 The provider captures each turn's user prompt and the session lifecycle, the
 same shape ai-memory records for a natively hooked session. Assistant text is
 reconstructed by the server's consolidation from the captured prompts rather
-than sent as its own event. Recall surfaces consolidated memory, so a
+than sent as its own event. When Hermes switches sessions, queued prompts
+keep their original session ID. Recall surfaces consolidated memory, so a
 just-captured turn becomes searchable after the next consolidation pass, not
 instantly.
 

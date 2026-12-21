@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
+use ai_memory_core::lower_hex;
 use ai_memory_workstream::{ManagedHarness, OpenCodeDialect};
 use sha2::{Digest as _, Sha256};
 
@@ -50,6 +51,7 @@ pub(crate) fn agent_choice_for_harness(harness: ManagedHarness) -> Option<AgentC
         ManagedHarness::Copilot => AgentChoice::CopilotCli,
         ManagedHarness::Gemini => AgentChoice::GeminiCli,
         ManagedHarness::Qwen => AgentChoice::QwenCode,
+        ManagedHarness::Junie => AgentChoice::Junie,
         // No AgentChoice / installer support.
         ManagedHarness::Crush => return None,
     })
@@ -66,7 +68,7 @@ pub(crate) fn autowire_state_dir(data_dir: &Path) -> PathBuf {
 /// upgrade; the hashed hook and MCP config locations give each config home its
 /// own first launch.
 fn sentinel_path(data_dir: &Path, agent: AgentChoice, targets: &[String]) -> PathBuf {
-    let digest = format!("{:x}", Sha256::digest(targets.join("\n").as_bytes()));
+    let digest = lower_hex(Sha256::digest(targets.join("\n").as_bytes()));
     let name = format!(
         "{}-{}-{}",
         agent.kind().as_str(),
@@ -722,6 +724,7 @@ mod tests {
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
             ManagedHarness::Qwen,
+            ManagedHarness::Junie,
         ] {
             assert!(
                 agent_choice_for_harness(harness).is_some(),
@@ -1096,6 +1099,12 @@ mod tests {
                 "settings.json",
                 Some("settings.json"),
             ),
+            (
+                ManagedHarness::Junie,
+                "JUNIE_HOME",
+                "config.json",
+                Some("mcp/mcp.json"),
+            ),
         ] {
             let installs = planned_installs(&config, harness, &env_pair(var, &root));
             assert_eq!(installs.hooks.len(), 1, "{harness:?}");
@@ -1241,6 +1250,7 @@ mod tests {
             (ManagedHarness::Copilot, &["COPILOT_HOME"][..]),
             (ManagedHarness::Gemini, &["GEMINI_CLI_HOME"][..]),
             (ManagedHarness::Qwen, &["QWEN_HOME"][..]),
+            (ManagedHarness::Junie, &["JUNIE_HOME"][..]),
         ] {
             let run_env: Vec<_> = vars
                 .iter()
@@ -1645,6 +1655,7 @@ mod tests {
                 AgentChoice::QwenCode,
                 install_hooks::qwen_code_settings_path(),
             ),
+            (AgentChoice::Junie, install_hooks::junie_config_path()),
         ] {
             assert_eq!(
                 install_hooks::hook_config_target_with(agent, &process_env).ok(),
@@ -1668,6 +1679,7 @@ mod tests {
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
             ManagedHarness::Qwen,
+            ManagedHarness::Junie,
         ] {
             let agent = agent_choice_for_harness(harness).unwrap();
             assert!(

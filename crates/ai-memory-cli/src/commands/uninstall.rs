@@ -21,7 +21,8 @@ use crate::localization::diagnostic;
 use ai_memory_core::routing_skills::{
     AGENTS_SKILL_DIR, CLAUDE_SKILL_DIR, COPILOT_SKILL_DIR, DEVIN_SKILL_DIR, GITHUB_SKILL_DIR,
     GROK_HANDOFF_RULE_FILENAME, GROK_HANDOFF_RULE_MARKER, GROK_RULES_DIR, GROK_SKILL_DIR,
-    HERMES_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+    HERMES_SKILL_DIR, JUNIE_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR,
+    WORKBUDDY_SKILL_DIR,
 };
 use ai_memory_core::{MARKER_END, find_managed_block};
 use anyhow::{Context, Result};
@@ -84,6 +85,8 @@ enum DeleteKind {
     OpenClawManifest,
     OpenClawEntrypoint,
     KiroCliV3Hooks,
+    McodePluginHooks,
+    McodePluginManifest,
     ClineHook,
     ManagedSkill,
     GrokHandoffRule,
@@ -101,6 +104,8 @@ impl DeleteKind {
             Self::OpenClawManifest => "OpenClaw plugin manifest",
             Self::OpenClawEntrypoint => "OpenClaw plugin entrypoint",
             Self::KiroCliV3Hooks => "Kiro CLI v3 hook file",
+            Self::McodePluginHooks => "MiniMax Code plugin hook file",
+            Self::McodePluginManifest => "MiniMax Code plugin manifest",
             Self::ClineHook => "Cline CLI hook file",
             Self::ManagedSkill => "managed Agent Skill",
             Self::GrokHandoffRule => "managed Grok first-turn handoff rule",
@@ -317,7 +322,36 @@ fn build_plan(
                 install_hooks::qoder_settings_path()?,
                 HookConfigShape::NestedHooksKey,
             ),
+            (
+                install_hooks::junie_config_path_in(env.var_os("JUNIE_HOME"))?,
+                HookConfigShape::NestedHooksKey,
+            ),
         ]);
+        // MiniMax Code's local plugin (`<data dir>/plugins/ai-memory/`) consists
+        // of `hooks/hooks.json` and `.claude-plugin/plugin.json`. Delete both
+        // files and prune their empty directories when both files are owned by
+        // ai-memory; fall back to stripping ai-memory entries in place when the
+        // user added third-party hooks or custom manifest keys.
+        let mcode_hooks = install_hooks::mcode_hooks_path(env)?;
+        let mcode_manifest = mcode_hooks
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join(".claude-plugin").join("plugin.json"));
+        if mcode_hooks.exists()
+            && let Some(manifest) = mcode_manifest.as_deref()
+            && manifest.exists()
+            && generated_file_is_ours(&mcode_hooks, DeleteKind::McodePluginHooks)
+            && generated_file_is_ours(manifest, DeleteKind::McodePluginManifest)
+        {
+            push_generated_delete(&mut plan, mcode_hooks, DeleteKind::McodePluginHooks);
+            push_generated_delete(
+                &mut plan,
+                manifest.to_path_buf(),
+                DeleteKind::McodePluginManifest,
+            );
+        } else {
+            hook_files.push((mcode_hooks, HookConfigShape::NestedHooksKey));
+        }
         if let Some(home) = home.as_deref() {
             // Sweep legacy `~/.devin/{hooks.v1.json,config.json}` written by
             // versions before #2379 moved user-level Devin config to
@@ -552,6 +586,8 @@ fn build_plan(
             QwenCode,
             Qoder,
             WorkBuddy,
+            Mcode,
+            Junie,
             CopilotCli,
             Droid,
             Swival,
@@ -653,6 +689,7 @@ fn build_plan(
         let appdata = env.var_os("APPDATA").map(PathBuf::from);
         let grok_home = install_mcp::grok_home_in(env.var_os("GROK_HOME")).ok();
         let copilot_home = install_mcp::copilot_home_in(env.var_os("COPILOT_HOME")).ok();
+        let junie_home = install_mcp::junie_home_in(env.var_os("JUNIE_HOME")).ok();
         let hermes_home = hermes_home(env, home.as_deref());
         for root in skill_roots(
             &cwd,
@@ -662,6 +699,7 @@ fn build_plan(
             copilot_home.as_deref(),
             claude_config_dir.as_deref(),
             hermes_home.as_deref(),
+            junie_home.as_deref(),
         ) {
             for skill in MANAGED_SKILLS {
                 push_generated_delete(
@@ -709,6 +747,7 @@ fn build_plan(
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn skill_roots(
     cwd: &Path,
     home: Option<&Path>,
@@ -717,8 +756,9 @@ pub(super) fn skill_roots(
     copilot_home: Option<&Path>,
     claude_config_dir: Option<&Path>,
     hermes_home: Option<&Path>,
+    junie_home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(18);
+    let mut roots = Vec::with_capacity(20);
     push_unique_skill_root(&mut roots, cwd.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(DEVIN_SKILL_DIR).join(SKILLS_DIR));
@@ -726,6 +766,7 @@ pub(super) fn skill_roots(
     push_unique_skill_root(&mut roots, cwd.join(GITHUB_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+    push_unique_skill_root(&mut roots, cwd.join(JUNIE_SKILL_DIR).join(SKILLS_DIR));
     if let Some(home) = home {
         push_unique_skill_root(&mut roots, home.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
@@ -745,6 +786,10 @@ pub(super) fn skill_roots(
         push_unique_skill_root(&mut roots, copilot_root.join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+        let junie_root = junie_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join(JUNIE_SKILL_DIR));
+        push_unique_skill_root(&mut roots, junie_root.join(SKILLS_DIR));
         for root in super::install_skills::antigravity_global_skill_roots(home) {
             push_unique_skill_root(&mut roots, root);
         }
@@ -855,6 +900,16 @@ fn apply_change(
                 && let Some(parent) = path.parent()
             {
                 remove_dir_if_empty(i18n, parent)?;
+            }
+            if matches!(
+                *kind,
+                DeleteKind::McodePluginHooks | DeleteKind::McodePluginManifest
+            ) && let Some(parent) = path.parent()
+            {
+                remove_dir_if_empty(i18n, parent)?;
+                if let Some(plugin_root) = parent.parent() {
+                    remove_dir_if_empty(i18n, plugin_root)?;
+                }
             }
         }
         PlannedChange::Rewrite { path, ops, .. } => {
@@ -1450,7 +1505,7 @@ pub(crate) fn hook_command_is_ours(command: &str) -> bool {
         return true;
     }
     let lower = command.to_ascii_lowercase();
-    (lower.contains("ai-memory") || lower.contains("ai_memory"))
+    install_hooks::command_names_ai_memory_binary(command)
         && lower.contains(" hook --event ")
         && lower.contains(" --agent ")
         && lower.contains(" --server-url ")
@@ -1463,8 +1518,7 @@ fn hook_entry_is_ours(entry: &serde_json::Value) -> bool {
     if hook_command_is_ours(command) {
         return true;
     }
-    let lower = command.to_ascii_lowercase();
-    if !(lower.contains("ai-memory") || lower.contains("ai_memory")) {
+    if !install_hooks::command_names_ai_memory_binary(command) {
         return false;
     }
     let Some(args) = entry.get("args").and_then(|a| a.as_array()) else {
@@ -1936,6 +1990,31 @@ fn generated_file_is_ours(path: &Path, kind: DeleteKind) -> bool {
                                     .all(install_hooks::is_ai_memory_kiro_v3_hook_entry)
                         })
             }),
+        DeleteKind::McodePluginHooks => {
+            mcode_hooks_content_is_ours(&content)
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|root| root.join(".claude-plugin").join("plugin.json"))
+                    .is_some_and(|manifest| {
+                        std::fs::read_to_string(manifest)
+                            .ok()
+                            .is_some_and(|text| mcode_manifest_content_is_ours(&text))
+                    })
+        }
+        DeleteKind::McodePluginManifest => {
+            mcode_manifest_content_is_ours(&content)
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|root| root.join("hooks").join("hooks.json"))
+                    .is_some_and(|hooks| {
+                        !hooks.exists()
+                            || std::fs::read_to_string(hooks)
+                                .ok()
+                                .is_some_and(|text| mcode_hooks_content_is_ours(&text))
+                    })
+        }
         DeleteKind::ClineHook => {
             content.contains("Generated by ai-memory install-hooks --agent cline")
                 && content.contains("'ai-memory'")
@@ -1945,6 +2024,36 @@ fn generated_file_is_ours(path: &Path, kind: DeleteKind) -> bool {
         DeleteKind::ManagedSkill => content.contains(MANAGED_MARKER),
         DeleteKind::GrokHandoffRule => content.contains(GROK_HANDOFF_RULE_MARKER),
     }
+}
+
+fn mcode_hooks_content_is_ours(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    if root.len() != 1 {
+        return false;
+    }
+    let Some(events) = root.get("hooks").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    events.values().all(|value| {
+        value
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(install_hooks::is_ai_memory_hook_entry))
+    })
+}
+
+fn mcode_manifest_content_is_ours(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    root.get("name").and_then(serde_json::Value::as_str) == Some("ai-memory")
+        && root
+            .keys()
+            .all(|key| matches!(key.as_str(), "name" | "version" | "description"))
+        && root.values().all(serde_json::Value::is_string)
 }
 
 /// Where the servers object lives in each JSON client's config.
@@ -1958,6 +2067,8 @@ fn mcp_servers_path(client: McpClient) -> Option<&'static [&'static str]> {
         | McpClient::QwenCode
         | McpClient::Qoder
         | McpClient::WorkBuddy
+        | McpClient::Mcode
+        | McpClient::Junie
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::KimiCode
@@ -2673,22 +2784,22 @@ mod tests {
         let home = Path::new("/home/alice");
         let appdata = Path::new("C:/Users/Alice/AppData/Roaming");
 
-        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None);
+        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None, None);
         assert!(
             roots.contains(&appdata.join("devin").join(SKILLS_DIR)),
             "{roots:?}"
         );
 
-        let without = skill_roots(cwd, Some(home), None, None, None, None, None);
+        let without = skill_roots(cwd, Some(home), None, None, None, None, None, None);
         assert!(
             without.contains(&home.join(".config").join("devin").join(SKILLS_DIR)),
             "{without:?}"
         );
         assert_eq!(
             without.len(),
-            17,
+            19,
             "no phantom root when APPDATA is unset \
-             (claude/agents/devin/grok/copilot/hermes/workbuddy × \
+             (claude/agents/devin/grok/copilot/hermes/workbuddy/junie × \
              project+global, legacy ~/.devin/skills, plus Antigravity's two global roots)"
         );
         assert!(
@@ -2714,6 +2825,7 @@ mod tests {
             None,
             Some(Path::new("/stores/claude")),
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/stores/claude/skills")),
@@ -2732,6 +2844,7 @@ mod tests {
             Some(Path::new("/home/alice")),
             None,
             Some(Path::new("/custom/grok")),
+            None,
             None,
             None,
             None,
@@ -2818,6 +2931,7 @@ mod tests {
             Some(Path::new("/custom/copilot")),
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.github/skills")),
@@ -2837,6 +2951,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             default_home.contains(&PathBuf::from("/home/alice/.copilot/skills")),
@@ -2849,6 +2964,7 @@ mod tests {
         let roots = skill_roots(
             Path::new("/repo"),
             Some(Path::new("/home/alice")),
+            None,
             None,
             None,
             None,
@@ -2876,6 +2992,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/custom/hermes")),
+            None,
         );
         for root in [
             "/repo/.hermes/skills",
@@ -2893,6 +3010,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/home/alice/.hermes")),
+            None,
         );
         let home_hermes_count = default_home
             .iter()
@@ -2913,6 +3031,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.workbuddy/skills")),
@@ -2921,6 +3040,44 @@ mod tests {
         assert!(
             roots.contains(&PathBuf::from("/home/alice/.workbuddy/skills")),
             "{roots:?}"
+        );
+    }
+
+    #[test]
+    fn skill_roots_sweep_junie_project_and_relocated_home() {
+        let roots = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Path::new("/custom/junie")),
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/repo/.junie/skills")),
+            "{roots:?}"
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/custom/junie/skills")),
+            "{roots:?}"
+        );
+        assert!(!roots.contains(&PathBuf::from("/home/alice/.junie/skills")));
+
+        let default_home = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            default_home.contains(&PathBuf::from("/home/alice/.junie/skills")),
+            "{default_home:?}"
         );
     }
 
@@ -3055,6 +3212,31 @@ mod tests {
         // without our hook subcommand is not claimed.
         assert!(!hook_command_is_ours(
             r#""C:\bin\ai_memory_helper.exe" --do-something-else"#
+        ));
+    }
+
+    /// Antigravity runs its hook commands through `cmd /c` unquoted, so a
+    /// spaced Windows path is written by its 8.3 short name (#2353), which
+    /// shortens `ai-memory` to `AI-MEM~1`. Uninstall must still find those
+    /// hooks instead of leaving dead entries behind (#2870).
+    #[test]
+    fn strip_antigravity_hooks_removes_short_path_native_entries() {
+        let content = r#"{
+          "ai-memory": {
+            "Stop": [
+              {"type":"command","command":"C:\\PROGRA~1\\AI-MEM~1\\AI-MEM~1.EXE --data-dir C:\\Users\\JANEDO~1\\AppData\\Local\\AI-MEM~1 hook --event stop --agent antigravity-cli --server-url http://127.0.0.1:49374"},
+              {"type":"command","command":"C:\\Tools\\AI-HELP~1.EXE --event stop"}
+            ]
+          }
+        }"#;
+        let out = strip_antigravity_hooks(content).unwrap();
+        assert_eq!(out.removed_events, vec!["ai-memory.Stop".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        let kept = v["ai-memory"]["Stop"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "the unrelated user hook stays: {kept:?}");
+        // The argv signature still gates a short name.
+        assert!(!hook_command_is_ours(
+            r"C:\PROGRA~1\AI-MEM~1\TOOL.EXE --run"
         ));
     }
 

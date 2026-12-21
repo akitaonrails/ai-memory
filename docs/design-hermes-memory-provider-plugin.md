@@ -67,8 +67,10 @@ plugin maps each onto a public ai-memory surface:
 | `initialize(session_id, **kwargs)` | once at startup | resolve scope from `cwd`/config; derive a stable session id |
 | `system_prompt_block()` | system-prompt assembly | `GET /api/v1/workspaces/{ws}/projects/{p}/briefing` |
 | `prefetch(query, *, session_id)` | before each turn (recall) | `GET /api/v1/search` (ranks like `memory_query`); bounded to Hermes's spill ceiling |
-| `queue_prefetch(query, ...)` | after a turn, pre-warm | same search path, best-effort, on a context thread |
-| `sync_turn(user, assistant, *, session_id, messages)` | after each turn, non-blocking | `POST /hook/batch` lifecycle observation(s) for the turn |
+| `queue_prefetch(query, ...)` | after a turn, pre-warm, on Hermes's background worker | same search path, best-effort |
+| `sync_turn(user, assistant, *, session_id, messages)` | after each turn, on Hermes's background worker | `POST /hook/batch` lifecycle observation(s) for the turn, under the turn's own `session_id` |
+| `on_session_switch(new_session_id, ...)` | Hermes starts or resumes another session | none; later captures without a `session_id` use the new id |
+| `get_tool_schemas()` | provider registration | none; the plugin adds no tools (`[]`) |
 | `on_session_end(messages)` | conversation end | `POST /hook/batch` session-end event (flush) |
 | `on_memory_write(action, target, content, metadata)` | built-in memory write | optional mirror via MCP `memory_write_page` (phase 4) |
 | `shutdown()` | process exit | drain any in-flight capture |
@@ -87,9 +89,12 @@ memory writes (`on_memory_write`) is a deliberate write, which the read-only
 endpoint or `/admin/write-page` and is off by default; the core plugin needs
 only a token-bearing HTTP client.
 
-Threading: capture and `queue_prefetch` run on `spawn_context_thread` so
-`sync_turn` stays non-blocking and the profile context is preserved, as Hermes
-requires. Profile isolation: all paths derive from `kwargs["hermes_home"]` and
+Hermes dispatches `sync_turn` and `queue_prefetch` on its serialized
+background worker. Both hooks finish their HTTP call there so the manager
+can preserve write order, carry the profile context and wait for queued
+writes during shutdown. A separate provider thread would outlive that wait.
+
+All paths derive from `kwargs["hermes_home"]` and
 `register()` returns a fresh instance, with no module/class-level state.
 
 ## Configuration and setup
@@ -143,8 +148,7 @@ reaches out from the Hermes container to the ai-memory container.
 
 - Unit: each hook maps to the right request against a stub HTTP server
   (recall → `GET /api/v1/search`, brief → `GET .../briefing`, `sync_turn` →
-  `POST /hook/batch`), including the non-blocking and failure-is-dropped
-  contracts. Reuse Hermes's `MemoryManager` test harness
+  `POST /hook/batch`), including the failure-is-dropped contract. Reuse Hermes's `MemoryManager` test harness
   (`add_provider`/`initialize_all`/`sync_all`/`on_session_end`) where available.
 - Integration: run the plugin against a real local ai-memory server (as the TS
   SDK's integration tests do), asserting a captured turn becomes an observation
