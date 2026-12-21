@@ -13,8 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Repaired the system-level service link in the Fedora installation guide.
-  (#3089)
+- Repaired the Fedora system service link and the Portuguese install guide
+  link to running without Docker. (#3089)
 
 ## [3.7.7] - 2026-12-21
 
