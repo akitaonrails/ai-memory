@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept project and workspace names in `memory_lint` findings for declared
+  contradictions. When several projects used the same page path, a missing
+  target in another project could make a local page look missing too.
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed

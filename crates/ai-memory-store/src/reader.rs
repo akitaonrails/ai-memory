@@ -3066,8 +3066,8 @@ pub struct CrossProjectEdge {
 pub struct ContradictionEdge {
     /// Wiki path of the page declaring the contradiction.
     pub from_path: String,
-    /// Wiki path of the contradicted page (as declared; the target may
-    /// be unresolved, in which case `resolved` is false).
+    /// Target path with its project or workspace/project qualifier, if any.
+    /// Unresolved targets keep their scope too.
     pub to_path: String,
     /// Whether the target currently resolves to a latest page.
     pub resolved: bool,
@@ -12792,14 +12792,16 @@ impl ReaderPool {
             let from_ttl = not_expired("fp", "?3");
             let to_ttl = not_expired("tp", "?3");
             let sql = format!(
-                "SELECT fp.path, l.to_path, \
+                "SELECT fp.path, \
+                        COALESCE(l.to_workspace || '/', '') || \
+                        COALESCE(l.to_project || ':', '') || l.to_path, \
                         tp.id IS NOT NULL AS resolved \
                  FROM links l \
                  JOIN pages fp ON fp.id = l.from_page_id \
                      AND fp.workspace_id = ?1 AND fp.project_id = ?2 AND fp.is_latest = 1{from_ttl} \
                  LEFT JOIN pages tp ON tp.id = l.to_page_id AND tp.is_latest = 1{to_ttl} \
                  WHERE l.link_type = 'contradicts' \
-                 ORDER BY fp.path, l.to_path"
+                 ORDER BY fp.path, l.to_path, l.to_workspace, l.to_project"
             );
             let mut stmt = conn.prepare(&sql)?;
             let now = now_us();
