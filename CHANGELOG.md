@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory run gemini` and `backfill --session` missing a linked
   Gemini CLI session after 2,000 newer transcripts accumulated across projects.
   The lookup now checks the short ID in the filename first and still verifies
-  the full session ID and checkout. (#2435)
+  the full session ID and checkout. (#3105)
 
 ## [3.7.8] - 2026-12-21
 
