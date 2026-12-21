@@ -73,6 +73,9 @@ struct MenuBarView: View {
     private var serviceButtons: some View {
         switch model.launchd {
         case .notInstalled:
+            ForEach(model.modelDownloadNotice, id: \.self) { line in
+                Text(line)
+            }
             Button("Install & Start Server") {
                 Task { await model.installAndStart() }
             }

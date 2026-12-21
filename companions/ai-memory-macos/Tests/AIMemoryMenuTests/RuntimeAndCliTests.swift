@@ -67,6 +67,25 @@ struct RuntimeAndCliTests {
         #expect(!FirstRun.needsInit(dataDir: dir))
     }
 
+    @Test func modelDownloadIsAnnouncedOnlyBeforeAFirstStartThatNeedsIt() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "ai-memory-menu-model-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = dir.appending(path: "config.toml")
+        let model = dir.appending(path: "models/all-MiniLM-L6-v2")
+        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+
+        #expect(FirstRun.modelDownloadNotice(dataDir: dir).joined().contains("huggingface.co"))
+        try Data().write(to: config)
+        #expect(FirstRun.modelDownloadNotice(dataDir: dir).isEmpty)
+        try FileManager.default.removeItem(at: config)
+        for name in ["model.safetensors", "tokenizer.json", "config.json"] {
+            #expect(!FirstRun.modelDownloadNotice(dataDir: dir).isEmpty)
+            try Data().write(to: model.appending(path: name))
+        }
+        #expect(FirstRun.modelDownloadNotice(dataDir: dir).isEmpty)
+    }
+
     @Test func bundledCLIInvokesInitAndStatus() throws {
         let runner = MockRunner()
         runner.results.append(ProcessResult(exitCode: 0, stdout: "initialized\n", stderr: ""))

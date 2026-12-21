@@ -120,6 +120,10 @@ final class AppModel {
         settings.resolvedDataDir
     }
 
+    var modelDownloadNotice: [String] {
+        FirstRun.modelDownloadNotice(dataDir: dataDir)
+    }
+
     var configURL: URL {
         dataDir.appending(path: "config.toml")
     }

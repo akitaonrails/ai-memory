@@ -1,7 +1,7 @@
 # Design: signing the Windows release in CI
 
-**Status: proposed, nothing implemented.** This is the CI work that would follow
-SignPath Foundation accepting the project
+**Status: proposed, no signing implemented.** This is the CI work that would
+follow SignPath Foundation accepting the project, which applied on 2026-12-20
 ([#2772](https://github.com/akitaonrails/ai-memory/issues/2772)). The public
 policy is [`code-signing-policy.md`](code-signing-policy.md). SignPath behavior
 below comes from its [terms](https://signpath.org/terms) and
@@ -19,14 +19,15 @@ read on 2026-12-20.
 
 ## Work to finish before the first signing request
 
-1. Embed a version resource. The v3.7.5 `ai-memory.exe` has no resource section,
-   and the terms require product name and product version on every signed binary,
-   enforced through SignPath's metadata restrictions. This needs a Windows-only
-   build step in `ai-memory-cli` that also works in the `windows-cross` job.
-2. Tell the user about the embedding model download during installation.
-   `ai-memory setup` does not mention it. The terms ask for in-install disclosure
-   and an off switch when user data goes to a system the user did not specify.
-   The download sends no user data, but the disclosure removes the question.
+Embed a version resource. The v3.7.5 `ai-memory.exe` has no resource section,
+and the terms require product name and product version on every signed binary,
+enforced through SignPath's metadata restrictions. This needs a Windows-only
+build step in `ai-memory-cli` that also works in the `windows-cross` job.
+
+The terms also ask for in-install disclosure and an off switch when user data goes
+to a system the user did not specify. The embedding model download sends no user
+data, and `ai-memory setup` now names it in the plan with its off switch, so
+nothing is left to do there.
 
 ## Where it goes in `release.yml`
 

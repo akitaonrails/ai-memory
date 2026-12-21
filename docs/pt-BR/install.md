@@ -195,6 +195,13 @@ executa, em ordem, os comandos que uma instalação nativa de outra forma precis
    `config.toml` indicado e execute o setup novamente; atualize também um `server_url` explícito.
    O serviço em segundo plano do OpenCode também tem como padrão a porta 49374 e pode ser movido
    com `opencode service set port <free-port>`.
+   Quando esse servidor for baixar o modelo local de embedding na próxima
+   inicialização, o plano avisa: o modelo, o tamanho aproximado, de onde vem e para
+   onde vai, e que definir `embedding_provider = "none"` desativa o download. A linha
+   não aparece quando os embeddings estão desativados, outro provedor está
+   configurado, os arquivos já existem ou nenhuma inicialização do servidor ocorre em
+   seguida (um já responde, ou está em outra máquina). `ai-memory init` imprime o
+   mesmo aviso quando grava uma nova configuração.
 3. Para cada agente: `install-mcp --apply`, `install-hooks --apply` e
    `install-skills --scope global`. Sem `--agent`, o `setup` configura cada
    harness cujo armazenamento de sessões ou configuração MCP exista sob sua home, usando os

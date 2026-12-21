@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use ai_memory_workstream::{ManagedHarness, OpenCodeDialect, native_store_root};
 use anyhow::{Context as _, Result, bail};
 
+use super::model_download::{self, ModelDownload};
 use super::user_service::{self, CommandRunner, ServiceChange, ServiceManager, ServiceUnit};
 use super::{
     agent_plugins, doctor, init, install_hooks, install_mcp, install_skills, run_autowire,
@@ -82,6 +83,8 @@ struct SetupPlan {
     /// data dir has no database either).
     fresh: bool,
     service: ServicePlan,
+    /// The model the server this plan leads to will download, if any.
+    model_download: Option<ModelDownload>,
     agents: Vec<AgentPlan>,
     /// Agents came from detection, not `--agent`.
     detected: bool,
@@ -270,8 +273,9 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
             .map(|agent| (agent, None))
             .collect()
     };
-    let service = if args.no_service {
-        ServicePlan::Skip("skipped (--no-service)".to_owned())
+    let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
+    let (service, probe) = if args.no_service {
+        (ServicePlan::Skip("skipped (--no-service)".to_owned()), None)
     } else {
         let spec = user_service::ServiceSpec {
             exe,
@@ -280,21 +284,45 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
             home: home.clone(),
             xdg_config_home: env("XDG_CONFIG_HOME").map(PathBuf::from),
         };
-        let probe =
-            probe_setup_server(&ServerEndpoint::from_config_resolving_auth(config).await).await;
-        plan_service(
+        let probe = probe_setup_server(&endpoint).await;
+        let service = plan_service(
             ServiceManager::current(),
             &spec,
             &config.server_url,
             &probe,
             &user_service::SystemRunner,
-        )
+        );
+        (service, Some(probe))
     };
+    let mut model_download = model_download::pending(
+        i18n,
+        &server_config(config, &service, &home),
+        &written_config,
+    );
+    if model_download.is_some() {
+        let probe = match probe {
+            Some(probe) => probe,
+            None if crate::http_client::is_loopback_url(&config.server_url) => {
+                probe_setup_server(&endpoint).await
+            }
+            // Unused: a server elsewhere is never started here.
+            None => SetupProbe::Healthy,
+        };
+        if !server_start_follows(
+            &service,
+            &config.server_url,
+            &probe,
+            &user_service::SystemRunner,
+        ) {
+            model_download = None;
+        }
+    }
     let mut plan = SetupPlan {
         data_dir: config.data_dir.clone(),
         fresh: !written_config.exists(),
         config_path: written_config,
         service,
+        model_download,
         agents: agents
             .into_iter()
             .map(|(agent, found)| AgentPlan::detect(agent, found, &home, &env))
@@ -555,6 +583,50 @@ fn plan_service(
     }
 }
 
+/// The configuration the server `setup` starts will read. A systemd or launchd
+/// user service gets the config file and, on systemd, the user unit's
+/// `EnvironmentFile`; it does not inherit the shell `setup` runs in. Any other
+/// start, including the Windows host `setup` launches itself, inherits it.
+fn server_config(config: &Config, service: &ServicePlan, home: &Path) -> Config {
+    let mut server = config.clone();
+    let ServicePlan::Install(unit) = service else {
+        return server;
+    };
+    let from_unit = |key: &str| match unit.manager {
+        ServiceManager::SystemdUser => user_service::systemd_env_value(home, key),
+        _ => None,
+    };
+    if unit.manager != ServiceManager::WindowsRun {
+        let file = &config.embedding_in_file;
+        server.embedding_provider =
+            from_unit("AI_MEMORY_EMBEDDING_PROVIDER").or_else(|| file.provider.clone());
+        server.embedding_model =
+            from_unit("AI_MEMORY_EMBEDDING_MODEL").or_else(|| file.model.clone());
+    }
+    server
+}
+
+/// Whether a server start on this machine follows this plan: by the service
+/// step, or by hand when that step is skipped. A server that already answers
+/// is left running unless the service step rewrites its unit, and a server
+/// on another machine is not started from here.
+fn server_start_follows(
+    service: &ServicePlan,
+    server_url: &str,
+    probe: &SetupProbe,
+    runner: &dyn CommandRunner,
+) -> bool {
+    match service {
+        ServicePlan::Install(unit) => {
+            !matches!(probe, SetupProbe::Healthy) || !unit.is_installed(runner)
+        }
+        ServicePlan::Skip(_) => {
+            crate::http_client::is_loopback_url(server_url)
+                && matches!(probe, SetupProbe::Unreachable(_))
+        }
+    }
+}
+
 fn print_plan(i18n: &ai_memory_core::i18n::Localizer, plan: &SetupPlan) {
     println!("{}", i18n.diagnostic("ai-memory setup will:"));
     if plan.fresh {
@@ -581,6 +653,9 @@ fn print_plan(i18n: &ai_memory_core::i18n::Localizer, plan: &SetupPlan) {
                 ""
             }).to_string())])),
         ServicePlan::Skip(reason) => println!("{}", crate::localization::format(i18n, "cli-setup-service-reason-2", &[("value0", reason.to_string())])),
+    }
+    if let Some(download) = &plan.model_download {
+        println!("  - {}", download.notice);
     }
     if plan.agents.is_empty() {
         println!(
@@ -730,6 +805,8 @@ struct PlanDocument {
     config_path: PathBuf,
     fresh: bool,
     service: ServiceDocument,
+    /// `null` when the server will not download a model.
+    model_download: Option<ModelDownload>,
     agents: Vec<AgentDocument>,
     /// `--agent` names accepted but not in the plan.
     other_agents: Vec<String>,
@@ -772,6 +849,7 @@ fn plan_document(plan: &SetupPlan) -> PlanDocument {
                 reason: reason.clone(),
             },
         },
+        model_download: plan.model_download.clone(),
         agents: plan
             .agents
             .iter()
@@ -1670,6 +1748,7 @@ mod tests {
             config_path: PathBuf::from("/data/config.toml"),
             fresh: true,
             service: ServicePlan::Skip("skipped (--no-service)".to_owned()),
+            model_download: None,
             agents,
             detected: true,
         }
@@ -1735,6 +1814,7 @@ mod tests {
         let json = serde_json::to_value(plan_document(&plan)).unwrap();
         assert_eq!(json["format"], PLAN_FORMAT);
         assert_eq!(json["service"]["action"], "skip");
+        assert!(json["model_download"].is_null(), "{json}");
         assert_eq!(json["agents"][0]["agent"], "claude-code");
         assert_eq!(json["agents"][0]["found"]["kind"], "session_store");
         assert_eq!(
@@ -2006,6 +2086,97 @@ mod tests {
             ),
             ServicePlan::Install(_)
         ));
+    }
+
+    /// The model download is announced for a server that is about to start on
+    /// this machine, and for no other.
+    #[test]
+    fn a_start_follows_only_where_no_server_is_left_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = &user_service::SystemRunner;
+        let url = "http://127.0.0.1:49374";
+        let down = SetupProbe::Unreachable(String::new());
+        let foreign = SetupProbe::Unexpected("html".to_owned());
+        let unit = user_service::render(ServiceManager::SystemdUser, &spec(tmp.path())).unwrap();
+        let path = unit.path.clone();
+        let contents = unit.contents.clone();
+        let install = ServicePlan::Install(unit);
+        let skip = ServicePlan::Skip("skipped (--no-service)".to_owned());
+
+        assert!(server_start_follows(&install, url, &down, runner));
+        assert!(server_start_follows(&skip, url, &down, runner));
+        for probe in [&SetupProbe::Healthy, &foreign] {
+            assert!(!server_start_follows(&skip, url, probe, runner));
+        }
+        assert!(!server_start_follows(
+            &skip,
+            "https://memory.example.com",
+            &down,
+            runner
+        ));
+
+        // Our unit is current and its server answers: nothing restarts. An
+        // older unit is rewritten and its server restarted.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &contents).unwrap();
+        assert!(!server_start_follows(
+            &install,
+            url,
+            &SetupProbe::Healthy,
+            runner
+        ));
+        std::fs::write(&path, "[Service]\n").unwrap();
+        assert!(server_start_follows(
+            &install,
+            url,
+            &SetupProbe::Healthy,
+            runner
+        ));
+    }
+
+    /// A systemd or launchd service does not inherit the shell's environment,
+    /// so the shell's `none` neither stops its download nor hides the notice;
+    /// the config file and, on systemd, the unit's environment file do.
+    #[test]
+    fn the_service_configuration_is_read_from_the_file_and_the_units_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut config = Config {
+            embedding_provider: Some("none".to_owned()),
+            ..Config::default()
+        };
+        let install =
+            |manager| ServicePlan::Install(user_service::render(manager, &spec(home)).unwrap());
+        let provider = |config: &Config, plan: &ServicePlan| {
+            server_config(config, plan, home).embedding_provider
+        };
+        let systemd = install(ServiceManager::SystemdUser);
+        let launchd = install(ServiceManager::Launchd);
+        let windows = install(ServiceManager::WindowsRun);
+        let skip = ServicePlan::Skip(String::new());
+
+        for inherits in [&windows, &skip] {
+            assert_eq!(provider(&config, inherits).as_deref(), Some("none"));
+        }
+        for own in [&systemd, &launchd] {
+            assert_eq!(provider(&config, own), None);
+        }
+        config.embedding_in_file.provider = Some("voyage".to_owned());
+        for own in [&systemd, &launchd] {
+            assert_eq!(provider(&config, own).as_deref(), Some("voyage"));
+        }
+
+        let env_dir = home.join(".config/ai-memory");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::write(
+            env_dir.join("env"),
+            "# AI_MEMORY_EMBEDDING_PROVIDER=openai\n\
+             AI_MEMORY_EMBEDDING_PROVIDER=google\n\
+             AI_MEMORY_EMBEDDING_PROVIDER=\"off\"\n",
+        )
+        .unwrap();
+        assert_eq!(provider(&config, &systemd).as_deref(), Some("off"));
+        assert_eq!(provider(&config, &launchd).as_deref(), Some("voyage"));
     }
 
     #[test]
