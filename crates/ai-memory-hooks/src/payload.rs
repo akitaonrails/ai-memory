@@ -128,6 +128,10 @@ pub struct HookQuery {
     /// Invocation-scoped `ai-memory run` lease. Absent for every direct
     /// harness launch, preserving legacy capture and handoff behavior.
     pub managed_run: Option<String>,
+    /// Symlink-free spelling of the event's cwd, sent with `managed_run` only
+    /// when it differs from the reported one. Compared with the run's recorded
+    /// directory; scope resolution and capture policy keep the reported cwd.
+    pub managed_cwd: Option<String>,
     /// How a launcher started this session, forwarded from
     /// `AI_MEMORY_SESSION_ORIGIN` (#2180). Only a recognised token
     /// (`automation`) is honored; anything else is ignored. Absent for an
@@ -241,6 +245,8 @@ pub struct HookEnvelope {
     pub all_owners_requested: bool,
     /// Invocation-scoped managed-run id forwarded by the host hook.
     pub managed_run: Option<String>,
+    /// Symlink-free spelling of `cwd`, for the managed-run boundary only.
+    pub managed_cwd: Option<String>,
     /// Hook-driven managed-workstream attach request (#2113), present only when
     /// the project opted in via `[workstream] attach_direct_launches` and no
     /// wrapper `managed_run` id is present. `None` for every legacy session.
@@ -319,6 +325,7 @@ impl std::fmt::Debug for HookEnvelope {
                 &self.recall_default_global_requested,
             )
             .field("managed_run", &self.managed_run)
+            .field("managed_cwd", &self.managed_cwd)
             .field("attach", &self.attach)
             .field("session_origin", &self.session_origin)
             .field("auto_handoff_off", &self.auto_handoff_off)
@@ -1089,6 +1096,7 @@ impl HookEnvelope {
             recall_default_global_requested,
             all_owners_requested,
             managed_run,
+            managed_cwd: query.managed_cwd,
             attach,
             session_origin,
             auto_handoff_off,
