@@ -9504,6 +9504,15 @@ async fn handle_merge_workspace(
             })),
         );
     }
+    if req.from.trim() == DEFAULT_WORKSPACE_NAME {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "the default workspace cannot be merged away: hook capture, \
+                          global preferences and profiles find it by that name"
+            })),
+        );
+    }
 
     // Resolve the SOURCE without auto-creating — 404 on a typo, so a mistyped
     // source can't create then immediately delete a phantom workspace.
@@ -17239,6 +17248,125 @@ mod tests {
                     "nothing may move before the refusal"
                 );
             }
+        }
+    }
+
+    /// `merge-workspace` refuses `from=default` (even before `default` exists
+    /// or when it holds no pinned project) while still allowing `to=default`
+    /// (#3074).
+    #[tokio::test]
+    async fn merge_workspace_refuses_default_source_and_allows_default_target() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let state = admin_state_for_store(&tmp, &store, wiki);
+        let router = admin_router(state);
+
+        // Before `default` exists, and again once it holds an ordinary project
+        // with no `_global` or private profile.
+        for exists in [false, true] {
+            if exists {
+                post_write_page(&router, "default", "alpha", "notes/a.md", "alpha body").await;
+            }
+            for from in ["default", " default "] {
+                let resp = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/admin/merge-workspace")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "from": from,
+                                    "to": "team",
+                                    "confirm": true,
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{from}");
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let error = json["error"].as_str().unwrap_or_default();
+                assert!(
+                    error.contains("default workspace cannot be merged away"),
+                    "{error}"
+                );
+            }
+            assert_eq!(
+                store
+                    .reader
+                    .find_workspace("default".to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                exists
+            );
+            assert!(
+                store
+                    .reader
+                    .find_workspace("team".to_string())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Control: merging another workspace into `default` remains allowed.
+        post_write_page(&router, "src", "beta", "notes/b.md", "beta body").await;
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/merge-workspace")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "from": "src",
+                            "to": "default",
+                            "confirm": true,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["source_workspace_deleted"], true);
+        assert!(
+            store
+                .reader
+                .find_workspace("src".to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let default_ws = store
+            .reader
+            .find_workspace("default".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        for project in ["alpha", "beta"] {
+            assert!(
+                store
+                    .reader
+                    .find_project(default_ws, project.to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "default/{project} must exist after merging src into default"
+            );
         }
     }
 

@@ -657,8 +657,9 @@ cannot be moved across workspaces: `POST /admin/move-project` refuses both
 `ai_memory_store::ops::move_project_workspace` refuses both with
 `StoreError::InvalidProjectName`. `POST /admin/merge-workspace` checks every
 source project first and refuses with `422` before moving anything when the
-source workspace holds either. A workspace `_profile` remains movable with its
-workspace.
+source workspace holds either; it also refuses `from` when it is `default`
+(#3074), while merging another workspace into `default` remains allowed. A
+workspace `_profile` remains movable with its workspace.
 
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:

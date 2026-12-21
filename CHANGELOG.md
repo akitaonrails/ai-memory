@@ -457,6 +457,21 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Redacted single-quoted secrets whole. `DB_PASSWORD='two words'` lost only its
+  first word and stored the rest, and a compact Python or Node dict lost every
+  field after the secret. A value now ends at its closing quote, `\'`, `'\''`
+  and text glued to the quote included, also when the command is stored inside
+  JSON. (#3071)
+- Refused `from: "default"` in `POST /admin/merge-workspace` with `422`, as
+  `/admin/rename-workspace` already did. When `default` held no `_global` or
+  private profile yet, the merge moved its projects out and deleted and
+  tombstoned it, although hook capture and profiles find it by that name.
+  Merging another workspace into `default` still works. (#3074)
+- Read page titles from every CommonMark `#` heading: with 1-3 leading spaces,
+  a tab after the `#`, or closing `#`s (`# Title ###`), which used to end up in
+  the title. An empty heading such as `# ###` is skipped. `/web`, the duplicate
+  page check and the importer read titles the same way, and a page indexed
+  under the older title still shows its heading once. (#3073)
 - Named the local embedding model download before it happens. `ai-memory setup`
   (terminal, `--plan --json` and `--web`), `ai-memory init` and the macOS menu
   bar app now say which model the next server start downloads, its approximate

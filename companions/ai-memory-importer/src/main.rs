@@ -1650,13 +1650,10 @@ fn yaml_tags(map: &YamlMap) -> Vec<String> {
     }
 }
 fn first_h1(body: &str) -> Option<String> {
-    first_h1_line(body)
-        .map(str::trim)
-        .map(str::to_owned)
-        .filter(|s| !s.is_empty())
+    first_h1_line(body).map(str::to_owned)
 }
 
-/// The text after `# ` on the first H1 line outside fenced code. Inside a
+/// The text of the first H1 line outside fenced code. Inside a
 /// fence a `# ` line is a shell or Python comment; fences follow CommonMark
 /// as the server's `derive_title` reads them (a run of 3+ backticks or
 /// tildes indented at most 3 spaces, closed by a bare run of the same glyph
@@ -1689,12 +1686,41 @@ fn first_h1_line(body: &str) -> Option<&str> {
             }
         }
         if fence.is_none()
-            && let Some(rest) = line.strip_prefix("# ")
+            && let Some(title) = atx_h1_title(line)
         {
-            return Some(rest);
+            return Some(title);
         }
     }
     None
+}
+
+/// Extract the text of a CommonMark §4.2 ATX H1 heading line.
+///
+/// Accepts 0–3 leading ASCII spaces, a single `#` followed by a space or tab,
+/// and strips an optional closing `#` sequence preceded by a space or tab.
+/// Mirrors the server's `ai_memory_wiki::atx_h1_title`, so an imported page
+/// gets the title the server would derive.
+fn atx_h1_title(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let after_hash = line[leading_spaces..].strip_prefix('#')?;
+    let after_delim = after_hash
+        .strip_prefix(' ')
+        .or_else(|| after_hash.strip_prefix('\t'))?;
+    let content = after_delim.trim();
+    let without_closing = content.trim_end_matches('#');
+    let title = if without_closing.len() == content.len() {
+        content
+    } else if without_closing.is_empty() {
+        return None;
+    } else if without_closing.ends_with([' ', '\t']) {
+        without_closing.trim_end()
+    } else {
+        content
+    };
+    (!title.is_empty()).then_some(title)
 }
 
 fn validate_source_rel(rel: &str) -> Result<()> {
@@ -2288,6 +2314,26 @@ mod tests {
         assert_eq!(none.title, None);
         let inline = parse_markdown("```code``` text\n# After\n").unwrap();
         assert_eq!(inline.title.as_deref(), Some("After"));
+    }
+
+    /// The same H1 forms the server's `derive_title` accepts (#3073).
+    #[test]
+    fn title_follows_commonmark_atx_h1_rules() {
+        for (body, expected) in [
+            ("   # Indented H1\n", Some("Indented H1")),
+            ("#\tTab After Hash\n", Some("Tab After Hash")),
+            ("# Title with Closing ###   \n", Some("Title with Closing")),
+            ("# C#\n", Some("C#")),
+            ("# ###\n# Real Title\n", Some("Real Title")),
+            ("    # Indented code\n", None),
+            ("#hashtag\n", None),
+        ] {
+            assert_eq!(
+                parse_markdown(body).unwrap().title.as_deref(),
+                expected,
+                "{body:?}"
+            );
+        }
     }
 
     /// A frontmatter-only page whose closing fence ends the file with no

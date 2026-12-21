@@ -659,7 +659,9 @@ recusa ambos (por nome ou `project_id`) com `422`, e
 `ai_memory_store::ops::move_project_workspace` recusa ambos com
 `StoreError::InvalidProjectName`. `POST /admin/merge-workspace` verifica todos
 os projetos de origem antes e recusa com `422`, sem mover nada, quando o espaço
-de trabalho de origem contém algum deles. Um `_profile` de espaço de trabalho
+de trabalho de origem contém algum deles; também recusa `from` quando é
+`default` (#3074), enquanto mesclar outro espaço de trabalho em `default`
+continua permitido. Um `_profile` de espaço de trabalho
 continua podendo ser movido com seu espaço de trabalho.
 
 O destino decide qual das duas estratégias é executada, relatada como

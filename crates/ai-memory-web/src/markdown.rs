@@ -814,11 +814,14 @@ pub fn strip_leading_h1<'a>(body: &'a str, title: &str) -> &'a str {
     let title = title.trim();
     // Skip any leading blank lines.
     let trimmed = body.trim_start_matches(['\n', '\r']);
-    // ATX form: `# Title` (one `#`, NOT `## …`).
-    if let Some(rest) = trimmed.strip_prefix("# ") {
-        let (heading, after_line) = rest.split_once('\n').unwrap_or((rest, ""));
-        if heading.trim() == title {
-            return after_line.trim_start_matches(['\n', '\r']);
+    // ATX form: `# Title` (one `#`, NOT `## …`), matching `derive_title`.
+    let (first_line, after_first) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    if let Some(heading) = ai_memory_wiki::atx_h1_title(first_line.trim_end_matches('\r')) {
+        // A page indexed before closing `#`s were dropped from titles still
+        // carries them (`Title ###`) until it is next written or reindexed.
+        let as_written = first_line.trim_start().trim_start_matches('#').trim();
+        if heading == title || as_written == title {
+            return after_first.trim_start_matches(['\n', '\r']);
         }
         return body;
     }
@@ -1078,6 +1081,13 @@ mod tests {
         // A heading-only body that repeats the title leaves nothing.
         assert_eq!(strip_leading_h1("# Title", "Title"), "");
         assert_eq!(strip_leading_h1("# Title\r\n\r\nbody", "Title"), "body");
+        assert_eq!(strip_leading_h1("# Title ###\n\nbody", "Title"), "body");
+        assert_eq!(strip_leading_h1("   # Title\n\nbody", "Title"), "body");
+        assert_eq!(strip_leading_h1("#\tTitle\n\nbody", "Title"), "body");
+        // Indexed under the older rule, which kept the closing `#`s.
+        assert_eq!(strip_leading_h1("# Title ###\n\nbody", "Title ###"), "body");
+        let different = "# Different ###\n\nbody";
+        assert_eq!(strip_leading_h1(different, "Frontmatter"), different);
     }
 
     #[test]
