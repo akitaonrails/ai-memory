@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use ai_memory_core::{ActorContext, AuthLevel, IdentityKey, OAUTH_ACCESS_TOKEN_PREFIX};
+use ai_memory_core::{ActorContext, AuthLevel, IdentityKey, OAUTH_ACCESS_TOKEN_PREFIX, User};
 use ai_memory_store::{ReaderPool, TokenPepper, WriterHandle, hash_session_secret, hash_token};
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode, header};
@@ -326,8 +326,8 @@ pub async fn authenticate_bearer(
     let Some(provided) = extract_bearer_from_headers(req.headers()) else {
         return Ok(BearerAuth::Absent);
     };
-    // Never OAuth here: this serves `require_bearer` and `require_dual_auth`,
-    // and an access token is only valid for `/mcp`.
+    // Never OAuth here: this serves `require_dual_auth`, and an access token
+    // is only valid for `/mcp`.
     authenticate_token(state, req, &provided, true, false).await
 }
 
@@ -400,23 +400,14 @@ pub(crate) async fn authenticate_token(
         {
             Ok(Some(hit)) => {
                 debug!(actor.user = %hit.user.username, "authenticated by OAuth access token");
-                req.extensions_mut().insert(ActorContext {
-                    user: Some(hit.user.username.clone()),
-                    name: hit.user.name.clone(),
-                    email: hit.user.email.clone(),
-                    ..ActorContext::default()
-                });
-                req.extensions_mut().insert(hit.user.id);
-                req.extensions_mut()
-                    .insert(ai_memory_core::AuthorizedViewer(hit.user.id));
                 // A console operator who signed in by password still gets
                 // User here: the token carries the user's per-project access,
                 // never root capability.
-                req.extensions_mut().insert(AuthLevel::User);
+                insert_db_user_identity(req, &hit.user);
                 let writer = oauth.writer.clone();
                 let user_id = hit.user.id;
                 let grant_id = hit.grant_id;
-                // Same fire-and-forget shape as the `aim_` rung above.
+                // Same fire-and-forget shape as the `aim_` rung below.
                 tokio::spawn(async move {
                     if let Err(e) = writer.touch_oauth_grant(grant_id).await {
                         tracing::warn!(error = %e, grant_id = %grant_id, "touch_oauth_grant failed");
@@ -440,19 +431,7 @@ pub(crate) async fn authenticate_token(
         match mu.reader.find_active_user_by_token_hash(hash).await {
             Ok(Some(hit)) => {
                 debug!(actor.user = %hit.user.username, "authenticated as DB user");
-                let actor = ActorContext {
-                    user: Some(hit.user.username.clone()),
-                    name: hit.user.name.clone(),
-                    email: hit.user.email.clone(),
-                    ..ActorContext::default()
-                };
-                req.extensions_mut().insert(actor);
-                req.extensions_mut().insert(hit.user.id);
-                // Every database user is subject to per-project access; an
-                // open project admits them, a restricted one asks for a grant.
-                req.extensions_mut()
-                    .insert(ai_memory_core::AuthorizedViewer(hit.user.id));
-                req.extensions_mut().insert(AuthLevel::User);
+                insert_db_user_identity(req, &hit.user);
                 let writer = mu.writer.clone();
                 let user_id = hit.user.id;
                 let credential_id = hit.credential_id;
@@ -479,6 +458,29 @@ pub(crate) async fn authenticate_token(
     }
 
     Ok(BearerAuth::Rejected)
+}
+
+/// Put a database user's identity on the request, exactly as every rung that
+/// resolves one must: the actor from the user row, `UserId`, the per-project
+/// `AuthorizedViewer` and `AuthLevel::User`.
+///
+/// The `aim_` key rung and the OAuth rung both call this, so code past
+/// authentication (project access, owner filters, the per-actor active-project
+/// pointer, the audit trail) sees the same identity whichever credential the
+/// user presented, and the two can never drift apart (invariant #16).
+fn insert_db_user_identity(req: &mut Request<axum::body::Body>, user: &User) {
+    let extensions = req.extensions_mut();
+    extensions.insert(ActorContext {
+        user: Some(user.username.clone()),
+        name: user.name.clone(),
+        email: user.email.clone(),
+        ..ActorContext::default()
+    });
+    extensions.insert(user.id);
+    // Every database user is subject to per-project access; an open project
+    // admits them, a restricted one asks for a grant.
+    extensions.insert(ai_memory_core::AuthorizedViewer(user.id));
+    extensions.insert(AuthLevel::User);
 }
 
 /// Machine-only middleware. Wire with

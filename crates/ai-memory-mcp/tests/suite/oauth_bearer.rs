@@ -524,3 +524,227 @@ async fn project_access_follows_the_users_grants_through_an_access_token() {
         "a granted user was refused: {admitted}"
     );
 }
+
+/// Every extension a database-user rung puts on the request, as one string.
+async fn identity(
+    Extension(level): Extension<AuthLevel>,
+    Extension(actor): Extension<ActorContext>,
+    Extension(user_id): Extension<ai_memory_core::UserId>,
+    Extension(viewer): Extension<ai_memory_core::AuthorizedViewer>,
+) -> String {
+    format!("{level:?}|{actor:?}|{user_id}|{viewer:?}")
+}
+
+/// Invariant #16 contract: an access token and an `aim_` key of the same user
+/// put exactly the same identity on the request, so nothing past the auth
+/// layer can treat the two doors differently.
+#[tokio::test]
+async fn an_access_token_and_a_key_of_one_user_carry_the_same_identity() {
+    let f = fixture().await;
+    let auth = Arc::new(with_oauth(&f, base_auth(&f), RESOURCE));
+    let app = Router::new()
+        .nest_service("/mcp", get(identity))
+        .layer(from_fn_with_state(auth, require_mcp_bearer));
+    let by_token = call(&app, false, "/mcp", Some(&f.alice_token)).await;
+    assert_eq!(by_token.status(), StatusCode::OK);
+    let by_key = call(&app, false, "/mcp", Some(&f.alice_key)).await;
+    assert_eq!(by_key.status(), StatusCode::OK);
+    let (by_token, by_key) = (body(by_token).await, body(by_key).await);
+    assert!(by_token.starts_with("User|"), "{by_token}");
+    assert!(by_token.contains("\"alice\""), "{by_token}");
+    assert_eq!(by_token, by_key);
+}
+
+/// Two users, each connected through OAuth, in front of the real MCP service
+/// with a per-actor active-project pointer.
+struct TwoUsers {
+    f: Fixture,
+    router: Router,
+    active: ai_memory_core::ActiveProject,
+    ws: ai_memory_core::WorkspaceId,
+    bob_token: String,
+}
+
+async fn two_users() -> TwoUsers {
+    use ai_memory_core::{ActiveProject, ActiveProjectMode};
+    use ai_memory_mcp::AiMemoryServer;
+    use ai_memory_wiki::Wiki;
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    let f = fixture().await;
+    create_user(&f.store, "bob", UserRole::User).await;
+    let bob_token = issue_token(&f.store, "bob", RESOURCE).await;
+    let ws = f
+        .store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let baked = f
+        .store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let wiki = Wiki::new(f._tmp.path(), f.store.writer.clone()).unwrap();
+    let active = ActiveProject::with_config(
+        ActiveProjectMode::PerActor,
+        std::time::Duration::from_secs(60),
+        ai_memory_core::DEFAULT_MAX_ENTRIES,
+    );
+    let server = AiMemoryServer::new(f.store.reader.clone(), f.store.writer.clone(), ws, baked)
+        .with_wiki(wiki)
+        .with_active_project(active.clone());
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+    let auth = Arc::new(with_oauth(&f, base_auth(&f), RESOURCE));
+    let router = Router::new()
+        .nest_service("/mcp", service)
+        .layer(from_fn_with_state(auth, require_mcp_bearer));
+    TwoUsers {
+        f,
+        router,
+        active,
+        ws,
+        bob_token,
+    }
+}
+
+/// One MCP tool call with `bearer`; the tool's text output.
+async fn tool(router: &Router, bearer: &str, name: &str, arguments: serde_json::Value) -> String {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
+    assert!(value.get("error").is_none(), "{value}");
+    value
+        .pointer("/result/content")
+        .and_then(|c| c.as_array())
+        .unwrap_or_else(|| panic!("no result.content: {value}"))
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Invariant #16 through the OAuth door: a handoff one member begins with an
+/// access token is theirs. Another member's token cannot claim it; the
+/// owner's can.
+#[tokio::test]
+async fn a_handoff_begun_with_an_access_token_is_claimed_only_by_its_owner() {
+    let h = two_users().await;
+    let scope = serde_json::json!({"workspace": "default", "project": "scratch"});
+    let mut begin = scope.clone();
+    begin["summary"] = "alices-baton".into();
+    let begun = tool(&h.router, &h.f.alice_token, "memory_handoff_begin", begin).await;
+    assert!(begun.contains("handoff_id"), "{begun}");
+
+    let stolen = tool(
+        &h.router,
+        &h.bob_token,
+        "memory_handoff_accept",
+        scope.clone(),
+    )
+    .await;
+    assert!(
+        !stolen.contains("alices-baton"),
+        "bob's token claimed alice's baton: {stolen}"
+    );
+    let claimed = tool(&h.router, &h.f.alice_token, "memory_handoff_accept", scope).await;
+    assert!(
+        claimed.contains("alices-baton"),
+        "the owner's token could not claim the baton: {claimed}"
+    );
+}
+
+/// Invariant #16 through the OAuth door: the active-project pointer is keyed
+/// by the caller, so two members' tokens each resolve their own current
+/// project and never the one the other published last.
+#[tokio::test]
+async fn two_access_tokens_keep_their_own_active_project() {
+    use ai_memory_core::{ActorKey, NewPage, PagePath, Tier};
+
+    let h = two_users().await;
+    for (username, project, marker) in [
+        ("alice", "alice-proj", "alicemarker"),
+        ("bob", "bob-proj", "bobmarker"),
+    ] {
+        let proj =
+            h.f.store
+                .writer
+                .get_or_create_project(h.ws, project, None)
+                .await
+                .unwrap();
+        h.f.store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: h.ws,
+                project_id: proj,
+                path: PagePath::new("notes/pointer.md").unwrap(),
+                title: format!("Pointer probe for {username}"),
+                body: format!("pointerprobe {marker}"),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: vec![],
+                author_id: None,
+                expires_at: None,
+                entities: vec![],
+                evidence: vec![],
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        // What the hook router publishes when this member's harness starts a
+        // session in the project (its `aim_` key names the same user).
+        let key = ActorContext {
+            user: Some(username.into()),
+            ..ActorContext::default()
+        }
+        .identity_key()
+        .map(|key| key.storage_key());
+        h.active.set_for(
+            &ActorKey {
+                user: key,
+                session_id: None,
+            },
+            h.ws,
+            proj,
+            false,
+        );
+    }
+
+    let query = serde_json::json!({"query": "pointerprobe", "limit": 10});
+    for (token, own, other) in [
+        (&h.f.alice_token, "alicemarker", "bobmarker"),
+        (&h.bob_token, "bobmarker", "alicemarker"),
+    ] {
+        let text = tool(&h.router, token, "memory_query", query.clone()).await;
+        assert!(text.contains(own), "missing {own}: {text}");
+        assert!(!text.contains(other), "leaked {other}: {text}");
+    }
+}
