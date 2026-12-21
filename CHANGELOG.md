@@ -18,6 +18,9 @@ version in [`docs/changelog/`](docs/changelog/):
   field after the secret. A value now ends at its closing quote, `\'`, `'\''`
   and text glued to the quote included, also when the command is stored inside
   JSON. (#3071)
+- Fixed the opt-in file index recording the wrong file for Pi reads such as
+  `@src/report.txt` when both `src/report.txt` and `@src/report.txt` exist.
+  Pi opens `src/report.txt` in that case. OMP still prefers the literal path.
 - Refused `from: "default"` in `POST /admin/merge-workspace` with `422`, as
   `/admin/rename-workspace` already did. When `default` held no `_global` or
   private profile yet, the merge moved its projects out and deleted and
