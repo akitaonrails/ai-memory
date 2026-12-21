@@ -110,3 +110,17 @@ def test_capture_posts_event_and_scope():
 def test_capture_rejection_is_dropped_not_raised(status):
     client = make_client(lambda request: httpx.Response(status))
     assert client.capture("session-start", session_id="s") is False
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_redirect_does_not_count_as_an_accepted_capture(status, caplog):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        return httpx.Response(status, headers={"Location": "/other"})
+
+    client = make_client(handler)
+    assert client.capture("session-start", session_id="s") is False
+    assert calls == [("POST", "/hook")]
+    assert str(status) in caplog.text

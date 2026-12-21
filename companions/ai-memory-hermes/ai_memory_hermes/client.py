@@ -205,7 +205,7 @@ class AiMemoryClient:
         except httpx.HTTPError as exc:
             log.warning("ai-memory capture %s failed: %s", event, exc)
             return False
-        if resp.status_code >= 400:
+        if not resp.is_success:
             log.warning("ai-memory capture %s rejected: %s", event, resp.status_code)
             return False
         return True

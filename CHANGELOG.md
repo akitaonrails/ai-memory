@@ -492,6 +492,9 @@ version in [`docs/changelog/`](docs/changelog/):
   whitespace-only `to_environment` and queuing the message as shared mail
   any client could claim. An explicit blank label is now refused and nothing
   is queued; an omitted or `null` field still sends shared mail. (#3045)
+- Fixed the Hermes provider silently treating a redirect from `/hook` as a
+  successful capture. The client now requires a 2xx response and logs the
+  redirect without replaying the event.
 - Fixed registration of the Hermes memory provider and restored prompt
   capture and prefetch on the Hermes worker. Queued prompts keep their
   original session ID when Hermes switches sessions. (#2183, #3027)
