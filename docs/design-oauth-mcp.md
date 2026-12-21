@@ -613,15 +613,14 @@ output is then redacted before storage like the other ai-memory keys.
 Adversarial, each with a legitimate control. They fail when their guard is
 removed, and they are recorded in a new `docs/security-boundaries.md` row.
 
-- Client trust: a `client_id` outside `oauth.client_origins` is refused with no
-  outbound request (the test server counts hits); a document whose `client_id`
-  differs from its URL is refused; a document listing an `https` redirect off
-  its own origin is refused (controls: the Claude Code shape through a fetch; the `https` same-origin
-  shape of claude.ai is proven by the unit test of the rule, since the test
-  server has no TLS); a
-  redirect URI not in the document is refused without redirecting; a loopback
-  URI with another port is accepted only when the document lists that loopback
-  host and path.
+- Client trust: a `client_id` outside `oauth.client_origins` is refused with
+  no outbound request (the test server counts hits); a document whose
+  `client_id` differs from its URL is refused; a document listing an `https`
+  redirect off its own origin is refused (controls: the Claude Code shape
+  through a fetch; the `https` same-origin shape of claude.ai is proven by the
+  unit test of the rule, since the test server has no TLS); a redirect URI not
+  in the document is refused without redirecting; a loopback URI with another
+  port is accepted only when the document lists that loopback host and path.
 - Fetch volume: many concurrent resolutions of distinct ids never hold more
   than 4 fetches open; a failing id is not fetched again within 60 seconds
   (control: it is after); a request that never gets a fetch slot fails without
