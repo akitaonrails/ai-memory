@@ -14688,6 +14688,13 @@ mod tests {
         );
 
         // Expire the desktop run and prepare a Codex run on the same workstream.
+        // On Unix the launcher records the physical checkout. The hook can
+        // report a symlinked path, as it does under /var on macOS.
+        let launch_cwd = if cfg!(unix) {
+            repo.canonicalize().unwrap()
+        } else {
+            repo.clone()
+        };
         let codex_prep = store
             .writer
             .prepare_workstream_run_owned_with_unlock(
@@ -14697,7 +14704,7 @@ mod tests {
                     project_id: proj,
                     repo_fingerprint: fps.repo_fingerprint.clone(),
                     worktree_fingerprint: fps.worktree_fingerprint.clone(),
-                    cwd: repo.to_string_lossy().into_owned(),
+                    cwd: launch_cwd.to_string_lossy().into_owned(),
                     agent: AgentKind::Codex,
                     automatic_harness: false,
                     available_agents: Vec::new(),
