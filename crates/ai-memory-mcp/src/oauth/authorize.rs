@@ -22,13 +22,14 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ClientMetadata, OAuthState, host_of, is_loopback_host, redirect_uri_matches};
+use super::{
+    ClientMetadata, OAuthState, SCOPE, host_of, is_loopback_host, redirect_uri_matches,
+    resource_is_ours, scope_is_supported,
+};
 use crate::human_auth::{declares_json_body, dummy_login_failure, peer_ip};
 
 /// Same cap as `/auth/login`: a request is a few short fields.
 const MAX_BODY_BYTES: usize = 64 * 1024;
-/// The only scope this server grants.
-const SCOPE: &str = "mcp";
 /// A PKCE S256 challenge is the unpadded base64url of a SHA-256 digest.
 const CHALLENGE_LEN: usize = 43;
 
@@ -170,19 +171,10 @@ async fn validate(
     if params.code_challenge_method != "S256" || !challenge_ok {
         return Err(protocol_error(state, params, "invalid_request"));
     }
-    // Absent or empty scope means the one scope there is.
-    let scope_ok = params
-        .scope
-        .as_deref()
-        .is_none_or(|s| s.split_whitespace().all(|part| part == SCOPE));
-    if !scope_ok {
+    if !scope_is_supported(params.scope.as_deref()) {
         return Err(protocol_error(state, params, "invalid_scope"));
     }
-    let resource_ok = params
-        .resource
-        .as_deref()
-        .is_none_or(|r| r.is_empty() || r == state.issuer().resource());
-    if !resource_ok {
+    if !resource_is_ours(state.issuer(), params.resource.as_deref()) {
         return Err(protocol_error(state, params, "invalid_target"));
     }
     Ok(client)

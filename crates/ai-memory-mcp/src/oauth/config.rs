@@ -277,6 +277,32 @@ impl ClientOrigin {
     }
 }
 
+/// The only scope this server grants.
+pub(crate) const SCOPE: &str = "mcp";
+
+/// Whether a requested `scope` is one this server grants: absent, empty, or
+/// only `mcp` (RFC 6749 section 3.3, a space-separated list).
+#[must_use]
+pub(crate) fn scope_is_supported(scope: Option<&str>) -> bool {
+    scope.is_none_or(|s| s.split_whitespace().all(|part| part == SCOPE))
+}
+
+/// Whether a requested `resource` (RFC 8707) names this server's protected
+/// resource. Absent or empty means the configured one (RFC 6749 section 3.1:
+/// an empty parameter is an omitted one). Otherwise scheme and host compare
+/// case-insensitively and a default port is ignored, as MCP 2026-07-28 asks
+/// ("servers SHOULD accept uppercase scheme and host components"); the path
+/// still compares exactly.
+#[must_use]
+pub(crate) fn resource_is_ours(issuer: &Issuer, resource: Option<&str>) -> bool {
+    match resource.filter(|r| !r.is_empty()) {
+        None => true,
+        Some(raw) => split(raw).is_ok_and(|parts| {
+            format!("{}{}", parts.origin(), parts.path_and_query) == issuer.resource()
+        }),
+    }
+}
+
 /// Validated OAuth settings handed to the engine.
 #[derive(Debug, Clone)]
 pub struct OAuthSettings {
@@ -559,6 +585,43 @@ mod tests {
             "not a url",
         ] {
             assert!(!redirect_uri_belongs_to(claude, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_resource_compares_scheme_and_host_case_insensitively() {
+        let issuer = Issuer::parse("https://m.example/memory").unwrap();
+        for ours in [
+            None,
+            Some(""),
+            Some("https://m.example/memory/mcp"),
+            Some("HTTPS://M.EXAMPLE/memory/mcp"),
+            Some("https://M.Example:443/memory/mcp"),
+        ] {
+            assert!(resource_is_ours(&issuer, ours), "{ours:?}");
+        }
+        for other in [
+            "https://other.example/memory/mcp",
+            "https://m.example:8443/memory/mcp",
+            "http://m.example/memory/mcp",
+            "https://m.example/MEMORY/mcp",
+            "https://m.example/memory/mcp/",
+            "https://m.example/memory/mcp?x=1",
+            "https://m.example/memory/mcp#x",
+            "https://u@m.example/memory/mcp",
+            "/memory/mcp",
+        ] {
+            assert!(!resource_is_ours(&issuer, Some(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn only_the_mcp_scope_is_supported() {
+        for ok in [None, Some(""), Some("mcp"), Some("mcp mcp"), Some(" mcp ")] {
+            assert!(scope_is_supported(ok), "{ok:?}");
+        }
+        for bad in ["admin", "mcp admin", "MCP", "offline_access"] {
+            assert!(!scope_is_supported(Some(bad)), "{bad}");
         }
     }
 

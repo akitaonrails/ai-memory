@@ -20,12 +20,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::OAuthState;
+use super::{OAuthState, resource_is_ours, scope_is_supported};
 
 /// A token request is a handful of short fields; anything larger is abuse.
 const MAX_BODY_BYTES: usize = 16 * 1024;
-/// The only scope this server grants.
-const SCOPE: &str = "mcp";
 
 /// `POST /oauth/token`, at an absolute path (the caller nests it).
 pub fn token_router(state: OAuthState) -> Router {
@@ -190,29 +188,24 @@ fn required<'a>(
     field: &'a Option<String>,
     description: &'static str,
 ) -> Result<&'a str, TokenError> {
-    present(field).ok_or(TokenError::invalid_request(description))
+    present(field).ok_or_else(|| TokenError::invalid_request(description))
 }
 
-/// RFC 8707: an absent `resource` means the configured one; a different one
-/// is a request for a token this server does not issue.
+/// RFC 8707: the configured resource, which an absent `resource` means; any
+/// other one asks for a token this server does not issue.
 fn check_resource(state: &OAuthState, req: &TokenRequest) -> Result<String, TokenError> {
-    let configured = state.issuer().resource();
-    match present(&req.resource) {
-        None => Ok(configured),
-        Some(r) if r == configured => Ok(configured),
-        Some(_) => Err(TokenError::new(
+    if resource_is_ours(state.issuer(), req.resource.as_deref()) {
+        Ok(state.issuer().resource())
+    } else {
+        Err(TokenError::new(
             "invalid_target",
             "resource is not this server's MCP endpoint",
-        )),
+        ))
     }
 }
 
 fn check_scope(req: &TokenRequest) -> Result<(), TokenError> {
-    let ok = req
-        .scope
-        .as_deref()
-        .is_none_or(|s| s.split_whitespace().all(|part| part == SCOPE));
-    if ok {
+    if scope_is_supported(req.scope.as_deref()) {
         Ok(())
     } else {
         Err(TokenError::new(

@@ -21,7 +21,9 @@ pub use token::token_router;
 #[cfg(test)]
 pub(crate) use clients::{ClientError, Clock};
 pub(crate) use clients::{ClientMetadata, ClientRegistry};
-pub(crate) use config::{host_of, is_loopback_host, redirect_uri_matches};
+pub(crate) use config::{
+    SCOPE, host_of, is_loopback_host, redirect_uri_matches, resource_is_ours, scope_is_supported,
+};
 
 /// Which sign-in methods the authorization page offers.
 #[derive(Clone, Copy)]

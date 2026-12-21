@@ -316,11 +316,16 @@ and `iss`:
   not 43 characters of base64url → `invalid_request`;
 - `scope` containing anything other than `mcp` → `invalid_scope` (empty or
   absent means `mcp`);
-- `resource` present and not equal to `<issuer>/mcp` → `invalid_target`
-  (absent means the configured resource).
+- `resource` present and not naming `<issuer>/mcp` → `invalid_target`
+  (absent means the configured resource). Scheme and host compare without
+  regard to case and a default port is ignored, because the MCP spec says
+  servers SHOULD accept uppercase scheme and host components; the path
+  compares exactly.
 
 An empty `resource` or `scope` counts as absent, as RFC 6749 §3.1 says of an
-empty parameter. The token endpoint treats an empty field the same way.
+empty parameter. The token endpoint applies the same `scope` and `resource`
+rules (one shared function each in `oauth/config.rs`) and treats an empty
+field the same way.
 
 A valid request renders a page that shows:
 

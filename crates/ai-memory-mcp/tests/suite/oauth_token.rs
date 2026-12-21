@@ -387,6 +387,48 @@ async fn token_endpoint_errors_follow_rfc6749() {
     );
 }
 
+/// MCP 2026-07-28: servers SHOULD accept uppercase scheme and host in
+/// `resource`, on the code exchange and on a refresh alike.
+#[tokio::test]
+async fn the_resource_accepts_uppercase_scheme_and_host_only() {
+    let f = fixture().await;
+    let app = token_router(f.state.clone());
+    let code = issue_code(&f).await;
+    let mut form = code_form(&code);
+    form.push(("resource", "HTTPS://M.EXAMPLE:443/mcp"));
+    let resp = post_token(&app, &form).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let refresh_token = json_body(resp).await["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let refresh_for = |resource| {
+        let token = refresh_token.clone();
+        let app = app.clone();
+        async move {
+            post_token(
+                &app,
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", token.as_str()),
+                    ("client_id", CLIENT),
+                    ("resource", resource),
+                ],
+            )
+            .await
+        }
+    };
+    // Another host is another resource, whatever its case.
+    let resp = refresh_for("HTTPS://OTHER.EXAMPLE/mcp").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["error"], "invalid_target");
+    // Control: the refusal did not burn the token, and an uppercase host of
+    // this server renews it.
+    let resp = refresh_for("https://M.Example/mcp").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn a_replayed_code_revokes_the_grant_it_produced() {
     let f = fixture().await;

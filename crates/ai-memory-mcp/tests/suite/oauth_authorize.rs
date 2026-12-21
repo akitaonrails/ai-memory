@@ -407,6 +407,40 @@ async fn check_redirects_protocol_errors_back_with_state_and_iss() {
     );
 }
 
+/// MCP 2026-07-28: servers SHOULD accept uppercase scheme and host in
+/// `resource`. The path still has to match, and another host never does.
+#[tokio::test]
+async fn the_resource_accepts_uppercase_scheme_and_host_only() {
+    let f = fixture().await;
+    let app = f.engine();
+    for resource in ["HTTPS://M.EXAMPLE/mcp", "https://M.example:443/mcp"] {
+        let (status, body) = post(&app, CHECK, &f.params(json!({"resource": resource}))).await;
+        assert_eq!(status, StatusCode::OK, "{resource}: {body}");
+        let (status, body) = post(
+            &app,
+            DECISION,
+            &f.params(json!({
+                "resource": resource,
+                "method": "password",
+                "username": "alice",
+                "password": PASSWORD,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resource}: {body}");
+        // The code is bound to the configured resource, so the exchange that
+        // names it the canonical way succeeds.
+        let (status, tok) = exchange(&token_router(f.state.clone()), &f, &code_of(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{resource}: {tok}");
+    }
+    for resource in ["HTTPS://OTHER.EXAMPLE/mcp", "https://m.example/MCP"] {
+        let (status, body) = post(&app, CHECK, &f.params(json!({"resource": resource}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resource}");
+        let (_, q) = query_of(body["redirect"].as_str().expect("redirect"));
+        assert_eq!(q["error"], "invalid_target", "{resource}");
+    }
+}
+
 #[tokio::test]
 async fn check_describes_a_valid_request() {
     let f = fixture().await;
