@@ -83,6 +83,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept the session dashboard's response filters, sort order, and response
   page when paging or jumping through observations, following an observation
   link, or using the keyboard to cross a page boundary. (#3047)
+- Refused `from: "default"` in `POST /admin/merge-workspace` with `422`,
+  matching `/admin/rename-workspace` (#2811). When `default` held no
+  `_global` or private profile yet, merging it moved its projects out and
+  deleted and tombstoned `default`; merging another workspace into `default`
+  still works. (#3074)
 - Returned the documented JSON error object for invalid query parameters
   and rejected JSON bodies on `/api/v1` routes. Clients can now read
   `error` even when request parsing fails before the handler runs, and the
