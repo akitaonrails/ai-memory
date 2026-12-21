@@ -1062,6 +1062,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1092,6 +1093,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
         "PI_CODING_AGENT_DIR",
     ];
     let expected_name_only_relocation_vars = [
@@ -1114,6 +1116,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
