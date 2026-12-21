@@ -9408,6 +9408,15 @@ async fn handle_merge_workspace(
             })),
         );
     }
+    if req.from.trim() == DEFAULT_WORKSPACE_NAME {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "the default workspace cannot be merged away: hook capture, \
+                          global preferences and profiles find it by that name"
+            })),
+        );
+    }
 
     // Resolve the SOURCE without auto-creating — 404 on a typo, so a mistyped
     // source can't create then immediately delete a phantom workspace.
