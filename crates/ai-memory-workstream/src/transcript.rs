@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ai_memory_core::{
@@ -8407,7 +8408,9 @@ fn session_modified(harness: ManagedHarness, path: &Path) -> Option<SystemTime> 
 }
 
 fn valid_native_session_id(value: &str) -> bool {
-    NativeSessionIdentity::parse(value, &Sanitizer::builtin()).is_ok()
+    // A scan can validate thousands of IDs with the same built-in patterns.
+    static BUILTIN: LazyLock<Sanitizer> = LazyLock::new(Sanitizer::builtin);
+    NativeSessionIdentity::parse(value, &BUILTIN).is_ok()
         && !value.starts_with('-')
         && value != "."
         && value != ".."
