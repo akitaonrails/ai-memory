@@ -18,6 +18,7 @@ pub mod identity;
 pub mod launch_scope;
 pub mod messages;
 pub mod metrics;
+pub mod oauth;
 mod page_patch;
 pub mod self_service_keys;
 mod server;
