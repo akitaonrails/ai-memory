@@ -1010,16 +1010,10 @@ pub async fn discover_native_session(
     if harness == ManagedHarness::Crush {
         return discover_crush(home, cwd, session_dir, started_at, fresh);
     }
-    let mut candidates = collect_session_files(harness, home, session_dir)?;
-    candidates.sort_by(|left, right| {
-        session_modified(harness, right)
-            .cmp(&session_modified(harness, left))
-            .then_with(|| left.cmp(right))
-    });
-    for path in candidates.into_iter().take(512) {
-        if session_modified(harness, &path)
-            .is_some_and(|time| time + Duration::from_secs(2) < started_at)
-        {
+    let candidates = collect_session_files(harness, home, session_dir)?;
+    let candidates = sessions_by_recency(candidates, |path| session_modified(harness, path));
+    for (time, path) in candidates.take(512) {
+        if time.is_some_and(|time| time + Duration::from_secs(2) < started_at) {
             break;
         }
         if let Some((id, record_cwd)) = session_header_for_cwd(harness, &path, cwd)?
@@ -1174,16 +1168,12 @@ pub fn claude_continued_sessions(
     if !valid_native_session_id(native_session_id) {
         return Ok(Vec::new());
     }
-    let mut candidates = collect_session_files(ManagedHarness::Claude, home, session_dir)?;
-    candidates.sort_by(|left, right| {
-        modified(right)
-            .cmp(&modified(left))
-            .then_with(|| left.cmp(right))
-    });
+    let candidates = collect_session_files(ManagedHarness::Claude, home, session_dir)?;
+    let candidates = sessions_by_recency(candidates, modified);
     let attached_marker = format!("\"session_id\":\"{native_session_id}\"");
     let mut continuations = Vec::new();
-    'candidate: for path in candidates.into_iter().take(512) {
-        if modified(&path).is_some_and(|time| time + Duration::from_secs(2) < started_at) {
+    'candidate: for (time, path) in candidates.take(512) {
+        if time.is_some_and(|time| time + Duration::from_secs(2) < started_at) {
             break;
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -1278,16 +1268,12 @@ pub async fn list_native_sessions(
         return list_crush_sessions(home, cwd, session_dir, limit);
     }
 
-    let mut files = collect_session_files(harness, home, session_dir)?;
-    files.sort_by(|left, right| {
-        session_modified(harness, right)
-            .cmp(&session_modified(harness, left))
-            .then_with(|| left.cmp(right))
-    });
+    let files = collect_session_files(harness, home, session_dir)?;
+    let files = sessions_by_recency(files, |path| session_modified(harness, path));
     let mut seen = HashSet::new();
     let mut sessions = Vec::new();
-    for path in files.into_iter().take(2_000) {
-        let Some(updated_at) = session_modified(harness, &path) else {
+    for (updated_at, path) in files.take(2_000) {
+        let Some(updated_at) = updated_at else {
             continue;
         };
         let Ok(Some((native_session_id, recorded_cwd))) =
@@ -1413,13 +1399,9 @@ pub fn native_memory_dir(
     if harness != ManagedHarness::Claude && harness != ManagedHarness::Antigravity {
         return None;
     }
-    let mut files = collect_session_files(harness, home, session_dir).ok()?;
-    files.sort_by(|left, right| {
-        session_modified(harness, right)
-            .cmp(&session_modified(harness, left))
-            .then_with(|| left.cmp(right))
-    });
-    for path in files {
+    let files = collect_session_files(harness, home, session_dir).ok()?;
+    let files = sessions_by_recency(files, |path| session_modified(harness, path));
+    for (_, path) in files {
         let Ok(Some((_, recorded_cwd))) = session_header_for_cwd(harness, &path, cwd) else {
             continue;
         };
@@ -8215,6 +8197,22 @@ fn session_roots(
     roots
 }
 
+fn sessions_by_recency(
+    files: Vec<PathBuf>,
+    mut modified_at: impl FnMut(&Path) -> Option<SystemTime>,
+) -> impl Iterator<Item = (Option<SystemTime>, PathBuf)> {
+    // A running agent can change the file (or its WAL) between comparisons.
+    // Use the same timestamp for ordering, the cutoff and the reported time.
+    let mut sessions: Vec<_> = files
+        .into_iter()
+        .map(|path| (Reverse(modified_at(&path)), path))
+        .collect();
+    sessions.sort_unstable();
+    sessions
+        .into_iter()
+        .map(|(Reverse(time), path)| (time, path))
+}
+
 fn collect_session_files(
     harness: ManagedHarness,
     home: &Path,
@@ -10707,6 +10705,32 @@ mod tests {
         fs::create_dir_all(&shortened).unwrap();
         fs::write(shortened.join(format!("{id}.jsonl")), record(&cwd)).unwrap();
         assert_eq!(locate(), Some(shortened.join(format!("{id}.jsonl"))));
+    }
+
+    #[test]
+    fn session_order_samples_each_timestamp_once() {
+        let files = ["b", "missing", "a", "newest"].map(PathBuf::from);
+        let mut seen = HashSet::new();
+        let older = SystemTime::UNIX_EPOCH;
+        let newer = older + Duration::from_secs(1);
+        let ordered: Vec<_> = sessions_by_recency(files.into(), |path| {
+            assert!(seen.insert(path.to_owned()), "read {path:?} twice");
+            match path.to_str().unwrap() {
+                "missing" => None,
+                "newest" => Some(newer),
+                _ => Some(older),
+            }
+        })
+        .collect();
+        assert_eq!(
+            ordered,
+            [
+                (Some(newer), PathBuf::from("newest")),
+                (Some(older), PathBuf::from("a")),
+                (Some(older), PathBuf::from("b")),
+                (None, PathBuf::from("missing")),
+            ]
+        );
     }
 
     /// A store can hold more transcripts than a lookup reads, and the walk

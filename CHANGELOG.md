@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a panic in `ai-memory doctor` when an agent updated a transcript
+  while the command was sorting sessions. Session scans now read each
+  timestamp once so an active writer cannot change the sort order. (#3096)
+
 ## [3.7.8] - 2026-12-21
 
 ### Fixed
