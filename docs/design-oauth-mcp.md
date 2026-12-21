@@ -323,17 +323,20 @@ A valid request renders a page that shows:
   and allow". A cancel link redirects with `error=access_denied`.
 
 The page follows the management console's rules (`docs/management-ui.md`):
-every response denies framing and uses `Cache-Control: private, no-store`, plus
-`Referrer-Policy: no-referrer` so the OAuth parameters do not leak to linked
-pages. The flow works without JavaScript; if the page carries any inline
-enhancement, it gets the console's CSP hash treatment. Passwords and keys never
-appear in URLs.
+every response denies framing and uses `Cache-Control: private, no-store`. It
+also sends `Referrer-Policy: same-origin`, so the 303 to the client and the
+cancel link carry no `Referer` with the OAuth parameters in it. The policy
+cannot be `no-referrer`: under it the Fetch standard ("append a request
+`Origin` header") makes the browser send `Origin: null` on the form POST, and
+the barrier below refuses that. The flow works without JavaScript; if the page
+carries any inline enhancement, it gets the console's CSP hash treatment.
+Passwords and keys never appear in URLs.
 
 The POST is a plain form, and it gets the console's login-CSRF barrier: it
 requires an HTTP(S) `Origin` with the same authority as the request, and when
 `Sec-Fetch-Site` is present it must be `same-origin` or `none`. `same-site`,
-`cross-site`, malformed and mismatched-origin requests are refused before any
-credential is checked.
+`cross-site`, `Origin: null`, malformed and mismatched-origin requests are
+refused before any credential is checked.
 
 POST re-validates the whole request as above, then:
 

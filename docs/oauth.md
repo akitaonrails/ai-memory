@@ -114,8 +114,10 @@ declared name, and the host the browser returns to, and it warns when that
 host is a loopback address. A cancel link returns `error=access_denied` to the
 client. The POST is a plain form with a login-CSRF barrier: it needs a
 same-origin `Origin`, and a `Sec-Fetch-Site` of `same-origin` or `none` when
-the header is present. Other requests are refused before any credential is
-checked.
+the header is present. Other requests, `Origin: null` included, are refused
+before any credential is checked. The page sends `Referrer-Policy:
+same-origin`: the browser then keeps the real `Origin` on the page's own POST
+and sends no `Referer` when it leaves for the client.
 
 ## Tokens
 

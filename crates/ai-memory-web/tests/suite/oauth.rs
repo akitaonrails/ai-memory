@@ -228,7 +228,11 @@ async fn the_page_denies_framing_and_caching_and_allows_the_redirect() {
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        // Exactly `same-origin`. Under `no-referrer` the Fetch standard
+        // ("append a request `Origin` header") makes a browser send
+        // `Origin: null` on the form POST, which `same_origin` refuses, so
+        // every real sign-in would fail. Do not restore it.
+        assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
         let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert_eq!(
             csp,
@@ -247,6 +251,20 @@ async fn cross_origin_posts_are_refused_before_the_engine_is_called() {
         (None, Some("same-origin")),
         (Some(ORIGIN), Some("cross-site")),
         (Some(ORIGIN), Some("same-site")),
+        // What a browser sends under a `no-referrer` policy, and what a
+        // sandboxed or privacy-stripped document sends: never this origin.
+        (Some("null"), Some("same-origin")),
+        (Some("null"), None),
+        // Malformed values never parse into this origin.
+        (Some("memory.example"), Some("same-origin")),
+        (Some("https://memory.example/oauth"), Some("same-origin")),
+        (Some("https://memory.example?x=1"), Some("same-origin")),
+        (Some("ftp://memory.example"), Some("same-origin")),
+        (
+            Some("https://memory.example.evil.example"),
+            Some("same-origin"),
+        ),
+        (Some("https://user@memory.example"), Some("same-origin")),
     ] {
         let response = page(&engine)
             .oneshot(post_request(origin, site, FORM))

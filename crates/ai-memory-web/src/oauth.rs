@@ -84,9 +84,15 @@ async fn secure(request: Request<Body>, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // `same-origin`, never `no-referrer`: the Fetch standard ("append a
+    // request `Origin` header") sends `Origin: null` on a form POST whose
+    // policy is `no-referrer`, and `engine::same_origin` refuses that, so no
+    // browser could sign in. `same-origin` keeps the real `Origin` on the
+    // page's own POST and still sends no `Referer` (with the OAuth parameters
+    // in it) on the 303 to the client or the cancel link.
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
