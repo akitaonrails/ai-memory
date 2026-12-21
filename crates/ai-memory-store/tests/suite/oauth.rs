@@ -8,7 +8,7 @@ use ai_memory_core::{
 use ai_memory_store::oauth::{ACCESS_TOKEN_TTL_SECS, REFRESH_TOKEN_TTL_MICROS};
 use ai_memory_store::{
     CodeBinding, ExchangeOutcome, NewAuthorizationCode, NewTokenPair, OAuthSignIn, RefreshOutcome,
-    Store, TOKEN_HASH_LEN, TokenPepper, generate_api_key, generate_oauth_secret,
+    SignInProof, Store, TOKEN_HASH_LEN, TokenPepper, generate_api_key, generate_oauth_secret,
     hash_session_secret, hash_token,
 };
 use rusqlite::{Connection, params};
@@ -59,10 +59,24 @@ async fn fixture() -> Fixture {
     }
 }
 
+fn key_hash(f: &Fixture) -> [u8; TOKEN_HASH_LEN] {
+    raw(f)
+        .query_row("SELECT token_hash FROM api_credentials", [], |r| {
+            r.get::<_, Vec<u8>>(0).map(|v| v.try_into().unwrap())
+        })
+        .unwrap()
+}
+
+/// A code for `f.user_id` with a proof that is valid right now.
 fn new_code(f: &Fixture, sign_in: OAuthSignIn) -> NewAuthorizationCode {
+    let proof = match sign_in {
+        OAuthSignIn::Password => SignInProof::PasswordHash(user_phc(f)),
+        OAuthSignIn::ApiKey(_) => SignInProof::ApiKeyHash(key_hash(f)),
+    };
     NewAuthorizationCode {
         user_id: f.user_id,
         sign_in,
+        proof,
         client_id: "https://client.example/meta.json".into(),
         client_name: Some("Client".into()),
         redirect_uri: "https://client.example/cb".into(),
@@ -623,11 +637,7 @@ async fn revoking_or_rotating_a_key_ends_its_grants_only() {
 #[tokio::test]
 async fn a_key_grant_survives_disabling_its_user_like_the_key() {
     let f = fixture().await;
-    let key_hash: [u8; TOKEN_HASH_LEN] = raw(&f)
-        .query_row("SELECT token_hash FROM api_credentials", [], |r| {
-            r.get::<_, Vec<u8>>(0).map(|v| v.try_into().unwrap())
-        })
-        .unwrap();
+    let key_hash = key_hash(&f);
     let (_, by_password) = connect(&f, OAuthSignIn::Password).await;
     let (_, by_key) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
     f.store
@@ -668,6 +678,7 @@ async fn recovering_root_ends_roots_password_grants() {
         .unwrap();
     let code = |sign_in| NewAuthorizationCode {
         user_id: root,
+        proof: SignInProof::PasswordHash(phc.clone()),
         ..new_code(&f, sign_in)
     };
     let hash = code_hash();
@@ -872,4 +883,166 @@ async fn issued_tokens_carry_their_ttls() {
     };
     assert_eq!(ttl("access"), ACCESS_TOKEN_TTL_SECS * 1_000_000);
     assert_eq!(ttl("refresh"), REFRESH_TOKEN_TTL_MICROS);
+}
+
+#[tokio::test]
+async fn code_issuance_rechecks_the_credential_in_its_transaction() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        StalePassword,
+        DisabledUser,
+        MustChange,
+        StaleKey,
+        RevokedKey,
+        ForeignKey,
+        Mismatch,
+        FreshPassword,
+        FreshKey,
+    }
+    for case in [
+        Case::StalePassword,
+        Case::DisabledUser,
+        Case::MustChange,
+        Case::StaleKey,
+        Case::RevokedKey,
+        Case::ForeignKey,
+        Case::Mismatch,
+        Case::FreshPassword,
+        Case::FreshKey,
+    ] {
+        let f = fixture().await;
+        let phc = user_phc(&f);
+        let old_key = key_hash(&f);
+        let mut code = new_code(&f, OAuthSignIn::Password);
+        match case {
+            Case::StalePassword => {
+                code.proof = SignInProof::PasswordHash(phc);
+                run_password_event(&f, PasswordEvent::Reset).await;
+            }
+            Case::DisabledUser => {
+                run_password_event(&f, PasswordEvent::Disable).await;
+            }
+            Case::MustChange => {
+                raw(&f)
+                    .execute("UPDATE users SET must_change_password = 1", [])
+                    .unwrap();
+            }
+            Case::StaleKey | Case::RevokedKey | Case::ForeignKey | Case::FreshKey => {
+                code = new_code(&f, OAuthSignIn::ApiKey(f.credential_id));
+                code.proof = SignInProof::ApiKeyHash(old_key);
+                match case {
+                    Case::StaleKey => {
+                        let new_hash = hash_token(
+                            &generate_api_key().unwrap(),
+                            &TokenPepper::new("test-pepper-1234567890abcdef"),
+                        );
+                        f.store
+                            .writer
+                            .rotate_api_credential(f.credential_id, new_hash, None)
+                            .await
+                            .unwrap();
+                    }
+                    Case::RevokedKey => {
+                        f.store
+                            .writer
+                            .revoke_api_credential(f.credential_id)
+                            .await
+                            .unwrap();
+                    }
+                    Case::ForeignKey => {
+                        let other = f
+                            .store
+                            .writer
+                            .recover_root(
+                                "rooty".into(),
+                                None,
+                                None,
+                                ai_memory_store::password::hash_password(
+                                    "another-password-1".into(),
+                                )
+                                .await
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        code.user_id = other;
+                    }
+                    _ => {}
+                }
+            }
+            Case::Mismatch => {
+                code.proof = SignInProof::ApiKeyHash(old_key);
+            }
+            Case::FreshPassword => {}
+        }
+        let result = f.store.writer.insert_oauth_code(code_hash(), code).await;
+        let count: i64 = raw(&f)
+            .query_row("SELECT COUNT(*) FROM oauth_codes", [], |r| r.get(0))
+            .unwrap();
+        if matches!(case, Case::FreshPassword | Case::FreshKey) {
+            result.unwrap_or_else(|e| panic!("{case:?}: {e}"));
+            assert_eq!(count, 1, "{case:?}");
+        } else {
+            assert!(
+                matches!(result, Err(ai_memory_store::StoreError::InvalidState(_))),
+                "{case:?}: {result:?}"
+            );
+            assert_eq!(count, 0, "{case:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_key_grant_whose_credential_belongs_to_another_user_is_not_live() {
+    let f = fixture().await;
+    let other = f
+        .store
+        .writer
+        .recover_root(
+            "rooty".into(),
+            None,
+            None,
+            ai_memory_store::password::hash_password("another-password-1".into())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (grant_id, t) = connect(&f, OAuthSignIn::ApiKey(f.credential_id)).await;
+    // Control: live while the grant and the key share their user.
+    assert!(lookup(&f, t.access).await);
+    // Issuance would now refuse this pairing, so build the state by hand.
+    raw(&f)
+        .execute(
+            "UPDATE oauth_grants SET user_id = ?2 WHERE id = ?1",
+            params![grant_id.as_bytes().as_slice(), other.as_bytes().as_slice()],
+        )
+        .unwrap();
+    assert!(!lookup(&f, t.access).await);
+    let (pair, _) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .refresh_oauth_tokens(t.refresh, binding().client_id, RESOURCE.into(), pair)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RefreshOutcome::Rejected);
+}
+
+#[tokio::test]
+async fn refresh_is_rejected_for_a_password_grant_of_a_disabled_user() {
+    let f = fixture().await;
+    let (_, t) = connect(&f, OAuthSignIn::Password).await;
+    // Disable directly: the cascade would revoke the grant and hide the check.
+    raw(&f)
+        .execute("UPDATE users SET disabled_at = 5", [])
+        .unwrap();
+    let (pair, _) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .refresh_oauth_tokens(t.refresh, binding().client_id, RESOURCE.into(), pair)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RefreshOutcome::Rejected);
 }

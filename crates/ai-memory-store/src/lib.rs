@@ -80,7 +80,7 @@ pub use maintenance::MaintenanceJob;
 pub use migrations::{SchemaStatus, schema_status};
 pub use oauth::{
     CodeBinding, ExchangeOutcome, NewAuthorizationCode, NewTokenPair, OAuthAccessUser, OAuthSignIn,
-    RefreshOutcome, generate_oauth_secret, pkce_s256_matches,
+    RefreshOutcome, SignInProof, generate_oauth_secret, pkce_s256_matches,
 };
 pub use ops::{
     AdmittedSession, AdoptedProjectIdentity, BootstrapChunkRecord, CompactSummary, Compaction,

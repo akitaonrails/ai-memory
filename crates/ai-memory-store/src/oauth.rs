@@ -34,6 +34,17 @@ pub enum OAuthSignIn {
     ApiKey(ApiCredentialId),
 }
 
+/// What the caller verified on the authorization page, re-checked inside the
+/// issuing transaction so a password change or key rotation that commits
+/// between the check and the insert cannot leave a code the cascade never saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInProof {
+    /// The PHC string the password was verified against.
+    PasswordHash(String),
+    /// The stored hash of the `aim_` key that was verified.
+    ApiKeyHash([u8; TOKEN_HASH_LEN]),
+}
+
 /// Everything the authorization step records about a code.
 #[derive(Debug, Clone)]
 pub struct NewAuthorizationCode {
@@ -41,6 +52,8 @@ pub struct NewAuthorizationCode {
     pub user_id: UserId,
     /// Sign-in method (and credential for the key method).
     pub sign_in: OAuthSignIn,
+    /// What was verified for that method; must match the method.
+    pub proof: SignInProof,
     /// OAuth client identifier.
     pub client_id: String,
     /// Client display name at authorization time.
@@ -203,7 +216,9 @@ fn insert_token_pair(
 /// transaction.
 ///
 /// # Errors
-/// SQL failures, including a hash collision ([`StoreError::Duplicate`]).
+/// [`StoreError::InvalidState`] when the sign-in proof no longer holds (or does
+/// not match the method), SQL failures, including a hash collision
+/// ([`StoreError::Duplicate`]).
 pub(crate) fn insert_authorization_code(
     conn: &mut Connection,
     now: i64,
@@ -215,6 +230,27 @@ pub(crate) fn insert_authorization_code(
         OAuthSignIn::ApiKey(id) => (METHOD_API_KEY, Some(id)),
     };
     let tx = conn.transaction()?;
+    let valid = match (&code.sign_in, &code.proof) {
+        (OAuthSignIn::Password, SignInProof::PasswordHash(phc)) => tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND password_hash = ?2 \
+             AND disabled_at IS NULL AND must_change_password = 0)",
+            params![code.user_id.as_bytes(), phc],
+            |r| r.get::<_, bool>(0),
+        )?,
+        (OAuthSignIn::ApiKey(id), SignInProof::ApiKeyHash(hash)) => tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM api_credentials WHERE id = ?1 AND user_id = ?2 \
+             AND token_hash = ?3 AND revoked_at IS NULL \
+             AND (expires_at IS NULL OR expires_at > ?4))",
+            params![id.as_bytes(), code.user_id.as_bytes(), hash.as_slice(), now],
+            |r| r.get::<_, bool>(0),
+        )?,
+        _ => false,
+    };
+    if !valid {
+        return Err(StoreError::InvalidState(
+            "credentials no longer valid".into(),
+        ));
+    }
     prune_expired(&tx, now)?;
     tx.execute(
         "INSERT INTO oauth_codes \
