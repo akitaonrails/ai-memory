@@ -3013,6 +3013,7 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
         .env_remove("MINIMAX_DATA_DIR")
+        .env_remove("QWEN_HOME")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
@@ -5228,6 +5229,7 @@ mod slow {
             ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),
+            ("QWEN_HOME", "/home/alice/.config/qwen"),
         ];
 
         for subcommand in ["backup-agents", "restore-agents"] {
@@ -5950,6 +5952,7 @@ mod slow {
             .join(".minimax-work")
             .display()
             .to_string();
+        let qwen_dir = resolved_home_path.join(".qwen-work").display().to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -5987,6 +5990,7 @@ mod slow {
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
                 .env_remove("MINIMAX_DATA_DIR")
+                .env_remove("QWEN_HOME")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -6010,6 +6014,7 @@ mod slow {
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
             ("MINIMAX_DATA_DIR", &minimax_dir),
+            ("QWEN_HOME", &qwen_dir),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -6023,6 +6028,10 @@ mod slow {
         assert!(
             mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
             "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("QWEN_HOME=/host-home/.qwen-work"),
+            "expected $HOME subpath mapped to /host-home/.qwen-work; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -6058,6 +6067,7 @@ mod slow {
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
             "MINIMAX_DATA_DIR",
+            "QWEN_HOME",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {
