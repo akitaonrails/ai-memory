@@ -152,7 +152,8 @@ oauth.client_origins = ["https://claude.ai"]
 ```
 
 Environment: `AI_MEMORY_AUTH__OAUTH__ISSUER` and
-`AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS` (array form, as for any list key).
+`AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS` (one origin, a comma-separated list or
+an array, as for the other origin lists such as `allowed_hosts`).
 
 The template and the docs show only the dotted form, never an `[auth.oauth]`
 table header. `ai-memory init` (and `ai-memory auth enable`) append bare keys

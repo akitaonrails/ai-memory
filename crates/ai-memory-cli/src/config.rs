@@ -1511,7 +1511,10 @@ pub struct OAuthConfigSettings {
     /// path. The server cannot learn it from requests behind a proxy.
     pub issuer: Option<String>,
     /// Origins whose client metadata documents may be fetched. No default:
-    /// the operator names the clients the server trusts.
+    /// the operator names the clients the server trusts. Like the other
+    /// origin lists, the env form takes one value, a comma-separated list or
+    /// an array.
+    #[serde(deserialize_with = "deserialize_string_or_vec")]
     pub client_origins: Vec<String>,
 }
 
@@ -6027,6 +6030,7 @@ mod tests {
     #[test]
     fn auth_oauth_reads_dotted_keys_and_env() {
         const CHILD: &str = "AI_MEMORY_TEST_AUTH_OAUTH_ENV_CHILD";
+        const EXPECTED: &str = "AI_MEMORY_TEST_AUTH_OAUTH_ENV_EXPECTED";
         const TOML: &str = "[auth]\noauth.issuer = \"https://m.example\"\noauth.client_origins = [\"https://claude.ai\"]\n";
         if std::env::var_os(CHILD).is_some() {
             let cfg = load_with_toml(TOML).unwrap();
@@ -6034,9 +6038,10 @@ mod tests {
                 cfg.auth.oauth.issuer.as_deref(),
                 Some("https://env.example/memory")
             );
+            let expected = std::env::var(EXPECTED).unwrap();
             assert_eq!(
                 cfg.auth.oauth.client_origins,
-                ["https://a.example", "http://127.0.0.1:8123"]
+                expected.split('|').collect::<Vec<_>>()
             );
             println!("auth-oauth-env-applied");
             return;
@@ -6050,29 +6055,41 @@ mod tests {
         assert_eq!(cfg.auth.oauth.issuer, None);
         assert!(cfg.auth.oauth.client_origins.is_empty());
 
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("config::tests::auth_oauth_reads_dotted_keys_and_env")
-            .arg("--test-threads=1")
-            .arg("--nocapture")
-            .env(CHILD, "1")
-            .env(
-                "AI_MEMORY_AUTH__OAUTH__ISSUER",
-                "https://env.example/memory",
-            )
-            .env(
-                "AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS",
+        // The array form, a plain value (the obvious Docker form, which used
+        // to fail `Config::load` for every command) and a comma list.
+        for (value, expected) in [
+            (
                 "[\"https://a.example\", \"http://127.0.0.1:8123\"]",
-            )
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("auth-oauth-env-applied"),
-            "child test failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+                "https://a.example|http://127.0.0.1:8123",
+            ),
+            ("https://claude.ai", "https://claude.ai"),
+            (
+                "https://a.example, http://127.0.0.1:8123",
+                "https://a.example|http://127.0.0.1:8123",
+            ),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("config::tests::auth_oauth_reads_dotted_keys_and_env")
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .env(EXPECTED, expected)
+                .env(
+                    "AI_MEMORY_AUTH__OAUTH__ISSUER",
+                    "https://env.example/memory",
+                )
+                .env("AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS", value)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("auth-oauth-env-applied"),
+                "child test failed for {value}:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
