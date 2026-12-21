@@ -3806,12 +3806,16 @@ impl AiMemoryServer {
     }
 
     /// Resolve `memory_message_send`'s `to_session` (#2745): `None` when it is
-    /// absent or blank, else the session it names, which must be visible in
+    /// omitted or `null`, else the session it names, which must be visible in
     /// the recipient project under the sender's owner filter. A session that
     /// does not exist and one the sender may not see get the same refusal, so
     /// the parameter cannot probe for session ids in a scope or of another
     /// operator. With `to_agent`, the session must be of that harness, or
     /// the message could never be claimed.
+    ///
+    /// An explicit blank is refused rather than read as shared delivery
+    /// (#3108): a sender interpolating an unset session id would otherwise
+    /// queue mail any session could claim.
     async fn addressed_session(
         &self,
         to_ws: WorkspaceId,
@@ -3820,9 +3824,15 @@ impl AiMemoryServer {
         to_agent: Option<AgentKind>,
         sender: &ai_memory_core::ActorContext,
     ) -> Result<Option<SessionId>, McpError> {
-        let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        let Some(raw) = raw.map(str::trim) else {
             return Ok(None);
         };
+        if raw.is_empty() {
+            return Err(McpError::invalid_params(
+                "to_session is blank: name one session, or omit it for shared mail",
+                None,
+            ));
+        }
         let session = SessionId::from_native(raw);
         let Some(summary) = self
             .caller_session_in_scope(to_ws, to_proj, Some(session), sender)
