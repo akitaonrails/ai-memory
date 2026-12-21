@@ -41,12 +41,14 @@ pub enum EvalEmbeddings {
     /// must already sit in the given models root; the harness seeds the
     /// server's data dir from there so the server never fetches.
     Local,
+    /// The explicit server environment selects a non-local provider.
+    External,
 }
 
 /// One server launch configuration — the knob matrix an A/B run varies
 /// between its baseline and candidate.
 pub struct LaunchConfig<'a> {
-    /// Embedding provider (`none` = zero-LLM/vectors off, `local` = vectors on).
+    /// Embedding provider after the server environment overrides.
     pub embeddings: EvalEmbeddings,
     /// When `embeddings == Local`, the models root to seed the server from.
     pub models_root: Option<&'a std::path::Path>,
@@ -149,6 +151,7 @@ impl EvalServer {
             EvalEmbeddings::Local => {
                 cmd.env("AI_MEMORY_EMBEDDING_PROVIDER", "local");
             }
+            EvalEmbeddings::External => {}
         }
         // Eval-only server hook: reuse haystack document vectors across runs.
         // An inherited value would silently warm a run meant to be cold.

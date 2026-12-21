@@ -612,9 +612,18 @@ knobs like `pin_first` / `include_superseded` can be A/B'd;
 `--candidate-*` twin (`--candidate-embeddings`, `--candidate-reranker`,
 `--candidate-local-reranker`, `--candidate-server-env`,
 `--candidate-query-arg`). Without
-`--candidate-embeddings`, the candidate inherits the baseline embedding mode.
+`--candidate-embeddings`, the candidate inherits the baseline `--embeddings` flag.
 Set the reranker, server environment, and query arguments independently for
-each side. The report's config line names every `--server-env` variable and
+each side.
+
+On each side the last `AI_MEMORY_EMBEDDING_PROVIDER` override takes priority
+over the flag. Only `local` seeds local embedding models and enables the
+document cache. Use `none` to turn vectors off. An empty provider is rejected
+because it would let the server start a model download. The report records
+the effective mode as `zero-llm`, `local-embeddings` or `external-embeddings`
+for a provider such as OpenAI.
+
+The report's config line names every `--server-env` variable and
 prints `<redacted>` for the value of any variable
 with a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
 `CREDENTIALS` or `HEADERS` word
