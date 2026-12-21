@@ -192,6 +192,12 @@ revoke their keys, as [users.md](users.md) already says for keys.
   `/.well-known/oauth-authorization-server`. Under a base path they are
   `/.well-known/oauth-protected-resource<base>/mcp` and
   `/.well-known/oauth-authorization-server<base>`.
+- The reverse proxy must pass the browser's `Host` header through unchanged
+  (in nginx, `proxy_set_header Host $host;`; the default `proxy_pass` sends
+  the upstream address instead). The sign-in form compares the browser's
+  `Origin` with `Host`, and the Host guard checks `Host` against
+  `allowed_hosts`. A rewritten `Host` gets every sign-in refused, and with an
+  empty `allowed_hosts` nothing else shows why.
 - The login limiter counts failed attempts per IP address, 10 in 60 seconds.
   Behind a proxy or tunnel such as cloudflared or nginx, every request arrives
   with the proxy's address unless `[auth] trusted_proxy_cidrs` covers it. Set
@@ -201,8 +207,14 @@ revoke their keys, as [users.md](users.md) already says for keys.
 
 ## Upgrading
 
-Nothing changes for an existing install. The migration only adds empty tables,
-and with the flag off no route, header or lookup changes. With the flag on,
+The migration only adds empty tables, and with the flag off no route, header or
+lookup changes. Three things change even with the flag off, because the OAuth
+prefixes are reserved everywhere ai-memory recognizes its own secrets: captured
+text has `amc_`, `amo_` and `amr_` followed by 40 or more base64url characters
+redacted like the other ai-memory keys; a new or changed human password cannot
+start with one of those prefixes (an existing one still signs in); and a
+configured `[auth].recovery_token` that starts with one stops the server at
+startup, naming the key. With the flag on,
 everything that worked before keeps working: the root bearer, `aim_` keys, the
 trusted-proxy rung, hooks, the CLI, the spool drain and `mcp-bridge`. The only
 visible difference is the 401 on `/mcp`: it gains the `resource_metadata` and

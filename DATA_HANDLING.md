@@ -119,7 +119,7 @@ not sanitized the same way, and neither are the LLM provider (2) and
 admission webhook (5) payloads, so they are the paths to leave off when
 stored content must not leave the server.
 
-Three more network behaviors sit outside the table because they carry no
+Four more network behaviors sit outside the table because they carry no
 stored content:
 
 - `ai-memory upgrade`, when you run it, queries `api.github.com` and
@@ -132,6 +132,17 @@ stored content:
 - `install-mcp --client claude-desktop` configures Claude Desktop to reach the
   server through `npx -y mcp-remote`, so `npx` may download that package from the
   npm registry when Claude Desktop starts it. No other client uses it.
+- `serve --enable-oauth` (off by default) fetches OAuth client metadata
+  documents ([`docs/oauth.md`](docs/oauth.md)). When someone opens the sign-in
+  page, or submits it, with a `client_id` the server has not cached, the server
+  sends a plain `GET` to that `client_id` URL. It does so only when the URL's
+  origin is listed in `[auth] oauth.client_origins`, for example
+  `https://claude.ai`. The request carries no credentials, no memory content
+  and nothing about the person signing in, only the `ai-memory/<version>`
+  user agent. The server keeps the document's client name and redirect URIs in
+  memory for 10 minutes, and remembers a failed fetch for 60 seconds; each
+  cache holds at most 64 entries and nothing is written to disk. At most 4
+  documents are fetched at once.
 
 Finally, a topology choice rather than a config key: with a remote
 `server_url`, the lifecycle hooks and the external relay ship every
@@ -186,6 +197,12 @@ operator action, both on by default:
   `token_call_tool_retention_days = 0`, `ledger_retention_months = 0`).
 - **TTL pages.** A page written with `expires_at` is hidden after its expiry
   and hard-deleted by the next forget sweep; a TTL outranks `pinned`.
+
+With `serve --enable-oauth`, expired unused authorization codes and expired
+tokens are deleted whenever the server issues new ones. Each connection's grant
+row (the user, the client's id and name, the sign-in method and its timestamps,
+including the last use) and its used code are kept, revoked or not, for the
+audit trail and replay detection ([`docs/oauth.md`](docs/oauth.md)).
 
 Everything else persists until removed. Deletion is filesystem-level: removing
 the data directory removes everything in it. For scoped deletion, a per-project

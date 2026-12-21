@@ -366,7 +366,7 @@ POST re-validates the whole request as above, then:
   `[auth] trusted_proxy_cidrs`), a dummy hash for unknown, disabled and
   passwordless users, `kdf saturated` → 429. A user who must change their
   password is refused with a message to change it in the web UI first.
-- `method=key`: the pasted value must start with `aim_`, is hashed with the
+- `method=api_key`: the pasted value must start with `aim_`, is hashed with the
   token pepper and must resolve through `find_active_user_by_token_hash`, the
   same lookup an `aim_` bearer gets on `/mcp`: a credential that is not revoked
   or expired. Like that lookup, it does not look at `users.disabled_at`, because
@@ -588,6 +588,13 @@ output is then redacted before storage like the other ai-memory keys.
 - Existing data: untouched. The migration only adds empty tables.
 - An existing install that upgrades: the feature is off, so no route, header or
   lookup changes. Nothing to migrate or repair.
+- The prefix reservation applies with the flag off too, because it lives in
+  code every install runs (see "Token prefixes elsewhere"). Captured text now
+  has `amc_`, `amo_` or `amr_` plus 40 or more base64url characters redacted; a
+  new or changed human password cannot start with one of those prefixes (a
+  stored one still signs in); and a configured `[auth].recovery_token` that
+  starts with one refuses to start, with a message naming the key. A real
+  recovery token is random text, so this is unlikely to bite.
 - A half-migrated state does not exist: there is no data to split.
 - Consumers of a changed default: none, because no default changes. With the
   feature on, `/mcp`'s 401 header gains parameters. The thin CLI clients, the

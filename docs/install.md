@@ -4290,7 +4290,8 @@ environment, so unset it to keep the plaintext out of the process env.
 
 ```bash
 # At least 12 characters. Must not equal the root bearer, actor-proxy bearer,
-# or recovery token, and must not use an `ams_`/`aim_`/`amk_` prefix.
+# or recovery token, and must not use an `ams_`/`aim_`/`amk_`/`amc_`/`amo_`/`amr_`
+# prefix.
 export AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD='choose-a-long-password'
 docker compose up -d   # or: ai-memory serve
 unset AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD
