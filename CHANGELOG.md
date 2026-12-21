@@ -37,6 +37,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `embedding_provider = "none"` turns it off. Nothing is shown when no download
   will happen. `docs/windows.md` now also describes what `setup` does on Windows
   in terms an antivirus administrator can check. (#2772)
+- Removed the setup examples for twelve third-party AI gateways from the install
+  and provider guides. Several came from the vendors themselves, and the
+  guides should not read as an endorsement. Nothing changes for an install that
+  uses one: `openai-compat` still accepts any compatible base URL, and the guide
+  now explains how to set it.
 
 ## [3.7.6] - 2026-12-21
 
