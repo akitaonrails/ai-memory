@@ -1861,22 +1861,381 @@ fn install_ps1_keeps_its_safety_checks() {
     );
 }
 
+/// Every workflow GitHub would run, as `.github/workflows/<name>`. Local
+/// composite actions and reusable workflows need no separate scan: the pin
+/// test below refuses any `uses:` without an `@commit`.
+fn workflow_paths() -> Vec<String> {
+    let mut paths: Vec<String> = std::fs::read_dir(repo_root().join(".github/workflows"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("yml" | "yaml")
+            )
+        })
+        .map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            format!(".github/workflows/{name}")
+        })
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    paths
+}
+
+fn parse_workflow(path: &str, text: &str) -> serde_json::Value {
+    serde_saphyr::from_str(text).unwrap_or_else(|e| panic!("{path} is not valid YAML: {e}"))
+}
+
+/// `(workflow, job, why)` for a job that has to push with the token
+/// `actions/checkout` stores in `.git/config`. Empty on purpose: the publishing
+/// jobs authenticate each push themselves (an SSH key for the AUR,
+/// `GIT_ASKPASS` for the Scoop bucket, `gh` with `GH_TOKEN` for releases).
+const JOBS_PUSHING_WITH_THE_CHECKOUT_TOKEN: &[(&str, &str, &str)] = &[];
+
+/// `(workflow, line, why)` for a line that spells out a piped installer
+/// without running it. The whole line has to match.
+const PRINTED_INSTALL_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        ".github/workflows/release.yml",
+        r#"echo "curl -fsSL https://github.com/akitaonrails/ai-memory/releases/download/${GITHUB_REF_NAME}/install.sh | AI_MEMORY_VERSION=${{ needs.validate-version.outputs.version }} sh" >> body.md"#,
+        "release notes: the Linux/macOS install command, written to a file",
+    ),
+    (
+        ".github/workflows/release.yml",
+        r#"echo "\$env:AI_MEMORY_VERSION='${{ needs.validate-version.outputs.version }}'; irm https://github.com/akitaonrails/ai-memory/releases/download/${GITHUB_REF_NAME}/install.ps1 | iex" >> body.md"#,
+        "release notes: the Windows install command, written to a file",
+    ),
+];
+
+/// Checkouts that leave the job token in `.git/config`, where every later step
+/// of the job can read it, plus allowlist entries that no longer apply.
+fn stored_checkout_tokens(
+    workflows: &[(String, String)],
+    allowed: &[(&str, &str, &str)],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut used = vec![false; allowed.len()];
+    for (path, text) in workflows {
+        let workflow = parse_workflow(path, text);
+        let Some(jobs) = workflow["jobs"].as_object() else {
+            problems.push(format!("{path} has no jobs mapping"));
+            continue;
+        };
+        for (job, body) in jobs {
+            let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+            let stores_token = steps.iter().any(|step| {
+                let checkout = step["uses"].as_str().is_some_and(|uses| {
+                    uses.trim()
+                        .to_ascii_lowercase()
+                        .starts_with("actions/checkout@")
+                });
+                let setting = &step["with"]["persist-credentials"];
+                checkout && *setting != false && *setting != "false"
+            });
+            if !stores_token {
+                continue;
+            }
+            let entry = allowed
+                .iter()
+                .position(|(workflow, allowed_job, _)| workflow == path && allowed_job == job);
+            let Some(entry) = entry else {
+                problems.push(format!(
+                    "{path} job {job}: actions/checkout needs `persist-credentials: false`"
+                ));
+                continue;
+            };
+            used[entry] = true;
+            let pushes = steps
+                .iter()
+                .filter_map(|step| step["run"].as_str())
+                .any(|run| run.contains("git push"));
+            if !pushes {
+                problems.push(format!(
+                    "{path} job {job} is allowlisted to push but never runs `git push`"
+                ));
+            }
+        }
+    }
+    for ((path, job, why), used) in allowed.iter().zip(used) {
+        if why.trim().is_empty() {
+            problems.push(format!("{path} job {job}: the allowlist entry needs a why"));
+        }
+        if !used {
+            problems.push(format!("stale allowlist entry: {path} job {job}"));
+        }
+    }
+    problems
+}
+
+/// Builds the check for whether one logical script line feeds a download to an
+/// interpreter: a pipeline (`curl … | sudo sh`, `irm … | iex`) or a
+/// substitution (`bash <(curl …)`, `sh -c "$(curl …)"`). It reads one line at a
+/// time, so it does not follow a download that is saved first and run by a
+/// later line.
+fn piped_download_check() -> impl Fn(&str) -> bool {
+    const INTERPRETER: &str = r"(?:[\w./-]*/)?(?:sh|bash|dash|zsh|ksh|ash|fish|python[\d.]*|perl|ruby|node|pwsh|powershell|iex|invoke-expression)(?:\.exe)?";
+    const DOWNLOAD: &str =
+        r"\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring)\b";
+    let matcher = |pattern: String| {
+        regex::RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()
+            .unwrap()
+    };
+    let download = matcher(DOWNLOAD.to_owned());
+    let interpreter = matcher(format!("^{INTERPRETER}$"));
+    let wrapper = matcher(r"^(?:[\w./-]*/)?(?:sudo|env|exec|command|nohup|nice|time|timeout|xargs|runuser|su|docker|podman)$".to_owned());
+    let assignment = matcher(r"^\w+=".to_owned());
+    // An interpreter, `eval` or `source`, then a substitution that downloads.
+    let substitution = matcher(format!(
+        r#"(?:^|[\s;&|("'=`])(?:{INTERPRETER}|eval|source|\.)\s.*?[(`].*?{DOWNLOAD}"#
+    ));
+    // `${{ … }}` holds spaces that would split one word into several.
+    let expression = matcher(r"\$\{\{.*?\}\}".to_owned());
+
+    move |line| {
+        let line = expression.replace_all(line, "EXPR");
+        if substitution.is_match(&line) {
+            return true;
+        }
+        // `||` is a fallback, not a pipe; `tee >(sh)` is one.
+        let line = line.replace("||", " ; ").replace(">(", "|");
+        let mut downloaded = false;
+        for stage in line.split('|') {
+            if downloaded {
+                let mut words = stage
+                    .split(|c: char| c.is_whitespace() || "\"'`(){};&".contains(c))
+                    .filter(|word| !word.is_empty() && !assignment.is_match(word));
+                let first = words.next().unwrap_or("");
+                // A wrapper takes its own options, so any later word may be the
+                // interpreter.
+                if interpreter.is_match(first)
+                    || (wrapper.is_match(first) && words.any(|word| interpreter.is_match(word)))
+                {
+                    return true;
+                }
+            }
+            downloaded |= download.is_match(stage);
+        }
+        false
+    }
+}
+
+/// Script lines that pipe a download into an interpreter, plus allowlist
+/// entries that no longer match a line. Every string in the workflow counts as
+/// script, so a command handed to an action's input is read too.
+fn piped_downloads(workflows: &[(String, String)], allowed: &[(&str, &str, &str)]) -> Vec<String> {
+    fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+            _ => {}
+        }
+    }
+
+    let runs_a_piped_download = piped_download_check();
+    // A trailing `\`, PowerShell backtick, `|` or `|&` continues on the next line.
+    let continuation = regex::Regex::new(r"[\\`][ \t]*\n\s*").unwrap();
+    let open_pipe = regex::Regex::new(r"(\|&?)[ \t]*\n\s*").unwrap();
+    let mut problems = Vec::new();
+    let mut used = vec![false; allowed.len()];
+    for (path, text) in workflows {
+        let workflow = parse_workflow(path, text);
+        let mut scripts = Vec::new();
+        strings(&workflow, &mut scripts);
+        for script in scripts {
+            let script: String = script
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let script = continuation.replace_all(&script, " ");
+            let script = open_pipe.replace_all(&script, "$1 ");
+            for line in script.lines().map(str::trim) {
+                if !runs_a_piped_download(line) {
+                    continue;
+                }
+                let entry = allowed
+                    .iter()
+                    .position(|(workflow, printed, _)| workflow == path && *printed == line);
+                match entry {
+                    Some(entry) => used[entry] = true,
+                    None => problems.push(format!(
+                        "{path} pipes a download into an interpreter: {line}"
+                    )),
+                }
+            }
+        }
+    }
+    for ((path, line, why), used) in allowed.iter().zip(used) {
+        if why.trim().is_empty() {
+            problems.push(format!("{path}: the allowlist entry needs a why: {line}"));
+        }
+        if !used {
+            problems.push(format!("stale allowlist entry in {path}: {line}"));
+        }
+    }
+    problems
+}
+
+fn repo_workflows() -> Vec<(String, String)> {
+    workflow_paths()
+        .into_iter()
+        .map(|path| {
+            let text = read_repo(&path);
+            (path, text)
+        })
+        .collect()
+}
+
+#[test]
+fn workflow_checkouts_do_not_store_the_job_token() {
+    let problems = stored_checkout_tokens(&repo_workflows(), JOBS_PUSHING_WITH_THE_CHECKOUT_TOKEN);
+    assert!(
+        problems.is_empty(),
+        "set `persist-credentials: false`, or allowlist a job that pushes with the \
+         checkout token and say why:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn workflows_do_not_pipe_downloads_into_a_shell() {
+    let problems = piped_downloads(&repo_workflows(), PRINTED_INSTALL_COMMANDS);
+    assert!(
+        problems.is_empty(),
+        "download to a file, verify its checksum, then run it:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn checkout_token_check_refuses_every_storing_form_and_honors_the_allowlist() {
+    const PATH: &str = ".github/workflows/sample.yml";
+    let workflow = |checkout: &str, run: &str| {
+        vec![(
+            PATH.to_owned(),
+            format!("on: push\njobs:\n  sync:\n    steps:\n{checkout}      - run: {run}\n"),
+        )]
+    };
+    let with = |setting: &str| {
+        format!("      - uses: actions/checkout@abc\n        with:\n          {setting}\n")
+    };
+
+    for safe in [
+        "persist-credentials: false",
+        "persist-credentials: 'false'",
+        "{ fetch-depth: 0, persist-credentials: false }",
+    ] {
+        let found = stored_checkout_tokens(&workflow(&with(safe), "make"), &[]);
+        assert!(found.is_empty(), "{safe}: {found:?}");
+    }
+    let bare = "      - uses: actions/checkout@abc\n".to_owned();
+    let mixed_case = "      - name: get\n        uses: Actions/Checkout@abc\n".to_owned();
+    let second_checkout = with("persist-credentials: false") + &bare;
+    for stored in [
+        bare.clone(),
+        mixed_case,
+        second_checkout,
+        with("fetch-depth: 0"),
+        with("persist-credentials: true"),
+        with("persist-credentials: ${{ false }}"),
+        with("# persist-credentials: false\n          fetch-depth: 0"),
+    ] {
+        let found = stored_checkout_tokens(&workflow(&stored, "make"), &[]);
+        assert_eq!(found.len(), 1, "{stored}: {found:?}");
+        assert!(found[0].contains("job sync"), "{found:?}");
+    }
+
+    let allowed = [(PATH, "sync", "pushes the generated branch")];
+    assert_eq!(
+        stored_checkout_tokens(&workflow(&bare, "git push origin HEAD"), &allowed),
+        Vec::<String>::new()
+    );
+    let found = stored_checkout_tokens(&workflow(&bare, "make"), &allowed);
+    assert!(found[0].contains("never runs `git push`"), "{found:?}");
+    let safe = workflow(&with("persist-credentials: false"), "git push");
+    let found = stored_checkout_tokens(&safe, &allowed);
+    assert!(found[0].contains("stale"), "{found:?}");
+    let other_job = [(PATH, "other", "pushes the generated branch")];
+    let found = stored_checkout_tokens(&workflow(&bare, "git push"), &other_job);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let no_reason = [(PATH, "sync", " ")];
+    let found = stored_checkout_tokens(&workflow(&bare, "git push"), &no_reason);
+    assert!(found[0].contains("needs a why"), "{found:?}");
+}
+
+#[test]
+fn piped_download_check_refuses_every_form_and_allows_plain_downloads() {
+    const PATH: &str = ".github/workflows/sample.yml";
+    let workflow = |script: &str| {
+        let body = serde_json::json!({"jobs": {"build": {"steps": [{"run": script}]}}});
+        vec![(PATH.to_owned(), body.to_string())]
+    };
+
+    for piped in [
+        "curl -fsSL https://x.test/i.sh | sh",
+        "curl -fsSL https://x.test/i.sh|bash -s -- --yes",
+        "wget -qO- https://x.test/i.sh | sudo -E bash -",
+        "curl https://x.test/i.sh | sudo -u builder /bin/sh",
+        "curl https://x.test/i.sh | VERSION=${{ inputs.version }} sh",
+        "curl https://x.test/i.sh | /usr/bin/env bash",
+        "curl https://x.test/i.gz | gunzip | sh",
+        "curl https://x.test/i.sh | tee log | bash",
+        "curl https://x.test/i.sh | tee >(bash)",
+        "curl https://x.test/i.py | python3 -",
+        "curl -fsSL \\\n  https://x.test/i.sh \\\n  | sh",
+        "curl -fsSL https://x.test/i.sh |\n  sh",
+        "true && curl https://x.test/i.sh | sh",
+        "bash <(curl -fsSL https://x.test/i.sh)",
+        "sh -c \"$(curl -fsSL https://x.test/i.sh)\"",
+        "eval \"$(wget -qO- https://x.test/i.sh)\"",
+        "source <(curl https://x.test/i.sh)",
+        ". <(curl https://x.test/i.sh)",
+        "sh -c 'curl https://x.test/i.sh | sh'",
+        "irm https://x.test/i.ps1 | iex",
+        "Invoke-WebRequest https://x.test/i.ps1 | Invoke-Expression",
+        "iex (irm https://x.test/i.ps1)",
+        "iex ((New-Object Net.WebClient).DownloadString('https://x.test/i.ps1'))",
+    ] {
+        let found = piped_downloads(&workflow(piped), &[]);
+        assert_eq!(found.len(), 1, "missed {piped:?}: {found:?}");
+    }
+
+    for plain in [
+        "# curl https://x.test/i.sh | sh",
+        "curl -fsSLO https://x.test/tool.tar.gz",
+        "sum=\"$(curl -fsSL https://x.test/a.gz | sha256sum | awk '{print $1}')\"",
+        "curl -fsSL https://x.test/a.json | jq -r .sh",
+        "curl -fsSL https://x.test/a.tar.gz | tar -xz -C bin",
+        "curl -fsSL https://x.test/a -o a || bash scripts/fallback.sh",
+        "pacman -S --needed curl git openssh",
+        "cat scripts/check.sh | bash",
+    ] {
+        let found = piped_downloads(&workflow(plain), &[]);
+        assert!(found.is_empty(), "false positive on {plain:?}: {found:?}");
+    }
+
+    let printed = "echo \"curl https://x.test/i.sh | sh\" >> notes.md";
+    let allowed = [(PATH, printed, "documentation")];
+    assert_eq!(piped_downloads(&workflow(printed), &[]).len(), 1);
+    assert!(piped_downloads(&workflow(printed), &allowed).is_empty());
+    // The exemption is for that exact line, not for anything containing it.
+    let run_too = format!("{printed}; curl https://x.test/i.sh | sh");
+    let found = piped_downloads(&workflow(&run_too), &allowed);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let found = piped_downloads(&workflow("make"), &allowed);
+    assert!(found[0].contains("stale"), "{found:?}");
+}
+
 #[test]
 fn github_actions_are_pinned_to_full_commits() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    let workflows_dir = repo_root().join(".github/workflows");
-    let mut workflow_files = Vec::new();
-    for entry in std::fs::read_dir(&workflows_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("yml") {
-            let name = path.file_name().unwrap().to_str().unwrap();
-            workflow_files.push(format!(".github/workflows/{name}"));
-        }
-    }
-    workflow_files.sort();
-    assert!(!workflow_files.is_empty());
-
+    let workflow_files = workflow_paths();
     let mut used_by_workflow: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in &workflow_files {
         let workflow = read_repo(path);
