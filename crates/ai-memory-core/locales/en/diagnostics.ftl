@@ -794,6 +794,7 @@ diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS is read in seconds
 diag-embedding-timeout-secs-must-be-at-least = embedding_timeout_secs must be at least 1 second (got 0); AI_MEMORY_EMBEDDING_TIMEOUT_SECS is read in seconds
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs must be between { $min } and { $max } seconds (got { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS is read in seconds
+diag-llm-temperature-must-be = llm_temperature must be between 0.0 and 2.0 (got { $value0 }); AI_MEMORY_LLM_TEMPERATURE
 diag-rerank-overfetch-must-be-between = rerank_overfetch must be between 1 and 3 (got { $value0 }); AI_MEMORY_RERANK_OVERFETCH is the number of candidates scored per requested hit
 diag-rerank-candidate-chars-must-be-between = rerank_candidate_chars must be between 1 and { $max } (got { $value0 }); AI_MEMORY_RERANK_CANDIDATE_CHARS sets the reranker page body budget
 diag-messaging-inbox-capacity-must-be-between = messaging.inbox_capacity must be between 1 and { $max }, got { $value0 }
