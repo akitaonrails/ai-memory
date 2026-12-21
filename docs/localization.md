@@ -1,11 +1,20 @@
 # Interface languages
 
 The built-in web interface and human CLI output support English (`en`),
-Brazilian Portuguese (`pt-BR`) and Argentine Spanish (`es-AR`). English remains
-the CLI default. A regional tag selects its language's one catalog, wherever a
-language is read: `en-AU` or `en_CA.UTF-8` gives English, `pt-PT` gives
-Brazilian Portuguese, and every Spanish locale (`es`, `es-MX`, `es_ES.UTF-8` and
-so on) gets the `es-AR` catalog.
+Brazilian Portuguese (`pt-BR`), Argentine Spanish (`es-AR`) and Simplified
+Chinese (`zh-CN`). English remains the CLI default. A regional tag selects its
+language's one catalog, wherever a language is read: `en-AU` or `en_CA.UTF-8`
+gives English, `pt-PT` gives Brazilian Portuguese, and every Spanish locale
+(`es`, `es-MX`, `es_ES.UTF-8` and so on) gets the `es-AR` catalog.
+
+Chinese is the exception, because its regions write two scripts and only
+Simplified has a catalog. `zh`, `zh-CN`, `zh-SG`, `zh-MY` and any `zh-Hans` tag
+get `zh-CN`. Every other Chinese tag (`zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant` and
+so on) is unsupported: `--language` and the config file reject it, and the web
+interface moves on to the reader's next language. Browsers add a bare `zh` after
+a regional tag, as in `zh-TW,zh;q=0.9,en;q=0.8`, so a `zh` that follows a
+Traditional tag is skipped too and that reader gets English. Listing `zh-CN` or
+`zh-Hans`, or picking 简体中文 in the selector, still selects Simplified.
 
 ```sh
 ai-memory --language pt-BR status
@@ -34,9 +43,10 @@ Localize application-owned interface text, accessible labels, human reports,
 confirmation questions, help, and explanatory error messages. Keep command
 names, flags, identifiers, paths and copied commands intact. Confirmation
 prompts accept the same answers in every language: `y`/`yes`, Portuguese
-`s`/`sim` and Spanish `s`/`si`/`sí`, in any case. A prompt that must recognize
-a refusal, such as the `--yolo` warning, also declines `não`/`nao` next to
-`n`/`no`, which already covers Spanish.
+`s`/`sim`, Spanish `s`/`si`/`sí` and Chinese `是`/`是的`, in any case. A prompt
+that must recognize a refusal, such as the `--yolo` warning, also declines
+`não`/`nao` and `否`/`不`/`不是`/`不要`/`取消` next to `n`/`no`, which already
+covers Spanish.
 
 Do not translate JSON keys or values, MCP payloads, stored pages, conversation
 content, generated agent instructions, generated configuration files, log event
@@ -57,15 +67,18 @@ session history always stay verbatim.
 
 ### Known gaps
 
-These strings still appear in English under `pt-BR` and `es-AR`:
+These strings still appear in English under `pt-BR`, `es-AR` and `zh-CN`:
 
 - Text assembled at runtime and passed along by value, so it never reaches the
   catalog as a known template. The `--jail` summary and the web's invalid-URL
   errors, such as `invalid session id`, are examples. The drift test only sees
   format-string literals, so it does not catch this kind of message.
+- The description of each accepted value in `--help`, such as the agent list
+  under `--agent`. The help catalog covers commands and arguments only.
 - Log output (`tracing`), by design.
 - The bundled guides in the web documentation pages. They have a Portuguese
-  version but no Spanish one, so `es-AR` shows the English text.
+  version but no Spanish or Chinese one, so `es-AR` and `zh-CN` show the English
+  text.
 
 ## Catalogs and ownership
 
@@ -148,7 +161,9 @@ Copy all five English resources into a new BCP 47 language directory, translate
 them, then register the tag, accepted aliases and embedded resources in
 `ai-memory-core::i18n`. Add the language to the browser selector. Preserve the
 parameters in each message; use Fluent selectors for the language's plural
-forms. Keep technical tokens inside translated prose unchanged.
+forms. Keep technical tokens inside translated prose unchanged. In a language
+with double-width characters, pad and truncate terminal columns by display width
+(`unicode-width`), never by character count.
 
 A new message belongs in every shipped language in the same change. Help IDs
 follow the command/argument path, such as `cli-help-root-status-json-help`.
