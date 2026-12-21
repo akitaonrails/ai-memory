@@ -89,6 +89,12 @@ version in [`docs/changelog/`](docs/changelog/):
   tail in clear. Brackets and braces remain excluded so template placeholders
   (`${VAR}`, `{{VAR}}`) and lone Tier-2 redaction markers keep their form.
   (#3015)
+- Handled single-quoted values in all four `env_secret` sanitizer rules,
+  matching their double-quoted branch. Single-quoted values with spaces
+  (including `\'` and POSIX `'\''` escapes) are now redacted through the
+  closing quote instead of leaking everything after the first space, and
+  compact single-quoted dicts keep trailing fields instead of being
+  over-redacted. (#3071)
 - Stopped the `/web` health page from counting vectors on superseded page
   versions as stale. Vector search reads only latest pages, but the
   `stale_vectors` check summed every row in `page_embeddings`, so after a

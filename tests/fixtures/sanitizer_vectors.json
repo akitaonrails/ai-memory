@@ -59,7 +59,12 @@
     {"input": "{\"token\":\"00001111!22223333000011112222333\",\"ok\":true}", "secret": "00001111!22223333000011112222333", "kept": ["\"ok\":true"]},
     {"input": "{'token': '00001111!22223333000011112222333', 'ok': true}", "secret": "00001111!22223333000011112222333", "kept": ["'ok': true"]},
     {"input": "{\"token\":\"00001111222233330000111122223333!rest\",\"ok\":true}", "secret": "!rest", "kept": ["\"ok\":true"]},
-    {"input": "token: 00001111222233330000111122223333 done", "secret": "00001111222233330000111122223333", "kept": [" done"]}
+    {"input": "token: 00001111222233330000111122223333 done", "secret": "00001111222233330000111122223333", "kept": [" done"]},
+    {"input": "OPENAI_API_KEY='first word second word'\nPORT=3000", "secret": "second word", "kept": ["PORT=3000"]},
+    {"input": "{'OPENAI_API_KEY':'fakeval0123','host':'example.com'}", "secret": "fakeval0123", "kept": ["'host':'example.com'"]},
+    {"input": "STRIPE_SECRET='first word second word'\nPORT=3000", "secret": "second word", "kept": ["PORT=3000"]},
+    {"input": "GPG_PASSPHRASE='first word second word'\nPORT=5432", "secret": "second word", "kept": ["PORT=5432"]},
+    {"input": "{'secret_key_base':'first word second word','port':4000}", "secret": "second word", "kept": ["'port':4000"]}
   ],
   "invisibles": [
     "\u200b",

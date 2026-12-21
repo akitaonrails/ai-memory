@@ -773,19 +773,22 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // Provider-specific env-var assignments (kept explicit for clarity
     // and so that bare `OPENAI_API_KEY=anything-at-all` still triggers
     // even without `sk-` shape). In this rule and the three below, a quoted
-    // value ends at its closing quote, escapes inside it included: compact
-    // JSON has no whitespace for `\S+` to stop at, so it would redact the
-    // rest of the stored result and leave it unparseable. Text glued to the
-    // closing quote (`"abc"tail`, shell concatenation) stays part of the
-    // value; a JSON delimiter after the quote ends it.
+    // value (double- or single-quoted) ends at its closing quote, escapes
+    // inside it included (`\'` and POSIX `'\''` for single quotes): compact
+    // JSON and Python/Node dicts have no whitespace for `\S+` to stop at, so
+    // `\S+` would redact the rest of the stored result and leave it
+    // unparseable, while a single-quoted value with spaces would stop at the
+    // first space and leak the tail. Text glued to the closing quote
+    // (`"abc"tail` or `'abc'tail`, shell concatenation) stays part of the
+    // value; a delimiter after the quote ends it.
     (
-        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Generic env-var catch-all: any *_KEY / *_TOKEN / *_SECRET /
     // *_PASSWORD / *_CREDENTIAL[S] / *_PRIVATE_KEY assignment.
     (
-        r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // The suffixes one step outside those: `*_KEY_ID` (the other half of an
@@ -795,7 +798,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // convention: as code identifiers (`api_key_id`, `password_salt`) they are
     // ordinary column and field names, and redaction is irreversible.
     (
-        r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
@@ -808,7 +811,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // <https://guides.rubyonrails.org/security.html#session-storage>
     // <https://hexdocs.pm/phoenix/deployment.html#handling-of-your-application-secrets>
     (
-        r#"(?i)\bsecret_key_base(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)\bsecret_key_base(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|'(?:[^'\\\r\n]|\\.|'\\'')+(?:'[^\s'\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Filesystem paths that commonly contain credentials. The separator
@@ -1463,7 +1466,7 @@ mod tests {
         }
         assert_eq!(
             s().scrub(&format!("secret_key_base = '{secret}'")),
-            "[REDACTED:env_secret]"
+            "[REDACTED:env_secret]'"
         );
     }
 
@@ -2864,6 +2867,96 @@ mod tests {
         // redacted whole instead of up to its first space.
         let out = s.scrub("DB_PASSWORD=\"correct horse battery\"\nPORT=5432");
         assert_eq!(out, "[REDACTED:env_secret]\"\nPORT=5432");
+    }
+
+    /// Single-quoted `env_secret` assignments previously fell through to `\S+`,
+    /// leaking everything after the first space and consuming trailing fields
+    /// of compact single-quoted dicts (#3071).
+    #[test]
+    fn scrubs_single_quoted_env_secret_values() {
+        // Low-entropy fake fixtures so secret scanners see no credential-shaped literal.
+        let s = s();
+        for (input, expected) in [
+            (
+                "OPENAI_API_KEY='first word second word'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "{'OPENAI_API_KEY':'fakeval0123','host':'example.com'}",
+                "{'[REDACTED:env_secret]','host':'example.com'}",
+            ),
+            (
+                "STRIPE_SECRET='first word second word'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "{'STRIPE_SECRET':'fakeval0123','port':5432}",
+                "{'[REDACTED:env_secret]','port':5432}",
+            ),
+            (
+                "DB_PASSWORD='correct horse battery'\nPORT=5432",
+                "[REDACTED:env_secret]'\nPORT=5432",
+            ),
+            (
+                "GPG_PASSPHRASE='first word second word'\nPORT=5432",
+                "[REDACTED:env_secret]'\nPORT=5432",
+            ),
+            (
+                "{'RELEASE_SIGNING_KEY':'fakeval0123','host':'example.com'}",
+                "{'[REDACTED:env_secret]','host':'example.com'}",
+            ),
+            (
+                "secret_key_base = 'first word second word'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "{'secret_key_base':'fakeval0123','port':4000}",
+                "{'[REDACTED:env_secret]','port':4000}",
+            ),
+            (
+                "OPENAI_API_KEY='abc\\'def ghi'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "OPENAI_API_KEY='abc'\\''def ghi'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            (
+                "OPENAI_API_KEY='abc'\\''def'\nPORT=3000",
+                "[REDACTED:env_secret]'\nPORT=3000",
+            ),
+            ("OPENAI_API_KEY='abc'SECRETTAIL", "[REDACTED:env_secret]"),
+            (
+                "OPENAI_API_KEY='abc'SECRETTAIL'more",
+                "[REDACTED:env_secret]",
+            ),
+        ] {
+            assert_eq!(s.scrub(input), expected, "{input}");
+        }
+        // Inside compact JSON, single-quoted values stop before the closing
+        // quote and keep the outer JSON valid.
+        for (raw, secret, kept) in [
+            (
+                r#"{"stdout":"OPENAI_API_KEY='first word second word'\nPORT=3000","stderr":"","interrupted":false}"#,
+                "second word",
+                r"\nPORT=3000",
+            ),
+            (
+                r#"{"stdout":"{'OPENAI_API_KEY':'fakeval0123','host':'db'}","stderr":"","interrupted":false}"#,
+                "fakeval0123",
+                "'host':'db'",
+            ),
+        ] {
+            let out = s.scrub(raw);
+            assert!(
+                out.contains("[REDACTED:env_secret]'") && !out.contains(secret),
+                "secret must be redacted: {raw} -> {out}"
+            );
+            assert!(out.contains(kept), "{raw} -> {out}");
+            let parsed: serde_json::Value = serde_json::from_str(&out)
+                .unwrap_or_else(|e| panic!("redaction broke the JSON ({e}): {raw} -> {out}"));
+            assert_eq!(parsed["interrupted"], false, "{raw} -> {out}");
+        }
     }
 
     /// Plain text with a literal escape (a dotenv multi-line value, a shell
