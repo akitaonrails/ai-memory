@@ -356,6 +356,35 @@ async fn to_session_refuses_unknown_foreign_and_other_operators_sessions_alike()
     assert_eq!(h.pending_in_b().await, 2);
 }
 
+/// An explicitly supplied blank `to_session` is refused on send with nothing
+/// queued (#3108), so an unset session id interpolated by a sender cannot turn
+/// addressed mail into shared mail any session may claim. Control: omitted and
+/// `null` still queue shared mail that a pop naming no session claims.
+#[tokio::test]
+async fn blank_to_session_is_refused_on_send_and_null_stays_shared() {
+    let h = Harness::new().await;
+    for blank in ["", "   "] {
+        for extra in [
+            json!({ "to_session": blank }),
+            json!({ "to_session": blank, "broadcast": true }),
+        ] {
+            let err = h
+                .send(STATIC, extra.clone())
+                .await
+                .expect_err("a blank session address is refused");
+            assert!(err.contains("to_session is blank"), "{extra}: {err}");
+        }
+    }
+    assert_eq!(h.pending_in_b().await, 0, "no refused send was queued");
+
+    for extra in [json!({}), json!({ "to_session": null })] {
+        let sent = h.send(STATIC, extra).await.expect("shared mail");
+        assert!(sent["to_session"].is_null(), "{sent}");
+        let popped = h.pop(STATIC, json!({})).await.expect("pop");
+        assert_eq!(popped["message"]["id"], sent["message_id"], "{popped}");
+    }
+}
+
 /// A static client names its session with `session_id`. Another operator
 /// cannot claim session-addressed mail by naming that session: its owner
 /// filter hides the session, so the pop is refused and the message stays.
