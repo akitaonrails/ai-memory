@@ -452,6 +452,17 @@ pub(crate) async fn send(
     }
 
     let to_environment = addressed_environment(req.to_environment.as_deref())?;
+    // `visible_session` reads a receiver's blank `session_id` as none. A
+    // sender's blank address is refused, not queued as shared mail (#3108).
+    if req
+        .to_session
+        .as_deref()
+        .is_some_and(|raw| raw.trim().is_empty())
+    {
+        return Err(bad_request(
+            "to_session is blank: name one session, or omit it for shared mail",
+        ));
+    }
     let actor = actor.map(|Extension(actor)| actor);
     let to_session = visible_session(
         &state,
