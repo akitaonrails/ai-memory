@@ -449,7 +449,7 @@ capture hooks use the run's pinned project after validating the launching
 operator, active lease, harness and native session. Startup and initial binding
 also require the original checkout. The run records the checkout without
 symlinks, while Antigravity reports the path the shell keeps in `PWD`, so on Linux and macOS a hook also sends the symlink-free path as
-`managed_cwd` whenever the two differ. Only this check reads it; routing and
+`managed_cwd` whenever the two differ, and either may match. Only this check reads it; routing and
 capture exclusions keep the reported path. On `SessionStart`, Claude Code (`clear`,
 `resume`) and Codex (`startup`, `clear`, `resume`) may atomically relink an
 active pinned run to a fresh or same-scope resumed native session under the
