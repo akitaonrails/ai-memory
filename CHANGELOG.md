@@ -489,7 +489,7 @@ version in [`docs/changelog/`](docs/changelog/):
   now resolves to its own project too. A static HTTP entry that names no
   session, such as Claude Code without the bridge, is not covered. (#2620)
 - Kept the Hermes upgrade warning visible when an earlier session for the
-  same checkout falls outside the newest 100 sessions in its old project.
+  same checkout falls outside the newest 100 sessions in its old project. (#3082)
 - Fixed `memory_message_send` and `/messages/send` accepting an empty or
   whitespace-only `to_environment` and queuing the message as shared mail
   any client could claim. An explicit blank label is now refused and nothing
