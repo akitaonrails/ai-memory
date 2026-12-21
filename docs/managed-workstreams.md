@@ -718,6 +718,17 @@ When the managed run finishes successfully, the fork becomes the workstream's
 current Codex session. Later runs without a session ID resume the fork. The
 workstream keeps the history it already imported from the original.
 
+## Several managed sessions on one server
+
+While a run is live, MCP calls that name no scope go to the project it was
+launched in, even if another session made a different project the last active one
+(#2620). This needs a client that names its session on each call: Codex and
+OpenCode 2 do, and Claude Code does through the session-aware bridge
+(`ai-memory install-mcp --client claude-code --session-aware --apply`). An
+explicit `workspace` and `project` still wins. See
+[Managed launches](auto-scope.md#managed-launches) for each wiring and its
+limits.
+
 ## What happens on each run
 
 1. The host client resolves the normal workspace/project scope and a stable
@@ -761,6 +772,10 @@ workstream keeps the history it already imported from the original.
    message before the turn. A pending single-use handoff remains additive:
    it is placed before the managed packet, and both delivery claims commit
    together only after the full handoff/packet/brief response is assembled.
+   A manual handoff that nothing ties to this project is offered by id instead
+   of being claimed (#2620): it records no source session, its `cwd` lies
+   elsewhere, and its project was a guess or predates 3.8. List it with
+   `memory_handoff_list` and accept it by id, or leave it open.
    Direct launches continue to use the same handoff path without a managed
    packet.
 4. When the child exits, ai-memory reads the native transcript store without

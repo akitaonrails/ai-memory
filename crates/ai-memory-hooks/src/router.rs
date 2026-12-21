@@ -3249,12 +3249,29 @@ async fn fetch_and_accept_handoff_at_for_caller(
     // it (#2148). Both take the same offer path #959 built for the config.
     let claim_on_start = state.claim_handoff_on_session_start
         && !crate::payload::query_flag_falsy(query.claim.as_deref());
+    // A managed launch is bound to one project, so a baton nothing ties to that
+    // project is offered by id instead of being claimed for it (#2620).
+    let uncertain_origin = match handoff.as_ref() {
+        Some(pending) if claim_on_start && managed.is_some() => {
+            state
+                .reader
+                .handoff_origin_is_uncertain(pending.scope.id, query.cwd.clone())
+                .await?
+        }
+        _ => false,
+    };
+    let claim_on_start = claim_on_start && !uncertain_origin;
     let handoff_notice = if claim_on_start {
         None
     } else {
-        handoff
-            .as_ref()
-            .map(|pending| render_handoff_notice(pending, now))
+        handoff.as_ref().map(|pending| {
+            let notice = render_handoff_notice(pending, now);
+            if uncertain_origin {
+                format!("{notice}{UNCERTAIN_HANDOFF_NOTICE}")
+            } else {
+                notice
+            }
+        })
     };
     let (handoff, admission_ctx) = if !claim_on_start {
         (None, None)
@@ -3665,6 +3682,12 @@ async fn fetch_brief(
     let ceiling = (agent == AgentKind::ClaudeCode).then_some(CLAUDE_ADDITIONAL_CONTEXT_CHARS);
     render_requested_session_brief(state, query, ws, proj, actor, caller, ceiling).await
 }
+
+/// Added to the offer when a managed start left a baton unclaimed because its
+/// origin is uncertain (#2620). Static text: it names nothing the baton holds.
+const UNCERTAIN_HANDOFF_NOTICE: &str = " It was left unclaimed because nothing \
+    recorded with it shows it was written from this project. Ask the user before \
+    accepting it; `memory_handoff_list` shows every open handoff and leaves them open.";
 
 /// Non-consuming notice for a pending handoff left unclaimed by
 /// `claim_handoff_on_session_start = false` (design: #959). Mirrors
@@ -10299,19 +10322,22 @@ pub(crate) mod tests {
         lineage_session(&state, "writer-x", Some("conv-x"), false).await;
         let id = state
             .writer
-            .insert_manual_handoff(ai_memory_core::NewHandoff {
-                workspace_id: state.workspace_id,
-                project_id: state.project_id,
-                from_session_id: Some(SessionId::from_native("writer-x")),
-                from_agent: AgentKind::ClaudeCode,
-                to_agent: None,
-                cwd: None,
-                summary: "MANUAL_WRAP_UP".into(),
-                open_questions: vec![],
-                next_steps: vec![],
-                files_touched: vec![],
-                owner_user: None,
-            })
+            .insert_manual_handoff(
+                ai_memory_core::NewHandoff {
+                    workspace_id: state.workspace_id,
+                    project_id: state.project_id,
+                    from_session_id: Some(SessionId::from_native("writer-x")),
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: None,
+                    summary: "MANUAL_WRAP_UP".into(),
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    files_touched: vec![],
+                    owner_user: None,
+                },
+                false,
+            )
             .await
             .unwrap();
         let body = lineage_start(&state, &cwd, "reader-y", Some("conv-y")).await;
@@ -25827,6 +25853,94 @@ pub(crate) mod tests {
         );
     }
 
+    /// A managed start claims a baton tied to its project and only offers one
+    /// that nothing ties there (#2620): a guessed project, or a row written
+    /// before the guess was recorded. The offer names the id and none of the
+    /// text, and accepting is left to the user.
+    #[tokio::test]
+    async fn managed_start_offers_a_handoff_of_uncertain_origin_instead_of_claiming_it() {
+        const TEXT: &str = "STRAY-TASK-2620";
+        // (recorded guess, cwd, claimed)
+        for (inferred, from_cwd, claimed) in [
+            (Some(true), None, false),
+            (None, None, false),
+            (None, Some("/tmp/elsewhere"), false),
+            (Some(false), None, true),
+            (Some(true), Some("/tmp/scratch/src"), true),
+            (None, Some("/tmp/scratch"), true),
+        ] {
+            // Control: an unmanaged start claims even a guessed baton.
+            let starts: &[bool] = if inferred == Some(true) && !claimed {
+                &[true, false]
+            } else {
+                &[true]
+            };
+            for managed in starts.iter().copied() {
+                let case = format!("{inferred:?} {from_cwd:?} managed={managed}");
+                let tmp = TempDir::new().unwrap();
+                let state = make_state(&tmp).await;
+                let handoff = NewHandoff {
+                    workspace_id: state.workspace_id,
+                    project_id: state.project_id,
+                    from_session_id: None,
+                    from_agent: AgentKind::Codex,
+                    to_agent: None,
+                    cwd: from_cwd.map(Into::into),
+                    summary: TEXT.into(),
+                    open_questions: Vec::new(),
+                    next_steps: Vec::new(),
+                    files_touched: Vec::new(),
+                    owner_user: None,
+                };
+                let id = match inferred {
+                    Some(inferred) => state.writer.insert_manual_handoff(handoff, inferred).await,
+                    None => state.writer.insert_handoff(handoff).await,
+                }
+                .unwrap();
+                let run = state
+                    .writer
+                    .prepare_workstream_run(PrepareWorkstreamRun {
+                        scope_by_id: false,
+                        workspace_id: state.workspace_id,
+                        project_id: state.project_id,
+                        repo_fingerprint: "repo".into(),
+                        worktree_fingerprint: "tree".into(),
+                        cwd: "/tmp/scratch".into(),
+                        agent: AgentKind::ClaudeCode,
+                        automatic_harness: false,
+                        available_agents: Vec::new(),
+                        selection: WorkstreamSelection::Current,
+                        lease_owner: "test".into(),
+                    })
+                    .await
+                    .unwrap();
+                let query = HandoffQuery {
+                    managed_run: managed.then(|| run.run_id.to_string()),
+                    session_id: Some("starting".into()),
+                    ..session_start_query("/tmp/scratch")
+                };
+                let body = fetch_and_accept_handoff_at(
+                    &state,
+                    query,
+                    None,
+                    Vec::new(),
+                    None,
+                    Timestamp::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap_or_default();
+                let claimed = claimed || !managed;
+                assert_eq!(!open_handoff_exists(&state).await, claimed, "{case}");
+                assert_eq!(body.contains(TEXT), claimed, "{case}: {body}");
+                if !claimed {
+                    assert!(body.contains(&id.to_string()), "{case}: {body}");
+                    assert!(body.contains("memory_handoff_list"), "{case}: {body}");
+                }
+            }
+        }
+    }
+
     async fn end_direct_codex_session(
         state: &HookState,
         tmp: &TempDir,
@@ -29100,19 +29214,22 @@ pub(crate) mod tests {
 
         state
             .writer
-            .insert_handoff(NewHandoff {
-                workspace_id: state.workspace_id,
-                project_id: state.project_id,
-                from_session_id: None,
-                from_agent: AgentKind::ClaudeCode,
-                to_agent: None,
-                cwd: None,
-                summary: "HANDOFF-MARKER".to_string(),
-                open_questions: Vec::new(),
-                next_steps: vec!["resume the curated thread".to_string()],
-                files_touched: Vec::new(),
-                owner_user: None,
-            })
+            .insert_manual_handoff(
+                NewHandoff {
+                    workspace_id: state.workspace_id,
+                    project_id: state.project_id,
+                    from_session_id: None,
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: None,
+                    summary: "HANDOFF-MARKER".to_string(),
+                    open_questions: Vec::new(),
+                    next_steps: vec!["resume the curated thread".to_string()],
+                    files_touched: Vec::new(),
+                    owner_user: None,
+                },
+                false,
+            )
             .await
             .unwrap();
 

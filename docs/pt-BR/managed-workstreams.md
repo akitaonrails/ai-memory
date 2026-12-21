@@ -702,6 +702,17 @@ Quando a execução gerenciada termina com sucesso, o fork passa a ser a sessão
 atual do Codex no workstream. As próximas execuções sem ID de sessão retomam o
 fork. O workstream conserva o histórico que já importou da sessão original.
 
+## Várias sessões gerenciadas em um servidor
+
+Enquanto uma execução está ativa, as chamadas MCP que não nomeiam escopo vão para
+o projeto em que ela foi iniciada, mesmo que outra sessão tenha tornado outro
+projeto o último ativo (#2620). Isso exige um cliente que nomeie sua sessão em
+cada chamada: o Codex e o OpenCode 2 fazem isso, e o Claude Code faz pela bridge
+com sessão (`ai-memory install-mcp --client claude-code --session-aware
+--apply`). Um `workspace` e um `project` explícitos continuam tendo precedência.
+Veja [Managed launches](../auto-scope.md#managed-launches) para cada forma de
+conexão e seus limites.
+
 ## O que acontece em cada execução
 
 1. O cliente do host resolve o escopo normal de espaço de trabalho/projeto e um fingerprint
@@ -745,6 +756,10 @@ fork. O workstream conserva o histórico que já importou da sessão original.
    usuário antes do turno. Um handoff pendente de uso único permanece aditivo:
    ele é colocado antes do pacote gerenciado, e ambas as reivindicações de entrega são confirmadas
    juntas somente após a resposta completa de handoff/pacote/resumo ser montada.
+   Um handoff manual que nada liga a este projeto é oferecido pelo id em vez de
+   ser reivindicado (#2620): ele não registra sessão de origem, seu `cwd` fica em
+   outro lugar, e seu projeto foi um palpite ou é anterior à 3.8. Liste-o com
+   `memory_handoff_list` e aceite-o pelo id, ou deixe-o aberto.
    Inicializações diretas continuam usando o mesmo caminho de handoff sem um
    pacote gerenciado.
 4. Quando o processo filho sai, o ai-memory lê o armazenamento nativo da transcrição sem

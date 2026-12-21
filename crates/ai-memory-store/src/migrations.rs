@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 128);
+        assert_eq!(version, 129);
         run(&mut conn).unwrap();
     }
 
@@ -525,6 +525,33 @@ mod tests {
             );
             assert_eq!(result.is_ok(), accepted, "{value}");
         }
+    }
+
+    /// V129 leaves every existing baton open with an unrecorded origin: NULL,
+    /// neither "named" nor "guessed", so an upgrade claims nothing (#2620).
+    #[test]
+    fn v129_leaves_existing_handoffs_open_with_an_unrecorded_origin() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 128).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO handoffs(id,workspace_id,project_id,from_agent,summary,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex','old','open',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let row: (String, Option<bool>) = conn
+            .query_row("SELECT state, scope_inferred FROM handoffs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("open".into(), None));
+        assert!(
+            conn.execute("UPDATE handoffs SET scope_inferred = 2", [])
+                .is_err()
+        );
     }
 
     /// V128 adds `to_environment` without addressing existing mail: a message

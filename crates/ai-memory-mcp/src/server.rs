@@ -5236,6 +5236,37 @@ impl AiMemoryServer {
             .await
     }
 
+    /// Whether a new handoff's project was a guess: not named, not matched by
+    /// `cwd`, and not the caller's own published session (#2620).
+    async fn handoff_scope_is_inferred(
+        &self,
+        args: &HandoffBeginArgs,
+        scope: ai_memory_store::ResolvedScope,
+        actor: &ai_memory_core::ActorKey,
+        parts: &http::request::Parts,
+    ) -> bool {
+        // Without a session id the pointer answers with the operator's latest
+        // project, whichever session published it, so that is a guess too.
+        if named_scope_args_present(args.workspace.as_deref(), args.project.as_deref())
+            || (actor.session_id.is_some()
+                && matches!(
+                    self.active_project.read_pointer(actor),
+                    ai_memory_core::ReadPointer::Session(..)
+                ))
+        {
+            return false;
+        }
+        let Some(cwd) = args.cwd.as_deref() else {
+            return true;
+        };
+        !matches!(
+            self.scope_resolver_as(Self::caller_from_parts(Some(parts)))
+                .resolve_write_scope_from_cwd_only(cwd, actor)
+                .await,
+            Ok(Some(matched)) if matched == scope
+        )
+    }
+
     /// Where the cross-project profile lives on this deployment, if it is on.
     async fn profile_share(
         &self,
@@ -8458,6 +8489,9 @@ impl AiMemoryServer {
             )
             .await?;
         let (ws, proj) = resolved_scope.scope.as_tuple();
+        let scope_inferred = self
+            .handoff_scope_is_inferred(&args, resolved_scope.scope, &aps_actor, &parts)
+            .await;
         let manifest_warning = self.refresh_promoted_scope(&resolved_scope).await;
         let scrub_all = |items: &[String]| items.iter().map(|item| s.scrub(item)).collect();
         let raw_open_questions: Vec<String> = scrub_all(&args.open_questions);
@@ -8581,7 +8615,7 @@ impl AiMemoryServer {
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
         let id = self
             .writer
-            .insert_manual_handoff(handoff)
+            .insert_manual_handoff(handoff, scope_inferred)
             .await
             .map_err(|e| {
                 Self::with_manifest_warning(
@@ -10250,6 +10284,7 @@ impl ServerHandler for AiMemoryServer {
         }
         // rmcp moves params._meta into RequestContext before dispatch.
         attach_native_session(&mut context.extensions, &context.meta);
+        let request = self.bind_to_managed_launch(request, &mut context).await;
         let request = self.fill_launch_scope_on_pointer_miss(request, &context);
         self.record_client_activity(&request.name, &context);
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
@@ -10431,6 +10466,129 @@ impl AiMemoryServer {
             .tool_profile
             .max(parse_request_tool_profile(query)?.unwrap_or_default()))
     }
+    /// Keep a managed session's unscoped calls in the project its
+    /// `ai-memory run` launch resolved (#2620).
+    ///
+    /// The run is found from the native session id the client already sends
+    /// ([`Self::caller_hook_session_id`], or Codex's per-call metadata) and the
+    /// caller's own identity, never from a run id. Nothing here grants access:
+    /// the filled scope is an ordinary explicit argument, authorized like one.
+    /// Without a live run of this operator the call is left as it was, so an
+    /// unmanaged client resolves exactly as before.
+    ///
+    /// Codex's id is attached only when it names such a run or a session the
+    /// hooks published. An unknown id would otherwise turn a hook-less Codex's
+    /// working calls into pointer mismatches (#564, #678).
+    async fn bind_to_managed_launch(
+        &self,
+        mut request: rmcp::model::CallToolRequestParams,
+        context: &mut rmcp::service::RequestContext<RoleServer>,
+    ) -> rmcp::model::CallToolRequestParams {
+        use crate::launch_scope::{fill, names_a_scope, takes_workspace_and_project};
+        use ai_memory_core::ReadPointer;
+        let OptionalParts(parts) = OptionalParts::from_extensions(&context.extensions);
+        let known = Self::caller_hook_session_id(&parts);
+        let from_codex = known.is_none();
+        let candidates = known.map_or_else(|| codex_session_ids(&context.meta), |id| vec![id]);
+        if candidates.is_empty() {
+            return request;
+        }
+        let owner = match self.deployment_distinguishes_operators().await {
+            Ok(distinguishes) => ai_memory_core::owner_stamp(
+                crate::actor::actor_from_parts(&parts)
+                    .identity_key()
+                    .as_ref(),
+                distinguishes,
+            ),
+            Err(error) => {
+                tracing::warn!(error = %error, "managed launch lookup skipped");
+                return request;
+            }
+        };
+        let user = Self::actor_key_from_parts(Some(&parts)).user;
+        for session in candidates {
+            let launch = match self
+                .reader
+                .managed_launch_scope(session.clone(), owner.clone())
+                .await
+            {
+                Ok(launch) => launch,
+                Err(error) => {
+                    tracing::warn!(error = %error, "managed launch lookup failed");
+                    None
+                }
+            };
+            let actor = ai_memory_core::ActorKey {
+                user: user.clone(),
+                session_id: Some(session.clone()),
+            };
+            let pointer = self.active_project.read_pointer(&actor);
+            if launch.is_none() && !matches!(pointer, ReadPointer::Session(..)) {
+                continue;
+            }
+            if from_codex {
+                let mut parts = parts.clone();
+                parts.extensions.insert(NativeSessionId(session));
+                context.extensions.insert(parts);
+            }
+            let Some(launch) = launch else {
+                return request;
+            };
+            // A pointer that already agrees keeps its own route, and with it
+            // the project's `[recall] default_global` preference.
+            let launch_ids = (launch.workspace_id, launch.project_id);
+            if let ReadPointer::Session(ws, proj) | ReadPointer::SharedSlot(ws, proj) = pointer
+                && (ws, proj) == launch_ids
+            {
+                return request;
+            }
+            let arguments = request.arguments.take().unwrap_or_default();
+            let eligible = !names_a_scope(&arguments)
+                && self
+                    .tool_router
+                    .get(&request.name)
+                    .is_some_and(takes_workspace_and_project)
+                && self
+                    .launch_covers_cwd(&launch, &arguments, &actor, &parts)
+                    .await;
+            request.arguments = Some(if eligible {
+                fill(arguments, &launch.workspace, &launch.project)
+            } else {
+                arguments
+            });
+            return request;
+        }
+        request
+    }
+
+    /// Whether the launch scope answers for a call's `cwd` argument. A `cwd`
+    /// that belongs to a registered checkout, or lies outside the launch
+    /// directory, is a destination the caller stated and keeps its own
+    /// resolution (#2680).
+    async fn launch_covers_cwd(
+        &self,
+        launch: &ai_memory_store::ManagedLaunchScope,
+        arguments: &rmcp::model::JsonObject,
+        actor: &ai_memory_core::ActorKey,
+        parts: &http::request::Parts,
+    ) -> bool {
+        let Some(cwd) = arguments
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        else {
+            return true;
+        };
+        launch.covers(cwd)
+            && matches!(
+                self.scope_resolver_as(Self::caller_from_parts(Some(parts)))
+                    .resolve_write_scope_from_cwd_only(cwd, actor)
+                    .await,
+                Ok(None)
+            )
+    }
+
     /// Fill a session-aware bridge's launch-directory scope into an unscoped
     /// call when the caller's own keyed active-project pointer does not
     /// resolve (#2005; see [`crate::launch_scope`]). A pointer the hooks
@@ -12089,6 +12247,33 @@ fn attach_native_session(
         .extensions
         .insert(NativeSessionId(session_id.to_owned()));
     extensions.insert(parts);
+}
+
+/// The native session ids Codex names on a `tools/call`, most specific to the
+/// hooks first. Codex sends them in `_meta` on every call and never on
+/// `initialize` (observed on 0.179.0; the lifecycle hooks report the same
+/// `session_id`). They only name a session, so callers must match them against
+/// recorded state before using them.
+fn codex_session_ids(meta: &rmcp::model::RequestMetaObject) -> Vec<String> {
+    let Some(turn) = meta
+        .get("x-codex-turn-metadata")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for key in ["session_id", "thread_id"] {
+        if let Some(id) = turn
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
 }
 
 /// Tool-handler extractor for the request `Parts`. Unlike rmcp's

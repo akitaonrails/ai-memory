@@ -160,12 +160,12 @@ pub use users::{LoginUser, TOKEN_HASH_LEN, TOKEN_RAW_LEN, TokenPepper, hash_toke
 pub use web_sessions::{LiveWebSession, WebSession, hash_session_secret};
 pub use workstream::{
     FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
-    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
-    ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
-    NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession, PrepareWorkstreamRun,
-    PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream, RenewedAttachLease,
-    StoredManagedRunStatus, StoredWorkstreamSummary, WorkstreamOperationalStatus,
-    WorkstreamSelection, WorkstreamSelector,
+    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedLaunchScope,
+    ManagedRunAuthority, ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink,
+    ManagedSessionBoundary, NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession,
+    PrepareWorkstreamRun, PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream,
+    RenewedAttachLease, StoredManagedRunStatus, StoredWorkstreamSummary,
+    WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
 };
 pub use writer::{LinkRepairSummary, StartupContextAcceptance, WriterHandle};
 

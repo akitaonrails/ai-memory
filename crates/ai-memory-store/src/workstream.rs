@@ -412,6 +412,99 @@ pub(crate) fn pinned_hook_scope(
     )))
 }
 
+/// The project an `ai-memory run` launch resolved, found from the native
+/// session it is running (#2620).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedLaunchScope {
+    /// Workspace of the run's workstream.
+    pub workspace_id: WorkspaceId,
+    /// Project of the run's workstream.
+    pub project_id: ProjectId,
+    /// Current name of that workspace.
+    pub workspace: String,
+    /// Current name of that project.
+    pub project: String,
+    /// Directory the run was launched in.
+    pub cwd: String,
+}
+
+impl ManagedLaunchScope {
+    /// Whether `cwd` is the launch directory or inside it.
+    #[must_use]
+    pub fn covers(&self, cwd: &str) -> bool {
+        crate::reader::cwd_within(&self.cwd, cwd)
+    }
+}
+
+/// Resolve [`ManagedLaunchScope`] for one operator's native session.
+///
+/// Only a live lease with a linked session counts: a finished, expired or
+/// lapsed run stops binding, and so does another operator's. A session the
+/// hooks attached themselves (`hook-attach:`) is a direct launch, which keeps
+/// following its hooks. A run opened with a `--project` name can differ from
+/// the project capture records the session in; such a run is skipped, so
+/// recall never splits from capture. A run selected by id pins capture too and
+/// needs no such check. Two live runs of different projects claiming one
+/// session answer `None` rather than a guess.
+pub(crate) fn managed_launch_scope(
+    conn: &Connection,
+    native_session_id: &str,
+    owner_user: Option<&str>,
+) -> StoreResult<Option<ManagedLaunchScope>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT w.workspace_id, w.project_id, ws.name, p.name, w.cwd \
+         FROM managed_runs r \
+         JOIN workstreams w ON w.id = r.workstream_id \
+         JOIN workspaces ws ON ws.id = w.workspace_id \
+         JOIN projects p ON p.id = w.project_id \
+         WHERE r.state = 'active' AND r.lease_expires_at > ?1 \
+           AND r.native_session_id = ?2 AND r.native_session_linked_at IS NOT NULL \
+           AND r.owner_user IS ?3 AND r.lease_owner NOT LIKE 'hook-attach:%' \
+           AND (r.scope_by_id = 1 OR NOT EXISTS ( \
+                SELECT 1 FROM sessions s WHERE s.id = ?4 \
+                  AND (s.workspace_id <> w.workspace_id OR s.project_id <> w.project_id)))",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            Timestamp::now().as_microsecond(),
+            native_session_id,
+            owner_user,
+            ai_memory_core::SessionId::from_native(native_session_id).as_bytes(),
+        ],
+        |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let mut found: Option<ManagedLaunchScope> = None;
+    for row in rows {
+        let (workspace_id, project_id, workspace, project, cwd) = row?;
+        let scope = ManagedLaunchScope {
+            workspace_id: WorkspaceId::from_slice(&workspace_id)?,
+            project_id: ProjectId::from_slice(&project_id)?,
+            workspace,
+            project,
+            cwd,
+        };
+        match &found {
+            Some(first)
+                if (first.workspace_id, first.project_id)
+                    != (scope.workspace_id, scope.project_id) =>
+            {
+                return Ok(None);
+            }
+            Some(_) => {}
+            None => found = Some(scope),
+        }
+    }
+    Ok(found)
+}
+
 /// Store-level finish input after the raw segment has been made durable.
 #[derive(Debug, Clone)]
 pub struct FinishWorkstreamRun {

@@ -440,6 +440,12 @@ version in [`docs/changelog/`](docs/changelog/):
   `install-hooks`, `install-mcp`, `setup`, `backup-agents`, `restore-agents`,
   `doctor`, and transcript backfill followed `QWEN_HOME`. Verified against
   Qwen Code 0.29.6. (#2771)
+- Added an offer for manual handoffs of uncertain origin at a managed session
+  start. When a handoff records no source session, its `cwd` lies outside the
+  project, and its project was guessed or never recorded, `ai-memory run` now
+  announces its id and leaves it open instead of claiming it. Migration V129
+  records whether a new handoff's project was guessed. Handoffs written before
+  the upgrade may need one accept by id. (#2620)
 
 ### Changed
 
@@ -477,6 +483,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed two `ai-memory run` sessions on one server reading and writing each
+  other's memory. MCP calls that name no scope now go to the project the run was
+  launched in, whichever project was active last and also after Claude Code's
+  `/clear`. This covers Codex over direct HTTP, whose session id is now read
+  from the metadata it sends on each tool call, OpenCode 2, and Claude Code or
+  Muse through the session-aware bridge. An explicit scope still wins, the scope
+  is authorized as usual, and an unmanaged Codex whose hooks publish its session
+  now resolves to its own project too. A static HTTP entry that names no
+  session, such as Claude Code without the bridge, is not covered. (#2620)
 - Fixed `memory_message_send` and `/messages/send` accepting an empty or
   whitespace-only `to_environment` and queuing the message as shared mail
   any client could claim. An explicit blank label is now refused and nothing
