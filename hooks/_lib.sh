@@ -497,8 +497,11 @@ ai_memory_antigravity_is_initial_invocation() {
 ai_memory_managed_qs() {
     if [ -n "${AI_MEMORY_RUN_ID:-}" ]; then
         printf '&managed_run=%s' "$(ai_memory_url_encode "$AI_MEMORY_RUN_ID")"
-        _ammq_cwd=""
-        [ -z "${1:-}" ] || _ammq_cwd=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || _ammq_cwd=""
+        # A Windows spelling (C:\repo under Git Bash) is what the run recorded.
+        case "${1:-}" in
+            /*) _ammq_cwd=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || _ammq_cwd="" ;;
+            *) _ammq_cwd="" ;;
+        esac
         if [ -n "$_ammq_cwd" ] && [ "$_ammq_cwd" != "$1" ]; then
             printf '&managed_cwd=%s' "$(ai_memory_url_encode "$_ammq_cwd")"
         fi
