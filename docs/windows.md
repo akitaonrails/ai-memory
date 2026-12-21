@@ -496,16 +496,15 @@ ending in `service-host`) and its `--data-dir` is the data dir being
 uninstalled; a value someone else put under the same name, or the entry of
 another install, is left in place.
 
-`setup` and `uninstall` read and write the value through the registry API
-rather than running `reg.exe`. Endpoint protection that watches for
-persistence (Bitdefender's Advanced Threat Control, for one) treats an
-unsigned program running `reg.exe add` on the `Run` key as malicious and
-quarantines it (#1280).
+`setup` and `uninstall` read and write the value through the registry API;
+they do not run `reg.exe`. Earlier builds ran `reg.exe add` on the `Run` key,
+and Bitdefender's Advanced Threat Control quarantined the unsigned
+`ai-memory.exe` after it (#1280).
 
-Stopping the host avoids `taskkill` for the same reason. `setup` and
-`uninstall` write `<data dir>\service-host.stop`; the host checks for it
-four times a second, kills the server through the process handle it already
-holds, and exits. Only when the host has not exited after ten seconds (a host
+To stop the host, `setup` and `uninstall` write
+`<data dir>\service-host.stop`; the host checks for it four times a second,
+kills the server through the process handle it already holds, and exits, so
+normally no `taskkill` runs. Only when the host has not exited after ten seconds (a host
 started by an older binary, or a hung one), or when the server outlived its
 host, do they fall back to `taskkill /T /F` on the recorded process ids,
 after checking that each id still belongs to the same ai-memory process.
@@ -525,18 +524,21 @@ Behaviour-based endpoint protection watches for programs that make
 themselves start at logon, and `ai-memory.exe` is unsigned. Bitdefender's
 Advanced Threat Control has quarantined it after `setup` wrote the logon
 entry ([#1280](https://github.com/akitaonrails/ai-memory/issues/1280)).
-`setup` avoids the signals known to weigh in that decision:
+If you or your administrator are deciding whether to allow it, this is what
+`setup` does to keep the server running:
 
-- It writes and reads the `Run` value through the registry API. It never
-  runs `reg.exe add` on the `Run` key.
+- It writes and reads one `Run` value, `ai-memory`, through the registry API.
+  It does not run `reg.exe add` on the `Run` key.
 - The value holds plain paths, without the `\\?\` prefix a canonical path
-  carries.
-- Stopping the host is cooperative (#1300): the host stops the server through
-  a request file in the data dir, as described above, and `taskkill` runs
-  only as the fallback for a host that does not answer.
+  carries. It names the `ai-memory.exe` you ran, the data dir and the config
+  file.
+- To stop the host, it writes a request file in the data dir, as described
+  above (#1300). It runs `taskkill` only as the fallback for a host that does
+  not answer.
 
-That lowers the odds but guarantees nothing; a product can still flag an
-unsigned binary on its own rules.
+A security product may still flag the program, because it is unsigned and
+starts itself at logon, and each product applies its own rules. Pass
+`--no-service` to `setup` if you do not want the logon entry.
 
 **How to tell.** A quarantine removes `ai-memory.exe` and leaves the `Run`
 value behind. The server then never starts at logon, and the hooks keep

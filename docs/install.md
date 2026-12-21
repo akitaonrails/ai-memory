@@ -196,6 +196,13 @@ runs, in order, the commands a native install otherwise needs one by one:
    `config.toml` and re-run setup; update an explicit `server_url` too.
    OpenCode's background service also defaults to port 49374 and can be moved
    with `opencode service set port <free-port>`.
+   When that server will download the local embedding model on its next start,
+   the plan says so: the model, its approximate size, where it comes from and
+   goes to, and that setting `embedding_provider = "none"` turns it off. The
+   line is absent when embeddings are off, another provider is configured, the
+   files are already in place, or no server start follows (one already answers,
+   or it is on another machine). `ai-memory init` prints the same notice when it
+   writes a new config.
 3. For each agent: `install-mcp --apply`, `install-hooks --apply` and
    `install-skills --scope global`. With no `--agent`, `setup` wires every
    harness whose session store or MCP config exists under your home, using the

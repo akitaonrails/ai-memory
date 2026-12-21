@@ -469,6 +469,12 @@ pub struct Config {
     /// make installers overwrite an intentional default URL (#1269 follow-up).
     #[serde(skip)]
     pub server_url_explicit: bool,
+    /// The embedding keys the config file itself names, without the process
+    /// environment. A user service starts from that file and not from the
+    /// shell `setup` runs in, so `setup` reads these to say what the service
+    /// will download (#2772).
+    #[serde(skip)]
+    pub(crate) embedding_in_file: EmbeddingInFile,
     /// Optional override for the GitHub Releases base URL used by
     /// `ai-memory upgrade` (archive + `.sha256` download). Empty/unset
     /// means `https://github.com/akitaonrails/ai-memory/releases`. Set via
@@ -1902,6 +1908,7 @@ impl Default for Config {
             tcp_keepalive_secs: DEFAULT_TCP_KEEPALIVE_SECS,
             server_url: DEFAULT_SERVER_URL.into(),
             server_url_derived_from_bind: false,
+            embedding_in_file: EmbeddingInFile::default(),
             server_url_explicit: false,
             release_base_url: None,
             base_path: String::new(),
@@ -3071,6 +3078,13 @@ fn apply_run_require_server_env(config: &mut Config, raw: Option<&str>) {
     }
 }
 
+/// See [`Config::embedding_in_file`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EmbeddingInFile {
+    pub(crate) provider: Option<String>,
+    pub(crate) model: Option<String>,
+}
+
 /// Configured post-fusion reranking backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RerankerBackend {
@@ -3159,6 +3173,14 @@ impl Config {
                     .find_value("server_url")
                     .is_ok());
         config.server_url_explicit = explicit_server_url;
+        if resolved_config_path.exists() {
+            let file = Figment::from(Toml::file(&resolved_config_path));
+            let named = |key: &str| file.extract_inner::<String>(key).ok();
+            config.embedding_in_file = EmbeddingInFile {
+                provider: named("embedding_provider"),
+                model: named("embedding_model"),
+            };
+        }
         if let Some(server_url) = runtime_env.server_url.clone() {
             config.server_url = server_url;
         }

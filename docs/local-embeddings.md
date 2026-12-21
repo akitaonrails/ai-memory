@@ -24,7 +24,8 @@ checksum-pinned 384-dim models:
 `embedding_provider` configured gets local embeddings (`all-MiniLM-L6-v2`)
 automatically, on a best-effort basis. The model downloads in the
 background on the first start (hybrid search enables on the next restart)
-and existing pages are backfilled automatically. A host that cannot fetch
+and existing pages are backfilled automatically. `ai-memory setup` and
+`ai-memory init` announce the download before that start. A host that cannot fetch
 the model (or a slim build without the feature) keeps the FTS-only
 behaviour with a warning. Opt out with `embedding_provider = "none"`; an
 explicitly configured provider is never overridden.

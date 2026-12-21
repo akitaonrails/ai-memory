@@ -153,7 +153,16 @@ pub(crate) struct InitOutcome {
 /// Returns an error if directories cannot be created or the config file
 /// cannot be written.
 pub fn run(config: &Config, args: InitArgs, config_path: Option<&Path>) -> Result<()> {
-    initialize(config, &args, config_path).map(|_| ())
+    let outcome = initialize(config, &args, config_path)?;
+    // `setup` puts this in its plan. Here the server is started by hand or by
+    // a packaged service, so a new config is the last place to say it.
+    if outcome.config_written
+        && let Some(download) =
+            super::model_download::pending(&config.i18n, config, &outcome.config_path)
+    {
+        println!("{}", download.notice);
+    }
+    Ok(())
 }
 
 /// [`run`], reporting what it did.

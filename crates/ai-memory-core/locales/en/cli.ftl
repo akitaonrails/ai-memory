@@ -622,6 +622,8 @@ cli-setup-create-the-data-dir-and-write-with-a-new-root-bearer-token-in-auth-tok
 cli-setup-keep-the-existing-install-at = { "  " }- keep the existing install at { $value0 } ({ $value1 })
 cli-setup-install-and-start-a-at = { "  " }- install and start a { $value0 } at { $value1 }{ $value2 }
 cli-setup-service-reason-2 = { "  " }- service: { $value0 }
+cli-setup-model-download = When the server next starts, it downloads the local embedding model { $value0 } (about { $value1 } MB) from { $value2 } to { $value3 }. The request sends none of your data; Hugging Face sees your IP address and the time. To turn it off, set `embedding_provider = "none"` in { $value4 } before the server starts.
+cli-setup-model-download-no-config = That file does not exist yet: run `ai-memory init` to create it, edit it, then run `ai-memory setup`.
 cli-setup-wire-no-agent-none-name-one-with-agent-name = { "  " }- wire no agent: none { $value0 }; name one with --agent <name>
 cli-setup-wire-these-agents = { "  " }- wire these agents:
 cli-setup-number-name-leave-it-to-its-enabled-ai-memory-plugin-which-carries-the-hooks = { "      " }{ $value0 }. { $value1 }: leave it to its enabled ai-memory plugin ({ $value2 }), which carries the hooks, MCP entry and skills

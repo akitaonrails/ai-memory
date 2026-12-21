@@ -31,7 +31,9 @@ with zero query or snippet egress, backed by a one-time SHA-256-pinned
 download (~250 MB) from `huggingface.co` into `<data_dir>/models/hs-rerank-1/`
 if not pre-seeded. Nothing stored is sent; each transfer is a download, so your
 host's address and the timing of the request are visible to Hugging Face and
-its CDN, and no content goes with them. To avoid the download entirely, set
+its CDN, and no content goes with them. `ai-memory setup` names the embedding
+download in its plan, and `ai-memory init` prints it when it writes a new
+config, before any server starts. To avoid the download entirely, set
 `embedding_provider = "none"` (and leave `reranker` unset), or pre-seed the
 files offline as [`docs/airgapped-install.md`](docs/airgapped-install.md) and
 [`docs/local-embeddings.md`](docs/local-embeddings.md) describe.

@@ -3,8 +3,8 @@
 **Status: ai-memory releases are not code signed yet.** The project intends to
 sign its Windows releases through SignPath Foundation, which gives open source
 projects a certificate at no cost. The project applied on 2026-12-20 and is
-waiting for a decision, so no certificate has been granted. Until a release's notes say it is signed,
-treat every `ai-memory.exe` as unsigned and
+waiting for a decision, so no certificate has been granted. Until a release's
+notes say it is signed, treat every `ai-memory.exe` as unsigned and
 [check its checksum](#checking-a-download-today). Progress is tracked in
 [#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
 
@@ -29,14 +29,18 @@ Windows will then show "SignPath Foundation" as the publisher of
 | Role | Members | What the role does |
 |---|---|---|
 | Authors | [@akitaonrails](https://github.com/akitaonrails) | Can change the repository without another person's review. This is the only account with write access. |
-| Reviewers | [@akitaonrails](https://github.com/akitaonrails) | Reviews every change proposed by anyone else before it is merged. |
+| Reviewers | [@akitaonrails](https://github.com/akitaonrails) | Reviews every pull request from anyone else and records the result as a GitHub review before merging it, starting on 2026-12-20. |
 | Approvers | [@akitaonrails](https://github.com/akitaonrails) | Approves or denies each signing request by hand. |
 
 Everyone else contributes through
 [pull requests](https://github.com/akitaonrails/ai-memory/pulls). Reviews cover
 build scripts and CI workflows as well as source code, because a signature
-vouches for what those produce. Every account in the table must use multi-factor
-authentication on GitHub and on SignPath.
+vouches for what those produce. Pull requests merged before that date may not have
+a GitHub review recorded.
+
+Every account in the table must use multi-factor authentication. It is on for the
+GitHub account. The SignPath account does not exist yet and will have it from the
+day it is created.
 
 ## What gets signed
 
@@ -58,9 +62,11 @@ telemetry, analytics or crash reporting, and it never checks for updates in the
 background. What it records goes to the ai-memory server you configure, which by
 default runs on your own machine at `127.0.0.1:49374`.
 
-One transfer happens by default without being asked for: the first server start
-downloads an embedding model from Hugging Face. It sends none of your data, but
-Hugging Face and its CDN see your IP address and the time of the request.
+One transfer happens by default: the first server start downloads an embedding
+model from Hugging Face. It sends none of your data, but Hugging Face and its CDN
+see your IP address and the time of the request. `ai-memory setup` and
+`ai-memory init` say so before that start, with the setting that turns it off.
+Releases up to and including 3.7.6 do not show that notice.
 
 | Connection | Default | What is sent | How to turn it off |
 |---|---|---|---|

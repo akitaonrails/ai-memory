@@ -714,6 +714,7 @@ setup-web-data-dir = Directorio de datos
 setup-web-config = Configuración
 setup-web-state = Estado
 setup-web-service = Servicio
+setup-web-model-download = Descarga del modelo
 setup-web-agents = Agentes
 setup-web-no-agent-was-detected-pick-one-below = No se detectó ningún agente. Elegí uno abajo.
 setup-web-other-supported-agents = Otros agentes compatibles

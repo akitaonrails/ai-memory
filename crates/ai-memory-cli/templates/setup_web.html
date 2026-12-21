@@ -63,6 +63,7 @@ pre#log { background: var(--bg); border: 1px solid var(--line); border-radius: 8
         <dt>{{ i18n.text("setup-web-config") }}</dt><dd><code id="config-path"></code></dd>
         <dt>{{ i18n.text("setup-web-state") }}</dt><dd id="fresh"></dd>
         <dt>{{ i18n.text("setup-web-service") }}</dt><dd id="service"></dd>
+        <dt id="model-download-label" hidden>{{ i18n.text("setup-web-model-download") }}</dt><dd id="model-download" hidden></dd>
       </dl>
     </section>
 
@@ -129,6 +130,11 @@ pre#log { background: var(--bg); border: 1px solid var(--line); border-radius: 8
     text("service", plan.service.action === "install"
       ? {{ i18n.js_two("setup-web-install-service", "{manager}", "{path}")|safe }}.replace("{manager}",plan.service.manager).replace("{path}",function(){return plan.service.path;})
       : plan.service.reason);
+    if (plan.model_download) {
+      text("model-download", plan.model_download.notice);
+      $("model-download-label").hidden = false;
+      $("model-download").hidden = false;
+    }
     var agents = $("agents");
     plan.agents.forEach(function (agent) {
       var label = document.createElement("label");

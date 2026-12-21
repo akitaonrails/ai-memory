@@ -447,6 +447,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Named the local embedding model download before it happens. `ai-memory setup`
+  (terminal, `--plan --json` and `--web`), `ai-memory init` and the macOS menu
+  bar app now say which model the next server start downloads, its approximate
+  size and source, that no user data is sent, and that
+  `embedding_provider = "none"` turns it off. Nothing is shown when no download
+  will happen. `docs/windows.md` now also describes what `setup` does on Windows
+  in terms an antivirus administrator can check. (#2772)
 - Fixed two `ai-memory run` sessions on one server reading and writing each
   other's memory. MCP calls that name no scope now go to the project the run was
   launched in, whichever project was active last and also after Claude Code's

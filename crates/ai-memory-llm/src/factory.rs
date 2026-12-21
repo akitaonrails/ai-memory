@@ -273,6 +273,25 @@ pub struct EmbedderConfig {
     pub timeout_secs: Option<u64>,
 }
 
+impl EmbedderConfig {
+    /// The `models/` root and model a server start has to download for this
+    /// config, or `None` when the provider is not `local` or every file is
+    /// already there.
+    ///
+    /// # Errors
+    /// An unknown local model name.
+    pub fn pending_local_download(
+        &self,
+    ) -> LlmResult<Option<(&std::path::Path, &'static crate::LocalModelSpec)>> {
+        let (EmbedderChoice::Local, Some(models_dir)) = (self.provider, self.models_dir.as_deref())
+        else {
+            return Ok(None);
+        };
+        let spec = crate::resolve_local_model(&self.model)?;
+        Ok((!crate::model_present_for(models_dir, spec)).then_some((models_dir, spec)))
+    }
+}
+
 /// Construct an `Arc<dyn Embedder>` from the config.
 ///
 /// # Errors
