@@ -934,6 +934,29 @@ pub(crate) enum WriteCmd {
         id: ApiCredentialId,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    InsertOAuthCode {
+        code_hash: [u8; TOKEN_HASH_LEN],
+        code: crate::oauth::NewAuthorizationCode,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
+    ExchangeOAuthCode {
+        code_hash: [u8; TOKEN_HASH_LEN],
+        binding: crate::oauth::CodeBinding,
+        code_verifier: String,
+        tokens: crate::oauth::NewTokenPair,
+        reply: oneshot::Sender<StoreResult<crate::oauth::ExchangeOutcome>>,
+    },
+    RefreshOAuthTokens {
+        refresh_hash: [u8; TOKEN_HASH_LEN],
+        client_id: String,
+        resource: String,
+        tokens: crate::oauth::NewTokenPair,
+        reply: oneshot::Sender<StoreResult<crate::oauth::RefreshOutcome>>,
+    },
+    TouchOAuthGrant {
+        grant_id: uuid::Uuid,
+        reply: oneshot::Sender<StoreResult<bool>>,
+    },
     TouchApiCredential {
         id: ApiCredentialId,
         reply: oneshot::Sender<StoreResult<bool>>,
@@ -4398,6 +4421,85 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Store an OAuth authorization code (and prune expired OAuth rows).
+    ///
+    /// # Errors
+    /// Writer closed / SQL.
+    pub async fn insert_oauth_code(
+        &self,
+        code_hash: [u8; TOKEN_HASH_LEN],
+        code: crate::oauth::NewAuthorizationCode,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::InsertOAuthCode {
+            code_hash,
+            code,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Redeem an OAuth authorization code for a grant and a token pair.
+    ///
+    /// # Errors
+    /// Writer closed / SQL.
+    pub async fn exchange_oauth_code(
+        &self,
+        code_hash: [u8; TOKEN_HASH_LEN],
+        binding: crate::oauth::CodeBinding,
+        code_verifier: String,
+        tokens: crate::oauth::NewTokenPair,
+    ) -> StoreResult<crate::oauth::ExchangeOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ExchangeOAuthCode {
+            code_hash,
+            binding,
+            code_verifier,
+            tokens,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Rotate an OAuth refresh token (single use; reuse revokes the grant).
+    ///
+    /// # Errors
+    /// Writer closed / SQL.
+    pub async fn refresh_oauth_tokens(
+        &self,
+        refresh_hash: [u8; TOKEN_HASH_LEN],
+        client_id: String,
+        resource: String,
+        tokens: crate::oauth::NewTokenPair,
+    ) -> StoreResult<crate::oauth::RefreshOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RefreshOAuthTokens {
+            refresh_hash,
+            client_id,
+            resource,
+            tokens,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Touch `oauth_grants.last_used_at`.
+    ///
+    /// # Errors
+    /// Writer closed / SQL.
+    pub async fn touch_oauth_grant(&self, grant_id: uuid::Uuid) -> StoreResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::TouchOAuthGrant {
+            grant_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Touch `api_credentials.last_used_at`.
     ///
     /// # Errors
@@ -6590,6 +6692,57 @@ fn worker_loop(
                     preview.as_deref(),
                 );
                 send_or_warn(reply, result, "rotate_api_credential");
+            }
+            WriteCmd::InsertOAuthCode {
+                code_hash,
+                code,
+                reply,
+            } => {
+                let result = crate::oauth::insert_authorization_code(
+                    &mut conn,
+                    crate::reader::now_us(),
+                    &code_hash,
+                    &code,
+                );
+                send_or_warn(reply, result, "insert_oauth_code");
+            }
+            WriteCmd::ExchangeOAuthCode {
+                code_hash,
+                binding,
+                code_verifier,
+                tokens,
+                reply,
+            } => {
+                let result = crate::oauth::exchange_authorization_code(
+                    &mut conn,
+                    crate::reader::now_us(),
+                    &code_hash,
+                    &binding,
+                    &code_verifier,
+                    &tokens,
+                );
+                send_or_warn(reply, result, "exchange_oauth_code");
+            }
+            WriteCmd::RefreshOAuthTokens {
+                refresh_hash,
+                client_id,
+                resource,
+                tokens,
+                reply,
+            } => {
+                let result = crate::oauth::refresh_tokens(
+                    &mut conn,
+                    crate::reader::now_us(),
+                    &refresh_hash,
+                    &client_id,
+                    &resource,
+                    &tokens,
+                );
+                send_or_warn(reply, result, "refresh_oauth_tokens");
+            }
+            WriteCmd::TouchOAuthGrant { grant_id, reply } => {
+                let result = crate::oauth::touch_grant(&conn, crate::reader::now_us(), grant_id);
+                send_or_warn(reply, result, "touch_oauth_grant");
             }
             WriteCmd::RevokeApiCredential { id, reply } => {
                 let result = api_credentials::revoke_api_credential(&conn, id);

@@ -16955,6 +16955,24 @@ impl ReaderPool {
         .await
     }
 
+    /// Resolve an OAuth access token to its user for `resource`. `None` for
+    /// an unknown, expired or revoked token, another resource, or a user the
+    /// grant's sign-in method no longer allows.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn find_oauth_access_user(
+        &self,
+        access_hash: [u8; TOKEN_HASH_LEN],
+        resource: String,
+    ) -> StoreResult<Option<crate::OAuthAccessUser>> {
+        let now = now_us();
+        self.with_conn(move |conn| {
+            crate::oauth::find_access_user(conn, now, &access_hash, &resource)
+        })
+        .await
+    }
+
     /// Look up a user by exact-match username. Used by admin endpoints
     /// that accept username on the wire.
     ///

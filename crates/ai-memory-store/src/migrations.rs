@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 129);
+        assert_eq!(version, 130);
         run(&mut conn).unwrap();
     }
 
@@ -525,6 +525,36 @@ mod tests {
             );
             assert_eq!(result.is_ok(), accepted, "{value}");
         }
+    }
+
+    /// V130 adds the empty OAuth tables, and a key-method grant must name its
+    /// credential (and a password grant must not).
+    #[test]
+    fn v130_adds_oauth_tables_over_v129() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 129).unwrap();
+        run(&mut conn).unwrap();
+        for table in ["oauth_codes", "oauth_grants", "oauth_tokens"] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        conn.execute_batch("INSERT INTO users(id,username,created_at) VALUES(zeroblob(16),'u',1);")
+            .unwrap();
+        let grant = |method: &str, credential: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO oauth_grants(id,user_id,client_id,resource,scope,method,\
+                     api_credential_id,created_at) \
+                     VALUES(randomblob(16),zeroblob(16),'c','r','mcp','{method}',{credential},1)"
+                ),
+                [],
+            )
+        };
+        assert!(grant("api_key", "NULL").is_err());
+        assert!(grant("password", "zeroblob(16)").is_err());
+        assert!(grant("password", "NULL").is_ok());
     }
 
     /// V129 leaves every existing baton open with an unrecorded origin: NULL,
