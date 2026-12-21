@@ -88,18 +88,19 @@ pub(crate) async fn handler(
                 .contains("mermaid")
                 .then(|| diagram_slots.try_acquire_owned().ok())
                 .flatten();
-            Some(markdown::render_document(
+            let rendered = markdown::render_document(
                 body,
                 &workspace,
                 &project,
                 &page_path,
                 &|link| wiki.page_file_exists(ws, proj, link),
                 diagram_permit.is_some().then_some(&locale),
-            ))
+            );
+            Some((doc.body, rendered))
         }
     };
-    let rendered = match tokio::task::spawn_blocking(render).await {
-        Ok(Some(rendered)) => rendered,
+    let (source, rendered) = match tokio::task::spawn_blocking(render).await {
+        Ok(Some(page)) => page,
         Ok(None) => return not_found_response(&i18n),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -195,7 +196,7 @@ pub(crate) async fn handler(
         supersedes_path,
         supersedes_href,
         body_html: rendered.html,
-        markdown: markdown_doc.body,
+        markdown: source,
         history_href,
         outline,
         cited_by,
