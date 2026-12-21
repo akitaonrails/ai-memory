@@ -101,7 +101,8 @@ pub(crate) async fn handler(
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
     let viewer = super::caller_from_auth(level, viewer);
-    let mut scope = match non_empty(params.scope.as_deref()) {
+    let mut scope = match params.scope.as_deref().map(str::trim) {
+        Some("") => None,
         Some(value) => match value.split_once('/') {
             Some((workspace, project)) if !workspace.is_empty() && !project.is_empty() => {
                 Some((workspace.to_owned(), project.to_owned()))

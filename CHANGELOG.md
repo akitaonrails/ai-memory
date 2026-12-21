@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Honored the web search's All projects selection when an empty `scope`
+  appears alongside older `workspace` and `project` query parameters.
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
