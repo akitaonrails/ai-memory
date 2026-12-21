@@ -287,13 +287,48 @@ ai_memory_after_key() {
         END { exit !found }'
 }
 
+# Like ai_memory_after_key, but only for a key of the outermost object: the
+# same key inside a tool call's arguments or result does not count. The cheap
+# search first keeps the character walk off payloads without the key.
+ai_memory_after_top_level_key() {
+    _am_top_payload=$(cat)
+    case "$_am_top_payload" in
+        *"\"$1\""*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$_am_top_payload" | LC_ALL=C awk -v k="$1" '
+        { buf = buf $0 "\n" }
+        END {
+            len = length(buf)
+            depth = 0
+            for (i = 1; i <= len; i++) {
+                c = substr(buf, i, 1)
+                if (c == "{" || c == "[") { depth++; continue }
+                if (c == "}" || c == "]") { depth--; continue }
+                if (c != "\"") continue
+                start = i + 1
+                for (i++; i <= len; i++) {
+                    c = substr(buf, i, 1)
+                    if (c == "\\") { i++; continue }
+                    if (c == "\"") break
+                }
+                if (depth != 1 || i - start != length(k) || substr(buf, start, i - start) != k) continue
+                rest = substr(buf, i + 1)
+                if (rest ~ /^[ \t\r\n]*:/) { print rest; exit 0 }
+            }
+            exit 1
+        }'
+}
+
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
     # Antigravity documents `cwd` as the agent's default working directory
     # for commands and `workspacePaths` as the mounted workspaces
     # (https://antigravity.google/docs/hooks). A tool call on a file outside
     # the repository moves `cwd` there, so `workspacePaths[0]` wins and `cwd`
-    # is the fallback when it is missing or empty (#2888).
+    # is the fallback when it is missing or empty (#2888). Only the payload's
+    # own key outranks `cwd`, as in the native hook: a tool argument or result
+    # with that name must not move the event to another project.
     _am_workspace_keys=workspacePaths
     # Cursor stamps `cursor_version` on every hook payload (including when
     # running `~/.claude/settings.json` hooks). Its tool events send a
@@ -304,7 +339,7 @@ ai_memory_extract_cwd() {
         _am_workspace_keys="workspace_roots workspacePaths"
     fi
     for key in $_am_workspace_keys; do
-        rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
+        rest=$(printf '%s' "$payload" | ai_memory_after_top_level_key "$key") || continue
         raw=$(printf '%s' "$rest" \
             | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
             | head -n 1)

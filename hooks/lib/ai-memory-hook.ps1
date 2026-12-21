@@ -16,6 +16,33 @@ function Write-AiMemoryStdout {
     [Console]::Out.Write($Text)
 }
 
+# The first string of the array under a key of the payload's outermost object,
+# for a payload ConvertFrom-Json refuses. It reads strings and brackets only and
+# counts the nesting, so the same key inside a tool call's arguments or result
+# does not count.
+function Get-AiMemoryTopLevelArrayPath {
+    param([string] $Payload, [string] $Name)
+    $Key = '"' + $Name + '"'
+    if (-not $Payload.Contains($Key)) { return $null }
+    $Value = [regex] '\G\s*:\s*\[\s*"([^"]+)"'
+    $Depth = 0
+    $Token = ([regex] '(?s)"(?>[^"\\]+|\\.)*"|[{}\[\]]').Match($Payload)
+    while ($Token.Success) {
+        if ($Token.Length -gt 1) {
+            if ($Depth -eq 1 -and $Token.Value -ceq $Key) {
+                $Found = $Value.Match($Payload, $Token.Index + $Token.Length)
+                if ($Found.Success) { return $Found.Groups[1].Value }
+            }
+        } elseif ($Token.Value -eq '{' -or $Token.Value -eq '[') {
+            $Depth++
+        } else {
+            $Depth--
+        }
+        $Token = $Token.NextMatch()
+    }
+    return $null
+}
+
 function Get-AiMemoryCwd {
     param([string] $Payload, [string] $Agent = "")
     if (-not $Payload) { return $null }
@@ -59,8 +86,8 @@ function Get-AiMemoryCwd {
     $IsCursorRegex = $IsCursorAgent -or [regex]::IsMatch($Payload, '"cursor_version"\s*:\s*"[^"\s][^"]*"')
     $WorkspaceKeys = if ($IsCursorRegex) { @("workspace_roots", "workspacePaths") } else { @("workspacePaths") }
     foreach ($Name in $WorkspaceKeys) {
-        $workspaceMatch = [regex]::Match($Payload, '"' + $Name + '"\s*:\s*\[\s*"([^"]+)"')
-        if ($workspaceMatch.Success) { return $workspaceMatch.Groups[1].Value }
+        $Path = Get-AiMemoryTopLevelArrayPath -Payload $Payload -Name $Name
+        if ($Path) { return $Path }
     }
     $match = [regex]::Match($Payload, '"cwd"\s*:\s*"([^"]+)"')
     if ($match.Success) { return $match.Groups[1].Value }

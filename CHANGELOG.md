@@ -438,7 +438,8 @@ version in [`docs/changelog/`](docs/changelog/):
   matched more than one project, failed and sat in the hook spool. The server,
   the native hook, and the shell and PowerShell bundles now prefer the first
   non-empty `workspacePaths` entry and fall back to `cwd` only when there is
-  none. (#2888)
+  none. Only the payload's own `workspacePaths` counts; the same name inside a
+  tool call's arguments or result does not move the event. (#2888)
 - Raised the soft open-file limit to 65,536 in the macOS LaunchAgent
   template. Busy servers could exhaust the inherited 256 descriptors and
   repeatedly log `Too many open files`. Re-running `ai-memory setup` updates

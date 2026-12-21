@@ -249,6 +249,21 @@ assert_eq "extract cwd falls back to cwd when antigravity workspacePaths[0] is b
 PAYLOAD_AGY_NO_WORKSPACE='{"conversationId":"x","cwd":""}'
 assert_eq "extract cwd is empty for an antigravity conversation with no workspace" "" \
     "$(ai_memory_extract_cwd "$PAYLOAD_AGY_NO_WORKSPACE")"
+# Only the payload's own key outranks `cwd`, as in the native hook: the same
+# name inside a tool argument or result, or quoted in a string, must not move
+# the event to another project. The control has both; the top-level one wins.
+PAYLOAD_NESTED_PATHS='{"session_id":"x","cwd":"/home/u/proj-a","tool_input":{"workspacePaths":["/home/u/proj-b"]},"tool_response":[{"workspacePaths":["/home/u/proj-b"]}]}'
+assert_eq "extract cwd ignores workspacePaths nested in a tool call" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_PATHS")"
+PAYLOAD_NESTED_ROOTS='{"cursor_version":"1","cwd":"/home/u/proj-a","tool_input":{"workspace_roots":["/home/u/proj-b"]}}'
+assert_eq "extract cwd ignores cursor workspace_roots nested in a tool call" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_ROOTS")"
+PAYLOAD_QUOTED_PATHS='{"cwd":"/home/u/proj-a","prompt":"say \"workspacePaths\": [\"/home/u/proj-b\"] }"}'
+assert_eq "extract cwd ignores workspacePaths quoted in a string" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_QUOTED_PATHS")"
+PAYLOAD_BOTH_PATHS='{"tool_input":{"workspacePaths":["/home/u/proj-b"]},"cwd":"/home/u/moved","note":"} \" {","workspacePaths" : [ "/home/u/proj-a"]}'
+assert_eq "extract cwd finds the top-level workspacePaths after a nested one" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_BOTH_PATHS")"
 PAYLOAD_WINDOWS='{"session_id":"x","cwd":"C:\\dev\\myproject"}'
 assert_eq "extract cwd unescapes Windows JSON path" 'C:\dev\myproject' \
     "$(ai_memory_extract_cwd "$PAYLOAD_WINDOWS")"
