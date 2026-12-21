@@ -36,12 +36,61 @@ directly (Hermes keeps secrets in its `.env`):
 | --- | --- | --- |
 | `AI_MEMORY_SERVER_URL` | yes | Server URL, e.g. `http://ai-memory:49374` |
 | `AI_MEMORY_AUTH_TOKEN` | no | Bearer token; omit for a loopback server with no auth |
-| `AI_MEMORY_WORKSPACE` | no | Workspace name (defaults to `default`) |
-| `AI_MEMORY_PROJECT` | no | Project name (defaults to the session directory name) |
+| `AI_MEMORY_WORKSPACE` | no | Workspace name, when the directory should not decide it |
+| `AI_MEMORY_PROJECT` | no | Project name, when the directory should not decide it |
 
-The server's own fallbacks apply when workspace or project is unset: the
-`default` workspace and the session directory's basename as the project, the
-same scoping a native hook resolves.
+### Which project a session uses
+
+Leave the last two unset and the plugin picks the project the way ai-memory's
+own hooks do, so Hermes shares memory with the other agents working in the same
+checkout. The first match wins:
+
+1. `project` in the nearest `.ai-memory.toml`, or a matching route in
+   `~/.ai-memory.toml`;
+2. the git remote (`upstream`, then `origin`): `github.com/acme/api` is project
+   `acme-api`, in every clone and worktree;
+3. the folder name.
+
+The workspace is the marker's, else `default`. See
+[the marker file](https://github.com/akitaonrails/ai-memory/blob/main/docs/marker-file.md)
+for every key. Two cases to know about:
+
+- Reading the remote needs `git` on the `PATH` of the process that runs Hermes.
+  In a container without it, or where git refuses a bind-mounted checkout owned
+  by another user, the plugin logs a warning and uses the folder name. Install
+  git there, or name the project in `.ai-memory.toml`.
+- A marker with `server = "..."` sends its repository to another ai-memory
+  server. The plugin knows only `AI_MEMORY_SERVER_URL`, so it stores and recalls
+  nothing for that session and logs why. An invalid route map in
+  `~/.ai-memory.toml` stops it the same way.
+
+A Hermes session without a directory of its own, such as a messaging chat, uses
+`TERMINAL_CWD` when that names an existing directory, else the directory Hermes
+runs in. Inside a gateway, `TERMINAL_CWD` counts only for the `default` profile;
+another profile can carry an `.ai-memory.toml` in its own Hermes home.
+
+### Upgrading from an earlier source checkout
+
+Builds installed from the source tree before the first PyPI release named the
+project after the folder, in workspace `default`. In most cases there is nothing
+to do: the first new session makes the server rename that project in place, with
+its history.
+
+When it cannot, because a marker names another project or workspace, or both
+names already exist, the plugin logs a warning at session start with the
+commands for that directory. It never moves data itself. They look like this:
+
+```bash
+ai-memory merge-project --workspace default --from-project-id <id> --into acme-api --confirm
+```
+
+Leave out `--confirm` to preview the merge. It keeps sessions, observations and
+page history, and it moves everything in the old project, so check the preview
+if other work shared that name. The server refuses while the old project has
+open sessions: end them in Hermes, or see `ai-memory finalize-session --help`.
+If `move-project` answers that it is the active session's project, run it again
+with `--force` once no session is using it. To stay on the old project instead,
+set `AI_MEMORY_WORKSPACE` and `AI_MEMORY_PROJECT` to its names.
 
 ## What it captures
 
@@ -69,8 +118,10 @@ pytest                     # unit tests (stub HTTP server)
 AI_MEMORY_BIN=/path/to/ai-memory pytest -m integration   # against a real server
 ```
 
-The unit tests need no ai-memory binary. The integration test starts a real
-server when `AI_MEMORY_BIN` points at one and is skipped otherwise.
+The unit tests need git but no ai-memory binary. They read the project-naming
+cases the other clients share, in `crates/ai-memory-core/fixtures/`. The
+integration tests start a real server when `AI_MEMORY_BIN` points at one, compare
+the project the plugin picks with the native hook's, and are skipped otherwise.
 
 ## License
 

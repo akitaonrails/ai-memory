@@ -5,7 +5,9 @@ plugin's three wire contracts (capture, briefing, search) match a live server,
 the gap unit tests with a mock transport cannot close.
 """
 
+import json
 import os
+import shlex
 import socket
 import subprocess
 import time
@@ -14,6 +16,8 @@ import httpx
 import pytest
 
 from ai_memory_hermes.client import AiMemoryClient
+from ai_memory_hermes.provider import AiMemoryProvider
+from ai_memory_hermes.scope import resolve_scope
 
 BIN = os.environ.get("AI_MEMORY_BIN")
 pytestmark = pytest.mark.integration
@@ -98,3 +102,158 @@ def test_capture_and_briefing_roundtrip(client):
 def test_search_returns_a_list(client):
     # Empty-but-valid is the honest contract for an unconsolidated corpus.
     assert isinstance(client.search("deploy token"), list)
+
+
+def eventually(read, wanted):
+    """Capture is ingested after the 202, so poll until it shows."""
+    for _ in range(40):
+        value = read()
+        if wanted(value):
+            return value
+        time.sleep(0.25)
+    raise AssertionError(f"never became true; last value: {value}")
+
+
+def checkout(path, remote):
+    path.mkdir(parents=True)
+    for args in (["init", "-q"], ["remote", "add", "origin", remote]):
+        subprocess.run(["git", *args], cwd=path, check=True)
+    return path
+
+
+def names(client, workspace="default"):
+    return {row["project_name"]: row["project_id"] for row in client.projects(workspace)}
+
+
+def old_build_session(server, cwd, project):
+    """What a build that named projects after the folder stored for ``cwd``."""
+    with AiMemoryClient(server, token="integration-token", project=project) as old:
+        session = f"old-{project}"
+        assert old.capture("session-start", session_id=session, body={"cwd": str(cwd)})
+        # Events are ingested concurrently; the first one stored sets the session's cwd.
+        eventually(lambda: old.has_hermes_sessions("default", project, str(cwd)), bool)
+        assert old.capture("user-prompt", session_id=session, body={"prompt": "from before"})
+        assert old.capture("session-end", session_id=session)
+        eventually(
+            lambda: next(p for p in old.projects("default") if p["project_name"] == project),
+            lambda row: row["open_session_count"] == 0 and row["observation_count"] >= 3,
+        )
+
+
+def start_session(server, monkeypatch, cwd):
+    """A new session in ``cwd``; returns its provider and the notices it raised."""
+    monkeypatch.setenv("AI_MEMORY_SERVER_URL", server)
+    monkeypatch.setenv("AI_MEMORY_AUTH_TOKEN", "integration-token")
+    notices = []
+    provider = AiMemoryProvider()
+    provider.initialize(f"new-{cwd.name}", cwd=str(cwd), warning_callback=notices.append)
+    return provider, notices
+
+
+def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_path, monkeypatch):
+    repo = checkout(tmp_path / "inplace", "git@github.com:acme/inplace.git")
+    old_build_session(server, repo, "inplace")
+    old_id = names(client)["inplace"]
+    provider, notices = start_session(server, monkeypatch, repo)
+    found = eventually(lambda: names(client), lambda found: "acme-inplace" in found)
+    assert found["acme-inplace"] == old_id
+    assert "inplace" not in found
+    counts = eventually(
+        lambda: provider._client.briefing()["counts"], lambda counts: counts["sessions"] == 2
+    )
+    assert counts["observations"] >= 3
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("workspace", ["default", "team"])
+def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypatch, workspace):
+    name = f"split-{workspace}"
+    repo = checkout(tmp_path / name, f"https://github.com/acme/{name}")
+    old_build_session(server, repo, name)
+    # The marker names another project, so the server cannot claim the old one.
+    project = name if workspace == "team" else "shared"
+    (repo / ".ai-memory.toml").write_text(f'workspace = "{workspace}"\nproject = "{project}"\n')
+    provider, notices = start_session(server, monkeypatch, repo)
+    assert len(notices) == 1
+    current = provider._client.project
+    eventually(lambda: names(client, workspace), lambda found: current in found)
+    provider.on_session_end()
+
+    env = {**os.environ, "AI_MEMORY_DATA_DIR": str(tmp_path / "cli")}
+    commands = [line for line in notices[0].splitlines() if line.startswith("  ai-memory ")]
+    assert len(commands) == (3 if workspace == "team" else 1)
+    for command in commands:
+        args = shlex.split(command)[1:]
+        done = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+        if "active session's project" in done.stderr:
+            done = subprocess.run([BIN, *args, "--force"], env=env, capture_output=True, text=True)
+        assert done.returncode == 0, f"{command}: {done.stderr}"
+    assert not [found for found in names(client) if found.startswith(name)]
+    counts = provider._client.briefing()["counts"]
+    assert (counts["sessions"], counts["observations"] >= 5) == (2, True)
+    provider.shutdown()
+
+
+NATIVE_SCOPE_KEYS = (
+    "workspace",
+    "project",
+    "project_src",
+    "project_strategy",
+    "identity",
+    "identity_src",
+    "identity_style",
+    "aliases",
+)
+
+
+def native_scope(directory, home):
+    """The scope the native hook client resolves, from its own dry run."""
+    done = subprocess.run(
+        [BIN, "hook", "--agent", "hermes", "--event", "session-start", "--check-capture"],
+        input=json.dumps({"session_id": "s", "cwd": str(directory)}),
+        env={**os.environ, "HOME": str(home), "AI_MEMORY_DATA_DIR": str(home / "data")},
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(done.stdout)["scope"]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        None,
+        'workspace = "work"\n',
+        'workspace = "work"\nproject = "platform"\n',
+        'project_strategy = "repo-root"\n',
+        'identity = "Acme/Platform"\n',
+        'identity_style = "host_path"\n',
+        'project = "platform"\naliases = ["old", "older"]\n',
+        'aliases = ["old"]\n',
+        'project = "platform"\naliases = ["-bad"]\n',
+        '[capture]\nignore_paths = ["x/**"]\n',
+        "[recall]\ndefault_global = true\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "remote", [None, "git@github.com:Acme/API.git", "/srv/git/api.git", "gh:acme/api"]
+)
+def test_the_plugin_routes_like_the_native_hook(isolated_environment, marker, remote):
+    home = isolated_environment
+    (home / ".gitconfig").write_text('[url "https://github.com/"]\n\tinsteadOf = gh:\n')
+    repo = checkout(home / "src/api", remote or "unused")
+    if remote is None:
+        subprocess.run(["git", "remote", "remove", "origin"], cwd=repo, check=True)
+    commit = ["commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x"]
+    user = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", *user, *commit], cwd=repo, check=True)
+    subprocess.run(["git", "worktree", "add", "-q", "../fix"], cwd=repo, check=True)
+    (repo / "lib").mkdir()
+    if marker:
+        (home / "src/.ai-memory.toml").write_text(marker)
+    for directory in (repo, repo / "lib", home / "src/fix"):
+        native = native_scope(directory, home)
+        sent = resolve_scope(str(directory)).capture_params
+        for key in NATIVE_SCOPE_KEYS:
+            assert (native.get(key) or None) == sent.get(key), (directory, key, native)

@@ -1259,8 +1259,8 @@ impl MarkerMemo {
 /// Quoted string keys in `.ai-memory.toml` that turn a marker into a settings
 /// resolution boundary rather than a transparent `[capture]`-only marker.
 /// Mirrored in `TS_FIND_SETTINGS_MARKER`, `hooks/_lib.sh`, and
-/// `hooks/lib/ai-memory-hook.ps1`; parity is enforced by
-/// `settings_marker_keys_match_across_rust_ts_shell_and_powershell`.
+/// `hooks/lib/ai-memory-hook.ps1`, and the Hermes plugin's `scope.py`; parity
+/// is enforced by `settings_marker_keys_match_across_every_client`.
 pub(crate) const SETTINGS_MARKER_QUOTED_KEYS: [&str; 7] = [
     "workspace",
     "project",
@@ -2755,7 +2755,7 @@ project = "infra" # this is fine
     }
 
     #[test]
-    fn settings_marker_keys_match_across_rust_ts_shell_and_powershell() {
+    fn settings_marker_keys_match_across_every_client() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -2824,5 +2824,23 @@ project = "infra" # this is fine
         );
         assert_eq!(ps1_loops[0].as_slice(), &SETTINGS_MARKER_QUOTED_KEYS);
         assert_eq!(ps1_loops[1].as_slice(), &SETTINGS_MARKER_FLAG_KEYS);
+
+        let hermes = std::fs::read_to_string(
+            root.join("companions/ai-memory-hermes/ai_memory_hermes/scope.py"),
+        )
+        .expect("read the Hermes plugin's scope.py");
+        let python_tuple = |name: &str| -> Vec<&str> {
+            let start = hermes.find(&format!("{name} = (")).expect("find tuple");
+            let body = &hermes[start..start + hermes[start..].find("\n)").unwrap()];
+            body.split('"').skip(1).step_by(2).collect()
+        };
+        assert_eq!(
+            python_tuple("SETTINGS_MARKER_QUOTED_KEYS").as_slice(),
+            &SETTINGS_MARKER_QUOTED_KEYS
+        );
+        assert_eq!(
+            python_tuple("SETTINGS_MARKER_FLAG_KEYS").as_slice(),
+            &SETTINGS_MARKER_FLAG_KEYS
+        );
     }
 }

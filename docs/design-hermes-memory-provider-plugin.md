@@ -64,7 +64,7 @@ plugin maps each onto a public ai-memory surface:
 | Hermes hook | When | ai-memory surface |
 |---|---|---|
 | `is_available()` | agent init, no network | local config check only (URL present) |
-| `initialize(session_id, **kwargs)` | once at startup | resolve scope from `cwd`/config; derive a stable session id |
+| `initialize(session_id, **kwargs)` | once at startup | resolve the project from config, marker, git remote or `cwd`, as the native hooks do; report history left under an older name (`GET /api/v1/projects`, `GET .../sessions`) |
 | `system_prompt_block()` | system-prompt assembly | `GET /api/v1/workspaces/{ws}/projects/{p}/briefing` |
 | `prefetch(query, *, session_id)` | before each turn (recall) | `GET /api/v1/search` (ranks like `memory_query`); bounded to Hermes's spill ceiling |
 | `queue_prefetch(query, ...)` | after a turn, pre-warm, on Hermes's background worker | same search path, best-effort |
@@ -105,7 +105,11 @@ All paths derive from `kwargs["hermes_home"]` and
 - `token` (`secret: true`, written to `.env` as `AI_MEMORY_AUTH_TOKEN`): the
   server bearer, optional for a loopback/anonymous server;
 - `workspace` / `project` (optional): an explicit scope override; otherwise the
-  plugin resolves scope from the Hermes `cwd`/marker like any other client.
+  plugin resolves scope from the Hermes `cwd` like any other client. It ports
+  the marker walk, home routes and remote naming (`ai_memory_hermes/scope.py`)
+  and sends the server the same routing fields a native hook sends. Remotes are
+  read with `git remote -v`, bounded to two seconds, without a shell and without
+  inherited `GIT_*` variables.
 
 `save_config()` writes the non-secret fields; the token stays in Hermes's
 `.env`. No ai-memory binary, config file, or data directory is required on the

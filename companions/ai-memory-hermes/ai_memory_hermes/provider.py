@@ -13,6 +13,8 @@ from typing import Any
 
 from .client import AiMemoryClient
 from .config import get_config_schema, resolve_settings
+from .scope import RoutingRefused, resolve_scope, session_directory
+from .upgrade import split_notice
 
 log = logging.getLogger("ai_memory_hermes")
 
@@ -54,19 +56,42 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         self._session_id = session_id
-        settings = resolve_settings(cwd=kwargs.get("cwd"))
+        settings = resolve_settings()
         if not settings.enabled:
             log.warning("ai-memory: no server URL configured; provider inactive")
+            self._client = None
+            return
+        cwd = kwargs.get("cwd")
+        directory = session_directory(
+            cwd, hermes_home=kwargs.get("hermes_home"), profile=kwargs.get("agent_identity")
+        )
+        try:
+            scope = resolve_scope(
+                directory, workspace=settings.workspace, project=settings.project
+            )
+        except RoutingRefused as exc:
+            log.warning("ai-memory: %s; nothing is stored or recalled this session", exc)
             self._client = None
             return
         self._client = AiMemoryClient(
             settings.server_url,
             token=settings.token,
-            workspace=settings.workspace,
-            project=settings.project,
+            workspace=scope.workspace,
+            project=scope.project,
+            capture_params=scope.capture_params,
         )
         # Register the session so recall, handoff and briefing are scoped to it.
-        self._capture("session-start", {"cwd": kwargs.get("cwd")})
+        if not self._capture("session-start", {"cwd": directory}):
+            return
+        notice = split_notice(
+            self._client, cwd=cwd, workspace=settings.workspace, project=settings.project
+        )
+        if notice:
+            log.warning("%s", notice)
+            # Hermes passes this on the CLI only; elsewhere the log carries it.
+            warn = kwargs.get("warning_callback")
+            if callable(warn):
+                warn(notice)
 
     # -- recall + brief -----------------------------------------------------
 

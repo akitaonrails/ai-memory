@@ -195,6 +195,15 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run test:integration
+      # The Hermes plugin (companions/ai-memory-hermes) against the server built
+      # above. It also compares the project the plugin resolves with the native
+      # hook's own dry run, so a routing change in either one fails here.
+      - name: Hermes plugin against the real server
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: companions/ai-memory-hermes
+        env:
+          AI_MEMORY_BIN: ${{ github.workspace }}/target/debug/ai-memory
+        run: uv run --locked --extra dev pytest -m integration
       - name: Vendored tailwind.css is current
         if: matrix.os == 'ubuntu-latest'
         run: git diff --exit-code -- crates/ai-memory-web/static/tailwind.css
