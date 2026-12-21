@@ -63,6 +63,7 @@ pub mod grant;
 pub mod handoffs;
 pub mod healthcheck;
 mod hermes_config;
+mod hermes_session;
 pub mod hook;
 pub mod hook_capture;
 pub mod hook_drain_process;

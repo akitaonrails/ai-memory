@@ -539,6 +539,8 @@ cwd do harness. A identidade da sessão e a propriedade da sessão compilada nã
 as observações brutas são atribuídas ao projeto tocado (#932; #1199:
 o Hermes informa o cwd do seu processo e localiza cada ferramenta por `workdir`/`path`).
 Para o Hermes, o hook nativo primeiro substitui o cwd desse processo por
+o diretório que o Hermes registrou para a sessão no `state.db` do perfil (somente dentro
+de um gateway, em leitura limitada a 100 ms) ou, sem ele, por
 `TERMINAL_CWD`, a variável por meio da qual o Hermes exporta `terminal.cwd`, quando ela
 nomeia um diretório absoluto existente; o cwd do processo de um gateway é onde o
 gateway foi iniciado. Um gateway multiplexador exporta apenas o `terminal.cwd` do perfil

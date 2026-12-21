@@ -2507,8 +2507,12 @@ ai-memory finalize-session --agent hermes --session-id <id>
 ```
 
 O Hermes relata o diretório do seu próprio processo como o `cwd` da carga útil; para um gateway,
-isso é onde quer que o gateway tenha iniciado. O hook roteia por `TERMINAL_CWD`
-em vez disso, a variável pela qual o Hermes exporta `terminal.cwd`, quando ela indica um
+isso é onde quer que o gateway tenha iniciado. Dentro de um gateway, o hook lê
+(somente leitura, até 100 ms) o diretório que o Hermes registrou para aquela sessão
+no `state.db` do perfil e roteia por ele. Se não houver um diretório registrado que
+exista nesta máquina, se ele for só o home do usuário, o home do Hermes ou a raiz do
+sistema de arquivos, ou se o banco tiver outro formato, o hook roteia por `TERMINAL_CWD`,
+a variável pela qual o Hermes exporta `terminal.cwd`, quando ela indica um
 diretório absoluto existente. Um gateway multiplexador atende a todos os perfis a partir
 do processo do perfil padrão e exporta apenas o `terminal.cwd` do perfil
 padrão, de modo que dentro de um gateway a variável é usada apenas para eventos que o

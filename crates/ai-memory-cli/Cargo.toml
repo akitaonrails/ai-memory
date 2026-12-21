@@ -89,6 +89,7 @@ rmcp = { workspace = true, features = [
 # rmcp's choice above is the whole TLS setup.
 reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false }
 rustls = { workspace = true }
+rusqlite.workspace = true
 serde.workspace = true
 serde-saphyr = { workspace = true, features = ["deserialize"] }
 serde_json.workspace = true
@@ -117,7 +118,6 @@ git2.workspace = true
 ruzstd.workspace = true
 tempfile.workspace = true
 rstest.workspace = true
-rusqlite.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

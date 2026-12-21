@@ -567,7 +567,14 @@ apply. Relative, mixed-project, unsupported, and non-project targets keep the
 harness cwd. Session identity and compiled-session ownership do not move; only
 the raw observations are attributed to the touched project (#932; #1199:
 Hermes reports its process cwd and locates each tool by `workdir`/`path`).
-For Hermes the native hook first replaces that process cwd with
+For Hermes the native hook first replaces that process cwd. In a gateway
+(`_HERMES_GATEWAY=1`), whose process cwd and `TERMINAL_CWD` are the same for
+every session, `commands/hermes_session.rs` reads `sessions.cwd` for the exact
+session id from the `state.db` of the profile that fired. The read is
+read-only, stays inside the Hermes home and is bounded at 100 ms. Any miss, an
+unknown schema included, falls through to the rules below. So does a recorded
+directory that names no project: the user's home, the Hermes home or the
+filesystem root (#2827). Without a recorded directory the replacement is
 `TERMINAL_CWD`, the variable Hermes exports `terminal.cwd` through, when it
 names an existing absolute directory; a gateway's process cwd is wherever the
 gateway started. A multiplexing gateway exports only the default profile's

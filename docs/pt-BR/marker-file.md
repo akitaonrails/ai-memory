@@ -1414,7 +1414,8 @@ apenas o campo estruturado `workdir` conta. Isso altera apenas a atribuição da
 observação bruta; a linha da sessão e sua página compilada de sessão permanecem no
 projeto onde a sessão começou.
 
-Antes dessa consulta, um evento do Hermes adota `TERMINAL_CWD` (o `terminal.cwd`
+Antes dessa consulta, um evento de um gateway do Hermes adota o diretório que o
+Hermes registrou para a sessão, quando houver um. Os demais adotam `TERMINAL_CWD` (o `terminal.cwd`
 da sessão) no lugar do diretório do processo. Um gateway Hermes multiplexador
 exporta apenas o `terminal.cwd` de seu perfil padrão, de modo que um evento de gateway
 de um perfil nomeado roteia, em vez disso, por um marcador na própria home Hermes daquele perfil,

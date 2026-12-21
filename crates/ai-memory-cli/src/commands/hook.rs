@@ -2107,7 +2107,7 @@ const HERMES_TERMINAL_CWD_ENV: &str = "TERMINAL_CWD";
 const HERMES_GATEWAY_ENV: &str = "_HERMES_GATEWAY";
 
 /// The profile a multiplexing Hermes gateway runs as (`profiles_to_serve`).
-const HERMES_GATEWAY_HOST_PROFILE: &str = "default";
+pub(crate) const HERMES_GATEWAY_HOST_PROFILE: &str = "default";
 
 /// The Hermes session's working directory, when the hook process carries one
 /// that exists here. A container backend can export a path that exists only
@@ -2164,20 +2164,28 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
         runtime_env,
         runtime_env.home_dir().map(Path::new),
     )?;
-    let standalone = hermes_home.file_name() == Some(std::ffi::OsStr::new(profile))
-        && hermes_home
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|parent| parent == "profiles");
-    let dir = if standalone {
-        hermes_home
-    } else {
-        hermes_home.join("profiles").join(profile)
-    };
+    let dir = super::hermes_session::named_profile_dir(hermes_home, profile);
     if !dir.is_absolute() || !dir.join(".ai-memory.toml").is_file() {
         return None;
     }
     dir.to_str().map(str::to_owned)
+}
+
+/// The directory a Hermes gateway session was opened in, as Hermes recorded
+/// it. Inside a gateway neither the payload nor the environment names it (see
+/// `hermes_session`); outside one the hook's own environment is the session's.
+/// Read from the shaped body, so a gateway `/new` asks about the session that
+/// is ending.
+fn hermes_recorded_cwd(
+    runtime_env: &RuntimeEnv,
+    profile: Option<&str>,
+    json: &serde_json::Value,
+) -> Option<String> {
+    if !hermes_in_gateway(runtime_env) {
+        return None;
+    }
+    let session_id = json.get("session_id").and_then(serde_json::Value::as_str)?;
+    super::hermes_session::recorded_cwd(runtime_env, profile, session_id)
 }
 
 /// Run a single hook end-to-end. Always returns Ok and always writes a JSON
@@ -2574,14 +2582,16 @@ where
     let (payload_cwd, canonical_session_id) = hook_context(&args.agent, &json);
     let reported_cwd = reported_command_cwd(agent_kind, &json);
     // Hermes reports its own process cwd on every event, which for a gateway
-    // is wherever the gateway started. The session's working directory is
-    // `terminal.cwd`, which Hermes exports to hooks as `TERMINAL_CWD`, so that
-    // replaces the reported cwd; a gateway's other profiles route by a marker
-    // in their own Hermes home instead. A tool event can still move to
+    // is wherever the gateway started. In a gateway the directory Hermes
+    // recorded for the session replaces it. Without one, the session's
+    // directory is `terminal.cwd`, which Hermes exports to hooks as
+    // `TERMINAL_CWD`; a gateway's other profiles route by a marker in their
+    // own Hermes home instead. A tool event can still move to
     // another checkout its own absolute locations prove (below).
     let payload_cwd = match (agent_kind == AgentKind::Hermes)
         .then(|| {
-            hermes_terminal_cwd(&runtime_env, hermes_profile.as_deref())
+            hermes_recorded_cwd(&runtime_env, hermes_profile.as_deref(), &json)
+                .or_else(|| hermes_terminal_cwd(&runtime_env, hermes_profile.as_deref()))
                 .or_else(|| hermes_profile_marker_cwd(&runtime_env, hermes_profile.as_deref()))
         })
         .flatten()
@@ -12759,6 +12769,192 @@ mod tests {
             if let Some(entry) = entries.first() {
                 assert_eq!(query_param(&entry.url, "project"), Some("default-repo"));
             }
+        }
+    }
+
+    /// Record sessions in a Hermes home's `state.db`, as its gateway does.
+    fn record_hermes_sessions(home: &Path, sessions: &[(&str, Option<&Path>)]) {
+        std::fs::create_dir_all(home).unwrap();
+        let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT)")
+            .unwrap();
+        for (id, cwd) in sessions {
+            db.execute(
+                "INSERT INTO sessions VALUES (?1, ?2)",
+                rusqlite::params![id, cwd.map(|cwd| cwd.to_str().unwrap())],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Sessions of one gateway share its process cwd and its `TERMINAL_CWD`.
+    /// Each routes by the directory Hermes recorded for it; one with none (a
+    /// messaging chat) or one Hermes does not know keeps the old route, and
+    /// outside a gateway the store is not read (#2827).
+    #[tokio::test]
+    async fn hermes_gateway_sessions_route_by_their_recorded_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let repo =
+            |name: &str| repo_with_marker(tmp.path(), name, &format!("project = \"{name}\"\n"));
+        let (alpha, beta, fallback) = (repo("alpha"), repo("beta"), repo("fallback"));
+        record_hermes_sessions(
+            &hermes_home,
+            &[
+                ("in-alpha", Some(&alpha)),
+                ("in-beta", Some(&beta)),
+                ("chat", None),
+            ],
+        );
+        record_hermes_sessions(
+            &hermes_home.join("profiles").join("work"),
+            &[("work-session", Some(&beta))],
+        );
+        let env = |gateway: &str| {
+            RuntimeEnv::with_process_env_for_tests(&[
+                ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                ("TERMINAL_CWD", fallback.to_str().unwrap()),
+                ("_HERMES_GATEWAY", gateway),
+            ])
+        };
+        for (session, profile, gateway, project) in [
+            ("in-alpha", "default", "1", "alpha"),
+            ("in-beta", "default", "1", "beta"),
+            ("chat", "default", "1", "fallback"),
+            ("unknown", "default", "1", "fallback"),
+            // Another profile's session is not looked up in this one's store.
+            ("work-session", "default", "1", "fallback"),
+            ("work-session", "work", "1", "beta"),
+            ("in-alpha", "default", "0", "fallback"),
+        ] {
+            let name = format!("{session}-{profile}-{gateway}");
+            let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+                "pre_llm_call",
+                &hermes_home,
+                pre_llm_call_extra(false),
+            ))
+            .unwrap();
+            payload["session_id"] = session.into();
+            payload["profile"] = profile.into();
+            let data_dir = tmp.path().join(format!("data-{name}"));
+            run_hermes(
+                &data_dir,
+                hermes_args("user-prompt-submit", &dead_server_url()),
+                payload.to_string(),
+                env(gateway),
+            )
+            .await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(
+                query_param(&entries[0].url, "project"),
+                Some(project),
+                "{name}"
+            );
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            assert_eq!(
+                body["cwd"],
+                tmp.path().join(project).to_str().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A gateway `/new` names both sessions; the end belongs to the old one,
+    /// so it routes to the old one's project.
+    #[tokio::test]
+    async fn hermes_gateway_reset_ends_the_old_session_in_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let old = repo_with_marker(tmp.path(), "old-repo", "project = \"old-repo\"\n");
+        let new = repo_with_marker(tmp.path(), "new-repo", "project = \"new-repo\"\n");
+        record_hermes_sessions(
+            &hermes_home,
+            &[("old-session", Some(&old)), ("new-session", Some(&new))],
+        );
+        let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+            "on_session_finalize",
+            &hermes_home,
+            serde_json::json!({
+                "old_session_id": "old-session",
+                "new_session_id": "new-session",
+                "reason": "new_session",
+                "platform": "telegram"
+            }),
+        ))
+        .unwrap();
+        payload["session_id"] = "new-session".into();
+        let data_dir = tmp.path().join("data");
+        run_hermes(
+            &data_dir,
+            hermes_args("session-end", &dead_server_url()),
+            payload.to_string(),
+            RuntimeEnv::with_process_env_for_tests(&[
+                ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                ("_HERMES_GATEWAY", "1"),
+            ]),
+        )
+        .await;
+        let entries = spooled_entries(&data_dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(query_param(&entries[0].url, "project"), Some("old-repo"));
+    }
+
+    /// Adversarial: the recorded directory selects a checkout, so that
+    /// checkout's exclusions, allowlist marker and server profile govern the
+    /// event exactly as if the session had reported it.
+    #[tokio::test]
+    async fn hermes_recorded_directory_applies_the_selected_checkout_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let guarded = repo_with_marker(
+            tmp.path(),
+            "guarded",
+            "project = \"guarded\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        );
+        let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
+        let unmarked = tmp.path().join("unmarked");
+        std::fs::create_dir_all(&unmarked).unwrap();
+        record_hermes_sessions(
+            &hermes_home,
+            &[
+                ("guarded", Some(&guarded)),
+                ("routed", Some(&routed_away)),
+                ("unmarked", Some(&unmarked)),
+            ],
+        );
+        // The route a refused session must not fall back to.
+        let open = repo_with_marker(tmp.path(), "open", "project = \"open\"\n");
+        for (name, session, path, spooled) in [
+            ("excluded read", "guarded", "secret/token.txt", 0),
+            ("public read", "guarded", "README.md", 1),
+            ("refused profile", "routed", "README.md", 0),
+            ("no marker under allowlist", "unmarked", "README.md", 0),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let mut args = hermes_args("post-tool-use", &dead_server_url());
+            args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+            run_hermes(
+                &data_dir,
+                args,
+                serde_json::json!({
+                    "hook_event_name": "post_tool_call",
+                    "tool_name": "read_file",
+                    "tool_input": {"path": path},
+                    "session_id": session,
+                    "cwd": hermes_home,
+                    "profile": "default",
+                    "extra": {"tool_call_id": "call-1", "status": "ok", "result": "SENTINEL"}
+                })
+                .to_string(),
+                RuntimeEnv::with_process_env_for_tests(&[
+                    ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                    ("TERMINAL_CWD", open.to_str().unwrap()),
+                    ("_HERMES_GATEWAY", "1"),
+                ]),
+            )
+            .await;
+            assert_eq!(spooled_entries(&data_dir).len(), spooled, "{name}");
         }
     }
 
