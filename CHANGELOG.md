@@ -11,6 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Repaired the system-level service link in the Fedora installation guide.
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
