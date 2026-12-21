@@ -442,6 +442,15 @@ mod tests {
         );
         hit.top_five_context_tokens = Some(75);
         partial.top_five_context_tokens = Some(0);
+        // One question without the measurement leaves the slice without a mean
+        // rather than averaging it in as zero.
+        let mut unmeasured = partial.clone();
+        unmeasured.top_five_context_tokens = None;
+        let mixed = aggregate(&[hit.clone(), unmeasured], &[1]);
+        assert_eq!(mixed["overall"].top_five_context_tokens_mean, None);
+        let json = serde_json::to_value(&mixed["overall"]).unwrap();
+        assert!(json.get("top_five_context_tokens_mean").is_none());
+
         let agg = aggregate(&[hit, partial], &[1]);
         assert_eq!(agg["multi-session"].hit_at[&1], 1.0);
         assert_eq!(agg["multi-session"].recall_at[&1], 2.0 / 3.0);

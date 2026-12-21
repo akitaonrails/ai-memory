@@ -875,6 +875,19 @@ mod tests {
     }
 
     #[test]
+    fn reports_with_and_without_top_five_tokens_compare_in_either_order() {
+        let mut measured = question("q", "multi-session", Some(1));
+        measured["top_five_context_tokens"] = serde_json::json!(250);
+        let older = report("older", vec![question("q", "multi-session", Some(1))]);
+        let newer = report("newer", vec![measured]);
+        for (baseline, candidate) in [(&older, &newer), (&newer, &older)] {
+            let comparison = compare(baseline, candidate, None).unwrap();
+            assert_eq!(comparison.paired, 1);
+            assert!(comparison.moved.is_empty());
+        }
+    }
+
+    #[test]
     fn compatible_historical_reports_keep_partial_and_disjoint_question_support() {
         // No `ks`, `recall_all_at`, or `ingest_ms`: older saved reports still
         // compare, and the config labels are deliberately different.
