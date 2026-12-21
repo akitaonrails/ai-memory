@@ -156,7 +156,12 @@ fn uuid_from_blob(bytes: &[u8], idx: usize) -> rusqlite::Result<Uuid> {
 /// Drop codes and tokens past their expiry. Called from the same transaction
 /// that inserts new ones, so the tables stay bounded without a scheduler.
 fn prune_expired(conn: &Connection, now: i64) -> StoreResult<()> {
-    conn.execute("DELETE FROM oauth_codes WHERE expires_at < ?1", [now])?;
+    // A used code stays (one row per grant) so a late replay still finds it and
+    // revokes its grant; only codes nobody redeemed are dropped.
+    conn.execute(
+        "DELETE FROM oauth_codes WHERE used_at IS NULL AND expires_at < ?1",
+        [now],
+    )?;
     conn.execute("DELETE FROM oauth_tokens WHERE expires_at < ?1", [now])?;
     Ok(())
 }
@@ -196,7 +201,7 @@ fn insert_token_pair(
 ///
 /// # Errors
 /// SQL failures, including a hash collision ([`StoreError::Duplicate`]).
-pub fn insert_authorization_code(
+pub(crate) fn insert_authorization_code(
     conn: &mut Connection,
     now: i64,
     code_hash: &[u8; TOKEN_HASH_LEN],
@@ -254,7 +259,7 @@ struct CodeRow {
 ///
 /// # Errors
 /// SQL failures.
-pub fn exchange_authorization_code(
+pub(crate) fn exchange_authorization_code(
     conn: &mut Connection,
     now: i64,
     code_hash: &[u8; TOKEN_HASH_LEN],
@@ -351,7 +356,7 @@ struct RefreshRow {
 ///
 /// # Errors
 /// SQL failures.
-pub fn refresh_tokens(
+pub(crate) fn refresh_tokens(
     conn: &mut Connection,
     now: i64,
     refresh_hash: &[u8; TOKEN_HASH_LEN],
@@ -418,7 +423,7 @@ pub fn refresh_tokens(
 ///
 /// # Errors
 /// SQL failures.
-pub fn touch_grant(conn: &Connection, now: i64, grant_id: Uuid) -> StoreResult<bool> {
+pub(crate) fn touch_grant(conn: &Connection, now: i64, grant_id: Uuid) -> StoreResult<bool> {
     let rows = conn.execute(
         "UPDATE oauth_grants SET last_used_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
         params![grant_id.as_bytes().as_slice(), now],
@@ -434,7 +439,7 @@ pub fn touch_grant(conn: &Connection, now: i64, grant_id: Uuid) -> StoreResult<b
 ///
 /// # Errors
 /// SQL failures.
-pub fn find_access_user(
+pub(crate) fn find_access_user(
     conn: &Connection,
     now: i64,
     access_hash: &[u8; TOKEN_HASH_LEN],

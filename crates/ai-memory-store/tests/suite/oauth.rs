@@ -254,7 +254,7 @@ async fn exchange_refuses_a_wrong_verifier_binding_or_expired_code() {
         if expired {
             // Issued long ago (microsecond 1_000_000), so its two minutes are over.
             let mut conn = raw(&f);
-            ai_memory_store::oauth::insert_authorization_code(
+            crate::oauth::insert_authorization_code(
                 &mut conn,
                 1_000_000,
                 &hash,
@@ -452,4 +452,45 @@ async fn expired_codes_and_tokens_are_pruned_on_issue() {
     );
     // Live rows survive the prune.
     assert_eq!(count("SELECT COUNT(*) FROM oauth_tokens"), 2);
+}
+
+#[tokio::test]
+async fn a_code_replayed_after_expiry_still_revokes_its_grant() {
+    let f = fixture().await;
+    let hash = code_hash();
+    f.store
+        .writer
+        .insert_oauth_code(hash, new_code(&f, OAuthSignIn::Password))
+        .await
+        .unwrap();
+    let (pair, first) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .exchange_oauth_code(hash, binding(), VERIFIER.into(), pair)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExchangeOutcome::Issued { .. }));
+    assert!(lookup(&f, first.access).await);
+
+    // Another issue long after the first code expired triggers the prune.
+    let mut conn = raw(&f);
+    let later = i64::MAX / 4;
+    crate::oauth::insert_authorization_code(
+        &mut conn,
+        later,
+        &code_hash(),
+        &new_code(&f, OAuthSignIn::Password),
+    )
+    .unwrap();
+
+    let (pair, _) = tokens();
+    let outcome = f
+        .store
+        .writer
+        .exchange_oauth_code(hash, binding(), VERIFIER.into(), pair)
+        .await
+        .unwrap();
+    assert_eq!(outcome, ExchangeOutcome::Replayed);
+    assert!(!lookup(&f, first.access).await);
 }
