@@ -115,7 +115,7 @@ not sanitized the same way, and neither are the LLM provider (2) and
 admission webhook (5) payloads, so they are the paths to leave off when
 stored content must not leave the server.
 
-Two more network behaviors sit outside the table because they carry no
+Three more network behaviors sit outside the table because they carry no
 stored content:
 
 - `ai-memory upgrade`, when you run it, queries `api.github.com` and
@@ -125,6 +125,9 @@ stored content:
   `copilot` logins) talks to the issuer or vendor token endpoints during
   login and token refresh. These calls carry credentials, never memory
   content.
+- `install-mcp --client claude-desktop` configures Claude Desktop to reach the
+  server through `npx -y mcp-remote`, so `npx` may download that package from the
+  npm registry when Claude Desktop starts it. No other client uses it.
 
 Finally, a topology choice rather than a config key: with a remote
 `server_url`, the lifecycle hooks and the external relay ship every

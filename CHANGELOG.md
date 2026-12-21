@@ -624,6 +624,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept prose starting with an issue reference or hashtag in session-start
   excerpts. A line such as `#123 fixes a stale status` was skipped as a heading.
   (#3059)
+- Documented what the project needs before Windows releases can be signed: a
+  code signing policy with roles, a privacy policy and uninstall steps, linked
+  from the README, `docs/windows.md` and the release notes. Releases are still
+  unsigned. `DATA_HANDLING.md` now also lists the npm download that `npx` makes
+  for Claude Desktop. (#2772)
 
 ## [3.7.5] - 2026-12-12
 

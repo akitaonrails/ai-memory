@@ -368,9 +368,16 @@ $Expected = ((Get-Content "$Zip.sha256" -Raw) -split '\s+')[0]
 
 Smart App Control has no per-app exception. Short of turning it off, run
 ai-memory inside WSL2 ([Scenario A](#scenario-a-everything-inside-wsl2)),
-where the Linux binary is not evaluated by Windows Code Integrity. Signed
-Windows releases are tracked in
-[#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
+where the Linux binary is not evaluated by Windows Code Integrity.
+
+The plan is to sign Windows releases through SignPath Foundation. The
+[code signing policy](code-signing-policy.md) has the current status, and
+[#2772](https://github.com/akitaonrails/ai-memory/issues/2772) tracks it. Microsoft
+says Smart App Control lets an app it has no verdict on run when a
+[certificate authority in its Trusted Root Program](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview)
+issued the signing certificate. SmartScreen can still
+[warn about a newly signed file](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+until it builds up reputation.
 
 ## Scenario D: Native Windows Source Build
 
@@ -945,10 +952,12 @@ from what the repository actually ships today.
   **App Control for Business** or **Smart App Control**, unsigned binaries run
   from user-writable directories are blocked. This is the `os error 4551`
   build failure documented in Scenario D, and it can equally block an unsigned
-  released `ai-memory.exe`. Signing needs a code-signing certificate and a
-  decision on how its private material is held as a CI secret (and rotated).
-  Both are maintainer/policy calls, so this item is deferred until that
-  decision is made; it is a blocker for a frictionless Supported experience on
+  released `ai-memory.exe`. The plan is a SignPath Foundation certificate, whose
+  private key stays in SignPath's hardware module, so CI would hold only an API
+  token. The [code signing policy](code-signing-policy.md) and the
+  [CI design](design-windows-code-signing.md) are written. The item stays
+  deferred until the Foundation accepts the project and a signed release ships;
+  it is a blocker for a frictionless Supported experience on
   Application-Control-enforced fleets.
 
 - **Native `ai-memory upgrade` path: done.** `ai-memory upgrade` upgrades a
