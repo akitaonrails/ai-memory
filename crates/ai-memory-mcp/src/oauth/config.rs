@@ -30,7 +30,7 @@ pub enum OAuthConfigError {
 
 /// Whether `host` is a loopback name (`localhost`, `127.0.0.1`, `[::1]`).
 #[must_use]
-pub fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
@@ -114,6 +114,24 @@ pub(crate) fn is_valid_redirect_uri(raw: &str) -> bool {
     split(raw).is_ok_and(|parts| require_secure(&parts, raw).is_ok())
 }
 
+/// Whether a client whose metadata document lives on `client_origin` may
+/// register `raw`: an `https` URI on that same origin, or a loopback `http`
+/// URI (RFC 8252 section 7.3, native apps), whatever the client's origin.
+///
+/// The operator trusts whole origins, so any document an allowed origin
+/// serves names a client. Keeping its redirect URIs on that origin means a
+/// document planted there still cannot send a member's code to another host.
+#[must_use]
+pub(crate) fn redirect_uri_belongs_to(client_origin: &str, raw: &str) -> bool {
+    split(raw).is_ok_and(|parts| {
+        if parts.scheme == "http" {
+            is_loopback_host(&parts.host)
+        } else {
+            parts.origin() == client_origin
+        }
+    })
+}
+
 /// Origin of a client metadata document URL, or `None` when `raw` is not an
 /// absolute http(s) URL with a non-root path (the query does not count as a
 /// path: `https://host?/x` and `https://host/?x` both have path `/`).
@@ -133,8 +151,8 @@ pub(crate) fn host_of(url: &str) -> Option<String> {
 }
 
 /// `scheme://host[:port]` of an absolute http(s) URL, default port dropped.
-#[must_use]
-pub fn origin_of(url: &str) -> Option<String> {
+#[cfg(test)]
+fn origin_of(url: &str) -> Option<String> {
     split(url).ok().map(|p| p.origin())
 }
 
@@ -275,7 +293,7 @@ pub struct OAuthSettings {
 /// since native clients bind an ephemeral port. The host must stay the same: `localhost` and `127.0.0.1`
 /// are not interchangeable.
 #[must_use]
-pub fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
+pub(crate) fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
     if registered == requested {
         return true;
     }
@@ -463,6 +481,85 @@ mod tests {
             "http://localhost:8080/cb",
             "http://127.0.0.1:9999/cb"
         ));
+    }
+
+    /// Adversarial rows for the loopback exception (T4c/T4d): the port is
+    /// free, nothing else is.
+    #[test]
+    fn the_loopback_exception_frees_the_port_and_nothing_else() {
+        for (registered, requested, matches) in [
+            // `[::1]` with any port, including one the registered URI names.
+            ("http://[::1]/cb", "http://[::1]:8080/cb", true),
+            ("http://[::1]/cb", "http://[::1]:65535/cb", true),
+            ("http://[::1]:80/cb", "http://[::1]:8080/cb", true),
+            // Hosts compare case-insensitively, as RFC 3986 says.
+            ("http://localhost/cb", "http://LOCALHOST:5555/cb", true),
+            // Userinfo never parses.
+            (
+                "http://localhost/cb",
+                "http://user@localhost:5555/cb",
+                false,
+            ),
+            (
+                "http://localhost/cb",
+                "http://localhost:5555@evil.example/cb",
+                false,
+            ),
+            // A trailing dot names another host.
+            ("http://localhost/cb", "http://localhost.:5555/cb", false),
+            // Another loopback address is still another host.
+            ("http://127.0.0.1/cb", "http://127.0.0.2:5555/cb", false),
+            // A fragment never parses.
+            ("http://localhost/cb", "http://localhost:5555/cb#x", false),
+            // A bare IPv6 literal is not `[::1]`.
+            ("http://[::1]/cb", "http://::1:5555/cb", false),
+            ("http://[::1]/cb", "http://::1/cb", false),
+            // The exception is loopback http only: an https URI with another
+            // port or an uppercase host is simply another string.
+            ("https://claude.ai/cb", "https://CLAUDE.AI/cb", false),
+            ("https://localhost/cb", "https://localhost:5555/cb", false),
+        ] {
+            assert_eq!(
+                redirect_uri_matches(registered, requested),
+                matches,
+                "{registered} vs {requested}"
+            );
+        }
+    }
+
+    /// A client's redirect URIs stay on its own origin (Ruling R19), except
+    /// loopback http for native apps.
+    #[test]
+    fn redirect_uris_belong_to_the_client_origin_or_loopback() {
+        let claude = "https://claude.ai";
+        // The claude.ai document's shape.
+        assert!(redirect_uri_belongs_to(
+            claude,
+            "https://claude.ai/api/mcp/auth_callback"
+        ));
+        assert!(redirect_uri_belongs_to(
+            claude,
+            "https://claude.ai:443/api/mcp/auth_callback"
+        ));
+        // The Claude Code document's shape.
+        assert!(redirect_uri_belongs_to(claude, "http://localhost/callback"));
+        assert!(redirect_uri_belongs_to(claude, "http://127.0.0.1/callback"));
+        assert!(redirect_uri_belongs_to(
+            claude,
+            "http://[::1]:8080/callback"
+        ));
+        for bad in [
+            "https://evil.example/cb",
+            "https://claude.ai.evil.example/cb",
+            "https://claude.ai:8443/cb",
+            "https://sub.claude.ai/cb",
+            "http://claude.ai/cb",
+            "https://localhost/cb",
+            "https://u@claude.ai/cb",
+            "not a url",
+        ] {
+            assert!(!redirect_uri_belongs_to(claude, bad), "{bad}");
+        }
     }
 
     #[test]

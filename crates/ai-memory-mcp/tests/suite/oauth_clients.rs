@@ -1,11 +1,11 @@
 //! Fetching, validating and caching OAuth client metadata documents.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ai_memory_mcp::oauth::{ClientError, ClientOrigin, ClientRegistry};
+use ai_memory_mcp::oauth::{ClientError, ClientOrigin, ClientRegistry, Clock};
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
@@ -81,10 +81,34 @@ async fn serve(specs: Vec<(&str, Spec)>) -> (String, Arc<Shared>) {
 }
 
 fn registry(origin: &str) -> ClientRegistry {
-    ClientRegistry::with_limits(
+    ClientRegistry::new(vec![ClientOrigin::parse(origin).unwrap()])
+}
+
+/// A clock that moves only when the test says so, so the cache lifetimes are
+/// checked without sleeping.
+#[derive(Clone)]
+struct ManualClock(Arc<Mutex<Instant>>);
+
+impl ManualClock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+
+    fn clock(&self) -> Clock {
+        let now = self.0.clone();
+        Arc::new(move || *now.lock().unwrap())
+    }
+}
+
+fn registry_with_clock(origin: &str, clock: &ManualClock) -> ClientRegistry {
+    ClientRegistry::with_clock(
         vec![ClientOrigin::parse(origin).unwrap()],
-        Duration::from_secs(2),
-        Duration::from_secs(60),
+        Duration::from_secs(5),
+        clock.clock(),
     )
 }
 
@@ -172,6 +196,11 @@ async fn documents_are_validated() {
             Some(()),
         ),
         (
+            "https redirect off the document's origin",
+            json(&uris(r#""https://evil.example/cb""#)),
+            Some(()),
+        ),
+        (
             "fragment redirect",
             json(&uris(r#""https://claude.ai/cb#x""#)),
             Some(()),
@@ -229,7 +258,17 @@ async fn documents_are_validated() {
         }
     }
 
-    // Control: the Claude Code document is accepted.
+    // Control: the Claude Code document is accepted, also with the charset
+    // parameter real servers add to the content type.
+    let mut charset = json(GOOD);
+    charset.content_type = "application/json; charset=utf-8";
+    let (origin, _) = serve(vec![("/c.json", charset)]).await;
+    assert!(
+        registry(&origin)
+            .resolve(&format!("{origin}/c.json"))
+            .await
+            .is_ok()
+    );
     let (origin, _) = serve(vec![("/c.json", json(GOOD))]).await;
     let meta = registry(&origin)
         .resolve(&format!("{origin}/c.json"))
@@ -246,36 +285,194 @@ async fn documents_are_validated() {
 #[tokio::test]
 async fn a_valid_document_is_cached_and_refetched_after_ttl() {
     let (origin, shared) = serve(vec![("/c.json", json(GOOD))]).await;
-    let reg = ClientRegistry::with_limits(
-        vec![ClientOrigin::parse(&origin).unwrap()],
-        Duration::from_secs(2),
-        Duration::from_millis(50),
-    );
+    let clock = ManualClock::new();
+    let reg = registry_with_clock(&origin, &clock);
     let id = format!("{origin}/c.json");
     reg.resolve(&id).await.unwrap();
+    clock.advance(Duration::from_secs(10 * 60 - 1));
     reg.resolve(&id).await.unwrap();
-    assert_eq!(shared.hits.load(Ordering::SeqCst), 1);
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        shared.hits.load(Ordering::SeqCst),
+        1,
+        "served from the cache"
+    );
+    clock.advance(Duration::from_secs(1));
     reg.resolve(&id).await.unwrap();
-    assert_eq!(shared.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        shared.hits.load(Ordering::SeqCst),
+        2,
+        "refetched after 10 min"
+    );
+}
+
+/// A failed resolution is answered from memory for a minute, so an anonymous
+/// page view cannot make the server fetch the same bad id over and over.
+#[tokio::test]
+async fn a_failed_resolution_is_not_refetched_for_a_minute() {
+    let mut invalid = json(GOOD);
+    invalid.body =
+        r#"{"client_id":"{ORIGIN}/other.json","redirect_uris":["http://localhost/cb"]}"#.into();
+    let (origin, shared) = serve(vec![("/invalid.json", invalid)]).await;
+    let clock = ManualClock::new();
+    let reg = registry_with_clock(&origin, &clock);
+    for (path, refused) in [
+        ("/missing.json", ClientError::Unreachable),
+        (
+            "/invalid.json",
+            ClientError::Invalid("client_id does not match the document URL"),
+        ),
+    ] {
+        shared.hits.store(0, Ordering::SeqCst);
+        let id = format!("{origin}{path}");
+        assert_eq!(reg.resolve(&id).await, Err(refused.clone()), "{path}");
+        clock.advance(Duration::from_secs(59));
+        assert_eq!(reg.resolve(&id).await, Err(refused.clone()), "{path}");
+        assert_eq!(
+            shared.hits.load(Ordering::SeqCst),
+            1,
+            "{path}: refetched within the minute"
+        );
+        // Control: after the minute the document is fetched again.
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(reg.resolve(&id).await, Err(refused), "{path}");
+        assert_eq!(shared.hits.load(Ordering::SeqCst), 2, "{path}");
+    }
 }
 
 #[tokio::test]
-async fn a_hanging_server_times_out_and_is_not_cached() {
+async fn a_hanging_server_times_out_and_the_failure_is_remembered() {
     let mut slow = json(GOOD);
     slow.delay = Duration::from_secs(2);
     let (origin, shared) = serve(vec![("/c.json", slow)]).await;
-    let reg = ClientRegistry::with_limits(
+    let reg = ClientRegistry::with_clock(
         vec![ClientOrigin::parse(&origin).unwrap()],
         Duration::from_millis(100),
-        Duration::from_secs(60),
+        Arc::new(Instant::now),
     );
     let id = format!("{origin}/c.json");
     let start = Instant::now();
     assert_eq!(reg.resolve(&id).await, Err(ClientError::Unreachable));
-    assert!(start.elapsed() < Duration::from_secs(1));
+    // Generous: the bound is the 100 ms timeout, not the 2 s handler.
+    assert!(start.elapsed() < Duration::from_millis(1500));
     assert_eq!(reg.resolve(&id).await, Err(ClientError::Unreachable));
-    assert_eq!(shared.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 1);
+}
+
+/// Past 64 entries the oldest is dropped, for valid documents and failures
+/// alike.
+#[tokio::test]
+async fn the_caches_keep_the_newest_64_entries() {
+    let specs: Vec<(String, Spec)> = (0..65)
+        .map(|i| {
+            let mut spec = json(GOOD);
+            spec.body = GOOD.replace("c.json", &format!("c{i}.json"));
+            (format!("/c{i}.json"), spec)
+        })
+        .collect();
+    let (origin, shared) =
+        serve(specs.iter().map(|(p, s)| (p.as_str(), s.clone())).collect()).await;
+    let reg = registry(&origin);
+    for i in 0..65 {
+        reg.resolve(&format!("{origin}/c{i}.json")).await.unwrap();
+    }
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
+    // The newest is still cached; the first one was evicted.
+    reg.resolve(&format!("{origin}/c64.json")).await.unwrap();
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
+    reg.resolve(&format!("{origin}/c0.json")).await.unwrap();
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 66);
+
+    // The same bound holds for failures (404s here).
+    shared.hits.store(0, Ordering::SeqCst);
+    for i in 0..65 {
+        let id = format!("{origin}/gone{i}.json");
+        assert_eq!(reg.resolve(&id).await, Err(ClientError::Unreachable));
+    }
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
+    let _ = reg.resolve(&format!("{origin}/gone64.json")).await;
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
+    let _ = reg.resolve(&format!("{origin}/gone0.json")).await;
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 66);
+}
+
+/// A document host that holds every request until the test opens the gate,
+/// and records how many it held at once.
+struct Gated {
+    in_flight: AtomicUsize,
+    most: AtomicUsize,
+    hits: AtomicUsize,
+    open: tokio::sync::watch::Receiver<bool>,
+    origin: String,
+}
+
+async fn gated_handler(State(gated): State<Arc<Gated>>, uri: Uri) -> Response {
+    gated.hits.fetch_add(1, Ordering::SeqCst);
+    let now = gated.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    gated.most.fetch_max(now, Ordering::SeqCst);
+    let mut open = gated.open.clone();
+    let _ = open.wait_for(|open| *open).await;
+    gated.in_flight.fetch_sub(1, Ordering::SeqCst);
+    let body = format!(
+        r#"{{"client_id":"{}{}","redirect_uris":["http://localhost/cb"]}}"#,
+        gated.origin,
+        uri.path()
+    );
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// Many anonymous page views with distinct client ids under an allowed
+/// origin never hold more than four fetches open at once (Ruling R20).
+#[tokio::test]
+async fn concurrent_fetches_never_exceed_the_cap() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (gate, open) = tokio::sync::watch::channel(false);
+    let gated = Arc::new(Gated {
+        in_flight: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        hits: AtomicUsize::new(0),
+        open,
+        origin: origin.clone(),
+    });
+    let app = Router::new()
+        .fallback(gated_handler)
+        .with_state(gated.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    // Long enough that nobody gives up while the gate is shut.
+    let reg = ClientRegistry::with_clock(
+        vec![ClientOrigin::parse(&origin).unwrap()],
+        Duration::from_secs(20),
+        Arc::new(Instant::now),
+    );
+    let tasks: Vec<_> = (0..16)
+        .map(|i| {
+            let reg = reg.clone();
+            let id = format!("{origin}/c{i}.json");
+            tokio::spawn(async move { reg.resolve(&id).await })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while gated.in_flight.load(Ordering::SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("four fetches should start");
+    // Give the other twelve every chance to arrive; the cap keeps them out.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gated.in_flight.load(Ordering::SeqCst), 4);
+    gate.send(true).unwrap();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(gated.hits.load(Ordering::SeqCst), 16, "every id was served");
+    assert_eq!(
+        gated.most.load(Ordering::SeqCst),
+        4,
+        "more than four in flight"
+    );
 }
 
 #[tokio::test]

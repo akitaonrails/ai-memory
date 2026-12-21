@@ -137,6 +137,17 @@ origin in `oauth.client_origins`. A valid document is cached per `client_id` for
 page fetched. The fetch has a 5 second timeout, follows no redirects and reads
 at most 64 KiB.
 
+Listing an origin trusts every document it serves, so a document may only name
+`https` redirect URIs on its own origin, plus loopback `http` URIs for apps on
+the member's machine. Both of Anthropic's documents fit that rule. A document
+that sends codes anywhere else is refused.
+
+The page is reachable without signing in, and each view with a new `client_id`
+can start a fetch. The server therefore fetches at most 4 documents at a time.
+A request that waits longer than the 5 second timeout for a free slot fails,
+and a failed resolution is remembered for 60 seconds (at most 64 entries), so
+the same bad `client_id` is not fetched again within that minute.
+
 Expired unused codes and expired tokens are deleted when the server issues new
 ones. A used code stays, so a late replay still revokes the grant it produced,
 and grant rows are never deleted: a revoked grant stays for the audit trail.

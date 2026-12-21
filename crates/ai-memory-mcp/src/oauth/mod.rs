@@ -13,12 +13,15 @@ use ai_memory_store::{ReaderPool, TokenPepper, WriterHandle};
 use crate::auth::OAuthBearer;
 use crate::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
 
-pub use clients::*;
-
 pub use authorize::engine_router;
-pub use config::*;
+pub use config::{ClientOrigin, Issuer, OAuthConfigError, OAuthSettings};
 pub use metadata::well_known_router;
 pub use token::token_router;
+
+#[cfg(test)]
+pub(crate) use clients::{ClientError, Clock};
+pub(crate) use clients::{ClientMetadata, ClientRegistry};
+pub(crate) use config::{host_of, is_loopback_host, redirect_uri_matches};
 
 /// Which sign-in methods the authorization page offers.
 #[derive(Clone, Copy)]
@@ -78,24 +81,6 @@ impl OAuthState {
                 clients,
                 limiter,
                 trusted_proxy_cidrs,
-            }),
-        }
-    }
-
-    /// Replaces the client registry, so tests can shorten its timeouts.
-    #[must_use]
-    pub fn with_clients(self, clients: ClientRegistry) -> Self {
-        let i = &*self.inner;
-        Self {
-            inner: Arc::new(Inner {
-                settings: i.settings.clone(),
-                reader: i.reader.clone(),
-                writer: i.writer.clone(),
-                pepper: i.pepper.clone(),
-                sign_in: i.sign_in,
-                clients,
-                limiter: i.limiter.clone(),
-                trusted_proxy_cidrs: i.trusted_proxy_cidrs.clone(),
             }),
         }
     }

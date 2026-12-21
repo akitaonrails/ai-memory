@@ -271,14 +271,29 @@ On the GET and again on the POST of the authorization endpoint:
    no redirects followed, a 64 KiB body cap, a 2xx status and a JSON content
    type. https only, except loopback origins (used by tests and local setups).
 3. Validate: a JSON object; `client_id` equal to the fetched URL, string for
-   string; `redirect_uris` a non-empty array of absolute `https` URIs or
-   loopback `http` URIs; `token_endpoint_auth_method` absent or `"none"`;
-   `grant_types`, when present, contains `authorization_code`;
-   `response_types`, when present, contains `code`. `client_name` is optional
-   display text, trimmed, control characters removed, at most 100 characters,
-   and always HTML-escaped by the template.
-4. Cache valid documents in memory by `client_id` for 10 minutes, at most 64
-   entries, evicting the oldest. Failures are not cached.
+   string; `redirect_uris` a non-empty array of absolute `https` URIs on the
+   `client_id`'s own origin, or loopback `http` URIs on any port (RFC 8252);
+   `token_endpoint_auth_method` absent or `"none"`; `grant_types`, when
+   present, contains `authorization_code`; `response_types`, when present,
+   contains `code`. `client_name` is optional display text, trimmed, control
+   characters removed, at most 100 characters, and always HTML-escaped by the
+   template.
+4. Cache valid documents in memory by `client_id` for 10 minutes, and failed
+   resolutions (unreachable or invalid) for 60 seconds, each cache at most 64
+   entries with the oldest evicted.
+5. Fetch at most 4 documents at once, across all clients. A request that
+   finds no free slot within the 5 s fetch timeout fails as unreachable, and
+   that refusal is not cached. The login limiter is not used here: counting
+   bad client ids there would let anyone lock members out of sign-in.
+
+The operator trusts whole origins, so any URL on an allowed origin that serves
+a valid document names a client. The same-origin rule in step 3 limits what
+such a document can do: a code can only go back to that origin or to the
+member's own machine. Both of Anthropic's documents pass it: claude.ai's
+redirect is `https://claude.ai/api/mcp/auth_callback`, and Claude Code's are
+loopback. The fetch cap and the failure cache bound the outbound traffic an
+anonymous `GET` of the authorization page can cause. The allowlist bounds where
+the server connects; these bound how often.
 
 Redirect URI matching is exact string comparison against the document, with one
 exception from RFC 8252 §7.3: when the document lists a loopback URI
@@ -569,9 +584,15 @@ removed, and they are recorded in a new `docs/security-boundaries.md` row.
 
 - Client trust: a `client_id` outside `oauth.client_origins` is refused with no
   outbound request (the test server counts hits); a document whose `client_id`
-  differs from its URL is refused; a redirect URI not in the document is
-  refused without redirecting; a loopback URI with another port is accepted
-  only when the document lists that loopback host and path.
+  differs from its URL is refused; a document listing an `https` redirect off
+  its own origin is refused (controls: the claude.ai and Claude Code shapes); a
+  redirect URI not in the document is refused without redirecting; a loopback
+  URI with another port is accepted only when the document lists that loopback
+  host and path.
+- Fetch volume: many concurrent resolutions of distinct ids never hold more
+  than 4 fetches open; a failing id is not fetched again within 60 seconds
+  (control: it is after); a request that never gets a fetch slot fails without
+  a fetch.
 - PKCE and codes: a wrong verifier, a missing challenge, `plain`, an expired
   code, a code for another `client_id`, `redirect_uri` or `resource` all fail;
   replaying a code fails and revokes the grant it produced.

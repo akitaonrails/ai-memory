@@ -5,13 +5,11 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use ai_memory_core::{ApiCredentialId, AuthLevel, NewUser, UserRole};
 use ai_memory_mcp::auth::{AuthState, require_mcp_bearer};
 use ai_memory_mcp::oauth::{
-    ClientOrigin, ClientRegistry, Issuer, OAuthSettings, OAuthState, SignInMethods, engine_router,
-    token_router,
+    ClientOrigin, Issuer, OAuthSettings, OAuthState, SignInMethods, engine_router, token_router,
 };
 use ai_memory_mcp::require_dual_auth;
 use ai_memory_store::{Store, TokenPepper, generate_api_key, hash_token};
@@ -32,20 +30,28 @@ const ISSUER: &str = "https://m.example";
 const PASSWORD: &str = "password-for-test";
 const ROOT_BEARER: &str = "root-bearer-for-authorize-tests";
 const PROXY_BEARER: &str = "proxy-bearer-for-authorize-tests";
-const REDIRECT: &str = "https://client.example/cb";
-const REDIRECT_WITH_QUERY: &str = "https://client.example/q?tenant=a";
+/// Paths of the client's own redirect URIs, on the document's origin (a
+/// client may only return to its own origin or to loopback).
+const REDIRECT_PATH: &str = "/api/mcp/auth_callback";
+const REDIRECT_WITH_QUERY_PATH: &str = "/q?tenant=a";
 const LOOPBACK_REDIRECT: &str = "http://localhost/callback";
 const CHECK: &str = "/oauth/v1/authorize/check";
 const DECISION: &str = "/oauth/v1/authorize/decision";
 
-/// Serves the client metadata document at any path on a loopback port.
+/// Serves the client metadata document on a loopback port, shaped like
+/// claude.ai's: the redirect URIs sit on the document's own origin, plus a
+/// loopback one like Claude Code's.
 async fn serve_document() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let doc = json!({
         "client_id": format!("{origin}/c.json"),
         "client_name": "Test Client",
-        "redirect_uris": [REDIRECT, REDIRECT_WITH_QUERY, LOOPBACK_REDIRECT],
+        "redirect_uris": [
+            format!("{origin}{REDIRECT_PATH}"),
+            format!("{origin}{REDIRECT_WITH_QUERY_PATH}"),
+            LOOPBACK_REDIRECT,
+        ],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
@@ -70,6 +76,8 @@ struct Fixture {
     state: OAuthState,
     origin: String,
     client_id: String,
+    /// The document's own redirect URI.
+    redirect: String,
     alice_key: String,
     revoked_key: String,
 }
@@ -160,16 +168,12 @@ async fn fixture_with(methods: SignInMethods) -> Fixture {
         Some(pepper()),
         None,
         methods,
-    )
-    .with_clients(ClientRegistry::with_limits(
-        vec![ClientOrigin::parse(&origin).unwrap()],
-        Duration::from_secs(2),
-        Duration::from_secs(60),
-    ));
+    );
     Fixture {
         _tmp: tmp,
         store,
         state,
+        redirect: format!("{origin}{REDIRECT_PATH}"),
         origin,
         client_id,
         alice_key: keys[0].0.clone(),
@@ -195,7 +199,7 @@ impl Fixture {
         let mut base = json!({
             "response_type": "code",
             "client_id": self.client_id,
-            "redirect_uri": REDIRECT,
+            "redirect_uri": self.redirect,
             "code_challenge": CHALLENGE,
             "code_challenge_method": "S256",
             "state": "st-1",
@@ -267,7 +271,7 @@ async fn exchange(app: &Router, f: &Fixture, code: &str) -> (StatusCode, Value) 
     let form = serde_urlencoded::to_string([
         ("grant_type", "authorization_code"),
         ("code", code),
-        ("redirect_uri", REDIRECT),
+        ("redirect_uri", f.redirect.as_str()),
         ("client_id", f.client_id.as_str()),
         ("code_verifier", VERIFIER),
     ])
@@ -303,7 +307,7 @@ async fn check_refuses_unknown_clients_and_bad_redirects_without_redirecting() {
             "invalid_redirect_uri",
         ),
         (
-            json!({"redirect_uri": "https://client.example/cb/"}),
+            json!({"redirect_uri": format!("{}/", f.redirect)}),
             "invalid_redirect_uri",
         ),
         (json!({"redirect_uri": null}), "invalid_redirect_uri"),
@@ -366,7 +370,7 @@ async fn check_redirects_protocol_errors_back_with_state_and_iss() {
             let (status, resp) = post(&app, path, &body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{extra} {path}");
             let (base, q) = query_of(resp["redirect"].as_str().expect("redirect"));
-            assert_eq!(base, REDIRECT, "{extra}");
+            assert_eq!(base, f.redirect, "{extra}");
             assert_eq!(q["error"], error, "{extra} {path}");
             assert_eq!(q["state"], "st-1", "{extra}");
             assert_eq!(q["iss"], ISSUER, "{extra}");
@@ -389,13 +393,16 @@ async fn check_redirects_protocol_errors_back_with_state_and_iss() {
     let (_, resp) = post(
         &app,
         CHECK,
-        &f.params(json!({"redirect_uri": REDIRECT_WITH_QUERY, "response_type": "x"})),
+        &f.params(json!({
+            "redirect_uri": format!("{}{REDIRECT_WITH_QUERY_PATH}", f.origin),
+            "response_type": "x",
+        })),
     )
     .await;
     let url = resp["redirect"].as_str().unwrap();
     assert_eq!(url.matches('?').count(), 1, "{url}");
     assert!(
-        url.starts_with("https://client.example/q?tenant=a&error="),
+        url.starts_with(&format!("{}/q?tenant=a&error=", f.origin)),
         "{url}"
     );
 }
@@ -408,11 +415,13 @@ async fn check_describes_a_valid_request() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["client_host"], "127.0.0.1");
     assert_eq!(body["client_name"], "Test Client");
-    assert_eq!(body["redirect_host"], "client.example");
-    assert_eq!(body["loopback"], false);
+    // The test client lives on a loopback origin, so its own return is
+    // loopback too and is flagged as such.
+    assert_eq!(body["redirect_host"], "127.0.0.1");
+    assert_eq!(body["loopback"], true);
     assert_eq!(body["methods"], json!({"password": true, "api_key": true}));
     let (base, q) = query_of(body["cancel"].as_str().unwrap());
-    assert_eq!(base, REDIRECT);
+    assert_eq!(base, f.redirect);
     assert_eq!(q["error"], "access_denied");
     assert_eq!(q["state"], "st-1");
     assert_eq!(q["iss"], ISSUER);
@@ -446,7 +455,7 @@ async fn password_sign_in_issues_a_code() {
     let (status, body) = post(&app, DECISION, &password_decision(&f, "  alice ", PASSWORD)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (base, q) = query_of(body["redirect"].as_str().unwrap());
-    assert_eq!(base, REDIRECT);
+    assert_eq!(base, f.redirect);
     assert!(q["code"].starts_with("amc_"), "{q:?}");
     assert_eq!(q["state"], "st-1");
     assert_eq!(q["iss"], ISSUER);

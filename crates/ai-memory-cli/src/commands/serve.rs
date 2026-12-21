@@ -11385,7 +11385,6 @@ mod tests {
         const PROXY: &str = "proxy-bearer-for-the-oauth-e2e-test";
         const PEPPER: &str = "oauth-e2e-pepper";
         const PASSWORD: &str = "password-for-the-oauth-e2e";
-        const REDIRECT: &str = "https://client.example/cb";
         // RFC 7636 appendix B.
         const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -11408,10 +11407,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let client_id = format!("{origin}/client.json");
+        // A client returns only to its own origin (or loopback).
+        let redirect = format!("{origin}/cb");
         let document = serde_json::json!({
             "client_id": client_id,
             "client_name": "OAuth E2E",
-            "redirect_uris": [REDIRECT],
+            "redirect_uris": [redirect],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
@@ -11595,7 +11596,7 @@ mod tests {
         let params = [
             ("response_type", "code"),
             ("client_id", client_id.as_str()),
-            ("redirect_uri", REDIRECT),
+            ("redirect_uri", redirect.as_str()),
             ("code_challenge", CHALLENGE),
             ("code_challenge_method", "S256"),
             ("state", "e2e-state"),
@@ -11617,7 +11618,7 @@ mod tests {
         let code_from = |response: Response| {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             let location = response.headers()[header::LOCATION].to_str().unwrap();
-            assert!(location.starts_with(&format!("{REDIRECT}?")), "{location}");
+            assert!(location.starts_with(&format!("{redirect}?")), "{location}");
             let query: HashMap<String, String> = reqwest::Url::parse(location)
                 .unwrap()
                 .query_pairs()
@@ -11637,7 +11638,7 @@ mod tests {
                 form(&[
                     ("grant_type", "authorization_code"),
                     ("code", code.as_str()),
-                    ("redirect_uri", REDIRECT),
+                    ("redirect_uri", redirect.as_str()),
                     ("client_id", client_id.as_str()),
                     ("code_verifier", VERIFIER),
                 ]),
