@@ -739,20 +739,24 @@ assert_eq "auto handoff on sends nothing" "" "$(AI_MEMORY_AUTO_HANDOFF=on ai_mem
 assert_eq "auto handoff rides with the managed run" "&managed_run=r1&auto_handoff=0" \
     "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_AUTO_HANDOFF=0 ai_memory_managed_qs)"
 
-# A harness that trusts $PWD reports the symlinked checkout; the run boundary
-# also gets the resolved one, and only then.
+# A harness that trusts $PWD can report a different path for the same checkout.
 mkdir -p "$TMP/run-cwd/real"
-ln -s real "$TMP/run-cwd/link"
 RUN_CWD_REAL=$(cd "$TMP/run-cwd/real" && pwd -P)
-assert_eq "managed run adds the resolved checkout for a symlinked cwd" \
+RUN_CWD_ALIAS="$TMP/run-cwd/link"
+# Git Bash can copy a directory instead of creating a symlink. In that
+# case use a different spelling that still resolves to the same directory.
+if ! ln -s real "$RUN_CWD_ALIAS" 2>/dev/null || [ ! -L "$RUN_CWD_ALIAS" ]; then
+    RUN_CWD_ALIAS="$RUN_CWD_REAL/."
+fi
+assert_eq "managed run adds the resolved checkout when the reported path differs" \
     "&managed_run=r1&managed_cwd=$(ai_memory_url_encode "$RUN_CWD_REAL")" \
-    "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$TMP/run-cwd/link")"
+    "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$RUN_CWD_ALIAS")"
 assert_eq "managed run sends no resolved checkout when it is the reported one" \
     "&managed_run=r1" "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$RUN_CWD_REAL")"
 assert_eq "managed run ignores a cwd that cannot be entered" \
     "&managed_run=r1" "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$TMP/run-cwd/missing")"
 assert_eq "a direct launch sends no resolved checkout" "" \
-    "$(ai_memory_managed_qs "$TMP/run-cwd/link")"
+    "$(ai_memory_managed_qs "$RUN_CWD_ALIAS")"
 
 # AI_MEMORY_SESSION_ORIGIN=automation marks an orchestrator-launched session so
 # the profile harvester can skip its prompts (#2180); only the recognised token
