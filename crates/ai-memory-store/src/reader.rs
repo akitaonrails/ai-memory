@@ -3569,6 +3569,66 @@ impl ReaderPool {
         .await
     }
 
+    /// The scope an `ai-memory run` launch resolved, for the native session it
+    /// is running (#2620). `None` when the session is in no live managed run of
+    /// this operator, or when the answer is not a single project.
+    ///
+    /// The session id is client-supplied, so this names a destination and
+    /// grants nothing: the caller still has to authorize the scope. See
+    /// [`crate::ManagedLaunchScope`].
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn managed_launch_scope(
+        &self,
+        native_session_id: String,
+        owner_user: Option<String>,
+    ) -> StoreResult<Option<crate::ManagedLaunchScope>> {
+        self.with_conn(move |conn| {
+            crate::workstream::managed_launch_scope(conn, &native_session_id, owner_user.as_deref())
+        })
+        .await
+    }
+
+    /// Whether nothing recorded with an open baton shows it belongs to its
+    /// project (#2620): it carries no source session, its `cwd` is neither in
+    /// `receiving_cwd` nor in the project's registered checkout, and the write
+    /// either guessed the project or predates that being recorded. Automatic
+    /// batons always carry their session, so they are never uncertain.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn handoff_origin_is_uncertain(
+        &self,
+        handoff_id: HandoffId,
+        receiving_cwd: Option<String>,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            type Origin = (bool, Option<bool>, Option<String>, Option<String>);
+            let row: Option<Origin> = conn
+                .query_row(
+                    "SELECT h.from_session_id IS NOT NULL, h.scope_inferred, h.cwd, p.repo_path \
+                     FROM handoffs h JOIN projects p ON p.id = h.project_id WHERE h.id = ?1",
+                    params![handoff_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((has_session, scope_inferred, cwd, repo_path)) = row else {
+                return Ok(false);
+            };
+            if has_session || scope_inferred == Some(false) {
+                return Ok(false);
+            }
+            Ok(!cwd.is_some_and(|cwd| {
+                [receiving_cwd, repo_path]
+                    .into_iter()
+                    .flatten()
+                    .any(|root| cwd_within(&root, &cwd))
+            }))
+        })
+        .await
+    }
+
     /// Validated scope of an explicitly ID-selected run, if it opted in.
     /// Legacy runs return `None`; invalid pinned boundaries fail closed.
     pub async fn managed_run_pinned_scope(

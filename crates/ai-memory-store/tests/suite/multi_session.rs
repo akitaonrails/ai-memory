@@ -7323,7 +7323,7 @@ async fn an_explicit_handoff_from_a_live_session_is_delivered_and_claimed_once()
 
     let explicit = store
         .writer
-        .insert_manual_handoff(baton("explicit"))
+        .insert_manual_handoff(baton("explicit"), false)
         .await
         .unwrap();
     let offered = startup().await.unwrap().expect("the explicit handoff");
@@ -8421,4 +8421,165 @@ async fn cancel_runs_by_lease_owner_expires_only_matching_active_run_in_scope_an
     assert_eq!(state_of(foreign_owner_run.run_id).await, "active");
     assert_eq!(state_of(foreign_proj_run.run_id).await, "active");
     assert_eq!(state_of(attach_run.run_id).await, "active");
+}
+
+/// A native session finds the launch scope of its own live managed run and of
+/// nothing else (#2620). Each refused row differs from the control in one
+/// column, so each names the guard that refuses it.
+#[tokio::test]
+async fn a_native_session_finds_only_its_own_live_managed_launch() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+    let api = store
+        .writer
+        .get_or_create_project(ws, "api", None)
+        .await
+        .unwrap();
+    let web = store
+        .writer
+        .get_or_create_project(ws, "web", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let launch = |project, tree: &'static str, native: &'static str| {
+        let (store, alice) = (&store, alice.clone());
+        async move {
+            let run = store
+                .writer
+                .prepare_workstream_run_owned(
+                    PrepareWorkstreamRun {
+                        scope_by_id: false,
+                        workspace_id: ws,
+                        project_id: project,
+                        repo_fingerprint: "repo".into(),
+                        worktree_fingerprint: tree.into(),
+                        cwd: "/work/api".into(),
+                        agent: AgentKind::Codex,
+                        automatic_harness: false,
+                        available_agents: Vec::new(),
+                        selection: WorkstreamSelection::Current,
+                        lease_owner: "host:1".into(),
+                    },
+                    Some(alice),
+                )
+                .await
+                .unwrap()
+                .run_id;
+            assert!(
+                store
+                    .writer
+                    .link_managed_run_session(run, AgentKind::Codex, native)
+                    .await
+                    .unwrap()
+            );
+            run
+        }
+    };
+    let found = |native: &'static str, owner: Option<String>| {
+        let store = &store;
+        async move {
+            store
+                .reader
+                .managed_launch_scope(native.into(), owner)
+                .await
+                .unwrap()
+                .map(|scope| scope.project_id)
+        }
+    };
+    let run = launch(api, "tree-a", "thread-a").await;
+    let scope = store
+        .reader
+        .managed_launch_scope("thread-a".into(), Some(alice.clone()))
+        .await
+        .unwrap()
+        .expect("the live run binds its own session");
+    assert_eq!(
+        (scope.workspace.as_str(), scope.project.as_str()),
+        ("acme", "api")
+    );
+    assert!(scope.covers("/work/api/src") && !scope.covers("/work/api-v2"));
+
+    assert_eq!(found("thread-a", Some(operator("bob"))).await, None);
+    assert_eq!(found("thread-a", None).await, None);
+    assert_eq!(found("thread-b", Some(alice.clone())).await, None);
+
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    for (label, change, undo) in [
+        (
+            "lapsed lease",
+            "lease_expires_at = 1",
+            "lease_expires_at = 9000000000000000",
+        ),
+        (
+            "attached by the hooks",
+            "lease_owner = 'hook-attach:x'",
+            "lease_owner = 'host:1'",
+        ),
+        (
+            "never linked",
+            "native_session_linked_at = NULL",
+            "native_session_linked_at = 1",
+        ),
+    ] {
+        let set = |columns: &str| {
+            conn.execute(
+                &format!("UPDATE managed_runs SET {columns} WHERE id = ?1"),
+                [run.as_bytes()],
+            )
+            .unwrap();
+        };
+        set(change);
+        assert_eq!(
+            found("thread-a", Some(alice.clone())).await,
+            None,
+            "{label}"
+        );
+        set(undo);
+        assert_eq!(
+            found("thread-a", Some(alice.clone())).await,
+            Some(api),
+            "{label}: control"
+        );
+    }
+
+    // Two live runs of different projects claiming one session: no guess.
+    let rival = launch(web, "tree-b", "thread-a").await;
+    assert_eq!(found("thread-a", Some(alice.clone())).await, None);
+    store.writer.cancel_managed_run(rival).await.unwrap();
+    assert_eq!(found("thread-a", Some(alice.clone())).await, Some(api));
+
+    // Capture records the session in another project (`run --project NAME`):
+    // recall must not split from it, unless the run pins capture by id.
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::from_native("thread-a"),
+            workspace_id: ws,
+            project_id: web,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: Some(alice.clone()),
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(found("thread-a", Some(alice.clone())).await, None);
+    conn.execute(
+        "UPDATE managed_runs SET scope_by_id = 1 WHERE id = ?1",
+        [run.as_bytes()],
+    )
+    .unwrap();
+    assert_eq!(found("thread-a", Some(alice.clone())).await, Some(api));
+
+    // A finished run stays finished even if its lease reads as live.
+    store.writer.cancel_managed_run(run).await.unwrap();
+    conn.execute(
+        "UPDATE managed_runs SET lease_expires_at = 9000000000000000 WHERE id = ?1",
+        [run.as_bytes()],
+    )
+    .unwrap();
+    assert_eq!(found("thread-a", Some(alice)).await, None);
 }

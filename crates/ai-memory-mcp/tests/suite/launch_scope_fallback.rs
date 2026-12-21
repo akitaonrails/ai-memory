@@ -32,13 +32,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-struct Harness {
+pub(super) struct Harness {
     router: Router,
-    store: Store,
-    workspace: WorkspaceId,
-    active: ActiveProject,
-    api: ProjectId,
-    web: ProjectId,
+    pub(super) store: Store,
+    pub(super) workspace: WorkspaceId,
+    pub(super) active: ActiveProject,
+    pub(super) api: ProjectId,
+    pub(super) web: ProjectId,
     alice: UserId,
     ingest: Arc<tokio::sync::Semaphore>,
     _tmp: TempDir,
@@ -67,7 +67,7 @@ async fn page(store: &Store, ws: WorkspaceId, project: ProjectId, body: &str) {
         .unwrap();
 }
 
-async fn harness() -> Harness {
+pub(super) async fn harness() -> Harness {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let ws = store
@@ -206,7 +206,7 @@ async fn harness() -> Harness {
 
 impl Harness {
     /// A Claude Code session start in `project`, as the hooks publish it.
-    async fn session_start(&self, session: &str, project: &str) {
+    pub(super) async fn session_start(&self, session: &str, project: &str) {
         let body = json!({"event": "session-start", "session_id": session,
             "cwd": format!("/tmp/aim-2005/{project}")});
         let request = Request::builder()
@@ -239,6 +239,19 @@ impl Harness {
         name: &str,
         arguments: Value,
     ) -> (String, bool) {
+        self.call_with_meta(session, fallback, json!({}), name, arguments)
+            .await
+    }
+
+    /// [`Self::call`] with the client's per-call `_meta`.
+    pub(super) async fn call_with_meta(
+        &self,
+        session: &str,
+        fallback: Option<(&str, &str)>,
+        meta: Value,
+        name: &str,
+        arguments: Value,
+    ) -> (String, bool) {
         let mut request = Request::builder()
             .method("POST")
             .uri("/mcp")
@@ -254,7 +267,7 @@ impl Harness {
                 .header(FALLBACK_PROJECT_HEADER, encode_header_value(project));
         }
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}});
+            "params": {"name": name, "arguments": arguments, "_meta": meta}});
         let response = self
             .router
             .clone()
@@ -291,7 +304,7 @@ impl Harness {
         text
     }
 
-    async fn page_in(&self, project: ProjectId, path: &str) -> bool {
+    pub(super) async fn page_in(&self, project: ProjectId, path: &str) -> bool {
         self.store
             .reader
             .latest_page_id_by_ids(self.workspace, project, path.to_owned())

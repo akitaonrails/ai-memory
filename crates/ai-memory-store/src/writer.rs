@@ -405,6 +405,7 @@ pub(crate) enum WriteCmd {
     },
     InsertManualHandoff {
         handoff: NewHandoff,
+        scope_inferred: bool,
         reply: oneshot::Sender<StoreResult<HandoffId>>,
     },
     CheckpointSessionHandoff {
@@ -2410,14 +2411,23 @@ impl WriterHandle {
     }
 
     /// Insert an explicit `memory_handoff_begin` handoff in `open` state. See
-    /// `ops::insert_manual_handoff`.
+    /// `ops::insert_manual_handoff`; `scope_inferred` says the project was a
+    /// guess (#2620).
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
-    pub async fn insert_manual_handoff(&self, handoff: NewHandoff) -> StoreResult<HandoffId> {
+    pub async fn insert_manual_handoff(
+        &self,
+        handoff: NewHandoff,
+        scope_inferred: bool,
+    ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertManualHandoff { handoff, reply: tx })
-            .await?;
+        self.send(WriteCmd::InsertManualHandoff {
+            handoff,
+            scope_inferred,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -5678,8 +5688,12 @@ fn worker_loop(
                 let result = ops::insert_handoff(&mut conn, &handoff);
                 send_or_warn(reply, result, "insert_handoff");
             }
-            WriteCmd::InsertManualHandoff { handoff, reply } => {
-                let result = ops::insert_manual_handoff(&mut conn, &handoff);
+            WriteCmd::InsertManualHandoff {
+                handoff,
+                scope_inferred,
+                reply,
+            } => {
+                let result = ops::insert_manual_handoff(&mut conn, &handoff, scope_inferred);
                 send_or_warn(reply, result, "insert_manual_handoff");
             }
             WriteCmd::CheckpointSessionHandoff { handoff, reply } => {

@@ -4978,7 +4978,7 @@ pub fn end_admitted_session_with_handoff(
     let id = if session_has_open_manual_handoff(&tx, handoff)? {
         None
     } else {
-        Some(insert_handoff_row(&tx, handoff, false)?)
+        Some(insert_handoff_row(&tx, handoff, false, None)?)
     };
     tx.commit()?;
     Ok(id)
@@ -6605,7 +6605,7 @@ pub fn prune_consolidated_observations(
 /// Insert a new handoff in state=open.
 pub fn insert_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<HandoffId> {
     let tx = conn.transaction()?;
-    let id = insert_handoff_row(&tx, h, false)?;
+    let id = insert_handoff_row(&tx, h, false, None)?;
     tx.commit()?;
     Ok(id)
 }
@@ -6619,9 +6619,17 @@ pub fn insert_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<Hand
 /// explicit wrap-up supersedes them, and they would otherwise surface later as
 /// stale pending handoffs (#2012). The caller must have checked that the
 /// session is the caller's own, in this scope.
-pub fn insert_manual_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<HandoffId> {
+///
+/// `scope_inferred` records whether the project was guessed rather than named,
+/// matched or taken from the caller's session (#2620), so a managed start can
+/// offer such a baton instead of claiming it.
+pub fn insert_manual_handoff(
+    conn: &mut Connection,
+    h: &NewHandoff,
+    scope_inferred: bool,
+) -> StoreResult<HandoffId> {
     let tx = conn.transaction()?;
-    let id = insert_handoff_row(&tx, h, true)?;
+    let id = insert_handoff_row(&tx, h, true, Some(scope_inferred))?;
     if let Some(session_id) = h.from_session_id.as_ref() {
         let expired = tx.execute(
             "UPDATE handoffs SET state = 'expired' \
@@ -6714,7 +6722,7 @@ pub fn checkpoint_session_handoff(
             refresh_handoff_row(&tx, &id, handoff)?;
             id
         }
-        None => insert_handoff_row(&tx, handoff, false)?,
+        None => insert_handoff_row(&tx, handoff, false, None)?,
     };
     tx.commit()?;
     Ok(Some(id))
@@ -6761,7 +6769,7 @@ pub fn end_session_with_handoff(
         ));
     }
     end_session_row(&tx, session_id, summary_page_id, None)?;
-    let id = insert_handoff_row(&tx, handoff, false)?;
+    let id = insert_handoff_row(&tx, handoff, false, None)?;
     tx.commit()?;
     Ok(id)
 }
@@ -6920,6 +6928,7 @@ fn insert_handoff_row(
     conn: &Transaction<'_>,
     h: &NewHandoff,
     manual: bool,
+    scope_inferred: Option<bool>,
 ) -> StoreResult<HandoffId> {
     validate_identity_storage_key(h.owner_user.as_deref(), "handoff owner")?;
     let id = HandoffId::new();
@@ -6944,9 +6953,10 @@ fn insert_handoff_row(
         "INSERT INTO handoffs \
          (id, workspace_id, project_id, from_session_id, from_agent, to_agent, cwd, summary, \
           open_questions, next_steps, files_touched, state, created_at, owner_user, manual, \
-          lineage) \
+          lineage, scope_inferred) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13, ?14, \
-                 CASE WHEN ?14 = 0 THEN (SELECT s.lineage FROM sessions s WHERE s.id = ?4) END)",
+                 CASE WHEN ?14 = 0 THEN (SELECT s.lineage FROM sessions s WHERE s.id = ?4) END, \
+                 ?15)",
         params![
             id.as_bytes(),
             h.workspace_id.as_bytes(),
@@ -6964,6 +6974,7 @@ fn insert_handoff_row(
             // actor writes, and what every pre-V39 row already looks like.
             h.owner_user.as_deref(),
             manual,
+            scope_inferred,
         ],
     )?;
     audit(
@@ -15030,6 +15041,7 @@ pub(crate) mod tests {
         let explicit = insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(wrapped.id), "/repo", "explicit"),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -15085,6 +15097,7 @@ pub(crate) mod tests {
         let live_explicit = insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(live.id), "/live", "live explicit"),
+            false,
         )
         .unwrap();
         conn.execute(
@@ -15136,6 +15149,7 @@ pub(crate) mod tests {
         insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(session.id), "/repo", "explicit"),
+            false,
         )
         .unwrap();
 
@@ -15144,7 +15158,12 @@ pub(crate) mod tests {
         assert_eq!(handoff_state(&conn, &elsewhere), "open");
 
         // Without a source session an explicit handoff retires nothing.
-        insert_manual_handoff(&mut conn, &session_baton(ws, proj, None, "/repo", "bare")).unwrap();
+        insert_manual_handoff(
+            &mut conn,
+            &session_baton(ws, proj, None, "/repo", "bare"),
+            false,
+        )
+        .unwrap();
         assert_eq!(handoff_state(&conn, &siblings), "open");
     }
 
@@ -15160,6 +15179,7 @@ pub(crate) mod tests {
         let explicit = insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(source.id), "/repo", "explicit"),
+            false,
         )
         .unwrap();
         let control = insert_handoff(
