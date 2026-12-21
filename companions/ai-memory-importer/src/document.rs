@@ -657,7 +657,7 @@ fn extract_pptx(bytes: &[u8]) -> Result<String> {
             && let Some(notes) = pptx_notes_target(&xml)?
             && let Some(xml) = read_zip_entry(&mut archive, &notes)?
         {
-            let text = xml_text(&xml)?;
+            let text = xml_text_part(&xml, true)?;
             if has_extractable_text(&text) {
                 has_text = true;
                 push_bounded(&mut output, "### Speaker notes\n\n")?;
@@ -1464,6 +1464,10 @@ fn is_markup_compatibility(reader: &NsReader<&[u8]>, name: QName<'_>) -> Result<
 }
 
 fn xml_text(xml: &str) -> Result<String> {
+    xml_text_part(xml, false)
+}
+
+fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
     let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut output = String::new();
@@ -1518,6 +1522,14 @@ fn xml_text(xml: &str) -> Result<String> {
             {
                 skipped_depth = 1;
             }
+            // A generated slide number alone must not make an empty notes part count as text.
+            Event::Start(tag)
+                if speaker_notes
+                    && tag.local_name().as_ref() == "fld"
+                    && is_slide_number_field(&reader, &tag)? =>
+            {
+                skipped_depth = 1;
+            }
             Event::Start(tag) if tag.local_name().as_ref() == "t" => text_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "t" => {
                 text_depth = text_depth.saturating_sub(1);
@@ -1562,6 +1574,28 @@ fn xml_text(xml: &str) -> Result<String> {
         }
     }
     Ok(normalize_text(&output))
+}
+
+fn is_slide_number_field(
+    reader: &NsReader<&[u8]>,
+    tag: &quick_xml::events::BytesStart<'_>,
+) -> Result<bool> {
+    let (ResolveResult::Bound(namespace), _) = reader.resolver().resolve_element(tag.name()) else {
+        return Ok(false);
+    };
+    let uri =
+        quick_xml::escape::unescape(namespace.as_ref()).context("decode DrawingML namespace")?;
+    if !matches!(
+        uri.as_ref(),
+        "http://schemas.openxmlformats.org/drawingml/2006/main"
+            | "http://purl.oclc.org/ooxml/drawingml/main"
+    ) {
+        return Ok(false);
+    }
+    let Some(kind) = tag.try_get_attribute("type")? else {
+        return Ok(false);
+    };
+    Ok(kind.normalized_value(quick_xml::XmlVersion::Implicit1_0)? == "slidenum")
 }
 
 fn xml_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<String> {
@@ -2271,7 +2305,9 @@ mod tests {
                 ),
                 (
                     "ppt/notesSlides/notesSlide1.xml",
-                    "<p:notes xmlns:p=\"p\"><p><t>\u{0001}   </t></p></p:notes>",
+                    "<p:notes xmlns:p=\"p\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+                     <p><t>\u{0001}   </t></p>\
+                     <p><a:fld type=\"slidenum\"><a:t>3</a:t></a:fld></p></p:notes>",
                 ),
             ],
         );
@@ -2685,7 +2721,10 @@ mod tests {
                 ),
                 (
                     "ppt/slides/slide10.xml",
-                    "<p:sld xmlns:p=\"p\"><p><t>Ten</t></p></p:sld>",
+                    r#"<p:sld xmlns:p="p" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                       <a:p><a:r><a:t>Ten</a:t></a:r></a:p>
+                       <a:p><a:fld type="slidenum"><a:t>10</a:t></a:fld></a:p>
+                    </p:sld>"#,
                 ),
                 (
                     "ppt/slides/slide2.xml",
@@ -2697,7 +2736,11 @@ mod tests {
                 ),
                 (
                     "ppt/notesSlides/notesSlide7.xml",
-                    "<p:notes xmlns:p=\"p\"><p><t>Say this</t></p></p:notes>",
+                    r#"<p:notes xmlns:p="p" xmlns:d="http://purl.oclc.org/ooxml/drawingml/main">
+                       <d:p><d:r><d:t>Say this</d:t></d:r></d:p>
+                       <d:p><d:r><d:t>7</d:t></d:r></d:p>
+                       <d:p><d:fld type="slidenum"><d:t>3</d:t></d:fld></d:p>
+                    </p:notes>"#,
                 ),
             ],
         );
@@ -2707,8 +2750,13 @@ mod tests {
         assert!(ten < two);
         assert!(plan.body.contains("## Slide 1"));
         assert!(plan.body.contains("## Slide 2"));
-        assert!(plan.body.contains("### Speaker notes"));
-        assert!(plan.body.contains("Say this"));
+        assert!(plan.body.contains("## Slide 1\n\nTen\n10"), "{}", plan.body);
+        assert!(
+            plan.body.contains("### Speaker notes\n\nSay this\n7"),
+            "{}",
+            plan.body
+        );
+        assert!(!plan.body.lines().any(|line| line == "3"), "{}", plan.body);
     }
 
     #[test]
