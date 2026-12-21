@@ -1,0 +1,386 @@
+//! OAuth access tokens on `/mcp` only (#2950). The routers are mounted the way
+//! `mount_machine_routes` does it: `require_mcp_bearer` on the `/mcp` service,
+//! `require_bearer` on everything else, optionally under a base path.
+
+use std::sync::Arc;
+
+use ai_memory_core::{
+    ActorContext, ApiCredentialId, AuthLevel, NewUser, OAUTH_ACCESS_TOKEN_PREFIX,
+    OAUTH_CODE_PREFIX, OAUTH_REFRESH_TOKEN_PREFIX, UserRole,
+};
+use ai_memory_mcp::auth::{AuthState, OAuthBearer, require_bearer, require_mcp_bearer};
+use ai_memory_mcp::{identity, require_dual_auth};
+use ai_memory_store::{
+    CodeBinding, ExchangeOutcome, NewAuthorizationCode, NewTokenPair, OAuthSignIn, SignInProof,
+    Store, TokenPepper, generate_api_key, generate_oauth_secret, hash_session_secret, hash_token,
+};
+use axum::body::Body;
+use axum::extract::Extension;
+use axum::http::{Request, StatusCode, header};
+use axum::middleware::from_fn_with_state;
+use axum::routing::get;
+use axum::{Router, response::Response};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const RESOURCE: &str = "https://m.example/mcp";
+const METADATA: &str = "https://m.example/.well-known/oauth-protected-resource/mcp";
+const ROOT: &str = "root-bearer-for-oauth-tests";
+const PROXY: &str = "proxy-bearer-for-oauth-tests";
+const PLAIN_CHALLENGE: &str = "Bearer realm=\"ai-memory\", error=\"invalid_token\"";
+const OAUTH_CHALLENGE: &str = "Bearer realm=\"ai-memory\", resource_metadata=\"https://m.example/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\"";
+
+fn pepper() -> TokenPepper {
+    TokenPepper::new("oauth-bearer-test-pepper")
+}
+
+struct Fixture {
+    _tmp: TempDir,
+    store: Store,
+    /// Plain user `alice`: OAuth access token and an `aim_` key.
+    alice_token: String,
+    alice_key: String,
+    /// Console operator (`role = root`) who signed in by password.
+    root_user_token: String,
+}
+
+async fn issue_token(store: &Store, username: &str, resource: &str) -> String {
+    let login = store
+        .reader
+        .find_login_user_by_username(username.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let code = generate_oauth_secret(OAUTH_CODE_PREFIX).unwrap();
+    let code_hash = hash_session_secret(&code);
+    store
+        .writer
+        .insert_oauth_code(
+            code_hash,
+            NewAuthorizationCode {
+                user_id: login.user.id,
+                sign_in: OAuthSignIn::Password,
+                proof: SignInProof::PasswordHash(login.password_hash.unwrap()),
+                client_id: "https://client.example/meta.json".into(),
+                client_name: None,
+                redirect_uri: "https://client.example/cb".into(),
+                code_challenge: CHALLENGE.into(),
+                resource: resource.into(),
+                scope: "mcp".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let access = generate_oauth_secret(OAUTH_ACCESS_TOKEN_PREFIX).unwrap();
+    let refresh = generate_oauth_secret(OAUTH_REFRESH_TOKEN_PREFIX).unwrap();
+    let outcome = store
+        .writer
+        .exchange_oauth_code(
+            code_hash,
+            CodeBinding {
+                client_id: "https://client.example/meta.json".into(),
+                redirect_uri: "https://client.example/cb".into(),
+                resource: resource.into(),
+            },
+            VERIFIER.into(),
+            NewTokenPair {
+                access_hash: hash_session_secret(&access),
+                refresh_hash: hash_session_secret(&refresh),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExchangeOutcome::Issued { .. }));
+    access
+}
+
+async fn create_user(store: &Store, username: &str, role: UserRole) {
+    let phc = ai_memory_store::password::hash_password("password-for-test".into())
+        .await
+        .unwrap();
+    store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: username.into(),
+                name: None,
+                email: None,
+            },
+            role,
+            Some(phc),
+            false,
+        )
+        .await
+        .unwrap();
+}
+
+async fn fixture() -> Fixture {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    create_user(&store, "alice", UserRole::User).await;
+    create_user(&store, "operator", UserRole::Root).await;
+    let alice = store
+        .reader
+        .find_user_by_username("alice".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_key = generate_api_key().unwrap();
+    store
+        .writer
+        .create_api_credential(
+            ApiCredentialId::new(),
+            alice.id,
+            "cli".into(),
+            hash_token(&alice_key, &pepper()),
+            None,
+        )
+        .await
+        .unwrap();
+    let alice_token = issue_token(&store, "alice", RESOURCE).await;
+    let root_user_token = issue_token(&store, "operator", RESOURCE).await;
+    Fixture {
+        _tmp: tmp,
+        store,
+        alice_token,
+        alice_key,
+        root_user_token,
+    }
+}
+
+fn base_auth(f: &Fixture) -> AuthState {
+    AuthState::new(Some(ROOT.into()))
+        .with_trusted_proxy_bearer(PROXY)
+        .with_multiuser(pepper(), f.store.reader.clone(), f.store.writer.clone())
+}
+
+fn with_oauth(f: &Fixture, auth: AuthState, resource: &str) -> AuthState {
+    auth.with_oauth(OAuthBearer {
+        resource: resource.into(),
+        resource_metadata_url: METADATA.into(),
+        reader: f.store.reader.clone(),
+        writer: f.store.writer.clone(),
+    })
+}
+
+/// "<level>:<username>" so a test sees both who and at what level.
+async fn who(
+    Extension(level): Extension<AuthLevel>,
+    Extension(actor): Extension<ActorContext>,
+) -> String {
+    let level = match level {
+        AuthLevel::Anonymous => "anonymous",
+        AuthLevel::Root => "root",
+        AuthLevel::User => "user",
+    };
+    format!("{level}:{}", actor.user.unwrap_or_default())
+}
+
+/// The production mounting: `/mcp` behind `require_mcp_bearer`, the rest behind
+/// `require_bearer`, merged, optionally nested under a base path.
+fn app(f: &Fixture, auth: AuthState, nested: bool) -> Router {
+    let auth = Arc::new(auth);
+    let mcp = Router::new()
+        .nest_service("/mcp", get(who))
+        .layer(from_fn_with_state(auth.clone(), require_mcp_bearer));
+    let rest = Router::new()
+        .route("/hook", get(who))
+        .route("/handoff", get(who))
+        .route("/messages", get(who))
+        .merge(identity::router(f.store.reader.clone(), false))
+        .layer(from_fn_with_state(auth, require_bearer));
+    let app = mcp.merge(rest);
+    if nested {
+        Router::new().nest("/memory", app)
+    } else {
+        app
+    }
+}
+
+async fn call(app: &Router, nested: bool, path: &str, bearer: Option<&str>) -> Response {
+    let uri = if nested {
+        format!("/memory{path}")
+    } else {
+        path.to_owned()
+    };
+    let mut req = Request::builder().uri(uri);
+    if let Some(bearer) = bearer {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    app.clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body(resp: Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn challenge(resp: &Response) -> String {
+    resp.headers()
+        .get(header::WWW_AUTHENTICATE)
+        .expect("WWW-Authenticate")
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn an_access_token_authenticates_mcp_as_its_user_at_user_level() {
+    let f = fixture().await;
+    for nested in [false, true] {
+        let app = app(&f, with_oauth(&f, base_auth(&f), RESOURCE), nested);
+        let resp = call(&app, nested, "/mcp", Some(&f.alice_token)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "nested={nested}");
+        assert_eq!(body(resp).await, "user:alice");
+        // A `role = root` operator that signed in by password is still User:
+        // the token carries per-project access, never root capability.
+        let resp = call(&app, nested, "/mcp", Some(&f.root_user_token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body(resp).await, "user:operator");
+    }
+}
+
+#[tokio::test]
+async fn an_access_token_is_refused_off_mcp() {
+    let f = fixture().await;
+    for nested in [false, true] {
+        let app = app(&f, with_oauth(&f, base_auth(&f), RESOURCE), nested);
+        for path in ["/hook", "/handoff", "/messages", "/identity"] {
+            let resp = call(&app, nested, path, Some(&f.alice_token)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} nested={nested}"
+            );
+            // Off `/mcp` the challenge never advertises OAuth.
+            assert_eq!(challenge(&resp), PLAIN_CHALLENGE, "{path}");
+        }
+        // Control: the same user's `aim_` key is a legitimate machine bearer.
+        let resp = call(&app, nested, "/identity", Some(&f.alice_key)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "nested={nested}");
+    }
+}
+
+#[tokio::test]
+async fn oauth_tokens_never_pass_require_bearer_or_dual_auth() {
+    let f = fixture().await;
+    let auth = Arc::new(with_oauth(&f, base_auth(&f), RESOURCE));
+    for (name, router) in [
+        (
+            "require_bearer",
+            Router::new()
+                .route("/probe", get(who))
+                .layer(from_fn_with_state(auth.clone(), require_bearer)),
+        ),
+        (
+            "require_dual_auth",
+            Router::new()
+                .route("/probe", get(who))
+                .layer(from_fn_with_state(auth.clone(), require_dual_auth)),
+        ),
+    ] {
+        let resp = call(&router, false, "/probe", Some(&f.alice_token)).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{name}");
+        // Control: the `aim_` key passes the same layer.
+        let resp = call(&router, false, "/probe", Some(&f.alice_key)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{name} control");
+    }
+}
+
+#[tokio::test]
+async fn the_mcp_challenge_advertises_resource_metadata_only_with_oauth() {
+    let f = fixture().await;
+    for nested in [false, true] {
+        let on = app(&f, with_oauth(&f, base_auth(&f), RESOURCE), nested);
+        let resp = call(&on, nested, "/mcp", None).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(challenge(&resp), OAUTH_CHALLENGE);
+        let resp = call(&on, nested, "/mcp", Some("not-a-token")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            challenge(&resp),
+            format!("{OAUTH_CHALLENGE}, error=\"invalid_token\"")
+        );
+        let resp = call(&on, nested, "/hook", None).await;
+        assert_eq!(challenge(&resp), PLAIN_CHALLENGE);
+
+        let off = app(&f, base_auth(&f), nested);
+        let resp = call(&off, nested, "/mcp", None).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(challenge(&resp), PLAIN_CHALLENGE);
+    }
+}
+
+#[tokio::test]
+async fn without_oauth_an_access_token_is_rejected() {
+    let f = fixture().await;
+    for nested in [false, true] {
+        let app = app(&f, base_auth(&f), nested);
+        let resp = call(&app, nested, "/mcp", Some(&f.alice_token)).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "nested={nested}");
+    }
+    // Control: the same token works once OAuth is on.
+    let on = app(&f, with_oauth(&f, base_auth(&f), RESOURCE), false);
+    assert_eq!(
+        call(&on, false, "/mcp", Some(&f.alice_token))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_access_token_for_another_resource_is_refused() {
+    let f = fixture().await;
+    for nested in [false, true] {
+        let app = app(
+            &f,
+            with_oauth(&f, base_auth(&f), "https://other.example/mcp"),
+            nested,
+        );
+        let resp = call(&app, nested, "/mcp", Some(&f.alice_token)).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "nested={nested}");
+    }
+}
+
+#[tokio::test]
+async fn bearers_keep_working_with_oauth_on() {
+    let f = fixture().await;
+    for nested in [false, true] {
+        let app = app(&f, with_oauth(&f, base_auth(&f), RESOURCE), nested);
+        for path in ["/mcp", "/hook"] {
+            let resp = call(&app, nested, path, Some(ROOT)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "root {path}");
+            assert!(body(resp).await.starts_with("root:"));
+            let resp = call(&app, nested, path, Some(&f.alice_key)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "aim_ {path}");
+            assert_eq!(body(resp).await, "user:alice");
+            let uri = if nested {
+                format!("/memory{path}")
+            } else {
+                path.to_owned()
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {PROXY}"))
+                        .header("x-memory-actor-user", "carol")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "proxy {path}");
+            assert_eq!(body(resp).await, "user:carol");
+        }
+    }
+}

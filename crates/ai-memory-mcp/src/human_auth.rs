@@ -1092,7 +1092,7 @@ pub async fn require_dual_auth(
         let Some(provided) = legacy_browser_credential(req.headers()) else {
             return unauthorized_legacy_browser();
         };
-        match crate::auth::authenticate_token(&state, &mut req, &provided, false).await {
+        match crate::auth::authenticate_token(&state, &mut req, &provided, false, false).await {
             Ok(crate::auth::BearerAuth::Authenticated) => {
                 req.extensions_mut().insert(state.clone());
                 req.extensions_mut()
