@@ -15,6 +15,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped a page write from failing with `File exists` when two sessions wrote
+  into the same new wiki directory at once. Both saw the directory missing and
+  the second one to create it lost its page. A link or file found in its place
+  is still refused. (#3077)
 - Corrected the DeepSeek Harness hook docs. Durable capture through a writable
   data directory works on Linux and macOS only, because DSH ignores
   `additionalWritableRoots` for subprocesses on Windows. The docs now also say
