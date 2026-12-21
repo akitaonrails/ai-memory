@@ -205,9 +205,10 @@ fn setup_announces_the_model_download_only_when_it_will_happen() {
             "{download}"
         );
     }
-    // The shell's variable reaches a server started by hand, not the service.
+    // The shell's variable reaches a server started by hand and the Windows
+    // host `setup` launches itself, but not a systemd or launchd service.
     assert_eq!(plan(Some("none"), &["--no-service"]), None);
-    assert!(plan(Some("none"), &[]).is_some());
+    assert_eq!(plan(Some("none"), &[]).is_some(), !cfg!(windows));
 
     // The terminal plan carries the same sentence, and asks nothing new.
     let mut cmd = sandbox.cmd(Some(port));

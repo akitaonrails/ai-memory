@@ -1941,7 +1941,8 @@ mod tests {
 
     fn spec(home: &Path) -> user_service::ServiceSpec {
         user_service::ServiceSpec {
-            exe: PathBuf::from("/opt/ai-memory/ai-memory"),
+            // Under `home` because `/opt/…` is not an absolute path on Windows.
+            exe: home.join("bin").join("ai-memory"),
             data_dir: home.join("data"),
             config_path: home.join("data").join("config.toml"),
             home: home.to_path_buf(),
