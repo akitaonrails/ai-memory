@@ -13,14 +13,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `ai-memory setup --web --absolute-paths` ignoring the flag when
+  applying the plan. The wizard now installs hooks with absolute paths just
+  like terminal setup. Without the flag, portable paths still use `$HOME`. (#3081)
+
+## [3.7.7] - 2026-12-21
+
+### Fixed
+
 - Redacted single-quoted secrets whole. `DB_PASSWORD='two words'` lost only its
   first word and stored the rest, and a compact Python or Node dict lost every
   field after the secret. A value now ends at its closing quote, `\'`, `'\''`
   and text glued to the quote included, also when the command is stored inside
   JSON. (#3071)
-- Fixed `ai-memory setup --web --absolute-paths` ignoring the flag when
-  applying the plan. The wizard now installs hooks with absolute paths just
-  like terminal setup. Without the flag, portable paths still use `$HOME`. (#3081)
 - Refused `from: "default"` in `POST /admin/merge-workspace` with `422`, as
   `/admin/rename-workspace` already did. When `default` held no `_global` or
   private profile yet, the merge moved its projects out and deleted and
@@ -38,6 +43,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `embedding_provider = "none"` turns it off. Nothing is shown when no download
   will happen. `docs/windows.md` now also describes what `setup` does on Windows
   in terms an antivirus administrator can check. (#2772)
+- Removed the setup examples for twelve third-party AI gateways from the install
+  and provider guides. Several came from the vendors themselves, and the
+  guides should not read as an endorsement. Nothing changes for an install that
+  uses one: `openai-compat` still accepts any compatible base URL, and the guide
+  now explains how to set it.
 
 ## [3.7.6] - 2026-12-21
 
@@ -8510,7 +8520,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.6...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.7...HEAD
+[3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
 [3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
 [3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
