@@ -22,6 +22,8 @@ names are redacted. Other credential-like numeric fields are redacted too.
 
 Values are bounded to 64 nesting levels and individual strings to 256 KiB.
 Checked bodies must be objects and their serialized size cannot exceed 256 KiB.
+A nested value is scrubbed until another pass changes nothing, at most four
+times, so what the scrub produces is what `check_body` accepts.
 Complete redaction markers survive repeated scrubbing. Importer truncation
 preserves UTF-8 boundaries and drops a marker that would be cut in half.
 

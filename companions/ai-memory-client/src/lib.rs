@@ -6,6 +6,9 @@ use serde_json::Value;
 mod scrub;
 pub use scrub::sanitize_external_text;
 
+/// Bound on repeating the scrub over its own output.
+const MAX_SCRUB_PASSES: usize = 4;
+
 /// Render a session id for terminal output, bounded so a long id cannot flood
 /// a report. CodeQL's sensitive-data heuristic reads any `session_id` name as
 /// account information; this is the function its `rust/cleartext-logging`
@@ -36,7 +39,19 @@ pub fn reject_sensitive(value: &Value) -> Result<()> {
 /// Sanitize new payload values before persistence; callers validate identities first.
 pub fn sanitize_external_value(value: &mut Value) -> Result<()> {
     bounded(value, 0)?;
-    sanitize_value(value)
+    // A redaction can bring a new match into reach: `{"db_password":"…"}`
+    // becomes `{"db_password":[REDACTED]}`, whose unquoted value now runs into
+    // the brace. Repeat until nothing changes, so the result passes the check
+    // `check_body` makes instead of being refused. Two passes settle every
+    // known shape; past the bound `check_body` still refuses.
+    for _ in 0..MAX_SCRUB_PASSES {
+        let before = value.clone();
+        sanitize_value(value)?;
+        if *value == before {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn bounded(value: &Value, depth: usize) -> Result<()> {
