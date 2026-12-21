@@ -340,11 +340,13 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
             .iter()
             .map(|agent| agent_name(*agent))
             .collect();
-        let flags = if args.no_service {
-            vec!["--no-service".into()]
-        } else {
-            Vec::new()
-        };
+        let mut flags = Vec::new();
+        if args.no_service {
+            flags.push("--no-service".into());
+        }
+        if args.absolute_paths {
+            flags.push("--absolute-paths".into());
+        }
         return super::setup_web::serve(
             i18n,
             serde_json::to_value(plan_document(&plan))?,
