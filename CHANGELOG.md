@@ -474,6 +474,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed registration of the Hermes memory provider and restored prompt
   capture and prefetch on the Hermes worker. Queued prompts keep their
   original session ID when Hermes switches sessions. (#2183, #3027)
+- Corrected the DeepSeek Harness hook docs. Durable capture through a writable
+  data directory works on Linux and macOS only, because DSH ignores
+  `additionalWritableRoots` for subprocesses on Windows. The docs now also say
+  how to check that DSH runs the hooks at all, and why a marker file outside
+  the workspace cannot show it. (#2425)
 - Allowed trusted-proxy users to compose, hold, save and release pending mail
   from the `/web` inbox. A caller asserted by `actor_proxy_bearer_token` has no
   database user, so the browser write path answered 403 even though
