@@ -135,6 +135,14 @@ version in [`docs/changelog/`](docs/changelog/):
   Enqueueing a file 3.7.5 already recorded is still recognized as a
   duplicate, and different content under the same event id is still refused.
   (#2964)
+- Explained the refusal when `ai-memory-importer document` meets its own
+  earlier page with different text, which happens when the server or an older
+  release redacted the document differently. It said the import "did not
+  write" the page; it now says the document is already imported and prints
+  the `delete-page` command to use before importing it again. (#2964)
+- Documented that importing a conversation again after an upgrade from 3.7.5
+  stores a second, redacted copy of each message whose credential the older
+  importer missed. Other messages are still recognized. (#2964)
 - Refused renaming the reserved `_global` preferences scope away or renaming
   another project onto `_global` in `rename-project` /
   `POST /admin/rename-project` (`422`), matching the existing `_profile` /

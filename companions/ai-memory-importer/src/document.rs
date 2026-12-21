@@ -321,10 +321,24 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
                 return Err(error);
             }
             if current.body != plan.body {
-                let error = anyhow!(
-                    "{} already holds a page this document import did not write; refusing to replace it",
-                    plan.destination_path
-                );
+                let error = if is_import_of_same_file(&current.body, &plan) {
+                    anyhow!(
+                        "{path} already holds an import of this same file, but its text differs \
+                         from what this run would write, so nothing was replaced. Redaction by the \
+                         server, an older importer release, a different --title or a later edit \
+                         can cause this. You can keep that page: the document is already imported. \
+                         To write it again, run `ai-memory delete-page --workspace {workspace:?} \
+                         --project {project:?} --path {path:?}` and rerun this import",
+                        path = plan.destination_path,
+                        workspace = plan.workspace,
+                        project = plan.project,
+                    )
+                } else {
+                    anyhow!(
+                        "{} already holds a page this document import did not write; refusing to replace it",
+                        plan.destination_path
+                    )
+                };
                 manifest.fail(manifest_path, &error)?;
                 return Err(error);
             }
@@ -1678,6 +1692,20 @@ fn provenance_marker(key: &str) -> String {
     format!("<!-- ai-memory-document-import:{key} -->")
 }
 
+const IMPORT_NOTICE: &str = "> Imported from an untrusted local document by ai-memory-importer.";
+
+/// Whether a stored page looks like an import of `plan`'s source file. It only
+/// picks the wording of a refusal: anyone can write these lines, so they never
+/// authorize replacing the page or counting it as imported.
+fn is_import_of_same_file(stored: &str, plan: &DocumentPlan) -> bool {
+    let digest = format!("- SHA-256: `{}`", plan.source_sha256);
+    stored.lines().any(|line| line == IMPORT_NOTICE)
+        && stored.lines().any(|line| line == digest)
+        && stored
+            .trim_end()
+            .ends_with(&provenance_marker(&plan.import_key))
+}
+
 fn render_page(
     title: &str,
     source_filename: &str,
@@ -1687,7 +1715,7 @@ fn render_page(
     key: &str,
 ) -> String {
     format!(
-        "# {title}\n\n> Imported from an untrusted local document by ai-memory-importer.\n\n- Source file: `{}`\n- Format: `{}`\n- SHA-256: `{sha256}`\n- Extractor: `{IMPORT_VERSION}`\n\n## Extracted content\n\n{extracted}\n\n{}",
+        "# {title}\n\n{IMPORT_NOTICE}\n\n- Source file: `{}`\n- Format: `{}`\n- SHA-256: `{sha256}`\n- Extractor: `{IMPORT_VERSION}`\n\n## Extracted content\n\n{extracted}\n\n{}",
         source_filename.replace('`', "'"),
         format.as_str(),
         provenance_marker(key)
@@ -3135,6 +3163,53 @@ mod tests {
                 .len(),
             1
         );
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(recorded["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_rerun_over_its_own_page_with_other_text_says_what_to_do() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("notes.md");
+        fs::write(&file, "set DB_PASSWORD=hunter2hunter2 now").unwrap();
+        let server = MockServer::start(&[("w", "p")]);
+        let manifest = temp.path().join("manifest.json");
+        let planned = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        // What a 3.7.5 import left on the server: its scrub passed the
+        // assignment through and the server redacted it with its own marker.
+        let stored = planned
+            .body
+            .replace("DB_PASSWORD=[REDACTED]", "[REDACTED:env_secret]");
+        assert_ne!(stored, planned.body);
+        server.state().pages.insert(
+            ("w".into(), "p".into(), planned.destination_path.clone()),
+            vec![StoredVersion {
+                page_id: "earlier-import".into(),
+                body: stored.clone(),
+                arguments: serde_json::Value::Null,
+            }],
+        );
+
+        let error = run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("did not write"), "{error}");
+        assert!(error.contains("an import of this same file"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "ai-memory delete-page --workspace \"w\" --project \"p\" --path \"{}\"",
+                planned.destination_path
+            )),
+            "{error}"
+        );
+        // Still a refusal: the stored page is untouched.
+        let state = server.state();
+        let chain = state.chain("w", "p", &planned.destination_path);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].body, stored);
+        drop(state);
         let recorded: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(recorded["status"], "failed");
