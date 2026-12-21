@@ -592,18 +592,15 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed token usage filters rejecting multibyte model and tool names
   on the project and session dashboards. Clicking a captured tool name
   longer than 128 bytes could return HTTP 400. (#2946)
-
 - Preserved queries and fragments when consolidation or auto-improve
   redirects a wikilink to a page's final path. A link to `#restart` now
   opens that section instead of the top of the page. If a filename such as
   `runbook#1.md` would link to a different page, the original link stays
   unchanged. (#2896)
-
 - Refused an `export-okf` of a project with a page ending in `.MD` or `.Md`
   instead of succeeding without it. OKF treats only a lowercase `.md` name as a
   concept, so the export now names the page to rename, as it does for a concept
   at a reserved filename. (#2863)
-
 - Reduced memory use in `auto-improve-report` by fetching only the
   requested number of top target paths from SQLite. Counts and tie
   ordering are unchanged. (#2918)
