@@ -143,16 +143,41 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
         if in_code {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("# ") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+        if let Some(title) = atx_h1_title(line) {
+            return title.to_string();
         }
     }
     let s = path.as_str();
     let stem = s.rsplit_once('/').map_or(s, |(_, name)| name);
     stem.strip_suffix(".md").unwrap_or(stem).to_string()
+}
+
+/// Extract the text of a CommonMark §4.2 ATX H1 heading line.
+///
+/// Accepts 0–3 leading ASCII spaces, a single `#` followed by a space or tab,
+/// and strips an optional closing `#` sequence preceded by a space or tab.
+#[must_use]
+pub fn atx_h1_title(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let after_hash = line[leading_spaces..].strip_prefix('#')?;
+    let after_delim = after_hash
+        .strip_prefix(' ')
+        .or_else(|| after_hash.strip_prefix('\t'))?;
+    let content = after_delim.trim();
+    let without_closing = content.trim_end_matches('#');
+    let title = if without_closing.len() == content.len() {
+        content
+    } else if without_closing.is_empty() {
+        return None;
+    } else if without_closing.ends_with([' ', '\t']) {
+        without_closing.trim_end()
+    } else {
+        content
+    };
+    (!title.is_empty()).then_some(title)
 }
 
 /// A normalised link key: `(workspace, project, path)`. `workspace` and
@@ -2163,6 +2188,26 @@ mod tests {
             derive_title(&null, "```inline``` text\n# Heading\n", &path),
             "Heading"
         );
+    }
+
+    #[test]
+    fn title_follows_commonmark_atx_h1_rules() {
+        let path = PagePath::new("notes/fallback.md").unwrap();
+        let null = serde_json::Value::Null;
+        for (body, expected) in [
+            ("   # Indented H1\n", "Indented H1"),
+            ("#\tTab After Hash\n", "Tab After Hash"),
+            ("# Title with Closing ###   \n", "Title with Closing"),
+            ("# Title with Tab Closing\t##\n", "Title with Tab Closing"),
+            ("# C#\n", "C#"),
+            ("# ###\n# Real Title\n", "Real Title"),
+            ("    # Indented code\n", "fallback"),
+            ("\t# Tab-indented code\n", "fallback"),
+            ("#hashtag\n", "fallback"),
+            ("## Subtitle\n", "fallback"),
+        ] {
+            assert_eq!(derive_title(&null, body, &path), expected, "{body:?}");
+        }
     }
 
     #[test]

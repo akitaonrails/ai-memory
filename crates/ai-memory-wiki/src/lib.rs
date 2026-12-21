@@ -29,10 +29,10 @@ pub use error::{WikiError, WikiResult};
 pub use git::{COMMIT_AUTHOR_EMAIL, COMMIT_AUTHOR_NAME, GitAdapter, fresh_repository_config};
 pub use ledger::is_rotated_event_ledger;
 pub use markdown::{
-    LINK_SCANNER_VERSION, Literal, Markdown, decode_markdown_destination_path, delink_wikilinks,
-    derive_title, emit, extract_links, extract_relation_links, literal_ranges, markdown_options,
-    normalize_wikilink_path, parse, resolve_markdown_link_path, retarget_title_wikilinks,
-    rewrite_local_wikilinks, rewrite_wikilink_targets,
+    LINK_SCANNER_VERSION, Literal, Markdown, atx_h1_title, decode_markdown_destination_path,
+    delink_wikilinks, derive_title, emit, extract_links, extract_relation_links, literal_ranges,
+    markdown_options, normalize_wikilink_path, parse, resolve_markdown_link_path,
+    retarget_title_wikilinks, rewrite_local_wikilinks, rewrite_wikilink_targets,
 };
 pub use migrations::run_pending as run_wiki_migrations;
 pub use okf_index::{okf_directory_listing, regenerate_okf_bundle_index, render_okf_bundle_index};
