@@ -464,6 +464,11 @@ async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
 
     let (status, sent) = f.post(alice, "/messages/send", addressed("s-alice")).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(
+        sent["to_session"],
+        ai_memory_core::SessionId::from_native("s-alice").to_string(),
+        "the reply confirms the address (#3112)"
+    );
     let id = sent["message_id"].as_str().unwrap().to_owned();
     let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
     assert_eq!(
@@ -491,6 +496,13 @@ async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
     let (status, popped) = f.post(alice, "/messages/pop", as_alices_session).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(popped["message"]["id"], id);
+
+    // Control: a send that names no session keeps the plain reply.
+    let (status, sent) = f
+        .post(alice, "/messages/send", send_body("open-a", "open-b"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert!(sent.get("to_session").is_none(), "{sent}");
 }
 
 /// `/messages/send` validates `expires_at` like the MCP tool (#2857): a past
