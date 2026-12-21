@@ -1,6 +1,6 @@
 # Design: OAuth sign-in for the remote `/mcp` endpoint
 
-Status: proposed, for issue #2950. Targets the standing feature branch
+Status: implemented, for issue #2950. Targets the standing feature branch
 (`release/3.8`).
 
 ## Why
@@ -173,7 +173,10 @@ untrusted. So `oauth.issuer` is explicit. The protected resource is
 - `oauth.issuer` is missing, is not an absolute URL, has a query or fragment,
   or is `http` on a non-loopback host;
 - the path of `oauth.issuer` differs from the configured base path (it would
-  advertise endpoints the server does not serve);
+  advertise endpoints the server does not serve). The base path is compared
+  after normalization, and normalization drops a segment that starts with `:`
+  or `*` or contains braces, since axum cannot route it. An issuer naming such
+  a segment therefore fails this check, before any router is built;
 - `allowed_hosts` is non-empty and does not admit the `oauth.issuer` host;
 - `oauth.client_origins` is empty, or an entry has a path, query, fragment or
   userinfo, or is `http` on a non-loopback host. The list is required and has
@@ -183,7 +186,8 @@ untrusted. So `oauth.issuer` is explicit. The protected resource is
   `require_bearer` admits every request as anonymous, `/mcp` never answers 401,
   and the OAuth flow could never start;
 - neither sign-in method is available: human password auth is not configured
-  and `[auth] token_pepper` is unset.
+  and `[auth] token_pepper` is unset. The key method is offered only when
+  `token_pepper` is configured.
 
 Each refusal names the key and the fix. Without the flag the `oauth` keys are
 ignored.
@@ -298,6 +302,9 @@ and `iss`:
 - `resource` present and not equal to `<issuer>/mcp` → `invalid_target`
   (absent means the configured resource).
 
+An empty `resource` or `scope` counts as absent, as RFC 6749 §3.1 says of an
+empty parameter. The token endpoint treats an empty field the same way.
+
 A valid request renders a page that shows:
 
 - the host of the `client_id` (verified by the fetch, so it is what the reader
@@ -342,6 +349,14 @@ POST re-validates the whole request as above, then:
   bearer, the trusted-proxy bearer and any other value fail with the same
   generic message. The same login limiter applies.
 
+The authorization code is inserted in a writer transaction that re-checks the
+credential just verified, the way `issue_web_session` re-checks the password
+hash. For a password sign-in, the password hash is still current and the user
+is not disabled and not required to change the password. For a key sign-in,
+the key's hash is still current, and the key is not revoked or expired and
+belongs to the user. A change that races the sign-in is refused as invalid
+credentials.
+
 Failures re-render the page with a generic, localized error and status 401
 (429 when limited). Success issues an authorization code and answers 303 to
 `redirect_uri?code=…&state=…&iss=<issuer>`.
@@ -378,21 +393,34 @@ Token endpoint (`application/x-www-form-urlencoded`, JSON responses,
   connector docs: the new token comes in the same response that invalidates
   the old one). Presenting one that was already used fails with
   `invalid_grant` and revokes the whole grant, as RFC 9700 recommends for
-  detecting a stolen token. The cost is that a client which refreshes twice
-  in parallel, or loses a refresh response, has to reconnect; the live test
-  against claude.ai checks that this does not happen in practice.
+  detecting a stolen token. A refresh applies the same liveness rule as the
+  access lookup above: when the credential the grant was signed in with is no
+  longer live (a disabled user for a password grant; a revoked, expired or
+  foreign key for a key grant), the refresh fails with `invalid_grant` and the
+  grant is left as it is, not revoked. The cost is that a client which
+  refreshes twice in parallel, or loses a refresh response, has to reconnect;
+  the live test against claude.ai checks that this does not happen in
+  practice.
 - Anything else: `unsupported_grant_type`, `invalid_request`, `invalid_scope`
   or `invalid_target` as RFC 6749 and RFC 8707 define them.
 
-Expired codes and tokens are deleted by the writer when it issues new ones, so
-the tables stay bounded without a scheduler.
+When the writer issues a code or a token, it deletes the expired codes nobody
+used and the expired tokens. A used code is kept even after it expires, so a
+late replay still finds it and revokes the grant it produced; that leaves one
+code row per connection ever made. Grant rows are never deleted: a revoked
+grant stays for the audit trail and for replay detection. There is no
+scheduler, and the tables are not bounded.
 
 ### Accepting the token on `/mcp`
 
 A new rung in `authenticate_token`, reached only with `--enable-oauth` and
-the presented bearer starts with `amo_`, and only for `/mcp`. Other machine
-routes answer 401 to an OAuth token. The lookup succeeds only when, in one
-query:
+when the presented bearer starts with `amo_`, and only through
+`require_mcp_bearer`, the middleware layered on the `/mcp` service alone. The
+rule is structural. `require_bearer` (every other machine route),
+`authenticate_bearer` and `require_dual_auth` never accept an OAuth token,
+whatever the request path, and they answer 401 to one. A check on the request
+path would be fragile, because the path a middleware sees depends on how
+routers are nested and on the base path. The lookup succeeds only when, in one query:
 
 - the access token exists and has not expired;
 - its grant is not revoked, and its resource equals the configured resource
@@ -410,8 +438,8 @@ per-project access, owner filters, the profile and the audit trail behave
 exactly as they do for that user's API key. `last_used_at` on the grant is
 touched best-effort, the way `touch_api_credential` is.
 
-`/admin/*` stays root-only, so an OAuth token gets 403 there, and it does not
-authenticate any route but `/mcp`.
+`/admin/*` stays root-only, and an OAuth token does not authenticate any route
+but `/mcp`, so it is refused there.
 
 ### Revocation by cascade
 
@@ -426,6 +454,10 @@ causes it:
 | The user's password is changed or reset | the user's password grants |
 | The user is disabled | the user's password grants |
 | `oauth.issuer` changes | all grants, through the resource check |
+
+Each cascade event also deletes that credential's pending (unused)
+authorization codes in the same transaction, so a code issued just before a
+password change or a key rotation cannot be exchanged afterwards.
 
 Each sign-in method follows the credential it came from. A password grant
 behaves like a web session: a password change, a reset or a disable ends it,

@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added opt-in OAuth 2.1 sign-in for the remote `/mcp` endpoint, enabled with
+  `serve --enable-oauth` (`AI_MEMORY_ENABLE_OAUTH`) and configured with
+  `[auth] oauth.issuer` and `oauth.client_origins`. Hosted clients such as
+  claude.ai connect each member as their own database user, signing in with a
+  username and password or one of their own `aim_` keys. Tokens are
+  User-level, valid only on `/mcp`, stored as hashes, and end with the
+  credential they came from. (#2950)
 - Added a top-five context token estimate to retrieval benchmark reports and
   A/B comparisons, based on the titles and snippets of the first five results.
   (#2755)
