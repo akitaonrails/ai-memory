@@ -654,3 +654,28 @@ fn a_scrubbed_body_always_passes_the_delivery_check() {
         assert_eq!(body["session_id"], "s");
     }
 }
+
+/// Outputs recorded from the 3.7.5 binary. The relay hashes this function's
+/// result to recognize a body that release recorded, so it must not follow
+/// later rule changes.
+#[test]
+fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
+    let url = ["postgres", "://app:pw12345@db/app"].concat();
+    for (raw, recorded) in [
+        ("DB_PASSWORD=hunter2hunter2", "DB_PASSWORD=hunter2hunter2"),
+        (url.as_str(), url.as_str()),
+        ("password=hunter2hunter2 ok", "password=[REDACTED] ok"),
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        ("which test fails?", "which test fails?"),
+    ] {
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": recorded})
+        );
+    }
+    // The current rules redact the first two; that gap is why this exists.
+    for raw in ["DB_PASSWORD=hunter2hunter2", url.as_str()] {
+        assert_ne!(sanitize_external_text(raw), raw);
+    }
+    assert!(sanitize_as_v3_7_5(&json!({"Bearer abcdefghijklmnop": 1})).is_none());
+}

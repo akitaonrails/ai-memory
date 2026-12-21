@@ -129,6 +129,12 @@ version in [`docs/changelog/`](docs/changelog/):
   replaced the value, then a second check read the closing brace as part of
   another secret and refused the whole input file with `unsafe hook body
   rejected`. (#2964)
+- Kept a relay queue written by 3.7.5 usable under the wider scrub. An event
+  still pending from that release is scrubbed again as it is sent, instead of
+  being dropped; only one with an unsafe identity or an invalid body is.
+  Enqueueing a file 3.7.5 already recorded is still recognized as a
+  duplicate, and different content under the same event id is still refused.
+  (#2964)
 - Refused renaming the reserved `_global` preferences scope away or renaming
   another project onto `_global` in `rename-project` /
   `POST /admin/rename-project` (`422`), matching the existing `_profile` /
