@@ -435,6 +435,7 @@ cli-install-mcp-ai-memory-warning-already-holds-a-different-key-for-this-install
 cli-install-mcp-ai-memory-warning-could-not-store-the-key-under-e-keeping-it-in-the-mcp-entr = [ai-memory] aviso: não foi possível armazenar a chave em { $value0 } ({ $value1 }); mantendo-a na entrada MCP
 cli-install-mcp-prime-agent-reads-the-token-from-prime-agent-token-env-export-it-where-you-l = { "  " }O Prime Agent lê o token de ${ $value0 }; exporte a variável onde você inicia prime-agent.
 cli-install-mcp-codex-reads-the-token-from-prime-agent-token-env-export-it-where-you-launch = { "  " }O Codex lê o token de ${ $value0 }; exporte a variável onde você inicia codex.
+cli-install-mcp-entry-kept-disabled = { "  " }aviso do ai-memory: { $path } mantém o servidor MCP '{ $name }' desligado, então o { $client } não carrega o ai-memory até você religá-lo ali.
 cli-install-mcp-refusing-to-replace-user-owned-opencode-mcp-entry-in-the-selected-major-vers = recusando substituir a entrada MCP OpenCode '{ $value0 }', pertencente ao usuário, no local da versão principal selecionada
 cli-install-mcp-refusing-to-replace-a-user-owned-opencode-mcp-entry-in-the-selected-major-ve = recusando substituir a entrada MCP OpenCode '{ $value0 }', pertencente ao usuário, no local da versão principal selecionada ao migrar a entrada alternativa gerada
 cli-install-mcp-ai-memory-warning-preserving-ambiguous-opencode-mcp-entry-in-the-alternate-m = [ai-memory] aviso: preservando a entrada MCP OpenCode ambígua '{ $value0 }' no local da versão principal alternativa

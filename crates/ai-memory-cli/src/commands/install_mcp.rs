@@ -1529,6 +1529,25 @@ fn apply_to_config_file(
             ApplyOutcome::NoOp => "already up to date",
         }
     );
+    if fs::read_to_string(&path).is_ok_and(|content| installed_entry_disabled(args, &content)) {
+        eprintln!(
+            "{}",
+            crate::localization::format(
+                i18n,
+                "cli-install-mcp-entry-kept-disabled",
+                &[
+                    ("name", args.name.clone()),
+                    (
+                        "client",
+                        clap::ValueEnum::to_possible_value(&args.client)
+                            .map(|value| value.get_name().to_owned())
+                            .unwrap_or_default(),
+                    ),
+                    ("path", path.display().to_string()),
+                ],
+            )
+        );
+    }
     if matches!(args.client, McpClient::PrimeAgent)
         && (args.auth_token.is_some() || args.token_env_var)
     {
@@ -1565,11 +1584,15 @@ fn zed_upsert_mcp_server(existing: &str, args: &InstallMcpArgs) -> Result<String
     let servers = settings
         .object_value_or_create("context_servers")
         .context("`context_servers` is present but not an object")?;
-    let entry = serde_json_to_cst(build_json_mcp_entry(args)?);
+    let entry = build_json_mcp_entry(args)?;
     if let Some(existing_entry) = servers.get(&args.name) {
+        let old = existing_entry
+            .value()
+            .and_then(|value| value.to_serde_value());
+        let entry = serde_json_to_cst(merge_existing_json_entry(old.as_ref(), entry));
         existing_entry.set_value(entry);
     } else {
-        servers.append(&args.name, entry);
+        servers.append(&args.name, serde_json_to_cst(entry));
     }
     Ok(root.to_string())
 }
@@ -1590,6 +1613,45 @@ fn serde_json_to_cst(value: serde_json::Value) -> CstInputValue {
                 .collect(),
         ),
     }
+}
+
+/// Whether ai-memory's entry in an applied client config is switched off by
+/// the user (`enabled = false`, or `"disabled": true` in the dialects that
+/// spell it that way). The re-apply keeps that choice (#3152), so the
+/// installer says the client still won't load ai-memory.
+fn installed_entry_disabled(args: &InstallMcpArgs, content: &str) -> bool {
+    if matches!(args.client, McpClient::Codex | McpClient::Grok) {
+        return toml_entry_disabled(content, &args.name);
+    }
+    let root: Option<serde_json::Value> = if matches!(args.client, McpClient::Zed) {
+        CstRootNode::parse(content, &ParseOptions::default())
+            .ok()
+            .and_then(|root| root.value())
+            .and_then(|value| value.to_serde_value())
+    } else {
+        serde_json::from_str(content).ok()
+    };
+    let Some(root) = root else {
+        return false;
+    };
+    let servers = match json_mcp_location(args.client) {
+        Some(JsonMcpLocation::RootMcpServers) => root.get("mcpServers"),
+        Some(JsonMcpLocation::RootMcp) => root.get("mcp"),
+        Some(JsonMcpLocation::NestedMcpServers) => {
+            root.get("mcp").and_then(|mcp| mcp.get("servers"))
+        }
+        Some(JsonMcpLocation::RootServers) => root.get("servers"),
+        Some(JsonMcpLocation::RootContextServers) => root.get("context_servers"),
+        Some(JsonMcpLocation::MuseServers) => {
+            root.get("mcpServers").or_else(|| root.get("mcp_servers"))
+        }
+        None => None,
+    };
+    let Some(entry) = servers.and_then(|servers| servers.get(&args.name)) else {
+        return false;
+    };
+    entry.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
+        || entry.get("disabled").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 fn json_mcp_location(client: McpClient) -> Option<JsonMcpLocation> {
@@ -1943,7 +2005,7 @@ fn upsert_json_mcp_entry(
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .context(i18n.text("cli-install-mcp-mcpservers-is-present-but-not-an-object"))?;
-            servers.insert(args.name.clone(), entry);
+            insert_merged_json_entry(servers, &args.name, entry);
         }
         JsonMcpLocation::RootMcp => {
             let mcp = root
@@ -1951,7 +2013,7 @@ fn upsert_json_mcp_entry(
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .context(i18n.text("cli-install-mcp-mcp-is-present-but-not-an-object"))?;
-            mcp.insert(args.name.clone(), entry);
+            insert_merged_json_entry(mcp, &args.name, entry);
         }
         JsonMcpLocation::NestedMcpServers => {
             let mcp = root
@@ -1964,7 +2026,7 @@ fn upsert_json_mcp_entry(
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .context(i18n.text("cli-install-mcp-mcp-servers-is-present-but-not-an-object"))?;
-            servers.insert(args.name.clone(), entry);
+            insert_merged_json_entry(servers, &args.name, entry);
         }
         JsonMcpLocation::RootServers => {
             let servers = root
@@ -1972,7 +2034,7 @@ fn upsert_json_mcp_entry(
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .context(i18n.text("cli-install-mcp-servers-is-present-but-not-an-object"))?;
-            servers.insert(args.name.clone(), entry);
+            insert_merged_json_entry(servers, &args.name, entry);
         }
         JsonMcpLocation::RootContextServers => {
             let servers = root
@@ -1982,7 +2044,7 @@ fn upsert_json_mcp_entry(
                 .context(
                     i18n.text("cli-install-mcp-context-servers-is-present-but-not-an-object"),
                 )?;
-            servers.insert(args.name.clone(), entry);
+            insert_merged_json_entry(servers, &args.name, entry);
         }
         JsonMcpLocation::MuseServers => {
             let key = muse_servers_key(root)?;
@@ -1992,7 +2054,7 @@ fn upsert_json_mcp_entry(
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .with_context(|| format!("`{key}` is present but not an object"))?;
-            servers.insert(args.name.clone(), entry);
+            insert_merged_json_entry(servers, &args.name, entry);
         }
     }
     // Muse Code fails *every* command at startup when settings.json omits
@@ -2005,6 +2067,79 @@ fn upsert_json_mcp_entry(
             .or_insert_with(|| serde_json::Value::from(1));
     }
     Ok(())
+}
+
+/// Keys that pick a JSON client entry's transport, endpoint and auth, in
+/// every dialect ai-memory writes. ai-memory decides them on every apply, so
+/// one the rebuilt entry no longer carries (the stdio `command` after a
+/// switch to HTTP, or OpenCode V2's HTTP-only `oauth: false` after a switch
+/// to the bridge) is dropped rather than left to contradict it.
+const JSON_TRANSPORT_KEYS: &[&str] = &[
+    "type",
+    "transport",
+    "url",
+    "httpUrl",
+    "serverUrl",
+    "command",
+    "args",
+    "env",
+    "cwd",
+    "headers",
+    "bearerTokenEnvVar",
+    "oauth",
+    "protocolNegotiation",
+];
+
+/// Keys ai-memory writes with a default the user may change: the switches
+/// that turn the server off (`enabled`, `disabled`), the auto-approve list
+/// and Copilot CLI's tool filter. The user's value wins (#3152).
+const JSON_USER_STATE_KEYS: &[&str] = &["enabled", "disabled", "autoApprove", "tools"];
+
+/// Insert ai-memory's rebuilt entry, keeping what the user wrote on the old
+/// one (#3152).
+fn insert_merged_json_entry(
+    servers: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    entry: serde_json::Value,
+) {
+    let merged = merge_existing_json_entry(servers.get(name), entry);
+    servers.insert(name.to_owned(), merged);
+}
+
+/// ai-memory's rebuilt JSON entry with the user's additions to the old one
+/// carried over: every key outside [`JSON_TRANSPORT_KEYS`] the rebuilt entry
+/// does not set, the user's value for [`JSON_USER_STATE_KEYS`], and every
+/// header but `Authorization` when both entries use `headers`.
+fn merge_existing_json_entry(
+    existing: Option<&serde_json::Value>,
+    entry: serde_json::Value,
+) -> serde_json::Value {
+    let Some(existing) = existing.and_then(serde_json::Value::as_object) else {
+        return entry;
+    };
+    let serde_json::Value::Object(mut merged) = entry else {
+        return entry;
+    };
+    if let (Some(serde_json::Value::Object(headers)), Some(old)) = (
+        merged.get_mut("headers"),
+        existing
+            .get("headers")
+            .and_then(serde_json::Value::as_object),
+    ) {
+        for (header, value) in old {
+            if !header.eq_ignore_ascii_case("authorization") && !headers.contains_key(header) {
+                headers.insert(header.clone(), value.clone());
+            }
+        }
+    }
+    for (key, value) in existing {
+        let user_state = JSON_USER_STATE_KEYS.contains(&key.as_str());
+        let ours = merged.contains_key(key) || JSON_TRANSPORT_KEYS.contains(&key.as_str());
+        if user_state || !ours {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::Value::Object(merged)
 }
 
 fn render_json_mcp_fragment(args: &InstallMcpArgs) -> Result<String> {
@@ -2569,8 +2704,41 @@ fn codex_upsert_mcp_server(
     }
     server.insert("tools", Item::Table(tools));
 
+    let existing = existing_toml_server(doc, &args.name);
+    merge_existing_toml_server(
+        existing.as_ref(),
+        &mut server,
+        CODEX_OWNED_KEYS,
+        Some("http_headers"),
+    );
     upsert_toml_mcp_server(doc, &args.name, server)
 }
+
+/// Keys of a Codex `[mcp_servers.<name>]` that ai-memory decides on every
+/// apply. Codex's streamable-HTTP entry is always rebuilt, so the stdio-only
+/// keys (`command`, `args`, `env`, `env_vars`, `cwd`) go with it, and so do
+/// the keys earlier ai-memory releases wrote by mistake (`headers`,
+/// `bearer_token`). Every other key is the user's and survives a re-apply:
+/// `enabled`, `required`, `startup_readiness`, `environment_id`,
+/// `startup_timeout_sec`, `tool_timeout_sec`, `enabled_tools`,
+/// `disabled_tools`, `auth`, `env_http_headers`, `http_headers_helper`,
+/// `scopes` and the `oauth` subtable, as documented at
+/// <https://learn.chatgpt.com/docs/extend/mcp?surface=cli> (#3152).
+/// `http_headers` is merged: ai-memory owns only its `Authorization`.
+const CODEX_OWNED_KEYS: &[&str] = &[
+    "url",
+    "default_tools_approval_mode",
+    "bearer_token_env_var",
+    "http_headers",
+    "tools",
+    "command",
+    "args",
+    "env",
+    "env_vars",
+    "cwd",
+    "headers",
+    "bearer_token",
+];
 
 /// Codex `[mcp_servers.<name>.tools]`: the user's existing per-tool entries,
 /// copied as plain keys, plus `approval_mode = "prompt"` for every tool
@@ -2625,6 +2793,7 @@ fn grok_upsert_mcp_server(
 ) -> anyhow::Result<()> {
     use toml_edit::{Item, Table, value};
 
+    let existing = existing_toml_server(doc, &args.name);
     let mut server = Table::new();
     if args.stdio_bridge {
         // Grok picks stdio from `command` (and HTTP from `url`).
@@ -2636,6 +2805,7 @@ fn grok_upsert_mcp_server(
                 .collect::<toml_edit::Array>(),
         );
         server["enabled"] = value(true);
+        merge_existing_toml_server(existing.as_ref(), &mut server, GROK_STDIO_OWNED_KEYS, None);
         return upsert_toml_mcp_server(doc, &args.name, server);
     }
     let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
@@ -2647,7 +2817,113 @@ fn grok_upsert_mcp_server(
         server["headers"] = Item::Table(headers);
     }
 
+    merge_existing_toml_server(
+        existing.as_ref(),
+        &mut server,
+        GROK_HTTP_OWNED_KEYS,
+        Some("headers"),
+    );
     upsert_toml_mcp_server(doc, &args.name, server)
+}
+
+/// Keys of a Grok stdio-bridge `[mcp_servers.<name>]` that ai-memory decides
+/// on every apply: its own `command` and `args`, and the HTTP transport keys
+/// a previous HTTP install left behind. `env` stays the user's. Grok's keys
+/// are documented at <https://docs.grok.com/build/features/mcp-servers.md>
+/// (`command`, `args`, `env`, `url`, `headers`, `startup_timeout_sec`,
+/// `tool_timeout_sec`); `enabled` is the toggle Grok's MCP panel flips, and
+/// a user's `enabled = false` is kept (#3152).
+const GROK_STDIO_OWNED_KEYS: &[&str] = &["command", "args", "url", "headers"];
+
+/// [`GROK_STDIO_OWNED_KEYS`] for the HTTP entry: `url` and the
+/// `Authorization` header, plus the stdio keys a previous bridge install
+/// left behind. `headers` is merged: ai-memory owns only `Authorization`.
+const GROK_HTTP_OWNED_KEYS: &[&str] = &["url", "headers", "command", "args", "env"];
+
+/// A copy of ai-memory's current `[mcp_servers.<name>]`, whatever form the
+/// file stores it in.
+fn existing_toml_server(doc: &toml_edit::DocumentMut, name: &str) -> Option<toml_edit::Item> {
+    doc.get("mcp_servers")
+        .and_then(|servers| servers.get(name))
+        .cloned()
+}
+
+/// Carry what the user wrote on ai-memory's own entry into the rebuilt one
+/// (#3152): every key outside `owned`, with its comments, the header's
+/// leading comment and its place in the file, and the user's `enabled`
+/// value over ai-memory's default. In `headers_key`, ai-memory owns only
+/// `Authorization`; the user's other headers stay.
+fn merge_existing_toml_server(
+    existing: Option<&toml_edit::Item>,
+    server: &mut toml_edit::Table,
+    owned: &[&str],
+    headers_key: Option<&str>,
+) {
+    use toml_edit::{Item, Table};
+
+    let Some(existing_item) = existing else {
+        return;
+    };
+    let Some(existing) = existing_item.as_table_like() else {
+        return;
+    };
+    if let Some(headers_key) = headers_key {
+        let user_headers: Vec<(toml_edit::Key, Item)> = existing
+            .get(headers_key)
+            .and_then(Item::as_table_like)
+            .map(|headers| {
+                headers
+                    .iter()
+                    .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization"))
+                    .filter_map(|(name, item)| {
+                        let (key, _) = headers.get_key_value(name)?;
+                        Some((key.clone(), Item::Value(item.as_value()?.clone())))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !user_headers.is_empty() {
+            let headers = server
+                .entry(headers_key)
+                .or_insert_with(|| Item::Table(Table::new()));
+            if let Some(headers) = headers.as_table_mut() {
+                for (key, item) in user_headers {
+                    if !headers.contains_key(key.get()) {
+                        headers.insert_formatted(&key, item);
+                    }
+                }
+            }
+        }
+    }
+    for (name, item) in existing.iter() {
+        if name == "enabled" && server.contains_key("enabled") {
+            server["enabled"] = item.clone();
+            continue;
+        }
+        if server.contains_key(name) || owned.contains(&name) {
+            continue;
+        }
+        let Some((key, _)) = existing.get_key_value(name) else {
+            continue;
+        };
+        server.insert_formatted(key, item.clone());
+    }
+    if let Item::Table(table) = existing_item {
+        *server.decor_mut() = table.decor().clone();
+        if let Some(position) = table.position() {
+            server.set_position(position);
+        }
+    }
+}
+
+/// Whether ai-memory's entry in a Codex or Grok `config.toml` is switched
+/// off with `enabled = false`.
+fn toml_entry_disabled(content: &str, name: &str) -> bool {
+    content
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|doc| doc.get("mcp_servers")?.get(name)?.get("enabled")?.as_bool())
+        == Some(false)
 }
 
 /// Replace one server while preserving siblings and canonicalising an inline
@@ -7014,6 +7290,449 @@ mod tests {
         let mut doc2: toml_edit::DocumentMut = first.parse().unwrap();
         grok_upsert_mcp_server(&mut doc2, &args).unwrap();
         assert_eq!(first, doc2.to_string());
+    }
+
+    /// The value a re-applied TOML entry holds for `key`, rendered without
+    /// decor so a comparison ignores spacing.
+    fn toml_entry_value(out: &str, key: &str) -> Option<String> {
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        let item = doc.get("mcp_servers")?.get("ai-memory")?.get(key)?;
+        Some(match item {
+            toml_edit::Item::Value(value) => {
+                let mut value = value.clone();
+                value.decor_mut().clear();
+                value.to_string()
+            }
+            other => toml_edit::DocumentMut::from(
+                other
+                    .as_table_like()
+                    .map(|table| {
+                        let mut copy = toml_edit::Table::new();
+                        for (key, item) in table.iter() {
+                            copy.insert(key, item.clone());
+                        }
+                        copy
+                    })
+                    .unwrap_or_default(),
+            )
+            .to_string(),
+        })
+    }
+
+    /// Every key Codex documents for an `[mcp_servers.<name>]` entry that
+    /// ai-memory does not decide survives a re-apply, together with the
+    /// header's comment, while ai-memory's own transport keys are rebuilt
+    /// (#3152). Keys from
+    /// <https://learn.chatgpt.com/docs/extend/mcp?surface=cli>.
+    #[test]
+    fn codex_reapply_keeps_every_documented_user_key() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("startup_timeout_sec", "startup_timeout_sec = 30", "30"),
+            ("tool_timeout_sec", "tool_timeout_sec = 120", "120"),
+            ("enabled", "enabled = false", "false"),
+            ("required", "required = true", "true"),
+            (
+                "startup_readiness",
+                "startup_readiness = \"catalog\"",
+                "\"catalog\"",
+            ),
+            (
+                "environment_id",
+                "environment_id = \"devbox\"",
+                "\"devbox\"",
+            ),
+            (
+                "enabled_tools",
+                "enabled_tools = [\"memory_query\"]",
+                "[\"memory_query\"]",
+            ),
+            (
+                "disabled_tools",
+                "disabled_tools = [\"memory_lint\"]",
+                "[\"memory_lint\"]",
+            ),
+            ("auth", "auth = \"chatgpt\"", "\"chatgpt\""),
+            ("scopes", "scopes = [\"read\"]", "[\"read\"]"),
+            (
+                "http_headers_helper",
+                "http_headers_helper = \"/usr/local/bin/hdrs\"",
+                "\"/usr/local/bin/hdrs\"",
+            ),
+            (
+                "env_http_headers",
+                "env_http_headers = { X-Org = \"ORG_ID\" }",
+                "{ X-Org = \"ORG_ID\" }",
+            ),
+            (
+                "oauth",
+                "[mcp_servers.ai-memory.oauth]\nclient_id = \"cid\"\ncallback_port = 4545",
+                "client_id = \"cid\"\ncallback_port = 4545\n",
+            ),
+        ];
+        let args = args_with_token(McpClient::Codex);
+        for (key, line, expected) in cases {
+            let original = format!(
+                "# my memory server\n\
+                 [mcp_servers.ai-memory]\n\
+                 command = \"/usr/local/bin/ai-memory\"\n\
+                 args = [\"mcp-bridge\"]\n\
+                 {line}\n"
+            );
+            let mut doc: toml_edit::DocumentMut = original.parse().unwrap();
+            codex_upsert_mcp_server(&mut doc, &args).unwrap();
+            let out = doc.to_string();
+            assert_eq!(
+                toml_entry_value(&out, key).as_deref(),
+                Some(*expected),
+                "`{key}` must survive the re-apply:\n{out}"
+            );
+            assert!(
+                out.starts_with("# my memory server\n[mcp_servers.ai-memory]\n"),
+                "the header's comment must stay on it:\n{out}"
+            );
+            for owned in ["command", "args"] {
+                assert!(
+                    toml_entry_value(&out, owned).is_none(),
+                    "the stdio `{owned}` must not linger on the HTTP entry:\n{out}"
+                );
+            }
+            assert!(toml_entry_value(&out, "url").is_some(), "{out}");
+        }
+    }
+
+    /// The issue's reproduction, every documented key at once, plus a custom
+    /// header next to ai-memory's `Authorization`: the result keeps them, and
+    /// a second apply is byte-identical.
+    #[test]
+    fn codex_reapply_with_user_keys_is_byte_identical() {
+        let args = args_with_token(McpClient::Codex);
+        let original = "model = \"o4\"\n\
+                        \n\
+                        # my memory server\n\
+                        [mcp_servers.ai-memory]\n\
+                        command = \"/usr/local/bin/ai-memory\"\n\
+                        args = [\"mcp-bridge\", \"--server-url\", \"http://127.0.0.1:49374/mcp\"]\n\
+                        startup_timeout_sec = 30 # slow laptop\n\
+                        tool_timeout_sec = 120\n\
+                        enabled = false\n\
+                        enabled_tools = [\"memory_query\"]\n\
+                        headers = { Authorization = \"Bearer legacy\" }\n\
+                        \n\
+                        [mcp_servers.ai-memory.http_headers]\n\
+                        Authorization = \"Bearer old\"\n\
+                        X-Team = \"core\"\n\
+                        \n\
+                        [mcp_servers.ai-memory.oauth]\n\
+                        client_id = \"cid\"\n\
+                        \n\
+                        [mcp_servers.other]\n\
+                        url = \"http://other\"\n";
+        let mut doc: toml_edit::DocumentMut = original.parse().unwrap();
+        codex_upsert_mcp_server(&mut doc, &args).unwrap();
+        let first = doc.to_string();
+        assert!(
+            first.contains("startup_timeout_sec = 30 # slow laptop"),
+            "{first}"
+        );
+        assert_eq!(
+            toml_entry_value(&first, "enabled").as_deref(),
+            Some("false"),
+            "{first}"
+        );
+        assert!(first.contains("X-Team = \"core\""), "{first}");
+        assert!(
+            first.contains("Authorization = \"Bearer test-token-deadbeef\""),
+            "{first}"
+        );
+        assert!(
+            !first.contains("Bearer old") && !first.contains("Bearer legacy"),
+            "{first}"
+        );
+        assert!(toml_entry_value(&first, "headers").is_none(), "{first}");
+        assert!(first.contains("[mcp_servers.ai-memory.oauth]"), "{first}");
+        assert!(first.contains("[mcp_servers.other]"), "{first}");
+        assert!(toml_entry_disabled(&first, "ai-memory"));
+
+        let mut doc2: toml_edit::DocumentMut = first.parse().unwrap();
+        codex_upsert_mcp_server(&mut doc2, &args).unwrap();
+        assert_eq!(
+            first,
+            doc2.to_string(),
+            "a second apply must not change a byte"
+        );
+    }
+
+    /// Grok's documented keys outside ai-memory's transport survive a
+    /// re-apply of the HTTP entry and of the stdio bridge, and a user's
+    /// `enabled = false` beats ai-memory's `enabled = true` (#3152). Keys
+    /// from <https://docs.grok.com/build/features/mcp-servers.md>.
+    #[test]
+    fn grok_reapply_keeps_every_documented_user_key() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("startup_timeout_sec", "startup_timeout_sec = 30", "30"),
+            ("tool_timeout_sec", "tool_timeout_sec = 6000", "6000"),
+            ("enabled", "enabled = false", "false"),
+        ];
+        for stdio in [false, true] {
+            let mut args = args_with_token(McpClient::Grok);
+            args.stdio_bridge = stdio;
+            for (key, line, expected) in cases {
+                let original = format!(
+                    "# memory\n[mcp_servers.ai-memory]\nurl = \"http://old/mcp\"\n{line}\n"
+                );
+                let mut doc: toml_edit::DocumentMut = original.parse().unwrap();
+                grok_upsert_mcp_server(&mut doc, &args).unwrap();
+                let out = doc.to_string();
+                assert_eq!(
+                    toml_entry_value(&out, key).as_deref(),
+                    Some(*expected),
+                    "`{key}` must survive the re-apply (stdio={stdio}):\n{out}"
+                );
+                assert!(
+                    out.starts_with("# memory\n[mcp_servers.ai-memory]\n"),
+                    "{out}"
+                );
+            }
+        }
+        // The stdio bridge keeps the user's `env`; HTTP drops the stdio keys.
+        let mut args = args_with_token(McpClient::Grok);
+        args.stdio_bridge = true;
+        let original = "[mcp_servers.ai-memory]\n\
+                        url = \"http://old/mcp\"\n\
+                        env = { RUST_LOG = \"info\" }\n";
+        let mut doc: toml_edit::DocumentMut = original.parse().unwrap();
+        grok_upsert_mcp_server(&mut doc, &args).unwrap();
+        let out = doc.to_string();
+        assert_eq!(
+            toml_entry_value(&out, "env").as_deref(),
+            Some("{ RUST_LOG = \"info\" }"),
+            "{out}"
+        );
+        assert!(toml_entry_value(&out, "url").is_none(), "{out}");
+        let http = args_with_token(McpClient::Grok);
+        let mut doc: toml_edit::DocumentMut = out.parse().unwrap();
+        grok_upsert_mcp_server(&mut doc, &http).unwrap();
+        let out = doc.to_string();
+        for stale in ["command", "args", "env"] {
+            assert!(toml_entry_value(&out, stale).is_none(), "`{stale}`:\n{out}");
+        }
+    }
+
+    /// A Grok entry with user headers and `enabled = false`: the custom
+    /// header stays next to ai-memory's `Authorization`, the entry stays off,
+    /// and a second apply is byte-identical.
+    #[test]
+    fn grok_reapply_with_user_keys_is_byte_identical() {
+        let args = args_with_token(McpClient::Grok);
+        let original = "# memory\n\
+                        [mcp_servers.ai-memory]\n\
+                        url = \"http://old/mcp\"\n\
+                        enabled = false\n\
+                        startup_timeout_sec = 30\n\
+                        tool_timeout_sec = 6000\n\
+                        headers = { Authorization = \"Bearer old\", \"x-mcp-session-id\" = \"{{session_id}}\" }\n";
+        let mut doc: toml_edit::DocumentMut = original.parse().unwrap();
+        grok_upsert_mcp_server(&mut doc, &args).unwrap();
+        let first = doc.to_string();
+        assert!(!first.contains("enabled = true"), "{first}");
+        assert!(toml_entry_disabled(&first, "ai-memory"), "{first}");
+        assert!(
+            first.contains("\"x-mcp-session-id\" = \"{{session_id}}\""),
+            "{first}"
+        );
+        assert!(
+            first.contains("Authorization = \"Bearer test-token-deadbeef\""),
+            "{first}"
+        );
+        assert!(!first.contains("Bearer old"), "{first}");
+
+        let mut doc2: toml_edit::DocumentMut = first.parse().unwrap();
+        grok_upsert_mcp_server(&mut doc2, &args).unwrap();
+        assert_eq!(
+            first,
+            doc2.to_string(),
+            "a second apply must not change a byte"
+        );
+    }
+
+    /// `--apply` on a Codex or Grok config keeps `enabled = false` and the
+    /// file is reported as disabled, which is what prints the warning.
+    #[test]
+    fn apply_keeps_a_disabled_codex_and_grok_entry() {
+        for client in [McpClient::Codex, McpClient::Grok] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(
+                &path,
+                "[mcp_servers.ai-memory]\nurl = \"http://old/mcp\"\nenabled = false\n",
+            )
+            .unwrap();
+            let mut args = args_with_token(client);
+            args.config_file = Some(path.clone());
+            args.apply = true;
+            apply_to_config_file(&ai_memory_core::i18n::Localizer::default(), &args).unwrap();
+            let out = fs::read_to_string(&path).unwrap();
+            assert!(installed_entry_disabled(&args, &out), "{client:?}:\n{out}");
+
+            fs::write(&path, "").unwrap();
+            apply_to_config_file(&ai_memory_core::i18n::Localizer::default(), &args).unwrap();
+            let fresh = fs::read_to_string(&path).unwrap();
+            assert!(
+                !installed_entry_disabled(&args, &fresh),
+                "{client:?}:\n{fresh}"
+            );
+        }
+    }
+
+    /// The disabled-entry warning renders in every shipped language with its
+    /// values, never a bare message id.
+    #[test]
+    fn disabled_entry_warning_is_in_every_catalog() {
+        use ai_memory_core::i18n::{Language, Localizer};
+        for language in [
+            Language::English,
+            Language::PortugueseBrazil,
+            Language::SpanishArgentina,
+        ] {
+            let i18n = Localizer::new(language);
+            let text = crate::localization::format(
+                &i18n,
+                "cli-install-mcp-entry-kept-disabled",
+                &[
+                    ("name", "ai-memory".into()),
+                    ("client", "codex".into()),
+                    ("path", "/home/u/.codex/config.toml".into()),
+                ],
+            );
+            assert!(
+                text.contains("'ai-memory'")
+                    && text.contains("codex")
+                    && text.contains("/home/u/.codex/config.toml")
+                    && !text.contains("cli-install-mcp-entry-kept-disabled"),
+                "{language:?}: {text}"
+            );
+        }
+    }
+
+    /// JSON clients rebuild ai-memory's entry too, and keep what the user
+    /// added: Cline's `disabled`, `autoApprove` and `timeout`, a custom
+    /// header, Copilot CLI's tool filter, OMP's `enabled`. Transport keys a
+    /// different shape left behind are dropped (#3152).
+    #[test]
+    fn json_reapply_keeps_user_keys_on_ai_memory_entry() {
+        type Case<'a> = (
+            McpClient,
+            serde_json::Value,
+            &'a [(&'a str, serde_json::Value)],
+        );
+        let cases: &[Case<'_>] = &[
+            (
+                McpClient::Cline,
+                json!({"type": "sse", "url": "http://old", "disabled": true,
+                       "autoApprove": ["memory_query"], "timeout": 120,
+                       "headers": {"Authorization": "Bearer old", "X-Team": "core"}}),
+                &[
+                    ("disabled", json!(true)),
+                    ("autoApprove", json!(["memory_query"])),
+                    ("timeout", json!(120)),
+                    ("type", json!("streamableHttp")),
+                    (
+                        "headers",
+                        json!({"Authorization": "Bearer test-token-deadbeef", "X-Team": "core"}),
+                    ),
+                ],
+            ),
+            (
+                McpClient::CopilotCli,
+                json!({"type": "http", "url": "http://old", "tools": ["memory_query"]}),
+                &[("tools", json!(["memory_query"]))],
+            ),
+            (
+                McpClient::Omp,
+                json!({"type": "http", "url": "http://old", "enabled": false, "timeout": 9}),
+                &[("enabled", json!(false)), ("timeout", json!(9))],
+            ),
+            (
+                McpClient::Cursor,
+                json!({"command": "npx", "args": ["x"], "env": {"A": "1"}, "note": "mine"}),
+                &[
+                    ("note", json!("mine")),
+                    ("command", serde_json::Value::Null),
+                    ("args", serde_json::Value::Null),
+                    ("env", serde_json::Value::Null),
+                ],
+            ),
+        ];
+        for (client, old, expected) in cases {
+            let args = args_with_token(*client);
+            let mut root = json!({"mcpServers": {"ai-memory": old, "other": {"url": "x"}}})
+                .as_object()
+                .unwrap()
+                .clone();
+            upsert_json_mcp_entry(
+                &ai_memory_core::i18n::Localizer::default(),
+                &mut root,
+                &args,
+            )
+            .unwrap();
+            let entry = &root["mcpServers"]["ai-memory"];
+            for (key, value) in *expected {
+                assert_eq!(
+                    entry.get(*key).unwrap_or(&serde_json::Value::Null),
+                    value,
+                    "{client:?} `{key}`: {entry}"
+                );
+            }
+            assert_eq!(root["mcpServers"]["other"], json!({"url": "x"}));
+            let first = root.clone();
+            upsert_json_mcp_entry(
+                &ai_memory_core::i18n::Localizer::default(),
+                &mut root,
+                &args,
+            )
+            .unwrap();
+            assert_eq!(
+                root, first,
+                "{client:?}: a second apply must not change the entry"
+            );
+        }
+    }
+
+    /// Cline's `"disabled": true` and OMP's `"enabled": false` count as a
+    /// switched-off entry for the warning.
+    #[test]
+    fn json_disabled_entries_are_detected() {
+        let cline = args_for(McpClient::Cline);
+        assert!(installed_entry_disabled(
+            &cline,
+            r#"{"mcpServers":{"ai-memory":{"url":"x","disabled":true}}}"#
+        ));
+        assert!(!installed_entry_disabled(
+            &cline,
+            r#"{"mcpServers":{"ai-memory":{"url":"x","disabled":false}}}"#
+        ));
+        let omp = args_for(McpClient::Omp);
+        assert!(installed_entry_disabled(
+            &omp,
+            r#"{"mcpServers":{"ai-memory":{"url":"x","enabled":false}}}"#
+        ));
+        let zed = args_for(McpClient::Zed);
+        assert!(installed_entry_disabled(
+            &zed,
+            "{\n  // mine\n  \"context_servers\": {\"ai-memory\": {\"url\": \"x\", \"enabled\": false,}}\n}"
+        ));
+    }
+
+    /// Zed's JSONC entry keeps the user's keys, and the comments around it.
+    #[test]
+    fn zed_reapply_keeps_user_keys() {
+        let args = args_with_token(McpClient::Zed);
+        let original = "{\n  // keep me\n  \"context_servers\": {\n    \"ai-memory\": {\"url\": \"http://old\", \"enabled\": false, \"settings\": {\"a\": 1}}\n  }\n}\n";
+        let first = zed_upsert_mcp_server(original, &args).unwrap();
+        assert!(first.contains("// keep me"), "{first}");
+        assert!(installed_entry_disabled(&args, &first), "{first}");
+        assert!(first.contains("\"settings\""), "{first}");
+        assert_eq!(zed_upsert_mcp_server(&first, &args).unwrap(), first);
     }
 
     #[test]

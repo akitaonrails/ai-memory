@@ -79,6 +79,17 @@ Warp, Kilo Code, Goose and OpenHuman have no
 > metadata, both served without a session; clients that send the older
 > `initialize` handshake keep working.
 
+> **Re-applying keeps what you added.** `install-mcp --apply`, and the
+> `ai-memory run` auto-wire that repeats it after each upgrade, rebuilds only
+> the keys ai-memory sets on its own server entry: the transport, the URL or
+> bridge command, its `Authorization` header and the defaults it writes.
+> Every other key you put on that entry stays, with its comments, such as
+> Codex's `startup_timeout_sec`, `tool_timeout_sec`, `enabled_tools` and
+> `[oauth]`, Grok's timeouts, or Cline's `autoApprove`. Other headers stay
+> next to `Authorization`. If you switched the entry off (`enabled = false`,
+> or `"disabled": true` in Cline), it stays off and the installer warns that
+> the client will not load ai-memory until you turn it back on.
+
 This page documents how to register ai-memory as an MCP server with
 agent CLIs beyond the README quick start. For OpenCode, the generic
 `install-mcp --client opencode` command probes `opencode --version` and writes
@@ -1622,7 +1633,9 @@ Authorization = "Bearer <token>"
 
 **Schema notes (do not confuse with Codex):**
 - Grok uses `[mcp_servers.<name>.headers]`; Codex uses `http_headers`.
-- `enabled = true` is the documented per-server toggle.
+- `enabled` is the per-server toggle that Grok's MCP panel flips. Grok's MCP
+  page does not list it. ai-memory writes `enabled = true` on a new entry and
+  keeps your `enabled = false` on a re-apply.
 - String fields support `${VAR}` expansion, so you can write
   `Authorization = "Bearer ${AI_MEMORY_AUTH_TOKEN}"` instead of embedding
   the token.
