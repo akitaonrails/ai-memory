@@ -558,7 +558,8 @@ fn pinned_url_tool_profile(url: &str) -> Option<ToolProfileArg> {
 }
 
 /// The entry `name` in `client`'s config file at `path`, as JSON. A Codex or
-/// Grok TOML entry is reduced to its `url`, `command` and `args`. `Ok(None)`
+/// Grok TOML entry is reduced to its `url`, `command` and `args`; a Hermes
+/// YAML entry is returned as parsed. `Ok(None)`
 /// when the file or the entry is absent.
 ///
 /// # Errors
@@ -576,7 +577,7 @@ fn existing_entry_value(
     if client == McpClient::Hermes {
         let root: serde_json::Value = serde_saphyr::from_str(&text)
             .map_err(|_| anyhow::anyhow!("parsing {}", path.display()))?;
-        return Ok(entry_endpoint(&root["mcp_servers"][name]).map(str::to_owned));
+        return Ok(Some(root["mcp_servers"][name].clone()).filter(|entry| !entry.is_null()));
     }
     if matches!(client, McpClient::Codex | McpClient::Grok) {
         let doc: toml_edit::DocumentMut = text
@@ -638,7 +639,10 @@ pub(crate) fn existing_entry_endpoint(
     let Some(entry) = existing_entry_value(client, path, name)? else {
         return Ok(None);
     };
-    if matches!(client, McpClient::Codex | McpClient::Grok) {
+    if matches!(
+        client,
+        McpClient::Codex | McpClient::Grok | McpClient::Hermes
+    ) {
         return Ok(entry_endpoint(&entry).map(str::to_owned));
     }
     if let Some(url) = ["url", "httpUrl", "serverUrl"]

@@ -2438,6 +2438,7 @@ async fn operations_inbox_and_outbox_tabs_keep_their_default_state_until_filtere
                 claiming_agent: AgentKind::Codex,
                 claiming_session: Some(sid),
                 claiming_user: None,
+                claiming_environment: None,
             },
             Some(claimed_id),
         )
