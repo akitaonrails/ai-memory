@@ -34,7 +34,9 @@ version in [`docs/changelog/`](docs/changelog/):
   daemon instead of the current run. (#987, #3148)
 
 - Warned when a preserved MCP bridge points to a missing executable, naming
-  the client config file to edit even if the server URL is current. (#3125, #3142)
+  the client config file to edit even if the server URL is current. A kept
+  session-aware Claude Code bridge now gets this warning and the server URL
+  warning too. (#3125, #3142)
 
 ## [3.8.1] - 2026-12-22
 

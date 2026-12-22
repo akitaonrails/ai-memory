@@ -495,6 +495,88 @@ pub(crate) fn ensure_wired_with(
     );
 }
 
+/// Whether auto-wiring keeps the client's existing ai-memory bridge instead of
+/// rewriting it, and if so the notices to print. Every kept bridge gets the
+/// same repair hints, so a moved binary or a changed server is named whichever
+/// rule kept the entry (#3125, #3142).
+fn kept_bridge_notices(
+    config: &Config,
+    wiring_config: &Config,
+    harness: ManagedHarness,
+    args: &InstallMcpArgs,
+) -> Option<Vec<String>> {
+    let (kept, bridge) = if install_mcp::existing_entry_is_session_aware(
+        args.client,
+        args.config_file.as_deref(),
+        &args.name,
+    ) {
+        // The sentinel is version-keyed, so this whole step re-runs on every
+        // upgrade. install-mcp replaces the `ai-memory` entry wholesale, so a
+        // plain re-run would overwrite a session-aware Claude Code bridge the
+        // user installed with `install-mcp --session-aware` back to static HTTP,
+        // silently disabling per_session for their MCP calls. Preserve it, in
+        // the file this launch would write.
+        (
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: keeping the existing session-aware {} MCP bridge; not \
+                 overwriting it with the static HTTP registration.",
+                    harness.as_str()
+                ),
+            ),
+            install_mcp::existing_bridge(args),
+        )
+    } else if wiring_config.auth.token_file_path().is_none()
+        && wiring_config.auth.renderable_bearer_token().is_some()
+        && !matches!(
+            args.client,
+            McpClient::Muse | McpClient::Qoder | McpClient::Freebuff | McpClient::Hermes
+        )
+        && let Some(bridge) = install_mcp::existing_bridge(args)
+    {
+        (
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: keeping the existing {} MCP bridge; not overwriting it \
+                 with a static HTTP registration.",
+                    harness.as_str()
+                ),
+            ),
+            Some(bridge),
+        )
+    } else {
+        return None;
+    };
+    let mut notices = vec![kept];
+    if let Some(bridge) = bridge {
+        if let Some(path) = bridge.missing_executable() {
+            notices.push(crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: the bridge executable {} is missing. Update the command in {} to point to the installed ai-memory binary.",
+                    path.display(),
+                    bridge.file.display()
+                ),
+            ));
+        }
+        if let Some(configured) = bridge.different_server(wiring_config, args) {
+            notices.push(crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: that bridge targets {}, not the configured {}; change \
+                 its --server-url in {} to follow the server.",
+                    bridge.target,
+                    configured,
+                    bridge.file.display()
+                ),
+            ));
+        }
+    }
+    Some(notices)
+}
+
 pub(crate) fn ensure_wired_with_env(
     config: &Config,
     harness: ManagedHarness,
@@ -615,92 +697,21 @@ pub(crate) fn ensure_wired_with_env(
         None
     } else {
         match installs.mcp.take() {
-            // The sentinel is version-keyed, so this whole step re-runs on every
-            // upgrade. install-mcp replaces the `ai-memory` entry wholesale, so a
-            // plain re-run would overwrite a session-aware Claude Code bridge the
-            // user installed with `install-mcp --session-aware` back to static HTTP,
-            // silently disabling per_session for their MCP calls. Preserve it, in
-            // the file this launch would write.
-            Some(args)
-                if install_mcp::existing_entry_is_session_aware(
-                    args.client,
-                    args.config_file.as_deref(),
-                    &args.name,
-                ) =>
-            {
-                eprintln!(
-                    "{}",
-                    crate::localization::diagnostic(
-                        &config.i18n,
-                        format!(
-                            "ai-memory: keeping the existing session-aware {} MCP bridge; not \
-                     overwriting it with the static HTTP registration.",
-                            harness.as_str()
-                        )
-                    )
-                );
-                None
-            }
-            Some(args)
-                if wiring_config.auth.token_file_path().is_none()
-                    && wiring_config.auth.renderable_bearer_token().is_some()
-                    && !matches!(
-                        args.client,
-                        McpClient::Muse
-                            | McpClient::Qoder
-                            | McpClient::Freebuff
-                            | McpClient::Hermes
-                    )
-                    && let Some(bridge) = install_mcp::existing_bridge(&args) =>
-            {
-                eprintln!(
-                    "{}",
-                    crate::localization::diagnostic(
-                        &config.i18n,
-                        format!(
-                            "ai-memory: keeping the existing {} MCP bridge; not overwriting it \
-                     with a static HTTP registration.",
-                            harness.as_str()
-                        )
-                    )
-                );
-                if let Some(path) = bridge.missing_executable() {
-                    eprintln!(
-                        "{}",
-                        crate::localization::diagnostic(
-                            &config.i18n,
-                            format!(
-                                "ai-memory: the bridge executable {} is missing. Update the command in {} to point to the installed ai-memory binary.",
-                                path.display(),
-                                bridge.file.display()
-                            )
-                        )
-                    );
+            Some(args) => match kept_bridge_notices(config, &wiring_config, harness, &args) {
+                Some(notices) => {
+                    for notice in notices {
+                        eprintln!("{notice}");
+                    }
+                    None
                 }
-                if let Some(configured) = bridge.different_server(&wiring_config, &args) {
-                    eprintln!(
-                        "{}",
-                        crate::localization::diagnostic(
-                            &config.i18n,
-                            format!(
-                                "ai-memory: that bridge targets {}, not the configured {}; change \
-                         its --server-url in {} to follow the server.",
-                                bridge.target,
-                                configured,
-                                bridge.file.display()
-                            )
-                        )
-                    );
-                }
-                None
-            }
-            Some(args) => install_mcp::run_with_opencode_dialect(
-                &wiring_config,
-                args,
-                installs.opencode_dialect,
-            )
-            .err()
-            .map(|error| format!("{error:#}")),
+                None => install_mcp::run_with_opencode_dialect(
+                    &wiring_config,
+                    args,
+                    installs.opencode_dialect,
+                )
+                .err()
+                .map(|error| format!("{error:#}")),
+            },
             None => installs.mcp_skipped,
         }
     };
@@ -2116,6 +2127,92 @@ mod tests {
             std::fs::read_to_string(root.join("settings.json"))
                 .is_ok_and(|s| s.contains("ai-memory") || s.contains("ai_memory")),
             "the hooks still install in the relocated home"
+        );
+    }
+
+    /// A kept session-aware Claude Code bridge gets the same repair hints as
+    /// any other kept bridge: a moved binary and a server that changed are
+    /// named with the file to edit (#3125, #3142). Control: an executable that
+    /// exists and a matching server produce only the "keeping" line.
+    #[test]
+    fn a_kept_session_aware_bridge_names_a_missing_executable_and_another_server() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mcp = data.path().join("claude.json");
+        let bridge_exe = home.path().join("moved").join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        let write_bridge = |server_url: &str| {
+            let entry = serde_json::json!({
+                "mcpServers": {
+                    "ai-memory": {
+                        "type": "stdio",
+                        "command": bridge_exe.to_string_lossy(),
+                        "args": ["mcp-bridge", "--server-url", server_url]
+                    }
+                }
+            });
+            std::fs::write(&mcp, serde_json::to_string_pretty(&entry).unwrap()).unwrap();
+        };
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_server_url_for_tests("https://memory.example.invalid");
+        let config =
+            Config::load_with_runtime_env(None, Some(data.path().to_path_buf()), runtime_env)
+                .unwrap();
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(data.path().join("claude-settings.json")),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        let wiring_config = config.for_persistent_wiring();
+        let notices = || {
+            let targets = wire_targets(
+                &config,
+                ManagedHarness::Claude,
+                &overrides,
+                &[],
+                data.path(),
+            )
+            .unwrap();
+            let args = wire_installs(&wiring_config, targets, &overrides)
+                .mcp
+                .unwrap();
+            kept_bridge_notices(&config, &wiring_config, ManagedHarness::Claude, &args)
+                .expect("the session-aware bridge must be kept")
+        };
+
+        write_bridge("http://127.0.0.1:49374/mcp");
+        let kept = notices();
+        assert_eq!(kept.len(), 3, "{kept:#?}");
+        assert!(
+            kept[0].contains("keeping the existing session-aware"),
+            "{kept:#?}"
+        );
+        assert!(
+            kept[1].contains(&bridge_exe.display().to_string())
+                && kept[1].contains(&mcp.display().to_string()),
+            "a moved bridge binary must be named with the file to edit: {kept:#?}"
+        );
+        assert!(
+            kept[2].contains("http://127.0.0.1:49374/mcp")
+                && kept[2].contains("https://memory.example.invalid"),
+            "a bridge to another server must be named: {kept:#?}"
+        );
+
+        std::fs::create_dir_all(bridge_exe.parent().unwrap()).unwrap();
+        std::fs::write(&bridge_exe, "").unwrap();
+        write_bridge("https://memory.example.invalid/mcp");
+        let kept = notices();
+        assert_eq!(
+            kept.len(),
+            1,
+            "a healthy bridge only says it is kept: {kept:#?}"
         );
     }
 
