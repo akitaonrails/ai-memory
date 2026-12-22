@@ -17,6 +17,14 @@ version in [`docs/changelog/`](docs/changelog/):
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
 
+### Security
+
+- The Windows release now ships an Authenticode-signed `ai-memory.exe`, with a
+  SignPath Foundation certificate and each release approved by hand. The exe
+  carries an embedded product name and version, the release refuses to publish
+  an unsigned or mis-signed exe, and the release notes carry the SignPath
+  attribution. (#2772)
+
 ## [3.8.0] - 2026-12-22
 
 ### Added
