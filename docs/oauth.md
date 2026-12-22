@@ -49,6 +49,16 @@ client metadata documents the server may fetch. It has no default, and
 `https://claude.ai` admits both the hosted apps and Claude Code. Both keys are
 listed in [config-properties.md](config-properties.md#authoauth).
 
+> **Warning: an origin in `oauth.client_origins` is trusted as a whole.** The
+> server accepts any JSON document served under that origin as a client, so
+> anyone who can publish a file there can register a client of their own. On a
+> shared host or a user-content domain (a GitHub Pages or `raw` content host, a
+> storage bucket, a site where users upload files) that is every user of the
+> host. Such a client still has to send its codes back to that same origin or
+> to the member's own machine, but a member who signs in to it hands it their
+> memory. List only origins that you or the client's vendor control, such as
+> `https://claude.ai`.
+
 `serve --enable-oauth` refuses to start, naming the key to fix, when:
 
 - the transport is not HTTP;
