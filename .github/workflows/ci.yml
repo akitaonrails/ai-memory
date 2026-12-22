@@ -46,7 +46,7 @@ jobs:
       # Pull requests only restore. Each run that saved its own target/ put about
       # 5 GB under the PR's ref, two runs filled the 10 GB quota, and main's
       # entries, the only ones a PR can restore, were evicted (#1965).
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -59,7 +59,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --features ai-memory-cli/management-ui -- -D warnings
@@ -89,7 +89,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # On macOS, rustls-tls-native-roots otherwise enumerates Keychain every
@@ -210,7 +210,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: python3 scripts/check-dashboard-core-mutations.py
@@ -246,7 +246,7 @@ jobs:
       - run: |
           rustup toolchain install --no-self-update
           rustup target add x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: windows-cross
@@ -275,7 +275,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: companions/${{ matrix.companion }}
@@ -363,7 +363,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --bin ai-memory
@@ -383,7 +383,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install with a fresh dependency resolution
@@ -561,7 +561,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install cargo-audit --locked

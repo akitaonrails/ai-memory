@@ -152,7 +152,7 @@ jobs:
           persist-credentials: false
       # Installs what rust-toolchain.toml names, with the rustup the runner ships.
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: companions/ai-memory-wikisync
@@ -176,7 +176,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --all-targets
