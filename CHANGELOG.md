@@ -53,9 +53,10 @@ version in [`docs/changelog/`](docs/changelog/):
   is not the harness's config home, and with an `[auth]` token only in the
   environment, the rewrite could replace an `mcp-bridge` entry in a config
   mounted with `--agent-state` by a static HTTP entry holding the token.
-  Jailed launches now skip auto-wiring, so wire each harness once without the
-  jail, and auto-wiring no longer replaces an `mcp-bridge` entry with one
-  that would hold a token. (#3097)
+  Jailed launches now skip auto-wiring, and `ai-memory run --jail <harness>`
+  says when that harness still needs wiring with an unjailed run. Auto-wiring
+  also no longer replaces an `mcp-bridge` entry with one that would hold a
+  token. (#3097)
 - Fixed `ai-memory-eval retrieval` trying to copy a local model after a
   server override disabled embeddings. Model setup, caching and the report
   now follow the selected provider on each side of an A/B run. External
@@ -76,6 +77,8 @@ version in [`docs/changelog/`](docs/changelog/):
   lines and reporting final-newline-only changes separately. (#3092)
 - Kept leading emphasis, CLI flags and `#123`-style prose intact in profile
   statements, and stopped reading code blocks as statements. (#3110)
+- Refreshed the Docker image's pinned Debian base, picking up the current
+  Bookworm security updates. (#3078, #3080)
 - Kept each `/web/inbox` tab's own default state filter when switching
   between Received and Sent; an explicit `state` filter still carries over.
   (#3111)

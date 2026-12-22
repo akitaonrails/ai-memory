@@ -53,7 +53,8 @@ disponíveis para harnesses que você nunca inicia via `run`.
 Uma inicialização em jail, seja o reexec de `--jail` ou um jail iniciado por você
 (`ai-jail ... -- ai-memory run <harness>`), roda com o auto-wire desligado: o home
 privado do jail não é o diretório de configuração real do harness. Configure cada
-harness uma vez com um `ai-memory run <harness>` sem jail (ou `ai-memory setup`) antes.
+harness uma vez com um `ai-memory run <harness>` sem jail (ou `ai-memory setup`) antes;
+`ai-memory run --jail <harness>` avisa enquanto esse harness ainda precisar disso.
 
 O inicializador resolve o nome do seu executável diretamente através do `PATH`. Ele
 não passa por um shell interativo, portanto um `claude` definido apenas como um

@@ -199,6 +199,32 @@ fn wire_targets(
     )
 }
 
+/// Whether `harness` still needs this version's auto-wiring here, judged from
+/// ai-memory's own environment (a launch's `--env` overrides are not known
+/// yet). A jailed launch never wires, so the host uses this to say so.
+pub(crate) fn wiring_pending_on_host(
+    config: &Config,
+    harness: ManagedHarness,
+    launch_cwd: &Path,
+) -> bool {
+    let env = super::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
+    let Some(targets) = wire_targets_with_env(
+        config,
+        harness,
+        &WireOverrides::default(),
+        &[],
+        &env,
+        launch_cwd,
+    ) else {
+        return false;
+    };
+    if targets.sentinel.exists() {
+        return false;
+    }
+    // The ai-memory plugin carries the hooks and never writes a sentinel.
+    !plugin_harness(targets.agent).is_some_and(|plugin| plugin_enabled(config, plugin, &env))
+}
+
 fn wire_targets_with_env(
     config: &Config,
     harness: ManagedHarness,
@@ -489,11 +515,7 @@ pub(crate) fn ensure_wired_with_env(
         return;
     }
     if let Some(harness) = plugin_harness(targets.agent)
-        && let Some(home) = super::run::native_home(config)
-        && super::agent_plugins::enabled(harness, &home, &|name| {
-            effective_env.get(name).map(OsStr::to_os_string)
-        })
-        .is_some()
+        && plugin_enabled(config, harness, effective_env)
     {
         // No sentinel: the check is two small file reads, and a later
         // `claude plugin uninstall` must let the next launch wire again.
@@ -712,6 +734,20 @@ fn plugin_harness(agent: AgentChoice) -> Option<super::agent_plugins::PluginHarn
         AgentChoice::Codex => Some(super::agent_plugins::PluginHarness::Codex),
         _ => None,
     }
+}
+
+/// Whether the ai-memory plugin is enabled for `harness` under `env`.
+fn plugin_enabled(
+    config: &Config,
+    harness: super::agent_plugins::PluginHarness,
+    env: &super::run::EffectiveChildEnv,
+) -> bool {
+    super::run::native_home(config).is_some_and(|home| {
+        super::agent_plugins::enabled(harness, &home, &|name| {
+            env.get(name).map(OsStr::to_os_string)
+        })
+        .is_some()
+    })
 }
 
 /// The `--scope project` Claude Code install covering `launch_cwd`, if any.
@@ -2427,6 +2463,41 @@ mod tests {
             !after.contains("serverUrl"),
             "existing mcp-bridge must not be downgraded to static HTTP: {after}"
         );
+    }
+
+    #[test]
+    fn wiring_is_pending_on_the_host_until_this_versions_sentinel_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )]);
+        let config =
+            Config::load_with_runtime_env(None, Some(data.path().to_path_buf()), runtime_env)
+                .unwrap();
+        let cwd = home.path().join("repo");
+        assert!(wiring_pending_on_host(
+            &config,
+            ManagedHarness::Antigravity,
+            &cwd
+        ));
+        let env = crate::commands::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
+        let targets = wire_targets_with_env(
+            &config,
+            ManagedHarness::Antigravity,
+            &WireOverrides::default(),
+            &[],
+            &env,
+            &cwd,
+        )
+        .unwrap();
+        write_sentinel(&targets.sentinel);
+        assert!(!wiring_pending_on_host(
+            &config,
+            ManagedHarness::Antigravity,
+            &cwd
+        ));
     }
 
     /// Control for [`autowire_preserves_existing_mcp_bridge_when_env_token_would_downgrade_to_http`]:

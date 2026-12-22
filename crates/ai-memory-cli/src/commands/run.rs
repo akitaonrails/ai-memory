@@ -874,6 +874,28 @@ async fn run_once_with_wiring(
                 return Err(anyhow!("aborted: --yolo not confirmed"));
             }
         }
+        if config.run_autowire
+            && !no_autowire
+            && requested_harness.is_some()
+            && super::run_autowire::wiring_pending_on_host(
+                config,
+                provisional_harness,
+                &repository.cwd,
+            )
+        {
+            eprintln!(
+                "{}",
+                crate::localization::diagnostic(
+                    &config.i18n,
+                    format!(
+                        "ai-memory: a jailed launch does not wire {0}; run `ai-memory run {0}` \
+                         once without --jail (or `ai-memory setup`) so its hooks and MCP entry \
+                         are current.",
+                        provisional_harness.as_str()
+                    )
+                )
+            );
+        }
         let exit_code = exec_under_ai_jail(
             ai_jail,
             config,

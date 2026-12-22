@@ -571,6 +571,7 @@ diag-ai-memory-project-scoped-ai-memory-hooks = ai-memory: hooks do ai-memory no
 diag-ai-memory-could-not-auto-install-hooks = ai-memory: não foi possível instalar automaticamente os hooks de { $value0 } ({ $reason }); continuando. Configure-os manualmente com `ai-memory install-hooks --agent { $value1 } --apply`.
 diag-ai-memory-keeping-the-existing-session-aware = ai-memory: mantendo a ponte MCP de { $value0 } com reconhecimento de sessão; ela não será sobrescrita pelo registro HTTP estático.
 diag-ai-memory-keeping-the-existing-mcp-bridge = ai-memory: mantendo a ponte MCP existente de { $value0 }; ela não será sobrescrita por um registro HTTP estático.
+diag-ai-memory-a-jailed-launch-does-not-wire = ai-memory: uma inicialização em jail não configura { $value0 }; execute `ai-memory run { $value1 }` uma vez sem --jail (ou `ai-memory setup`) para manter os hooks e a entrada MCP atualizados.
 diag-ai-memory-could-not-auto-install-the = ai-memory: não foi possível instalar automaticamente o servidor MCP de { $value0 } ({ $reason }); continuando. Configure-o manualmente com `ai-memory install-mcp --client { $value1 } --apply`.
 diag-creating-data-directory = criando o diretório de dados { $value0 }
 diag-opening-serve-lock = abrindo a trava do servidor { $value0 }
