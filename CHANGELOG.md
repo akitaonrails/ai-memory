@@ -21,6 +21,14 @@ version in [`docs/changelog/`](docs/changelog/):
   User-level, valid only on `/mcp`, stored as hashes, and end with the
   credential they came from. (#2950)
 
+### Changed
+
+- Updated the MCP SDK to rmcp 3.16. The HTTP transport now rejects requests
+  that repeat the `MCP-Protocol-Version` or `Mcp-Session-Id` header, a stateful
+  session that no longer exists answers `DELETE` with 404, and
+  `/admin/activity/by-client` records stateless 2026-07-28 clients under the
+  `clientInfo` name they send with each request. (#3135)
+
 ### Fixed
 
 - Fixed the container wrapper and standalone hook installer rejecting valid
