@@ -38,6 +38,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved the server's file path indexing counters and their start time
   in `ai-memory status --json`. Older servers that omit them still produce
   the same output. (#1843)
+- Kept native memory paths, file counts and capture status visible in
+  `ai-memory doctor` when run from a subdirectory with no coverage row
+  for the agent. The JSON report already included these stores. (#3104)
 
 ## [3.7.8] - 2026-12-21
 
