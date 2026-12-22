@@ -345,91 +345,20 @@ jobs:
             ai-memory-importer-macos-${{ matrix.arch }}.tar.gz
             ai-memory-importer-macos-${{ matrix.arch }}.tar.gz.sha256
 
+  # Build, SignPath signing (a maintainer approves each request) and the
+  # signed zip live in windows-release.yml so a test-signing run can exercise
+  # them without publishing. It uploads the same ai-memory-windows-x86_64
+  # artifact this job used to.
   windows:
-    name: windows x86_64 binary
     needs: validate-version
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - run: rustup toolchain install --no-self-update
-
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build release binary
-        run: cargo build --locked --release -p ai-memory-cli
-
-      # Mirrors the Linux tarball, minus the Linux-only service assets
-      # (packaging/systemd|sysusers|tmpfiles|env). Ships the `.exe`, the full
-      # hooks bundle (the .ps1 + .sh scripts), the default config template, and
-      # the docs a Windows user needs (install.md + windows.md). Zipped (native
-      # Windows archive) with a sha256sum-format checksum so the release body's
-      # checksums block stays uniform across platforms.
-      - name: Create release zip
-        shell: pwsh
-        env:
-          RELEASE_ARTIFACT: ai-memory-windows-x86_64
-        run: |
-          $artifact = $env:RELEASE_ARTIFACT
-          $stage = "dist/$artifact"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/ai-memory.exe "$stage/ai-memory.exe"
-          Copy-Item -Recurse hooks "$stage/hooks"
-          New-Item -ItemType Directory -Force -Path "$stage/crates/ai-memory-cli/templates" | Out-Null
-          Copy-Item crates/ai-memory-cli/templates/config.default.toml `
-            "$stage/crates/ai-memory-cli/templates/config.default.toml"
-          New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
-          Copy-Item README.md, LICENSE $stage
-          Copy-Item docs/install.md "$stage/docs/install.md"
-          Copy-Item docs/windows.md "$stage/docs/windows.md"
-          $zip = "$artifact.zip"
-          # Pipe the staged items in (rather than a "$stage/*" glob) so the
-          # archive is rooted at the files themselves — ai-memory.exe, hooks/,
-          # etc. land at the zip root, mirroring the Linux tarball layout.
-          Get-ChildItem $stage | Compress-Archive -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          # -NoNewline plus an explicit `n, because Out-File's own line
-          # terminator is CRLF on Windows. `sha256sum -c` treats the CR as part
-          # of the filename and fails with "No such file or directory", and the
-          # release body concatenates every platform's file into one block, so
-          # the stray byte shows up there too.
-          "$hash  $zip`n" | Out-File -Encoding ascii -NoNewline "$zip.sha256"
-
-      - name: Smoke test release zip
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $zip = "ai-memory-windows-x86_64.zip"
-          $smoke = "dist/smoke-windows-zip"
-          Expand-Archive $zip -DestinationPath $smoke -Force
-          & "$smoke/ai-memory.exe" --version
-          foreach ($path in @(
-            "hooks",
-            "crates/ai-memory-cli/templates/config.default.toml",
-            "docs/install.md",
-            "docs/windows.md",
-            "README.md",
-            "LICENSE"
-          )) {
-            if (-not (Test-Path "$smoke/$path")) {
-              throw "Windows release zip missing $path"
-            }
-          }
-          $checksum = Get-Content "$zip.sha256" -Raw
-          if ($checksum -cnotmatch '^[0-9a-f]{64}  ai-memory-windows-x86_64\.zip\n$') {
-            throw "Windows release zip checksum is not sha256sum format"
-          }
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ai-memory-windows-x86_64
-          path: |
-            ai-memory-windows-x86_64.zip
-            ai-memory-windows-x86_64.zip.sha256
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/windows-release.yml
+    with:
+      signing-policy: release-signing
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
 
   # Gate the publish on the Docker Hub secrets actually being present, so a
   # fresh clone (or a fork) doesn't get a red failing run on every tag. The
@@ -600,7 +529,9 @@ jobs:
 
   docker-manifest:
     name: docker manifest + smoke
-    needs: [check-secrets, docker-amd64, docker-arm64, validate-version]
+    # windows waits for the SignPath approval; without it `latest` would move
+    # to the new version before the release exists.
+    needs: [check-secrets, docker-amd64, docker-arm64, validate-version, windows]
     if: needs.check-secrets.outputs.docker_enabled == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -752,6 +683,8 @@ jobs:
           echo "# From source" >> body.md
           echo "cargo install --locked --git https://github.com/akitaonrails/ai-memory --tag ${GITHUB_REF_NAME}" >> body.md
           echo '```' >> body.md
+          echo "" >> body.md
+          echo "Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)" >> body.md
           echo "" >> body.md
           echo "[Code signing policy](https://github.com/akitaonrails/ai-memory/blob/main/docs/code-signing-policy.md)" >> body.md
 

@@ -1,8 +1,9 @@
 # Design: signing the Windows release in CI
 
-**Status: proposed, no signing implemented.** This is the CI work that would
-follow SignPath Foundation accepting the project, which applied on 2026-12-20
-([#2772](https://github.com/akitaonrails/ai-memory/issues/2772)). The public
+**Status: implemented for 3.8.1.** This is the CI work that followed SignPath
+Foundation accepting the project, which applied on 2026-12-20
+([#2772](https://github.com/akitaonrails/ai-memory/issues/2772)). The text below
+is the design record; see [Where the implementation differs](#where-the-implementation-differs). The public
 policy is [`code-signing-policy.md`](code-signing-policy.md). SignPath behavior
 below comes from its [terms](https://signpath.org/terms) and
 [GitHub integration docs](https://docs.signpath.io/trusted-build-systems/github),
@@ -54,9 +55,8 @@ Scoop manifest (which reads the published `.sha256`), `install.ps1` and
 added, it has to describe the signed exe and the final zip, so it belongs after
 step 3 as well.
 
-The release notes should gain the attribution line in the same change, and the
-policy page's status paragraph has to be updated when the first signed release
-ships.
+The release notes gain the attribution line in the same change, and the
+policy page's status paragraph is updated when the first signed release ships.
 
 ## Approval
 
@@ -95,8 +95,7 @@ project, and every job leading to the request has to run on GitHub-hosted runner
 which is already the case.
 
 In this repository a missing token must fail the release, unlike the optional
-publishing secrets in `check-secrets`. Forks have no token, so there the signing
-job is skipped and the exe stays unsigned.
+publishing secrets in `check-secrets`.
 
 ## What to expect on Windows
 
@@ -115,6 +114,20 @@ build.
 SmartScreen is separate. Microsoft says a newly signed file
 [can still trigger a warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 until the file or its certificate has enough reputation.
+
+## Where the implementation differs
+
+- The three jobs live in a reusable workflow,
+  `.github/workflows/windows-release.yml`, that `release.yml` calls with
+  `signing-policy: release-signing`. A manual `workflow_dispatch` run uses only
+  `test-signing` from a `v*` tag that the `v*.*.*` trigger does not match, so a
+  test-signing run publishes nothing.
+- The signed build does not restore a Rust build cache.
+- A missing `SIGNPATH_API_TOKEN` fails the release. There is no skip for forks.
+- For `release-signing` the package job checks a signer certificate, status
+  `Valid`, signer `SignPath Foundation`, a timestamp, and that the embedded
+  version equals the crate version. For `test-signing` it only checks that a
+  signature exists and the version.
 
 ## Questions for SignPath
 

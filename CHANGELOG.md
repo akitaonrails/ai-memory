@@ -11,6 +11,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.8.1] - 2026-12-22
+
+### Security
+
+- The Windows release now ships an Authenticode-signed `ai-memory.exe`, with a
+  SignPath Foundation certificate and each release approved by hand. The exe
+  carries an embedded product name and version, the release refuses to publish
+  an unsigned or mis-signed exe, and the release notes carry the SignPath
+  attribution. (#2772)
+
+## [3.8.0] - 2026-12-22
+
 ### Added
 
 - Added `install-hooks --agent omp --capture-assistant` for a sanitized
@@ -9191,7 +9203,9 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.8...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...HEAD
+[3.8.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.1
+[3.8.0]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.0
 [3.7.8]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.8
 [3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
