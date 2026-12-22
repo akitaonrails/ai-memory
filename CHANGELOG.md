@@ -31,7 +31,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
   Codex session. Hooks could report to the run that started the shared
-  daemon instead of the current run. (#987)
+  daemon instead of the current run. (#987, #3148)
 
 ## [3.8.1] - 2026-12-22
 
