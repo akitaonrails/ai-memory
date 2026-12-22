@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Preserved comments on the parent table and other servers when applying
   `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
-  the installer now leaves the file untouched and reports the problem.
+  the installer now leaves the file untouched and reports the problem. (#3146)
 
 ## [3.8.0] - 2026-12-22
 
