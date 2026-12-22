@@ -162,21 +162,38 @@ class AiMemoryClient:
 
         Another repository's folder of the same name does not count.
         """
-        try:
-            resp = self._client.get(
-                f"/api/v1/workspaces/{quote(workspace, safe='')}"
-                f"/projects/{quote(project, safe='')}/sessions",
-                params={"include_open": "true", "limit": 200},
-            )
-            resp.raise_for_status()
-            sessions = resp.json()["sessions"]
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            log.debug("ai-memory session list failed: %s", exc)
-            return False
-        return any(
-            session.get("agent_kind") == AGENT and session.get("cwd") == cwd
-            for session in sessions
+        path = (
+            f"/api/v1/workspaces/{quote(workspace, safe='')}"
+            f"/projects/{quote(project, safe='')}/sessions"
         )
+        # The API caps each page at 100 and returns no total.
+        limit = 100
+        offset = 0
+        previous = None
+        while True:
+            try:
+                resp = self._client.get(
+                    path, params={"include_open": "true", "limit": limit, "offset": offset}
+                )
+                resp.raise_for_status()
+                sessions = resp.json()["sessions"]
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                log.debug("ai-memory session list failed: %s", exc)
+                return False
+            # A server that ignores offset must not block session startup forever.
+            if not isinstance(sessions, list) or sessions == previous:
+                return False
+            if any(
+                isinstance(session, dict)
+                and session.get("agent_kind") == AGENT
+                and session.get("cwd") == cwd
+                for session in sessions
+            ):
+                return True
+            if len(sessions) < limit:
+                return False
+            previous = sessions
+            offset += len(sessions)
 
     # -- capture ------------------------------------------------------------
 
