@@ -55,6 +55,16 @@ version in [`docs/changelog/`](docs/changelog/):
   and prints the `ai-memory merge-project` command that joins it to the
   folder project. (#3147)
 
+- Re-applying `install-mcp` (and the `ai-memory run` auto-wire that repeats
+  it after an upgrade) no longer drops keys you added to ai-memory's own
+  server entry, or turns a disabled entry back on. On Codex and Grok the
+  rebuilt `[mcp_servers.<name>]` keeps the header comment, settings such as
+  `startup_timeout_sec`, `tool_timeout_sec`, `enabled_tools` and the `oauth`
+  table, and any custom header next to `Authorization`. The JSON and Zed
+  clients keep the user's keys the same way. A user's `enabled = false`, or
+  `"disabled": true` in Cline, now stays, and the installer warns that the
+  client will not load ai-memory until it is turned back on. (#3152)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
