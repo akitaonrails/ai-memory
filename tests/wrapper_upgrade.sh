@@ -331,6 +331,11 @@ else:
   run_version_check_case podman_amd64_outdated "podman" "x86_64" "${H_INDEX}\n${H_OLD}" "${H_OLD}" "" "${MULTI_ARCH_JSON}" 1
   run_version_check_case podman_arm64_matching "podman" "aarch64" "${H_INDEX}\n${H_ARM}" "${H_ARM}" "" "${MULTI_ARCH_JSON}" 0
   run_version_check_case podman_arm64_outdated "podman" "aarch64" "${H_INDEX}\n${H_OLD}" "${H_OLD}" "" "${MULTI_ARCH_JSON}" 1
+  # A short or overlong hex string must not trigger a spurious upgrade warning.
+  for digest in "${H_AMD%?}" "${H_AMD}a"; do
+    run_version_check_case "podman_invalid_${#digest}" "podman" "x86_64" "${H_OLD}" "${H_OLD}" "" \
+      "{\"digest\":\"${digest}\",\"platform\":{\"architecture\":\"amd64\"}}" 0
+  done
 
   # Docker cases: .Digest fails; .RepoDigests has manifest-list digest; buildx gets remote list digest
   run_version_check_case docker_amd64_matching "docker" "x86_64" "${H_INDEX}" "" "${H_INDEX}" "${MULTI_ARCH_JSON}" 0
@@ -724,7 +729,8 @@ cat >"${SELF_ROOT}/released" <<'RELEASED'
 printf 'released wrapper ran\n'
 exit 0
 RELEASED
-SELF_DIGEST="$(sha256sum "${SELF_ROOT}/released" | awk '{ print $1 }')"
+# The sidecar may use uppercase hex even though sha256sum prints lowercase.
+SELF_DIGEST="$(sha256sum "${SELF_ROOT}/released" | awk '{ print toupper($1) }')"
 cat >"${SELF_STUB}/curl" <<CURL
 #!/usr/bin/env bash
 set -euo pipefail

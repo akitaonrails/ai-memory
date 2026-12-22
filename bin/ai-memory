@@ -133,7 +133,8 @@ remote_arch_digest() {
       block = $0
       arch = ""
       digest = ""
-      if (match(block, /sha256:[a-f0-9]{64}/)) {
+      # The mawk shipped with Debian 12 treats interval expressions as literal text.
+      if (match(block, /sha256:[a-f0-9]+/) && RLENGTH == length("sha256:") + 64) {
         digest = substr(block, RSTART, RLENGTH)
         if (first_d == "") first_d = digest
       }
@@ -233,7 +234,7 @@ self_upgrade_script() {
     rm -f "${tmp}" "${checksum_file}"
     return 0
   fi
-  expected_sum="$(awk 'NR == 1 && $1 ~ /^[0-9A-Fa-f]{64}$/ { print tolower($1) }' "${checksum_file}")"
+  expected_sum="$(awk 'NR == 1 && length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/ { print tolower($1) }' "${checksum_file}")"
   if command -v sha256sum >/dev/null 2>&1; then
     actual_sum="$(sha256sum "${tmp}" | awk '{ print $1 }')"
   elif command -v shasum >/dev/null 2>&1; then
