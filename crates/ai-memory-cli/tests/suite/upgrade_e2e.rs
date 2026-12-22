@@ -471,6 +471,7 @@ mod slow {
             ("macos", "aarch64") => "ai-memory-macos-aarch64.tar.gz",
             ("macos", "x86_64") => "ai-memory-macos-x86_64.tar.gz",
             ("windows", "x86_64") => "ai-memory-windows-x86_64.zip",
+            ("windows", "aarch64") => "ai-memory-windows-aarch64.zip",
             other => panic!("native upgrade e2e unsupported on {other:?}"),
         }
     }
