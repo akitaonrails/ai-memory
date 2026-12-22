@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-22
+
 ### Added
 
 - Added `install-hooks --agent omp --capture-assistant` for a sanitized
@@ -9191,7 +9193,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.8...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.0...HEAD
+[3.8.0]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.0
 [3.7.8]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.8
 [3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
