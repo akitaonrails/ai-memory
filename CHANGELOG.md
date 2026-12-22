@@ -13,6 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Imported PPTX decks with the Open XML SDK's unnumbered slide and notes
+  parts. The importer previously accepted only numbered part names.
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
   for every transcript. (#3107)
