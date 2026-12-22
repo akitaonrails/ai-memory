@@ -504,15 +504,31 @@ fn setup_without_an_opencode_to_probe_writes_no_opencode_wiring() {
 /// and the wizard exits non-zero after Finish.
 #[test]
 fn setup_web_serves_the_plan_and_applies_the_picked_agent() {
+    apply_web_plan(false);
+}
+
+#[test]
+fn setup_web_forwards_absolute_paths_to_the_installed_hooks() {
+    apply_web_plan(true);
+}
+
+fn apply_web_plan(absolute_paths: bool) {
     use std::io::{BufRead as _, Read as _, Write as _};
     use std::net::TcpStream;
 
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.home.join(".claude/projects")).unwrap();
+    // Keep HOME and the data dir under the same physical path even when
+    // the temporary directory is a symlink (e.g. /var on macOS).
+    let home = sandbox.home.canonicalize().unwrap();
+    let data_dir = home.join("wizard-data");
     let port = crate::e2e_support::free_port();
     let mut child = sandbox
         .cmd(Some(port))
+        .env("HOME", &home)
+        .env("AI_MEMORY_DATA_DIR", &data_dir)
         .args(["setup", "--web", "--no-open", "--no-service"])
+        .args(absolute_paths.then_some("--absolute-paths"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -597,10 +613,18 @@ fn setup_web_serves_the_plan_and_applies_the_picked_agent() {
     };
     let lines = progress["lines"].to_string();
     assert!(lines.contains("== claude-code"), "{lines}");
-    assert!(
-        sandbox.home.join(".claude/settings.json").is_file(),
-        "{lines}"
-    );
+    let path = sandbox.home.join(".claude/settings.json");
+    assert!(path.is_file(), "{lines}");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .expect("installed SessionStart command");
+    if absolute_paths {
+        assert!(command.contains(data_dir.to_str().unwrap()), "{command}");
+    } else {
+        assert!(command.contains("\"$HOME/wizard-data\""), "{command}");
+    }
 
     let finished = request("POST", "finish", &authority, &headers, "{}");
     assert!(finished.starts_with("HTTP/1.1 204"), "{finished}");

@@ -32,6 +32,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory init --force` reporting the download for the old config.
   The notice now reflects the replacement file and any embedding settings
   supplied by the environment. (#2772, #3079)
+- Fixed `ai-memory setup --web --absolute-paths` ignoring the flag when
+  applying the plan. The wizard now installs hooks with absolute paths just
+  like terminal setup. Without the flag, portable paths still use `$HOME`. (#3081)
 
 ## [3.7.8] - 2026-12-21
 

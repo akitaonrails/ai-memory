@@ -83,7 +83,7 @@ pub(crate) struct Wizard {
     plan: serde_json::Value,
     /// Every `--agent` value, the only names `apply` accepts.
     accepted: Vec<String>,
-    /// `setup` arguments every run carries (`--no-service`).
+    /// Options passed through to `setup --yes` when the user applies the plan.
     setup_flags: Vec<OsString>,
     launch: Launch,
     run: Mutex<RunState>,
