@@ -153,7 +153,7 @@ ring = "0.17"
 # rmcp 3.x speaks the MCP 2026-07-28 revision (stateless `server/discover`,
 # per-request `_meta` negotiation) while keeping the legacy `initialize`
 # handshake, so both-era clients connect without a shim (#1924).
-rmcp = { version = "3.13", features = ["server", "macros", "transport-io", "transport-streamable-http-server", "schemars"] }
+rmcp = { version = "3.16", features = ["server", "macros", "transport-io", "transport-streamable-http-server", "schemars"] }
 schemars = "1"
 axum = "0.8"
 # Same `http` 1.x rmcp/axum use, so handlers can read the injected

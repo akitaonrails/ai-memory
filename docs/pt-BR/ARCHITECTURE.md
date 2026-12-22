@@ -872,7 +872,7 @@ Cada crate possui uma responsabilidade única e expõe uma API tipada;
 nenhuma dependência circular. Limites entre crates impõem os invariantes
 abaixo.
 
-O transporte MCP é o rmcp 3.13 e atende aos dois ciclos de vida do protocolo: os clientes
+O transporte MCP é o rmcp 3.16 e atende aos dois ciclos de vida do protocolo: os clientes
 MCP 2026-07-28 começam com `server/discover` e enviam metadados de versão
 a cada requisição, enquanto os clientes mais antigos ainda concluem o handshake de
 `initialize`. As requisições HTTP continuam sem estado por padrão; `--http-stateful`
