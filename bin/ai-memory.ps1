@@ -409,7 +409,8 @@ if ($env:AI_MEMORY_DATA_DIR -and (Test-Path -LiteralPath $env:AI_MEMORY_DATA_DIR
     $DockerArgs += @("-v", "${DataVolume}:/data")
 }
 
-# Path-valued agent relocation variables whose host path lies under $HomeRoot
+# Path-valued agent relocation variables (and the two Vertex AI credential
+# paths) whose host path lies under $HomeRoot
 # must be rewritten to /host-home/... inside the Linux helper container (where
 # $HomePath is mounted at /host-home, not at C:\Users\...). Name-only relocation
 # variables (OMP_PROFILE, PI_PROFILE, PI_CONFIG_DIR, HERMES_DATA_DIR_SUFFIX) and
@@ -420,12 +421,18 @@ $HomeMappedRelocationVars = @(
     "COPILOT_HOME",
     "GEMINI_CLI_HOME",
     "GROK_HOME",
+    "JUNIE_HOME",
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "HERMES_HOME",
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
-    "PI_CODING_AGENT_DIR"
+    "MINIMAX_DATA_DIR",
+    "QWEN_HOME",
+    "QWEN_RUNTIME_DIR",
+    "PI_CODING_AGENT_DIR",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_CONFIG"
 )
 
 foreach ($Name in @(
@@ -443,17 +450,22 @@ foreach ($Name in @(
     "AI_MEMORY_EMBEDDING_DIM",
     "AI_MEMORY_ALLOWED_HOSTS",
     "AI_MEMORY_WORKSTREAM_ID",
+    "AI_MEMORY_MESSAGING__ENVIRONMENT",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "COPILOT_HOME",
     "GEMINI_CLI_HOME",
     "GROK_HOME",
+    "JUNIE_HOME",
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "HERMES_HOME",
     "HERMES_DATA_DIR_SUFFIX",
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
+    "MINIMAX_DATA_DIR",
+    "QWEN_HOME",
+    "QWEN_RUNTIME_DIR",
     "OMP_PROFILE",
     "PI_PROFILE",
     "PI_CODING_AGENT_DIR",
@@ -466,6 +478,10 @@ foreach ($Name in @(
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUDSDK_CONFIG",
     "COPILOT_GITHUB_TOKEN",
     "GITHUB_COPILOT_API_TOKEN",
     "COPILOT_API_URL",
@@ -473,6 +489,9 @@ foreach ($Name in @(
     "LLM_API_KEY",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
     "RUST_LOG"
 )) {
     $Value = [Environment]::GetEnvironmentVariable($Name)

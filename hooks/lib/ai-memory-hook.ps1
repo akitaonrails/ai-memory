@@ -16,22 +16,28 @@ function Write-AiMemoryStdout {
     [Console]::Out.Write($Text)
 }
 
-# The first string of the array under a key of the payload's outermost object,
-# for a payload ConvertFrom-Json refuses. It reads strings and brackets only and
-# counts the nesting, so the same key inside a tool call's arguments or result
-# does not count.
-function Get-AiMemoryTopLevelArrayPath {
-    param([string] $Payload, [string] $Name)
-    $Key = '"' + $Name + '"'
-    if (-not $Payload.Contains($Key)) { return $null }
-    $Value = [regex] '\G\s*:\s*\[\s*"([^"]+)"'
+# A truncated payload can still contain complete checkout fields. Collect
+# only strings at the outer object's depth, then apply the same precedence
+# even when the Cursor marker appears after the paths.
+function Get-AiMemoryFallbackCwd {
+    param([string] $Payload, [bool] $IsCursor)
+    # Anchor each value at the end of its key. A missing value must not
+    # let a later field or a nested object supply the path.
+    $Scalar = [regex] '\G\s*:\s*"([^"]+)"'
+    $Array = [regex] '\G\s*:\s*\[\s*"([^"]+)"'
+    $Fields = @{}
     $Depth = 0
-    $Token = ([regex] '(?s)"(?>[^"\\]+|\\.)*"|[{}\[\]]').Match($Payload)
+    $Token = ([regex] '(?s)"((?>[^"\\]+|\\.)*)"|[{}\[\]]').Match($Payload)
     while ($Token.Success) {
         if ($Token.Length -gt 1) {
-            if ($Depth -eq 1 -and $Token.Value -ceq $Key) {
-                $Found = $Value.Match($Payload, $Token.Index + $Token.Length)
-                if ($Found.Success) { return $Found.Groups[1].Value }
+            if ($Depth -eq 1) {
+                $Name = $Token.Groups[1].Value
+                $Pattern = if ($Name -cin @("cwd", "cursor_version")) { $Scalar }
+                    elseif ($Name -cin @("workspacePaths", "workspace_roots")) { $Array }
+                if ($Pattern -and -not $Fields.ContainsKey($Name)) {
+                    $Found = $Pattern.Match($Payload, $Token.Index + $Token.Length)
+                    if ($Found.Success) { $Fields[$Name] = $Found.Groups[1].Value }
+                }
             }
         } elseif ($Token.Value -eq '{' -or $Token.Value -eq '[') {
             $Depth++
@@ -40,7 +46,12 @@ function Get-AiMemoryTopLevelArrayPath {
         }
         $Token = $Token.NextMatch()
     }
-    return $null
+    if ($IsCursor -or ($Fields.cursor_version -and $Fields.cursor_version.Trim())) {
+        if ($Fields.workspace_roots) { return $Fields.workspace_roots }
+    }
+    if ($Fields.workspacePaths) { return $Fields.workspacePaths }
+    if ($Fields.cwd) { return $Fields.cwd }
+    return $Fields.workspace_roots
 }
 
 function Get-AiMemoryCwd {
@@ -81,21 +92,10 @@ function Get-AiMemoryCwd {
                 return $Paths[0]
             }
         }
+        return $null
     } catch {
+        return Get-AiMemoryFallbackCwd -Payload $Payload -IsCursor $IsCursorAgent
     }
-    $IsCursorRegex = $IsCursorAgent -or [regex]::IsMatch($Payload, '"cursor_version"\s*:\s*"[^"\s][^"]*"')
-    $WorkspaceKeys = if ($IsCursorRegex) { @("workspace_roots", "workspacePaths") } else { @("workspacePaths") }
-    foreach ($Name in $WorkspaceKeys) {
-        $Path = Get-AiMemoryTopLevelArrayPath -Payload $Payload -Name $Name
-        if ($Path) { return $Path }
-    }
-    $match = [regex]::Match($Payload, '"cwd"\s*:\s*"([^"]+)"')
-    if ($match.Success) { return $match.Groups[1].Value }
-    foreach ($Name in @("workspace_roots")) {
-        $workspaceMatch = [regex]::Match($Payload, '"' + $Name + '"\s*:\s*\[\s*"([^"]+)"')
-        if ($workspaceMatch.Success) { return $workspaceMatch.Groups[1].Value }
-    }
-    return $null
 }
 
 function Resolve-AiMemoryCwd {
@@ -180,7 +180,7 @@ function Test-AiMemoryMarkerDeclaresSettings {
     }
     if ([regex]::IsMatch($text, '(?m)^\s*aliases\s*=')) { return $true }
     if ([regex]::IsMatch($text, '(?m)^[\s\uFEFF]*server\s*=')) { return $true }
-    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs")) {
+    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "extra_scopes", "include_extra_scopes", "attach_direct_launches", "lease_idle_secs")) {
         if ([regex]::IsMatch($text, "(?m)^\s*$key\s*=")) { return $true }
     }
     return $false
@@ -568,6 +568,8 @@ function Get-AiMemoryBriefingQuery {
     $budget = Get-AiMemoryTomlFlag -File $marker -Key "max_chars"
     $qs = "&briefing=$([uri]::EscapeDataString($briefing))"
     if ($budget) { $qs += "&briefing_budget=$([uri]::EscapeDataString($budget))" }
+    $includeExtra = Get-AiMemoryTomlFlag -File $marker -Key "include_extra_scopes"
+    if ($includeExtra) { $qs += "&briefing_extra_scopes=$([uri]::EscapeDataString($includeExtra))" }
     return $qs
 }
 
@@ -722,6 +724,7 @@ function Get-AiMemoryMarkerQuery {
     $identityStyle = $null
     $profileContribute = $null
     $profileConsume = $null
+    $extraScopes = $null
     $handoffValue = $null
     $recoveryValue = $null
     $aliases = $null
@@ -764,6 +767,11 @@ function Get-AiMemoryMarkerQuery {
         # what it stored.
         $profileContribute = ConvertTo-AiMemoryProfileFlag (Get-AiMemoryTomlFlag -File $marker -Key "contribute")
         $profileConsume = ConvertTo-AiMemoryProfileFlag (Get-AiMemoryTomlFlag -File $marker -Key "consume")
+        # `[recall] extra_scopes` (#2696): sent explicitly once a marker
+        # resolved, empty when the key is absent so removing it clears the
+        # stored list. The server parses, caps and authorizes each entry.
+        $extraScopes = Get-AiMemoryTomlFlag -File $marker -Key "extra_scopes"
+        if ($null -eq $extraScopes) { $extraScopes = "" }
         # The delivery key is independent in [handoff] and [recovery].
         $handoffRaw = Get-AiMemoryTomlScopedFlag -File $marker -Section "recovery" -Key "deliver_on_session_start" -Exclude
         if ($handoffRaw) { $handoffValue = ConvertTo-AiMemoryProfileFlag $handoffRaw }
@@ -802,6 +810,7 @@ function Get-AiMemoryMarkerQuery {
     if ($defaultGlobal) { $qs += "&default_global=$([uri]::EscapeDataString($defaultGlobal))" }
     if ($profileContribute) { $qs += "&profile_contribute=$([uri]::EscapeDataString($profileContribute))" }
     if ($profileConsume) { $qs += "&profile_consume=$([uri]::EscapeDataString($profileConsume))" }
+    if ($null -ne $extraScopes) { $qs += "&extra_scopes=$([uri]::EscapeDataString($extraScopes))" }
     if ($handoffValue) { $qs += "&handoff=$handoffValue" }
     if ($recoveryValue) { $qs += "&recovery=$recoveryValue" }
     return $qs
@@ -1382,6 +1391,18 @@ function Invoke-AiMemoryHook {
     # for an explicit falsy value, as the native hook does.
     if ($env:AI_MEMORY_AUTO_HANDOFF -and $env:AI_MEMORY_AUTO_HANDOFF.Trim().ToLowerInvariant() -in @("0", "false", "no", "off")) {
         $QS += "&auto_handoff=0"
+    }
+    # Conversation lineage (#2702), validated like SessionLineage::parse: 1-128
+    # characters of A-Z a-z 0-9 . _ : - after trimming. Unset or blank sends
+    # nothing; an invalid value sends nothing and writes one stderr line that
+    # never echoes it, so the event itself is still delivered.
+    if ($env:AI_MEMORY_LINEAGE -and $env:AI_MEMORY_LINEAGE.Trim()) {
+        $Lineage = $env:AI_MEMORY_LINEAGE.Trim()
+        if ($Lineage.Length -le 128 -and $Lineage -cmatch '^[A-Za-z0-9._:-]+$') {
+            $QS += "&lineage=$([Uri]::EscapeDataString($Lineage))"
+        } else {
+            [Console]::Error.WriteLine("ai-memory hook: ignoring AI_MEMORY_LINEAGE ($([Text.Encoding]::UTF8.GetByteCount($env:AI_MEMORY_LINEAGE)) bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -")
+        }
     }
     $HookParsedPayload = $null
     $HookNativeSessionId = $null

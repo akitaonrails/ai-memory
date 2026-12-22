@@ -24,6 +24,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use ai_memory_core::lower_hex;
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 
@@ -99,7 +100,7 @@ pub(crate) fn checkout_backup_stem(checkout: &Path) -> String {
     }
     let flat = flat.trim_matches('-');
     let tail = &flat[flat.len().saturating_sub(64)..];
-    let digest = format!("{:x}", Sha256::digest(checkout.as_bytes()));
+    let digest = lower_hex(Sha256::digest(checkout.as_bytes()));
     format!("{}-{}", tail.trim_start_matches('-'), &digest[..12])
 }
 

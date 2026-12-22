@@ -57,6 +57,7 @@ pub(crate) async fn session(store: &Store, ws: WorkspaceId, proj: ProjectId) -> 
             cwd: Some("/repo".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -525,6 +526,7 @@ async fn stream_off_ranks_byte_identically_to_a_store_without_observations() {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

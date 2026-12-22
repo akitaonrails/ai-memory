@@ -21,7 +21,8 @@ use crate::localization::diagnostic;
 use ai_memory_core::routing_skills::{
     AGENTS_SKILL_DIR, CLAUDE_SKILL_DIR, COPILOT_SKILL_DIR, DEVIN_SKILL_DIR, GITHUB_SKILL_DIR,
     GROK_HANDOFF_RULE_FILENAME, GROK_HANDOFF_RULE_MARKER, GROK_RULES_DIR, GROK_SKILL_DIR,
-    HERMES_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+    HERMES_SKILL_DIR, JUNIE_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR,
+    WORKBUDDY_SKILL_DIR,
 };
 use ai_memory_core::{MARKER_END, find_managed_block};
 use anyhow::{Context, Result};
@@ -84,6 +85,8 @@ enum DeleteKind {
     OpenClawManifest,
     OpenClawEntrypoint,
     KiroCliV3Hooks,
+    McodePluginHooks,
+    McodePluginManifest,
     ClineHook,
     ManagedSkill,
     GrokHandoffRule,
@@ -101,6 +104,8 @@ impl DeleteKind {
             Self::OpenClawManifest => "OpenClaw plugin manifest",
             Self::OpenClawEntrypoint => "OpenClaw plugin entrypoint",
             Self::KiroCliV3Hooks => "Kiro CLI v3 hook file",
+            Self::McodePluginHooks => "MiniMax Code plugin hook file",
+            Self::McodePluginManifest => "MiniMax Code plugin manifest",
             Self::ClineHook => "Cline CLI hook file",
             Self::ManagedSkill => "managed Agent Skill",
             Self::GrokHandoffRule => "managed Grok first-turn handoff rule",
@@ -317,7 +322,36 @@ fn build_plan(
                 install_hooks::qoder_settings_path()?,
                 HookConfigShape::NestedHooksKey,
             ),
+            (
+                install_hooks::junie_config_path_in(env.var_os("JUNIE_HOME"))?,
+                HookConfigShape::NestedHooksKey,
+            ),
         ]);
+        // MiniMax Code's local plugin (`<data dir>/plugins/ai-memory/`) consists
+        // of `hooks/hooks.json` and `.claude-plugin/plugin.json`. Delete both
+        // files and prune their empty directories when both files are owned by
+        // ai-memory; fall back to stripping ai-memory entries in place when the
+        // user added third-party hooks or custom manifest keys.
+        let mcode_hooks = install_hooks::mcode_hooks_path(env)?;
+        let mcode_manifest = mcode_hooks
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join(".claude-plugin").join("plugin.json"));
+        if mcode_hooks.exists()
+            && let Some(manifest) = mcode_manifest.as_deref()
+            && manifest.exists()
+            && generated_file_is_ours(&mcode_hooks, DeleteKind::McodePluginHooks)
+            && generated_file_is_ours(manifest, DeleteKind::McodePluginManifest)
+        {
+            push_generated_delete(&mut plan, mcode_hooks, DeleteKind::McodePluginHooks);
+            push_generated_delete(
+                &mut plan,
+                manifest.to_path_buf(),
+                DeleteKind::McodePluginManifest,
+            );
+        } else {
+            hook_files.push((mcode_hooks, HookConfigShape::NestedHooksKey));
+        }
         if let Some(home) = home.as_deref() {
             // Sweep legacy `~/.devin/{hooks.v1.json,config.json}` written by
             // versions before #2379 moved user-level Devin config to
@@ -552,6 +586,8 @@ fn build_plan(
             QwenCode,
             Qoder,
             WorkBuddy,
+            Mcode,
+            Junie,
             CopilotCli,
             Droid,
             Swival,
@@ -653,6 +689,7 @@ fn build_plan(
         let appdata = env.var_os("APPDATA").map(PathBuf::from);
         let grok_home = install_mcp::grok_home_in(env.var_os("GROK_HOME")).ok();
         let copilot_home = install_mcp::copilot_home_in(env.var_os("COPILOT_HOME")).ok();
+        let junie_home = install_mcp::junie_home_in(env.var_os("JUNIE_HOME")).ok();
         let hermes_home = hermes_home(env, home.as_deref());
         for root in skill_roots(
             &cwd,
@@ -662,6 +699,7 @@ fn build_plan(
             copilot_home.as_deref(),
             claude_config_dir.as_deref(),
             hermes_home.as_deref(),
+            junie_home.as_deref(),
         ) {
             for skill in MANAGED_SKILLS {
                 push_generated_delete(
@@ -709,6 +747,7 @@ fn build_plan(
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn skill_roots(
     cwd: &Path,
     home: Option<&Path>,
@@ -717,8 +756,9 @@ pub(super) fn skill_roots(
     copilot_home: Option<&Path>,
     claude_config_dir: Option<&Path>,
     hermes_home: Option<&Path>,
+    junie_home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(18);
+    let mut roots = Vec::with_capacity(20);
     push_unique_skill_root(&mut roots, cwd.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(DEVIN_SKILL_DIR).join(SKILLS_DIR));
@@ -726,6 +766,7 @@ pub(super) fn skill_roots(
     push_unique_skill_root(&mut roots, cwd.join(GITHUB_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+    push_unique_skill_root(&mut roots, cwd.join(JUNIE_SKILL_DIR).join(SKILLS_DIR));
     if let Some(home) = home {
         push_unique_skill_root(&mut roots, home.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
@@ -745,6 +786,10 @@ pub(super) fn skill_roots(
         push_unique_skill_root(&mut roots, copilot_root.join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+        let junie_root = junie_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join(JUNIE_SKILL_DIR));
+        push_unique_skill_root(&mut roots, junie_root.join(SKILLS_DIR));
         for root in super::install_skills::antigravity_global_skill_roots(home) {
             push_unique_skill_root(&mut roots, root);
         }
@@ -855,6 +900,16 @@ fn apply_change(
                 && let Some(parent) = path.parent()
             {
                 remove_dir_if_empty(i18n, parent)?;
+            }
+            if matches!(
+                *kind,
+                DeleteKind::McodePluginHooks | DeleteKind::McodePluginManifest
+            ) && let Some(parent) = path.parent()
+            {
+                remove_dir_if_empty(i18n, parent)?;
+                if let Some(plugin_root) = parent.parent() {
+                    remove_dir_if_empty(i18n, plugin_root)?;
+                }
             }
         }
         PlannedChange::Rewrite { path, ops, .. } => {
@@ -1024,10 +1079,7 @@ pub fn run(config: &Config, args: UninstallArgs) -> anyhow::Result<()> {
         std::io::stderr().flush().ok();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).ok();
-        if !matches!(
-            line.trim().to_lowercase().as_str(),
-            "y" | "yes" | "s" | "sim"
-        ) {
+        if !crate::localization::is_affirmative(&line) {
             println!("{}", i18n.text("cli-uninstall-aborted"));
             return Ok(());
         }
@@ -1938,6 +1990,31 @@ fn generated_file_is_ours(path: &Path, kind: DeleteKind) -> bool {
                                     .all(install_hooks::is_ai_memory_kiro_v3_hook_entry)
                         })
             }),
+        DeleteKind::McodePluginHooks => {
+            mcode_hooks_content_is_ours(&content)
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|root| root.join(".claude-plugin").join("plugin.json"))
+                    .is_some_and(|manifest| {
+                        std::fs::read_to_string(manifest)
+                            .ok()
+                            .is_some_and(|text| mcode_manifest_content_is_ours(&text))
+                    })
+        }
+        DeleteKind::McodePluginManifest => {
+            mcode_manifest_content_is_ours(&content)
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|root| root.join("hooks").join("hooks.json"))
+                    .is_some_and(|hooks| {
+                        !hooks.exists()
+                            || std::fs::read_to_string(hooks)
+                                .ok()
+                                .is_some_and(|text| mcode_hooks_content_is_ours(&text))
+                    })
+        }
         DeleteKind::ClineHook => {
             content.contains("Generated by ai-memory install-hooks --agent cline")
                 && content.contains("'ai-memory'")
@@ -1947,6 +2024,36 @@ fn generated_file_is_ours(path: &Path, kind: DeleteKind) -> bool {
         DeleteKind::ManagedSkill => content.contains(MANAGED_MARKER),
         DeleteKind::GrokHandoffRule => content.contains(GROK_HANDOFF_RULE_MARKER),
     }
+}
+
+fn mcode_hooks_content_is_ours(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    if root.len() != 1 {
+        return false;
+    }
+    let Some(events) = root.get("hooks").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    events.values().all(|value| {
+        value
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(install_hooks::is_ai_memory_hook_entry))
+    })
+}
+
+fn mcode_manifest_content_is_ours(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    root.get("name").and_then(serde_json::Value::as_str) == Some("ai-memory")
+        && root
+            .keys()
+            .all(|key| matches!(key.as_str(), "name" | "version" | "description"))
+        && root.values().all(serde_json::Value::is_string)
 }
 
 /// Where the servers object lives in each JSON client's config.
@@ -1960,6 +2067,8 @@ fn mcp_servers_path(client: McpClient) -> Option<&'static [&'static str]> {
         | McpClient::QwenCode
         | McpClient::Qoder
         | McpClient::WorkBuddy
+        | McpClient::Mcode
+        | McpClient::Junie
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::KimiCode
@@ -2259,6 +2368,29 @@ fn strip_mcp_toml(content: &str, name: Option<&str>, url: &str) -> Result<(Strin
         Ok(())
     })?;
     Ok((new_content, removed))
+}
+
+/// Pure transforms shared with the scoped disconnect, without global discovery.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn disconnect_profile_content(
+    path: &str,
+    content: &str,
+    mcp_url: &str,
+) -> Result<Option<String>> {
+    let (next, changed) = match path {
+        "settings.json" => super::disconnect_profile::strip_hooks(content)?,
+        ".claude.json" => {
+            let (next, hits) =
+                strip_mcp_json_client(content, McpClient::ClaudeCode, None, mcp_url)?;
+            (next, !hits.is_empty())
+        }
+        "CLAUDE.md" => {
+            super::disconnect_profile::validate_instruction_ownership(content)?;
+            strip_instructions_block(content)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(if changed { next } else { content.to_string() }))
 }
 
 #[cfg(test)]
@@ -2652,22 +2784,22 @@ mod tests {
         let home = Path::new("/home/alice");
         let appdata = Path::new("C:/Users/Alice/AppData/Roaming");
 
-        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None);
+        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None, None);
         assert!(
             roots.contains(&appdata.join("devin").join(SKILLS_DIR)),
             "{roots:?}"
         );
 
-        let without = skill_roots(cwd, Some(home), None, None, None, None, None);
+        let without = skill_roots(cwd, Some(home), None, None, None, None, None, None);
         assert!(
             without.contains(&home.join(".config").join("devin").join(SKILLS_DIR)),
             "{without:?}"
         );
         assert_eq!(
             without.len(),
-            17,
+            19,
             "no phantom root when APPDATA is unset \
-             (claude/agents/devin/grok/copilot/hermes/workbuddy × \
+             (claude/agents/devin/grok/copilot/hermes/workbuddy/junie × \
              project+global, legacy ~/.devin/skills, plus Antigravity's two global roots)"
         );
         assert!(
@@ -2693,6 +2825,7 @@ mod tests {
             None,
             Some(Path::new("/stores/claude")),
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/stores/claude/skills")),
@@ -2711,6 +2844,7 @@ mod tests {
             Some(Path::new("/home/alice")),
             None,
             Some(Path::new("/custom/grok")),
+            None,
             None,
             None,
             None,
@@ -2797,6 +2931,7 @@ mod tests {
             Some(Path::new("/custom/copilot")),
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.github/skills")),
@@ -2816,6 +2951,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             default_home.contains(&PathBuf::from("/home/alice/.copilot/skills")),
@@ -2828,6 +2964,7 @@ mod tests {
         let roots = skill_roots(
             Path::new("/repo"),
             Some(Path::new("/home/alice")),
+            None,
             None,
             None,
             None,
@@ -2855,6 +2992,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/custom/hermes")),
+            None,
         );
         for root in [
             "/repo/.hermes/skills",
@@ -2872,6 +3010,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/home/alice/.hermes")),
+            None,
         );
         let home_hermes_count = default_home
             .iter()
@@ -2892,6 +3031,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.workbuddy/skills")),
@@ -2900,6 +3040,44 @@ mod tests {
         assert!(
             roots.contains(&PathBuf::from("/home/alice/.workbuddy/skills")),
             "{roots:?}"
+        );
+    }
+
+    #[test]
+    fn skill_roots_sweep_junie_project_and_relocated_home() {
+        let roots = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Path::new("/custom/junie")),
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/repo/.junie/skills")),
+            "{roots:?}"
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/custom/junie/skills")),
+            "{roots:?}"
+        );
+        assert!(!roots.contains(&PathBuf::from("/home/alice/.junie/skills")));
+
+        let default_home = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            default_home.contains(&PathBuf::from("/home/alice/.junie/skills")),
+            "{default_home:?}"
         );
     }
 

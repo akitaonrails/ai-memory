@@ -932,6 +932,141 @@ fn codex_capture_off_does_not_capture_assistant_message() {
     assert!(body.contains("codex-off"), "session_id was dropped: {body}");
 }
 
+// Drive the generated OMP integration and the real native hook together.
+// Only metadata-only HTTP is intercepted; the native hook spools offline.
+#[test]
+fn omp_assistant_capture_only_spools_fresh_sanitized_replies() {
+    use crate::e2e_support::hermetic;
+
+    if !hermetic("node")
+        .args(["--experimental-strip-types", "--version"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("skipping: node lacks --experimental-strip-types");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let server = ai_memory_test_support::dead_http_endpoint();
+    let install = |file: &str, enabled: bool| {
+        let mut cmd = hermetic(bin());
+        cmd.current_dir(root)
+            .env("AI_MEMORY_HOME", root)
+            .env("AI_MEMORY_DATA_DIR", root)
+            .args([
+                "install-hooks",
+                "--agent",
+                "omp",
+                "--apply",
+                "--config-file",
+            ])
+            .arg(root.join(file))
+            .args(["--server-url", &server]);
+        if enabled {
+            cmd.args(["--capture-assistant", "--project-strategy", "repo-root"]);
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    install("off.ts", false);
+    install("on.ts", true);
+    install("on.ts", false); // A bare re-apply must retain the opt-in.
+    std::fs::write(
+        root.join("drive.ts"),
+        r#"import { readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+const direct: any[] = [];
+const posted: string[] = [];
+globalThis.fetch = async (url: any, init: any) => {
+  const params = new URL(url).searchParams;
+  // A later metadata flush can also drain the native spool. Keep the
+  // sanitized entry offline for the Rust assertions regardless of timing.
+  if (params.has("capture_assistant")) return new Response(null, {status: 503});
+  if (init?.body) posted.push(init.body);
+  if (params.get("event") === "stop") direct.push(JSON.parse(init.body));
+  return new Response(null, {status: 204});
+};
+const ctx = (id: string, kind = "main") => ({
+  sessionManager: {getSessionId: () => id}, cwd: process.cwd(), agent: {kind, id}
+});
+const reply = (text: string, stopReason = "stop") => ({
+  role: "assistant", stopReason, content: [
+    {type: "thinking", text: "PRIVATE", thinking: "PRIVATE"},
+    {type: "text", text},
+    {type: "toolCall", content: "PRIVATE"},
+  ]
+});
+async function load(path: string) {
+  const handlers: Record<string, any> = {};
+  (await import(path)).default({on: (name: string, fn: any) => {
+    const previous = handlers[name];
+    handlers[name] = (...args: any[]) => {
+      previous?.(...args);
+      return fn(...args);
+    };
+  }});
+  return handlers;
+}
+const on = await load("./on.ts");
+const main = ctx("main");
+const sub = ctx("child", "sub");
+on.session_start({}, main);
+on.session_start({}, sub);
+// A cancelled turn may never reach agent_end. A new turn cannot inherit it.
+on.message_end({message: reply("PRIVATE")}, main);
+await on.before_agent_start({prompt: "new turn"}, main);
+on.agent_end({}, main);
+for (const reason of ["aborted", "error", "length", "toolUse"]) {
+  on.message_end({message: reply("PRIVATE", reason)}, main);
+  on.agent_end({}, main);
+}
+on.message_end({message: reply("PRIVATE")}, main);
+on.agent_end({willContinue: true}, main);
+on.message_end({message: reply("VISIBLE " + "AKIA" + "A".repeat(16))}, main);
+on.message_end({message: reply("PRIVATE")}, sub);
+on.agent_end({}, sub);
+on.agent_end({}, main);
+on.agent_end({messages: [reply("PRIVATE")]}, main);
+const off = await load("./off.ts");
+off.message_end?.({message: reply("PRIVATE")}, ctx("off"));
+off.agent_end({}, ctx("off"));
+writeFileSync("missing.ts", readFileSync("on.ts", "utf8").replace(
+  /const NATIVE_HOOK: .*? = .*?;/, 'const NATIVE_HOOK = "./missing-executable";'
+));
+const missing = await load("./missing.ts");
+missing.message_end({message: reply("PRIVATE")}, ctx("missing"));
+missing.agent_end({}, ctx("missing"));
+process.once("beforeExit", () => {
+  assert.doesNotMatch(posted.join(""), /PRIVATE|VISIBLE|last_assistant_message/);
+  assert.equal(direct.filter(p => p.sessionID === "main").length, 7);
+  assert(direct.some(p => p.sessionID === "child" && p.agent_id === "child"));
+  assert(direct.some(p => p.sessionID === "missing"));
+  assert(direct.some(p => p.sessionID === "off"));
+});
+"#,
+    )
+    .unwrap();
+    let out = hermetic("node")
+        .current_dir(root)
+        .env("AI_MEMORY_HOME", root)
+        .env("AI_MEMORY_DATA_DIR", root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .args(["--experimental-strip-types", "--no-warnings", "drive.ts"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let entry = spooled_entry(root);
+    let url = entry["url"].as_str().unwrap();
+    assert!(url.contains("agent=omp") && url.contains("capture_assistant=1"));
+    assert!(url.contains("project_strategy=repo-root"), "{url}");
+    let body = entry["body"].as_str().unwrap();
+    assert!(body.contains("VISIBLE [REDACTED:aws_key]"), "{body}");
+    assert!(!body.contains("PRIVATE") && !body.contains("last_assistant_message"));
+    assert!(!body.contains("AKIA"));
+}
+
 // --- Pi assistant-capture runtime (#2240) ----------------------------------
 //
 // Pi is on the direct-HTTP capture path (no native binary in its own hook

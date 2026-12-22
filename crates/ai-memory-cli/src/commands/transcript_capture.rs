@@ -857,6 +857,79 @@ mod tests {
         }
     }
 
+    /// A Junie session exported from `events.jsonl` meets the checkout's
+    /// `ignore_paths` the way the live hook does: a viewed or shell-read file
+    /// under the ignored path is dropped, a public one is kept, and a tool
+    /// block whose input is prose keeps no output under the policy.
+    #[tokio::test]
+    async fn junie_exported_tool_calls_honor_capture_exclusions() {
+        let repo = checkout(Some("secret/**"));
+        let id = "session-261214-103654-1dby";
+        let sessions = tempfile::tempdir().unwrap();
+        let dir = sessions.path().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("summary.json"),
+            json!({"sessionId": id, "projectDir": repo.path()}).to_string(),
+        )
+        .unwrap();
+        let block = |kind: &str, fields: Value| {
+            let mut event = json!({"kind": kind, "status": "COMPLETED"});
+            for (key, value) in fields.as_object().unwrap() {
+                event[key] = value.clone();
+            }
+            json!({"kind": "SessionA2uxEvent", "event": {"agentEvent": event}}).to_string()
+        };
+        let lines = [
+            json!({"kind": "UserPromptEvent", "prompt": "look around"}).to_string(),
+            block(
+                "ViewFilesBlockUpdatedEvent",
+                json!({"stepId": "v1", "files": [
+                    repo.path().join("secret/token.env"),
+                    repo.path().join("src/lib.rs"),
+                ]}),
+            ),
+            block(
+                "TerminalBlockUpdatedEvent",
+                json!({"stepId": "t1", "command": "cat secret/token.env"}),
+            ),
+            block(
+                "TerminalBlockUpdatedEvent",
+                json!({"stepId": "t2", "command": "cargo test"}),
+            ),
+            block(
+                "ToolBlockUpdatedEvent",
+                json!({"stepId": "b1", "toolType": "Bash", "text": "printed the token",
+                       "details": "EXCLUDED_CONTENT_CANARY"}),
+            ),
+        ];
+        std::fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let exported = ai_memory_workstream::export_transcript(
+            ai_memory_workstream::ManagedHarness::Junie,
+            sessions.path(),
+            repo.path(),
+            Some(sessions.path()),
+            id,
+            None,
+        )
+        .await
+        .unwrap();
+        let contents: Vec<_> = exported.events.iter().map(|e| e.content.as_str()).collect();
+        let capture = TranscriptCapture::for_checkout(repo.path(), repo.path());
+        assert_eq!(
+            kinds(&capture.decide(&exported.events)),
+            ["keep", "drop", "keep", "drop", "keep", "drop", "drop"],
+            "{contents:#?}"
+        );
+        let kept = capture.filter_ledger_events(exported.events);
+        assert!(
+            kept.iter()
+                .all(|e| !e.content.contains("token") && !e.content.contains("CANARY")),
+            "{kept:#?}"
+        );
+    }
+
     /// Without ids, a result takes the strictest decision of its turn, so a
     /// reordered pair cannot leak; the next user turn starts clean.
     #[test]

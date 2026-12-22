@@ -147,6 +147,7 @@ async fn session(h: &Harness, owner: Option<&str>) -> SessionId {
             cwd: None,
             actor_user: owner.map(|name| format!("user:{name}")),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

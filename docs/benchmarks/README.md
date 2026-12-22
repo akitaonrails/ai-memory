@@ -158,7 +158,8 @@ release-candidate code, comparing the stream off and on with the same build
 0.662 → 0.951 (hit@1 0.511 → 0.857, hit@10 0.687 → 0.972; 139 questions
 gained, 3 lost) and local embeddings 0.800 → 0.945 (hit@1 0.543 → 0.766; 72
 gained, 4 lost). Context tokens for the top five hits rose 3.8% (FTS) and
-17.0% (local). Against the last published release numbers (2.4/2.6: 0.666 FTS,
+17.0% (local); these were prorated from the all-hits total, while reports from
+3.8 on measure the first five hits directly. Against the last published release numbers (2.4/2.6: 0.666 FTS,
 0.815 local), that is +0.285 and +0.130, and every slice improved. The
 stream-off local baseline (0.800 against 0.815) is tracked in
 [#1263](https://github.com/akitaonrails/ai-memory/issues/1263). These numbers come from

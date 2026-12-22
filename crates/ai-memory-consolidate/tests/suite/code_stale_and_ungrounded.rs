@@ -4,7 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use ai_memory_consolidate::{
-    CodeStaleDrift, CodeStaleStatus, LintOptions, inspect_source_files_in_repo, run_lint,
+    CodeStaleDrift, CodeStaleStatus, LintOptions, changed_files_in_repo,
+    inspect_source_files_in_repo, run_lint,
 };
 use ai_memory_core::{
     ActorContext, AgentKind, NewObservation, NewSession, ObservationKind, PageEvidence,
@@ -72,6 +73,40 @@ fn commit_files(repo: &git2::Repository, files: &[(&str, &str)], message: &str) 
     repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
         .unwrap()
         .to_string()
+}
+
+#[test]
+fn source_inspection_never_rewrites_the_checkout_index() {
+    let dir = TempDir::new().unwrap();
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let commit = commit_files(&repo, &[("src/lib.rs", "pub fn a() {}\n")], "Add lib");
+    commit_files(&repo, &[("src/other.rs", "pub fn b() {}\n")], "Add other");
+    // Same bytes, newer mtime: a stat-dirty entry libgit2 2.0 would refresh.
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.path().join("src/lib.rs"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(120))
+        .unwrap();
+    drop(file);
+    let index_path = dir.path().join(".git/index");
+    let before = fs::read(&index_path).unwrap();
+    let pages = [PageWithSourceFiles {
+        path: "decisions/lib.md".into(),
+        title: "Lib".into(),
+        tier: Tier::Semantic,
+        kind: None,
+        source_files: vec![PageSource {
+            path: "src/lib.rs".into(),
+            commit,
+        }],
+    }];
+
+    assert!(inspect_source_files_in_repo(dir.path(), &pages).is_empty());
+    assert!(changed_files_in_repo(dir.path(), None).unwrap().len() <= 1);
+    assert!(changed_files_in_repo(dir.path(), Some("HEAD~1")).is_ok());
+
+    assert_eq!(fs::read(&index_path).unwrap(), before);
 }
 
 #[test]
@@ -154,6 +189,7 @@ async fn ungrounded_lint_flags_pruned_compiled_page_and_skips_manual_and_session
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

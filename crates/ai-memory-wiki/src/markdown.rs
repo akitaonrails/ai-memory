@@ -1976,6 +1976,43 @@ mod tests {
         }
     }
 
+    /// Quoted scalars whose continuation lines sit at or left of the key's
+    /// indentation, or behind a tab. libyaml (serde_yaml 0.9) read them as
+    /// below; serde-saphyr 1.x refused the page, 3.x reads them again.
+    #[test]
+    fn under_indented_quoted_continuations_read_as_serde_yaml_did() {
+        use serde_json::json;
+        let cases = [
+            ("k: \"under\nindent\"", json!({ "k": "under indent" })),
+            ("k: 'a\n b'", json!({ "k": "a b" })),
+            ("k: \"a\n\tb\"", json!({ "k": "a b" })),
+            ("a:\n  b: \"x\n   y\"", json!({ "a": { "b": "x y" } })),
+            ("l:\n- 'a\nb'", json!({ "l": ["a b"] })),
+        ];
+        for (yaml, expected) in cases {
+            assert_eq!(frontmatter_of(yaml), expected, "{yaml:?}");
+        }
+    }
+
+    /// serde-saphyr 3 writes the blank lines of a block scalar without
+    /// indentation, and gives a block whose first line starts with a tab an
+    /// explicit indentation indicator. Both read back to the same value.
+    #[test]
+    fn emitted_block_scalars_round_trip() {
+        for text in ["multi\n\nblank", "multi\n\n\nblanks", "\ttab first\nx"] {
+            let md = Markdown {
+                frontmatter: serde_json::json!({ "k": text }),
+                body: "body\n".into(),
+            };
+            let emitted = emit(&md).unwrap();
+            assert!(
+                !emitted.lines().any(|line| line.ends_with(' ')),
+                "{emitted:?}"
+            );
+            assert_eq!(parse(&emitted).unwrap(), md, "{emitted:?}");
+        }
+    }
+
     #[test]
     fn last_block_scalar_drops_its_final_newline_as_serde_yaml_did() {
         // The fence drops the newline before `---`, so the YAML ends without

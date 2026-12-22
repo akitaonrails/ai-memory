@@ -49,7 +49,8 @@ workspace-only markers resolve the canonical repository-path project, with
 A marker whose only content is a `[capture]` section (see
 [Capture exclusions](#capture-exclusions) below) is **transparent** to this
 walk: `workspace`, `project`, `project_strategy`, and the other forwarded
-settings (`drop_subagent_captures`, `[recall] default_global`, `[briefing]`,
+settings (`drop_subagent_captures`, `[recall] default_global` and
+`extra_scopes`, `[briefing]`,
 `[profile]`, `[retrieval] default_result_limit`, `[retrieval] min_relevance`,
 `[handoff]`, `[recovery]`, `[messaging]`, and `[workstream]`
 keys) are resolved from the nearest
@@ -65,8 +66,8 @@ generated OpenCode / OMP / Pi / OpenClaw TypeScript integrations. In all cases,
 hook capture and handoff lookup send the same `cwd`, `workspace`, `project`,
 `project_strategy`, `drop_subagent`, `default_global`, `briefing`,
 `briefing_budget`, `profile_contribute`, `profile_consume`,
-`default_result_limit`, `min_relevance`, `handoff`,
-`recovery`, `ws_attach`, `ws_select`, and `ws_idle` query params to the server as applicable;
+`default_result_limit`, `min_relevance`, `extra_scopes`,
+`briefing_extra_scopes`, `handoff`, `recovery`, `ws_attach`, `ws_select`, and `ws_idle` query params to the server as applicable;
 handoff lookup also sends `cwd` when no marker exists so the default
 `project = basename(cwd)` route works consistently. Every client also sends
 `identity` / `identity_src` when the checkout has a repository identity (see
@@ -166,6 +167,24 @@ drop_subagent_captures = "true"
 [recall]
 default_global = "true"
 
+# Optional. Shared projects this repository also reads, as one quoted,
+# comma-separated "workspace/project" string (the marker parsers are
+# line-based, so a TOML array or a multi-line value is not read). A
+# single-project `memory_query` from this tree, whether the project is left
+# implicit or named with `workspace`+`project`, also searches every listed
+# project the CALLER may read, through the same ranking as the project's own
+# pages; those hits are marked `scope: "extra"` with their `workspace` and
+# `project`. A name that does not exist, or that the caller has no Read grant
+# on, is skipped without an error and without saying which, so a stale list
+# never breaks a query. Explicit `scopes`, `global=true` and `as_of` ignore
+# the list. At most 25 entries; a malformed entry is dropped (the server logs
+# how many) and the rest are kept. Forwarded by every hook client at session
+# start and recorded on the project only when the session's caller has Write
+# access to it; removing the key clears the list. Use it for an organization's
+# shared context project instead of `default_global`, which searches every
+# project with keyword ranking only.
+extra_scopes = "default/org-context, default/org-deploy"
+
 # Optional. Inject a compiled project brief at session start (and after a
 # context clear — Claude Code re-fires SessionStart on /clear): the
 # session-start handoff fetch also returns this project's pinned /
@@ -208,6 +227,16 @@ max_chars = 4000
 # route answers 404 and the subagent starts without a brief. Off by default:
 # every subagent pays for the brief in tokens, so opt in per repo.
 inject_on_subagent_start = "true"
+
+# Optional. Add the pinned and `_rules/` pages of the `[recall] extra_scopes`
+# projects the session's caller may read to the brief, under one "shared
+# projects" section with its own untrusted-content fence. The section gets at
+# most a quarter of `max_chars`, and only what it uses comes out of this
+# project's share; pages that do not fit are counted. A quarter of the
+# smallest budget cannot hold the fenced section, so raise `max_chars` (3000
+# or more) when you turn this on. Slots and recent pages of the shared
+# projects are never included. Off by default.
+include_extra_scopes = "true"
 
 # Optional. Override this project's handoff delivery at session start. Only an
 # explicit false / "no" / "off" / "0" turns it off; `true` turns it back on even
@@ -1392,8 +1421,11 @@ only the structured `workdir` field counts. This changes raw observation
 attribution only; the session row and its compiled session page remain in the
 project where the session began.
 
-Before that lookup, a Hermes event takes `TERMINAL_CWD` (the session's
-`terminal.cwd`) in place of the process directory. A multiplexing Hermes
+Before that lookup, a Hermes gateway event takes the directory Hermes recorded
+for its session, when there is one
+(see [install.md](install.md#hermes-gateway-sessions)). Any other Hermes event
+takes `TERMINAL_CWD` (the session's `terminal.cwd`) in place of the process
+directory. A multiplexing Hermes
 gateway exports only its default profile's `terminal.cwd`, so a gateway event
 of a named profile routes instead by a marker in that profile's own Hermes
 home, `<Hermes home>/profiles/<name>/.ai-memory.toml` (under the gateway's
@@ -1468,6 +1500,11 @@ Both entry points, as of v1.20:
   `write-page`, `lint`, `check-diff`, `curator`, `embed`, `pending-writes`,
   `forget-sweep`, `auto-improve`, `purge-project`, `rename-project`,
   `move-project`, `merge-project` and `move-session --from-project` (source side), and friends.
+
+The [Hermes memory-provider plugin](companion-crates.md#ai-memory-hermes-hermes-memory-provider-plugin)
+reads the marker's routing fields as the hooks do, plus home routes. It ignores
+the `[capture]` section, because it sends prompts and session events but no tool
+events, and it stores nothing for a repository whose marker sets `server`.
 
 Before v1.20 only the hooks read it. A checkout declaring
 `workspace = "acme"` therefore had its captures land in `acme` while every

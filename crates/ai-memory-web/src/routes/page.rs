@@ -31,10 +31,12 @@ pub(crate) struct NamespaceQuery {
     page: Option<String>,
 }
 
+type PageState = (Arc<WebState>, Arc<tokio::sync::Semaphore>);
+
 /// Handler for `GET /w/:workspace/:project/p/*path`.
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
-    State(state): State<Arc<WebState>>,
+    State((state, diagram_slots)): State<PageState>,
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
@@ -73,23 +75,30 @@ pub(crate) async fn handler(
         let wiki = state.wiki.clone();
         let (ws, proj) = (meta.workspace_id, meta.project_id);
         let title = meta.title.clone();
+        let locale = i18n.clone();
         let (workspace, project) = (workspace.clone(), project.clone());
         move || {
             let doc = wiki.read_page(ws, proj, &page_path).ok()?;
-            // Drop a leading H1 that repeats the title — the template already
-            // renders the title in its header, so leaving it in the body
-            // duplicates it.
-            Some(markdown::render_document(
-                markdown::strip_leading_h1(&doc.body, &title),
+            // Hold the permit on the worker, even if the request is cancelled.
+            let diagram_permit = doc
+                .body
+                .contains("mermaid")
+                .then(|| diagram_slots.try_acquire_owned().ok())
+                .flatten();
+            let rendered = markdown::render_document(
+                &doc.body,
+                Some(&title),
                 &workspace,
                 &project,
                 &page_path,
                 &|link| wiki.page_file_exists(ws, proj, link),
-            ))
+                diagram_permit.is_some().then_some(&locale),
+            );
+            Some((doc.body, rendered))
         }
     };
-    let rendered = match tokio::task::spawn_blocking(render).await {
-        Ok(Some(rendered)) => rendered,
+    let (source, rendered) = match tokio::task::spawn_blocking(render).await {
+        Ok(Some(page)) => page,
         Ok(None) => return not_found_response(&i18n),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -174,6 +183,7 @@ pub(crate) async fn handler(
         project_href,
         path: meta.path,
         title: meta.title,
+        title_id: rendered.title_id,
         kind: meta.kind,
         tier: meta.tier,
         pinned: meta.pinned,
@@ -185,6 +195,7 @@ pub(crate) async fn handler(
         supersedes_path,
         supersedes_href,
         body_html: rendered.html,
+        markdown: source,
         history_href,
         outline,
         cited_by,

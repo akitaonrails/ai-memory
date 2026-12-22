@@ -6,6 +6,7 @@ import {
   ArgumentError,
   NotFoundError,
   ProtocolError,
+  ScopeError,
   UnsupportedServerError,
 } from "../../src/errors.js";
 import { FakeServer, json, text } from "../support/fake.js";
@@ -214,6 +215,145 @@ describe("api listings and search", () => {
     const { server, memory } = setup();
     server.routes.set("GET /api/v1/workspaces", () => text("<html>"));
     await assert.rejects(memory.api.workspaces(), ProtocolError);
+  });
+});
+
+describe("dashboard data", () => {
+  const SESSION = "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b";
+  const report = {
+    workspace: "demo",
+    project: "app",
+    call_count: 2,
+    matching_calls: 1,
+    matching_tokens: 120,
+    input: 100,
+    output: 20,
+    cache_read: 0,
+    cache_write: 0,
+    offset: 0,
+    page_size: 50,
+    calls: [
+      {
+        call_id: "r1",
+        session_id: SESSION,
+        agent: "codex",
+        model: "gpt",
+        total: 120,
+        signal: null,
+        observed_at: "2026-12-18T10:00:00Z",
+        tools: [],
+      },
+    ],
+  };
+
+  it("usage and sessionUsage send the dashboard's calls_* filters", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/usage`, () => json(report));
+    server.routes.set(`GET ${BASE}/sessions/${SESSION}/usage`, () => json(report));
+    const usage = await memory.api.usage({
+      search: "gpt",
+      sort: "recent",
+      signalsOnly: true,
+      offset: 50,
+      agent: "codex",
+      from: "2026-12-01T00:00:00Z",
+    });
+    const last = server.requests.at(-1);
+    assert.equal(last?.query.get("calls_q"), "gpt");
+    assert.equal(last?.query.get("calls_sort"), "recent");
+    assert.equal(last?.query.get("calls_signal"), "signals");
+    assert.equal(last?.query.get("calls_offset"), "50");
+    assert.equal(last?.query.get("calls_agent"), "codex");
+    assert.equal(last?.query.get("calls_from"), "2026-12-01T00:00:00Z");
+    assert.equal(last?.query.get("calls_model"), null);
+    assert.equal(usage.callCount, 2);
+    assert.equal(usage.calls[0]?.signal, null);
+    const own = await memory.api.sessionUsage(SESSION);
+    assert.equal(own.calls[0]?.sessionId, SESSION);
+    await assert.rejects(memory.api.sessionUsage(".."), ArgumentError);
+  });
+
+  it("usage refuses a report without its calls list", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/usage`, () => json({ ...report, calls: undefined }));
+    await assert.rejects(memory.api.usage(), ProtocolError);
+  });
+
+  it("retrievals, workstreams and pendingCounts decode their pages", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/sessions/${SESSION}/retrievals`, () =>
+      json({
+        session_id: SESSION,
+        total: 1,
+        offset: 0,
+        limit: 5,
+        records: [
+          { id: "x", created_at: "2026-12-18T10:00:00Z", query: "q", result_count: 0, hits: [] },
+        ],
+      }),
+    );
+    server.routes.set("GET /api/v1/workstreams", () =>
+      json({
+        page: 2,
+        has_next: false,
+        workstreams: [
+          { workstream_id: "w", workspace: "demo", project: "app", name: "n", status: "active" },
+        ],
+      }),
+    );
+    server.routes.set("GET /api/v1/inbox/pending-counts", () =>
+      json({
+        pending: 3,
+        project_count: 1,
+        projects: [{ workspace: "demo", project: "app", pending: 3 }],
+      }),
+    );
+    const history = await memory.api.retrievals(SESSION, { limit: 5 });
+    assert.equal(server.requests.at(-1)?.query.get("limit"), "5");
+    assert.equal(history.records[0]?.query, "q");
+    const overview = await memory.api.workstreams({ page: 2 });
+    assert.equal(server.requests.at(-1)?.query.get("page"), "2");
+    assert.equal(overview.workstreams[0]?.status, "active");
+    const counts = await memory.api.pendingCounts();
+    assert.equal(counts.projects[0]?.pending, 3);
+  });
+
+  it("searchExplain shares search's request forms and decodes the envelope", async () => {
+    const { server, memory } = setup();
+    const envelope = {
+      hits: [
+        {
+          workspace: "demo",
+          project: "app",
+          path: "a.md",
+          title: "A",
+          kind: "note",
+          snippet: "s",
+          rank: -1,
+          explain: { fts_rank: 1 },
+        },
+      ],
+      streams_active: ["fts", "entity"],
+      timings: { fts_ms: 0.5 },
+    };
+    server.routes.set("GET /api/v1/search/explain", () => json(envelope));
+    server.routes.set("POST /api/v1/search/explain", () => json(envelope));
+    const trace = await memory.api.searchExplain({ query: "retry" });
+    let last = server.requests.at(-1);
+    assert.equal(last?.query.get("workspace"), "demo");
+    assert.deepEqual(trace.streamsActive, ["fts", "entity"]);
+    assert.deepEqual(trace.hits[0]?.raw["explain"], { fts_rank: 1 });
+    assert.deepEqual(trace.timings, { fts_ms: 0.5 });
+    const scopes = [{ workspace: "demo", project: "app" }];
+    await memory.api.searchExplain({ query: "retry", scopes });
+    last = server.requests.at(-1);
+    assert.equal(last?.method, "POST");
+    await assert.rejects(
+      memory.api.searchExplain({ query: "retry", global: true, scope: scopes[0] } as never),
+      ScopeError,
+    );
+    server.routes.set("GET /api/v1/search/explain", () => json([]));
+    await assert.rejects(memory.api.searchExplain({ query: "retry" }), ProtocolError);
   });
 });
 

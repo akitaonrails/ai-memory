@@ -567,6 +567,10 @@ ai-memory run --yolo claude
   de propósito: elas colidiriam com as flags do próprio harness (o Claude
   Code possui `--worktree`). As montagens de credenciais exigem o ai-jail 2.5.0; opções
   que o ai-jail instalado não possuir são ocultadas, e indicar uma constitui erro.
+  `--jail=protect-git-metadata` (ai-jail 3.8.0) impede o agente de gravar em
+  `.git/hooks`, `.git/config` e `.gitmodules`, sem tirar a capacidade de commitar.
+  Ela só liga: `no-protect-git-metadata` é recusado, então o ai-memory nunca
+  desliga uma proteção que sua própria configuração do ai-jail ativa.
 - **Conectando de volta ao ai-memory.** O processo isolado recebe automaticamente
   a URL resolvida do servidor e o caminho base da URL, incluindo um servidor remoto do
   `config.toml`. Um token root lido do `config.toml` ou de
@@ -701,7 +705,9 @@ com três consequências em um servidor solo:
   `AI_MEMORY_RUN_AUTOWIRE=false`, então não reescreve arquivos de configuração
   do host montados via `--agent-state`, e o auto-wire preserva entradas
   `mcp-bridge` existentes em vez de rebaixá-las para HTTP estático com token
-  inline. Configure cada harness uma vez fora da `--jail` (ou com
+  inline. Quando uma ponte mantida aponta para outro servidor que não o
+  `server_url` configurado, a inicialização mostra a URL e o arquivo a editar.
+  Configure cada harness uma vez fora da `--jail` (ou com
   `ai-memory install-mcp --client <harness> --apply`) para que sessões sem
   jail usem `bearer_token_file` e sessões na jail usem `AI_MEMORY_AUTH_TOKEN`.
 

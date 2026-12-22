@@ -17,7 +17,7 @@ const ID: &str = "11111111-2222-4333-8444-555555555555";
 #[test]
 fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
     let temp = tempfile::tempdir().unwrap();
-    for language in ["en", "pt-BR"] {
+    for language in ["en", "pt-BR", "es-AR"] {
         let installer = || {
             let mut command = super::e2e_support::hermetic(BIN);
             command
@@ -884,6 +884,30 @@ async fn read_only_reports_accept_a_closed_stdout(
     })
     .await;
     let output = run_with_closed_stdout(&fixture.url, args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn check_diff_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
+    let repo = tempfile::tempdir().unwrap();
+    git2::Repository::init(repo.path()).unwrap();
+    let fixture = Fixture::json("/api/v1/source-files", json!([])).await;
+    let mut args = vec![
+        "check-diff",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--workspace",
+        "ws",
+        "--project",
+        "proj",
+    ];
+    args.extend_from_slice(output_flags);
+
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
 }

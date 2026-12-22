@@ -661,7 +661,7 @@ mod slow {
     async fn native_upgrade_replaces_binary_and_sibling_hooks_from_fixture() {
         let asset = host_asset_name().to_string();
         let archive = Arc::new(build_release_archive());
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let checksum_body = format!("{hash}  {asset}\n");
         let fixture = ReleaseFixture {
             asset: asset.clone(),
@@ -736,7 +736,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -858,7 +858,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -1022,7 +1022,7 @@ mod slow {
         fn write_old_owned(home: &Path, agent: &str) {
             let path = generated_path(home, agent);
             fs::create_dir_all(path.parent().expect("generated parent")).expect("mkdir generated");
-            let assistant = if agent == "opencode2" {
+            let assistant = if matches!(agent, "opencode2" | "omp") {
                 "const CAPTURE_ASSISTANT = true;\n"
             } else {
                 ""
@@ -1085,7 +1085,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -1131,9 +1131,10 @@ mod slow {
                 "{agent} lost capture mode"
             );
         }
-        let opencode2 =
-            fs::read_to_string(generated_path(home.path(), "opencode2")).expect("read OpenCode 2");
-        assert!(opencode2.contains("const CAPTURE_ASSISTANT = true;"));
+        for agent in ["opencode2", "omp"] {
+            let content = fs::read_to_string(generated_path(home.path(), agent)).unwrap();
+            assert!(content.contains("const CAPTURE_ASSISTANT = true;"));
+        }
         assert_eq!(
             fs::read_to_string(generated_path(home.path(), "opencode"))
                 .expect("read unowned plugin"),

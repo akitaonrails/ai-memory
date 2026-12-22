@@ -1,5 +1,5 @@
-//! `ai-memory message` — send, list, pop, and cancel cross-project agent
-//! messages.
+//! `ai-memory message` — send, list, pop, cancel, and purge cross-project
+//! agent messages.
 //!
 //! A message is a directed, claim-once note from one project (the sender
 //! coordinate) to another (the recipient coordinate): an agent in project A
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{
     MessageArgs, MessageCancelArgs, MessageCommand, MessageListArgs, MessagePopArgs,
-    MessageSendArgs,
+    MessagePurgeArgs, MessageSendArgs,
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, is_missing_route, post_json};
@@ -41,17 +41,35 @@ struct AgentMessage {
     nature: ai_memory_core::MessageNature,
     #[serde(default)]
     evidence: Option<String>,
+    /// Sender-declared intent (#2986); `None` when the sender did not say or
+    /// the server predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intent: Option<ai_memory_core::MessageIntent>,
     state: String,
     created_at: String,
     #[serde(default)]
     claimed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_by_caller: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ListMessagesResponse {
     messages: Vec<AgentMessage>,
+    /// Echoed by a server that applied `claimable_only` (#2856). An older
+    /// server ignores the parameter and returns the whole inbox.
+    #[serde(default)]
+    claimable_only: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -64,6 +82,21 @@ struct PopMessageResponse {
 #[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    /// Echoed by a server that addressed the message to one session (#2745).
+    /// An older server ignores the field and queues mail any session can pop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
+    /// Echoed by a server that queued broadcast mail (#2855). An older
+    /// server ignores the field and queues claim-once mail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
+    /// Echoed by a server that addressed the message to an environment
+    /// (#3008). An older server ignores the field and queues mail any
+    /// environment can pop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_environment: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -83,6 +116,7 @@ pub async fn run(config: &Config, args: MessageArgs) -> Result<()> {
         MessageCommand::List(args) => list(config, args).await,
         MessageCommand::Pop(args) => pop(config, args).await,
         MessageCommand::Cancel(args) => cancel(config, args).await,
+        MessageCommand::Purge(args) => purge(config, args).await,
     }
 }
 
@@ -97,6 +131,16 @@ struct SendRequest<'a> {
     nature: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_session: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_environment: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
     body: &'a str,
 }
 
@@ -106,6 +150,21 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     super::refuse_empty_explicit(args.from_project.as_deref(), "--from-project")?;
     super::refuse_empty_explicit(Some(args.to_workspace.as_str()), "--to-workspace")?;
     super::refuse_empty_explicit(Some(args.to_project.as_str()), "--to-project")?;
+    super::refuse_empty_explicit(args.to_session.as_deref(), "--to-session")?;
+    super::refuse_empty_explicit(args.expires_at.as_deref(), "--expires-at")?;
+    let to_environment = args
+        .to_environment
+        .as_deref()
+        .map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(anyhow::Error::msg))
+        .transpose()?;
+    // An older server ignores expires_at entirely, even for a past date.
+    let requested_expiry = args
+        .expires_at
+        .as_deref()
+        .map(|raw| ai_memory_core::parse_message_expires_at(raw, jiff::Timestamp::now()))
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("{}", i18n.text("cli-message-invalid-expiry")))?
+        .flatten();
 
     let (from_workspace, from_project) = super::resolve_scope(
         config,
@@ -143,10 +202,79 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             subject: args.subject.as_deref(),
             nature: &args.nature,
             evidence: args.evidence.as_deref(),
+            intent: args.intent.as_deref(),
+            to_session: args.to_session.as_deref(),
+            to_environment: to_environment
+                .as_ref()
+                .map(ai_memory_core::EnvironmentLabel::as_str),
+            expires_at: args.expires_at.as_deref(),
+            broadcast: args.broadcast,
             body: &body,
         },
     )
     .await?;
+    // The server echoes the id it resolved, so resolve the flag the same way.
+    let to_session = args
+        .to_session
+        .as_deref()
+        .map(|raw| ai_memory_core::SessionId::from_native(raw.trim()).to_string());
+    if to_session.is_some() && resp.to_session != to_session {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-address-session",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
+    if let Some(label) = to_environment.as_ref()
+        && resp.to_environment.as_deref() != Some(label.as_str())
+    {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-route-environment",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
+    if args.broadcast && !resp.broadcast {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-broadcast",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
+
+    if let Some(expected) = requested_expiry
+        && resp
+            .expires_at
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            != Some(expected)
+    {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-unconfirmed-expiry",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -205,17 +333,40 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
     let mailbox = if args.outbox { "outbox" } else { "inbox" };
+    super::refuse_empty_explicit(args.agent.as_deref(), "--agent")?;
+    super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
+    let environment = if args.claimable_only {
+        declared_environment(config, args.environment.as_deref())?
+    } else {
+        None
+    };
 
-    let response: ListMessagesResponse = get_message_list(
-        &endpoint,
-        &[
-            ("workspace", workspace.as_str()),
-            ("project", project.as_str()),
-            ("box", mailbox),
-            ("limit", &args.limit.to_string()),
-        ],
-    )
-    .await?;
+    let limit = args.limit.to_string();
+    let mut query = vec![
+        ("workspace", workspace.as_str()),
+        ("project", project.as_str()),
+        ("box", mailbox),
+        ("limit", limit.as_str()),
+    ];
+    if args.claimable_only {
+        query.push(("claimable_only", "true"));
+        if let Some(agent) = args.agent.as_deref() {
+            query.push(("agent", agent));
+        }
+        if let Some(session) = args.session.as_deref() {
+            query.push(("session_id", session));
+        }
+        if let Some(environment) = environment.as_ref() {
+            query.push(("environment", environment.as_str()));
+        }
+    }
+    let response: ListMessagesResponse = get_message_list(&endpoint, &query).await?;
+    if args.claimable_only && !response.claimable_only {
+        anyhow::bail!(
+            "{}",
+            i18n.text("cli-message-server-does-not-filter-claimable-mail")
+        );
+    }
 
     if args.json {
         outln!("{}", serde_json::to_string_pretty(&response.messages)?)?;
@@ -277,11 +428,19 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                 format!("{workspace}/{project}"),
             )
         };
-        outln!(
-            "  {}  [{nature}] {subject}",
-            i18n.age(age_secs),
-            nature = m.nature.as_str(),
-        )?;
+        match m.intent {
+            Some(intent) => outln!(
+                "  {}  [{nature}, {intent}] {subject}",
+                i18n.age(age_secs),
+                nature = m.nature.as_str(),
+                intent = intent.as_str(),
+            )?,
+            None => outln!(
+                "  {}  [{nature}] {subject}",
+                i18n.age(age_secs),
+                nature = m.nature.as_str(),
+            )?,
+        }
         outln!(
             "{}",
             i18n.format(
@@ -290,6 +449,44 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
             )
         )?;
         outln!("    {from} -> {to}")?;
+        if let Some(session) = m.to_session.as_deref() {
+            outln!(
+                "{}",
+                i18n.format(
+                    "cli-message-for-session",
+                    &[("value0", super::show::terminal_text(session).to_string())]
+                )
+            )?;
+        }
+        if let Some(environment) = m.to_environment.as_deref() {
+            outln!(
+                "{}",
+                i18n.format(
+                    "cli-message-for-environment",
+                    &[(
+                        "value0",
+                        super::show::terminal_text(environment).to_string()
+                    )]
+                )
+            )?;
+        }
+        if let Some(expires_at) = m.expires_at.as_deref() {
+            outln!(
+                "{}",
+                i18n.format(
+                    "cli-message-expires-at",
+                    &[("value0", super::show::terminal_text(expires_at).to_string())]
+                )
+            )?;
+        }
+        if m.broadcast {
+            let key = if m.claimed_by_caller == Some(true) {
+                "cli-message-broadcast-claimed"
+            } else {
+                "cli-message-broadcast"
+            };
+            outln!("{}", i18n.format(key, &[]))?;
+        }
     }
     Ok(())
 }
@@ -299,6 +496,8 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
     super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     super::refuse_empty_explicit(args.id.as_deref(), "--id")?;
+    super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
+    let environment = declared_environment(config, args.environment.as_deref())?;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
@@ -311,6 +510,10 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
             workspace: &workspace,
             project: &project,
             message_id: args.id.as_deref(),
+            session_id: args.session.as_deref(),
+            environment: environment
+                .as_ref()
+                .map(ai_memory_core::EnvironmentLabel::as_str),
         },
     )
     .await?;
@@ -348,6 +551,19 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
         )
     );
     Ok(())
+}
+
+/// The environment label a `list --claimable-only` or `pop` declares (#3008):
+/// `--environment` when given, else this machine's `[messaging] environment`.
+/// The label is routing inside an inbox the operator may already pop.
+fn declared_environment(
+    config: &Config,
+    flag: Option<&str>,
+) -> Result<Option<ai_memory_core::EnvironmentLabel>> {
+    super::refuse_empty_explicit(flag, "--environment")?;
+    flag.or(config.messaging.environment.as_deref())
+        .map(|raw| ai_memory_core::EnvironmentLabel::parse(raw).map_err(anyhow::Error::msg))
+        .transpose()
 }
 
 const BODY_FENCE_OPEN: &str = "---- body (untrusted cross-project input) ----";
@@ -437,6 +653,16 @@ fn render_popped(
             &[("value0", message.nature.as_str().to_string())]
         )
     );
+    if let Some(intent) = message.intent {
+        let _ = writeln!(
+            out,
+            "{}",
+            i18n.format(
+                "cli-message-intent",
+                &[("value0", intent.as_str().to_string())]
+            )
+        );
+    }
     let _ = writeln!(
         out,
         "{}",
@@ -483,6 +709,10 @@ struct PopRequest<'a> {
     project: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment: Option<&'a str>,
 }
 
 async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
@@ -540,6 +770,118 @@ struct CancelRequest<'a> {
     message_id: Option<&'a str>,
 }
 
+#[derive(Debug, Serialize)]
+struct PurgeRequest<'a> {
+    older_than_days: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
+    confirm: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PurgedProject {
+    workspace: String,
+    project: String,
+    removed: u64,
+    remaining: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PurgeMessagesResponse {
+    dry_run: bool,
+    removed: u64,
+    #[serde(default)]
+    projects: Vec<PurgedProject>,
+}
+
+/// `message purge`: delete claimed and cancelled messages older than
+/// `--older-than-days` (#2694). Without `--confirm` the server only reports
+/// what would go. The route is root-only, like the other purges.
+async fn purge(config: &Config, args: MessagePurgeArgs) -> Result<()> {
+    let i18n = &config.i18n;
+    super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
+    super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
+    let resp: PurgeMessagesResponse = post_json(
+        &endpoint,
+        "/admin/messages/purge",
+        &PurgeRequest {
+            older_than_days: args.older_than_days,
+            workspace: args.workspace.as_deref(),
+            project: args.project.as_deref(),
+            confirm: args.confirm,
+        },
+    )
+    .await?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    print!("{}", render_purge(i18n, args.older_than_days, &resp));
+    Ok(())
+}
+
+fn render_purge(
+    i18n: &ai_memory_core::i18n::Localizer,
+    older_than_days: u32,
+    resp: &PurgeMessagesResponse,
+) -> String {
+    if resp.removed == 0 {
+        let mut out = i18n.message(
+            "cli-message-purge-none",
+            &[("value0", older_than_days.into())],
+        );
+        out.push('\n');
+        return out;
+    }
+    let key = if resp.dry_run {
+        "cli-message-purge-would-remove"
+    } else {
+        "cli-message-purge-removed"
+    };
+    let mut out = i18n.message(
+        key,
+        &[
+            ("value0", resp.removed.into()),
+            ("value1", older_than_days.into()),
+        ],
+    );
+    out.push('\n');
+    for project in &resp.projects {
+        out.push_str(&i18n.message(
+            "cli-message-purge-project",
+            &[
+                (
+                    "value0",
+                    super::show::terminal_text(&project.workspace).into(),
+                ),
+                (
+                    "value1",
+                    super::show::terminal_text(&project.project).into(),
+                ),
+                ("value2", project.removed.into()),
+                ("value3", project.remaining.into()),
+            ],
+        ));
+        if project.remaining == 0 {
+            out.push_str(&i18n.text("cli-message-purge-last-message"));
+        }
+        out.push('\n');
+    }
+    if resp.projects.iter().any(|project| project.remaining == 0) {
+        out.push_str(&i18n.text("cli-message-purge-last-message-note"));
+        out.push('\n');
+    }
+    if resp.dry_run && resp.removed > 0 {
+        out.push_str(&i18n.text("cli-message-purge-confirm-hint"));
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +894,129 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         ServerEndpoint::from_pair(Some(url), None)
+    }
+
+    fn purge_response(dry_run: bool) -> PurgeMessagesResponse {
+        PurgeMessagesResponse {
+            dry_run,
+            removed: 3,
+            projects: vec![
+                PurgedProject {
+                    workspace: "team".into(),
+                    project: "receiver".into(),
+                    removed: 2,
+                    remaining: 0,
+                },
+                PurgedProject {
+                    workspace: "team".into(),
+                    project: "sender".into(),
+                    removed: 3,
+                    remaining: 4,
+                },
+            ],
+        }
+    }
+
+    /// A preview says nothing was deleted, how to delete, and which projects
+    /// the purge would leave without mail (#2694).
+    #[test]
+    fn purge_preview_names_the_projects_left_without_mail() {
+        let i18n = ai_memory_core::i18n::Localizer::new(ai_memory_core::i18n::Language::English);
+        let out = render_purge(&i18n, 30, &purge_response(true));
+        let plain = out.replace(['\u{2068}', '\u{2069}'], "");
+        assert!(
+            plain.contains("Would remove 3 finished messages"),
+            "{plain}"
+        );
+        assert!(plain.contains("at least 30 days ago (dry run)"), "{plain}");
+        assert!(
+            plain.contains("team/receiver: 2 removed, 0 kept (last message)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("team/sender: 3 removed, 4 kept\n"),
+            "{plain}"
+        );
+        assert!(plain.contains("empty-project cleanup"), "{plain}");
+        assert!(plain.contains("--confirm"), "{plain}");
+
+        let none = render_purge(
+            &i18n,
+            30,
+            &PurgeMessagesResponse {
+                dry_run: true,
+                removed: 0,
+                projects: Vec::new(),
+            },
+        )
+        .replace(['\u{2068}', '\u{2069}'], "");
+        assert_eq!(
+            none,
+            "No finished messages were claimed or cancelled at least 30 days ago.\n"
+        );
+
+        let confirmed =
+            render_purge(&i18n, 30, &purge_response(false)).replace(['\u{2068}', '\u{2069}'], "");
+        assert!(
+            confirmed.starts_with("Removed 3 finished messages"),
+            "{confirmed}"
+        );
+        assert!(!confirmed.contains("--confirm"), "{confirmed}");
+    }
+
+    /// The purge goes to the root-only admin route and sends `confirm` only
+    /// when the operator passed `--confirm`.
+    #[tokio::test]
+    async fn purge_posts_its_window_scope_and_confirm_to_the_admin_route() {
+        let (seen, rx) = tokio::sync::oneshot::channel::<Value>();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Some(seen)));
+        let endpoint = serve(Router::new().route(
+            "/admin/messages/purge",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    if let Some(tx) = seen.lock().unwrap().take() {
+                        let _ = tx.send(body);
+                    }
+                    Json(json!({ "dry_run": true, "removed": 0, "projects": [] }))
+                }
+            }),
+        ))
+        .await;
+        let reply: PurgeMessagesResponse = post_json(
+            &endpoint,
+            "/admin/messages/purge",
+            &PurgeRequest {
+                older_than_days: 30,
+                workspace: Some("team"),
+                project: None,
+                confirm: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(reply.dry_run);
+        assert_eq!(
+            rx.await.unwrap(),
+            json!({ "older_than_days": 30, "workspace": "team", "confirm": false })
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_empty_scope_flags_before_any_request() {
+        let config = Config::default();
+        let args = MessagePurgeArgs {
+            older_than_days: 30,
+            workspace: Some(" ".into()),
+            project: None,
+            confirm: true,
+            json: false,
+        };
+        let error = purge(&config, args).await.unwrap_err();
+        assert!(
+            error.to_string().contains("--workspace was passed empty"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]
@@ -618,11 +1083,17 @@ mod tests {
             subject: subject.map(str::to_owned),
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
             state: "claimed".to_owned(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             claimed_at: None,
             to_agent: None,
+            to_session: None,
+            expires_at: None,
+            broadcast: false,
+            claimed_by_caller: None,
         }
     }
 
@@ -752,6 +1223,8 @@ mod tests {
             workspace: None,
             project: Some("   ".into()),
             id: None,
+            session: None,
+            environment: None,
             agent: None,
             json: false,
         };
@@ -769,6 +1242,8 @@ mod tests {
             workspace: None,
             project: None,
             id: Some("   ".into()),
+            session: None,
+            environment: None,
             agent: None,
             json: false,
         };
@@ -796,6 +1271,225 @@ mod tests {
         );
     }
 
+    /// `--to-session` (#3112): a server that does not echo the address (an
+    /// older one queues mail any session can pop) is an error naming the
+    /// queued id and how to retract it. The echo is the resolved id, so a
+    /// native id and any spelling of a UUID match it. Control: a send that
+    /// names no session needs no echo.
+    #[tokio::test]
+    async fn send_requires_the_server_to_confirm_a_session_address() {
+        let endpoint = serve(Router::new().route(
+            "/messages/send",
+            post(|Json(request): Json<Value>| async move {
+                let mut reply = json!({"message_id": "queued-session"});
+                if let Some(raw) = request["to_session"].as_str()
+                    && raw != "ignored-by-an-older-server"
+                {
+                    let session = ai_memory_core::SessionId::from_native(raw.trim());
+                    reply["to_session"] = json!(session.to_string());
+                }
+                Json(reply)
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |to_session: Option<&str>| MessageSendArgs {
+            from_workspace: Some("team".into()),
+            from_project: Some("sender".into()),
+            to_workspace: "team".into(),
+            to_project: "receiver".into(),
+            subject: None,
+            nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
+            evidence: None,
+            to_session: to_session.map(str::to_owned),
+            body: Some("Rebase your branch".into()),
+            json: true,
+            expires_at: None,
+            broadcast: false,
+        };
+        for confirmed in [
+            None,
+            Some("native-session"),
+            Some("ABCDEF00-0000-4000-8000-00000000ABCD"),
+        ] {
+            send(&config, args(confirmed)).await.unwrap();
+        }
+        let error = send(&config, args(Some("ignored-by-an-older-server")))
+            .await
+            .unwrap_err()
+            .to_string();
+        for expected in ["--to-session", "queued-session", "message cancel"] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// `--to-environment` (#3008) is checked before any request, and a server
+    /// that does not echo the label (an older one queues mail any environment
+    /// can pop) is an error naming the queued id and how to retract it.
+    #[tokio::test]
+    async fn send_requires_the_server_to_confirm_an_environment_address() {
+        let endpoint = serve(Router::new().route(
+            "/messages/send",
+            post(|Json(request): Json<Value>| async move {
+                let mut reply = json!({"message_id": "queued-env"});
+                if request["to_environment"] == "laptop" {
+                    reply["to_environment"] = json!("laptop");
+                }
+                Json(reply)
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |label: &str| MessageSendArgs {
+            from_workspace: Some("team".into()),
+            from_project: Some("sender".into()),
+            to_workspace: "team".into(),
+            to_project: "receiver".into(),
+            subject: None,
+            nature: "unknown".into(),
+            intent: None,
+            to_environment: Some(label.into()),
+            evidence: None,
+            to_session: None,
+            body: Some("Rebuild the cache".into()),
+            json: true,
+            expires_at: None,
+            broadcast: false,
+        };
+        send(&config, args("laptop")).await.unwrap();
+        let error = send(&config, args("desk")).await.unwrap_err().to_string();
+        for expected in ["--to-environment", "queued-env", "message cancel"] {
+            assert!(error.contains(expected), "{error}");
+        }
+        let error = send(&config, args("Laptop")).await.unwrap_err().to_string();
+        assert!(
+            error.contains("lowercase letters") && !error.contains("queued-env"),
+            "{error}"
+        );
+    }
+
+    /// A pop declares `--environment`, else the machine's `[messaging]
+    /// environment` (#3008); without either it declares nothing.
+    #[tokio::test]
+    async fn pop_declares_the_flag_else_the_configured_environment() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let record = seen.clone();
+        let endpoint = serve(Router::new().route(
+            "/messages/pop",
+            post(move |Json(request): Json<Value>| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(request["environment"].clone());
+                    Json(json!({"message": null}))
+                }
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |environment: Option<&str>| MessagePopArgs {
+            agent: None,
+            workspace: Some("team".into()),
+            project: Some("receiver".into()),
+            id: None,
+            session: None,
+            environment: environment.map(str::to_owned),
+            json: true,
+        };
+        pop(&config, args(None)).await.unwrap();
+        config.messaging.environment = Some("laptop".into());
+        pop(&config, args(None)).await.unwrap();
+        pop(&config, args(Some("desk"))).await.unwrap();
+        assert!(pop(&config, args(Some("Desk"))).await.is_err());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Value::Null, json!("laptop"), json!("desk")]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_requires_an_expiry_receipt_only_when_requested() {
+        let endpoint = serve(Router::new().route(
+            "/messages/send",
+            post(|Json(request): Json<Value>| async move {
+                let mut reply = json!({"message_id": "queued-123"});
+                if request["expires_at"]
+                    .as_str()
+                    .is_some_and(|s| s.contains('T'))
+                {
+                    reply["expires_at"] = json!("2999-01-01T00:00:00Z");
+                }
+                Json(reply)
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |expires_at: Option<&str>| MessageSendArgs {
+            from_workspace: Some("team".into()),
+            from_project: Some("sender".into()),
+            to_workspace: "team".into(),
+            to_project: "receiver".into(),
+            subject: None,
+            nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
+            evidence: None,
+            to_session: None,
+            body: Some("Status update".into()),
+            json: true,
+            expires_at: expires_at.map(str::to_owned),
+            broadcast: false,
+        };
+        send(&config, args(None)).await.unwrap();
+        for invalid in ["yesterday", "2001-01-01"] {
+            let error = send(&config, args(Some(invalid)))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("--expires-at") && !error.contains("queued-123"),
+                "{error}"
+            );
+        }
+        send(&config, args(Some("2998-12-31T21:00:00.000000789-03:00")))
+            .await
+            .unwrap();
+        for unconfirmed in ["2999-01-01", "2999-01-02T00:00:00Z"] {
+            let error = send(&config, args(Some(unconfirmed)))
+                .await
+                .unwrap_err()
+                .to_string();
+            for expected in ["--expires-at", "queued-123", "message cancel"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn send_refuses_empty_scope_flags_before_reading_stdin() {
         let config = Config::default();
@@ -806,9 +1500,14 @@ mod tests {
             to_project: "api".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -829,9 +1528,14 @@ mod tests {
             to_project: "  ".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -850,9 +1554,14 @@ mod tests {
             to_project: "api".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -869,9 +1578,14 @@ mod tests {
             to_project: "api".into(),
             subject: None,
             nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -890,6 +1604,8 @@ mod tests {
                 workspace: Some(String::new()),
                 project: None,
                 id: None,
+                session: None,
+                environment: None,
                 agent: None,
                 json: false,
             },

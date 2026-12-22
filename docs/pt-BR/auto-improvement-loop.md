@@ -53,6 +53,14 @@ registra isso na trilha de auditoria e avança além da sessão em vez de repeti
 mesma configuração inviável. Após elevar o orçamento de entrada, execute novamente
 com um ID de sessão explícito para revisar aquela sessão.
 
+Se o provedor encerrar uma revisão com `finish_reason=length`, verifique o
+limite de saída. Alguns modelos gastam parte dele com raciocínio antes de produzir
+o JSON da proposta. Defina `[auto_improve] max_output_tokens` no servidor
+e reinicie-o para alterar o limite das revisões de sessão agendadas, da CLI e do MCP.
+O padrão é 16.000 tokens. Escolha um valor positivo que caiba na janela de contexto
+do modelo junto com a entrada. Um limite maior pode
+aumentar a latência e o custo, e um modelo que entra em loop ainda pode truncar.
+
 O restante desta página contém a pesquisa de design original acrescida das
 notas de implementação, mantidas para aprofundamento.
 
@@ -420,6 +428,7 @@ min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
 max_input_tokens = 24000
+max_output_tokens = 16000
 max_proposals_per_run = 5
 max_patchable_pages = 8
 patchable_page_prefixes = ["_rules/", "procedures/"]

@@ -15,6 +15,7 @@ use super::show::terminal_text;
 use crate::cli::CheckDiffArgs;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, is_missing_route};
+use crate::terminal::{out, outln};
 
 const SOURCE_FILES_PATH: &str = "/api/v1/source-files";
 
@@ -153,9 +154,9 @@ pub async fn run(config: &Config, args: CheckDiffArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        outln!("{}", serde_json::to_string_pretty(&output)?)?;
     } else {
-        print!("{}", render_human(i18n, &output));
+        out!("{}", render_human(i18n, &output))?;
     }
     Ok(())
 }

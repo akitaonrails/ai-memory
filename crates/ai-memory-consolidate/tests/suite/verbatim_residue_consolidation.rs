@@ -68,6 +68,7 @@ async fn residue_changes_only_the_provider_request_not_the_stored_page() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

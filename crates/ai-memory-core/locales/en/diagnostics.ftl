@@ -13,6 +13,11 @@ diag-profile-api-key-unsupported = provider not configured: api_key_env is not s
 diag-building-llm-provider-chains = building LLM provider chains from config
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requires OPENAI_API_KEY and llm_model
+diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-gemini-decisions-requires-key = AI_MEMORY_RERANKER=gemini-decisions requires GEMINI_API_KEY or GOOGLE_API_KEY
+diag-reranker-gemini-decisions-gateway-invalid = AI_MEMORY_RERANKER=gemini-decisions with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model (and api_key_env for a non-loopback url); no endpoint or key is inferred
 diag-aborted-no-input = aborted (no input)
 diag-aborted = aborted
 diag-reading = reading { $value0 }
@@ -159,6 +164,7 @@ diag-could-not-locate-for-workbuddy-settings-json = could not locate $HOME for ~
 diag-could-not-locate-for-bob-settings-settings = could not locate $HOME for ~/.bob/settings/settings.json
 diag-could-not-locate-for-qwen-settings-json = could not locate $HOME for ~/.qwen/settings.json
 diag-could-not-locate-for-qoder-settings-json = could not locate $HOME for ~/.qoder/settings.json
+diag-could-not-locate-for-minimax = could not locate $HOME for ~/.minimax
 diag-could-not-locate-for-config-zero-hooks = could not locate $HOME for ~/.config/zero/hooks.json
 diag-could-not-locate-for-zcode-cli-config = could not locate $HOME for ~/.zcode/cli/config.json
 diag-could-not-locate-for-devin-hooks-v1 = could not locate $HOME for ~/.config/devin/hooks.v1.json
@@ -249,6 +255,12 @@ diag-hooks-is-present-in-ibm-bob-settings = `hooks` is present in IBM Bob settin
 diag-serializing-ibm-bob-hook-config = serializing IBM Bob hook config
 diag-hooks-is-present-in-the-qwen-code = `hooks` is present in the Qwen Code settings.json but not an object
 diag-serializing-qwen-code-hook-config = serializing qwen-code hook config
+diag-hooks-is-present-in-the-minimax-code-hooks-json = `hooks` is present in the MiniMax Code hooks.json but not an object
+diag-minimax-code-hooks-json-has-no-plugin-dir = the MiniMax Code hooks.json path has no plugin directory above it
+diag-serializing-mcode-plugin-manifest = serializing mcode plugin manifest
+diag-serializing-mcode-hook-config = serializing mcode hook config
+diag-hooks-is-present-in-the-junie-config = `hooks` is present in the Junie config.json but not an object
+diag-serializing-junie-hook-config = serializing junie hook config
 diag-hooks-is-present-in-the-muse-settings = `hooks` is present in the Muse settings.json but not an object
 diag-serializing-muse-hook-config = serializing Muse hook config
 diag-serializing-devin-hook-config = serializing devin hook config
@@ -286,6 +298,7 @@ diag-could-not-locate-for-claude-json = could not locate $HOME for ~/.claude.jso
 diag-could-not-locate-for-codex-config-toml = could not locate $HOME for ~/.codex/config.toml
 diag-could-not-locate-for-kiro-configuration = could not locate $HOME for Kiro configuration
 diag-could-not-locate-for-copilot-cli-configuration = could not locate $HOME for Copilot CLI configuration
+diag-could-not-locate-for-junie-cli-configuration = could not locate $HOME for Junie CLI configuration
 diag-could-not-locate-for-config-muse-settings = could not locate $HOME for ~/.config/muse/settings.json
 diag-could-not-locate-for-prime-agent-configuration = could not locate $HOME for Prime Agent configuration
 diag-could-not-locate-for-grok-configuration = could not locate $HOME for Grok configuration
@@ -471,6 +484,8 @@ diag-reading-the-project-rename-confirmation-from-stdin = reading the project re
 diag-aborted-yolo-not-confirmed = aborted: --yolo not confirmed
 diag-opening-managed-workstream-the-agent-was-not = opening managed workstream; the agent was not started
 diag-ai-memory-opencode-is-running-standalone-so = ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail
+diag-ai-memory-codex-is-running-no-daemon-run = ai-memory: Codex is running --no-daemon so its hooks report to this run
+diag-ai-memory-opencode-is-running-standalone-run = ai-memory: OpenCode is running --standalone so its plugin reports to this run
 diag-ai-memory-warning = ai-memory: warning: { $warning }
 diag-managed-run-interrupted-before-the-agent-started = managed run interrupted before the agent started
 diag-ai-memory-could-not-remember-the-project = ai-memory: could not remember the project ID ({ $error }); use --project-id { $value0 } next time
@@ -492,8 +507,8 @@ diag-ai-memory-could-not-prepare-the-previous = ai-memory: could not prepare the
 diag-ai-memory-rules-was-supplied-natively-the = ai-memory: --rules was supplied natively; the workstream context packet will be delivered on a later run
 diag-starting-managed-executable = starting managed { $value0 } executable { $value1 }
 diag-ai-memory-not-finalizing-the-session-could = ai-memory: not finalizing the { $value0 } session: could not tie it to this run ({ $error }); if it was this run's, run `ai-memory finalize-session --agent { $value1 } --reopen --session-id { $value2 } --workspace { $value3 } --project { $value4 }`
-diag-ai-memory-could-not-enumerate-claude-sessions = ai-memory: could not enumerate Claude sessions left behind by continuation ({ $error }); only the followed session will be imported
-diag-ai-memory-offline-recovery-records-only-the = ai-memory: offline recovery records only the followed session; verify the left-behind Claude session(s) { $value0 } after the server returns
+diag-ai-memory-could-not-enumerate-left-behind-sessions = ai-memory: could not enumerate sessions left behind by continuation ({ $error }); only the followed session will be imported
+diag-ai-memory-offline-recovery-records-only-the = ai-memory: offline recovery records only the followed session; verify the left-behind session(s) { $value0 } after the server returns
 diag-ai-memory-workstream-saved-new-event-s = ai-memory: workstream '{ $value0 }' saved { $imported } new event(s)
 diag-ai-memory-finalized-the-session = ai-memory: finalized the { $agent } session { $session }
 diag-ai-memory-could-not-finalize-the-session = ai-memory: could not finalize the { $agent } session { $session } ({ $error }); run `ai-memory finalize-session --agent { $agent } --reopen --session-id { $session } --workspace { $value0 } --project { $value1 }`
@@ -577,6 +592,7 @@ diag-ai-memory-project-scoped-ai-memory-hooks = ai-memory: project-scoped ai-mem
 diag-ai-memory-could-not-auto-install-hooks = ai-memory: could not auto-install { $value0 } hooks ({ $reason }); continuing launch. Wire them manually with `ai-memory install-hooks --agent { $value1 } --apply`.
 diag-ai-memory-keeping-the-existing-session-aware = ai-memory: keeping the existing session-aware { $value0 } MCP bridge; not overwriting it with the static HTTP registration.
 diag-ai-memory-keeping-the-existing-mcp-bridge = ai-memory: keeping the existing { $value0 } MCP bridge; not overwriting it with a static HTTP registration.
+diag-ai-memory-that-bridge-targets-not-the = ai-memory: that bridge targets { $value0 }, not the configured { $value1 }; change its --server-url in { $value2 } to follow the server.
 diag-ai-memory-a-jailed-launch-does-not-wire = ai-memory: a jailed launch does not wire { $value0 }; run `ai-memory run { $value1 }` once without --jail (or `ai-memory setup`) so its hooks and MCP entry are current.
 diag-ai-memory-could-not-auto-install-the = ai-memory: could not auto-install the { $value0 } MCP server ({ $reason }); continuing launch. Wire it manually with `ai-memory install-mcp --client { $value1 } --apply`.
 diag-creating-data-directory = creating data directory { $value0 }
@@ -618,6 +634,7 @@ diag-scheduled-forget-sweep-had-scope-errors = scheduled forget sweep had { $val
 diag-scheduled-rule-based-lint-had-scope-errors = scheduled rule-based lint had { $value0 } scope errors
 diag-scheduled-llm-lint-had-scope-errors = scheduled LLM lint had { $value0 } scope errors
 diag-building-embedder-from-config = building embedder from config
+diag-embedding-fallback-keys-need-a-provider = embedding_fallback_api_key_envs is set, but embedding_provider is unset, so the keyless local default would run and ignore those keys; set embedding_provider to the provider the keys belong to, or remove embedding_fallback_api_key_envs
 diag-ai-memory-reranker-llm-requires-ai-memory = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER: the reranker judges candidates with the configured LLM provider. Set a provider or unset AI_MEMORY_RERANKER.
 diag-building-llm-provider-chain-from-config = building LLM provider chain from config
 diag-llm-provider-configured-but-chain-construction-returned = LLM provider configured but chain construction returned none
@@ -657,6 +674,7 @@ diag-serializing-droid-hook-config-2 = serializing Droid hook config
 diag-serializing-codebuddy-hook-config-2 = serializing CodeBuddy hook config
 diag-serializing-workbuddy-hook-config-2 = serializing WorkBuddy hook config
 diag-serializing-qwen-code-hook-config-2 = serializing Qwen Code hook config
+diag-serializing-junie-hook-config-2 = serializing Junie hook config
 diag-serializing-claude-code-hook-config-2 = serializing Claude Code hook config
 diag-serializing-grok-hook-config-2 = serializing Grok hook config
 diag-serializing-devin-hook-config-2 = serializing Devin hook config
@@ -753,6 +771,7 @@ diag-run-profile-environment-value-for-is-invalid = run profile { $name } enviro
 diag-run-profile-repeats-environment-key-with-different = run profile { $name } repeats environment key { $key } with different ASCII case
 diag-ai-memory-run-exit-prompt-must-be = AI_MEMORY_RUN_EXIT_PROMPT must be true or false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens must be at least 1
+diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens must be at least 1
 diag-profile-min-sessions-must-be-at = profile.min_sessions must be at least 1
 diag-bootstrap-max-concurrent-must-be-at-least = bootstrap_max_concurrent must be at least 1 (got 0); AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT counts concurrent runs
 diag-llm-max-background-per-project-must-be-at-least = llm_max_background_per_project must be at least 1 (got 0); AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT caps concurrent background calls per project
@@ -771,13 +790,21 @@ diag-retrieval-default-result-limit-must-be = retrieval.default_result_limit mus
 diag-retrieval-min-relevance-must-be = retrieval.min_relevance must be between 0 and 1 (got { $value0 }); it sets the lowest calibrated reranker relevance a memory_query hit may have when a call gives no explicit min_relevance
 diag-retrieval-history-retention-must-be = retrieval.history_retention_per_session must be at least 1 (got 0); it caps how many retrieval records are kept per session when retrieval.record_history is on
 diag-retrieval-tool-result-weight-must-be = retrieval.tool_result_weight must be between 0 and 1 (got { $value0 }); it scales RRF ranking for tool_result pages (1 disables demotion)
+diag-retrieval-vector-min-cosine-must-be = retrieval.vector_min_cosine must be between 0 and 1 (got { $value0 }); it is the minimum cosine similarity a vector-stream hit needs (0 disables the floor)
 diag-consolidation-input-token-safety-margin-must-be = consolidation.input_token_safety_margin must be in (0.0, 1.0] (got { $safety_margin }); it scales the approximate input-token budget
 diag-consolidation-max-input-tokens-must-leave-at = consolidation.max_input_tokens must leave at least { $required_input_chars } characters for the prompt ({ $min_input_tokens } tokens at the default input_token_safety_margin) (got { $value0 }, which is { $effective_input_chars } at input_token_safety_margin = { $safety_margin }); below that the system prompt and page conventions leave no room for observations. Raise max_input_tokens, or raise input_token_safety_margin towards 1.0
 diag-consolidation-max-output-tokens-must-be-at = consolidation.max_output_tokens must be at least { $min_output_tokens } (got { $value0 }); below that a structured consolidation response is unlikely to fit
 diag-consolidation-chunk-input-tokens-cannot-exceed = consolidation.chunk_input_tokens ({ $chunk }) cannot exceed consolidation.max_input_tokens ({ $max })
 diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_tokens must leave at least { $minimum } characters for a map stage ({ $chunk } tokens at input_token_safety_margin = { $margin } gives { $chars }); raise chunk_input_tokens or input_token_safety_margin
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS is read in seconds
+diag-embedding-timeout-secs-must-be-at-least = embedding_timeout_secs must be at least 1 second (got 0); AI_MEMORY_EMBEDDING_TIMEOUT_SECS is read in seconds
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs must be between { $min } and { $max } seconds (got { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS is read in seconds
+diag-llm-temperature-must-be = llm_temperature must be between 0.0 and 2.0 (got { $value0 }); AI_MEMORY_LLM_TEMPERATURE
+diag-rerank-overfetch-must-be-between = rerank_overfetch must be between 1 and 3 (got { $value0 }); AI_MEMORY_RERANK_OVERFETCH is the number of candidates scored per requested hit
+diag-rerank-candidate-chars-must-be-between = rerank_candidate_chars must be between 1 and { $max } (got { $value0 }); AI_MEMORY_RERANK_CANDIDATE_CHARS sets the reranker page body budget
+diag-messaging-inbox-capacity-must-be-between = messaging.inbox_capacity must be between 1 and { $max }, got { $value0 }
+diag-messaging-environment-invalid = messaging.environment: { $value0 }
+diag-rerank-candidate-window-requires-chars = rerank_candidate_window requires rerank_candidate_chars; set AI_MEMORY_RERANK_CANDIDATE_CHARS alongside AI_MEMORY_RERANK_CANDIDATE_WINDOW
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS is read in seconds
 diag-parsing-ai-memory-llm-headers-llm-headers = parsing AI_MEMORY_LLM_HEADERS / llm_headers
 diag-validating-llm-fallbacks = validating llm_fallbacks[{ $i }]
@@ -1098,3 +1125,15 @@ diag-about-to-migrate-the-database-schema-without-a = about to migrate the datab
 diag-restore-skipped-pre-migration-non-data = ai-memory: skipped { $value0 } non-data entry/entries from the pre-migration package
 diag-loading-local-cross-encoder-reranker = loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = invalid page path: { $value0 }
+
+diag-profile-disconnect-incomplete = profile disconnect did not complete
+
+diag-profile-hook-unsupported = profile hook is not a supported generated command
+
+diag-profile-instruction-quoted = profile instruction ownership marker is quoted
+
+diag-hermes-config-home = could not locate the Hermes home for config.yaml
+diag-hermes-config-merge = cannot merge this Hermes config.yaml without changing existing settings. Run without --apply and merge the preview manually
+diag-hermes-plugin-lifecycle = Hermes plugin detected. Review the existing ai-memory { $event } hook before applying the tool hooks
+diag-hermes-hook-store = Could not store the hook credential. Leaving Hermes config.yaml unchanged.
+diag-hermes-hook-approval = Approve the hooks in Hermes and restart the gateway.

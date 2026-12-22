@@ -244,6 +244,7 @@ async fn dashboard_metric_links_sort_filter_and_reject_unknown_views() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -364,6 +365,59 @@ async fn smoke_page_view_returns_200() {
 }
 
 #[tokio::test]
+async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // A body that tries to close the holding element and open a script.
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/share.md",
+        "# Share\n\n- **bold** item\n\n</textarea><script>alert(1)</script>",
+    ))
+    .await
+    .unwrap();
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let req = Request::builder()
+        .uri("/w/default/scratch/p/notes/share.md")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+
+    let start = text
+        .find(r#"<textarea id="page-markdown""#)
+        .expect("source holder");
+    let holder = &text[start..start + text[start..].find("</textarea>").unwrap()];
+    // The source, not the rendered HTML, with its leading H1 kept.
+    assert!(holder.contains("# Share"), "{holder}");
+    assert!(holder.contains("- **bold** item"), "{holder}");
+    // The first `</textarea>` after the holder opens is the template's own,
+    // so the body's copy and its script tag arrived escaped.
+    assert!(!holder.contains("<script>"), "{holder}");
+    assert!(holder.contains("&lt;script&gt;alert(1)"), "{holder}");
+    assert!(text.contains("data-copy-markdown"), "copy action");
+    assert!(
+        text.contains(r#"data-download-markdown data-filename="notes/share.md""#),
+        "download action names the file"
+    );
+}
+
+#[tokio::test]
 async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
@@ -432,6 +486,47 @@ async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
             && !text.contains(r#"<h1 id="same-title">Same title</h1>"#),
         "an H1 that repeats the title should not render twice: {text}"
     );
+}
+
+#[tokio::test]
+async fn page_view_preserves_the_anchor_of_a_deduplicated_title() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/build.md",
+        "# Build Instructions\n\n[Jump](#build-instructions)\n\n## Build Instructions\n\nContent.",
+    ))
+    .await
+    .unwrap();
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let (status, html) = get_text(&app, "/w/default/scratch/p/notes/build.md", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains(r##"href="#build-instructions">Jump</a>"##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"id="build-instructions">Build Instructions</h1>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<h2 id="build-instructions-1">Build Instructions</h2>"#),
+        "{html}"
+    );
+    assert_eq!(html.matches(r#"id="build-instructions""#).count(), 1);
+    assert_eq!(html.matches(">Build Instructions</h1>").count(), 1);
 }
 
 // ── /web HTML chrome for multi-user attribution ──────────────────────
@@ -2249,6 +2344,7 @@ async fn seed_session(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3442,6 +3538,128 @@ async fn api_handoff_listing_serves_body_to_named_caller() {
 }
 
 #[tokio::test]
+async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synthesizing_nulls() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let author_session = ai_memory_core::SessionId::from_native("author-session-1");
+    let receiver_session = ai_memory_core::SessionId::from_native("receiver-session-2");
+    for (id, agent) in [
+        (author_session, ai_memory_core::AgentKind::ClaudeCode),
+        (receiver_session, ai_memory_core::AgentKind::Codex),
+    ] {
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: agent,
+                cwd: None,
+                actor_user: Some(user_key("alice").storage_key()),
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut with_sessions = handoff_for(ws, proj, "with_sessions", Some(&user_key("alice")));
+    with_sessions.from_session_id = Some(author_session);
+    let hid_with = store.writer.insert_handoff(with_sessions).await.unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: hid_with,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: ai_memory_core::AgentKind::Codex,
+                accepting_session: Some(receiver_session),
+                accepting_user: Some(user_key("alice").storage_key()),
+                owner_filter: ai_memory_core::OwnerFilter::User(user_key("alice").storage_key()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap()
+    );
+
+    let hid_null = store
+        .writer
+        .insert_handoff(handoff_for(
+            ws,
+            proj,
+            "null_sessions",
+            Some(&user_key("alice")),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: hid_null,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: ai_memory_core::AgentKind::Other,
+                accepting_session: None,
+                accepting_user: Some(user_key("alice").storage_key()),
+                owner_filter: ai_memory_core::OwnerFilter::User(user_key("alice").storage_key()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap()
+    );
+
+    let app = api_router(store.reader.clone(), wiki.clone());
+    let resp = app
+        .oneshot(api_req(
+            "/workspaces/default/projects/scratch/handoffs?state=accepted",
+            Some("alice"),
+            Some(ai_memory_core::AuthLevel::User),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&raw).unwrap();
+    let entries = json["handoffs"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{json}");
+
+    let recorded = entries
+        .iter()
+        .find(|e| e["id"] == hid_with.to_string())
+        .unwrap();
+    assert_eq!(recorded["from_session_id"], author_session.to_string());
+    assert_eq!(recorded["accepted_by"], "user:alice");
+    assert_eq!(recorded["accepted_by_agent"], "codex");
+    assert_eq!(
+        recorded["accepted_by_session"],
+        receiver_session.to_string()
+    );
+
+    let unrecorded = entries
+        .iter()
+        .find(|e| e["id"] == hid_null.to_string())
+        .unwrap();
+    assert!(unrecorded["from_session_id"].is_null());
+    assert_eq!(unrecorded["accepted_by"], "user:alice");
+    assert_eq!(unrecorded["accepted_by_agent"], "other");
+    assert!(unrecorded["accepted_by_session"].is_null());
+}
+
+#[tokio::test]
 async fn api_workspace_overview_health_detail_lists_pages() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
@@ -4064,6 +4282,23 @@ async fn api_cors_supports_conditional_page_reads() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+    // The echoed origin depends on the request, so caches must vary on it.
+    for response in [&preflight, &resp] {
+        let vary: Vec<_> = response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .flat_map(|value| value.to_str().unwrap().split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect();
+        for name in [
+            header::ORIGIN,
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+        ] {
+            assert!(vary.iter().any(|v| v == name.as_str()), "{vary:?}");
+        }
+    }
     assert_eq!(
         resp.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
         "true"
@@ -4690,6 +4925,7 @@ async fn project_view_shows_agent_attribution() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4764,6 +5000,7 @@ async fn project_view_shows_session_token_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4837,6 +5074,7 @@ async fn project_view_ranks_live_token_responses_and_flags_large_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4918,6 +5156,7 @@ async fn project_response_pages_keep_the_session_view() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4989,6 +5228,7 @@ async fn project_view_session_without_usage_shows_dash_not_zero() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -6506,10 +6746,15 @@ async fn send_mail(
             to_workspace_id: to.0,
             to_project_id: to.1,
             to_agent: None,
+            to_session: None,
             subject: Some(subject.to_owned()),
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap();
@@ -6534,6 +6779,180 @@ async fn get_text(
         .await
         .unwrap();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The inbox page marks broadcast mail (#2855), which every session may
+/// collect once, and leaves ordinary mail unmarked.
+#[tokio::test]
+async fn web_inbox_marks_broadcast_mail() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let note = "Broadcast: every session can collect it once";
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(
+        &store,
+        (ws, sender),
+        (ws, recipient),
+        "Ordinary",
+        "one taker",
+    )
+    .await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Ordinary"), "{body}");
+    assert!(!body.contains(note), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: Some("Everyone".to_owned()),
+            body: "all sessions".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: true,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(body.matches(note).count(), 1, "{body}");
+}
+
+/// The inbox page shows a sender-declared intent (#2986) and nothing for
+/// mail sent without one.
+#[tokio::test]
+async fn web_inbox_shows_the_senders_declared_intent() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(&store, (ws, sender), (ws, recipient), "Plain", "no intent").await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Sender intent:"), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: Some("Rerun".to_owned()),
+            body: "please rerun the tests".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: Some(ai_memory_core::MessageIntent::ActionRequested),
+            to_environment: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: false,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(
+        body.matches("Sender intent: action_requested").count(),
+        1,
+        "{body}"
+    );
+}
+
+/// The inbox page names the environment that alone may collect a message
+/// (#3008) and says nothing for mail any environment may collect.
+#[tokio::test]
+async fn web_inbox_names_the_addressed_environment() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(&store, (ws, sender), (ws, recipient), "Plain", "anyone").await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Only environment"), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            to_environment: Some(ai_memory_core::EnvironmentLabel::parse("laptop").unwrap()),
+            subject: Some("Cache".to_owned()),
+            body: "rebuild the cache".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: false,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(
+        body.matches("Only environment laptop can collect it")
+            .count(),
+        1,
+        "{body}"
+    );
 }
 
 /// The mailbox shows a project only mail addressed TO it, escapes the
@@ -8210,6 +8629,74 @@ async fn web_pages_refuse_browser_caching() {
         None,
         "a static asset keeps its own caching"
     );
+}
+
+#[tokio::test]
+async fn mermaid_page_keeps_untrusted_markup_inert() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let source = r#"# Preview
+
+```mermaid
+flowchart LR
+  A["</code><script>alert(42)</script>"] --> B
+```
+
+```mermaid
+flowchart LR
+  A --> B
+  click A "https://example.invalid"
+```
+
+```mermaid
+sequenceDiagram
+    A->>B: Hello
+```
+
+```mermaid
+invalid </code><img src=x onerror=alert(42)>
+```
+
+```rust
+let x = "<svg>";
+```
+"#;
+    wiki.write_page(wiki_req(ws, proj, "example.md", source))
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .uri("/w/default/scratch/p/example.md")
+        .header(header::ACCEPT_LANGUAGE, "pt-BR")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(store.reader.clone(), wiki)
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let page = std::str::from_utf8(&bytes).unwrap();
+    assert!(!page.contains("<script>alert(42)"));
+    assert!(!page.contains("<img src=x"));
+    assert!(!page.contains("<svg>"));
+    assert!(!page.contains("href=\"https://example.invalid"));
+    assert!(page.contains("&lt;script&gt;alert(42)"));
+    assert!(page.contains("invalid &lt;/code&gt;"));
+    assert!(page.contains("language-rust"));
+    assert!(page.contains("Ver código Mermaid"));
+    assert_eq!(page.matches("data:image/svg+xml;base64,").count(), 2);
+    assert_eq!(page.matches("language-mermaid").count(), 4);
 }
 
 async fn get_in(app: &axum::Router, uri: &str, language: &str) -> (StatusCode, String) {

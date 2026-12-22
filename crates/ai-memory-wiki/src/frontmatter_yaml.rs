@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::ParseIntError;
 
 use serde_json::{Map, Number, Value};
-use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span, StrInput, Tag};
+use serde_saphyr::granit_parser::{Event, Options, Parser, ScalarStyle, Span, StrInput, Tag};
 
 /// `serde_yaml` 0.9's recursion limit, in nested sequences and mappings.
 const MAX_DEPTH: usize = 128;
@@ -26,9 +26,13 @@ const CORE_TAG_PREFIX: &str = "tag:yaml.org,2002:";
 
 /// Parse one YAML document into JSON. Empty input is `Null`.
 pub(crate) fn parse(input: &str) -> Result<Value, String> {
+    // Comments are not data; keep them out of the event stream even if a
+    // build enables serde-saphyr's `comments` feature.
+    let mut options = Options::default();
+    options.emit_comments = false;
     let mut walker = Walker {
         input,
-        parser: Parser::new_from_str(input),
+        parser: Parser::new_from_str_with_options(input, options),
         anchors: HashMap::new(),
         nodes: 0,
     };
@@ -51,13 +55,10 @@ struct Walker<'a> {
 
 impl<'a> Walker<'a> {
     fn next(&mut self) -> Result<(Event<'a>, Span), String> {
-        loop {
-            match self.parser.next_event() {
-                Some(Ok((Event::Comment(..), _))) => {}
-                Some(Ok(event)) => return Ok(event),
-                Some(Err(error)) => return Err(error.to_string()),
-                None => return Err("unexpected end of YAML input".to_owned()),
-            }
+        match self.parser.next_event() {
+            Some(Ok(event)) => Ok(event),
+            Some(Err(error)) => Err(error.to_string()),
+            None => Err("unexpected end of YAML input".to_owned()),
         }
     }
 
@@ -66,9 +67,9 @@ impl<'a> Walker<'a> {
         let mut documents = 0;
         loop {
             match self.next()? {
-                (Event::StreamStart | Event::DocumentEnd, _) => {}
-                (Event::StreamEnd, _) => return Ok(value),
-                (Event::DocumentStart(..), span) => {
+                (Event::StreamStart { .. } | Event::DocumentEnd { .. }, _) => {}
+                (Event::StreamEnd { .. }, _) => return Ok(value),
+                (Event::DocumentStart { .. }, span) => {
                     documents += 1;
                     if documents > 1 {
                         return Err(format!(
@@ -91,10 +92,10 @@ impl<'a> Walker<'a> {
     ) -> Result<(Value, usize), String> {
         let before = self.nodes;
         let (value, height, anchor, tag) = match event {
-            Event::Alias(id) => {
+            Event::Alias { anchor_id, .. } => {
                 let anchored = self
                     .anchors
-                    .get(&id)
+                    .get(&anchor_id)
                     .ok_or_else(|| format!("unknown anchor{}", at(span)))?;
                 if depth + anchored.height > MAX_DEPTH {
                     return Err(format!("recursion limit exceeded{}", at(span)));
@@ -104,7 +105,13 @@ impl<'a> Walker<'a> {
                 self.count(nodes, span)?;
                 return Ok((value, height));
             }
-            Event::Scalar(text, style, anchor, tag) => {
+            Event::Scalar {
+                value: text,
+                style,
+                anchor_id: anchor,
+                tag,
+                ..
+            } => {
                 self.count(1, span)?;
                 let tag = tag_string(tag.as_deref());
                 // A tagged value's content ignores the tag it was taken by.
@@ -119,8 +126,10 @@ impl<'a> Walker<'a> {
                 // input into a block scalar. Frontmatter always ends that way
                 // (the fence drops the newline before `---`), so a block as
                 // the last value lost its final newline under serde_yaml.
-                if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded)
-                    && span.end.byte_offset() == Some(self.input.len())
+                if matches!(
+                    style,
+                    ScalarStyle::Literal { .. } | ScalarStyle::Folded { .. }
+                ) && span.end.byte_offset() == Some(self.input.len())
                     && self.last_line_in_block(span)
                     && let Value::String(text) = &mut value
                     && text.ends_with('\n')
@@ -129,13 +138,17 @@ impl<'a> Walker<'a> {
                 }
                 (value, 0, anchor, tag)
             }
-            Event::SequenceStart(_, anchor, tag) => {
+            Event::SequenceStart {
+                anchor_id: anchor,
+                tag,
+                ..
+            } => {
                 self.enter(depth, span)?;
                 let mut items = Vec::new();
                 let mut height = 0;
                 loop {
                     match self.next()? {
-                        (Event::SequenceEnd, _) => break,
+                        (Event::SequenceEnd { .. }, _) => break,
                         (event, span) => {
                             let (item, h) = self.node(event, span, depth + 1)?;
                             height = height.max(h);
@@ -150,14 +163,18 @@ impl<'a> Walker<'a> {
                     tag_string(tag.as_deref()),
                 )
             }
-            Event::MappingStart(_, anchor, tag) => {
+            Event::MappingStart {
+                anchor_id: anchor,
+                tag,
+                ..
+            } => {
                 self.enter(depth, span)?;
                 let mut map = Map::new();
                 let mut seen = HashSet::new();
                 let mut height = 0;
                 loop {
                     let (key, key_span) = match self.next()? {
-                        (Event::MappingEnd, _) => break,
+                        (Event::MappingEnd { .. }, _) => break,
                         (event, span) => (self.node(event, span, depth + 1)?.0, span),
                     };
                     // serde_yaml compared keys as YAML values: `1` and `"1"`
@@ -274,7 +291,7 @@ fn scalar(text: &str, style: ScalarStyle, tag: Option<&str>) -> Result<Value, St
             .then_some(Value::Null)
             .ok_or_else(|| format!("invalid value: `{text}`, expected null")),
         // Any other tag (`!!str`, `!!timestamp`, `!!binary`) keeps the text.
-        _ if tag.is_none() && style == ScalarStyle::Plain => untagged(text),
+        _ if tag.is_none() && matches!(style, ScalarStyle::Plain { .. }) => untagged(text),
         _ => Ok(Value::String(text.to_owned())),
     }
 }

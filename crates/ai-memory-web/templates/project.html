@@ -65,6 +65,7 @@
               <span class="badge shrink-0">{{ i18n.text("web-from-project-2") }} {{ message.sender }}</span>
               {% endif %}
               <span class="badge shrink-0">{{ message.nature }}</span>
+              {% if let Some(intent) = message.intent %}<span class="badge shrink-0">{{ intent }}</span>{% endif %}
               <span class="text-xs text-muted truncate">{{ message.snippet }}</span>
             </div>
           </div>
