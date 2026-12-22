@@ -52,6 +52,10 @@ version in [`docs/changelog/`](docs/changelog/):
   a jailed launch without `--no-autowire` could overwrite host harness MCP
   configs mounted via `--agent-state` (such as `~/.gemini/config/mcp_config.json`)
   with a hardcoded jail token.
+- Fixed `ai-memory-eval retrieval` trying to copy a local model after a
+  server override disabled embeddings. Model setup, caching and the report
+  now follow the selected provider on each side of an A/B run. External
+  providers report `external-embeddings`. An empty provider is rejected. (#3086)
 
 ## [3.7.8] - 2026-12-21
 
