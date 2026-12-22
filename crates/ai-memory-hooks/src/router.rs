@@ -3363,16 +3363,14 @@ async fn fetch_and_accept_handoff_at_for_caller(
                 // The ledger belongs to this run whoever takes the baton. A
                 // harness that resumes its conversation always meets this.
                 match managed.as_ref() {
-                    Some(managed) if handoff.is_some() => {
-                        state
-                            .writer
-                            .accept_startup_context(None, Some(managed.run_id), None, busy_since)
-                            .await
-                            .unwrap_or_else(|e| {
-                                warn!(error = %e, "ledger-only startup claim failed");
-                                ai_memory_store::StartupContextAcceptance::default()
-                            })
-                    }
+                    Some(managed) if handoff.is_some() => state
+                        .writer
+                        .accept_startup_context(None, Some(managed.run_id), None, busy_since)
+                        .await
+                        .unwrap_or_else(|e| {
+                            warn!(error = %e, "ledger-only startup claim failed");
+                            ai_memory_store::StartupContextAcceptance::default()
+                        }),
                     _ => ai_memory_store::StartupContextAcceptance::default(),
                 }
             }
@@ -29637,6 +29635,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             };
             state.writer.begin_session(session).await.unwrap();
             state.writer.end_session(id, None).await.unwrap();
