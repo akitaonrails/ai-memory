@@ -23,6 +23,9 @@ version in [`docs/changelog/`](docs/changelog/):
   Gemini CLI session after 2,000 newer transcripts accumulated across projects.
   The lookup now checks the short ID in the filename first and still verifies
   the full session ID and checkout. (#3105)
+- Fixed the shell hooks taking `cwd` or `workspace_roots` from tool input or
+  output when it appeared before the event’s own path. Only top-level fields
+  now select the checkout, regardless of key order. (#3099)
 
 ## [3.7.8] - 2026-12-21
 
