@@ -623,6 +623,11 @@ because it would let the server start a model download. The report records
 the effective mode as `zero-llm`, `local-embeddings` or `external-embeddings`
 for a provider such as OpenAI.
 
+The last `AI_MEMORY_RERANKER` override also takes priority on each side.
+Only `local` and its alias `hs-rerank-1` need the local cross-encoder.
+For example, `--local-reranker --server-env AI_MEMORY_RERANKER=` skips
+the reranker download and reports `reranker=off`.
+
 The report's config line names every `--server-env` variable and
 prints `<redacted>` for the value of any variable
 with a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,

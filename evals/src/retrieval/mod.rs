@@ -337,10 +337,20 @@ impl Knobs {
         // The last override wins in the child. Normalize the key so a
         // mixed-case spelling cannot leave two competing values on Unix.
         let mut provider = embeddings;
+        let mut reranker_backend = if local_reranker_flag {
+            "local"
+        } else if reranker {
+            "llm"
+        } else {
+            ""
+        };
         for (key, value) in &mut env {
             if key.eq_ignore_ascii_case("AI_MEMORY_EMBEDDING_PROVIDER") {
                 key.make_ascii_uppercase();
                 provider = value.trim();
+            } else if key.eq_ignore_ascii_case("AI_MEMORY_RERANKER") {
+                key.make_ascii_uppercase();
+                reranker_backend = value.trim();
             }
         }
         let (embeddings_kind, mode, embeddings) = match provider {
@@ -353,22 +363,19 @@ impl Knobs {
             ),
             _ => (EvalEmbeddings::External, "external-embeddings", "external"),
         };
-        let env_requests_local_reranker = env.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("AI_MEMORY_RERANKER")
-                && (v.trim().eq_ignore_ascii_case("local")
-                    || v.trim().eq_ignore_ascii_case("hs-rerank-1"))
-        });
-        let local_reranker = local_reranker_flag || env_requests_local_reranker;
+        let local_reranker = reranker_backend.eq_ignore_ascii_case("local")
+            || reranker_backend.eq_ignore_ascii_case("hs-rerank-1");
+        let reranker = reranker_backend.eq_ignore_ascii_case("llm");
         let models_root = (local_reranker || embeddings_kind == EvalEmbeddings::Local)
             .then(|| PathBuf::from("evals/models"));
         let query_args = parse_query_args(side, query_arg)?;
 
-        let reranker_label = if reranker {
-            "on"
-        } else if local_reranker_flag {
+        let reranker_label = if local_reranker {
             "local"
-        } else {
+        } else if reranker_backend.is_empty() {
             "off"
+        } else {
+            "on"
         };
         let mut summary = format!("embeddings={embeddings} reranker={reranker_label}");
         // A value kept in the summary still goes through the built-in
@@ -1337,6 +1344,42 @@ mod tests {
         ] {
             assert!(!is_credential_env_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn last_reranker_override_controls_model_staging_and_report() {
+        let parse = |llm, local, env: &[&str]| {
+            Knobs::parse_with_local_reranker(
+                "candidate",
+                "none",
+                llm,
+                local,
+                &env.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &[],
+                IngestMode::Hooks,
+                DatePrefix::Turn,
+            )
+            .unwrap()
+        };
+        let off = parse(
+            true,
+            false,
+            &["AI_MEMORY_RERANKER=local", "ai_memory_reranker="],
+        );
+        assert!(!off.local_reranker && !off.reranker);
+        assert_eq!(off.launch_config().models_root, None);
+        assert_eq!(off.env[1].0, "AI_MEMORY_RERANKER");
+        assert!(off.summary.starts_with("embeddings=none reranker=off "));
+
+        let remote = parse(false, true, &["AI_MEMORY_RERANKER=decisions-choice"]);
+        assert!(!remote.local_reranker);
+        assert_eq!(remote.launch_config().models_root, None);
+        assert!(remote.summary.starts_with("embeddings=none reranker=on "));
+
+        let local = parse(true, false, &["AI_MEMORY_RERANKER= HS-RERANK-1 "]);
+        assert!(local.local_reranker && !local.reranker);
+        assert!(local.launch_config().models_root.is_some());
+        assert!(local.summary.starts_with("embeddings=none reranker=local "));
     }
 
     #[test]

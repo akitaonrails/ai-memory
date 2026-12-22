@@ -41,6 +41,9 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
                 "--candidate",
                 "--candidate-embeddings",
                 "local",
+                "--candidate-local-reranker",
+                "--candidate-server-env",
+                "AI_MEMORY_RERANKER=",
                 "--candidate-server-env",
                 "AI_MEMORY_EMBEDDING_PROVIDER=local",
                 "--candidate-server-env",
@@ -83,6 +86,12 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
     assert!(candidate.get("embedding_cache").is_none());
     assert_eq!(baseline["slices"]["overall"]["hit_at"]["10"], 1.0);
     assert_eq!(candidate["slices"]["overall"]["hit_at"]["10"], 0.0);
+    assert!(
+        candidate["config"]
+            .as_str()
+            .unwrap()
+            .starts_with("embeddings=none reranker=off ")
+    );
     assert!(
         candidate["config"]
             .as_str()
