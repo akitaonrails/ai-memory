@@ -23,6 +23,9 @@ log = logging.getLogger("ai_memory_hermes")
 AGENT = "hermes"
 
 _MARK = re.compile(r"</?mark>")
+# Session-list pages read before giving up. The scan runs while Hermes starts,
+# so a project with thousands of other agents' sessions must not stall it.
+_MAX_SESSION_PAGES = 20
 
 
 def _snippet_text(text: str) -> str:
@@ -171,7 +174,7 @@ class AiMemoryClient:
         limit = 100
         offset = 0
         previous = None
-        while True:
+        for _ in range(_MAX_SESSION_PAGES):
             try:
                 resp = self._client.get(
                     path, params={"include_open": "true", "limit": limit, "offset": offset}
@@ -195,6 +198,8 @@ class AiMemoryClient:
                 return False
             previous = sessions
             offset += len(sessions)
+        log.debug("ai-memory session scan stopped after %d pages", _MAX_SESSION_PAGES)
+        return False
 
     # -- capture ------------------------------------------------------------
 

@@ -119,3 +119,20 @@ def test_notice_stops_when_a_server_ignores_the_offset():
     client = AiMemoryClient("http://server", http_client=http)
     assert not client.has_hermes_sessions("default", "api", "/work/api")
     assert offsets == ["0", "100"]
+
+
+def test_notice_gives_up_after_a_bounded_number_of_pages():
+    offsets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = request.url.params["offset"]
+        offsets.append(offset)
+        assert len(offsets) <= 20
+        return httpx.Response(
+            200, json={"sessions": [{"agent_kind": "codex", "cwd": offset}] * 100}
+        )
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://server")
+    client = AiMemoryClient("http://server", http_client=http)
+    assert not client.has_hermes_sessions("default", "api", "/work/api")
+    assert len(offsets) == 20
