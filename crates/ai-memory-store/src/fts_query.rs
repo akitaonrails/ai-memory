@@ -125,10 +125,9 @@ impl Default for FtsStopwords {
 pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
     let bounded = bounded_query_text(raw);
     let raw = bounded.as_ref();
-    // Splitting a NEAR group quotes its opening parenthesis and distance
-    // comma as punctuation. Let SQLite validate the whole expression first.
-    // https://www.sqlite.org/fts5.html#fts5_near_queries
-    if let Some(query) = prepare_near_query(raw) {
+    // Token quoting breaks NEAR and parenthesized column expressions.
+    // Let SQLite validate their whole expression first.
+    if let Some(query) = prepare_near_query(raw).or_else(|| prepare_grouped_column_query(raw)) {
         return query;
     }
     let explicit_syntax = raw.contains('"')
@@ -250,6 +249,41 @@ fn prepare_near_query(raw: &str) -> Option<String> {
     fts5_query_parses(&query).then_some(query)
 }
 
+/// Keep an explicit column filter on every term in the parenthesized expression.
+fn prepare_grouped_column_query(raw: &str) -> Option<String> {
+    if !raw.contains('(') || !raw.contains(':') {
+        return None;
+    }
+    let mut has_group = false;
+    let mut query = String::with_capacity(raw.len());
+    for (index, part) in raw.split('"').enumerate() {
+        if index > 0 {
+            query.push('"');
+        }
+        if !index.is_multiple_of(2) {
+            query.push_str(part);
+            continue;
+        }
+        // FTS5 allows whitespace around the colon. A qualifier can begin a
+        // token or sit immediately inside another parenthesized expression.
+        let mut rest = part;
+        while let Some((before, after)) = rest.split_once(':') {
+            let trimmed = before.trim_end();
+            let column = trimmed
+                .rsplit(|ch: char| ch == '(' || ch.is_whitespace())
+                .next()?;
+            let columns = content_column_set(&column.to_ascii_lowercase())?;
+            query.push_str(&before[..trimmed.len() - column.len()]);
+            query.push_str(columns);
+            query.push(':');
+            has_group |= after.trim_start().starts_with('(');
+            rest = after;
+        }
+        query.push_str(rest);
+    }
+    (has_group && fts5_query_parses(&query)).then_some(query)
+}
+
 fn fts5_query_tokens(raw: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut quotes_left = raw.bytes().filter(|byte| *byte == b'"').count();
@@ -316,6 +350,8 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 /// because the expander reproduces it faithfully.
 /// Quoted queries also stay on the primary stream: extracting each CJK run
 /// independently would discard the phrase's order and adjacency constraints.
+/// Grouped column filters also stay on the primary stream. Independent runs
+/// would lose the group's qualifier after the first term.
 ///
 /// A leading `title:` / `body:` qualifier is carried onto every phrase emitted
 /// for the run.
@@ -329,6 +365,7 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
     let bounded = bounded_query_text(raw);
     if bounded.contains('"')
         || prepare_near_query(&bounded).is_some()
+        || prepare_grouped_column_query(&bounded).is_some()
         || bounded
             .split_whitespace()
             .any(|t| matches!(t, "AND" | "NOT" | "NEAR"))
@@ -1402,6 +1439,44 @@ mod tests {
                 assert_parses(&prepared);
             }
         }
+    }
+
+    #[test]
+    fn column_filter_applies_to_an_entire_parenthesized_expression() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE fts USING fts5(title, body, title_parts, body_parts);
+             INSERT INTO fts VALUES ('alpha', '', 'alpha', '');
+             INSERT INTO fts VALUES ('new-project', '', 'new project', '');
+             INSERT INTO fts VALUES ('other', 'alpha project', 'other', 'alpha project');",
+        )
+        .unwrap();
+        for expression in [
+            "title:(alpha OR project)",
+            "title: ( alpha OR project )",
+            "title : (alpha OR project)",
+            "TITLE :(alpha OR project)",
+            r#"title:("alpha" OR project)"#,
+        ] {
+            let query = prepare_fts5_query(expression);
+            assert!(query.starts_with("{title title_parts}:"), "{query}");
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1 ORDER BY rowid")
+                .unwrap();
+            let matches: Vec<i64> = stmt
+                .query_map([query], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(matches, [1, 2], "{expression}");
+        }
+        assert_eq!(
+            prepare_fts5_query(r#"body:(title:alpha OR "status: active")"#),
+            r#"{body body_parts}:({title title_parts}:alpha OR "status: active")"#
+        );
+        assert_eq!(prepare_cjk_fts5_query("title:(東京 OR 大阪)"), None);
+        assert_eq!(prepare_cjk_fts5_query("TITLE : (東京 OR 大阪)"), None);
+        assert_eq!(prepare_cjk_fts5_query("body:(إدارة OR تشغيل)"), None);
     }
 
     // --- issue #953: configurable stopword list -----------------------
