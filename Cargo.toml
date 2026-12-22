@@ -121,6 +121,8 @@ toml_edit = "0.22"
 secrecy = { version = "0.10", features = ["serde"] }
 subtle = "2"
 getrandom = "0.4"
+# Build script only: compiles the Windows version resource SignPath requires.
+embed-resource = "3.0.12"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 
 # Storage.

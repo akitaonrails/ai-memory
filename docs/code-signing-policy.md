@@ -1,28 +1,25 @@
 # Code signing policy
 
-**Status: ai-memory releases are not code signed yet.** The project intends to
-sign its Windows releases through SignPath Foundation, which gives open source
-projects a certificate at no cost. The project applied on 2026-12-20 and is
-waiting for a decision, so no certificate has been granted. Until a release's
-notes say it is signed, treat every `ai-memory.exe` as unsigned and
-[check its checksum](#checking-a-download-today). Progress is tracked in
-[#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
+**Status: Windows releases starting with 3.8.1 are code signed.** The
+`ai-memory.exe` in those releases is signed through SignPath Foundation, which
+gives open source projects a certificate at no cost. The project applied on
+2026-12-20 and the Foundation accepted it. Releases up to and including 3.8.0
+are unsigned, so [check their checksum](#checking-a-download-today). Progress
+is tracked in [#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
 
-The rest of this page is the policy signed releases will follow, plus the
-privacy and uninstall information the
-[Foundation's conditions](https://signpath.org/terms) ask for, which applies
-now.
+The rest of this page is the policy signed releases follow, plus the privacy and
+uninstall information the [Foundation's conditions](https://signpath.org/terms)
+ask for.
 
 ## Attribution
 
-This applies once the Foundation accepts the project and the first signed
-release is published:
+Signed releases carry this notice:
 
 > Free code signing provided by [SignPath.io](https://about.signpath.io),
 > certificate by [SignPath Foundation](https://signpath.org)
 
-Windows will then show "SignPath Foundation" as the publisher of
-`ai-memory.exe`, because the certificate is issued to the Foundation.
+Windows shows "SignPath Foundation" as the publisher of `ai-memory.exe`,
+because the certificate is issued to the Foundation.
 
 ## Team roles
 
@@ -39,14 +36,16 @@ vouches for what those produce. Pull requests merged before that date may not ha
 a GitHub review recorded.
 
 Every account in the table must use multi-factor authentication. It is on for the
-GitHub account. The SignPath account does not exist yet and will have it from the
-day it is created.
+GitHub account. The SignPath account signs in with that GitHub account.
+Signing requests are submitted by a SignPath CI user that can only submit, and
+the approver approves each release-signing request by hand.
 
 ## What gets signed
 
 - Only `ai-memory.exe`, built from this repository by the
-  [`release` workflow](https://github.com/akitaonrails/ai-memory/blob/main/.github/workflows/release.yml)
-  on a GitHub-hosted runner, from a version tag.
+  [`windows-release` workflow](https://github.com/akitaonrails/ai-memory/blob/main/.github/workflows/windows-release.yml)
+  that the [`release` workflow](https://github.com/akitaonrails/ai-memory/blob/main/.github/workflows/release.yml)
+  calls, on a GitHub-hosted runner, from a version tag.
 - Each release needs its own manual approval. The approver checks that the
   request comes from that workflow and from the release's tag and commit.
 - Binaries from other projects are never signed with this certificate. The
@@ -119,6 +118,8 @@ configuration, tokens and downloaded models. Then delete
 
 ## Checking a download today
 
+Signed releases can also be checked with `Get-AuthenticodeSignature`; the
+publisher shows as SignPath Foundation. Checksums still apply to every release.
 Every release archive has a `.sha256` file beside it, and `install.ps1`,
 `ai-memory upgrade` and Scoop all refuse an archive that does not match. To check
 one by hand, follow
@@ -129,6 +130,6 @@ identify a publisher the way a signature does.
 ## Reporting a problem
 
 Report a vulnerability privately as described in
-[`SECURITY.md`](../SECURITY.md). Once releases are signed, you can also report
+[`SECURITY.md`](../SECURITY.md). You can also report
 a signed file that breaks the Foundation's rules to
 [support@signpath.io](mailto:support@signpath.io).
