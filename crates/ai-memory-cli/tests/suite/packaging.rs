@@ -427,6 +427,15 @@ fn release_yml_staged_top_levels_are_upgrade_allowlisted() {
         staged.contains("hooks") && staged.contains("docs") && staged.contains("crates"),
         "sanity: release.yml must still stage shared top-levels; got {staged:?}"
     );
+    // The Windows zip is staged in the reusable workflow release.yml calls.
+    let windows = read_repo(".github/workflows/windows-release.yml");
+    let windows_staged = release_yml_staged_top_levels(&windows);
+    assert!(
+        windows_staged.contains("ai-memory.exe") && windows_staged.contains("README.md"),
+        "sanity: windows-release.yml must still stage the Windows zip; got {windows_staged:?}"
+    );
+    let staged: std::collections::BTreeSet<String> =
+        staged.into_iter().chain(windows_staged).collect();
 
     let upgrade = read_repo("crates/ai-memory-cli/src/commands/upgrade.rs");
     let dirs = const_str_slice_body(&upgrade, "RELEASE_SUPPORT_DIRS");
@@ -2281,6 +2290,11 @@ fn github_actions_are_pinned_to_full_commits() {
                 continue;
             };
             let spec = uses_rhs.split_whitespace().next().unwrap_or("");
+            // A reusable workflow from this repository runs at the caller's
+            // own commit, so it has nothing to pin.
+            if spec.starts_with("./.github/workflows/") {
+                continue;
+            }
             let Some((target, reference)) = spec.split_once('@') else {
                 panic!("{path} action is missing @commit pin: {line}");
             };

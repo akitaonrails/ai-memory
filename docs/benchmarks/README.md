@@ -13,6 +13,8 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 
 | date | dataset | mode | overall hit@5 | file |
 |---|---|---|---|---|
+| **2026-12-22** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.0 release)** | **0.953** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
+| **2026-12-22** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.0 release)** | **0.943** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
 | **2026-12-21** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.7 release)** | **0.953** | [longmemeval-s-3.7.7-release.md](longmemeval-s-3.7.7-release.md) |
 | **2026-12-21** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.7 release)** | **0.940** | [longmemeval-s-3.7.7-release.md](longmemeval-s-3.7.7-release.md) |
 | **2026-12-21** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.6 release)** | **0.953** | [longmemeval-s-3.7.6-release.md](longmemeval-s-3.7.6-release.md) |
@@ -56,6 +58,11 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 | 2026-09-01 | LongMemEval-S (v1) | local embeddings (2.0 default, prior) | 0.823 | [longmemeval-s-2026-09-01-local.md](longmemeval-s-2026-09-01-local.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm, stopword-filtered FTS (prior) | 0.668 | [longmemeval-s-2026-09-01-fts.md](longmemeval-s-2026-09-01-fts.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm (pre-2.0 FTS) | 0.617 | [longmemeval-s-2026-09-01.md](longmemeval-s-2026-09-01.md) |
+
+The 3.8.0 minor-release run matched 3.7.7's FTS numbers in every slice. Local
+`hit@5` moved from 0.940 to 0.943 and local `hit@1` from 0.755 to 0.766; local
+query p95 rose from 312 to 354 ms, tracked for 3.9 in #3143. See the
+[3.8.0 release report](longmemeval-s-3.8.0-release.md).
 
 The 3.7.7 patch-release run matched 3.7.6's FTS numbers in every slice. Local
 `hit@5` stayed at 0.940 and local `hit@1` moved from 0.757 to 0.755, within
