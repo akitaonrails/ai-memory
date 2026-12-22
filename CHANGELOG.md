@@ -23,7 +23,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed retrieval comparisons omitting the document embedding cache setting.
   A/B reports and `retrieval-compare` now mark each side that recorded
-  the cache as enabled. (#3143)
+  the cache as enabled. (#3149)
 
 ## [3.8.1] - 2026-12-22
 
