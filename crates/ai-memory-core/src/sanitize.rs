@@ -483,7 +483,7 @@ const PRIVATE_KEY_TIER_END: usize = 2;
 /// Exclusive end index of Tier 2 (credential/token rules: `bearer_token`
 /// through `url_credentials`, stopping before `auth_header`) in
 /// [`BUILTIN_PATTERNS`].
-const CREDENTIAL_TIER_END: usize = 23;
+const CREDENTIAL_TIER_END: usize = 24;
 
 /// The value half of the `env_secret` rules.
 ///
@@ -559,6 +559,14 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // `ghs_` (server-to-server / Actions), `ghr_` (refresh).
     (r"gh[pousr]_[A-Za-z0-9]{20,}", "github_token"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "github_token"),
+    // A short-term Amazon Bedrock API key: `bedrock-api-key-` and a base64
+    // presigned URL (https://github.com/aws/aws-bedrock-token-generator-python,
+    // "Token Format"). Long-term keys have no documented shape and are caught
+    // by the `AWS_BEARER_TOKEN_BEDROCK` assignment rule.
+    (
+        r"bedrock-api-key-[A-Za-z0-9+/=]{32,}(?:&Version=[0-9]+)?",
+        "bedrock_key",
+    ),
     // GitLab's token prefixes, from
     // <https://docs.gitlab.com/security/tokens/#token-prefixes>: `glpat-` for
     // personal, project, group and impersonation tokens, then deploy
@@ -1743,6 +1751,22 @@ mod tests {
         }
         // The control: naming the variable without a value stays readable.
         let keep = "set AWS_BEARER_TOKEN_BEDROCK before running llm-test";
+        assert_eq!(s().scrub(keep), keep);
+    }
+
+    /// A short-term Bedrock key printed on its own (a token generator's output,
+    /// `echo $AWS_BEARER_TOKEN_BEDROCK`) carries no variable name to match.
+    #[test]
+    fn scrubs_a_bare_short_term_bedrock_key() {
+        // FAKE shape, not a real value.
+        let key = format!("bedrock-api-key-{}&Version=1", "RkFLRWZha2VGQUtF".repeat(4));
+        let out = s().scrub(&format!("token: {key}"));
+        assert!(!out.contains("RkFLRWZha2VGQUtF"), "{out}");
+        assert!(out.contains("[REDACTED:"), "{out}");
+        let out = s().scrub(&key);
+        assert_eq!(out, "[REDACTED:bedrock_key]");
+        // The control: the prefix named in prose stays readable.
+        let keep = "short-term keys start with bedrock-api-key- and last 12 hours";
         assert_eq!(s().scrub(keep), keep);
     }
 
