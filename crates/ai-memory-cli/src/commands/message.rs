@@ -82,6 +82,10 @@ struct PopMessageResponse {
 #[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    /// Echoed by a server that addressed the message to one session (#2745).
+    /// An older server ignores the field and queues mail any session can pop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<String>,
     /// Echoed by a server that queued broadcast mail (#2855). An older
@@ -209,6 +213,23 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
         },
     )
     .await?;
+    // The server echoes the id it resolved, so resolve the flag the same way.
+    let to_session = args
+        .to_session
+        .as_deref()
+        .map(|raw| ai_memory_core::SessionId::from_native(raw.trim()).to_string());
+    if to_session.is_some() && resp.to_session != to_session {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-address-session",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
     if let Some(label) = to_environment.as_ref()
         && resp.to_environment.as_deref() != Some(label.as_str())
     {
@@ -1248,6 +1269,66 @@ mod tests {
             error.to_string().contains("--workspace was passed empty"),
             "unexpected error: {error}"
         );
+    }
+
+    /// `--to-session` (#3112): a server that does not echo the address (an
+    /// older one queues mail any session can pop) is an error naming the
+    /// queued id and how to retract it. The echo is the resolved id, so a
+    /// native id and any spelling of a UUID match it. Control: a send that
+    /// names no session needs no echo.
+    #[tokio::test]
+    async fn send_requires_the_server_to_confirm_a_session_address() {
+        let endpoint = serve(Router::new().route(
+            "/messages/send",
+            post(|Json(request): Json<Value>| async move {
+                let mut reply = json!({"message_id": "queued-session"});
+                if let Some(raw) = request["to_session"].as_str()
+                    && raw != "ignored-by-an-older-server"
+                {
+                    let session = ai_memory_core::SessionId::from_native(raw.trim());
+                    reply["to_session"] = json!(session.to_string());
+                }
+                Json(reply)
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |to_session: Option<&str>| MessageSendArgs {
+            from_workspace: Some("team".into()),
+            from_project: Some("sender".into()),
+            to_workspace: "team".into(),
+            to_project: "receiver".into(),
+            subject: None,
+            nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
+            evidence: None,
+            to_session: to_session.map(str::to_owned),
+            body: Some("Rebase your branch".into()),
+            json: true,
+            expires_at: None,
+            broadcast: false,
+        };
+        for confirmed in [
+            None,
+            Some("native-session"),
+            Some("ABCDEF00-0000-4000-8000-00000000ABCD"),
+        ] {
+            send(&config, args(confirmed)).await.unwrap();
+        }
+        let error = send(&config, args(Some("ignored-by-an-older-server")))
+            .await
+            .unwrap_err()
+            .to_string();
+        for expected in ["--to-session", "queued-session", "message cancel"] {
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     /// `--to-environment` (#3008) is checked before any request, and a server

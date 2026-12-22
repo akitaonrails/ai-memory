@@ -91,6 +91,7 @@ cli-message-broadcast = { "    " }broadcast: every session can pop it once
 cli-message-broadcast-claimed = { "    " }broadcast: you already popped it
 cli-message-server-does-not-filter-claimable-mail = this server does not support --claimable-only; upgrade it, or list without the flag
 cli-message-server-does-not-broadcast = this server does not support --broadcast and queued message { $value0 } as ordinary mail that one session can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
+cli-message-server-does-not-address-session = this server does not support --to-session and queued message { $value0 } as mail any session can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
 cli-message-server-does-not-route-environment = this server does not support --to-environment and queued message { $value0 } as mail any environment can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
 cli-message-invalid-expiry = --expires-at must be a future RFC 3339 timestamp or YYYY-MM-DD date
 cli-message-unconfirmed-expiry = the server queued message { $value0 } but did not confirm --expires-at. It may remain available indefinitely. Retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server

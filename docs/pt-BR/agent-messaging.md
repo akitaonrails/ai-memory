@@ -131,6 +131,11 @@ exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
 apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
 ela nunca vira mensagem compartilhada.
 
+`/messages/send` devolve em `to_session` o endereço que gravou, e a CLI o
+confere. Um servidor antigo ignora o campo e enfileira uma mensagem que
+qualquer sessão pode retirar, então a CLI sai com um erro que nomeia a
+mensagem enfileirada e o comando `message cancel` que a cancela.
+
 ### Endereçando um ambiente
 
 `to_agent` nomeia um harness e `to_session` nomeia uma sessão viva. Nenhum dos
