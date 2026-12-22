@@ -53,7 +53,8 @@ available for harnesses you never launch through `run`.
 A jailed launch, whether the `--jail` re-exec or a jail you started by hand
 (`ai-jail ... -- ai-memory run <harness>`), runs with auto-wiring off: the jail's
 private home is not the harness's real config home. Wire each harness once with
-an unjailed `ai-memory run <harness>` (or `ai-memory setup`) first.
+an unjailed `ai-memory run <harness>` (or `ai-memory setup`) first;
+`ai-memory run --jail <harness>` reminds you while that harness still needs it.
 
 The launcher resolves its executable name through `PATH` directly. It does
 not go through an interactive shell, so a `claude` defined only as a shell
