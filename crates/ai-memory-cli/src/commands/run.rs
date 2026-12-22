@@ -4610,7 +4610,11 @@ fn own_native_session(
             && let Some(linked) = server_status
                 .filter(|status| status.native_session_linked)
                 .and_then(|status| status.native_session_id.as_deref())
-            && antigravity_replaced_sessions(home, cwd, plan.session_dir.as_deref(), linked, None)?
+            && linked != expected
+            // An unreadable history only means no `/clear` can be proven, so
+            // the run keeps the session it launched, as it did before.
+            && antigravity_replaced_sessions(home, cwd, plan.session_dir.as_deref(), linked, None)
+                .unwrap_or_default()
                 .contains(&expected)
         {
             return Ok(Some(
@@ -15515,6 +15519,41 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn antigravity_resume_keeps_its_session_when_the_clear_history_cannot_be_read() {
+        // A `/clear` can only move a resumed run when the history proves it. A
+        // checkout that no longer resolves must leave the launched session.
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join("agy");
+        std::fs::create_dir_all(store.join("conversations")).unwrap();
+        std::fs::write(store.join("history.jsonl"), "{}\n").unwrap();
+        let mut plan =
+            build_launch_plan(ManagedHarness::Antigravity, None, Vec::new(), None).unwrap();
+        plan.session_dir = Some(store.join("conversations"));
+        let expected = "0b8f6c2e-5d1a-4c3e-9f7a-1e2d3c4b5a69";
+        plan.expected_session_id = Some(expected.into());
+        let status = ManagedRunStatus {
+            run_id: ManagedRunId::new(),
+            workstream_id: WorkstreamId::new(),
+            agent: AgentKind::AntigravityCli,
+            native_session_id: Some("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f".into()),
+            native_session_linked: true,
+            context_delivered: false,
+            state: "active".into(),
+        };
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig::default()).unwrap();
+        let own = own_native_session(
+            &plan,
+            ManagedHarness::Antigravity,
+            home.path(),
+            &home.path().join("removed-checkout"),
+            Some(&status),
+            &sanitizer,
+        )
+        .unwrap();
+        assert_eq!(own.as_deref(), Some(expected));
     }
 
     #[tokio::test]

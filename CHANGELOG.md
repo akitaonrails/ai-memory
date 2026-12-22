@@ -637,32 +637,32 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory run opencode` losing assistant replies and tool calls on
   OpenCode 2.6 and later, which store them in a `session_part` table the
   importer did not read. Replies skipped by an earlier import are not added to
-  the ledger afterwards.
+  the ledger afterwards. (#3138)
 - Fixed `ai-memory run opencode` on OpenCode 2 starting without the previous
   harness's context, and other OpenCode sessions having their events refused.
   The shared background service kept reporting the run that had started it.
   Managed launches now use a private `--standalone` server unless you pass
   `--server`, and the plugin ignores a run id inherited by the shared service.
-  Restart a running service with `opencode service restart` after upgrading.
+  Restart a running service with `opencode service restart` after upgrading. (#3138)
 - Fixed `ai-memory run agy` leaving Antigravity's prompts, replies and tool
-  records out of the workstream, so the next harness started without them.
+  records out of the workstream, so the next harness started without them. (#3138)
 - Fixed capture stopping after an in-app `/clear` in a managed `agy` session.
   The run now follows the new conversation and keeps both, while an `agy -p`
   started by the agent still cannot take the run over. Upgrade the server and
-  the client together.
+  the client together. (#3138)
 - Fixed a resumed harness opening without what the other harnesses did since,
   in `ai-memory run`. A pending handoff its ended session could not claim also
   withheld the workstream history, and Antigravity asked for that history only
-  once per conversation.
+  once per conversation. (#3138)
 - Fixed Claude Code receiving no workstream history when it did not fit whole in
   its 10,000-character hook limit. It now gets the newest messages. A long
   message is shortened in the middle, there and in the stored index, so the
-  point where the work stopped is kept.
+  point where the work stopped is kept. (#3138)
 - Fixed `ai-memory run codex` reporting to another run when Codex's shared
   background daemon had been started by a managed launch that was still open.
   Managed interactive launches now add `--no-daemon` when the installed Codex
   supports it, unless you pass `--remote`. Those sessions are not reachable
-  through the daemon's remote control.
+  through the daemon's remote control. (#3138)
 
 ## [3.7.8] - 2026-12-21
 

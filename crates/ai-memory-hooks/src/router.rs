@@ -3367,7 +3367,11 @@ async fn fetch_and_accept_handoff_at_for_caller(
                         state
                             .writer
                             .accept_startup_context(None, Some(managed.run_id), None, busy_since)
-                            .await?
+                            .await
+                            .unwrap_or_else(|e| {
+                                warn!(error = %e, "ledger-only startup claim failed");
+                                ai_memory_store::StartupContextAcceptance::default()
+                            })
                     }
                     _ => ai_memory_store::StartupContextAcceptance::default(),
                 }
