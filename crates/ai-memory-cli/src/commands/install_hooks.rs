@@ -5077,7 +5077,8 @@ fn replace_opencode_anchor(haystack: &str, from: &str, to: &str, what: &str) -> 
 /// The shared `opencode serve --service` process serves every project and keeps
 /// the environment of whichever launch started it, so a managed run id there
 /// belongs to at most one of its sessions. Managed launches use a private
-/// server instead.
+/// server instead. OpenCode documents which environment each one uses:
+/// <https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/network.mdx>.
 const OPENCODE2_SHARED_SERVICE_ENV: &str = r#"if (process.argv.includes("--service")) {
   delete process.env.AI_MEMORY_RUN_ID;
   delete process.env.AI_MEMORY_WORKSTREAM_ID;

@@ -7722,6 +7722,7 @@ fn export_opencode2(
 /// message's `content[]` there, leaving `content: []` in `session_message`.
 /// Part shapes and order are unchanged, and `experimental.part_rows = false`
 /// still writes them inline, so both layouts can share one store.
+/// <https://github.com/anomalyco/opencode/blob/dev/packages/core/src/database/migration/20261029002625_session_part.ts>
 struct Opencode2Parts<'c> {
     /// `None` for a store that predates the table.
     statements: Option<(rusqlite::Statement<'c>, rusqlite::Statement<'c>)>,

@@ -745,7 +745,9 @@ fn has_claude_bypass_settings(args: &[OsString]) -> bool {
 /// report that launch's run id for every later session. Under ai-jail it can
 /// also outlive the jailed client and create tool processes outside the jail's
 /// PID namespace. A private `--standalone` server has this launch's
-/// environment and ends with it. An explicit `--server` remains authoritative:
+/// environment and ends with it
+/// (<https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/network.mdx>).
+/// An explicit `--server` remains authoritative:
 /// it deliberately selects an external service and must not be silently
 /// overridden.
 ///
