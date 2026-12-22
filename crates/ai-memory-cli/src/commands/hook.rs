@@ -1416,22 +1416,44 @@ fn should_process_hook_event(agent: AgentKind, event: &str, raw: &serde_json::Va
     antigravity_boundary(agent, event, raw) != AntigravityBoundary::LaterInvocation
 }
 
+/// The SessionStart `source` of an Antigravity conversation that an in-app
+/// `/clear` opened: `clear:<replaced conversation id>`. Its hook payload does
+/// not say how a conversation started, and a nested `agy -p` looks the same,
+/// so the server checks the replaced id against the run before moving it.
+fn antigravity_clear_source(home: Option<&Path>, raw: &serde_json::Value) -> Option<String> {
+    let conversation = raw.get("conversationId")?.as_str()?;
+    let workspace = raw
+        .get("workspacePaths")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|path| !path.trim().is_empty())?;
+    ai_memory_workstream::antigravity_cleared_from(home?, Path::new(workspace), None, conversation)
+        .ok()
+        .flatten()
+        .map(|(replaced, _)| format!("clear:{replaced}"))
+}
+
 /// `<data_dir>/briefed/agy-start-<conversationId>`, which records that an
 /// Antigravity conversation already started; `None` without a conversation id.
+/// A managed run that resumes the conversation starts it again, or it would
+/// never receive what the other harnesses did in between.
 fn antigravity_conversation_start_marker(
     data_dir: &Path,
     raw: &serde_json::Value,
+    managed_run: Option<&str>,
 ) -> Option<PathBuf> {
     let conversation = raw
         .get("conversationId")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
-    Some(
-        data_dir
-            .join("briefed")
-            .join(format!("agy-start-{}", sanitize_briefed_key(conversation))),
-    )
+    let mut name = format!("agy-start-{}", sanitize_briefed_key(conversation));
+    if let Some(run) = managed_run.map(str::trim).filter(|run| !run.is_empty()) {
+        name.push('@');
+        name.push_str(&sanitize_briefed_key(run));
+    }
+    Some(data_dir.join("briefed").join(name))
 }
 
 /// Claims an Antigravity conversation's start atomically. `create_new` lets
@@ -2553,6 +2575,7 @@ where
         let marker = antigravity_conversation_start_marker(
             &resolve_data_dir_with(data_dir.as_deref(), &runtime_env),
             &json,
+            runtime_lookup("AI_MEMORY_RUN_ID").as_deref(),
         );
         let started = match &marker {
             Some(marker) => !claim_conversation_start(marker),
@@ -2603,6 +2626,17 @@ where
     if agent_kind == AgentKind::AntigravityCli
         && ai_memory_hooks::enrich_antigravity_step_output(&mut json, hook_event, home.as_deref())
     {
+        payload = serde_json::to_string(&json)?;
+    }
+    let antigravity_clear = (agent_kind == AgentKind::AntigravityCli
+        && hook_event == HookEvent::SessionStart
+        && runtime_lookup(MANAGED_RUN_ENV).is_some())
+    .then(|| antigravity_clear_source(home.as_deref(), &json))
+    .flatten();
+    if let Some(source) = &antigravity_clear
+        && let Some(body) = json.as_object_mut()
+    {
+        body.insert("source".into(), source.as_str().into());
         payload = serde_json::to_string(&json)?;
     }
     // The Codex hook supplies the label from the local index, never from stdin.
@@ -3326,10 +3360,14 @@ where
             }
             let client = build_client();
             let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
-            let native_session_qs = canonical_session_id.as_deref().map_or_else(
+            let mut native_session_qs = canonical_session_id.as_deref().map_or_else(
                 || session_qs.clone(),
                 |session_id| format!("&session_id={}", url_encode(session_id)),
             );
+            if let Some(source) = &antigravity_clear {
+                native_session_qs.push_str("&source=");
+                native_session_qs.push_str(&url_encode(source));
+            }
             // Hook-driven workstream attach (#2113) is Claude-only for now and
             // needs the host-computed repository fingerprints the server cannot
             // derive. Compute them only here, on the once-per-session SessionStart
@@ -10083,9 +10121,18 @@ mod tests {
         assert_eq!(
             antigravity_conversation_start_marker(
                 dir,
-                &serde_json::json!({"conversationId": "a/b"})
+                &serde_json::json!({"conversationId": "a/b"}),
+                None
             ),
             Some(dir.join("briefed").join("agy-start-a_b"))
+        );
+        assert_eq!(
+            antigravity_conversation_start_marker(
+                dir,
+                &serde_json::json!({"conversationId": "a/b"}),
+                Some("run/1")
+            ),
+            Some(dir.join("briefed").join("agy-start-a_b@run_1"))
         );
         for raw in [
             serde_json::json!({}),
@@ -10093,7 +10140,7 @@ mod tests {
             serde_json::json!({"conversationId": 7}),
         ] {
             assert!(
-                antigravity_conversation_start_marker(dir, &raw).is_none(),
+                antigravity_conversation_start_marker(dir, &raw, Some("run")).is_none(),
                 "{raw}"
             );
         }

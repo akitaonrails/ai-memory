@@ -557,18 +557,22 @@ async fn workstream_content_is_scrubbed_before_the_store_cap() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let run = prepare(&store).await;
-    // The key starts 18 bytes before the truncation cut (the cap minus the
-    // ellipsis reserve): capping first would keep `sk-` plus 15 characters,
+    // The key starts 18 bytes before the cut that ends the kept start of a
+    // capped message: capping first would keep `sk-` plus 15 characters,
     // one short of the 16 the pattern needs, leaking the prefix verbatim.
     // The key follows a space, since the rule skips an `sk-` glued to a
     // letter. The space before the tail keeps the greedy key pattern from swallowing
     // the tail, so the scrubbed text still crosses the cap.
+    let cut =
+        ai_memory_core::truncate_utf8_bytes_head_tail(&"x".repeat(CONTENT_CAP + 1), CONTENT_CAP)
+            .find("\n...[truncated")
+            .unwrap();
     let mut hostile = event("straddling", "record-1", json!({}));
     hostile.content = format!(
         "{} sk-{} {}",
-        "x".repeat(CONTENT_CAP - 22),
+        "x".repeat(cut - 19),
         "A".repeat(40),
-        "y".repeat(2 * 1024),
+        "y".repeat(CONTENT_CAP),
     );
     let mut control = event("control", "record-2", json!({}));
     control.content = "plain ledger note".into();
@@ -601,7 +605,7 @@ async fn workstream_content_is_scrubbed_before_the_store_cap() {
         "cap-straddling credential prefix leaked"
     );
     assert!(
-        content.ends_with('…'),
+        content.contains("...[truncated"),
         "scrubbed content must still cross the cap and be truncated"
     );
     assert!(
@@ -617,6 +621,49 @@ async fn workstream_content_is_scrubbed_before_the_store_cap() {
         )
         .unwrap();
     assert_eq!(control, "plain ledger note");
+}
+
+/// The next harness resumes from how the last answer ended, so a capped
+/// message keeps its ending. Recovery replays the full message against the
+/// stored row, including one an earlier release cut at the end.
+#[tokio::test]
+async fn a_capped_message_keeps_its_ending_and_stays_recoverable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let run = prepare(&store).await;
+    let mut long = event("long", "record-1", json!({}));
+    long.content = format!("OPENING {} ENDING", "detail ".repeat(4_000));
+    let mut batch = finish(run.run_id, vec![long.clone()]);
+    batch.complete = true;
+    batch.exit_code = Some(0);
+    store
+        .writer
+        .finish_workstream_run(local_authority(), batch.clone())
+        .await
+        .unwrap();
+    let conn = Connection::open(store.db_path()).unwrap();
+    let stored: String = conn
+        .query_row("SELECT content FROM workstream_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(stored.starts_with("OPENING") && stored.ends_with("ENDING"));
+    assert!(stored.len() <= 16 * 1024);
+
+    let old = ai_memory_core::truncate_utf8_bytes(&long.content, 16 * 1024);
+    for (content, admitted) in [
+        (stored, true),
+        (old, true),
+        ("another message".to_owned(), false),
+    ] {
+        conn.execute("UPDATE workstream_events SET content = ?1", [&content])
+            .unwrap();
+        let recovered = store
+            .writer
+            .recover_expired_workstream_run(local_authority(), batch.clone())
+            .await;
+        assert_eq!(recovered.is_ok(), admitted, "{recovered:?}");
+    }
 }
 
 /// A single-user (no database users) caller: the finish gate admits it, so

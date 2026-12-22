@@ -119,6 +119,7 @@ pub enum TranscriptCapability {
     /// The native store can export a normalized visible-event transcript.
     Export,
     /// Recovery can only rely on lifecycle events retained in the hook spool.
+    /// A live run may still import the transcript: it needs no exact end bound.
     SpoolOnly,
 }
 
@@ -792,17 +793,19 @@ fn has_claude_bypass_settings(args: &[OsString]) -> bool {
     })
 }
 
-/// Keep OpenCode's server and tool processes inside an ai-jail lifecycle.
+/// Give a managed OpenCode V2 launch a server of its own.
 ///
 /// OpenCode V2 normally delegates to a shared per-user service. That service
-/// can outlive the jailed client and create tool processes outside the jail's
-/// PID namespace. A private `--standalone` server stays inside the namespace,
-/// so Linux tears down its remaining descendants when the jail exits. An
-/// explicit `--server` remains authoritative: it deliberately selects an
-/// external service and must not be silently overridden.
+/// keeps the environment of whichever launch started it, so its plugin would
+/// report that launch's run id for every later session. Under ai-jail it can
+/// also outlive the jailed client and create tool processes outside the jail's
+/// PID namespace. A private `--standalone` server has this launch's
+/// environment and ends with it. An explicit `--server` remains authoritative:
+/// it deliberately selects an external service and must not be silently
+/// overridden.
 ///
 /// Returns whether `--standalone` was added.
-pub fn apply_jail_process_isolation(harness: ManagedHarness, args: &mut Vec<OsString>) -> bool {
+pub fn apply_opencode_private_server(harness: ManagedHarness, args: &mut Vec<OsString>) -> bool {
     if harness != ManagedHarness::OpenCode2
         || launch_mode(harness, args) != LaunchMode::Session
         || has_flag(args, &["--standalone", "--server"])
@@ -811,6 +814,31 @@ pub fn apply_jail_process_isolation(harness: ManagedHarness, args: &mut Vec<OsSt
     }
     args.push(OsString::from("--standalone"));
     true
+}
+
+/// Where `--no-daemon` belongs in a managed Codex launch's final arguments, or
+/// `None` when the launch must not get it.
+///
+/// Interactive Codex joins a shared app-server daemon, whose clients "use the
+/// environment inherited when the daemon started"
+/// (<https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md>).
+/// Its hooks would report the run that started it, not this one. `exec` never
+/// uses the daemon, `agents` and `queue` are about the daemon's own sessions,
+/// and an explicit `--remote` selects a server on purpose.
+#[must_use]
+pub fn codex_no_daemon_position(harness: ManagedHarness, args: &[OsString]) -> Option<usize> {
+    if harness != ManagedHarness::Codex
+        || launch_mode(harness, args) != LaunchMode::Session
+        || codex_exec(args)
+        || ["agents", "queue", "migrate-rollouts", "migrate-nfs-db"]
+            .iter()
+            .any(|command| first_arg_is(args, command))
+        || has_flag(args, &["--no-daemon", "--remote"])
+    {
+        return None;
+    }
+    let subcommand = first_arg_is(args, "resume") || first_arg_is(args, "fork");
+    Some(usize::from(subcommand))
 }
 
 /// Whether a native invocation may use ai-memory's one-time adoption prompt.
@@ -3259,9 +3287,9 @@ mod tests {
     }
 
     #[test]
-    fn jailed_opencode_uses_a_private_server_by_default() {
+    fn managed_opencode_uses_a_private_server_by_default() {
         let mut interactive = Vec::new();
-        assert!(apply_jail_process_isolation(
+        assert!(apply_opencode_private_server(
             ManagedHarness::OpenCode2,
             &mut interactive
         ));
@@ -3270,7 +3298,7 @@ mod tests {
         let mut run = ["run", "inspect this checkout"]
             .map(OsString::from)
             .to_vec();
-        assert!(apply_jail_process_isolation(
+        assert!(apply_opencode_private_server(
             ManagedHarness::OpenCode2,
             &mut run
         ));
@@ -3281,14 +3309,14 @@ mod tests {
     }
 
     #[test]
-    fn jailed_opencode_preserves_explicit_server_selection() {
+    fn managed_opencode_preserves_explicit_server_selection() {
         for original in [
             vec!["--standalone"],
             vec!["--server", "http://127.0.0.1:4096"],
             vec!["run", "--server=http://127.0.0.1:4096", "inspect"],
         ] {
             let mut args = original.iter().map(OsString::from).collect::<Vec<_>>();
-            assert!(!apply_jail_process_isolation(
+            assert!(!apply_opencode_private_server(
                 ManagedHarness::OpenCode2,
                 &mut args
             ));
@@ -3297,27 +3325,53 @@ mod tests {
     }
 
     #[test]
-    fn jail_process_isolation_ignores_utilities_and_other_harnesses() {
+    fn opencode_private_server_ignores_utilities_and_other_harnesses() {
         let mut service = ["service", "status"].map(OsString::from).to_vec();
-        assert!(!apply_jail_process_isolation(
+        assert!(!apply_opencode_private_server(
             ManagedHarness::OpenCode2,
             &mut service
         ));
         assert_eq!(strings(&service), ["service", "status"]);
 
         let mut codex = Vec::new();
-        assert!(!apply_jail_process_isolation(
+        assert!(!apply_opencode_private_server(
             ManagedHarness::Codex,
             &mut codex
         ));
         assert!(codex.is_empty());
 
         let mut opencode_v1 = Vec::new();
-        assert!(!apply_jail_process_isolation(
+        assert!(!apply_opencode_private_server(
             ManagedHarness::OpenCode,
             &mut opencode_v1
         ));
         assert!(opencode_v1.is_empty());
+    }
+
+    #[test]
+    fn managed_codex_leaves_the_shared_daemon_only_for_its_own_sessions() {
+        let position = |harness, args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            codex_no_daemon_position(harness, &args)
+        };
+        for (args, expected) in [
+            (&[][..], Some(0)),
+            (&["fix the bug"][..], Some(0)),
+            (&["-m", "some-model"][..], Some(0)),
+            (&["resume", "codex-id"][..], Some(1)),
+            (&["fork", "--last"][..], Some(1)),
+            (&["exec", "inspect"][..], None),
+            (&["e", "inspect"][..], None),
+            (&["agents"][..], None),
+            (&["queue", "codex-id"][..], None),
+            (&["app-server", "daemon", "stop"][..], None),
+            (&["--no-daemon"][..], None),
+            (&["resume", "--remote", "ws://127.0.0.1:4500"][..], None),
+            (&["--remote=ws://127.0.0.1:4500"][..], None),
+        ] {
+            assert_eq!(position(ManagedHarness::Codex, args), expected, "{args:?}");
+        }
+        assert_eq!(position(ManagedHarness::Claude, &[]), None);
     }
 
     #[test]

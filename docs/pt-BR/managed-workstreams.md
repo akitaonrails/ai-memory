@@ -17,9 +17,10 @@ de transcrição usam o mesmo endpoint e token de perfil que seus hooks.
 selecionado do checkout, incluindo seu caminho de montagem. Se a rota mudou, execute
 `ai-memory run` naquele checkout para estabelecer o novo vínculo.
 
-No Linux, uma sessão com sandbox ai-jail do OpenCode usa um servidor `--standalone` privado por
-padrão. Isso mantém os processos do seu servidor e ferramentas dentro do namespace de PID do
-ai-jail, de forma que não possam sobreviver à jail. Um `--server` nativo explícito
+Uma sessão gerenciada do OpenCode V2 usa um servidor `--standalone` privado por padrão, de
+forma que seu plugin enxergue esta execução e nenhuma outra. No Linux, a jail também mantém esse
+servidor e os processos de ferramentas dentro do namespace de PID do ai-jail, de forma que não
+possam sobreviver a ela. Um `--server` nativo explícito
 ainda tem precedência, pois seleciona deliberadamente um serviço externo. Os nomes legados
 `opencode2`, `opencode-v2` e `open-code2` forçam o adaptador V2 para scripts
 antigos; eles são aliases de compatibilidade, não um segundo harness OpenCode.
@@ -447,8 +448,8 @@ nativas já vinculadas ao workstream selecionado continuam podendo ser retomadas
 Execuções selecionadas por ID exigem um servidor acessível. O contexto SessionStart e os
 hooks de captura usam o projeto fixado da execução após validar o operador
 iniciador, a concessão (lease) ativa, o harness e a sessão nativa. A inicialização e a vinculação inicial
-também exigem o checkout original. No `SessionStart`, Claude Code (`clear`, `resume`) e
-Codex (`startup`, `clear`, `resume`) podem revincular atomicamente uma execução fixada
+também exigem o checkout original. No `SessionStart`, Claude Code (`clear`, `resume`),
+Codex (`startup`, `clear`, `resume`) e Antigravity (após um `/clear` no aplicativo) podem revincular atomicamente uma execução fixada
 ativa a uma sessão nativa nova ou retomada no mesmo escopo sob as mesmas verificações de
 escopo, operador, checkout, concessão e sessão externa; um daemon compartilhado do Codex
 carregando um ID de execução fixada já encerrada recorre no `SessionStart` à adoção de
@@ -625,16 +626,13 @@ do motor nativo selecionado permanece preservada. OMP, Grok, Antigravity e Copil
 mas não fazem parte do pool automático. A versão principal resolvida do OpenCode contribui com um
 adaptador para o pool, de modo que o armazenamento compartilhado V1/V2 nunca duplica um candidato.
 
-Sessões sem sandbox ai-jail do OpenCode V2 normalmente são executadas em um serviço em segundo plano compartilhado,
-de forma que seu plugin não consegue ver o ambiente da execução gerenciada como plugins em processo
-veem. Etapas gerenciadas do OpenCode V2 iniciam com os seletores de retomada corretos, capturam
-via hooks e importam a transcrição V2 (tudo verificado ao vivo), mas a
-confirmação do delta do ledger (`context_delivered`) não é acionada, pois o
-caminho de aceite requer o ID da execução no hook session-start. Quando isso falha, o
-intervalo é entregue novamente, nunca perdido: uma etapa posterior para outro harness pode receber o intervalo
-novamente. Até que o serviço compartilhado forneça contexto de plugin por invocação, a continuidade
-entre harnesses para o OpenCode V2 chega através do fluxo comum de handoff em vez
-do delta do ledger.
+O OpenCode V2 normalmente delega a um serviço em segundo plano por usuário. Esse serviço mantém o
+ambiente da inicialização que o criou, então um plugin dentro dele informaria o ID daquela execução
+em todas as sessões seguintes, e o servidor recusaria esses eventos e pedidos de contexto. Por isso,
+uma inicialização gerenciada adiciona `--standalone`, a menos que você passe `--server`. O plugin
+gerado também ignora um ID de execução herdado pelo serviço compartilhado, de modo que uma sessão
+aberta com `opencode` puro é capturada como uma sessão comum. Um serviço que já estava em execução
+mantém o plugin antigo até `opencode service restart`.
 
 O modo sem argumentos aceita opções do wrapper, mas não argumentos nativos do harness nem
 `--executable`, porque seu significado depende do harness selecionado. Em um novo
@@ -809,6 +807,25 @@ conexão e seus limites.
    mesmas verificações. Um `resume` é aceito apenas para uma sessão nativa que este
    workstream já possuía e que nenhuma outra execução ativa detenha no momento.
 
+   O `/clear` do Antigravity (ou `/new`) também inicia uma nova conversa, mas a carga útil do
+   hook não informa isso, e um `agy -p` que o agente executa como ferramenta herda o ID da
+   execução e tem a mesma aparência. Por isso, o hook nativo lê o `history.jsonl`, no qual o
+   `agy` registra o comando sob a conversa que ele encerra, e informa essa conversa. O servidor só
+   move uma execução selecionada por ID enquanto ela ainda detém a conversa informada. Ao sair, o
+   inicializador importa e finaliza as conversas encerradas antes da última. Os hooks alternativos
+   de shell e PowerShell não leem o histórico, portanto com eles os eventos após um `/clear`
+   continuam recusados. Voltar a uma conversa anterior com `/resume` dentro do `agy` também não
+   move a execução.
+
+   Um harness ao qual você volta retoma a própria conversa, cuja sessão a execução anterior já
+   encerrou. Ele ainda recebe tudo o que o ledger ganhou desde o seu último turno. Nesse caso, um
+   handoff pendente continua aberto, porque uma sessão encerrada não pode reivindicá-lo. O Claude
+   Code limita a resposta de um hook a 10.000 caracteres, então nele o pacote omite as etapas de
+   ferramentas concluídas e as notas de importação, encurta o checkpoint e depois descarta as
+   mensagens mais antigas. Uma mensagem que ainda assim seja
+   longa demais perde o meio e mantém o final. O instantâneo de recuperação de outra sessão não
+   encerrada e o resumo do perfil só entram se sobrar espaço.
+
    Cada pacote de workstream entregue começa com um marcador de origem versionado. Se o Claude Code
    persistir esse pacote e sua ferramenta `Read` o retornar, o normalizador de transcrições
    do Claude exclui o resultado marcado em vez de alimentar novamente o histórico entregue
@@ -943,9 +960,10 @@ e o que significa a execução degradada, e inicia o harness mesmo assim:
   drena entradas não relacionadas, reexporta a transcrição nativa exata e
   reproduz início de sessão, conteúdo e término de sessão através do caminho de preenchimento
   higienizado existente de `/hook/batch`. Uma reprodução bem-sucedida exclui a
-  quarentena; uma falha a restaura. O armazenamento nativo do Antigravity não tem exportador de
-  transcrição aceito, portanto sua inicialização degradada ainda é registrada explicitamente como
-  somente-spool e a recuperação nunca invoca seu exportador. Suas entradas correlacionadas
+  quarentena; uma falha a restaura. A transcrição do Antigravity não pode ser relida até uma
+  posição final exata, portanto sua inicialização degradada ainda é registrada explicitamente como
+  somente-spool e a recuperação nunca invoca seu exportador. A próxima inicialização gerenciada que
+  retomar a conversa importa o que faltar no ledger. Suas entradas correlacionadas
   são colocadas em quarentena e o diário é limpo como `recovered-via-spool` apenas após
   a confirmação de sua entrega durável.
   Um spool vazio, um descarte correlacionado anterior ou uma inicialização sem evidências de hook
@@ -1056,7 +1074,7 @@ alteração não adiciona uma vedação atômica em disco/SQL nem altera a polí
 | Claude Code | `--session-id` gerado | `--resume <id>` | `~/.claude/projects/**/*.jsonl` |
 | Codex | criação nativa padrão | `resume <id>` | `~/.codex/sessions/**/rollout-*.jsonl`, ou a cópia `rollout-*.jsonl.zst` que o Codex mantém de um rollout ocioso por uma semana (o arquivo sem compactação tem precedência se ambos existirem) |
 | OpenCode V1 | criação nativa padrão | `--session <id>` | `~/.local/share/opencode/opencode.db` aberto em modo somente leitura; selecionado quando o executável exato de inicialização informa versão principal 1 |
-| OpenCode V2 | criação nativa padrão | `--session <id>` | mesmo nome de arquivo `opencode.db`, usando as tabelas `session_v2`/`session_message`; selecionado quando o executável exato de inicialização informa versão principal 2 |
+| OpenCode V2 | criação nativa padrão | `--session <id>` | mesmo nome de arquivo `opencode.db`, usando as tabelas `session_v2`/`session_message` e, a partir do OpenCode 2.6, as partes do assistente em `session_part`; selecionado quando o executável exato de inicialização informa versão principal 2 |
 | Pi | `--session-id` gerado | `--session <id>` | `~/.pi/agent/sessions/**/*.jsonl` |
 | Crush | criação nativa padrão | `--session <id>` | `<data dir>/crush.db` aberto em modo somente leitura: `options.data_directory` dos arquivos JSON de configuração do Crush, senão o `.crush` mais próximo até a raiz do worktree git, senão `<cwd>/.crush` |
 | Kimi Code | criação nativa padrão | `--session <id>` | `$KIMI_CODE_HOME/sessions/*/*/agents/main/wire.jsonl` |
@@ -1065,7 +1083,7 @@ alteração não adiciona uma vedação atômica em disco/SQL nem altera a polí
 | Kiro CLI v3 | criação nativa padrão com `--v3` | `--v3 --resume-id <v3_id>` | `$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/messages.jsonl` (+ metadados adjacentes em `session.json`; `<v3_id>` é `sess_<uuid>` ou `cli_<uuid>_<suffix>` migrado da v2) |
 | OMP | criação nativa padrão | `--resume=<id>` | `<agent dir>/sessions/**/*.jsonl`, ou o diretório de sessões XDG descrito abaixo |
 | Grok Build CLI | `--session-id` gerado | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
-| Antigravity CLI | criação padrão nativa | `--conversation <id>` | metadados em `~/.gemini/antigravity-cli/conversations/<id>.db`; prompts do usuário de `history.jsonl`, com fallback para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` limitado dessa conversa para o modo de impressão (etapas do assistente e ferramentas vêm da captura por hook de ciclo de vida) |
+| Antigravity CLI | criação padrão nativa | `--conversation <id>` | metadados em `~/.gemini/antigravity-cli/conversations/<id>.db`; prompts do usuário de `history.jsonl`; respostas visíveis e registros de execução (e prompts do modo de impressão) de `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` limitado dessa conversa |
 | GitHub Copilot CLI | `--session-id` gerado | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` tem como padrão `~/.copilot`) |
 | Gemini CLI | `--session-id` gerado | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` tem como padrão `$HOME`) |
 
@@ -1259,18 +1277,18 @@ vincula essa execução em uma única transação de escrita. Múltiplos candida
 cujo escopo, checkout ou proprietário não coincida, e uma execução já vinculada por
 outra sessão falham fechados.
 
-Execuções gerenciadas comuns do Codex funcionam, portanto, com o daemon compartilhado. Para
-diagnóstico, ou quando um par intencionalmente concorrente de workstreams nomeados tornar
-a recuperação ambígua, argumentos nativos após o harness ainda são repassados:
+Essa recuperação só cobre uma execução já encerrada, no SessionStart. Enquanto a execução que
+iniciou o daemon continua aberta, o ID dela é válido, e outro Codex gerenciado
+informaria a execução errada. Por isso, `ai-memory run codex` acrescenta
+`--no-daemon` aos lançamentos interativos, `resume` e `fork`: a sessão roda em
+um servidor próprio, com o próprio ambiente. Um daemon que já esteja rodando não é
+encerrado, mas a sessão não pertence a ele. Recursos que passam pelo
+daemon, como o controle remoto, não a alcançam.
 
-```bash
-ai-memory run codex --no-daemon
-```
-
-`--no-daemon` faz essa sessão específica rodar sem o servidor em segundo plano compartilhado,
-mesmo que um já esteja em execução; está disponível nos comandos interativo e
-`resume` do Codex (verificado no Codex 0.156). Ele continua útil para isolamento,
-mas a continuidade normal do workstream não o exige.
+A opção não é acrescentada quando você passa `--remote`, em `codex exec` (que nunca usa
+o daemon) nem em `codex agents` e `codex queue`. Uma versão do Codex cujo `--help` não lista
+`--no-daemon` é iniciada sem alteração, e a recuperação acima continua valendo
+(verificado no Codex 0.179).
 
 ## Instalação e recuperação
 
@@ -1400,8 +1418,8 @@ sem alteração. Subcomandos utilitários (`acp`, `agent`, `agents`, `changelog`
 `remote-control`, `update`, `usage`) passam direto sem flags de sessão. `--yolo` mapeia para
 `--dangerously-skip-permissions`. Cargas úteis de etapas no SQLite da conversa são blobs protobuf
 não documentados e sem versão e não são decodificadas; prompts do usuário vêm de `history.jsonl`
-com fallback limitado para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`, enquanto
-etapas do assistente e ferramentas vêm da captura por hook de ciclo de vida. O inicializador gerenciado
+com fallback limitado para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`, que também
+fornece as respostas visíveis e os registros de execução. O inicializador gerenciado
 aceita `antigravity`, `antigravity-cli` e `agy`. O contrato nativo foi verificado contra o
 Antigravity CLI v1.5.28. Antigravity não faz parte do conjunto de detecção automática
 sem argumentos; informe-o explicitamente.
