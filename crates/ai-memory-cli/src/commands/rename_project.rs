@@ -63,13 +63,14 @@ pub async fn run(config: &Config, args: RenameProjectArgs) -> Result<()> {
             )
         );
     }
+    let renamed_id = renamed_project_id(&summary, project_id);
     if let Err(error) = super::project_registry::rename_project(
         config,
         &endpoint,
         &workspace,
         &old_name,
         args.to.trim(),
-        project_id.as_deref(),
+        renamed_id.as_deref(),
     ) {
         eprintln!(
             "{}",
@@ -104,9 +105,32 @@ fn renamed_from(summary: &serde_json::Value, requested: String) -> String {
     summary["from"].as_str().map_or(requested, str::to_owned)
 }
 
+/// The renamed project's id: the server's answer, else the one the caller
+/// passed. Older servers omit it, and the registry then matches by name.
+fn renamed_project_id(summary: &serde_json::Value, requested: Option<String>) -> Option<String> {
+    summary["project_id"]
+        .as_str()
+        .map(str::to_owned)
+        .or(requested)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_servers_project_id_wins_over_the_requested_one() {
+        let summary = serde_json::json!({ "project_id": "from-server" });
+        assert_eq!(
+            renamed_project_id(&summary, Some("requested".into())).as_deref(),
+            Some("from-server")
+        );
+        assert_eq!(
+            renamed_project_id(&serde_json::json!({}), Some("requested".into())).as_deref(),
+            Some("requested")
+        );
+        assert_eq!(renamed_project_id(&serde_json::json!({}), None), None);
+    }
 
     #[test]
     fn a_rename_by_id_rekeys_the_link_under_the_resolved_name() {

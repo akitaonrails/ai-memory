@@ -162,6 +162,11 @@ async fn rename_project_happy_path() {
         .await
         .unwrap();
     assert!(new_id.is_some(), "new project name must be findable");
+    assert_eq!(
+        body["project_id"].as_str(),
+        new_id.map(|id| id.to_string()).as_deref(),
+        "the summary names the renamed project's id: {body}"
+    );
     let manifest = std::fs::read_to_string(
         tmp.path()
             .join("wiki")
