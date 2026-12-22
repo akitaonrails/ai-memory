@@ -36,7 +36,8 @@ version in [`docs/changelog/`](docs/changelog/):
   (`global.openai.gpt-6-luna`); any Converse model or inference profile works
   as `AI_MEMORY_LLM_MODEL`. The sanitizer now
   also redacts `AWS_BEARER_TOKEN_BEDROCK=` assignments, which the generic
-  `*_TOKEN` rule missed because the name ends in `_BEDROCK`. (#3066)
+  `*_TOKEN` rule missed because the name ends in `_BEDROCK`, and short-term
+  `bedrock-api-key-…` keys that appear on their own. (#3066)
 - Added a **Show full observation bodies** link to the web session timeline.
   It appears when a page cuts an observation body at the default 4000
   characters and reloads the page at the 16384-character maximum. The timeline
@@ -197,14 +198,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Made the auto-improve session review output limit configurable with
   `[auto_improve] max_output_tokens` on the server. It still defaults
   to 16,000 tokens for manual and scheduled reviews. (#2872, #2877)
-- Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
-  `generationConfig.thinkingConfig` for the `gemini` and `vertex` providers.
-  Gemini 3 and 4 models get a `thinkingLevel` clamped to the levels each model
-  accepts, and Gemini 2.5 models get a `thinkingBudget` (`1024`, `8192` or
-  `24576`). `none` keeps thinking off wherever the unset default already does
-  (`thinkingBudget: 0` on 2.5 Flash and Flash-Lite and on 3.5 and 3.8 Flash).
-  Models with no known thinking levels get no `thinkingConfig`, and response
-  parts marked `thought: true` no longer mix into structured output. (#2835)
 - Added `reranker = "gemini-decisions"` (`AI_MEMORY_RERANKER=gemini-decisions`),
   a post-fusion reranker that scores up to 30 `memory_query` candidates in one
   call to Google's Gemini Decisions API (`gemini-decision-1`), with
@@ -449,12 +442,20 @@ version in [`docs/changelog/`](docs/changelog/):
   repository and commit that built it. The attestations are unsigned and sit
   in the image index as an extra `unknown/unknown` entry; `docker pull` of the
   version and `latest` tags works as before. (#2860)
-- `llm_reasoning_effort` now also applies to `gemini` and `vertex`, including
-  when they serve as a fallback or per-task provider. Before #2835 they
-  ignored it. An install that sets `high` for another provider now has Gemini
-  thinking at `HIGH` (or a 24,576-token budget on 2.5) too. Thinking tokens
-  count against the output limit, so unset the key or raise the output limit
-  if structured calls come back truncated. (#2835)
+- `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) now also applies
+  to `gemini` and `vertex`, including when they serve as a fallback or
+  per-task provider; before #2835 they ignored it. It maps onto
+  `generationConfig.thinkingConfig`: Gemini 3 and 4 models get a
+  `thinkingLevel` clamped to the levels each model accepts, and Gemini 2.5
+  models get a `thinkingBudget` (`1024`, `8192` or `24576`). `none` keeps
+  thinking off wherever the unset default already does (`thinkingBudget: 0` on
+  2.5 Flash and Flash-Lite and on 3.5 and 3.8 Flash), models with no known
+  thinking levels get no `thinkingConfig`, and response parts marked
+  `thought: true` no longer mix into structured output. An install that sets
+  `high` for another provider now has Gemini thinking at `HIGH` (or a
+  24,576-token budget on 2.5) too. Thinking tokens count against the output
+  limit, so unset the key or raise the output limit if structured calls come
+  back truncated. (#2835)
 - The `ai-memory-durable-pages` skill no longer pins every architectural
   decision it records. It pins one only when the user asks or when the
   decision is a standing rule for every session, and a superseded decision is
@@ -547,16 +548,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Restored the original page text in Hermes recall. Snippets now keep
   comparisons, quotes and literal markup instead of feeding HTML entities
   such as `&amp;` to the model. (#3084)
-- Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
-  the newest top-level local Antigravity conversation in the current checkout
-  so conversations opened through a symlinked path still resume after directory
-  canonicalization, pre-linking and finalizing the resumed session on exit;
-  excluded Antigravity subagent databases (`parent_conversation_id` and
-  `nesting_depth` in `trajectory_metadata_blob`) from session discovery and
-  adoption, ordered candidates using regular `.db-wal` sidecar write times, and
-  passed Antigravity CLI 1.5.28 utility subcommands (`acp`, `conversations`,
-  `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
-  without injecting `--conversation`.
 - A `reindex` that failed partway through (for example on a page with malformed
   frontmatter) no longer leaves workspace and project rows in the live store
   that then block the retry after the input is fixed. The rebuild is now staged

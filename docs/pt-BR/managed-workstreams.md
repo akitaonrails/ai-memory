@@ -2,7 +2,7 @@
 
 `ai-memory run` é um inicializador opcional que permite que uma sessão do agente de código
 se mova entre Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
-CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI e Gemini CLI. Inicializações diretas de agentes
+CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, Gemini CLI, Qwen Code e JetBrains Junie CLI. Inicializações diretas de agentes
 mantêm seu comportamento existente no ai-memory, a menos que um repositório habilite a
 [anexação orientada por hooks para inicializações diretas do Claude](#anexação-orientada-por-hooks-para-inicializações-diretas-do-claude)
 em `.ai-memory.toml`. Não há alternância global de modo nem
@@ -335,7 +335,7 @@ ai-memory run [--workspace NAME] [--project NAME]
               [--workstream NAME [--or-new] | --new NAME] [--executable PATH]
               [--yolo] [--fresh] [--force-unlock] [--no-exit-prompt] [--profile NAME]
               [--env KEY=VALUE]... [--env-file PATH] [--require-server]
-              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot|gemini]
+              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot|gemini|qwen|junie]
               [native arguments...]
 ```
 
@@ -622,7 +622,7 @@ tem precedência: o ai-memory retoma o harness vinculado mais recentemente que a
 tenha uma sessão local utilizável. Ele nunca escolhe uma sessão mais nova, mas obsoleta, de
 outro harness simplesmente porque esse arquivo tem um carimbo de data/hora posterior. Os candidatos v2 e
 v3 do Kiro compartilham a mesma identidade de agente no servidor, mas a variante exata
-do motor nativo selecionado permanece preservada. OMP, Grok, Antigravity e Copilot continuam disponíveis explicitamente,
+do motor nativo selecionado permanece preservada. OMP, Grok, Antigravity, Copilot, Gemini e Qwen continuam disponíveis explicitamente,
 mas não fazem parte do pool automático. A versão principal resolvida do OpenCode contribui com um
 adaptador para o pool, de modo que o armazenamento compartilhado V1/V2 nunca duplica um candidato.
 
@@ -1086,6 +1086,8 @@ alteração não adiciona uma vedação atômica em disco/SQL nem altera a polí
 | Antigravity CLI | criação padrão nativa | `--conversation <id>` | metadados em `~/.gemini/antigravity-cli/conversations/<id>.db`; prompts do usuário de `history.jsonl`; respostas visíveis e registros de execução (e prompts do modo de impressão) de `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` limitado dessa conversa |
 | GitHub Copilot CLI | `--session-id` gerado | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` tem como padrão `~/.copilot`) |
 | Gemini CLI | `--session-id` gerado | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` tem como padrão `$HOME`) |
+| Qwen Code | `--session-id` gerado | `--resume <id>` | `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`, onde `<base>` é `$QWEN_RUNTIME_DIR`, senão o `advanced.runtimeOutputDir` das configurações, senão `$QWEN_HOME`, senão `~/.qwen` |
+| JetBrains Junie CLI | criação nativa padrão | `--session-id <id> --resume` | `$JUNIE_HOME/sessions/<id>/events.jsonl` (+ metadados adjacentes em `summary.json`; `JUNIE_HOME` tem como padrão `~/.junie`) |
 
 O diretório de agente do OMP é `~/.omp/agent` para o perfil padrão e
 `~/.omp/profiles/<name>/agent` para um perfil nomeado. `PI_CONFIG_DIR` altera a
@@ -1111,7 +1113,8 @@ A API experimental de Mod sem sandbox não é utilizada.
 Um seletor nativo explícito como `--resume` do Claude, `--session` do OpenCode,
 `resume` do Codex, `--conversation` / `--resume` / `-r` / `--continue` do Antigravity,
 `--resume` / `--continue` / `--session-id` / `--connect` do Copilot, ou
-`--resume` / `-r` / `--session-id` / `--session-file` do Gemini tem prioridade.
+`--resume` / `-r` / `--session-id` / `--session-file` do Gemini, ou
+`--resume` / `-r` / `--continue` / `-c` / `--session-id` / `--fork-session` do Qwen tem prioridade.
 O ai-memory vincula a sessão nativa selecionada e redefine um cursor de adaptador não
 relacionado em vez de assumir que ele pertence à sessão antiga. O `--resume` do Claude
 também aceita um nome de sessão ou o caminho absoluto de uma transcrição; nenhum dos
@@ -1248,7 +1251,8 @@ Crush `--yolo`, Kimi Code `--yolo`, Command Code `--yolo`, Kiro CLI v2
 opção `--always-approve`), Antigravity CLI
 `--dangerously-skip-permissions`, GitHub Copilot CLI `--yolo` (equivalente
 à sua opção `--allow-all`) e Gemini CLI `--yolo` (evitando duplicatas com `-y`,
-`--yolo` ou `--approval-mode`). O Kiro aceita `--trust-all-tools` em ambos os motores,
+`--yolo` ou `--approval-mode`), Qwen Code `--yolo` (com as mesmas
+exceções do Gemini) e JetBrains Junie CLI `--brave`. O Kiro aceita `--trust-all-tools` em ambos os motores,
 mas apenas como opção de `chat`, de modo que o ai-memory o posiciona logo após `chat`,
 ou inicia a execução com `chat --trust-all-tools` quando não há subcomando; um
 `--agent-engine` diferente de v2 ou v3 recebe um aviso e nenhuma flag não verificada.
@@ -1474,6 +1478,87 @@ inicializador gerenciado aceita `gemini` e `gemini-cli`. Verificado contra o Gem
 0.64.0 / 0.66.0. O Gemini CLI não faz parte do conjunto de detecção automática sem
 argumentos; informe-o explicitamente.
 
+O Qwen Code também aceita um UUID escolhido pelo chamador em `--session-id` para uma nova
+sessão (um ID que já existe é um erro) e anexa a uma sessão existente com
+`--resume <id>`. Seletores explícitos (`--resume`, `-r`, `--continue`, `-c`,
+`--session-id`, `--fork-session`) sempre prevalecem; com `--fork-session` a execução
+grava uma nova sessão, portanto nenhum ID é esperado antes da inicialização. Todo comando
+raiz (`agents`, `attach`, `autofix-pr`, `auth`, `batch`, `board`, `channel`,
+`daemon`, `extensions`, `hooks`, `mcp`, `memory`, `review`, `sandbox`, `serve`,
+`sessions`, `update`) passa direto, assim como ajuda/versão, `-l`/
+`--list-extensions`, `--acp` (o cliente ACP é dono de suas sessões), a gravação de chat
+desativada (`--chat-recording false`) e `--worktree`, cuja sessão pertence
+a outro checkout. Diferentemente do Gemini CLI, uma consulta posicional é pontual no Qwen
+Code, a menos que `-i`/`--prompt-interactive` seja informado, portanto uma consulta posicional,
+`-p`/`--prompt` e `--input-format stream-json` bloqueiam a adoção no primeiro uso.
+As sessões são lidas em modo somente leitura de `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`.
+`<base>` segue a própria ordem do Qwen Code: `$QWEN_RUNTIME_DIR`, depois
+`advanced.runtimeOutputDir` de suas configurações mescladas (padrões do sistema, `settings.json`
+do usuário, `.qwen/settings.json` do checkout e depois configurações do sistema;
+comentários permitidos, `$VAR` expandido, `~` e caminhos relativos resolvidos em relação ao
+checkout), depois `$QWEN_HOME` e depois `~/.qwen`. Com a confiança de pasta do Qwen Code
+ativada, o arquivo de configurações do próprio checkout não é lido, porque o fato de o
+Qwen Code confiar nessa pasta depende de regras que o ai-memory não modela; defina
+`QWEN_RUNTIME_DIR` para nomear o armazenamento nesse caso. O nome da pasta é o
+caminho do checkout com cada caractere fora de `[A-Za-z0-9]` convertido em `-`. A descoberta recusa symlinks e arquivos não regulares, ignora os
+sidecars `.title.json` e `.prompt-time.json` e exige que o nome do arquivo, o
+`sessionId` dos registros e seu `cwd` absoluto nomeiem o checkout atual exato. A exportação importa prompts reais do usuário, texto visível do assistente, chamadas
+de função e suas respostas `tool_result`. Um prompt, inclusive um enviado no
+meio de um turno, é importado como o operador o digitou, não como a requisição
+que o Qwen Code montou a partir dele com o conteúdo de arquivos `@` e o contexto de hooks. O texto digitado
+vem do registro `system/at_command` que precede um prompt com `@` (correspondido
+por `parentUuid`), senão de `systemPayload.displayText`, senão das partes da mensagem
+sem o contexto de hook embrulhado; uma mensagem no meio do turno com anexos e
+sem texto digitado é uma perda delimitada, pois o próprio Qwen Code mostra apenas um marcador
+para ela. O raciocínio oculto (partes `thought`),
+registros de sistema e de telemetria, prompts sintetizados (runtime de metas, mods) e
+partes binárias são excluídos; registros de rewind e de compressão de chat são anotados como
+perdas delimitadas. Como o formato dos registros não é um contrato documentado, um
+tipo de registro ou parte do assistente que o adaptador não reconhece também é registrado
+como perda, de modo que uma mudança de formato em um Qwen Code posterior apareça no ledger
+em vez de histórico ausente em silêncio. O Qwen Code apenas anexa ao arquivo (um rewind é um registro
+anexado), portanto cada registro mantém seu `uuid` nativo como ID. Após um rewind, os
+turnos do ramo abandonado permanecem no arquivo e ainda são importados na ordem
+do arquivo, como no Gemini CLI. O contexto é entregue
+pelo hook `SessionStart` existente do Qwen Code, e seu `SessionEnd` real encerra
+a sessão. A primeira inicialização gerenciada conecta hooks e MCP em
+`$QWEN_HOME/settings.json` (padrão `~/.qwen/settings.json`). O ai-jail 3.7.1 não tem
+preset para o Qwen Code, portanto `--jail` mantém a inicialização apenas com flags. O
+inicializador gerenciado aceita `qwen`, `qwen-code` e `qwencode`. O formato da transcrição
+não é um contrato documentado do Qwen Code: o adaptador segue o que o Qwen Code 0.29.6
+grava e o código-fonte de seu `ChatRecordingService`. O Qwen Code não faz parte do
+conjunto de detecção automática sem argumentos; informe-o explicitamente.
+
+O JetBrains Junie CLI cria seu próprio ID de sessão (`session-YYMMDD-HHMMSS-xxxx`),
+portanto uma inicialização gerenciada nova não adiciona seletor e uma de retorno adiciona
+`--session-id <id> --resume`. Seletores explícitos (`--session-id`, `--resume`,
+`--fork-session` ou um link `junie://sessions/<id>` como argumento posicional)
+sempre prevalecem; com `--fork-session` o Junie copia a sessão para uma nova, portanto
+nenhum ID é esperado antes da inicialização. Os subcomandos `update`, `list-models`, `cache`,
+`teleport-session` e `continue-session` passam direto, e
+`--task`, `--output-format`, `--input-format`, `--acp`, `--review` e
+`--demo` bloqueiam a adoção no primeiro uso (`--prompt` mantém a interface interativa e é
+adotável). As opções estão documentadas na
+[referência da CLI](https://junie.jetbrains.com/docs/parameters.html) do Junie. A descoberta
+lê `$JUNIE_HOME/sessions/<id>/events.jsonl` em modo somente leitura e exige que o
+`summary.json` adjacente traga o mesmo `sessionId` do nome do diretório e
+um `projectDir` absoluto nomeando o checkout atual exato. A exportação importa prompts do
+usuário, resultados finais e blocos concluídos de ferramentas, terminal, MCP e visualização de arquivos;
+arquivos visualizados e comandos de terminal são registrados nos formatos `file_path` e `command`
+do hook, de modo que `[capture] ignore_paths` os avalie como o hook
+real faria, e um bloco de ferramenta cuja entrada é prosa é marcado como sem
+argumentos legíveis, falhando de forma fechada sob uma política. O raciocínio oculto e o
+snapshot de variáveis de ambiente são excluídos. A JetBrains não documenta este
+formato de registro; o adaptador segue o que o Junie CLI 26.12.1 grava e ignora
+tipos de registro que não reconhece. O contexto é entregue pelo
+hook `UserPromptSubmit`, porque o Junie executa `SessionStart` em segundo plano e
+ignora sua saída, e o `SessionEnd` do Junie encerra a sessão. A primeira
+inicialização gerenciada conecta hooks em `$JUNIE_HOME/config.json` e MCP em
+`$JUNIE_HOME/mcp/mcp.json`. O ai-jail 3.9.0 não tem preset para o Junie, portanto `--jail`
+mantém a inicialização apenas com flags. O inicializador gerenciado aceita `junie` e
+`junie-cli`. O Junie não faz parte do conjunto de detecção automática sem argumentos;
+informe-o explicitamente.
+
 O Crush não precisa de instalação de hooks do ai-memory para o modo gerenciado. O inicializador lê
 seu contexto único no servidor, copia o JSON global do Crush que a inicialização
 leria (`$CRUSH_GLOBAL_CONFIG/crush.json`, senão
@@ -1633,7 +1718,7 @@ uma operação atômica.
 
 
 Os adaptadores gerenciados do ai-memory não gravam nos armazenamentos privados de Claude, Codex, OpenCode, Pi, Crush,
-Kimi Code, Command Code, Kiro, OMP, Grok, Antigravity ou Copilot. O harness
+Kimi Code, Command Code, Kiro, OMP, Grok, Antigravity, Copilot, Gemini ou Qwen. O harness
 iniciado mantém a posse normal de suas próprias gravações de sessão. Adaptadores leem apenas
 formatos de sessão locais documentados ou observados. Credenciais de provedores, conteúdo criptografado,
 registros de prompt de sistema/desenvolvedor e raciocínio oculto não são copiados. O
@@ -1653,7 +1738,8 @@ renomeado, localizadores de sessão por caminho absoluto usados por Claude Code,
 Pi, Kimi Code (`cwd` de `state.json` ou o legado `workDir`), Command Code (`cwd` do
 cabeçalho v3), Kiro v2
 (`cwd` de `<uuid>.json`), Kiro v3 (`workspacePaths` de `session.json`), OMP,
-Antigravity e Copilot (`context.cwd` de `session.start`) ainda podem fazer referência
+Antigravity, Copilot (`context.cwd` de `session.start`), Gemini (`projectHash`
+derivado do caminho do checkout) e Qwen (o `cwd` de cada registro) ainda podem fazer referência
 ao caminho antigo; o banco de dados `.crush` local do projeto do Crush
 se move com o checkout.
 
