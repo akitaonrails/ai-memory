@@ -62,6 +62,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept words together when importing DOCX files with phonetic guides. The
   importer now reads the base text without inserting the pronunciation of
   each character into the middle of the word. (#3106)
+- Preserved leading Markdown emphasis (`**Never**`, `*Always*`), CLI flags
+  (`--no-verify`), and non-heading `#`-prefixed prose in profile statements
+  and preference detection instead of stripping leading `*`, `-`, or `#`
+  characters. Profile statement extraction now also skips fenced code blocks
+  and uses CommonMark ATX heading detection, and sentence splitting peels
+  blockquote and list markers cleanly before scanning.
 
 ## [3.7.8] - 2026-12-21
 
