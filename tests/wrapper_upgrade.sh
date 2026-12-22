@@ -187,7 +187,13 @@ assert_contains "${TMP_ROOT}/refresh-file-env-var/native.log" "token: <unset>"
 VOLUME_CASE="${TMP_ROOT}/refresh-volume"
 mkdir -p "${VOLUME_CASE}/home/.local/share/ai-memory/hooks/claude-code" \
   "${VOLUME_CASE}/home/.local/share/ai-memory/native-runner" "${VOLUME_CASE}/cache"
-printf '%b' "${TOKEN_FILE_CONFIG}" >"${VOLUME_CASE}/home/.local/share/ai-memory/config.toml"
+if [ "$(uname -s)" = Darwin ]; then
+  CONFIG_HOME="${VOLUME_CASE}/home/Library/Application Support/ai-memory"
+else
+  CONFIG_HOME="${VOLUME_CASE}/home/.local/share/ai-memory"
+fi
+mkdir -p "${CONFIG_HOME}"
+printf '%b' "${TOKEN_FILE_CONFIG}" >"${CONFIG_HOME}/config.toml"
 printf 'aim_volume_root\n' >"${VOLUME_CASE}/home/.local/share/ai-memory/native-runner/server-token"
 cp "${TMP_ROOT}/refresh-file/native-client" "${VOLUME_CASE}/native-client"
 : >"${VOLUME_CASE}/native.log"
