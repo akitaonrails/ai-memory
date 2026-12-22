@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Preserved wiki page title anchors in the web viewer when the matching
-  Markdown heading was hidden to avoid repeating the title.
+  Markdown heading was hidden to avoid repeating the title. (#3133)
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
   for every transcript. (#3107)
