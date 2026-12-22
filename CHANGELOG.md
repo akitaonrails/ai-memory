@@ -41,6 +41,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept native memory paths, file counts and capture status visible in
   `ai-memory doctor` when run from a subdirectory with no coverage row
   for the agent. The JSON report already included these stores. (#3104)
+- Fixed `ai-memory continue` skipping an unchanged checkout after
+  `rename-project`. The local link and the saved project ID binding now
+  agree on the new name even when the directory still has the old name. (#3087)
 
 ## [3.7.8] - 2026-12-21
 

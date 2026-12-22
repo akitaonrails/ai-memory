@@ -63,8 +63,13 @@ pub async fn run(config: &Config, args: RenameProjectArgs) -> Result<()> {
             )
         );
     }
-    if let Err(error) = super::project_registry::rekey_scope(
-        config, &endpoint, &workspace, &old_name, &workspace, &args.to,
+    if let Err(error) = super::project_registry::rename_project(
+        config,
+        &endpoint,
+        &workspace,
+        &old_name,
+        args.to.trim(),
+        project_id.as_deref(),
     ) {
         eprintln!(
             "{}",
@@ -118,6 +123,80 @@ mod tests {
             project_id: None,
             to: "new".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn continue_follows_a_renamed_project_in_the_same_checkout() {
+        use crate::commands::{continue_session, project_registry};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("old");
+        std::fs::create_dir(&checkout).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&checkout)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/admin/rename-project",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({"from": "old", "to": "new", "pages": 1}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            server_url: url.clone(),
+            runtime_env: crate::config::RuntimeEnv::for_checkout_tests(
+                checkout.to_string_lossy(),
+                tmp.path().to_string_lossy(),
+                Some(&url),
+                true,
+            ),
+            ..Config::default()
+        };
+        let endpoint = ServerEndpoint::from_pair(Some(url), None);
+        let scope = ai_memory_core::ManagedProjectScope {
+            workspace_id: ai_memory_core::WorkspaceId::new(),
+            project_id: ai_memory_core::ProjectId::new(),
+            workspace: "default".into(),
+            project: "old".into(),
+        };
+        let fingerprints =
+            ai_memory_workstream::inspect_repository_fingerprints(&checkout).unwrap();
+        project_registry::record_project_binding(
+            &config,
+            &endpoint,
+            "old",
+            &checkout,
+            &scope,
+            &fingerprints,
+        )
+        .unwrap();
+        project_registry::record_prepared_checkout(&config, &endpoint, "default", "old", &checkout)
+            .unwrap();
+
+        run(&config, test_args()).await.unwrap();
+        server.abort();
+
+        // The checkout still derives `old`. Both the resume guard and the
+        // subsequent lookup by the new link name must reach the same ID.
+        let links = project_registry::links_for_server(&config, &endpoint).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].project, "new");
+        let path = continue_session::resolve_target(&config, &links[0]).unwrap();
+        assert_eq!(path, checkout.canonicalize().unwrap());
+        let bound = project_registry::project_binding(&config, &endpoint, "default", "new", &path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.project_id, scope.project_id);
     }
 
     #[tokio::test]
