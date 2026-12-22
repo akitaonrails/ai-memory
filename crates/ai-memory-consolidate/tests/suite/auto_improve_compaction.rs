@@ -693,6 +693,61 @@ async fn compaction_preserves_tool_result_only_rule_gate() {
 }
 
 #[tokio::test]
+async fn final_stop_matches_the_snapshot_with_and_without_compaction() {
+    use ObservationKind::{Other, Stop, UserPrompt};
+
+    let tmp = TempDir::new().unwrap();
+    let (store, _wiki, ws, proj) = setup_store(tmp.path()).await;
+    let sid = begin_session(&store, ws, proj).await;
+    let long = "detail ".repeat(1_000);
+    let answer = "決定 🟣".repeat(50);
+    for (kind, body, importance) in [
+        (UserPrompt, long.as_str(), 8),
+        (Stop, "earlier src/old.rs", 10),
+        (UserPrompt, "Important error in src/omitted.rs", 10),
+        (Stop, &answer, 1),
+        (Other, "src/extra.rs", 1),
+        (Stop, "  ", 1),
+        (Other, "end", 1),
+    ] {
+        insert_obs(&store, ws, proj, sid, kind, "row", body, importance).await;
+    }
+    let rows = store.reader.observations_for_session(sid).await.unwrap();
+    for compact in [false, true] {
+        for limit in [1, 2, 3, rows.len()] {
+            let cfg = ObservationProjectionConfig::new(4_000, limit, 300)
+                .with_compact_empty_envelopes(compact)
+                .with_expanded_body_excerpt_chars(8_000)
+                .with_verbatim_residue(true);
+            let expected = project_observations(&rows, &cfg);
+            let (p, stats) = store
+                .reader
+                .read_session_observations(ws, proj, sid, move |snap| {
+                    project_session_observations(snap, &cfg)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(p.text, expected.text);
+            assert_eq!(p.selected_indices, expected.selected_indices);
+            assert_eq!(p.source_ids, expected.source_ids);
+            assert_eq!(p.warnings, expected.warnings);
+            assert!(p.text.contains(&answer));
+            assert!(p.source_ids.contains(&rows[3].id));
+            if limit == 3 {
+                assert_eq!(p.selected_indices, [0, 3, 6]);
+                assert!(p.text.contains("  src/extra.rs\n"));
+                assert!(p.source_ids.contains(&rows[4].id));
+            }
+            assert!(p.text.chars().count() <= 4_000);
+            assert!(!p.text.contains("projection text truncated"));
+            assert!(stats.resident_high_water <= limit + 1);
+            assert!(stats.heap_high_water <= limit.saturating_sub(2));
+        }
+    }
+}
+
+#[tokio::test]
 async fn streaming_and_in_memory_projections_match_under_compaction() {
     let tmp = TempDir::new().unwrap();
     let (store, _wiki, ws, proj) = setup_store(tmp.path()).await;

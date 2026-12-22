@@ -59,6 +59,9 @@ checkout. The first match wins:
    `acme-api`, in every clone and worktree;
 3. the folder name.
 
+The server and plugin skip the remote if its normalized identity, after trimming,
+exceeds 512 bytes or contains whitespace, control characters or an empty path segment.
+
 The workspace is the marker's, else `default`. See
 [the marker file](https://github.com/akitaonrails/ai-memory/blob/main/docs/marker-file.md)
 for every key. Two cases to know about:

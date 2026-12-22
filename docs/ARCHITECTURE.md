@@ -178,6 +178,12 @@ from hook paths.
    `[consolidation] chunk_input_tokens` is positive, sessions whose projection
    would omit or truncate evidence run through checkpointed, grounded map-reduce
    stages instead of a lossy single prompt (`#2550`, `#2558`, `#2565`).
+   When consolidation or auto-improve samples observations, the latest
+   nonblank stored `Stop` excerpt takes priority, even if lifecycle events
+   follow it. The first and last observations stay when space permits.
+   The projection budgets the omission or compaction footer before adding
+   optional text. Capture filters and per-body limits still apply. If the
+   excerpt alone exceeds the available space, the projection marks the cut.
 5. When an LLM provider is configured, the auto-improvement scheduler reviews
    newly completed sessions across all projects outside hook latency. It records validated
    `concepts/`, `decisions/`, `gotchas/`, `procedures/`, and `_rules/` proposals

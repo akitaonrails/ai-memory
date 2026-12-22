@@ -436,33 +436,28 @@ fn bridge_data_dir_args(args: &InstallMcpArgs) -> Vec<String> {
 /// `args`, or OpenCode's single `command` array, running `mcp-bridge` with a
 /// `--server-url`. `None` for any other entry.
 pub(crate) fn bridge_entry_url(entry: &serde_json::Value) -> Option<&str> {
+    bridge_entry_target(entry).map(|(_, url)| url)
+}
+
+fn bridge_entry_target(entry: &serde_json::Value) -> Option<(&str, &str)> {
     let entry = entry
         .get("transport")
         .filter(|transport| transport.is_object())
         .unwrap_or(entry);
-    let argv: Vec<&str> = match entry.get("command")? {
-        serde_json::Value::String(command) if is_bridge_command(command) => entry
-            .get("args")?
-            .as_array()?
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .collect(),
-        serde_json::Value::Array(command) => {
-            let mut words = command.iter().filter_map(serde_json::Value::as_str);
-            if !words.next().is_some_and(is_bridge_command) {
-                return None;
-            }
-            words.collect()
+    let (command, args) = match entry.get("command")? {
+        serde_json::Value::String(command) => {
+            (Some(command.as_str()), entry.get("args")?.as_array()?)
         }
+        serde_json::Value::Array(command) => (None, command),
         _ => return None,
     };
-    if argv.first() != Some(&"mcp-bridge") {
+    let mut argv = args.iter().filter_map(serde_json::Value::as_str);
+    let command = command.or_else(|| argv.next())?;
+    if !is_bridge_command(command) || argv.next()? != "mcp-bridge" {
         return None;
     }
-    argv.iter()
-        .position(|arg| *arg == "--server-url")
-        .and_then(|i| argv.get(i + 1))
-        .copied()
+    argv.find(|arg| *arg == "--server-url")?;
+    Some((command, argv.next()?))
 }
 
 /// Extract an explicit `--profile` / `--tool-profile` `core` flag from a bridge
@@ -1437,64 +1432,48 @@ pub(crate) fn existing_entry_is_session_aware(
     is_stdio && runs_bridge
 }
 
-/// True when the client's MCP config already holds an ai-memory `mcp-bridge`
-/// entry under `name` (either session-aware or `--no-session-id`).
-///
-/// Auto-wire consults this when its resolved config has no
-/// `[auth].bearer_token_file`, so a launch running with an inline/env token
-/// (for example `AI_MEMORY_SERVER_URL` + `AI_MEMORY_AUTH_TOKEN` exported in
-/// the shell or inside a manually started `ai-jail`) does not downgrade an
-/// existing token-free `mcp-bridge` entry to a static HTTP entry carrying an
-/// inline bearer header. A missing file or parse error returns `false`.
-pub(crate) fn existing_entry_uses_bridge(
-    client: McpClient,
-    config_file: Option<&Path>,
-    name: &str,
-) -> bool {
-    existing_bridge(client, config_file, name).is_some()
-}
-
-/// The config file and `--server-url` of the ai-memory bridge entry under
-/// `name`, if the client's MCP config holds one.
-fn existing_bridge(
-    client: McpClient,
-    config_file: Option<&Path>,
-    name: &str,
-) -> Option<(PathBuf, String)> {
-    let path = match config_file {
-        Some(path) => path.to_path_buf(),
-        None => mcp_config_path(client).ok()?,
-    };
-    let entry = existing_entry_value(client, &path, name).ok().flatten()?;
-    let url = bridge_entry_url(&entry)?.to_owned();
-    Some((path, url))
-}
-
-/// A kept bridge entry that targets another server than the configured one.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct StaleBridge {
+/// A preserved MCP bridge and the config file where the user can repair it.
+pub(crate) struct ExistingBridge {
     /// The client config file holding the entry.
     pub file: PathBuf,
-    /// The `--server-url` the entry passes.
+    /// The upstream URL passed to the bridge.
     pub target: String,
-    /// The endpoint this install would register.
-    pub configured: String,
+    command: PathBuf,
 }
 
-/// The existing bridge entry under `args.name` when its `--server-url` is not
-/// the endpoint of an explicitly configured server URL. Without one there is
-/// nothing to compare against: the default loopback URL says nothing about
-/// where the user's bridge should point (#3125).
-pub(crate) fn stale_bridge(config: &Config, args: &InstallMcpArgs) -> Option<StaleBridge> {
-    if !config.server_url_configured() && args.server_url.is_none() {
-        return None;
+impl ExistingBridge {
+    /// Only an absolute path can be checked here. The harness resolves bare
+    /// commands on its own PATH, and an I/O error does not prove absence.
+    pub(crate) fn missing_executable(&self) -> Option<&Path> {
+        (self.command.is_absolute() && matches!(self.command.try_exists(), Ok(false)))
+            .then_some(self.command.as_path())
     }
-    let (file, target) = existing_bridge(args.client, args.config_file.as_deref(), &args.name)?;
-    let configured = effective_mcp_server_url(config, args);
-    (!same_mcp_endpoint(&target, &configured)).then_some(StaleBridge {
+
+    /// A different, explicitly configured endpoint. Without one, the default
+    /// loopback URL says nothing about where this bridge should point (#3125).
+    pub(crate) fn different_server(
+        &self,
+        config: &Config,
+        args: &InstallMcpArgs,
+    ) -> Option<String> {
+        if !config.server_url_configured() && args.server_url.is_none() {
+            return None;
+        }
+        let configured = effective_mcp_server_url(config, args);
+        (!same_mcp_endpoint(&self.target, &configured)).then_some(configured)
+    }
+}
+
+/// Auto-wiring must not downgrade an existing bridge to a static HTTP entry
+/// with an inline bearer. Use the same entry for that decision and its diagnostics.
+pub(crate) fn existing_bridge(args: &InstallMcpArgs) -> Option<ExistingBridge> {
+    let file = resolve_config_file(args).ok()?;
+    let entry = existing_entry_value(args.client, &file, &args.name).ok()??;
+    let (command, url) = bridge_entry_target(&entry)?;
+    Some(ExistingBridge {
         file,
-        target,
-        configured,
+        target: url.to_owned(),
+        command: command.into(),
     })
 }
 
@@ -2590,8 +2569,7 @@ fn codex_upsert_mcp_server(
     }
     server.insert("tools", Item::Table(tools));
 
-    upsert_toml_mcp_server(doc, &args.name, server);
-    Ok(())
+    upsert_toml_mcp_server(doc, &args.name, server)
 }
 
 /// Codex `[mcp_servers.<name>.tools]`: the user's existing per-tool entries,
@@ -2658,8 +2636,7 @@ fn grok_upsert_mcp_server(
                 .collect::<toml_edit::Array>(),
         );
         server["enabled"] = value(true);
-        upsert_toml_mcp_server(doc, &args.name, server);
-        return Ok(());
+        return upsert_toml_mcp_server(doc, &args.name, server);
     }
     let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
     server["url"] = value(flavored_url_for(args, base_url));
@@ -2670,37 +2647,44 @@ fn grok_upsert_mcp_server(
         server["headers"] = Item::Table(headers);
     }
 
-    upsert_toml_mcp_server(doc, &args.name, server);
-    Ok(())
+    upsert_toml_mcp_server(doc, &args.name, server)
 }
 
 /// Replace one server while preserving siblings and canonicalising an inline
 /// `mcp_servers` map to block-form TOML tables.
-fn upsert_toml_mcp_server(doc: &mut toml_edit::DocumentMut, name: &str, server: toml_edit::Table) {
+fn upsert_toml_mcp_server(
+    doc: &mut toml_edit::DocumentMut,
+    name: &str,
+    server: toml_edit::Table,
+) -> Result<()> {
     use toml_edit::{Item, Table, Value};
 
-    let preserved: Vec<(String, Item)> = match doc.get("mcp_servers") {
-        Some(Item::Table(table)) => table
-            .iter()
-            .filter(|(key, _)| *key != name)
-            .map(|(key, value)| (key.to_string(), value.clone()))
-            .collect(),
-        Some(Item::Value(Value::InlineTable(table))) => table
-            .iter()
-            .filter(|(key, _)| *key != name)
-            .map(|(key, value)| (key.to_string(), Item::Value(value.clone())))
-            .collect(),
-        _ => Vec::new(),
-    };
-
-    let mut parent = Table::new();
-    parent.set_implicit(true);
-    for (k, v) in preserved {
-        parent.insert(&k, v);
+    // Keep the existing table and its keys so comments on the parent and
+    // sibling servers survive. Only an inline map needs conversion.
+    if let Some((mut key, item)) = doc.get_key_value_mut("mcp_servers")
+        && let Item::Value(Value::InlineTable(inline)) = item
+    {
+        // The assignment's comments belong outside the new [table] header.
+        let prefix = key.leaf_decor().prefix().cloned().unwrap_or_default();
+        let suffix = inline.decor().suffix().cloned().unwrap_or_default();
+        key.leaf_decor_mut().clear();
+        let mut table = std::mem::take(inline).into_table();
+        *table.decor_mut() = toml_edit::Decor::new(prefix, suffix);
+        *item = Item::Table(table);
     }
-    parent.insert(name, Item::Table(server));
 
-    doc.insert("mcp_servers", Item::Table(parent));
+    let parent = doc.entry("mcp_servers").or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let Some(table) = parent.as_table_mut() else {
+        bail!(
+            "expected a TOML table for `mcp_servers`. The configuration file was left unchanged."
+        );
+    };
+    table.insert(name, Item::Table(server));
+    Ok(())
 }
 
 fn render_claude_code(args: &InstallMcpArgs, config_path: &Path) -> Result<String> {
@@ -5618,9 +5602,44 @@ mod tests {
         assert!(yaml.contains("- '--no-session-id'"), "{yaml}");
     }
 
-    /// A flavored upstream URL keeps its query when the bridge normalises it.
-    /// A kept bridge is reported only when it targets another server than the
-    /// configured one (#3125).
+    #[test]
+    fn kept_bridge_checks_only_absolute_executables_and_rereads_after_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mcp.json");
+        let mut args = args_for(McpClient::OpenCode);
+        args.config_file = Some(file.clone());
+        let write = |command: &Path| {
+            let entry = json!({"mcp":{"ai-memory":{
+                "type":"local", "command":[command,"mcp-bridge","--server-url","https://example.invalid/mcp"]
+            }}});
+            fs::write(&file, entry.to_string()).unwrap();
+        };
+        write(Path::new("ai-memory"));
+        assert!(
+            existing_bridge(&args)
+                .unwrap()
+                .missing_executable()
+                .is_none()
+        );
+        let exe = tmp.path().join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        write(&exe);
+        assert_eq!(
+            existing_bridge(&args).unwrap().missing_executable(),
+            Some(exe.as_path())
+        );
+        fs::write(&exe, "").unwrap();
+        assert!(
+            existing_bridge(&args)
+                .unwrap()
+                .missing_executable()
+                .is_none()
+        );
+    }
+
     #[test]
     fn stale_bridge_names_a_bridge_that_targets_another_server() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5647,16 +5666,15 @@ mod tests {
         let configured = config_for(Some("https://memory.example.invalid"));
 
         std::fs::write(&file, bridge("https://old.example.invalid/mcp")).unwrap();
+        let kept = existing_bridge(&args).unwrap();
+        assert_eq!(kept.file, file);
+        assert_eq!(kept.target, "https://old.example.invalid/mcp");
         assert_eq!(
-            stale_bridge(&configured, &args),
-            Some(StaleBridge {
-                file: file.clone(),
-                target: "https://old.example.invalid/mcp".into(),
-                configured: "https://memory.example.invalid/mcp".into(),
-            })
+            kept.different_server(&configured, &args).as_deref(),
+            Some("https://memory.example.invalid/mcp")
         );
         // Without a configured URL there is nothing to call stale.
-        assert_eq!(stale_bridge(&config_for(None), &args), None);
+        assert_eq!(kept.different_server(&config_for(None), &args), None);
         // Controls: the same endpoint, spelled as a base URL or with a flavor.
         for current in [
             "https://memory.example.invalid/mcp",
@@ -5664,7 +5682,13 @@ mod tests {
             "https://memory.example.invalid/mcp?flavor=gemini",
         ] {
             std::fs::write(&file, bridge(current)).unwrap();
-            assert_eq!(stale_bridge(&configured, &args), None, "{current}");
+            assert_eq!(
+                existing_bridge(&args)
+                    .unwrap()
+                    .different_server(&configured, &args),
+                None,
+                "{current}"
+            );
         }
     }
 
@@ -6864,6 +6888,66 @@ mod tests {
             tools["memory_forget_sweep"]["approval_mode"].as_str(),
             Some("prompt")
         );
+    }
+
+    #[test]
+    fn toml_apply_keeps_parent_and_sibling_comments_on_reapply() {
+        let original = "[mcp_servers] # local tools\n\
+                        # used by the build\n\
+                        'team.docs' = { command = \"docs\" } # offline\n";
+        for client in [McpClient::Codex, McpClient::Grok] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            fs::write(&file, original).unwrap();
+            let mut args = args_for(client);
+            args.config_file = Some(file.clone());
+            let apply = || {
+                apply_to_config_file(&Default::default(), &args).unwrap();
+                fs::read_to_string(&file).unwrap()
+            };
+            let first = apply();
+            assert!(first.contains(original), "{first}");
+            assert!(first.contains("[mcp_servers.ai-memory]"));
+            assert_eq!(apply(), first);
+        }
+    }
+
+    #[test]
+    fn toml_apply_moves_inline_comments_outside_the_new_header() {
+        let mut doc: toml_edit::DocumentMut =
+            "# tools\nmcp_servers = { docs = { command = 'docs' } } # local\n"
+                .parse()
+                .unwrap();
+        let args = args_for(McpClient::Codex);
+        codex_upsert_mcp_server(&mut doc, &args).unwrap();
+        let first = doc.to_string();
+        assert!(first.contains("# tools\n[mcp_servers] # local"), "{first}");
+        let mut reopened: toml_edit::DocumentMut = first.parse().unwrap();
+        assert_eq!(
+            reopened["mcp_servers"]["docs"]["command"].as_str(),
+            Some("docs")
+        );
+        codex_upsert_mcp_server(&mut reopened, &args).unwrap();
+        assert_eq!(reopened.to_string(), first);
+    }
+
+    #[test]
+    fn toml_apply_refuses_to_replace_a_non_table_server_section() {
+        for client in [McpClient::Codex, McpClient::Grok] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            let mut args = args_for(client);
+            args.config_file = Some(file.clone());
+            for original in [
+                "mcp_servers = 'custom'\n",
+                "[[mcp_servers]]\nname = 'docs'\n",
+            ] {
+                fs::write(&file, original).unwrap();
+                let error = apply_to_config_file(&Default::default(), &args).unwrap_err();
+                assert!(error.to_string().contains("mcp_servers"));
+                assert_eq!(fs::read_to_string(&file).unwrap(), original);
+            }
+        }
     }
 
     /// Sibling `[mcp_servers.<other>]` entries the user has configured

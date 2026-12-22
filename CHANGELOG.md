@@ -11,6 +11,50 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the container wrapper and standalone hook installer rejecting valid
+  checksums on systems with older mawk, including Debian 12. The wrapper
+  also detects outdated per-platform images on those systems again. (#3141)
+
+- Kept the latest nonblank assistant Stop excerpt in consolidation and
+  auto-improve prompts when sampling long sessions. The projection now
+  reserves room for its footer so it cannot cut off an answer that fits. (#3150)
+
+- Fixed retrieval comparisons omitting the document embedding cache setting.
+  A/B reports and `retrieval-compare` now mark each side that recorded
+  the cache as enabled. (#3149)
+
+- Fixed retrieval evaluations preparing the local reranker after a later
+  `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
+  candidate now report the reranker selected by their final override. (#3136)
+
+- Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
+  Codex session. Hooks could report to the run that started the shared
+  daemon instead of the current run. (#987, #3148)
+
+- Warned when a preserved MCP bridge points to a missing executable, naming
+  the client config file to edit even if the server URL is current. A kept
+  session-aware Claude Code bridge now gets this warning and the server URL
+  warning too. (#3125, #3142)
+
+- Preserved comments on the parent table and other servers when applying
+  `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
+  the installer now leaves the file untouched and reports the problem. (#3146)
+
+- Fixed missing Hermes recall and session briefings when a Git remote identity
+  exceeded 512 bytes or contained whitespace or control characters. The plugin
+  now reads the project the server used for capture. (#3147)
+
+- CLI commands run in a checkout whose git remote the server does not accept
+  as an identity (whitespace or an empty segment in the path, or more than
+  512 bytes) now use the folder name, the project hook capture writes to,
+  instead of a name built from the remote. `ai-memory doctor` no longer sends
+  such a remote to the server, which refused it. When earlier versions wrote
+  pages, messages or runs under the remote-derived name, `doctor` names it
+  and prints the `ai-memory merge-project` command that joins it to the
+  folder project. (#3147)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security

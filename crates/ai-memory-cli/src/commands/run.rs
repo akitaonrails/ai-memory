@@ -1273,17 +1273,6 @@ async fn run_once_with_wiring(
         &child_env,
     ));
     resolve_antigravity_continue(harness, &home, &repository.cwd, &mut plan).await;
-    if let Some(position) = codex_no_daemon_position(harness, &plan.args)
-        && codex_knows_no_daemon(&plan.program, &child_env, executable_search).await
-    {
-        plan.args.insert(position, OsString::from("--no-daemon"));
-        eprintln!(
-            "{}",
-            config.i18n.diagnostic(
-                "ai-memory: Codex is running --no-daemon so its hooks report to this run"
-            )
-        );
-    }
     let interactive_session = is_interactive_session_invocation(harness, &native_args);
     let resumes_linked_session = !force_fresh
         && orphaned_session.is_none()
@@ -1453,6 +1442,18 @@ async fn run_once_with_wiring(
                 )
             ),
         }
+    }
+    // Adopting an existing session above can replace the initial launch plan.
+    if let Some(position) = codex_no_daemon_position(harness, &plan.args)
+        && codex_knows_no_daemon(&plan.program, &child_env, executable_search).await
+    {
+        plan.args.insert(position, OsString::from("--no-daemon"));
+        eprintln!(
+            "{}",
+            config.i18n.diagnostic(
+                "ai-memory: Codex is running --no-daemon so its hooks report to this run"
+            )
+        );
     }
     if yolo_requested {
         // Kiro's v2 and v3 engines take `--trust-all-tools`; an engine no

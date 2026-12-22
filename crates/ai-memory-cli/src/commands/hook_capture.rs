@@ -549,6 +549,9 @@ pub(crate) struct RepositoryCoordinateEvidence {
 pub(crate) struct RepositoryCoordinateInspection {
     pub(crate) evidence: RepositoryCoordinateEvidence,
     pub(crate) repository: Option<ai_memory_core::repository_identity::RepositoryIdentity>,
+    /// The path-style name built from a git remote the server rejects: what
+    /// CLI commands before #3147 targeted, while capture used the folder name.
+    pub(crate) dropped_remote_name: Option<String>,
 }
 
 const MAX_SCOPE_HINT_BYTES: usize = 512;
@@ -648,13 +651,26 @@ pub(crate) fn inspect_repository_coordinate(
     } else {
         marker.fields.project.as_deref()
     };
-    let repository = marker.route_identity.clone().or_else(|| {
+    let candidate = marker.route_identity.clone().or_else(|| {
         repository_identity(
             identity_cwd,
             marker.fields.identity.as_deref(),
             declared_project,
         )
     });
+    // Report only an identity the server accepts: one it drops routes the
+    // capture by name, and `/admin/project-coordinate` refuses it outright.
+    let repository = candidate.as_ref().and_then(|identity| {
+        ai_memory_core::repository_identity::accept_wire_identity(
+            &identity.identity,
+            identity.source.as_str(),
+        )
+    });
+    // The name CLI commands before #3147 gave a remote the server drops.
+    let dropped_remote_name = candidate
+        .filter(|_| repository.is_none())
+        .as_ref()
+        .and_then(ai_memory_core::repository_identity::path_style_name);
     let identity_style = repository.as_ref().and_then(|identity| {
         (identity.source == ai_memory_core::repository_identity::IdentitySource::GitRemote)
             .then(|| forwarded_identity_style(marker.fields.identity_style.as_deref()).to_owned())
@@ -696,6 +712,7 @@ pub(crate) fn inspect_repository_coordinate(
             },
         },
         repository,
+        dropped_remote_name,
     }
 }
 
