@@ -35,6 +35,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory setup --web --absolute-paths` ignoring the flag when
   applying the plan. The wizard now installs hooks with absolute paths just
   like terminal setup. Without the flag, portable paths still use `$HOME`. (#3081)
+- Preserved the server's file path indexing counters and their start time
+  in `ai-memory status --json`. Older servers that omit them still produce
+  the same output. (#1843)
 
 ## [3.7.8] - 2026-12-21
 

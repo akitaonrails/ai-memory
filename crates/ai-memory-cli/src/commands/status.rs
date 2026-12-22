@@ -44,6 +44,33 @@ struct IngestReport {
     shed_saturated: u64,
     shed_rate_limited: u64,
     last_persisted_ms: Option<u64>,
+    // A missing counter on an older server is distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_invalid_claim: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_metadata_only: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_no_file: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_multi_file: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_field_absent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_unknown_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_skipped_outside_checkout: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_skipped_no_checkout: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_skipped_refused: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_skipped_other: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_server_rejected: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path_indexed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_ms: Option<u64>,
 }
 
 /// Server-shaped response. Mirrors `ai_memory_mcp::admin::StatusReport`.
@@ -1007,10 +1034,22 @@ mod tests {
     }
 
     #[test]
+    fn status_json_keeps_the_servers_file_path_counters_and_window() {
+        let metrics = ai_memory_core::IngestMetrics::default();
+        metrics.record_file_path(ai_memory_core::FilePathOutcome::Indexed);
+        metrics.record_file_path(ai_memory_core::FilePathOutcome::SkippedOutsideCheckout);
+        let snapshot = serde_json::to_value(metrics.snapshot()).unwrap();
+        let report: IngestReport = serde_json::from_value(snapshot.clone()).unwrap();
+        assert_eq!(serde_json::to_value(report).unwrap(), snapshot);
+    }
+
+    #[test]
     fn ingest_additions_default_for_older_servers_and_roundtrip() {
         let old = serde_json::json!({"accepted": 2, "dropped_by_policy": 1, "shed_saturated": 0, "shed_rate_limited": 0, "last_persisted_ms": null});
         let report: IngestReport = serde_json::from_value(old).unwrap();
         let mut value = serde_json::to_value(report).unwrap();
+        assert!(value.get("started_ms").is_none());
+        assert!(value.get("file_path_indexed").is_none());
         for name in [
             "stored",
             "replayed",
