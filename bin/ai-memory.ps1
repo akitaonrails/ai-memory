@@ -409,7 +409,8 @@ if ($env:AI_MEMORY_DATA_DIR -and (Test-Path -LiteralPath $env:AI_MEMORY_DATA_DIR
     $DockerArgs += @("-v", "${DataVolume}:/data")
 }
 
-# Path-valued agent relocation variables whose host path lies under $HomeRoot
+# Path-valued agent relocation variables (and the two Vertex AI credential
+# paths) whose host path lies under $HomeRoot
 # must be rewritten to /host-home/... inside the Linux helper container (where
 # $HomePath is mounted at /host-home, not at C:\Users\...). Name-only relocation
 # variables (OMP_PROFILE, PI_PROFILE, PI_CONFIG_DIR, HERMES_DATA_DIR_SUFFIX) and
@@ -425,7 +426,9 @@ $HomeMappedRelocationVars = @(
     "HERMES_HOME",
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
-    "PI_CODING_AGENT_DIR"
+    "PI_CODING_AGENT_DIR",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_CONFIG"
 )
 
 foreach ($Name in @(
@@ -466,6 +469,10 @@ foreach ($Name in @(
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUDSDK_CONFIG",
     "COPILOT_GITHUB_TOKEN",
     "GITHUB_COPILOT_API_TOKEN",
     "COPILOT_API_URL",

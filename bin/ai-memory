@@ -60,6 +60,12 @@
 #   PI_PROFILE              legacy OMP profile name (same)
 #   PI_CODING_AGENT_DIR     Pi agent dir and OMP default agent dir (same)
 #   PI_CONFIG_DIR           OMP config root name under $HOME (same)
+#   GOOGLE_APPLICATION_CREDENTIALS  Vertex AI service-account key file (paths
+#                           under $HOME are covered by the home bind mount)
+#   GOOGLE_CLOUD_PROJECT    Vertex AI billing project
+#   GOOGLE_CLOUD_LOCATION   Vertex AI region
+#   CLOUDSDK_CONFIG         gcloud config dir holding application-default
+#                           credentials (same rule as the key file)
 set -euo pipefail
 
 IMAGE="${AI_MEMORY_IMAGE:-docker.io/akitaonrails/ai-memory:latest}"
@@ -938,6 +944,10 @@ for var in \
   OPENAI_API_KEY \
   GEMINI_API_KEY \
   GOOGLE_API_KEY \
+  GOOGLE_APPLICATION_CREDENTIALS \
+  GOOGLE_CLOUD_PROJECT \
+  GOOGLE_CLOUD_LOCATION \
+  CLOUDSDK_CONFIG \
   COPILOT_GITHUB_TOKEN \
   GITHUB_COPILOT_API_TOKEN \
   COPILOT_API_URL \

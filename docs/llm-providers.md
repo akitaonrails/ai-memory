@@ -131,6 +131,12 @@ The project needs the Vertex AI API enabled
 `roles/aiplatform.user` role. Embeddings are unchanged: `vertex` covers the
 chat provider only.
 
+The Docker wrapper (`bin/ai-memory`, `bin/ai-memory.ps1`) forwards these four
+variables to its helper container. It mounts only your home directory, so the
+key file and the `gcloud` directory must live under it. On Windows, set
+`CLOUDSDK_CONFIG` to `%APPDATA%\gcloud` when you use a `gcloud` login: the
+Linux helper otherwise looks in `~/.config/gcloud/`.
+
 ```bash
 gcloud auth application-default login
 export GOOGLE_CLOUD_PROJECT=my-project

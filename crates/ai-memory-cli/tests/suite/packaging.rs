@@ -1004,6 +1004,11 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "AI_MEMORY_LLM_API_KEY_FILE",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    // Vertex AI (#3122).
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUDSDK_CONFIG",
 ];
 
 #[test]
@@ -1086,6 +1091,10 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "PI_CODING_AGENT_DIR",
+        // Not agent roots, but host paths the Linux helper must see as
+        // /host-home/... all the same (#3122).
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
     ];
     let expected_name_only_relocation_vars = [
         "HERMES_DATA_DIR_SUFFIX",
