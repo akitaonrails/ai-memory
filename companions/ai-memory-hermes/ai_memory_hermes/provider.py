@@ -83,6 +83,13 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
         # Register the session so recall, handoff and briefing are scoped to it.
         if not self._capture("session-start", {"cwd": directory}):
             return
+        if not settings.project:
+            # The server may store this session in a project other than the
+            # local guess: the one already holding the repository's identity,
+            # or the one opened at the repository root (#3144). Read there.
+            resolved = self._client.resolved_scope()
+            if resolved:
+                self._client.workspace, self._client.project = resolved
         notice = split_notice(
             self._client, cwd=cwd, workspace=settings.workspace, project=settings.project
         )

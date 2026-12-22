@@ -966,6 +966,22 @@ pub(crate) fn resolve_project_name_for_write(
     })
 }
 
+/// The canonical name a marker-alias match is promoted to on capture, if any.
+/// Shared with the read-only scope lookup (#3144).
+pub(crate) fn alias_promotion_target(
+    matched: &crate::project_coordinates::ProjectCoordinateMatch,
+    canonical: &str,
+    repository: &ai_memory_core::repository_identity::RepositoryIdentity,
+) -> Option<String> {
+    let derived_canonical = ai_memory_core::repository_identity::path_style_name(repository)
+        .as_deref()
+        == Some(canonical);
+    derived_canonical
+        .then(|| crate::project_coordinates::promotion_target(matched, canonical))
+        .flatten()
+        .map(str::to_owned)
+}
+
 pub(crate) fn resolve_project_aliases_for_write(
     conn: &mut Connection,
     workspace_id: &ai_memory_core::WorkspaceId,
@@ -997,13 +1013,7 @@ pub(crate) fn resolve_project_aliases_for_write(
         .authorize(crate::ProjectAccess::Write)
         .map_err(|error| StoreError::Forbidden(error.message()))?;
     }
-    let derived_canonical = ai_memory_core::repository_identity::path_style_name(repository)
-        .as_deref()
-        == Some(canonical);
-    let promote_to = derived_canonical
-        .then(|| crate::project_coordinates::promotion_target(&matched, canonical))
-        .flatten()
-        .map(str::to_owned);
+    let promote_to = alias_promotion_target(&matched, canonical, repository);
     let promoted_from = if let Some(canonical) = promote_to {
         rename_project_in_tx(
             &tx,
@@ -1049,6 +1059,206 @@ fn insert_project_with_identityless_name(
         ],
     )?;
     Ok(id)
+}
+
+/// What [`resolve_project_by_identity`] will do, decided without writing.
+///
+/// The read-only scope lookup (`GET /scope`, #3144) reports the project a
+/// capture would route to from this same plan, so the two cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdentityPlan {
+    /// A project already carries the identity. `rename_to` is the canonical
+    /// name it is promoted to, decided after write authorization.
+    Matched {
+        id: ai_memory_core::ProjectId,
+        current_name: String,
+        rename_to: Option<String>,
+    },
+    /// The candidate carries no identity and the caller may write to it: it
+    /// takes the identity, and `rename_to` is any canonical-name promotion.
+    Claim {
+        id: ai_memory_core::ProjectId,
+        current_name: String,
+        rename_to: Option<String>,
+    },
+    /// The candidate carries no identity and the caller may not write to it.
+    Unclaimed {
+        id: ai_memory_core::ProjectId,
+        current_name: String,
+    },
+    /// Nothing matches: a project named `name` is created.
+    Create { name: String },
+    /// The candidate holds another identity: a project named `name` is created.
+    Split { name: String },
+}
+
+impl IdentityPlan {
+    /// The project and the name it will carry once the plan has run, when the
+    /// plan keeps an existing project; `None` when it would create one.
+    pub(crate) fn existing(self) -> Option<(ai_memory_core::ProjectId, String)> {
+        match self {
+            Self::Matched {
+                id,
+                current_name,
+                rename_to,
+            }
+            | Self::Claim {
+                id,
+                current_name,
+                rename_to,
+            } => Some((id, rename_to.unwrap_or(current_name))),
+            Self::Unclaimed { id, current_name } => Some((id, current_name)),
+            Self::Create { .. } | Self::Split { .. } => None,
+        }
+    }
+}
+
+/// Decide [`resolve_project_by_identity`]'s outcome on `conn` without writing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_identity_resolution(
+    conn: &Connection,
+    workspace_id: &ai_memory_core::WorkspaceId,
+    identity: &ai_memory_core::repository_identity::RepositoryIdentity,
+    style: ai_memory_core::repository_identity::IdentityStyle,
+    promote: bool,
+    name: &str,
+    candidate: Option<ai_memory_core::ProjectId>,
+    creator: Option<ai_memory_core::UserId>,
+) -> StoreResult<IdentityPlan> {
+    let name_is_free = |name: &str| -> StoreResult<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM projects WHERE workspace_id = ?1 AND name = ?2",
+                params![workspace_id.as_bytes(), name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_none())
+    };
+    let canonical_name_available = |name: &str| -> StoreResult<bool> {
+        for (column, index) in [
+            ("name", "sqlite_autoindex_projects_2"),
+            ("canonical_name", "idx_projects_canonical_name"),
+        ] {
+            let sql = format!(
+                "SELECT 1 FROM projects INDEXED BY {index} \
+                 WHERE workspace_id = ?1 AND {column} = ?2 \
+                   AND {column} <> '' AND identity <> ?3 LIMIT 1"
+            );
+            if conn
+                .query_row(
+                    &sql,
+                    params![workspace_id.as_bytes(), name, identity.identity],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // The same decision the choke point makes, on this connection, so a
+    // claim or rename cannot race a grant change.
+    let may_write = |id: ai_memory_core::ProjectId| -> StoreResult<bool> {
+        Ok(match creator {
+            None => true,
+            Some(user) => crate::project_authz::resolve_project_authz(
+                conn,
+                *workspace_id,
+                id,
+                &crate::ProjectPrincipal::user(user),
+                true,
+            )?
+            .authorize(crate::ProjectAccess::Write)
+            .is_ok(),
+        })
+    };
+    let path_name = match style {
+        ai_memory_core::repository_identity::IdentityStyle::Path => {
+            ai_memory_core::repository_identity::path_style_name(identity)
+        }
+        ai_memory_core::repository_identity::IdentityStyle::HostPath => None,
+    };
+    let path_name = match path_name {
+        Some(path_name) if canonical_name_available(&path_name)? => Some(path_name),
+        _ => None,
+    };
+    let promotes = promote && style == ai_memory_core::repository_identity::IdentityStyle::Path;
+
+    let matched = crate::project_coordinates::matches(conn, *workspace_id, name, Some(identity))?
+        .into_iter()
+        .find(|candidate| candidate.provenance.identity);
+    if let Some(matched) = matched {
+        let promote_to = promotes
+            .then(|| crate::project_coordinates::promotion_target(&matched, path_name.as_deref()?))
+            .flatten()
+            .map(str::to_owned);
+        let rename_to = match promote_to {
+            Some(canonical) if may_write(matched.id)? => Some(canonical),
+            _ => None,
+        };
+        return Ok(IdentityPlan::Matched {
+            id: matched.id,
+            current_name: matched.current_name,
+            rename_to,
+        });
+    }
+    let candidate_row: Option<(Vec<u8>, String, String)> = match candidate {
+        Some(candidate) => conn
+            .query_row(
+                "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_bytes(), candidate.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND name = ?2",
+                params![workspace_id.as_bytes(), name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?,
+    };
+    Ok(match candidate_row {
+        None => IdentityPlan::Create {
+            name: path_name.unwrap_or_else(|| name.to_owned()),
+        },
+        Some((bytes, held, current_name)) if held.is_empty() => {
+            let id = ai_memory_core::ProjectId::from_slice(&bytes)?;
+            if may_write(id)? {
+                let rename_to = promotes
+                    .then_some(path_name)
+                    .flatten()
+                    .filter(|canonical| *canonical != current_name);
+                IdentityPlan::Claim {
+                    id,
+                    current_name,
+                    rename_to,
+                }
+            } else {
+                IdentityPlan::Unclaimed { id, current_name }
+            }
+        }
+        Some(_) => {
+            let name = match path_name {
+                Some(path_name) => path_name,
+                None => {
+                    let base =
+                        ai_memory_core::repository_identity::split_name_base(&identity.identity);
+                    let mut split_name = base.clone();
+                    let mut n = 2_u32;
+                    while !name_is_free(&split_name)? {
+                        split_name = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    split_name
+                }
+            };
+            IdentityPlan::Split { name }
+        }
+    })
 }
 
 /// Resolve the project a repository identity routes to, creating it if
@@ -1101,208 +1311,95 @@ pub fn resolve_project_by_identity(
     let repo_path = repo_path.map(normalize_repo_path_key);
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let name_is_free = |tx: &rusqlite::Transaction<'_>, name: &str| -> StoreResult<bool> {
-        Ok(tx
-            .query_row(
-                "SELECT 1 FROM projects WHERE workspace_id = ?1 AND name = ?2",
-                params![workspace_id.as_bytes(), name],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_none())
-    };
-    let canonical_name_available =
-        |tx: &rusqlite::Transaction<'_>, name: &str| -> StoreResult<bool> {
-            for (column, index) in [
-                ("name", "sqlite_autoindex_projects_2"),
-                ("canonical_name", "idx_projects_canonical_name"),
-            ] {
-                let sql = format!(
-                    "SELECT 1 FROM projects INDEXED BY {index} \
-                     WHERE workspace_id = ?1 AND {column} = ?2 \
-                       AND {column} <> '' AND identity <> ?3 LIMIT 1"
-                );
-                if tx
-                    .query_row(
-                        &sql,
-                        params![workspace_id.as_bytes(), name, identity.identity],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some()
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-    let path_name = match style {
-        ai_memory_core::repository_identity::IdentityStyle::Path => {
-            ai_memory_core::repository_identity::path_style_name(identity)
+    let plan = plan_identity_resolution(
+        &tx,
+        workspace_id,
+        identity,
+        style,
+        promote,
+        name,
+        candidate,
+        creator,
+    )?;
+    let (id, resolution) = match plan {
+        IdentityPlan::Matched {
+            id,
+            current_name,
+            rename_to: Some(canonical),
+        } => {
+            rename_project_in_tx(
+                &tx,
+                workspace_id,
+                &id,
+                Some(&current_name),
+                &canonical,
+                creator,
+                "promote_project_name",
+            )?;
+            (id, IdentityResolution::Promoted)
         }
-        ai_memory_core::repository_identity::IdentityStyle::HostPath => None,
-    };
-    let path_name = match path_name {
-        Some(path_name) if canonical_name_available(&tx, &path_name)? => Some(path_name),
-        _ => None,
-    };
-
-    let matched = crate::project_coordinates::matches(&tx, *workspace_id, name, Some(identity))?
-        .into_iter()
-        .find(|candidate| candidate.provenance.identity);
-    let (id, resolution) = if let Some(matched) = matched {
-        let promote_to = (promote
-            && style == ai_memory_core::repository_identity::IdentityStyle::Path)
-            .then(|| crate::project_coordinates::promotion_target(&matched, path_name.as_deref()?))
-            .flatten()
-            .map(str::to_owned);
-        if let Some(canonical) = promote_to {
-            let may_write = match creator {
-                None => true,
-                Some(user) => crate::project_authz::resolve_project_authz(
-                    &tx,
-                    *workspace_id,
-                    matched.id,
-                    &crate::ProjectPrincipal::user(user),
-                    true,
-                )?
-                .authorize(crate::ProjectAccess::Write)
-                .is_ok(),
-            };
-            if may_write {
+        IdentityPlan::Matched { id, .. } => (id, IdentityResolution::Matched),
+        IdentityPlan::Create { name } => {
+            let id = insert_project_with_identity(
+                &tx,
+                workspace_id,
+                &name,
+                repo_path.as_deref(),
+                identity,
+                initial_access_mode(&name, new_project_mode),
+                creator,
+                now,
+            )?;
+            (id, IdentityResolution::Created)
+        }
+        IdentityPlan::Claim {
+            id,
+            current_name,
+            rename_to,
+        } => {
+            let canonical_name =
+                ai_memory_core::repository_identity::path_style_name(identity).unwrap_or_default();
+            let legacy_name = ai_memory_core::repository_identity::legacy_basename_name(identity)
+                .unwrap_or_default();
+            tx.execute(
+                "UPDATE projects SET identity = ?1, identity_source = ?2, \
+                 canonical_name = ?3, legacy_name = ?4 WHERE id = ?5",
+                params![
+                    identity.identity,
+                    identity.source.as_str(),
+                    canonical_name,
+                    legacy_name,
+                    id.as_bytes()
+                ],
+            )?;
+            if let Some(canonical) = rename_to {
                 rename_project_in_tx(
                     &tx,
                     workspace_id,
-                    &matched.id,
-                    Some(&matched.current_name),
+                    &id,
+                    Some(&current_name),
                     &canonical,
                     creator,
                     "promote_project_name",
                 )?;
-                (matched.id, IdentityResolution::Promoted)
+                (id, IdentityResolution::Promoted)
             } else {
-                (matched.id, IdentityResolution::Matched)
+                (id, IdentityResolution::Claimed)
             }
-        } else {
-            (matched.id, IdentityResolution::Matched)
         }
-    } else {
-        let candidate_row: Option<(Vec<u8>, String, String)> = match candidate {
-            Some(candidate) => tx
-                .query_row(
-                    "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND id = ?2",
-                    params![workspace_id.as_bytes(), candidate.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?,
-            None => tx
-                .query_row(
-                    "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND name = ?2",
-                    params![workspace_id.as_bytes(), name],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?,
-        };
-        match candidate_row {
-            None => {
-                let name = path_name.as_deref().unwrap_or(name);
-                let id = insert_project_with_identity(
-                    &tx,
-                    workspace_id,
-                    name,
-                    repo_path.as_deref(),
-                    identity,
-                    initial_access_mode(name, new_project_mode),
-                    creator,
-                    now,
-                )?;
-                (id, IdentityResolution::Created)
-            }
-            Some((bytes, held, current_name)) if held.is_empty() => {
-                let id = ai_memory_core::ProjectId::from_slice(&bytes)?;
-                // The same decision the choke point makes, on this
-                // transaction, so the claim cannot race a grant change.
-                let may_write = match creator {
-                    None => true,
-                    Some(user) => crate::project_authz::resolve_project_authz(
-                        &tx,
-                        *workspace_id,
-                        id,
-                        &crate::ProjectPrincipal::user(user),
-                        true,
-                    )?
-                    .authorize(crate::ProjectAccess::Write)
-                    .is_ok(),
-                };
-                if may_write {
-                    let canonical_name =
-                        ai_memory_core::repository_identity::path_style_name(identity)
-                            .unwrap_or_default();
-                    let legacy_name =
-                        ai_memory_core::repository_identity::legacy_basename_name(identity)
-                            .unwrap_or_default();
-                    tx.execute(
-                        "UPDATE projects SET identity = ?1, identity_source = ?2, \
-                         canonical_name = ?3, legacy_name = ?4 WHERE id = ?5",
-                        params![
-                            identity.identity,
-                            identity.source.as_str(),
-                            canonical_name,
-                            legacy_name,
-                            id.as_bytes()
-                        ],
-                    )?;
-                    let promote_to = (promote
-                        && style == ai_memory_core::repository_identity::IdentityStyle::Path)
-                        .then_some(path_name.as_deref())
-                        .flatten()
-                        .filter(|canonical| *canonical != current_name);
-                    if let Some(canonical) = promote_to {
-                        rename_project_in_tx(
-                            &tx,
-                            workspace_id,
-                            &id,
-                            Some(&current_name),
-                            canonical,
-                            creator,
-                            "promote_project_name",
-                        )?;
-                        (id, IdentityResolution::Promoted)
-                    } else {
-                        (id, IdentityResolution::Claimed)
-                    }
-                } else {
-                    (id, IdentityResolution::Unclaimed)
-                }
-            }
-            Some(_) => {
-                let split_name = match path_name {
-                    Some(path_name) => path_name,
-                    None => {
-                        let base = ai_memory_core::repository_identity::split_name_base(
-                            &identity.identity,
-                        );
-                        let mut split_name = base.clone();
-                        let mut n = 2_u32;
-                        while !name_is_free(&tx, &split_name)? {
-                            split_name = format!("{base}-{n}");
-                            n += 1;
-                        }
-                        split_name
-                    }
-                };
-                let id = insert_project_with_identity(
-                    &tx,
-                    workspace_id,
-                    &split_name,
-                    None,
-                    identity,
-                    initial_access_mode(&split_name, new_project_mode),
-                    creator,
-                    now,
-                )?;
-                (id, IdentityResolution::Split)
-            }
+        IdentityPlan::Unclaimed { id, .. } => (id, IdentityResolution::Unclaimed),
+        IdentityPlan::Split { name } => {
+            let id = insert_project_with_identity(
+                &tx,
+                workspace_id,
+                &name,
+                None,
+                identity,
+                initial_access_mode(&name, new_project_mode),
+                creator,
+                now,
+            )?;
+            (id, IdentityResolution::Split)
         }
     };
     if resolution.created() && scheduler_state_table_exists(&tx)? {

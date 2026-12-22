@@ -406,6 +406,20 @@ session. For that agent the budget is also capped at 9,800 characters, under
 the 10,000-character hook context limit. A server without the route answers
 404 and the hook prints `{}` as before; it never falls back to `/handoff`.
 
+**Capture scope lookup:** `GET /scope` takes `/handoff`'s query and returns
+`{workspace, project, workspace_id, project_id}` for the project a capture
+with the same parameters is stored in (#3144). It runs the capture resolver in
+a lookup mode: a repository identity routes through the same plan
+`resolve_project_by_identity` executes (`IdentityPlan`), a subdirectory through
+the stored `repo_path` prefix, a name through the same exact-then-compatible
+lookup, and a project the capture would claim or promote is reported under the
+name it will carry. It creates, claims, renames, caches and publishes nothing,
+so a scope no capture has opened is a `404`. The caller needs Read on the
+project; a refusal is a `403` that names no project. A `managed_run` query is
+a `400`. The Hermes plugin, which reads through the name-keyed `/api/v1`
+routes, asks it after its session-start capture and keeps its local guess
+when the answer is not a `200`.
+
 **Cross-project profile:** after the project brief, SessionStart appends a
 fenced, byte-budgeted, byte-stable digest of the user's usual choices from other
 projects (`docs/cross-project-profile.md`), filtered by the stack the project's

@@ -1640,8 +1640,9 @@ fn admission_skips(
 
 /// Build a router with `POST /hook` (event ingress), `GET /handoff`
 /// (synchronous handoff-fetch for session-start hooks), `GET /brief` (the
-/// read-only project brief for a subagent start) and `GET /recap` (the
-/// read-only compaction recap for a "reload context" prompt).
+/// read-only project brief for a subagent start), `GET /scope` (the read-only
+/// project a capture with the same parameters is stored in) and `GET /recap`
+/// (the read-only compaction recap for a "reload context" prompt).
 pub fn hook_router(state: HookState) -> Router {
     Router::new()
         .route(
@@ -1655,6 +1656,7 @@ pub fn hook_router(state: HookState) -> Router {
         .route("/handoff", get(handle_handoff))
         .route("/hook/attach/poll", post(handle_attach_poll))
         .route("/brief", get(handle_brief))
+        .route("/scope", get(handle_scope))
         .route("/recap", get(crate::recap::handle_recap))
         .with_state(Arc::new(state))
 }
@@ -3695,6 +3697,119 @@ async fn fetch_brief(
     // render it to fit inline instead.
     let ceiling = (agent == AgentKind::ClaudeCode).then_some(CLAUDE_ADDITIONAL_CONTEXT_CHARS);
     render_requested_session_brief(state, query, ws, proj, actor, caller, ceiling).await
+}
+
+/// `GET /scope` answer: the project a capture with the same parameters is
+/// stored in (#3144).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct CaptureScope {
+    /// Workspace name, as `/api/v1` routes take it.
+    pub workspace: String,
+    /// Project name, as `/api/v1` routes take it.
+    pub project: String,
+    /// Workspace id.
+    pub workspace_id: WorkspaceId,
+    /// Project id.
+    pub project_id: ProjectId,
+}
+
+/// `GET /scope`: the project a capture carrying these parameters is stored
+/// in, for a client that reads through the name-keyed `/api/v1` routes and so
+/// must not guess the name (#3144). The server routes a capture by state the
+/// client cannot see: the project that already holds a repository identity,
+/// or the stored repository root a subdirectory sits in.
+///
+/// It takes `/handoff`'s query and resolves with the capture's own rules,
+/// but creates, claims, renames, caches and publishes nothing, so a scope no
+/// capture has opened yet is a `404`. A refusal is a `403` that, unlike
+/// `/brief`'s, names no project. A managed run's scope is fixed by its wrapper, so
+/// a `managed_run` query is a `400`.
+async fn handle_scope(
+    State(state): State<Arc<HookState>>,
+    Query(query): Query<HandoffQuery>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+) -> Response {
+    if query
+        .managed_run
+        .as_deref()
+        .is_some_and(|run| !run.trim().is_empty())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "a managed run's scope is fixed by its wrapper",
+        )
+            .into_response();
+    }
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.map(|axum::Extension(level)| level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
+    match lookup_capture_scope(&state, &query, caller).await {
+        Ok(Some(scope)) => Json(scope).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => match e.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
+            // Unlike `/brief`, the caller may not know the project's name
+            // (it followed an identity), so the refusal does not carry it.
+            Some(refusal) if refusal.is_forbidden() => (
+                StatusCode::FORBIDDEN,
+                "not authorized to read the project this scope routes to",
+            )
+                .into_response(),
+            _ => {
+                warn!(error = %e, "scope lookup failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        },
+    }
+}
+
+async fn lookup_capture_scope(
+    state: &HookState,
+    query: &HandoffQuery,
+    caller: ai_memory_store::ScopeCaller,
+) -> anyhow::Result<Option<CaptureScope>> {
+    let repository = query.repository_identity();
+    let aliases = crate::payload::marker_aliases_from_wire(
+        query.project.as_deref(),
+        ProjectSource::parse(query.project_src.as_deref()),
+        repository.as_ref(),
+        query.aliases.as_deref(),
+    )
+    .map_err(|_| anyhow::anyhow!("invalid marker aliases"))?;
+    let Some(((ws, proj), renamed)) = resolve_project_ids_in_mode(
+        state,
+        query.cwd.as_deref(),
+        query.workspace.as_deref(),
+        query.project.as_deref(),
+        ProjectStrategy::parse(query.project_strategy.as_deref()),
+        repository.as_ref(),
+        query.identity_style(),
+        &aliases,
+        ProjectSource::parse(query.project_src.as_deref()),
+        ProjectResolveMode::Lookup,
+        caller.user_id(),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    crate::grants::authorize_resolved(
+        &state.reader,
+        Some((ws, proj)),
+        caller,
+        ai_memory_store::ProjectAccess::Read,
+    )
+    .await?;
+    let Some(row) = state.reader.scope_row_by_ids(ws, proj).await? else {
+        return Ok(None);
+    };
+    Ok(Some(CaptureScope {
+        workspace: row.workspace_name,
+        project: renamed.unwrap_or(row.project_name),
+        workspace_id: ws,
+        project_id: proj,
+    }))
 }
 
 /// Added to the offer when a managed start left a baton unclaimed because its
@@ -6256,13 +6371,71 @@ async fn resolve_project_ids_inner(
     promote_alias: bool,
     creator: Option<ai_memory_core::UserId>,
 ) -> anyhow::Result<(WorkspaceId, ProjectId)> {
+    let mode = if promote_alias {
+        ProjectResolveMode::Capture
+    } else {
+        ProjectResolveMode::Startup
+    };
+    resolve_project_ids_in_mode(
+        state,
+        cwd,
+        workspace_override,
+        project_override,
+        project_strategy,
+        identity,
+        identity_style,
+        aliases,
+        project_source,
+        mode,
+        creator,
+    )
+    .await?
+    .map(|(ids, _)| ids)
+    .ok_or_else(|| anyhow::anyhow!("project resolution produced no scope"))
+}
+
+/// How [`resolve_project_ids_in_mode`] may touch the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectResolveMode {
+    /// A session start or other read path: creates the scope a capture would,
+    /// but never promotes a marker alias.
+    Startup,
+    /// Event capture: may also promote a marker alias or a canonical name.
+    Capture,
+    /// `GET /scope` (#3144): reports the existing project a capture with the
+    /// same parameters routes to, and the name it carries once that capture
+    /// ran, while creating, claiming, renaming and caching nothing. `None`
+    /// when the capture would create the workspace or the project.
+    Lookup,
+}
+
+/// [`resolve_project_ids_inner`] in an explicit [`ProjectResolveMode`]. The
+/// name beside the ids is set only in `Lookup` mode, when the capture would
+/// rename the project it routes to.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_project_ids_in_mode(
+    state: &HookState,
+    cwd: Option<&str>,
+    workspace_override: Option<&str>,
+    project_override: Option<&str>,
+    project_strategy: ProjectStrategy,
+    identity: Option<&ai_memory_core::repository_identity::RepositoryIdentity>,
+    identity_style: ai_memory_core::repository_identity::IdentityStyle,
+    aliases: &ai_memory_core::repository_identity::MarkerAliases,
+    project_source: ProjectSource,
+    mode: ProjectResolveMode,
+    creator: Option<ai_memory_core::UserId>,
+) -> anyhow::Result<Option<((WorkspaceId, ProjectId), Option<String>)>> {
+    let promote_alias = mode == ProjectResolveMode::Capture;
+    let lookup = mode == ProjectResolveMode::Lookup;
+    let server_default = Some(((state.workspace_id, state.project_id), None));
     let cwd_raw = cwd.filter(|s| !s.is_empty());
     let cwd_norm = cwd_raw.map(normalize_project_path_key);
 
     // Without cwd AND without a project override, there's nothing to
     // resolve — fall through to the server defaults.
     if cwd_norm.is_none() && project_override.is_none() {
-        return Ok((state.workspace_id, state.project_id));
+        return Ok(server_default);
     }
 
     // Only the rungs that carry something a name does not route by identity:
@@ -6285,10 +6458,10 @@ async fn resolve_project_ids_inner(
         promote_alias,
     );
 
-    {
+    if !lookup {
         let mut cache = state.project_cache.lock().await;
         if let Some(ids) = cache.get(&cache_key) {
-            return Ok(ids);
+            return Ok(Some((ids, None)));
         }
     }
 
@@ -6371,7 +6544,7 @@ async fn resolve_project_ids_inner(
                     .await?
                 {
                     Some(((name, rp), main_name, canon)) => (name, rp, main_name, canon),
-                    None => return Ok((state.workspace_id, state.project_id)),
+                    None => return Ok(server_default),
                 }
             }
             _ => {
@@ -6381,7 +6554,7 @@ async fn resolve_project_ids_inner(
                 // ever moves or gets refactored. Same effect as
                 // `unreachable!`, but visible at compile time instead of
                 // inside the panic message.
-                return Ok((state.workspace_id, state.project_id));
+                return Ok(server_default);
             }
         };
 
@@ -6398,7 +6571,7 @@ async fn resolve_project_ids_inner(
             "hook router: refusing to attribute event capture to a reserved \
              scope; using the server-default project"
         );
-        return Ok((state.workspace_id, state.project_id));
+        return Ok(server_default);
     }
 
     fn derive_project_from_cwd(
@@ -6504,11 +6677,25 @@ async fn resolve_project_ids_inner(
         strip(cwd) == strip(repo_root)
     }
 
-    let ws = state
-        .writer
-        .get_or_create_workspace(workspace_name)
-        .await
-        .map_err(|e| anyhow::anyhow!("get_or_create_workspace: {e}"))?;
+    let ws = if lookup {
+        match state
+            .reader
+            .find_workspace(workspace_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("find_workspace: {e}"))?
+        {
+            Some(ws) => ws,
+            None => return Ok(None),
+        }
+    } else {
+        state
+            .writer
+            .get_or_create_workspace(workspace_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("get_or_create_workspace: {e}"))?
+    };
+    // The name a `Lookup` reports when the capture would rename its project.
+    let mut predicted_name = None;
 
     // Prefix-match the cwd against any existing project's `repo_path`
     // BEFORE auto-creating a new project. Without this, a tool call
@@ -6538,7 +6725,18 @@ async fn resolve_project_ids_inner(
     } else {
         let identity = identity
             .ok_or_else(|| anyhow::anyhow!("marker aliases require repository identity"))?;
-        let resolved = if promote_alias {
+        let resolved = if lookup {
+            state
+                .reader
+                .predict_alias_capture(ws, project_name.clone(), aliases.clone(), identity.clone())
+                .await
+                .map(|found| {
+                    found.map(|(project, name)| {
+                        predicted_name = Some(name);
+                        project
+                    })
+                })
+        } else if promote_alias {
             let principal = creator.map(ai_memory_store::ProjectPrincipal::user);
             match state
                 .writer
@@ -6611,6 +6809,24 @@ async fn resolve_project_ids_inner(
             }
             (None, _) => None,
         };
+        if lookup {
+            let Some((proj, name)) = state
+                .reader
+                .predict_identity_capture(
+                    ws,
+                    identity.clone(),
+                    identity_style,
+                    project_name.clone(),
+                    candidate,
+                    creator,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("predict_identity_capture: {e}"))?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(((ws, proj), Some(name))));
+        }
         let resolved = if promote_alias {
             state
                 .writer
@@ -6667,6 +6883,16 @@ async fn resolve_project_ids_inner(
              creating fragment"
         );
         (parent_id, true, false)
+    } else if lookup {
+        let Some(found) = state
+            .reader
+            .predict_named_capture(ws, project_name.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("predict_named_capture: {e}"))?
+        else {
+            return Ok(None);
+        };
+        (found, false, false)
     } else {
         // `creator` is the authorized viewer, set only when per-repository
         // authorization is on. A repository this capture opens is granted to
@@ -6681,6 +6907,9 @@ async fn resolve_project_ids_inner(
         (created, false, false)
     };
     let ids = (ws, proj);
+    if lookup {
+        return Ok(Some((ids, predicted_name)));
+    }
     let canon_cache_key = match canon_cache_info.as_ref() {
         Some((canon, canon_name)) if Some(canon.as_str()) != cwd_norm.as_deref() => {
             let allow_canon_cache = if project_override.is_some() || alias_match.is_some() {
@@ -6728,7 +6957,7 @@ async fn resolve_project_ids_inner(
             cache.insert(canon_key, ids);
         }
     }
-    Ok(ids)
+    Ok(Some((ids, None)))
 }
 
 /// Back-compat wrapper used by tests: resolve without the `default_global`

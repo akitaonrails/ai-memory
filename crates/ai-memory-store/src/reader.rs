@@ -15993,6 +15993,102 @@ impl ReaderPool {
         .await
     }
 
+    /// The existing project a capture routed by name alone would land in: the
+    /// exact name, else the project a promoted name still answers to, as
+    /// `get_or_create_project_as` decides before creating (#3144). Writes
+    /// nothing.
+    ///
+    /// # Errors
+    /// An ambiguous coordinate and any SQL or pool error.
+    pub async fn predict_named_capture(
+        &self,
+        workspace_id: WorkspaceId,
+        name: String,
+    ) -> StoreResult<Option<ProjectId>> {
+        self.with_conn(move |conn| {
+            let exact: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT id FROM projects WHERE workspace_id = ?1 AND name = ?2",
+                    params![workspace_id.as_bytes(), name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(bytes) = exact {
+                return Ok(Some(ProjectId::from_slice(&bytes)?));
+            }
+            if !crate::project_coordinates::supports_coordinates(conn)? {
+                return Ok(None);
+            }
+            crate::project_coordinates::resolve(conn, workspace_id, &name)
+                .map(|matched| matched.map(|matched| matched.id))
+        })
+        .await
+    }
+
+    /// The existing project a capture with these marker aliases would route
+    /// to, and the name it would carry after any capture-time promotion,
+    /// without writing (#3144). `None` when no alias matches.
+    ///
+    /// # Errors
+    /// The alias resolver's refusals and any SQL or pool error.
+    pub async fn predict_alias_capture(
+        &self,
+        workspace_id: WorkspaceId,
+        canonical: String,
+        aliases: ai_memory_core::repository_identity::MarkerAliases,
+        repository: ai_memory_core::repository_identity::RepositoryIdentity,
+    ) -> StoreResult<Option<(ProjectId, String)>> {
+        self.with_conn(move |conn| {
+            let Some(matched) = crate::project_coordinates::resolve_aliases(
+                conn,
+                workspace_id,
+                &canonical,
+                &aliases,
+                &repository,
+            )?
+            else {
+                return Ok(None);
+            };
+            let name = crate::ops::alias_promotion_target(&matched, &canonical, &repository)
+                .unwrap_or_else(|| matched.current_name.clone());
+            Ok(Some((matched.id, name)))
+        })
+        .await
+    }
+
+    /// The existing project a capture carrying this repository identity would
+    /// route to, and the name it would carry once that capture's claim or
+    /// promotion ran, decided by the plan the capture itself executes
+    /// (#3144). `None` when the capture would create a project. Writes
+    /// nothing.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn predict_identity_capture(
+        &self,
+        workspace_id: WorkspaceId,
+        identity: ai_memory_core::repository_identity::RepositoryIdentity,
+        style: ai_memory_core::repository_identity::IdentityStyle,
+        name: String,
+        candidate: Option<ProjectId>,
+        creator: Option<ai_memory_core::UserId>,
+    ) -> StoreResult<Option<(ProjectId, String)>> {
+        self.with_conn(move |conn| {
+            crate::ops::plan_identity_resolution(
+                conn,
+                &workspace_id,
+                &identity,
+                style,
+                true,
+                &name,
+                candidate,
+                creator,
+            )
+            .map(crate::ops::IdentityPlan::existing)
+        })
+        .await
+    }
+
     /// Find the existing project whose `repo_path` is the longest
     /// prefix of `cwd`, if any. Used by the hook router before
     /// auto-creating a new project from `basename(cwd)` so an event

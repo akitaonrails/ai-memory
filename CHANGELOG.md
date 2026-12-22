@@ -21,6 +21,12 @@ version in [`docs/changelog/`](docs/changelog/):
   User-level, valid only on `/mcp`, stored as hashes, and end with the
   credential they came from. (#2950)
 
+- Added `GET /scope`, a read-only route that names the project a capture with
+  the same parameters is stored in, with its workspace and ids. It takes the
+  `/handoff` query and the same bearer, creates nothing, answers `404` for a
+  scope no capture has opened yet, and `403` without naming the project when
+  the caller cannot read it. (#3144)
+
 ### Changed
 
 - Updated the MCP SDK to rmcp 3.16. The HTTP transport now rejects requests
@@ -72,6 +78,13 @@ version in [`docs/changelog/`](docs/changelog/):
   pages, messages or runs under the remote-derived name, `doctor` names it
   and prints the `ai-memory merge-project` command that joins it to the
   folder project. (#3147)
+
+- The Hermes plugin now recalls and briefs from the project the server stored
+  the session in. A second checkout declaring the same `identity`, or one using
+  `identity_style = "host_path"`, read a project named after its own folder,
+  and so did a session in a repository subdirectory, while the server stored
+  them in the first checkout's or the root's project. Against a server without
+  `GET /scope` the plugin keeps the project it resolved itself. (#3144)
 
 ## [3.8.1] - 2026-12-22
 

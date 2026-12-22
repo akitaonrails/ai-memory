@@ -1,7 +1,8 @@
 """HTTP client for a remote ai-memory server.
 
 Speaks only ai-memory's public surfaces: the read-only ``/api/v1`` REST API for
-recall and the session brief, and ``POST /hook`` for lifecycle capture. No
+recall and the session brief, ``POST /hook`` for lifecycle capture and the
+read-only ``GET /scope`` for the project those captures are stored in. No
 ai-memory binary is required on the Hermes side. See
 ``docs/design-hermes-memory-provider-plugin.md`` in the ai-memory repository.
 """
@@ -38,6 +39,22 @@ def _snippet_text(text: str) -> str:
     return html.unescape(_MARK.sub("", text))
 
 
+_scope_fallback_logged = False
+
+
+def _note_unresolved_scope(status: int) -> None:
+    """Say once per process that the plugin is reading its own guess."""
+    global _scope_fallback_logged
+    if _scope_fallback_logged:
+        return
+    _scope_fallback_logged = True
+    log.info(
+        "ai-memory: the server did not name the project for this session (HTTP %d: none "
+        "stored yet, or a server without GET /scope); reading the locally resolved one",
+        status,
+    )
+
+
 def one_line(text: str) -> str:
     """Collapse whitespace so stored text cannot start a forged line."""
     return " ".join(text.split())
@@ -47,7 +64,8 @@ class AiMemoryClient:
     """A thin, synchronous client for one ai-memory project scope.
 
     One instance is bound to a single ``(workspace, project)`` coordinate, which
-    the provider resolves once at ``initialize`` time. Reads look that name up;
+    the provider resolves once at ``initialize`` time and then replaces with the
+    server's answer from :meth:`resolved_scope`. Reads look that name up;
     captures carry ``capture_params``, from which the server picks the project
     as it does for a native hook. Recall and the brief are read-only GETs;
     capture is a fire-and-forget POST whose failure is logged and dropped rather
@@ -160,6 +178,37 @@ class AiMemoryClient:
             log.warning("ai-memory briefing failed: %s", exc)
             return {}
         return data if isinstance(data, dict) else {}
+
+    # -- read scope ---------------------------------------------------------
+
+    def resolved_scope(self) -> tuple[str, str] | None:
+        """The ``(workspace, project)`` the server stores this client's captures in.
+
+        The server routes a capture by state the plugin cannot see, such as the
+        project that already holds the repository's identity, or the project
+        opened at the repository root above a subdirectory. ``GET /scope``
+        answers with the same rules and creates nothing. ``None`` when it cannot
+        answer: a scope no capture has opened yet, a refusal, or a server older
+        than the route.
+        """
+        try:
+            resp = self._client.get("/scope", params={"agent": AGENT, **self.capture_params})
+        except httpx.HTTPError as exc:
+            log.warning("ai-memory scope lookup failed: %s", exc)
+            return None
+        if resp.status_code != 200:
+            _note_unresolved_scope(resp.status_code)
+            return None
+        try:
+            data = resp.json()
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        workspace, project = data.get("workspace"), data.get("project")
+        if not (isinstance(workspace, str) and workspace and isinstance(project, str) and project):
+            return None
+        return workspace, project
 
     # -- upgrade check ------------------------------------------------------
 

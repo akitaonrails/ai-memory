@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+import ai_memory_hermes.client as client_module
 from ai_memory_hermes.client import RECALL_HEADER, AiMemoryClient
 
 
@@ -148,3 +149,43 @@ def test_redirect_does_not_count_as_an_accepted_capture(status, caplog):
     assert client.capture("session-start", session_id="s") is False
     assert calls == [("POST", "/hook")]
     assert str(status) in caplog.text
+
+
+def scope_client(handler):
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(transport=transport, base_url="http://server")
+    return AiMemoryClient(
+        "http://server",
+        workspace="default",
+        project="beta",
+        capture_params={"cwd": "/src/beta", "identity": "acme/app", "identity_src": "explicit"},
+        http_client=http,
+    )
+
+
+def test_resolved_scope_sends_the_capture_routing_and_reads_the_answer():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        answer = {"workspace": "default", "project": "alpha", "workspace_id": "w"}
+        return httpx.Response(200, json={**answer, "project_id": "p"})
+
+    assert scope_client(handler).resolved_scope() == ("default", "alpha")
+    (request,) = seen
+    assert (request.method, request.url.path) == ("GET", "/scope")
+    assert dict(request.url.params) == {
+        "agent": "hermes",
+        "cwd": "/src/beta",
+        "identity": "acme/app",
+        "identity_src": "explicit",
+    }
+
+
+def test_resolved_scope_logs_an_unanswered_lookup_once(monkeypatch, caplog):
+    monkeypatch.setattr(client_module, "_scope_fallback_logged", False)
+    client = scope_client(lambda request: httpx.Response(404))
+    caplog.set_level("INFO", logger="ai_memory_hermes")
+    assert client.resolved_scope() is None
+    assert client.resolved_scope() is None
+    assert caplog.text.count("did not name the project") == 1
