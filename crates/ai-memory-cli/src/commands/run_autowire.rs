@@ -665,6 +665,21 @@ pub(crate) fn ensure_wired_with_env(
                         )
                     )
                 );
+                if let Some(stale) = install_mcp::stale_bridge(&wiring_config, &args) {
+                    eprintln!(
+                        "{}",
+                        crate::localization::diagnostic(
+                            &config.i18n,
+                            format!(
+                                "ai-memory: that bridge targets {}, not the configured {}; change \
+                         its --server-url in {} to follow the server.",
+                                stale.target,
+                                stale.configured,
+                                stale.file.display()
+                            )
+                        )
+                    );
+                }
                 None
             }
             Some(args) => install_mcp::run_with_opencode_dialect(

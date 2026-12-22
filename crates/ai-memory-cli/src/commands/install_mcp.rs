@@ -1343,17 +1343,51 @@ pub(crate) fn existing_entry_uses_bridge(
     config_file: Option<&Path>,
     name: &str,
 ) -> bool {
+    existing_bridge(client, config_file, name).is_some()
+}
+
+/// The config file and `--server-url` of the ai-memory bridge entry under
+/// `name`, if the client's MCP config holds one.
+fn existing_bridge(
+    client: McpClient,
+    config_file: Option<&Path>,
+    name: &str,
+) -> Option<(PathBuf, String)> {
     let path = match config_file {
         Some(path) => path.to_path_buf(),
-        None => match mcp_config_path(client) {
-            Ok(path) => path,
-            Err(_) => return false,
-        },
+        None => mcp_config_path(client).ok()?,
     };
-    existing_entry_value(client, &path, name)
-        .ok()
-        .flatten()
-        .is_some_and(|entry| bridge_entry_url(&entry).is_some())
+    let entry = existing_entry_value(client, &path, name).ok().flatten()?;
+    let url = bridge_entry_url(&entry)?.to_owned();
+    Some((path, url))
+}
+
+/// A kept bridge entry that targets another server than the configured one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StaleBridge {
+    /// The client config file holding the entry.
+    pub file: PathBuf,
+    /// The `--server-url` the entry passes.
+    pub target: String,
+    /// The endpoint this install would register.
+    pub configured: String,
+}
+
+/// The existing bridge entry under `args.name` when its `--server-url` is not
+/// the endpoint of an explicitly configured server URL. Without one there is
+/// nothing to compare against: the default loopback URL says nothing about
+/// where the user's bridge should point (#3125).
+pub(crate) fn stale_bridge(config: &Config, args: &InstallMcpArgs) -> Option<StaleBridge> {
+    if !config.server_url_configured() && args.server_url.is_none() {
+        return None;
+    }
+    let (file, target) = existing_bridge(args.client, args.config_file.as_deref(), &args.name)?;
+    let configured = effective_mcp_server_url(config, args);
+    (!same_mcp_endpoint(&target, &configured)).then_some(StaleBridge {
+        file,
+        target,
+        configured,
+    })
 }
 
 /// True when Claude Code or Muse still holds an ai-memory bridge entry under
@@ -5360,6 +5394,55 @@ mod tests {
     }
 
     /// A flavored upstream URL keeps its query when the bridge normalises it.
+    /// A kept bridge is reported only when it targets another server than the
+    /// configured one (#3125).
+    #[test]
+    fn stale_bridge_names_a_bridge_that_targets_another_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mcp.json");
+        let bridge = |url: &str| {
+            serde_json::json!({"mcpServers": {"ai-memory": {
+                "command": tmp.path().join("ai-memory").to_string_lossy(),
+                "args": ["mcp-bridge", "--no-session-id", "--server-url", url],
+            }}})
+            .to_string()
+        };
+        let config_for = |url: Option<&str>| {
+            let mut env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+                "HOME",
+                tmp.path().to_str().unwrap(),
+            )]);
+            if let Some(url) = url {
+                env = env.with_server_url_for_tests(url);
+            }
+            Config::load_with_runtime_env(None, Some(tmp.path().join("data")), env).unwrap()
+        };
+        let mut args = args_for(McpClient::Cursor);
+        args.config_file = Some(file.clone());
+        let configured = config_for(Some("https://memory.example.invalid"));
+
+        std::fs::write(&file, bridge("https://old.example.invalid/mcp")).unwrap();
+        assert_eq!(
+            stale_bridge(&configured, &args),
+            Some(StaleBridge {
+                file: file.clone(),
+                target: "https://old.example.invalid/mcp".into(),
+                configured: "https://memory.example.invalid/mcp".into(),
+            })
+        );
+        // Without a configured URL there is nothing to call stale.
+        assert_eq!(stale_bridge(&config_for(None), &args), None);
+        // Controls: the same endpoint, spelled as a base URL or with a flavor.
+        for current in [
+            "https://memory.example.invalid/mcp",
+            "https://memory.example.invalid/",
+            "https://memory.example.invalid/mcp?flavor=gemini",
+        ] {
+            std::fs::write(&file, bridge(current)).unwrap();
+            assert_eq!(stale_bridge(&configured, &args), None, "{current}");
+        }
+    }
+
     #[test]
     fn mcp_server_url_from_base_keeps_a_query_after_the_path() {
         assert_eq!(
