@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `/admin/activity/by-client` booking every tool call on a stateless
+  HTTP server to `rmcp`, the server's MCP SDK, instead of the client. A
+  2026-07-28 call is now labelled by the client info it carries, and a
+  stateless legacy call falls back to the proxy's agent label, then
+  `unknown`. (#3153)
+
 - Fixed the container wrapper and standalone hook installer rejecting valid
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
