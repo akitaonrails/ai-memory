@@ -50,6 +50,11 @@ version in [`docs/changelog/`](docs/changelog/):
   project routing and `[capture] ignore_paths` still see the reported path.
   Upgrade both the client and the server.
 
+### Fixed
+
+- Honored `--path` in `ai-memory read-page` when the ignored positional query
+  is empty or whitespace-only. (#3093)
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
