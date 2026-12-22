@@ -59,6 +59,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept project and workspace names in `memory_lint` findings for declared
   contradictions. When several projects used the same page path, a missing
   target in another project could make a local page look missing too. (#3088)
+- Kept words together when importing DOCX files with phonetic guides. The
+  importer now reads the base text without inserting the pronunciation of
+  each character into the middle of the word. (#3106)
 
 ## [3.7.8] - 2026-12-21
 
