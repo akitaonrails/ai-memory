@@ -21,6 +21,10 @@ version in [`docs/changelog/`](docs/changelog/):
   auto-improve prompts when sampling long sessions. The projection now
   reserves room for its footer so it cannot cut off an answer that fits. (#3150)
 
+- Fixed retrieval comparisons omitting the document embedding cache setting.
+  A/B reports and `retrieval-compare` now mark each side that recorded
+  the cache as enabled. (#3143)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security

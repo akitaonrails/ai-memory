@@ -331,6 +331,11 @@ const METRIC_NOTES: &str = "\nNotes: hit@k = any evidence session in top k (the 
      pages and raw observation hits; unattributable pages never score. \
      Capture is production-shaped: excerpts bounded at the 2 KB privacy boundary.\n";
 
+/// Older reports omit this field, so only label a cache known to be enabled.
+pub(super) fn cache_label(enabled: bool) -> &'static str {
+    if enabled { " embedding_cache=true" } else { "" }
+}
+
 pub fn to_markdown(r: &Report) -> String {
     let mut md = String::new();
     md.push_str(&format!(
@@ -464,10 +469,15 @@ pub fn ab_to_markdown(r: &AbReport) -> String {
     ));
     // Provenance is shared (same dataset/commit/hardware/question set).
     md.push_str(&provenance_md(&r.candidate));
-    md.push_str(&format!(
-        "- baseline: {} ({})\n- candidate: {} ({})\n\n",
-        r.baseline.config, r.baseline.mode, r.candidate.config, r.candidate.mode,
-    ));
+    for (side, run) in [("baseline", &r.baseline), ("candidate", &r.candidate)] {
+        md.push_str(&format!(
+            "- {side}: {}{} ({})\n",
+            run.config,
+            cache_label(run.embedding_cache),
+            run.mode
+        ));
+    }
+    md.push('\n');
 
     md.push_str("## Baseline\n\n");
     md.push_str(&slices_table_md(&r.baseline));
@@ -664,6 +674,19 @@ mod tests {
         let ab = AbReport::new(baseline, candidate);
         assert_eq!(ab.delta.top_five_context_tokens_mean, Some(25.0));
         assert!(ab_to_markdown(&ab).contains("| top 5 ctx tok mean | 50.0 | 75.0 | +25.0 |"));
+    }
+
+    #[test]
+    fn ab_report_marks_the_cached_side() {
+        let mut baseline = report("embeddings=local", 0.5, 0.25, 0.0);
+        baseline.mode = "local-embeddings";
+        baseline.embedding_cache = true;
+        let candidate = report("embeddings=none", 0.5, 0.25, 0.0);
+        let md = ab_to_markdown(&AbReport::new(baseline, candidate));
+        assert!(
+            md.contains("- baseline: embeddings=local embedding_cache=true (local-embeddings)")
+        );
+        assert!(md.contains("- candidate: embeddings=none (zero-llm)"));
     }
 
     #[test]
