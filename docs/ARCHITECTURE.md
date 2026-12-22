@@ -111,8 +111,14 @@ from hook paths.
    later SessionEnd re-runs the path only when that generation advances, so
    resumed sessions are captured while duplicate delivery and clock skew
    converge. Existing ended sessions are baselined at migration instead of
-   becoming historical catch-up work. Auto-commits the wiki. Clients
-   without a reliable true session-end hook need an explicit ending action:
+   becoming historical catch-up work. Auto-commits the wiki.
+   If a captured assistant reply arrives after the end, the writer can
+   refresh that end's existing consolidation job without changing the
+   handoff or end count. The worker reads the job's request time in the
+   same snapshot as the observations. A new reply after that read needs
+   one more pass. Pending work already covers it, and a failed job keeps
+   its retry policy. A new prompt or tool call waits for the next end.
+   Clients without a reliable session-end hook need an explicit ending action.
    `ai-memory finalize-session --agent antigravity-cli` for Antigravity CLI
    (Codex has a native `SessionEnd` since CLI 0.145.0; `finalize-session
    --agent codex` is only the fallback on older Codex). OpenCode 2 and

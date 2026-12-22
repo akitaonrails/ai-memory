@@ -4573,7 +4573,7 @@ pub fn insert_observation_keyed(
 /// row is rebound to this event's scope and cwd in the same transaction.
 ///
 /// The non-retaining shortcut used by the store's own tests; production hook
-/// ingestion goes through [`admit_hook_session_event_retained`] from the
+/// ingestion goes through [`admit_hook_session_event_with_options`] from the
 /// writer so `ingest_retain` is honored.
 #[cfg(test)]
 pub fn admit_hook_session_event(
@@ -4597,12 +4597,7 @@ pub fn admit_hook_session_event(
     )
 }
 
-/// Like [`admit_hook_session_event`], but `retain` marks this event's ingest
-/// key durable: it is kept for the imported session's lifetime rather than
-/// swept on the 30-day ordinary-key TTL, so a periodic external-corpus
-/// re-import stays idempotent indefinitely (#2626). Retained non-recovery keys
-/// still dedup by key string alone, so an unchanged replay is skipped and only
-/// genuinely new events are written.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn admit_hook_session_event_retained(
     conn: &mut Connection,
@@ -4614,6 +4609,35 @@ pub fn admit_hook_session_event_retained(
     display_name: Option<&ai_memory_core::SessionDisplayName>,
     retain: bool,
 ) -> StoreResult<HookSessionAdmission> {
+    admit_hook_session_event_with_options(
+        conn,
+        session,
+        obs,
+        owner_filter,
+        ingest_key,
+        moved_from_cwd,
+        display_name,
+        crate::HookIngestOptions {
+            retain_ingest_key: retain,
+            ..Default::default()
+        },
+    )
+}
+
+/// Retained keys survive the ordinary-key TTL so periodic imports remain
+/// idempotent (#2626). Only new live observations can request a refresh.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_hook_session_event_with_options(
+    conn: &mut Connection,
+    session: &NewSession,
+    obs: &NewObservation,
+    owner_filter: &OwnerFilter,
+    ingest_key: Option<&str>,
+    moved_from_cwd: Option<&str>,
+    display_name: Option<&ai_memory_core::SessionDisplayName>,
+    options: crate::HookIngestOptions,
+) -> StoreResult<HookSessionAdmission> {
+    let retain = options.retain_ingest_key;
     if obs.session_id != session.id
         || obs.workspace_id != session.workspace_id
         || obs.project_id != session.project_id
@@ -4845,6 +4869,16 @@ pub fn admit_hook_session_event_retained(
     } else {
         IngestObservationOutcome::Inserted(insert_observation_row(&tx, obs)?)
     };
+    if options.refresh_late_reply
+        && ended_at.is_some()
+        && obs.kind == ObservationKind::Stop
+        && !obs.body.trim().is_empty()
+        && !retain
+        && !ingest_key.is_some_and(recovery_ingest_key)
+        && let IngestObservationOutcome::Inserted(id) = ingest
+    {
+        crate::session_consolidation::refresh_late_reply(&tx, obs, id, ended_count, now)?;
+    }
     // Compare-and-set on the source cwd so a stale or out-of-order move never
     // rebinds a newer location. Only the first admission of a keyed move may
     // rebind: a redelivery (complete or resumed) already had its chance in the

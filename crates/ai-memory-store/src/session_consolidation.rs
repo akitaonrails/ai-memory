@@ -1,6 +1,6 @@
 //! Durable queue state for SessionEnd and open-session checkpoint LLM work.
 
-use ai_memory_core::{ProjectId, SessionId, WorkspaceId};
+use ai_memory_core::{NewObservation, ObservationId, ProjectId, SessionId, WorkspaceId};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
@@ -31,8 +31,10 @@ pub struct SessionConsolidationJob {
     project_id: ProjectId,
     generation: u64,
     attempts: u32,
-    claim_id: Uuid,
+    pub(crate) claim_id: Uuid,
     attempt_spent: bool,
+    /// Request covered by the worker's observation read, not its earlier claim.
+    pub(crate) snapshot_request: Option<i64>,
 }
 
 impl SessionConsolidationJob {
@@ -235,6 +237,90 @@ fn enqueue_eligible_in_tx(
     Ok(inserted == 1)
 }
 
+/// A late answer changes the input to an existing end job, not the end
+/// itself. Pending work (including backoff) will read it anyway. A running
+/// lease must settle on its own, and a failure stays terminal.
+pub(crate) fn refresh_late_reply(
+    tx: &Transaction<'_>,
+    obs: &NewObservation,
+    id: ObservationId,
+    ended_count: u64,
+    now: i64,
+) -> StoreResult<()> {
+    if crate::reader::session_has_substantive_work_after_watermark(tx, obs.session_id, ended_count)?
+    {
+        return Ok(());
+    }
+    // A retry can carry a fresh ingest key. Compare only stored, sanitized
+    // replies from this turn, in insertion order even for backdated events.
+    // Advance strictly even when two deliveries share a clock tick.
+    let changed = tx.execute(
+        &format!(
+            "UPDATE session_consolidation_jobs AS job \
+             SET requested_at = MAX(?4, requested_at + 1) \
+             WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+               AND generation = ?5 AND state IN ('running', 'completed') \
+               AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs newer \
+                   WHERE newer.session_id = ?1 AND newer.generation > job.generation) \
+               AND NOT EXISTS (SELECT 1 FROM observations \
+                   WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                     AND kind = 'stop' AND id <> ?6 AND body = ?7 \
+                     AND rowid > COALESCE((SELECT MAX(rowid) FROM observations \
+                         WHERE session_id = ?1 AND {}), 0))",
+            crate::reader::SUBSTANTIVE_OBSERVATION_KIND_SQL
+        ),
+        params![
+            obs.session_id.as_bytes(),
+            obs.workspace_id.as_bytes(),
+            obs.project_id.as_bytes(),
+            now,
+            ended_count,
+            id.as_bytes(),
+            obs.body
+        ],
+    )?;
+    if changed == 1 {
+        reopen_completed(tx, obs.session_id, ended_count, now)?;
+    }
+    Ok(())
+}
+
+/// Only a successful pass can hand a missed request a fresh retry budget.
+/// A newer end or checkpoint owns its own queue entry and covers the reply.
+fn reopen_completed(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    generation: u64,
+    now: i64,
+) -> StoreResult<()> {
+    tx.execute(
+        &format!(
+            "UPDATE session_consolidation_jobs AS job \
+             SET state = 'pending', next_attempt_at = ?3, started_at = NULL, \
+                 completed_at = NULL, attempts = 0 \
+             WHERE session_id = ?1 AND generation = ?2 AND state = 'completed' \
+               AND EXISTS (SELECT 1 FROM sessions \
+                   WHERE id = ?1 AND ended_at IS NOT NULL AND ended_observation_count = ?2 \
+                     AND workspace_id = job.workspace_id AND project_id = job.project_id) \
+               AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs newer \
+                   WHERE newer.session_id = ?1 AND newer.generation > ?2) \
+               AND (job.workspace_id, job.project_id) = ({}) \
+               AND NOT EXISTS (SELECT 1 FROM pages \
+                   WHERE workspace_id = job.workspace_id AND project_id = job.project_id \
+                     AND path = ?4 AND is_latest = 1 \
+                     AND json_extract(frontmatter_json, '$.consolidated_by') = 'agent')",
+            crate::reader::SESSION_SCOPE_FROM_OBSERVATIONS_SQL,
+        ),
+        params![
+            session_id.as_bytes(),
+            generation,
+            now,
+            format!("sessions/{session_id}.md")
+        ],
+    )?;
+    Ok(())
+}
+
 /// Claim the next due job in fair per-`(workspace_id, project_id)` round-robin
 /// order, including a running job whose lease expired.
 pub fn claim_next(
@@ -357,25 +443,43 @@ pub fn claim_next(
         attempts: claimed_attempts,
         claim_id,
         attempt_spent,
+        snapshot_request: None,
     }))
 }
 
 /// Mark a claimed job complete. A stale claim cannot complete a newer lease.
 pub fn complete(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreResult<()> {
     let now = Timestamp::now().as_microsecond();
-    let changed = conn.execute(
-        "UPDATE session_consolidation_jobs \
-         SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
-         WHERE session_id = ?2 AND generation = ?3 \
-           AND state = 'running' AND claim_id = ?4",
-        params![
-            now,
-            job.session_id.as_bytes(),
-            generation_i64(job),
-            job.claim_id.as_bytes(),
-        ],
-    )?;
-    require_claim_update(changed)
+    let tx = conn.transaction()?;
+    let requested = tx
+        .query_row(
+            "UPDATE session_consolidation_jobs \
+             SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
+             WHERE session_id = ?2 AND generation = ?3 \
+               AND state = 'running' AND claim_id = ?4 RETURNING requested_at",
+            params![
+                now,
+                job.session_id.as_bytes(),
+                generation_i64(job),
+                job.claim_id.as_bytes(),
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or_else(stale_claim)?;
+    // A new turn can also start between the late reply and this commit.
+    // Let its checkpoint or end cover both rather than running mid-turn.
+    if job.snapshot_request.is_some_and(|seen| requested > seen)
+        && !crate::reader::session_has_substantive_work_after_watermark(
+            &tx,
+            job.session_id,
+            job.generation,
+        )?
+    {
+        reopen_completed(&tx, job.session_id, job.generation, now)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Record a provider failure and either schedule another attempt or terminate.
@@ -561,13 +665,15 @@ pub fn requeue_transport_failed(
     Ok(requeued)
 }
 
+fn stale_claim() -> StoreError {
+    StoreError::InvalidState("session consolidation claim is no longer active".into())
+}
+
 fn require_claim_update(changed: usize) -> StoreResult<()> {
     if changed == 1 {
         Ok(())
     } else {
-        Err(StoreError::InvalidState(
-            "session consolidation claim is no longer active".into(),
-        ))
+        Err(stale_claim())
     }
 }
 

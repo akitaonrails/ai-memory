@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed session consolidation missing a captured assistant reply that arrived
+  after the worker read the session. The existing job now runs once more for
+  replies it missed, without creating another handoff.
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
