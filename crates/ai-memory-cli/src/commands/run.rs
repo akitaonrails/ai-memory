@@ -809,9 +809,9 @@ async fn run_once_with_wiring(
     )?;
     next_run.yolo = yolo_requested;
     next_run.no_autowire = no_autowire;
-    // The jail's private home is not the harness's real config home, and the
-    // jailed re-run carries `--no-autowire` already; a jail the user started
-    // by hand must not re-wire hooks there either.
+    // The jail's private home is not the harness's real config home. The
+    // `--jail` re-exec already gets `AI_MEMORY_RUN_AUTOWIRE=false`; a jail the
+    // user started by hand must not re-wire hooks there either.
     let no_autowire = no_autowire || jailed;
     // Inside the jail the folders are already mounted; the forwarded flags
     // only describe them.
