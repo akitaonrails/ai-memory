@@ -120,6 +120,10 @@ ai-jail --network --agent-state --no-save-config \
   that case and asks for a least-privilege `AI_MEMORY_AUTH_TOKEN` or an
   unjailed run. An operator-supplied environment token was already inside the
   child-process boundary and is forwarded unchanged.
+  The jailed re-exec also runs with auto-wiring off (`AI_MEMORY_RUN_AUTOWIRE=false`),
+  and so does any `ai-memory run` that finds itself inside ai-jail, including a
+  jail started by hand. Wire each harness once with an unjailed `ai-memory run
+  <harness>` (or `ai-memory setup`).
 - **`--no-save-config`** so ai-jail never writes these flags into the
   project `.ai-jail` (§5).
 - **`--agent-state`** so the harness's own login/credentials persist across the
@@ -412,6 +416,10 @@ selector, native arguments (they may hold a prompt), and `--env` values (they
 may hold secrets; the line adds a reminder comment instead). The post-run
 switch menu (§2 of `managed-workstreams.md`) keeps all of these for the next
 harness: it runs inside the same jail.
+
+The jailed run never auto-wires, whatever the line says: a launch inside
+ai-jail has auto-wiring off, so wire each harness once with an unjailed
+`ai-memory run <harness>` (or `ai-memory setup`) before jailing it.
 
 **Decision table** (`jail_decision` in `run.rs`):
 

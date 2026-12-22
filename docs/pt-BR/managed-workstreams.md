@@ -50,6 +50,11 @@ isso com `ai-memory run --no-autowire`, `AI_MEMORY_RUN_AUTOWIRE=false` ou
 `run_autowire = false` na configuração; `install-hooks` / `install-mcp` manuais continuam
 disponíveis para harnesses que você nunca inicia via `run`.
 
+Uma inicialização em jail, seja o reexec de `--jail` ou um jail iniciado por você
+(`ai-jail ... -- ai-memory run <harness>`), roda com o auto-wire desligado: o home
+privado do jail não é o diretório de configuração real do harness. Configure cada
+harness uma vez com um `ai-memory run <harness>` sem jail (ou `ai-memory setup`) antes.
+
 O inicializador resolve o nome do seu executável diretamente através do `PATH`. Ele
 não passa por um shell interativo, portanto um `claude` definido apenas como um
 `alias` de shell em `.bashrc`/`.zshrc` fica invisível para ele. Se você alternar contas
