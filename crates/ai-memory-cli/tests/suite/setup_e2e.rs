@@ -300,7 +300,13 @@ fn init_force_announces_the_model_from_the_replacement_config() {
     let run = |old: &str, overrides: &[(&str, &str)]| {
         std::fs::write(data.join("config.toml"), old).unwrap();
         let mut cmd = sandbox.cmd(None);
-        cmd.env_remove("AI_MEMORY_EMBEDDING_PROVIDER");
+        for key in [
+            "AI_MEMORY_EMBEDDING_PROVIDER",
+            "AI_MEMORY_EMBEDDING_MODEL",
+            "AI_MEMORY_EMBEDDING_DIM",
+        ] {
+            cmd.env_remove(key);
+        }
         cmd.envs(overrides.iter().copied());
         let out = cmd.args(["init", "--force"]).output().unwrap();
         assert!(out.status.success(), "{}", text(&out));
