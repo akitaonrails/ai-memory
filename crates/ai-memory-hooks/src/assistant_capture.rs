@@ -55,7 +55,7 @@ const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message", "prompt_re
 /// The raw field that carries the assistant's final message for `(agent, event)`,
 /// or `None` when the pair has no verified assistant-message field.
 ///
-/// Closed table: Claude Code, Codex, OpenCode, Pi, and Antigravity CLI support
+/// Closed table: Claude Code, Codex, OpenCode, Pi, OMP, Junie, and Antigravity CLI support
 /// `Stop` capture. Extend deliberately — a new entry opts an agent/event into
 /// capture and MUST have its field name present in [`ASSISTANT_MESSAGE_FIELDS`]
 /// so the strip covers it (enforced by `closed_table_fields_are_all_stripped`).

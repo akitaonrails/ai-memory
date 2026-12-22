@@ -1190,6 +1190,7 @@ dupla**: ative primeiro no servidor e depois no cliente:
    ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
+   ai-memory install-hooks --agent omp --capture-assistant --apply
    ```
 
 O cliente higieniza (padrões embutidos) e trunca o trecho antes que ele
@@ -1199,8 +1200,8 @@ permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` pr
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
 --apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
 nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
-sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`) e Pi
-(`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
+sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`), Junie,
+OMP (`--agent omp`) e Pi (`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
 compatibilidade. O Pi e o Antigravity CLI obtêm a resposta de forma diferente dos demais —
 o Pi não tem um campo bruto do assistente, então sua extensão lê a mensagem final
 `role: "assistant"` da sessão salva e a envia via pipe pelo binário nativo `ai-memory hook`
@@ -2822,6 +2823,16 @@ Reinicie o OMP após instalar ou alterar a extensão; extensões são
 carregadas na inicialização. A CLI do ai-memory aceita `--client omp` (ou
 `--client oh-my-pi`) para MCP e `--agent omp` (ou `--agent oh-my-pi`)
 para hooks; ambos visam a superfície nativa de integração `.omp` do OMP.
+
+Para capturar um trecho higienizado da resposta final do agente principal,
+ative `capture_assistant = true` no servidor, reinicie-o, execute
+`ai-memory install-hooks --agent omp --capture-assistant --apply` e reinicie o
+OMP. A extensão usa apenas o texto visível de um `message_end` novo e
+concluído, nunca o histórico repetido em `agent_end.messages`. Ela envia esse
+texto ao hook nativo, que o higieniza antes do spool ou da transmissão. Sem a
+opção, sem uma resposta elegível ou sem o executável nativo, a extensão envia
+apenas os metadados do Stop. Veja acima a dupla opção e as notas de
+privacidade.
 
 O OMP executa subagentes (a ferramenta task, eval `agent()`, clones `/tan`) dentro do seu
 próprio processo e carrega a extensão em cada um. A extensão lê o

@@ -7427,6 +7427,11 @@ fn native_stop_constants(project_strategy: Option<&str>) -> String {
 
 // OMP's agent_end.messages includes previous turns and can be replayed after
 // a retry or branch switch. Consume only a fresh message_end once (#3128).
+// Event shapes (`message_end`, `agent_end.willContinue`, `ctx.agent.kind`):
+// https://github.com/can1357/oh-my-pi/blob/main/docs/extensions.md and
+// packages/coding-agent/src/extensibility/shared-events.ts in that repository.
+// Like the OpenCode 2 plugin, the 64 KiB cap bounds only in-memory buffering;
+// the native hook owns sanitizing and the smaller stored excerpt limit.
 const OMP_CAPTURE_HOOKS: &str = r#"  const replies = new Map<string, string>();
   const clearReply = (_event: any, ctx: any) => {
     const id = sessionID(ctx);
