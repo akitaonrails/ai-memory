@@ -812,7 +812,12 @@ pub fn apply_opencode_private_server(harness: ManagedHarness, args: &mut Vec<OsS
     {
         return false;
     }
-    args.push(OsString::from("--standalone"));
+    // After `--` the flag would be a positional argument.
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(end, OsString::from("--standalone"));
     true
 }
 
@@ -3305,6 +3310,18 @@ mod tests {
         assert_eq!(
             strings(&run),
             ["run", "inspect this checkout", "--standalone"]
+        );
+
+        let mut separated = ["run", "--", "--literal prompt"]
+            .map(OsString::from)
+            .to_vec();
+        assert!(apply_opencode_private_server(
+            ManagedHarness::OpenCode2,
+            &mut separated
+        ));
+        assert_eq!(
+            strings(&separated),
+            ["run", "--standalone", "--", "--literal prompt"]
         );
     }
 
