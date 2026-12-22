@@ -14,7 +14,7 @@ workflows:
         - 'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa'
         - 'gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e'
         - 'swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926'
-        - 'taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457'
+        - 'taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df'
     '.github/workflows/codeql.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'github/codeql-action@536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
@@ -127,8 +127,8 @@ dependencies:
         commit: 'sha1-df37377b3192c40600c03a34012e0a8131f55926'
         owner_id: 580492
         repo_id: 298565987
-    'taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457':
-        ref: 'v2.90.19'
-        commit: 'sha1-b1bff72f9b577aab3eca17ec2d85fb5926c2c457'
+    'taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df':
+        ref: 'v2.91.4'
+        commit: 'sha1-17db32337b3715288dea8304bf85edea507ed2df'
         owner_id: 43724913
         repo_id: 442947557
