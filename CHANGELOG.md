@@ -82,6 +82,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept each `/web/inbox` tab's own default state filter when switching
   between Received and Sent; an explicit `state` filter still carries over.
   (#3111)
+- Fixed `ai-memory check-diff` panicking when a pipeline closed stdout
+  early, in both text and JSON output.
 
 ## [3.7.8] - 2026-12-21
 

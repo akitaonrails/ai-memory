@@ -888,6 +888,30 @@ async fn read_only_reports_accept_a_closed_stdout(
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn check_diff_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
+    let repo = tempfile::tempdir().unwrap();
+    git2::Repository::init(repo.path()).unwrap();
+    let fixture = Fixture::json("/api/v1/source-files", json!([])).await;
+    let mut args = vec![
+        "check-diff",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--workspace",
+        "ws",
+        "--project",
+        "proj",
+    ];
+    args.extend_from_slice(output_flags);
+
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
     // Close the reader before spawning the CLI so the first write fails every time.
