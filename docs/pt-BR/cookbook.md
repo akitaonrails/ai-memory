@@ -705,7 +705,9 @@ com três consequências em um servidor solo:
   `AI_MEMORY_RUN_AUTOWIRE=false`, então não reescreve arquivos de configuração
   do host montados via `--agent-state`, e o auto-wire preserva entradas
   `mcp-bridge` existentes em vez de rebaixá-las para HTTP estático com token
-  inline. Configure cada harness uma vez fora da `--jail` (ou com
+  inline. Quando uma ponte mantida aponta para outro servidor que não o
+  `server_url` configurado, a inicialização mostra a URL e o arquivo a editar.
+  Configure cada harness uma vez fora da `--jail` (ou com
   `ai-memory install-mcp --client <harness> --apply`) para que sessões sem
   jail usem `bearer_token_file` e sessões na jail usem `AI_MEMORY_AUTH_TOKEN`.
 

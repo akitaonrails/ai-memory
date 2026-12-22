@@ -92,6 +92,7 @@ fn workdir_filtered_blob_oid(
 ) -> Option<git2::Oid> {
     let mut opts = git2::DiffOptions::new();
     opts.pathspec(rel_path)
+        .ok()?
         .disable_pathspec_match(true)
         .include_untracked(true)
         .include_ignored(true)

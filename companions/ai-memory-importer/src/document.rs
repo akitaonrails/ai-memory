@@ -657,8 +657,10 @@ fn extract_pptx(bytes: &[u8]) -> Result<String> {
         push_bounded(&mut output, &format!("## Slide {}\n\n", position + 1))?;
         push_bounded(&mut output, &slide_text)?;
         push_bounded(&mut output, "\n\n")?;
-        let number = numbered_part(&name, "ppt/slides/slide", ".xml")?;
-        let relationships = format!("ppt/slides/_rels/slide{number}.xml.rels");
+        let filename = name
+            .strip_prefix("ppt/slides/")
+            .ok_or_else(|| anyhow!("unsafe PPTX slide part {name:?}"))?;
+        let relationships = format!("ppt/slides/_rels/{filename}.rels");
         if let Some(xml) = read_zip_entry(&mut archive, &relationships)?
             && let Some(notes) = pptx_notes_target(&xml)?
             && let Some(xml) = read_zip_entry(&mut archive, &notes)?
@@ -825,8 +827,11 @@ fn pptx_slide_target(target: &str) -> Result<String> {
         .strip_prefix("slides/")
         .or_else(|| target.strip_prefix("/ppt/slides/"))
         .ok_or_else(|| anyhow!("unsafe PPTX slide relationship target"))?;
-    let number = numbered_part(filename, "slide", ".xml")?;
-    Ok(format!("ppt/slides/slide{number}.xml"))
+    // The Open XML SDK uses an unnumbered part name for its first slide.
+    if filename != "slide.xml" {
+        numbered_part(filename, "slide", ".xml")?;
+    }
+    Ok(format!("ppt/slides/{filename}"))
 }
 
 fn xlsx_sheet_target(target: &str) -> Result<String> {
@@ -1242,14 +1247,12 @@ fn pptx_notes_target(relationships: &str) -> Result<Option<String>> {
                         .strip_prefix("../notesSlides/")
                         .or_else(|| target.strip_prefix("/ppt/notesSlides/"))
                         .ok_or_else(|| anyhow!("unsafe PPTX notes relationship target"))?;
-                    let number = filename
-                        .strip_prefix("notesSlide")
-                        .and_then(|value| value.strip_suffix(".xml"))
-                        .filter(|value| {
-                            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-                        })
-                        .ok_or_else(|| anyhow!("unsafe PPTX notes relationship target"))?;
-                    return Ok(Some(format!("ppt/notesSlides/notesSlide{number}.xml")));
+                    if filename != "notesSlide.xml"
+                        && numbered_part(filename, "notesSlide", ".xml").is_err()
+                    {
+                        bail!("unsafe PPTX notes relationship target");
+                    }
+                    return Ok(Some(format!("ppt/notesSlides/{filename}")));
                 }
             }
             Event::Eof => return Ok(None),
@@ -2820,6 +2823,45 @@ mod tests {
             plan.body
         );
         assert!(!plan.body.lines().any(|line| line == "3"), "{}", plan.body);
+    }
+
+    #[test]
+    fn pptx_reads_open_xml_sdk_slide_and_notes_part_names() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("sdk.pptx");
+        write_zip(
+            &file,
+            &[
+                (
+                    "ppt/presentation.xml",
+                    r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    r#"<Relationships><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slides/slide.xml",
+                    r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Release plan</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/notesSlides/notesSlide.xml",
+                    r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Confirm the testing owner.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#,
+                ),
+            ],
+        );
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body.contains(
+                "## Slide 1\n\nRelease plan\n\n### Speaker notes\n\nConfirm the testing owner."
+            ),
+            "{}",
+            plan.body
+        );
     }
 
     #[test]

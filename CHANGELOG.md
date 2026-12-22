@@ -466,6 +466,25 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706. (#3137)
+- Kept PowerShell hooks from selecting the checkout of a nested tool call
+  when an event is truncated or has no checkout of its own. (#3123, #3127)
+- Forwarded the Vertex AI variables (`GOOGLE_APPLICATION_CREDENTIALS`,
+  `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `CLOUDSDK_CONFIG`) through
+  the Docker wrappers, so `llm-test`, `setup` and `doctor` see a Vertex setup
+  from the host. On Windows the two paths are mapped into the helper. (#3122)
+- Said which server a kept MCP bridge points at when `ai-memory run` keeps it
+  instead of rewriting it with an environment token, and the configured server
+  URL differs. The bridge used to keep the old `--server-url` silently. (#3125)
+- Imported PPTX decks with the Open XML SDK's unnumbered slide and notes
+  parts. The importer previously accepted only numbered part names. (#3131)
+- Preserved wiki page title anchors in the web viewer when the matching
+  Markdown heading was hidden to avoid repeating the title. (#3133)
+- Preserved column filters on parenthesized searches such as `title:(alpha
+  OR beta)`. Grouped searches keep their column scope across all terms.
+  (#3134)
+- Fixed `ai-memory check-diff` panicking when a pipeline closed stdout
+  early, in both text and JSON output. (#3132)
 - Fixed two `ai-memory run` sessions on one server reading and writing each
   other's memory. MCP calls that name no scope now go to the project the run was
   launched in, whichever project was active last and also after Claude Code's

@@ -134,6 +134,12 @@ ativada (`gcloud services enable aiplatform.googleapis.com`), e a conta precisa
 do papel `roles/aiplatform.user`. Embeddings não mudam: `vertex` cobre apenas o
 provedor de chat.
 
+O wrapper Docker (`bin/ai-memory`, `bin/ai-memory.ps1`) repassa essas quatro
+variáveis ao container auxiliar. Ele monta só o seu diretório home, então o
+arquivo de chave e o diretório do `gcloud` precisam ficar dentro dele. No
+Windows, defina `CLOUDSDK_CONFIG` como `%APPDATA%\gcloud` ao usar um login do
+`gcloud`: sem isso, o auxiliar Linux procura em `~/.config/gcloud/`.
+
 ```bash
 gcloud auth application-default login
 export GOOGLE_CLOUD_PROJECT=my-project

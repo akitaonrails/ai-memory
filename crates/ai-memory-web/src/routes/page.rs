@@ -79,17 +79,15 @@ pub(crate) async fn handler(
         let (workspace, project) = (workspace.clone(), project.clone());
         move || {
             let doc = wiki.read_page(ws, proj, &page_path).ok()?;
-            // Drop a leading H1 that repeats the title — the template already
-            // renders the title in its header, so leaving it in the body
-            // duplicates it.
-            let body = markdown::strip_leading_h1(&doc.body, &title);
             // Hold the permit on the worker, even if the request is cancelled.
-            let diagram_permit = body
+            let diagram_permit = doc
+                .body
                 .contains("mermaid")
                 .then(|| diagram_slots.try_acquire_owned().ok())
                 .flatten();
             let rendered = markdown::render_document(
-                body,
+                &doc.body,
+                Some(&title),
                 &workspace,
                 &project,
                 &page_path,
@@ -185,6 +183,7 @@ pub(crate) async fn handler(
         project_href,
         path: meta.path,
         title: meta.title,
+        title_id: rendered.title_id,
         kind: meta.kind,
         tier: meta.tier,
         pinned: meta.pinned,
