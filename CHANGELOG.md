@@ -46,6 +46,15 @@ version in [`docs/changelog/`](docs/changelog/):
   exceeded 512 bytes or contained whitespace or control characters. The plugin
   now reads the project the server used for capture. (#3147)
 
+- CLI commands run in a checkout whose git remote the server does not accept
+  as an identity (whitespace or an empty segment in the path, or more than
+  512 bytes) now use the folder name, the project hook capture writes to,
+  instead of a name built from the remote. `ai-memory doctor` no longer sends
+  such a remote to the server, which refused it. When earlier versions wrote
+  pages, messages or runs under the remote-derived name, `doctor` names it
+  and prints the `ai-memory merge-project` command that joins it to the
+  folder project. (#3147)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
