@@ -50,6 +50,12 @@ it off with `ai-memory run --no-autowire`, `AI_MEMORY_RUN_AUTOWIRE=false`, or
 `run_autowire = false` in config; manual `install-hooks` / `install-mcp` remain
 available for harnesses you never launch through `run`.
 
+A jailed launch, whether the `--jail` re-exec or a jail you started by hand
+(`ai-jail ... -- ai-memory run <harness>`), runs with auto-wiring off: the jail's
+private home is not the harness's real config home. Wire each harness once with
+an unjailed `ai-memory run <harness>` (or `ai-memory setup`) first;
+`ai-memory run --jail <harness>` reminds you while that harness still needs it.
+
 The launcher resolves its executable name through `PATH` directly. It does
 not go through an interactive shell, so a `claude` defined only as a shell
 `alias` in `.bashrc`/`.zshrc` is invisible to it. If you switch Claude
@@ -447,7 +453,10 @@ sessions already linked to the selected workstream remain resumable.
 ID-selected runs require a reachable server. Their SessionStart context and
 capture hooks use the run's pinned project after validating the launching
 operator, active lease, harness and native session. Startup and initial binding
-also require the original checkout. On `SessionStart`, Claude Code (`clear`,
+also require the original checkout. The run records the checkout without
+symlinks, while Antigravity reports the path the shell keeps in `PWD`, so on Linux and macOS a hook also sends the symlink-free path as
+`managed_cwd` whenever the two differ, and either may match. Only this check reads it; routing and
+capture exclusions keep the reported path. On `SessionStart`, Claude Code (`clear`,
 `resume`) and Codex (`startup`, `clear`, `resume`) may atomically relink an
 active pinned run to a fresh or same-scope resumed native session under the
 same scope, operator, checkout, lease, and foreign-session checks; a stale

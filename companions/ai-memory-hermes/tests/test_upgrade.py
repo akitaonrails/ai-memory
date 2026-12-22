@@ -23,7 +23,10 @@ def client_for(projects, sessions, *, workspace="default", project="acme-api"):
                     if ws == asked
                 ],
             )
-        return httpx.Response(200, json={"sessions": sessions})
+        assert request.url.params["include_open"] == "true"
+        offset = int(request.url.params.get("offset", 0))
+        limit = min(int(request.url.params["limit"]), 100)
+        return httpx.Response(200, json={"sessions": sessions[offset : offset + limit]})
 
     http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://server")
     return AiMemoryClient("http://server", workspace=workspace, project=project, http_client=http)
@@ -95,3 +98,41 @@ def test_an_unreadable_server_reports_nothing():
     http = httpx.Client(transport=transport, base_url="http://server")
     client = AiMemoryClient("http://server", project="acme-api", http_client=http)
     assert notice(client) is None
+
+
+def test_notice_finds_an_older_session_past_the_api_limit():
+    newer = [{"agent_kind": "codex", "cwd": "/work/api", "session_id": str(i)} for i in range(100)]
+    client = client_for(OLD, newer + HERE)
+    assert notice(client) is not None
+    assert notice(client_for(OLD, newer)) is None
+
+
+def test_notice_stops_when_a_server_ignores_the_offset():
+    offsets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offsets.append(request.url.params["offset"])
+        assert len(offsets) <= 2
+        return httpx.Response(200, json={"sessions": [{"agent_kind": "codex"}] * 100})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://server")
+    client = AiMemoryClient("http://server", http_client=http)
+    assert not client.has_hermes_sessions("default", "api", "/work/api")
+    assert offsets == ["0", "100"]
+
+
+def test_notice_gives_up_after_a_bounded_number_of_pages():
+    offsets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = request.url.params["offset"]
+        offsets.append(offset)
+        assert len(offsets) <= 20
+        return httpx.Response(
+            200, json={"sessions": [{"agent_kind": "codex", "cwd": offset}] * 100}
+        )
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://server")
+    client = AiMemoryClient("http://server", http_client=http)
+    assert not client.has_hermes_sessions("default", "api", "/work/api")
+    assert len(offsets) == 20

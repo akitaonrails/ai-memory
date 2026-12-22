@@ -125,7 +125,7 @@ pub fn leading_prose(body: &str) -> Option<String> {
 }
 
 // Keep issue references and hashtags in prose by requiring a CommonMark heading marker.
-fn is_atx_heading(line: &str) -> bool {
+pub(crate) fn is_atx_heading(line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return false;

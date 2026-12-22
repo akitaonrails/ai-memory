@@ -55,7 +55,7 @@ cli-continue-session-skipping-client-registry-has-an-invalid-linked-at-timestamp
 cli-continue-session-skipping-label = skipping { $value0 }: { $value1 }
 cli-continue-session-continuing-in = continuing { $value0 } in { $value1 }
 cli-continue-session-no-linked-checkout-is-still-usable-skipped-pick-one-explicitly-with-ai-memor = no linked checkout is still usable ({ $value0 } skipped); pick one explicitly with `ai-memory show`
-cli-continue-session-checkout-now-resolves-to = checkout now resolves to { $value0 }/{ $value1 }
+cli-continue-session-checkout-now-resolves-to = checkout now resolves to { $value0 }/{ $value1 }. Run `ai-memory run` in this checkout to relink it.
 cli-curator-choose-either-dry-run-or-stage-not-both = choose either --dry-run or --stage, not both
 cli-delete-page-path-was-passed-empty-specify-the-wiki-page-path-to-delete = --path was passed empty; specify the wiki page path to delete
 cli-delete-page-under = { $value0 } { $value1 } under { $value2 }/{ $value3 }
@@ -91,6 +91,7 @@ cli-message-broadcast = { "    " }broadcast: every session can pop it once
 cli-message-broadcast-claimed = { "    " }broadcast: you already popped it
 cli-message-server-does-not-filter-claimable-mail = this server does not support --claimable-only; upgrade it, or list without the flag
 cli-message-server-does-not-broadcast = this server does not support --broadcast and queued message { $value0 } as ordinary mail that one session can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
+cli-message-server-does-not-address-session = this server does not support --to-session and queued message { $value0 } as mail any session can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
 cli-message-server-does-not-route-environment = this server does not support --to-environment and queued message { $value0 } as mail any environment can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
 cli-message-invalid-expiry = --expires-at must be a future RFC 3339 timestamp or YYYY-MM-DD date
 cli-message-unconfirmed-expiry = the server queued message { $value0 } but did not confirm --expires-at. It may remain available indefinitely. Retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server

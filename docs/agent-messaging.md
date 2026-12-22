@@ -109,6 +109,8 @@ session the only one that can claim the message:
   registered session you can see in the recipient project`), and nothing is
   queued. The refusal does not tell you which of those it was, so `to_session`
   cannot be used to find out what session ids exist.
+- An empty or whitespace-only `to_session` is refused too, and nothing is
+  queued. Omit the field (or send `null`) for shared mail.
 - With `to_agent` as well, the session must be of that harness.
 - Only that session can pop the message, by queue or by `message_id`. A
   session-aware client pops as its own session without passing anything, and
@@ -126,6 +128,11 @@ Messages sent before 3.8 have no session address and are claimed exactly as
 before. A message addressed to a session that is later deleted stays queued
 and unclaimable until its sender cancels it; it never falls back to shared
 mail.
+
+`/messages/send` returns the address it stored as `to_session`, and the CLI
+checks it. An older server ignores the field and queues mail any session can
+pop, so the CLI then exits with an error naming the queued message and the
+`message cancel` command that retracts it.
 
 ### Addressing an environment
 

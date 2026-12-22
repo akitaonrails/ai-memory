@@ -230,7 +230,17 @@ PAYLOAD='{"session_id":"x","cwd":"/home/u/foo","tool":"Read"}'
 assert_eq "extract cwd from payload"     "/home/u/foo" "$(ai_memory_extract_cwd "$PAYLOAD")"
 assert_eq "extract cwd from empty json"  ""            "$(ai_memory_extract_cwd '{}')"
 PAYLOAD_NESTED='{"session_id":"x","cwd":"/home/u/root","tool_input":{"cwd":"/tmp/nested"}}'
-assert_eq "extract cwd prefers first match" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
+assert_eq "extract cwd keeps the outer cwd before tool input" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
+PAYLOAD_NESTED_FIRST='{"tool_input":{"cwd":"/tmp/nested"},"cwd":"/home/u/root"}'
+assert_eq "extract cwd keeps the outer cwd after tool input" "/home/u/root" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_FIRST")"
+assert_eq "extract cwd ignores a tool result when the event has no cwd" "" \
+    "$(ai_memory_extract_cwd '{"tool_response":[{"cwd":"/tmp/nested"}]}')"
+PAYLOAD_OLD_CURSOR='{"tool_input":{"workspace_roots":["/tmp/nested"]},"cwd":"","workspace_roots":["/home/u/root"]}'
+assert_eq "extract cwd takes only outer roots when cwd is blank" "/home/u/root" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_OLD_CURSOR")"
+assert_eq "extract cwd ignores nested roots when the event has no roots" "" \
+    "$(ai_memory_extract_cwd '{"cursor_version":"1","cwd":"","tool_input":{"workspace_roots":["/tmp/nested"]}}')"
 PAYLOAD_AGY='{"conversationId":"x","workspacePaths":["/home/u/agy","/tmp/other"]}'
 assert_eq "extract cwd from antigravity workspacePaths" "/home/u/agy" "$(ai_memory_extract_cwd "$PAYLOAD_AGY")"
 # Antigravity documents `cwd` as the agent's default command directory and
@@ -766,6 +776,26 @@ for _ai_bad in 'has space' 'semi;colon' 'slash/x' "$_ai_long"; do
         "$(printf '%s\n' "$_ai_err" | grep -c .) $(printf '%s' "$_ai_err" | grep -o AI_MEMORY_LINEAGE | head -n 1) $_ai_echoed"
 done
 
+# A harness that trusts $PWD reports the symlinked checkout; the run boundary
+# also gets the resolved one, and only then.
+mkdir -p "$TMP/run-cwd/real"
+ln -s real "$TMP/run-cwd/link"
+RUN_CWD_REAL=$(cd "$TMP/run-cwd/real" && pwd -P)
+# Git Bash without symlink rights copies the directory instead.
+if [ -L "$TMP/run-cwd/link" ]; then
+    assert_eq "managed run adds the resolved checkout for a symlinked cwd" \
+        "&managed_run=r1&managed_cwd=$(ai_memory_url_encode "$RUN_CWD_REAL")" \
+        "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$TMP/run-cwd/link")"
+fi
+assert_eq "managed run sends no resolved checkout when it is the reported one" \
+    "&managed_run=r1" "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$RUN_CWD_REAL")"
+assert_eq "managed run never respells a Windows cwd" \
+    "&managed_run=r1" "$(cd "$TMP/run-cwd" && { mkdir -p 'C:' 2>/dev/null || true; } && AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs 'C:/')"
+assert_eq "managed run ignores a cwd that cannot be entered" \
+    "&managed_run=r1" "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$TMP/run-cwd/missing")"
+assert_eq "a direct launch sends no resolved checkout" "" \
+    "$(ai_memory_managed_qs "$TMP/run-cwd/link")"
+
 # AI_MEMORY_SESSION_ORIGIN=automation marks an orchestrator-launched session so
 # the profile harvester can skip its prompts (#2180); only the recognised token
 # is forwarded, between the managed run and the auto-handoff flag.
@@ -1124,7 +1154,7 @@ case "$(command uname -s)" in
         assert_eq "a new spool state dir is owner-only" "drwx------" \
             "$(ls -ld "$PRIVATE_DATA" | cut -c1-10)"
         assert_eq "its briefing and session-id dirs are owner-only" "drwx------ drwx------" \
-            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')"
+            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | cut -c1-10 | tr '\n' ' ' | sed 's/ $//')"
         assert_eq "an existing widened state dir keeps its mode" "drwxr-xr-x" \
             "$(ls -ld "$PRIVATE_EXISTING" | cut -c1-10)"
         assert_eq "its spool dir is still owner-only" "drwx------" \

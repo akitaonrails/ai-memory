@@ -1262,12 +1262,40 @@ fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-fn managed_run_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<String>) -> String {
+fn managed_run_query_suffix_with(
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
+    cwd: Option<&str>,
+) -> String {
     env_lookup(MANAGED_RUN_ENV)
         .filter(|value| value.parse::<ManagedRunId>().is_ok())
         .map_or_else(String::new, |value| {
-            format!("&managed_run={}", url_encode(&value))
+            let resolved = cwd
+                .and_then(resolved_checkout)
+                .map_or_else(String::new, |resolved| {
+                    format!("&managed_cwd={}", url_encode(&resolved))
+                });
+            format!("&managed_run={}{resolved}", url_encode(&value))
         })
+}
+
+/// The symlink-free spelling of `cwd`, when it differs from the reported one.
+///
+/// `ai-memory run` records `getcwd`, which resolves symlinks, but a harness
+/// that trusts `$PWD` reports the shell's logical path, and the server cannot
+/// tell that the two name one directory. This goes only to the managed-run
+/// boundary check: marker lookup, routing and capture exclusions compare the
+/// reported path lexically and must never see a canonicalized one (#671).
+/// Windows keeps the path a process was started in, so it has no such split.
+#[cfg(unix)]
+fn resolved_checkout(cwd: &str) -> Option<String> {
+    let resolved = std::fs::canonicalize(cwd).ok()?;
+    let resolved = resolved.to_str()?;
+    (resolved != cwd).then(|| resolved.to_owned())
+}
+
+#[cfg(not(unix))]
+fn resolved_checkout(_cwd: &str) -> Option<String> {
+    None
 }
 
 /// `&session_origin=<token>` when the launcher declared a recognised origin via
@@ -2956,7 +2984,7 @@ where
     // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
     let managed_qs = format!(
         "{}{}",
-        managed_run_query_suffix_with(runtime_lookup),
+        managed_run_query_suffix_with(runtime_lookup, policy_cwd.as_deref()),
         lineage_query_suffix_with(runtime_lookup, &mut std::io::stderr()),
     );
     let session_origin_qs = session_origin_query_suffix_with(runtime_lookup);
@@ -15065,6 +15093,17 @@ mod tests {
             "[capture] ignore_paths must strip excluded tool calls and results before upload: {all_content}"
         );
 
+        // The launcher recorded the checkout as the harness spells it, while the
+        // hook also resolves it: every macOS temp dir (`/var`) is such a link.
+        #[cfg(unix)]
+        let codex_cwd = {
+            let link = tmp.path().join("repo-link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let codex_cwd = repo.clone();
+
         // Expire the desktop run and prepare a Codex run on the same workstream.
         let codex_prep = store
             .writer
@@ -15075,7 +15114,7 @@ mod tests {
                     project_id: proj,
                     repo_fingerprint: fps.repo_fingerprint.clone(),
                     worktree_fingerprint: fps.worktree_fingerprint.clone(),
-                    cwd: repo.to_string_lossy().into_owned(),
+                    cwd: codex_cwd.to_string_lossy().into_owned(),
                     agent: AgentKind::Codex,
                     automatic_harness: false,
                     available_agents: Vec::new(),
@@ -15101,7 +15140,7 @@ mod tests {
             codex_args,
             serde_json::json!({
                 "session_id": "codex-session-1",
-                "cwd": repo,
+                "cwd": codex_cwd,
             })
             .to_string(),
             &mut codex_out,
@@ -16228,6 +16267,36 @@ mod tests {
             spool_metrics.snapshot().file_paths(),
             direct_metrics.snapshot().file_paths(),
             "file-path indexing outcomes must match direct /hook"
+        );
+    }
+
+    /// The run boundary gets the symlink-free checkout beside the run id, and
+    /// only when the reported spelling differs.
+    #[cfg(unix)]
+    #[test]
+    fn managed_run_suffix_adds_the_resolved_checkout_only_when_it_differs() {
+        const RUN_ID: &str = "0190d3b8-7c1a-7000-8000-000000000001";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real");
+        let link = real.with_file_name("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.to_str().unwrap();
+        let suffix = |run: Option<&str>, cwd: Option<&str>| {
+            managed_run_query_suffix_with(|_| run.map(str::to_owned), cwd)
+        };
+        let plain = format!("&managed_run={RUN_ID}");
+        assert_eq!(
+            suffix(Some(RUN_ID), link.to_str()),
+            format!("{plain}&managed_cwd={}", url_encode(real))
+        );
+        for unchanged in [Some(real), Some("/no/such/checkout"), None] {
+            assert_eq!(suffix(Some(RUN_ID), unchanged), plain, "{unchanged:?}");
+        }
+        assert_eq!(
+            suffix(None, link.to_str()),
+            "",
+            "a direct launch sends neither"
         );
     }
 

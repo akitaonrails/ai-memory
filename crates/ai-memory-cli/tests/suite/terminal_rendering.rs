@@ -479,27 +479,27 @@ async fn multiline_content(
     );
 }
 
+#[rstest::rstest]
+#[case::path_only(&[])]
+#[case::path_takes_precedence_over_blank_query(&[" \t "])]
 #[tokio::test]
-async fn json_keeps_server_text() {
+async fn read_page_json_keeps_server_text(#[case] positional: &[&str]) {
     let body = json!({"path": TEXT, "workspace": "ws", "project": "proj", "title": TEXT,
         "body": "first\n\u{1b}[31m\r\u{202e}\u{2066}\u{2028}\u{2029}\nlast", "frontmatter": {}});
     let fixture = Fixture::json("/admin/read-page", body.clone()).await;
     let root = tempfile::tempdir().unwrap();
-    let output = cli(
-        root.path(),
-        &fixture.url,
-        &[
-            "read-page",
-            "--workspace",
-            "ws",
-            "--project",
-            "proj",
-            "--path",
-            "notes/a.md",
-            "--json",
-        ],
-    )
-    .await;
+    let mut args = vec![
+        "read-page",
+        "--workspace",
+        "ws",
+        "--project",
+        "proj",
+        "--path",
+        "notes/a.md",
+        "--json",
+    ];
+    args.extend_from_slice(positional);
+    let output = cli(root.path(), &fixture.url, &args).await;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),

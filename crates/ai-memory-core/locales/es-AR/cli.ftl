@@ -48,7 +48,7 @@ cli-continue-session-skipping-client-registry-has-an-invalid-linked-at-timestamp
 cli-continue-session-skipping-label = se omite { $value0 }: { $value1 }
 cli-continue-session-continuing-in = continuando { $value0 } en { $value1 }
 cli-continue-session-no-linked-checkout-is-still-usable-skipped-pick-one-explicitly-with-ai-memor = ningún checkout vinculado sigue siendo utilizable ({ $value0 } omitidos); elegí uno explícitamente con `ai-memory show`
-cli-continue-session-checkout-now-resolves-to = el checkout ahora resuelve a { $value0 }/{ $value1 }
+cli-continue-session-checkout-now-resolves-to = el checkout ahora resuelve a { $value0 }/{ $value1 }. Ejecutá `ai-memory run` en este checkout para volver a vincularlo.
 cli-curator-choose-either-dry-run-or-stage-not-both = elegí --dry-run o --stage, no los dos
 cli-delete-page-path-was-passed-empty-specify-the-wiki-page-path-to-delete = se pasó --path vacío; indicá la ruta de la página de la wiki que querés eliminar
 cli-delete-page-under = { $value0 } { $value1 } en { $value2 }/{ $value3 }
@@ -83,6 +83,7 @@ cli-message-broadcast = { "    " }difusión: cada sesión puede tomarlo una vez
 cli-message-broadcast-claimed = { "    " }difusión: ya lo tomaste
 cli-message-server-does-not-filter-claimable-mail = este servidor no admite --claimable-only; actualizalo o listá sin la opción
 cli-message-server-does-not-broadcast = este servidor no admite --broadcast y encoló el mensaje { $value0 } como correo común que toma una sola sesión; retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor
+cli-message-server-does-not-address-session = este servidor no admite --to-session y encoló el mensaje { $value0 } como correo que cualquier sesión puede tomar; retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor
 cli-message-server-does-not-route-environment = este servidor no admite --to-environment y encoló el mensaje { $value0 } como correo que cualquier entorno puede tomar; retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor
 cli-message-invalid-expiry = --expires-at debe indicar un instante futuro en RFC 3339 o una fecha en formato AAAA-MM-DD
 cli-message-unconfirmed-expiry = el servidor encoló el mensaje { $value0 }, pero no confirmó --expires-at. Puede quedar disponible por tiempo indefinido. Retiralo con `ai-memory message cancel --id { $value0 }` y actualizá el servidor

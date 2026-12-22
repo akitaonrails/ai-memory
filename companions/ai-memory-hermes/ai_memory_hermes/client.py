@@ -8,6 +8,7 @@ ai-memory binary is required on the Hermes side. See
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from collections.abc import Mapping
@@ -22,11 +23,14 @@ log = logging.getLogger("ai_memory_hermes")
 AGENT = "hermes"
 
 _MARK = re.compile(r"</?mark>")
+# Session-list pages read before giving up. The scan runs while Hermes starts,
+# so a project with thousands of other agents' sessions must not stall it.
+_MAX_SESSION_PAGES = 20
 
 
-def _strip_marks(text: str) -> str:
-    """Remove the ``<mark>`` highlight tags ai-memory wraps matched terms in."""
-    return _MARK.sub("", text)
+def _snippet_text(text: str) -> str:
+    """Strip highlights before decoding so literal ``<mark>`` in a page survives."""
+    return html.unescape(_MARK.sub("", text))
 
 
 class AiMemoryClient:
@@ -109,16 +113,16 @@ class AiMemoryClient:
     def recall_text(self, query: str, *, limit: int = 10, max_chars: int) -> str:
         """Recall formatted as a plain-text context block for a prompt.
 
-        Each hit becomes ``- Title (path): snippet`` with highlight tags
-        stripped. The whole block is truncated to ``max_chars`` so it respects
-        Hermes's prefetch spill ceiling.
+        Each hit becomes ``- Title (path): snippet`` with highlights
+        removed and HTML entities decoded. The block is then truncated to
+        Hermes's prefetch spill ceiling of ``max_chars``.
         """
         hits = self.search(query, limit=limit)
         lines = []
         for hit in hits:
             title = str(hit.get("title") or hit.get("path") or "").strip()
             path = str(hit.get("path") or "").strip()
-            snippet = _strip_marks(str(hit.get("snippet") or "")).strip()
+            snippet = _snippet_text(str(hit.get("snippet") or "")).strip()
             label = f"{title} ({path})" if title and path else (title or path)
             lines.append(f"- {label}: {snippet}" if snippet else f"- {label}")
         block = "\n".join(lines)
@@ -162,21 +166,40 @@ class AiMemoryClient:
 
         Another repository's folder of the same name does not count.
         """
-        try:
-            resp = self._client.get(
-                f"/api/v1/workspaces/{quote(workspace, safe='')}"
-                f"/projects/{quote(project, safe='')}/sessions",
-                params={"include_open": "true", "limit": 200},
-            )
-            resp.raise_for_status()
-            sessions = resp.json()["sessions"]
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            log.debug("ai-memory session list failed: %s", exc)
-            return False
-        return any(
-            session.get("agent_kind") == AGENT and session.get("cwd") == cwd
-            for session in sessions
+        path = (
+            f"/api/v1/workspaces/{quote(workspace, safe='')}"
+            f"/projects/{quote(project, safe='')}/sessions"
         )
+        # The API caps each page at 100 and returns no total.
+        limit = 100
+        offset = 0
+        previous = None
+        for _ in range(_MAX_SESSION_PAGES):
+            try:
+                resp = self._client.get(
+                    path, params={"include_open": "true", "limit": limit, "offset": offset}
+                )
+                resp.raise_for_status()
+                sessions = resp.json()["sessions"]
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                log.debug("ai-memory session list failed: %s", exc)
+                return False
+            # A server that ignores offset must not block session startup forever.
+            if not isinstance(sessions, list) or sessions == previous:
+                return False
+            if any(
+                isinstance(session, dict)
+                and session.get("agent_kind") == AGENT
+                and session.get("cwd") == cwd
+                for session in sessions
+            ):
+                return True
+            if len(sessions) < limit:
+                return False
+            previous = sessions
+            offset += len(sessions)
+        log.debug("ai-memory session scan stopped after %d pages", _MAX_SESSION_PAGES)
+        return False
 
     # -- capture ------------------------------------------------------------
 
@@ -205,7 +228,7 @@ class AiMemoryClient:
         except httpx.HTTPError as exc:
             log.warning("ai-memory capture %s failed: %s", event, exc)
             return False
-        if resp.status_code >= 400:
+        if not resp.is_success:
             log.warning("ai-memory capture %s rejected: %s", event, resp.status_code)
             return False
         return True

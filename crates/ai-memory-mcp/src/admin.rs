@@ -6873,6 +6873,9 @@ pub struct RenameProjectSummary {
     pub from: String,
     /// New project name.
     pub to: String,
+    /// Stable id of the renamed project, so a client can rewrite the local
+    /// state keyed by it without re-resolving the old name.
+    pub project_id: String,
     /// Number of `is_latest=1` pages now under the renamed project.
     /// No files move — this is purely an informational count.
     pub pages: u64,
@@ -6980,6 +6983,7 @@ async fn handle_rename_project(
         workspace: req.workspace.clone(),
         from: project_name.clone(),
         to: req.to.clone(),
+        project_id: proj_id.to_string(),
         pages,
         checkpoint,
         manifest_warning,

@@ -57,6 +57,16 @@ def test_recall_text_strips_marks_and_caps_length():
     assert len(capped) == 10
 
 
+def test_recall_restores_page_text_once_before_truncation():
+    snippet = "<mark>if</mark> x &lt; 4 &amp;&amp; y &gt; 3: &quot;Sam&#39;s&quot;"
+    snippet += " &lt;mark&gt;literal&lt;/mark&gt; &amp;lt;"
+    hit = {"title": "Page", "snippet": snippet}
+    client = make_client(lambda request: httpx.Response(200, json=[hit]))
+    expected = """- Page: if x < 4 && y > 3: "Sam's" <mark>literal</mark> &lt;"""
+    assert client.recall_text("if", max_chars=len(expected)) == expected
+    assert client.search("if")[0]["snippet"] == snippet
+
+
 def test_empty_query_skips_request():
     def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("should not be called for an empty query")
@@ -110,3 +120,17 @@ def test_capture_posts_event_and_scope():
 def test_capture_rejection_is_dropped_not_raised(status):
     client = make_client(lambda request: httpx.Response(status))
     assert client.capture("session-start", session_id="s") is False
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_redirect_does_not_count_as_an_accepted_capture(status, caplog):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        return httpx.Response(status, headers={"Location": "/other"})
+
+    client = make_client(handler)
+    assert client.capture("session-start", session_id="s") is False
+    assert calls == [("POST", "/hook")]
+    assert str(status) in caplog.text

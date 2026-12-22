@@ -279,6 +279,7 @@ async fn factory_built_gemini_sends_thinking_level_and_ignores_thought_parts() {
         compat_stream: None,
         request_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
         reasoning_effort: Some(ReasoningEffort::Low),
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })

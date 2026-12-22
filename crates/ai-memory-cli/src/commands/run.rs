@@ -811,6 +811,10 @@ async fn run_once_with_wiring(
     )?;
     next_run.yolo = yolo_requested;
     next_run.no_autowire = no_autowire;
+    // The jail's private home is not the harness's real config home. The
+    // `--jail` re-exec already gets `AI_MEMORY_RUN_AUTOWIRE=false`; a jail the
+    // user started by hand must not re-wire hooks there either.
+    let no_autowire = no_autowire || jailed;
     // Inside the jail the folders are already mounted; the forwarded flags
     // only describe them.
     let jail_inputs = JailInputs {
@@ -871,6 +875,28 @@ async fn run_once_with_wiring(
             if !confirmation.proceed {
                 return Err(anyhow!("aborted: --yolo not confirmed"));
             }
+        }
+        if config.run_autowire
+            && !no_autowire
+            && requested_harness.is_some()
+            && super::run_autowire::wiring_pending_on_host(
+                config,
+                provisional_harness,
+                &repository.cwd,
+            )
+        {
+            eprintln!(
+                "{}",
+                crate::localization::diagnostic(
+                    &config.i18n,
+                    format!(
+                        "ai-memory: a jailed launch does not wire {0}; run `ai-memory run {0}` \
+                         once without --jail (or `ai-memory setup`) so its hooks and MCP entry \
+                         are current.",
+                        provisional_harness.as_str()
+                    )
+                )
+            );
         }
         let exit_code = exec_under_ai_jail(
             ai_jail,
@@ -4253,6 +4279,14 @@ async fn exec_under_ai_jail(
     let jail_lease_owner = mint_jail_lease_owner();
     let mut resolved = jail_resolved_env(config);
     resolved.push((JAIL_LEASE_OWNER_ENV, jail_lease_owner.clone()));
+    // ai-jail's ephemeral private home hides `config.toml`, `bearer_token_file`,
+    // and `<data_dir>/autowire-state/` while `--agent-state` mounts the host's
+    // harness configs read-write. Running auto-wire inside that re-exec would
+    // re-fire on every jailed launch with `AI_MEMORY_SERVER_URL` and the jailed
+    // `AI_MEMORY_AUTH_TOKEN`, overwriting host configs (for example replacing a
+    // token-free `mcp-bridge` entry with a static HTTP entry carrying the jail
+    // token). Wiring belongs on the host outside `--jail`.
+    resolved.push(("AI_MEMORY_RUN_AUTOWIRE", "false".to_owned()));
     if let Some(command) = next_run {
         resolved.push((NEXT_RUN_ENV, command));
     }
@@ -15991,6 +16025,81 @@ mod tests {
             "untrusted harness child must never inherit AI_MEMORY_JAIL_LEASE_OWNER"
         );
         server.abort();
+    }
+
+    /// The jailed re-exec runs inside ai-jail's ephemeral private home where
+    /// `config.toml`, `bearer_token_file`, and `<data_dir>/autowire-state/` are
+    /// hidden while `--agent-state` mounts the host's harness configs. Forwarding
+    /// `AI_MEMORY_RUN_AUTOWIRE=false` into the jailed child keeps that re-exec
+    /// from overwriting host MCP/hook configs on every jailed launch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_under_ai_jail_disables_autowire_in_the_jailed_reexec() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let argv_file = tmp.path().join("jail-argv.txt");
+        let autowire_file = tmp.path().join("jail-autowire.txt");
+        let fake_jail = tmp.path().join("ai-jail");
+        std::fs::write(
+            &fake_jail,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 printf '%s' \"${{AI_MEMORY_RUN_AUTOWIRE-unset}}\" > '{}'\n",
+                argv_file.display(),
+                autowire_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = Config::default();
+        config.server_url = "https://memory.example.invalid".into();
+        config.runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[
+            ("AI_MEMORY_AUTH_TOKEN", "aim_jail_token"),
+            ("AI_MEMORY_RUN_AUTOWIRE", "true"),
+        ]);
+
+        let support = JailSupport::default();
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &config,
+            JailSupervisorScope {
+                cwd: tmp.path(),
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: None,
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--env", "AI_MEMORY_RUN_AUTOWIRE"]),
+            "ai-jail must forward AI_MEMORY_RUN_AUTOWIRE into the jailed re-exec: {argv:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&autowire_file).unwrap(),
+            "false",
+            "jailed re-exec must receive AI_MEMORY_RUN_AUTOWIRE=false even if host env set true"
+        );
     }
 
     #[cfg(unix)]

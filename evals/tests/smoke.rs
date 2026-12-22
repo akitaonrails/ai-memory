@@ -39,6 +39,12 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
                 "--concurrency",
                 "1",
                 "--candidate",
+                "--candidate-embeddings",
+                "local",
+                "--candidate-server-env",
+                "AI_MEMORY_EMBEDDING_PROVIDER=local",
+                "--candidate-server-env",
+                "AI_MEMORY_EMBEDDING_PROVIDER=none",
                 "--candidate-server-env",
                 "AI_MEMORY_INGEST__DROP_EVENTS=user-prompt,stop",
             ])
@@ -73,6 +79,8 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
     let report = run(false);
     let baseline = &report["baseline"];
     let candidate = &report["candidate"];
+    assert_eq!(candidate["mode"], "zero-llm");
+    assert!(candidate.get("embedding_cache").is_none());
     assert_eq!(baseline["slices"]["overall"]["hit_at"]["10"], 1.0);
     assert_eq!(candidate["slices"]["overall"]["hit_at"]["10"], 0.0);
     assert!(

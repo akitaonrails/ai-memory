@@ -267,5 +267,5 @@ keep their current challenge.
   reaches root or admin capability.
 
 The design and its trade-offs are in [design-oauth-mcp.md](design-oauth-mcp.md).
-The guard-by-guard test map is row 48 of
+The guard-by-guard test map is row 49 of
 [security-boundaries.md](security-boundaries.md).

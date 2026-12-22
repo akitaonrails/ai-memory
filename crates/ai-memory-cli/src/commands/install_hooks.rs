@@ -5787,6 +5787,19 @@ function findSettingsMarker(cwd: string | undefined): string | undefined {
   return undefined;
 }"#;
 
+/// The managed-run forwarding inside `applyMarkerParams`. OpenClaw drops it.
+pub(crate) const TS_MANAGED_RUN_PARAMS: &str = r#"  const managedRun = process.env.AI_MEMORY_RUN_ID;
+  if (managedRun) {
+    url.searchParams.set("managed_run", managedRun);
+    // The run recorded its symlink-free directory; the harness may report $PWD.
+    // Only the run boundary reads this, never routing or capture policy (#671).
+    try {
+      const resolvedCwd = cwd && process.platform !== "win32" ? realpathSync(cwd) : cwd;
+      if (resolvedCwd && resolvedCwd !== cwd) url.searchParams.set("managed_cwd", resolvedCwd);
+    } catch {}
+  }
+"#;
+
 /// Emit the `applyMarkerParams` TypeScript function shared by generated
 /// integrations.
 ///
@@ -5821,9 +5834,7 @@ pub(crate) fn ts_apply_marker_params(
         "const remoteIdentity = aliases ? applyIdentityParams(url, cwd, undefined, project, identityStyle, aliases) : false;"
     };
     let body = r#"function applyMarkerParams(url: URL, cwd: string | undefined): boolean {
-  const managedRun = process.env.AI_MEMORY_RUN_ID;
-  if (managedRun) url.searchParams.set("managed_run", managedRun);
-  if ((process.env.AI_MEMORY_SESSION_ORIGIN ?? "").trim() === "automation") {
+__MANAGED_RUN__  if ((process.env.AI_MEMORY_SESSION_ORIGIN ?? "").trim() === "automation") {
     url.searchParams.set("session_origin", "automation");
   }
   if (/^(0|false|no|off)$/.test((process.env.AI_MEMORY_AUTO_HANDOFF ?? "").trim().toLowerCase())) {
@@ -5957,6 +5968,7 @@ pub(crate) fn ts_apply_marker_params(
   if (recoveryValue !== undefined) url.searchParams.set("recovery", recoveryValue);
   return true;
 }"#
+    .replace("__MANAGED_RUN__", TS_MANAGED_RUN_PARAMS)
     .replace("__DEFAULT_LINE__", apply_default)
     .replace("__APPLY_IDENTITY__", apply_identity);
     format!(
@@ -6384,13 +6396,13 @@ fn add_hook_spooling(source: String) -> Result<String> {
         "async function drainHookQueue(): Promise<void> {\n  if (hookDraining) return;\n  requestSpoolDrain();",
         1,
     );
-    let import_anchor = "import { closeSync, existsSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync } from \"node:fs\";";
+    let import_anchor = "import { closeSync, existsSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, realpathSync, statSync } from \"node:fs\";";
     if out.matches(import_anchor).count() != 1 {
         anyhow::bail!("TS integration template drifted: node:fs import anchor not unique");
     }
     out = out.replacen(
         import_anchor,
-        "import { closeSync, existsSync, mkdirSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from \"node:fs\";",
+        "import { closeSync, existsSync, mkdirSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from \"node:fs\";",
         1,
     );
     Ok(out)
@@ -6430,7 +6442,7 @@ fn build_opencode_plugin(
 
 import type {{ Plugin }} from "@opencode-ai/plugin";
 import {{ execFileSync, spawn }} from "node:child_process";
-import {{ closeSync, existsSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync }} from "node:fs";
+import {{ closeSync, existsSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, realpathSync, statSync }} from "node:fs";
 import {{ basename, dirname, join, resolve, sep }} from "node:path";
 import {{ homedir }} from "node:os";
 
@@ -7827,7 +7839,7 @@ fn build_omp_extension(
 // re-run.
 
 import {{ execFileSync }} from "node:child_process";
-import {{ closeSync, existsSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync }} from "node:fs";
+import {{ closeSync, existsSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, realpathSync, statSync }} from "node:fs";
 import {{ basename, dirname, join, resolve, sep }} from "node:path";
 import {{ homedir }} from "node:os";
 
@@ -22927,6 +22939,64 @@ mod identity_parity_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "absent,1,1,0,");
+    }
+
+    /// A harness that trusts `$PWD` hands the adapter the symlinked checkout;
+    /// the run boundary also gets the resolved one, and `cwd` stays as reported.
+    #[cfg(unix)]
+    #[test]
+    fn ts_apply_marker_params_adds_the_resolved_checkout_to_a_managed_run() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (real, link) = (root.join("real"), root.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let module = root.join("managed-cwd.ts");
+        std::fs::write(
+            &module,
+            format!(
+                "import {{ realpathSync }} from \"node:fs\";\n{}applyManagedRun(process.argv[2]);",
+                format_args!(
+                    "const url = new URL(\"http://h/hook\");\nfunction applyManagedRun(cwd: string | undefined): void {{\n{}  process.stdout.write(url.search);\n}}\n",
+                    super::TS_MANAGED_RUN_PARAMS
+                )
+            ),
+        )
+        .unwrap();
+        let search = |run: Option<&str>, cwd: &std::path::Path| {
+            let mut command = Command::new("node");
+            command
+                .args(["--experimental-strip-types", "--no-warnings"])
+                .arg(&module)
+                .arg(cwd)
+                .env_remove("AI_MEMORY_RUN_ID");
+            if let Some(run) = run {
+                command.env("AI_MEMORY_RUN_ID", run);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let mut expected = reqwest::Url::parse("http://h/hook").unwrap();
+        expected
+            .query_pairs_mut()
+            .append_pair("managed_run", "r1")
+            .append_pair("managed_cwd", real.to_str().unwrap());
+        assert_eq!(
+            search(Some("r1"), &link),
+            format!("?{}", expected.query().unwrap())
+        );
+        assert_eq!(search(Some("r1"), &real), "?managed_run=r1");
+        assert_eq!(search(Some("r1"), &root.join("missing")), "?managed_run=r1");
+        assert_eq!(search(None, &link), "", "a direct launch sends neither");
+        assert!(super::ts_apply_marker_params(None, true).contains(super::TS_MANAGED_RUN_PARAMS));
     }
 
     /// #1951: the generated TypeScript adapters forward

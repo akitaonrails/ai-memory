@@ -42,6 +42,7 @@ pub async fn run(config: &Config, args: LlmTestArgs) -> Result<()> {
         compat_stream: config.llm_compat_stream,
         request_timeout_secs: config.llm_timeout_secs,
         reasoning_effort: config.llm_reasoning_effort,
+        temperature: config.llm_temperature,
         extra_headers: config
             .llm_extra_headers()
             .context(i18n.text("cli-llm-test-parsing-ai-memory-llm-headers-llm-headers"))?,

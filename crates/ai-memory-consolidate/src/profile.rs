@@ -828,7 +828,11 @@ fn sentences(text: &str) -> Vec<String> {
         if is_code || line.starts_with("    ") || line.starts_with('\t') {
             continue;
         }
-        let trimmed = line.trim_start();
+        let mut trimmed = line.trim_start();
+        while let Some(rest) = trimmed.strip_prefix('>') {
+            trimmed = rest.trim_start();
+        }
+        let trimmed = ai_memory_core::profile::strip_list_marker(trimmed);
         let mut current = String::new();
         let mut chars = trimmed.chars().peekable();
         while let Some(c) = chars.next() {
@@ -844,12 +848,7 @@ fn sentences(text: &str) -> Vec<String> {
 }
 
 fn push_sentence(out: &mut Vec<String>, raw: &str) {
-    let collapsed = raw
-        .trim()
-        .trim_start_matches(['-', '*', '>', ' '])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if !collapsed.is_empty() {
         out.push(collapsed);
     }
@@ -4887,6 +4886,60 @@ mod tests {
                 "In all my projects, always use pnpm.".to_owned(),
                 "rust".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn detect_preferences_preserves_leading_emphasis_and_flags_across_quotes_and_lists() {
+        let text = "\
+> **Never** commit secrets.
+> > - *Always* run tests first.
+1. --no-verify must never be used to commit.
++ **Prefer** pnpm instead of npm.
+";
+        assert_eq!(
+            sentences(text),
+            vec![
+                "**Never** commit secrets.",
+                "*Always* run tests first.",
+                "--no-verify must never be used to commit.",
+                "**Prefer** pnpm instead of npm.",
+            ]
+        );
+        // `looks_agent_written` still rejects `**` emphasis, while single `*`
+        // emphasis and leading CLI flags survive intact.
+        let detected = detect_preferences(text);
+        let statements: Vec<&str> = detected.iter().map(|d| d.statement.as_str()).collect();
+        assert_eq!(
+            statements,
+            vec![
+                "*Always* run tests first.",
+                "--no-verify must never be used to commit.",
+            ]
+        );
+
+        let body = "\
+# Never force-push main
+
+**Never** force-push main.
+
+Shared history must stay intact.
+
+## In your words
+
+- alpha: \"**Never** force-push main.\"
+";
+        let stored = StoredText::of(
+            "profile/workflow/never-force-push-main.md",
+            "Never force-push main",
+            body,
+            &serde_json::json!({}),
+        )
+        .expect("managed entry");
+        assert_eq!(stored.statement, "**Never** force-push main.");
+        assert_eq!(
+            stored.reasoning.as_deref(),
+            Some("Shared history must stay intact.")
         );
     }
 }

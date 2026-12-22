@@ -452,6 +452,17 @@ pub(crate) async fn send(
     }
 
     let to_environment = addressed_environment(req.to_environment.as_deref())?;
+    // `visible_session` reads a receiver's blank `session_id` as none. A
+    // sender's blank address is refused, not queued as shared mail (#3108).
+    if req
+        .to_session
+        .as_deref()
+        .is_some_and(|raw| raw.trim().is_empty())
+    {
+        return Err(bad_request(
+            "to_session is blank: name one session, or omit it for shared mail",
+        ));
+    }
     let actor = actor.map(|Extension(actor)| actor);
     let to_session = visible_session(
         &state,
@@ -519,6 +530,9 @@ pub(crate) async fn send(
     // Echo only requested delivery options. Older servers accept unknown
     // fields but queue ordinary mail with no expiry.
     let mut reply = json!({ "message_id": id.to_string() });
+    if let Some(session) = to_session {
+        reply["to_session"] = json!(session.to_string());
+    }
     if let Some(at) = expires_at {
         reply["expires_at"] = json!(at.to_string());
     }

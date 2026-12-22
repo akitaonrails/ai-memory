@@ -263,12 +263,6 @@ ai_memory_find_settings_marker() {
     done
 }
 
-# Extract the first cwd-like path from a JSON payload on stdin or in $1.
-# Returns the value or nothing. This is intentionally a tiny shell fallback,
-# not a JSON parser; taking the first match preserves the top-level cwd when
-# tool payloads contain nested `cwd` fields later in the object. Antigravity
-# CLI sends `workspacePaths: ["/repo", ...]` instead of `cwd`; Cursor sends
-# `workspace_roots: ["/repo", ...]`.
 # Undo the JSON string escapes that can appear in a path value: \\ -> \
 # and \/ -> /. Windows payloads carry cwd as "C:\\dev\\proj"; without this
 # the doubled backslashes leak into the query string (#188).
@@ -287,39 +281,7 @@ ai_memory_after_key() {
         END { exit !found }'
 }
 
-# Like ai_memory_after_key, but only for a key of the outermost object: the
-# same key inside a tool call's arguments or result does not count. The cheap
-# search first keeps the character walk off payloads without the key.
-ai_memory_after_top_level_key() {
-    _am_top_payload=$(cat)
-    case "$_am_top_payload" in
-        *"\"$1\""*) ;;
-        *) return 1 ;;
-    esac
-    printf '%s' "$_am_top_payload" | LC_ALL=C awk -v k="$1" '
-        { buf = buf $0 "\n" }
-        END {
-            len = length(buf)
-            depth = 0
-            for (i = 1; i <= len; i++) {
-                c = substr(buf, i, 1)
-                if (c == "{" || c == "[") { depth++; continue }
-                if (c == "}" || c == "]") { depth--; continue }
-                if (c != "\"") continue
-                start = i + 1
-                for (i++; i <= len; i++) {
-                    c = substr(buf, i, 1)
-                    if (c == "\\") { i++; continue }
-                    if (c == "\"") break
-                }
-                if (depth != 1 || i - start != length(k) || substr(buf, start, i - start) != k) continue
-                rest = substr(buf, i + 1)
-                if (rest ~ /^[ \t\r\n]*:/) { print rest; exit 0 }
-            }
-            exit 1
-        }'
-}
-
+# Read only paths declared on the event itself, independent of key order.
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
     # Antigravity documents `cwd` as the agent's default working directory
@@ -329,46 +291,45 @@ ai_memory_extract_cwd() {
     # is the fallback when it is missing or empty (#2888). Only the payload's
     # own key outranks `cwd`, as in the native hook: a tool argument or result
     # with that name must not move the event to another project.
-    _am_workspace_keys=workspacePaths
     # Cursor stamps `cursor_version` on every hook payload (including when
     # running `~/.claude/settings.json` hooks). Its tool events send a
     # per-command `cwd` alongside `workspace_roots`, so prefer
     # `workspace_roots[0]` over `cwd` for Cursor payloads and fall back to
     # `cwd` only when `workspace_roots` is missing or empty (#2546).
-    if ai_memory_payload_has_top_level_key "$payload" "cursor_version"; then
-        _am_workspace_keys="workspace_roots workspacePaths"
-    fi
-    for key in $_am_workspace_keys; do
-        rest=$(printf '%s' "$payload" | ai_memory_after_top_level_key "$key") || continue
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
-            return 0
-        fi
-    done
-    if rest=$(printf '%s' "$payload" | ai_memory_after_key cwd); then
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
-            return 0
-        fi
-    fi
-    # Older Cursor payloads omit `cwd` on `sessionStart` / `sessionEnd` and
-    # send `cwd: ""` on tool events, so an empty match above falls through.
-    for key in workspace_roots; do
-        rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
-            return 0
-        fi
-    done
+    # Skip string contents when counting nesting. Mask escape pairs with
+    # two bytes so quoted tool output cannot split a string and the offsets
+    # still index the original payload. Scan all four fields in one pass.
+    raw=$(printf '%s' "$payload" | LC_ALL=C awk '
+        { buf = buf $0 "\n" }
+        END {
+            masked = buf
+            gsub(/\\./, "  ", masked)
+            n = split(masked, part, /"/)
+            for (i = 1; i < n; i += 2) {
+                # Only the text between strings can open or close a container.
+                gap = part[i]
+                key = part[i + 1]
+                pos += length(gap) + length(key) + 2
+                depth += gsub(/\[|\{/, "", gap)
+                depth -= gsub(/\]|\}/, "", gap)
+                if (depth != 1 || key !~ /^(cwd|cursor_version|workspacePaths|workspace_roots)$/) continue
+                sep = part[i + 2]
+                if (sep !~ /^[[:space:]]*:/ || seen[key]++) continue
+                if (key == "workspacePaths" || key == "workspace_roots") {
+                    if (sep !~ /:[[:space:]]*\[[[:space:]]*$/) continue
+                } else if (sep !~ /:[[:space:]]*$/) continue
+                # Read the first string or array element with escapes intact.
+                value[key] = substr(buf, pos + length(sep) + 2, length(part[i + 3]))
+            }
+            cursor = value["cursor_version"]
+            gsub(/\\[nrt]/, "", cursor)
+            if (cursor ~ /[^[:space:]]/ && value["workspace_roots"] != "")
+                print value["workspace_roots"]
+            else if (value["workspacePaths"] != "") print value["workspacePaths"]
+            else if (value["cwd"] != "") print value["cwd"]
+            else print value["workspace_roots"]
+        }')
+    ai_memory_json_unescape_path "$raw"
 }
 
 # The cwd a Codex tool event routes by. Codex 0.166+ reports a tool call's
@@ -528,9 +489,22 @@ ai_memory_antigravity_is_initial_invocation() {
 # Invocation-scoped context: the managed run, and the per-execution
 # `AI_MEMORY_AUTO_HANDOFF=off` opt-out of the automatic handoff (#1951), which
 # is forwarded only for an explicit falsy value, as the native hook does.
+#
+# "$1" is the event's cwd. The run recorded its symlink-free directory while a
+# harness may report $PWD, so a differing resolved spelling travels beside the
+# run id. Only the run boundary reads it: routing and capture exclusions keep
+# the reported path (#671).
 ai_memory_managed_qs() {
     if [ -n "${AI_MEMORY_RUN_ID:-}" ]; then
         printf '&managed_run=%s' "$(ai_memory_url_encode "$AI_MEMORY_RUN_ID")"
+        # A Windows spelling (C:\repo under Git Bash) is what the run recorded.
+        case "${1:-}" in
+            /*) _ammq_cwd=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || _ammq_cwd="" ;;
+            *) _ammq_cwd="" ;;
+        esac
+        if [ -n "$_ammq_cwd" ] && [ "$_ammq_cwd" != "$1" ]; then
+            printf '&managed_cwd=%s' "$(ai_memory_url_encode "$_ammq_cwd")"
+        fi
     fi
     # How a launcher started this session (#2180): forwarded only for the
     # recognised `automation` token, so the server can stamp the session and
@@ -1052,7 +1026,7 @@ ai_memory_marker_qs() {
     [ -n "$xs_set" ] && qs="${qs}&extra_scopes=$(ai_memory_url_encode "$xs")"
     [ -n "$hoff" ] && qs="${qs}&handoff=$hoff"
     [ -n "$roff" ] && qs="${qs}&recovery=$roff"
-    qs="${qs}$(ai_memory_managed_qs)"
+    qs="${qs}$(ai_memory_managed_qs "$cwd")"
     printf '%s' "$qs"
 }
 

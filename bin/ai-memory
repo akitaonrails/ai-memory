@@ -58,6 +58,8 @@
 #   PRIME_AGENT_CODING_AGENT_DIR  Prime Agent agent dir (same)
 #   CLINE_MCP_SETTINGS_PATH Cline MCP settings file (same)
 #   MINIMAX_DATA_DIR        MiniMax Code data dir (same)
+#   QWEN_HOME               Qwen Code config root (same)
+#   QWEN_RUNTIME_DIR        Qwen Code session store root (same)
 #   OMP_PROFILE             OMP profile name (same)
 #   PI_PROFILE              legacy OMP profile name (same)
 #   PI_CODING_AGENT_DIR     Pi agent dir and OMP default agent dir (same)
@@ -915,6 +917,7 @@ for var in \
   AI_MEMORY_EMBEDDING_DIM \
   AI_MEMORY_ALLOWED_HOSTS \
   AI_MEMORY_WORKSTREAM_ID \
+  AI_MEMORY_MESSAGING__ENVIRONMENT \
   AI_MEMORY_HOOK_PLATFORM \
   AI_MEMORY_HOOKS_HOST_ROOT \
   CLAUDE_CONFIG_DIR \
@@ -930,6 +933,8 @@ for var in \
   PRIME_AGENT_CODING_AGENT_DIR \
   CLINE_MCP_SETTINGS_PATH \
   MINIMAX_DATA_DIR \
+  QWEN_HOME \
+  QWEN_RUNTIME_DIR \
   OMP_PROFILE \
   PI_PROFILE \
   PI_CODING_AGENT_DIR \
@@ -949,6 +954,9 @@ for var in \
   LLM_API_KEY \
   EMBEDDING_API_KEY \
   OPENCODE_API_KEY \
+  AWS_BEARER_TOKEN_BEDROCK \
+  AWS_REGION \
+  AWS_DEFAULT_REGION \
   RUST_LOG
 do
   if [ -n "${!var:-}" ]; then

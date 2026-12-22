@@ -20,6 +20,12 @@ version in [`docs/changelog/`](docs/changelog/):
   username and password or one of their own `aim_` keys. Tokens are
   User-level, valid only on `/mcp`, stored as hashes, and end with the
   credential they came from. (#2950)
+- Added `llm_temperature` (`AI_MEMORY_LLM_TEMPERATURE`) to pin the sampling
+  temperature on every LLM request, for OpenAI-compatible providers that
+  accept only their default value. Unset, consolidation and bootstrap keep
+  0.2 and the learning loop 0.1. Models that ai-memory already sends no
+  temperature to, such as Claude 4.7 and later, are unaffected. Values
+  outside 0.0 to 2.0 stop the server at startup. (#3116)
 - Added a top-five context token estimate to retrieval benchmark reports and
   A/B comparisons, based on the titles and snippets of the first five results.
   (#2755)
@@ -472,16 +478,35 @@ version in [`docs/changelog/`](docs/changelog/):
   is authorized as usual, and an unmanaged Codex whose hooks publish its session
   now resolves to its own project too. A static HTTP entry that names no
   session, such as Claude Code without the bridge, is not covered. (#2620)
+- Kept the Hermes upgrade warning visible when an earlier session for the
+  same checkout falls outside the newest 100 sessions in its old project. The
+  scan stops after 2,000 sessions so a busy project cannot slow Hermes's
+  start. (#3082)
 - Fixed `memory_message_send` and `/messages/send` accepting an empty or
   whitespace-only `to_environment` and queuing the message as shared mail
   any client could claim. An explicit blank label is now refused and nothing
   is queued; an omitted or `null` field still sends shared mail. (#3045)
+- Fixed `memory_message_send` and `/messages/send` accepting an empty or
+  whitespace-only `to_session` and queuing the message as shared mail any
+  session could claim. An explicit blank is now refused and nothing is
+  queued; an omitted or `null` field still sends shared mail. (#3108)
+- Fixed the Hermes provider silently treating a redirect from `/hook` as a
+  successful capture. The client now requires a 2xx response and logs the
+  redirect without replaying the event. (#3083)
 - Fixed registration of the Hermes memory provider and restored prompt
   capture and prefetch on the Hermes worker. Queued prompts keep their
   original session ID when Hermes switches sessions. (#2183, #3027)
 - Fixed startup failures when `AI_MEMORY_MESSAGING__ENVIRONMENT` held a
   label such as `001`, `1.2`, or `true`. The CLI now preserves the exact
   label, including leading zeros, when claiming messages. (#3008, #3050)
+- Forwarded `QWEN_HOME`, `QWEN_RUNTIME_DIR`, `AI_MEMORY_MESSAGING__ENVIRONMENT`,
+  `AWS_BEARER_TOKEN_BEDROCK`, `AWS_REGION` and `AWS_DEFAULT_REGION` through
+  the POSIX and PowerShell container wrappers. Commands that run in the
+  helper container ignored them: `install-mcp` and `uninstall` used `~/.qwen`
+  while `install-hooks` followed `QWEN_HOME`, `doctor`, `backfill` and
+  `setup` looked for Qwen Code sessions in the default folder, `message pop`
+  declared no environment label, and the Bedrock provider reported a missing
+  key. (#3114, #3115)
 - Filtered out expired messages before paginating pending mail in the web
   inbox and outbox. A page of expired mail could hide a live message even
   when the notification count showed one waiting. Full history keeps expired
@@ -498,6 +523,14 @@ version in [`docs/changelog/`](docs/changelog/):
   server queued the message without an expiry. The CLI now reports the
   queued ID and how to cancel it, and rejects invalid or past dates before
   sending. Ordinary sends keep their existing response. (#2857)
+- Stopped `message send --to-session` from reporting success when an older
+  server ignored the address and queued mail any session could pop.
+  `/messages/send` now returns the stored `to_session`, and the CLI reports
+  the queued ID and how to cancel it when the server does not confirm the
+  address. Sends that name no session keep their existing response. (#3112)
+- Restored the original page text in Hermes recall. Snippets now keep
+  comparisons, quotes and literal markup instead of feeding HTML entities
+  such as `&amp;` to the model. (#3084)
 - Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
   the newest top-level local Antigravity conversation in the current checkout
   so conversations opened through a symlinked path still resume after directory
@@ -535,6 +568,89 @@ version in [`docs/changelog/`](docs/changelog/):
   serde-saphyr 1.x refused these pages; serde-saphyr 3 reads them as libyaml
   did. Frontmatter written by ai-memory no longer leaves trailing spaces on
   the blank lines of a multi-line value. (#2850)
+- Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
+  Validating each session ID used to recompile the same built-in patterns
+  for every transcript. (#3107)
+- Fixed a panic in `ai-memory doctor`, `ai-memory run` and `ai-memory show`
+  when an agent updated a transcript or project folder while the command was
+  sorting them. Each scan now reads every timestamp once, so an active writer
+  cannot change the sort order. (#3096, #3101)
+- Fixed `ai-memory run gemini` and `backfill --session` missing a linked
+  Gemini CLI session after 2,000 newer transcripts accumulated across projects.
+  The lookup now checks the short ID in the filename first and still verifies
+  the full session ID and checkout. (#3105)
+- Fixed the shell hooks taking `cwd` or `workspace_roots` from tool input or
+  output when it appeared before the event's own path. Only top-level fields
+  now select the checkout, regardless of key order. (#3099)
+- Fixed the opt-in file index recording the wrong file for Pi reads such as
+  `@src/report.txt` when both `src/report.txt` and `@src/report.txt` exist.
+  Pi opens `src/report.txt` in that case. OMP still prefers the literal path. (#3085)
+- Fixed `ai-memory init --force` reporting the download for the old config.
+  The notice now reflects the replacement file and any embedding settings
+  supplied by the environment. (#3079)
+- Fixed `ai-memory setup --web --absolute-paths` ignoring the flag when
+  applying the plan. The wizard now installs hooks with absolute paths just
+  like terminal setup. Without the flag, portable paths still use `$HOME`. (#3081)
+- Honored `--path` in `ai-memory read-page` when the ignored positional query
+  is empty or whitespace-only. (#3093)
+- Preserved the server's file path indexing counters and their start time
+  in `ai-memory status --json`. Older servers that omit them still produce
+  the same output. (#3103)
+- Kept native memory paths, file counts and capture status visible in
+  `ai-memory doctor` when run from a subdirectory with no coverage row
+  for the agent. The JSON report already included these stores. (#3104)
+- Fixed `ai-memory continue` skipping an unchanged checkout after
+  `rename-project`. The local link and the saved project binding now follow
+  the new name, keyed by the renamed project's ID. A checkout renamed with an
+  earlier release relinks after one `ai-memory run` in it, and `continue` now
+  says so. (#3087)
+- Stopped `ai-memory run` from auto-wiring inside `ai-jail`. Its private home
+  is not the harness's config home, and with an `[auth]` token only in the
+  environment, the rewrite could replace an `mcp-bridge` entry in a config
+  mounted with `--agent-state` by a static HTTP entry holding the token.
+  Jailed launches now skip auto-wiring, and `ai-memory run --jail <harness>`
+  says when that harness still needs wiring with an unjailed run. Auto-wiring
+  also no longer replaces an `mcp-bridge` entry with one that would hold a
+  token. (#3097)
+- Fixed `ai-memory-eval retrieval` trying to copy a local model after a
+  server override disabled embeddings. Model setup, caching and the report
+  now follow the selected provider on each side of an A/B run. External
+  providers report `external-embeddings`. An empty provider is rejected. (#3086)
+- Kept project and workspace names in `memory_lint` findings for declared
+  contradictions. When several projects used the same page path, a missing
+  target in another project could make a local page look missing too. (#3088)
+- Repaired the Fedora system service link and the Portuguese install guide
+  link to running without Docker. (#3089)
+- Omitted generated slide numbers from PPTX speaker notes. A slide with no
+  text or notes no longer imports its slide number as speaker notes. (#3090)
+- Kept words together when importing DOCX files with phonetic guides. The
+  importer now reads the base text without inserting the pronunciation of
+  each character into the middle of the word. (#3106)
+- Honored the web search's All projects selection when an empty `scope`
+  appears alongside older `workspace` and `project` query parameters. (#3091)
+- Corrected wikisync diff previews at the end of a file, preserving real blank
+  lines and reporting final-newline-only changes separately. (#3092)
+- Kept leading emphasis, CLI flags and `#123`-style prose intact in profile
+  statements, and stopped reading code blocks as statements. (#3110)
+- Refreshed the Docker image's pinned Debian base, picking up the current
+  Bookworm security updates. (#3078, #3080)
+- Kept each `/web/inbox` tab's own default state filter when switching
+  between Received and Sent; an explicit `state` filter still carries over.
+  (#3111)
+
+## [3.7.8] - 2026-12-21
+
+### Fixed
+
+- Captured new Antigravity conversations started by `ai-memory run` from a
+  checkout reached through a symlink (for example `~/Projects` pointing at
+  another disk). The run records the real directory while Antigravity reports
+  the symlinked one, so in a run bound to a project ID the server refused every
+  event of a new conversation, and `ai-memory status` only counted them as
+  `invalid`. Resumed conversations were not affected. Hooks now also send the
+  directory's real path when it differs, used only for the run's own check:
+  project routing and `[capture] ignore_paths` still see the reported path.
+  Upgrade both the client and the server.
 
 ## [3.7.7] - 2026-12-21
 
@@ -9039,7 +9155,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.7...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.8...HEAD
+[3.7.8]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.8
 [3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
 [3.7.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.6
 [3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5

@@ -530,11 +530,9 @@ fn scan_for_projects(root: &Path) -> Vec<PathBuf> {
             found.push(canonical);
         }
     }
-    found.sort_by(|left, right| {
-        directory_modified_us(right)
-            .cmp(&directory_modified_us(left))
-            .then_with(|| left.cmp(right))
-    });
+    // Read each mtime once: an agent creating files in a project changes it
+    // mid-sort, and a comparator that re-reads it can panic (#3096).
+    found.sort_by_cached_key(|path| (std::cmp::Reverse(directory_modified_us(path)), path.clone()));
     found
 }
 

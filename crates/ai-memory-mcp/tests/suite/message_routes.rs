@@ -462,8 +462,30 @@ async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
     assert_eq!(unknown, hidden, "absent and hidden sessions read the same");
     assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
 
+    // An explicit blank is refused too, not queued as shared mail (#3108).
+    for blank in ["", "   "] {
+        let (status, error) = f.post(alice, "/messages/send", addressed(blank)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {error}");
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+    // Control: `null` is shared delivery, and a receiver's blank `session_id`
+    // still declares no session.
+    let mut shared = send_body("open-a", "open-b");
+    shared["to_session"] = Value::Null;
+    let (status, sent) = f.post(alice, "/messages/send", shared).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let mut no_session = scope("open-b");
+    no_session["session_id"] = json!("");
+    let (_, popped) = f.post(alice, "/messages/pop", no_session).await;
+    assert_eq!(popped["message"]["id"], sent["message_id"], "{popped}");
+
     let (status, sent) = f.post(alice, "/messages/send", addressed("s-alice")).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(
+        sent["to_session"],
+        ai_memory_core::SessionId::from_native("s-alice").to_string(),
+        "the reply confirms the address (#3112)"
+    );
     let id = sent["message_id"].as_str().unwrap().to_owned();
     let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
     assert_eq!(
@@ -491,6 +513,13 @@ async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
     let (status, popped) = f.post(alice, "/messages/pop", as_alices_session).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(popped["message"]["id"], id);
+
+    // Control: a send that names no session keeps the plain reply.
+    let (status, sent) = f
+        .post(alice, "/messages/send", send_body("open-a", "open-b"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert!(sent.get("to_session").is_none(), "{sent}");
 }
 
 /// `/messages/send` validates `expires_at` like the MCP tool (#2857): a past

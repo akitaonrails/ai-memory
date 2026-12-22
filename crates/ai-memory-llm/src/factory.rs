@@ -179,6 +179,10 @@ pub struct ProviderConfig {
     /// every other provider. Sourced once from
     /// `AI_MEMORY_LLM_REQUEST_METADATA_HEADERS` by `Config::load`.
     pub request_metadata_headers: bool,
+    /// Optional temperature pinned on every chat request, replacing the
+    /// value each workload picks. `None` keeps the workload's own value.
+    /// Sourced once from `AI_MEMORY_LLM_TEMPERATURE` by `Config::load`.
+    pub temperature: Option<f32>,
 }
 
 /// Embedding providers available to ai-memory.
@@ -485,6 +489,18 @@ fn with_default_openrouter_headers(
 /// Returns [`LlmError::NotConfigured`] if a required env value (API
 /// key, base URL) is missing.
 pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>> {
+    let temperature = config.temperature;
+    let provider = build_provider_inner(config)?;
+    Ok(match temperature {
+        Some(temperature) => Arc::new(crate::temperature::TemperatureOverride::new(
+            provider,
+            temperature,
+        )),
+        None => provider,
+    })
+}
+
+fn build_provider_inner(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>> {
     let timeout = config.request_timeout_secs;
     let extra_headers = with_default_user_agent(config.provider, config.extra_headers);
     match config.provider {
@@ -785,6 +801,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: crate::ExtraHeaders::default(),
             request_metadata_headers: false,
         }
@@ -832,6 +849,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: crate::ExtraHeaders::default(),
             request_metadata_headers: false,
         };
@@ -928,6 +946,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: crate::ExtraHeaders::default(),
             request_metadata_headers: false,
         };
@@ -950,6 +969,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers,
             request_metadata_headers: false,
         }
@@ -1048,6 +1068,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: headers,
             request_metadata_headers: false,
         };

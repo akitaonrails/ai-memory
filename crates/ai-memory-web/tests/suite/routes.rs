@@ -8131,9 +8131,16 @@ async fn search_page_scope_selector_round_trips_and_rejects_malformed_values() {
     let (_, empty) = get_text(&app, "/search?q=nomatchatall&scope=default/scratch", None).await;
     assert!(empty.contains("Search all projects"), "{empty}");
 
-    // An empty selector value means every project.
-    let (_, all) = get_text(&app, "/search?q=selectortoken&scope=", None).await;
-    assert!(all.contains("a.md") && all.contains("b.md"), "{all}");
+    // The empty selector means every project, even if old scope parameters remain.
+    for uri in [
+        "/search?q=selectortoken&scope=",
+        "/search?q=selectortoken&scope=&workspace=default&project=scratch",
+        "/search?q=selectortoken&scope=%20&workspace=default&project=scratch",
+    ] {
+        let (status, all) = get_text(&app, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(all.contains("a.md") && all.contains("b.md"), "{uri}: {all}");
+    }
 
     for bad in ["scratch", "%2Fscratch", "default%2F", "%2F"] {
         let (status, _) = get_text(&app, &format!("/search?q=x&scope={bad}"), None).await;

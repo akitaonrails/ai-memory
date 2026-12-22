@@ -41,9 +41,9 @@ struct PageContent {
 /// Run the `read-page` subcommand.
 ///
 /// # Errors
-/// Returns an error if an explicit scope flag, `--path`, or the query is empty;
-/// the server is unreachable; returns non-2xx; or neither `--path` nor a query
-/// is supplied.
+/// Returns an error if an explicit scope flag or `--path` is empty, the query
+/// is empty without `--path`, neither `--path` nor a query is supplied, or the
+/// server is unreachable or returns non-2xx.
 pub async fn run(config: &Config, args: ReadPageArgs) -> Result<()> {
     let i18n = &config.i18n;
     super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
@@ -59,7 +59,7 @@ pub async fn run(config: &Config, args: ReadPageArgs) -> Result<()> {
         None => None,
     };
     let query = match args.query.as_deref() {
-        Some(q) if q.trim().is_empty() => {
+        Some(q) if path.is_none() && q.trim().is_empty() => {
             bail!(
                 "{}",
                 i18n.text(
