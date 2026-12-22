@@ -111,6 +111,7 @@ pub mod rerank_api;
 pub mod reranker;
 pub mod routes;
 pub mod scheduler;
+pub mod temperature;
 pub mod types;
 
 mod api_key_file;

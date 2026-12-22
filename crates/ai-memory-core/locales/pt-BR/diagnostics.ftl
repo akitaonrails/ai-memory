@@ -785,6 +785,7 @@ diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs precisa ser pelo menos 1 segundo (recebido { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS é lido em segundos
 diag-embedding-timeout-secs-must-be-at-least = embedding_timeout_secs precisa ser pelo menos 1 segundo (recebido 0); AI_MEMORY_EMBEDDING_TIMEOUT_SECS é lido em segundos
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs precisa estar entre { $min } e { $max } segundos (recebido { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS é lido em segundos
+diag-llm-temperature-must-be = llm_temperature precisa estar entre 0.0 e 2.0 (recebido { $value0 }); AI_MEMORY_LLM_TEMPERATURE
 diag-rerank-overfetch-must-be-between = rerank_overfetch precisa estar entre 1 e 3 (recebido { $value0 }); AI_MEMORY_RERANK_OVERFETCH é o número de candidatos pontuados por resultado pedido
 diag-rerank-candidate-chars-must-be-between = rerank_candidate_chars precisa estar entre 1 e { $max } (recebido { $value0 }); AI_MEMORY_RERANK_CANDIDATE_CHARS define o limite de texto do reranker
 diag-messaging-inbox-capacity-must-be-between = messaging.inbox_capacity precisa estar entre 1 e { $max }, recebido { $value0 }

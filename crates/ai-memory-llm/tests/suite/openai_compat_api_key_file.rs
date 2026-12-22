@@ -96,6 +96,7 @@ fn provider(server: &MockServer, key_file: PathBuf) -> Arc<dyn LlmProvider> {
         compat_stream: None,
         request_timeout_secs: 5,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })

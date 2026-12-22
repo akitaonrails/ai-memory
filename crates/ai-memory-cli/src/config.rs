@@ -573,6 +573,14 @@ pub struct Config {
     /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
     /// `generationConfig.thinkingConfig`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
+    /// Optional temperature pinned on every LLM chat request, replacing the
+    /// value each workload picks (consolidation and bootstrap use `0.2`, the
+    /// auto-improvement loop `0.1`). Providers that accept only their
+    /// default sampling temperature need this set - OpenAI's reasoning
+    /// models and SubQ require `1.0`. Omitted when unset so each workload's
+    /// own value applies. Must be between `0.0` and `2.0`.
+    /// Set with `AI_MEMORY_LLM_TEMPERATURE`.
+    pub llm_temperature: Option<f32>,
     /// OpenAI-compat only: read the API key from this file instead of
     /// `LLM_API_KEY`, for gateways whose bearer token rotates under a running
     /// server (a login CLI or secrets agent rewriting the file). The file is
@@ -1926,6 +1934,7 @@ impl Default for Config {
             llm_max_concurrent: ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT,
             llm_max_background_per_project: ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT,
             llm_reasoning_effort: None,
+            llm_temperature: None,
             llm_api_key_file: None,
             llm_headers: Vec::new(),
             llm_fallbacks: Vec::new(),
@@ -3626,6 +3635,16 @@ impl Config {
                 config.llm_timeout_secs
             );
         }
+        // A provider 400 on the first consolidation is worse than a startup
+        // error: reject values no provider accepts.
+        if let Some(temperature) = config.llm_temperature
+            && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+        {
+            anyhow::bail!(
+                "llm_temperature must be between 0.0 and 2.0 (got {temperature}); \
+                 AI_MEMORY_LLM_TEMPERATURE"
+            );
+        }
         // Zero would admit no bootstrap run at all: every request would
         // wait forever for a slot.
         if config.bootstrap_max_concurrent == 0 {
@@ -3877,6 +3896,7 @@ impl Config {
             compat_stream: self.llm_compat_stream,
             request_timeout_secs: self.llm_timeout_secs,
             reasoning_effort: self.llm_reasoning_effort,
+            temperature: self.llm_temperature,
             extra_headers: self.llm_extra_headers()?,
             request_metadata_headers: self.llm_request_metadata_headers,
         })
@@ -8415,6 +8435,30 @@ input_token_safety_margin = {margin}
         assert!(
             rendered.contains("llm_reasoning_effort") && rendered.contains("unknown variant"),
             "unexpected error: {rendered}"
+        );
+    }
+
+    fn load_temperature(raw: &str) -> anyhow::Result<Config> {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, format!("llm_temperature = {raw}\n")).unwrap();
+        Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+    }
+
+    #[test]
+    fn load_accepts_temperature() {
+        assert_eq!(load_temperature("1.0").unwrap().llm_temperature, Some(1.0));
+    }
+
+    #[rstest]
+    #[case::too_high("2.5")]
+    #[case::negative("-0.1")]
+    #[case::nan("nan")]
+    fn load_rejects_invalid_temperature(#[case] raw: &str) {
+        let error = load_temperature(raw).expect_err("invalid temperature must fail closed");
+        assert!(
+            format!("{error:#}").contains("llm_temperature"),
+            "unexpected error: {error:#}"
         );
     }
 
