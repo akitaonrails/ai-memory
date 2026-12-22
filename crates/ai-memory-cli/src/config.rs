@@ -1500,6 +1500,29 @@ pub struct AuthSettings {
     /// `AI_MEMORY_AUTH__TRUSTED_PROXY_CIDRS`.
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub trusted_proxy_cidrs: Vec<String>,
+    /// OAuth sign-in for `/mcp`, read only by `serve --enable-oauth`.
+    #[serde(default)]
+    pub oauth: OAuthConfigSettings,
+}
+
+/// `[auth] oauth.*`: OAuth sign-in for `/mcp` (#2950).
+///
+/// Written as dotted keys inside `[auth]`, never under an `[auth.oauth]`
+/// header: `ai-memory init` appends bare `[auth]` keys at the end of the file,
+/// and a table after `[auth]` would capture them. `serve` validates both keys
+/// at startup, and only when `--enable-oauth` is on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuthConfigSettings {
+    /// The public URL clients use to reach this server, including any base
+    /// path. The server cannot learn it from requests behind a proxy.
+    pub issuer: Option<String>,
+    /// Origins whose client metadata documents may be fetched. No default:
+    /// the operator names the clients the server trusts. Like the other
+    /// origin lists, the env form takes one value, a comma-separated list or
+    /// an array.
+    #[serde(deserialize_with = "deserialize_string_or_vec")]
+    pub client_origins: Vec<String>,
 }
 
 impl std::fmt::Debug for AuthSettings {
@@ -1534,6 +1557,7 @@ impl std::fmt::Debug for AuthSettings {
                 &self.recovery_token.as_ref().map(|_| "<redacted>"),
             )
             .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .field("oauth", &self.oauth)
             .finish()
     }
 }
@@ -5127,6 +5151,9 @@ fn validate_auth_settings(auth: &AuthSettings) -> Result<()> {
         if v.starts_with(ai_memory_core::SESSION_SECRET_PREFIX)
             || v.starts_with(ai_memory_core::NATIVE_API_KEY_PREFIX)
             || v.starts_with(ai_memory_core::EXTERNAL_API_KEY_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_CODE_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_ACCESS_TOKEN_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_REFRESH_TOKEN_PREFIX)
         {
             anyhow::bail!("[auth].recovery_token must not use a reserved credential prefix");
         }
@@ -5746,6 +5773,9 @@ mod tests {
             ai_memory_core::SESSION_SECRET_PREFIX,
             ai_memory_core::NATIVE_API_KEY_PREFIX,
             ai_memory_core::EXTERNAL_API_KEY_PREFIX,
+            ai_memory_core::OAUTH_CODE_PREFIX,
+            ai_memory_core::OAUTH_ACCESS_TOKEN_PREFIX,
+            ai_memory_core::OAUTH_REFRESH_TOKEN_PREFIX,
         ] {
             let auth = AuthSettings {
                 recovery_token: Some(SecretString::from(format!(
@@ -5989,6 +6019,96 @@ mod tests {
         assert_eq!(cfg.ingest.drop_tool_use_id_prefixes, ["toolu_plugin_"]);
         assert_eq!(cfg.ingest.drop_tool_names, ["mcp__noisy__poll"]);
         assert!(cfg.capture.antigravity_transcript_roots.is_empty());
+    }
+
+    /// The OAuth examples inside `[auth]` are indented (`#   `), so the test
+    /// above leaves them commented. Uncommented at the end of the file, where
+    /// `init` appends its own `[auth]` keys, they must land in `auth.oauth`.
+    #[test]
+    fn the_shipped_oauth_example_parses_into_auth_oauth() {
+        const TEMPLATE: &str = include_str!("../templates/config.default.toml");
+        let examples: Vec<&str> = TEMPLATE
+            .lines()
+            .filter(|line| line.starts_with("#   oauth."))
+            .filter_map(|line| line.strip_prefix("#   "))
+            .collect();
+        assert_eq!(examples.len(), 2, "{examples:?}");
+        let appended = format!("{TEMPLATE}{}\n", examples.join("\n"));
+        let cfg = load_with_toml(&appended).expect("the appended OAuth examples must load");
+        assert_eq!(
+            cfg.auth.oauth.issuer.as_deref(),
+            Some("https://memory.example.com")
+        );
+        assert_eq!(cfg.auth.oauth.client_origins, ["https://claude.ai"]);
+    }
+
+    /// `[auth] oauth.*` are dotted keys inside `[auth]` (#2950), and the
+    /// environment overrides them through the usual `__` split, the list in
+    /// array form. Figment reads the process environment itself, so the
+    /// override runs in a child process (`std::env::set_var` is unsafe here).
+    #[test]
+    fn auth_oauth_reads_dotted_keys_and_env() {
+        const CHILD: &str = "AI_MEMORY_TEST_AUTH_OAUTH_ENV_CHILD";
+        const EXPECTED: &str = "AI_MEMORY_TEST_AUTH_OAUTH_ENV_EXPECTED";
+        const TOML: &str = "[auth]\noauth.issuer = \"https://m.example\"\noauth.client_origins = [\"https://claude.ai\"]\n";
+        if std::env::var_os(CHILD).is_some() {
+            let cfg = load_with_toml(TOML).unwrap();
+            assert_eq!(
+                cfg.auth.oauth.issuer.as_deref(),
+                Some("https://env.example/memory")
+            );
+            let expected = std::env::var(EXPECTED).unwrap();
+            assert_eq!(
+                cfg.auth.oauth.client_origins,
+                expected.split('|').collect::<Vec<_>>()
+            );
+            println!("auth-oauth-env-applied");
+            return;
+        }
+
+        let cfg = load_with_toml(TOML).unwrap();
+        assert_eq!(cfg.auth.oauth.issuer.as_deref(), Some("https://m.example"));
+        assert_eq!(cfg.auth.oauth.client_origins, ["https://claude.ai"]);
+        // Nothing by default: the flag turns OAuth on, and it then requires both.
+        let cfg = load_with_toml("").unwrap();
+        assert_eq!(cfg.auth.oauth.issuer, None);
+        assert!(cfg.auth.oauth.client_origins.is_empty());
+
+        // The array form, a plain value (the obvious Docker form, which used
+        // to fail `Config::load` for every command) and a comma list.
+        for (value, expected) in [
+            (
+                "[\"https://a.example\", \"http://127.0.0.1:8123\"]",
+                "https://a.example|http://127.0.0.1:8123",
+            ),
+            ("https://claude.ai", "https://claude.ai"),
+            (
+                "https://a.example, http://127.0.0.1:8123",
+                "https://a.example|http://127.0.0.1:8123",
+            ),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("config::tests::auth_oauth_reads_dotted_keys_and_env")
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .env(EXPECTED, expected)
+                .env(
+                    "AI_MEMORY_AUTH__OAUTH__ISSUER",
+                    "https://env.example/memory",
+                )
+                .env("AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS", value)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("auth-oauth-env-applied"),
+                "child test failed for {value}:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ mod live_token_usage;
 mod managed_run_lease_state;
 mod most_recently_active_scope;
 mod multi_session;
+mod oauth;
 mod observation_prune;
 mod page_first_created;
 mod page_sources;

@@ -469,7 +469,7 @@ fn characters_that_hide_text_or_split_a_credential_are_removed() {
 #[test]
 fn a_key_glued_onto_a_word_by_a_stripped_character_is_still_redacted() {
     let tail = "FAKEfake0123-_xy".repeat(3); // 48 base64url chars, > the 40 floor
-    for prefix in ["aim_", "ams_", "amk_"] {
+    for prefix in ["aim_", "ams_", "amk_", "amc_", "amo_", "amr_"] {
         let key = format!("{prefix}{tail}");
         for glued in [
             format!("title\u{7}{key}"),      // a removed BEL
@@ -678,4 +678,23 @@ fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
         assert_ne!(sanitize_external_text(raw), raw);
     }
     assert!(sanitize_as_v3_7_5(&json!({"Bearer abcdefghijklmnop": 1})).is_none());
+
+    // The OAuth prefixes came after 3.7.5 (#2950): that release left them in
+    // clear, and only the current rules redact them.
+    let tail = "FAKEfake0123-_xy".repeat(3);
+    for prefix in ["amc_", "amo_", "amr_"] {
+        let raw = format!("token {prefix}{tail} ok");
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": raw}),
+            "{prefix}"
+        );
+        assert!(!sanitize_external_text(&raw).contains(&tail), "{prefix}");
+    }
+    // Control: the native prefixes were already redacted by 3.7.5.
+    for prefix in ["aim_", "ams_", "amk_"] {
+        let raw = format!("token {prefix}{tail} ok");
+        let recorded = sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap();
+        assert!(!recorded.to_string().contains(&tail), "{prefix}");
+    }
 }

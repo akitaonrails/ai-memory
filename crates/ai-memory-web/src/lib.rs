@@ -45,6 +45,7 @@ use axum::Router;
 
 mod diff;
 mod documentation;
+pub(crate) mod engine;
 pub mod features;
 pub mod health;
 mod html_auth;
@@ -54,6 +55,7 @@ mod localization;
 pub mod management;
 mod markdown;
 pub mod mount;
+pub mod oauth;
 mod operations;
 pub mod recall;
 mod routes;

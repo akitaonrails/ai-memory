@@ -2,7 +2,7 @@
 
 Every key ai-memory accepts in `config.toml`, one table per section. Each row gives the default as shipped in code, the environment variable that sets the same key, and a one-line purpose. For commented examples and longer explanations, read `crates/ai-memory-cli/templates/config.default.toml`, which `ai-memory init` writes into a new data directory. Per-repository `.ai-memory.toml` marker keys (such as `[workstream] attach_direct_launches`, `[briefing]`, and `[capture] ignore_paths`) live in the repository rather than `config.toml` and are documented in [`marker-file.md`](marker-file.md).
 
-Environment variables use the prefix `AI_MEMORY_`. A top-level key `bind` is `AI_MEMORY_BIND`, and a key inside a section uses a double underscore, so `decay.lambda` is `AI_MEMORY_DECAY__LAMBDA`. A list is set from the environment as an array, for example `["a","b"]`. The keys `allowed_hosts`, `cors_allow_origins`, `ingest.drop_events` and `auth.trusted_proxy_cidrs` also accept a comma separated string. Where a key reads a different variable, the Env column names it. A dash in the Env column means the key has no environment form. Order of precedence: built-in defaults, then `config.toml`, then the environment, then command-line flags.
+Environment variables use the prefix `AI_MEMORY_`. A top-level key `bind` is `AI_MEMORY_BIND`, and a key inside a section uses a double underscore, so `decay.lambda` is `AI_MEMORY_DECAY__LAMBDA`. A list is set from the environment as an array, for example `["a","b"]`. The keys `allowed_hosts`, `cors_allow_origins`, `ingest.drop_events`, `auth.trusted_proxy_cidrs` and `auth.oauth.client_origins` also accept a comma separated string. Where a key reads a different variable, the Env column names it. A dash in the Env column means the key has no environment form. Order of precedence: built-in defaults, then `config.toml`, then the environment, then command-line flags.
 
 Defaults that come from a named constant or from another crate say so in the Default cell. Settings that exist only as environment variables are not keys, so they are not listed.
 
@@ -434,3 +434,12 @@ Keys that `ai-memory init` writes or generates are marked in the Purpose column.
 | `initial_root_password` | unset | `AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD` | One-shot root password consumed on greenfield bootstrap. Set it through the environment. |
 | `recovery_token` | unset | `AI_MEMORY_AUTH__RECOVERY_TOKEN` | Break-glass secret for `POST /auth/recovery`. Set it through the environment. |
 | `trusted_proxy_cidrs` | `[]` | `AI_MEMORY_AUTH__TRUSTED_PROXY_CIDRS` | CIDRs allowed to supply `X-Forwarded-For` for login rate limiting. |
+
+## `[auth.oauth]`
+
+OAuth sign-in for `/mcp`, read only by `serve --enable-oauth`. Write these keys with a dot inside `[auth]` (`oauth.issuer = "…"`), never under an `[auth.oauth]` header: `ai-memory init` appends `[auth]` keys at the end of the file, and a table after `[auth]` would capture them.
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `issuer` | unset | `AI_MEMORY_AUTH__OAUTH__ISSUER` | Public URL of this server for OAuth (`serve --enable-oauth`), including any base path. |
+| `client_origins` | `[]` | `AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS` | Origins whose client metadata documents may be fetched. Required with `--enable-oauth`. |
