@@ -345,17 +345,18 @@ E](#scenario-e-keep-the-server-running-native-windows-service).
 
 ### If Smart App Control blocks `ai-memory.exe`
 
-Release binaries are not Authenticode-signed yet (see the code-signing item
-under [the exit criteria](#support-tier-experimental--supported-exit-criteria)).
-Smart App Control decides on an unsigned executable from Microsoft's cloud
+Releases from 3.8.1 ship an Authenticode-signed `ai-memory.exe`, with
+SignPath Foundation as the publisher (see the code-signing item under
+[the exit criteria](#support-tier-experimental--supported-exit-criteria)).
+Earlier releases are unsigned. Smart App Control decides on an unsigned executable from Microsoft's cloud
 reputation for that file, so it can start blocking a binary that ran the day
 before. The block shows up as Code Integrity events 3033 and 3077 under
 `Microsoft-Windows-CodeIntegrity/Operational` with status `0xC0E90002`. A
 server that is already running keeps serving; every new `ai-memory.exe`
 process (the CLI, native hooks, a scheduled `backup`) fails to start.
 
-There is no publisher to check on an unsigned file. What you can check is
-that the zip is the one the release published:
+A signed file shows its publisher in `Get-AuthenticodeSignature`; an unsigned
+one has none. For any release you can check that the zip is the one the release published:
 
 ```powershell
 $Zip = "$env:TEMP\ai-memory.zip"   # the ai-memory-windows-x86_64.zip you installed from
@@ -370,14 +371,15 @@ Smart App Control has no per-app exception. Short of turning it off, run
 ai-memory inside WSL2 ([Scenario A](#scenario-a-everything-inside-wsl2)),
 where the Linux binary is not evaluated by Windows Code Integrity.
 
-The plan is to sign Windows releases through SignPath Foundation. The
-[code signing policy](code-signing-policy.md) has the current status, and
+Windows releases are signed through SignPath Foundation starting with 3.8.1.
+The [code signing policy](code-signing-policy.md) has the details, and
 [#2772](https://github.com/akitaonrails/ai-memory/issues/2772) tracks it. Microsoft
 says Smart App Control lets an app it has no verdict on run when a
 [certificate authority in its Trusted Root Program](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview)
 issued the signing certificate. SmartScreen can still
 [warn about a newly signed file](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
-until it builds up reputation.
+until it builds up reputation. The `build.rs` helper executables Cargo emits
+when you build from source stay unsigned (see Scenario D).
 
 ## Scenario D: Native Windows Source Build
 
@@ -521,7 +523,8 @@ service through WinSW, below, and pass `--no-service` to `setup`.
 ### Antivirus / EDR
 
 Behaviour-based endpoint protection watches for programs that make
-themselves start at logon, and `ai-memory.exe` is unsigned. Bitdefender's
+themselves start at logon, and `ai-memory.exe` is unsigned in releases up to
+3.8.0. Bitdefender's
 Advanced Threat Control has quarantined it after `setup` wrote the logon
 entry ([#1280](https://github.com/akitaonrails/ai-memory/issues/1280)).
 If you or your administrator are deciding whether to allow it, this is what
@@ -536,8 +539,8 @@ If you or your administrator are deciding whether to allow it, this is what
   above (#1300). It runs `taskkill` only as the fallback for a host that does
   not answer.
 
-A security product may still flag the program, because it is unsigned and
-starts itself at logon, and each product applies its own rules. Pass
+A security product may still flag the program, because it starts itself at logon
+(and, before 3.8.1, because it is unsigned), and each product applies its own rules. Pass
 `--no-service` to `setup` if you do not want the logon entry.
 
 **How to tell.** A quarantine removes `ai-memory.exe` and leaves the `Run`
@@ -949,18 +952,17 @@ from what the repository actually ships today.
   because each new Windows path-, lock-, or git-touching change is expected to
   add its own `#[cfg(windows)]` regression before promotion.
 
-- **`.exe` code-signing: deferred-pending-policy.** Release binaries and the
-  `build.rs` helper executables Cargo emits are unsigned. On machines enforcing
-  **App Control for Business** or **Smart App Control**, unsigned binaries run
-  from user-writable directories are blocked. This is the `os error 4551`
-  build failure documented in Scenario D, and it can equally block an unsigned
-  released `ai-memory.exe`. The plan is a SignPath Foundation certificate, whose
-  private key stays in SignPath's hardware module, so CI would hold only an API
-  token. The [code signing policy](code-signing-policy.md) and the
-  [CI design](design-windows-code-signing.md) are written. The item stays
-  deferred until the Foundation accepts the project and a signed release ships;
-  it is a blocker for a frictionless Supported experience on
-  Application-Control-enforced fleets.
+- **`.exe` code-signing: done for releases from 3.8.1.** The release
+  `ai-memory.exe` is Authenticode-signed through SignPath Foundation, whose
+  private key stays in SignPath's hardware module, so CI holds only an API
+  token. Releases up to and including 3.8.0 are unsigned. The `build.rs` helper
+  executables Cargo emits when building from source remain unsigned. On
+  machines enforcing **App Control for Business** or **Smart App Control**,
+  unsigned binaries run from user-writable directories are blocked; this is the
+  `os error 4551` build failure documented in Scenario D. SmartScreen may still
+  warn about a newly signed file until reputation builds. The
+  [code signing policy](code-signing-policy.md) and the
+  [CI design](design-windows-code-signing.md) describe the setup.
 
 - **Native `ai-memory upgrade` path: done.** `ai-memory upgrade` upgrades a
   writable native install in place (#801, #802): it verifies the
@@ -970,8 +972,7 @@ from what the repository actually ships today.
   Files) still upgrades through the manual download/extract sequence.
 
 Promotion to Supported is the maintainer's decision once the in-progress items
-are closed and the deferred code-signing policy is resolved (or explicitly
-accepted as out of scope for the tier).
+are closed.
 <!-- END: windows-tier-exit-criteria -->
 
 ## Current Harness Caveats

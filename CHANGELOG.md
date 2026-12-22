@@ -17,6 +17,14 @@ version in [`docs/changelog/`](docs/changelog/):
   `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
   the installer now leaves the file untouched and reports the problem. (#3146)
 
+### Security
+
+- The Windows release now ships an Authenticode-signed `ai-memory.exe`, with a
+  SignPath Foundation certificate and each release approved by hand. The exe
+  carries an embedded product name and version, the release refuses to publish
+  an unsigned or mis-signed exe, and the release notes carry the SignPath
+  attribution. (#2772)
+
 ## [3.8.0] - 2026-12-22
 
 ### Added
