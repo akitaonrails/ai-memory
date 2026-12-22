@@ -296,6 +296,7 @@ diag-parsing-zed-settings-json-as-jsonc = analisando o settings.json do Zed como
 diag-zed-settings-json-root-is-present-but = a raiz de settings.json do Zed está presente, mas não é um objeto
 diag-context-servers-is-present-but-not-an = `context_servers` está presente, mas não é um objeto
 diag-is-present-but-not-an-object = `{ $key }` está presente, mas não é um objeto
+diag-expected-a-toml-table-for-mcp-servers = era esperada uma tabela TOML para `mcp_servers`. O arquivo de configuração foi mantido sem alterações.
 diag-this-muse-settings-file-has-both-mcpservers = este settings do Muse tem `mcpServers` e `mcp_servers`, e o Muse ignora todos os servidores MCP quando ambos existem. Mova os servidores para um dos dois mapas e execute este comando novamente.
 diag-getting-cwd-for-install-skills-target = obtendo o diretório atual para o destino de install-skills
 diag-could-not-locate-appdata-for-global-devin = não foi possível localizar %APPDATA% para a instalação global da skill do Devin no Windows

@@ -2569,8 +2569,7 @@ fn codex_upsert_mcp_server(
     }
     server.insert("tools", Item::Table(tools));
 
-    upsert_toml_mcp_server(doc, &args.name, server);
-    Ok(())
+    upsert_toml_mcp_server(doc, &args.name, server)
 }
 
 /// Codex `[mcp_servers.<name>.tools]`: the user's existing per-tool entries,
@@ -2637,8 +2636,7 @@ fn grok_upsert_mcp_server(
                 .collect::<toml_edit::Array>(),
         );
         server["enabled"] = value(true);
-        upsert_toml_mcp_server(doc, &args.name, server);
-        return Ok(());
+        return upsert_toml_mcp_server(doc, &args.name, server);
     }
     let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
     server["url"] = value(flavored_url_for(args, base_url));
@@ -2649,37 +2647,44 @@ fn grok_upsert_mcp_server(
         server["headers"] = Item::Table(headers);
     }
 
-    upsert_toml_mcp_server(doc, &args.name, server);
-    Ok(())
+    upsert_toml_mcp_server(doc, &args.name, server)
 }
 
 /// Replace one server while preserving siblings and canonicalising an inline
 /// `mcp_servers` map to block-form TOML tables.
-fn upsert_toml_mcp_server(doc: &mut toml_edit::DocumentMut, name: &str, server: toml_edit::Table) {
+fn upsert_toml_mcp_server(
+    doc: &mut toml_edit::DocumentMut,
+    name: &str,
+    server: toml_edit::Table,
+) -> Result<()> {
     use toml_edit::{Item, Table, Value};
 
-    let preserved: Vec<(String, Item)> = match doc.get("mcp_servers") {
-        Some(Item::Table(table)) => table
-            .iter()
-            .filter(|(key, _)| *key != name)
-            .map(|(key, value)| (key.to_string(), value.clone()))
-            .collect(),
-        Some(Item::Value(Value::InlineTable(table))) => table
-            .iter()
-            .filter(|(key, _)| *key != name)
-            .map(|(key, value)| (key.to_string(), Item::Value(value.clone())))
-            .collect(),
-        _ => Vec::new(),
-    };
-
-    let mut parent = Table::new();
-    parent.set_implicit(true);
-    for (k, v) in preserved {
-        parent.insert(&k, v);
+    // Keep the existing table and its keys so comments on the parent and
+    // sibling servers survive. Only an inline map needs conversion.
+    if let Some((mut key, item)) = doc.get_key_value_mut("mcp_servers")
+        && let Item::Value(Value::InlineTable(inline)) = item
+    {
+        // The assignment's comments belong outside the new [table] header.
+        let prefix = key.leaf_decor().prefix().cloned().unwrap_or_default();
+        let suffix = inline.decor().suffix().cloned().unwrap_or_default();
+        key.leaf_decor_mut().clear();
+        let mut table = std::mem::take(inline).into_table();
+        *table.decor_mut() = toml_edit::Decor::new(prefix, suffix);
+        *item = Item::Table(table);
     }
-    parent.insert(name, Item::Table(server));
 
-    doc.insert("mcp_servers", Item::Table(parent));
+    let parent = doc.entry("mcp_servers").or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let Some(table) = parent.as_table_mut() else {
+        bail!(
+            "expected a TOML table for `mcp_servers`. The configuration file was left unchanged."
+        );
+    };
+    table.insert(name, Item::Table(server));
+    Ok(())
 }
 
 fn render_claude_code(args: &InstallMcpArgs, config_path: &Path) -> Result<String> {
@@ -6883,6 +6888,66 @@ mod tests {
             tools["memory_forget_sweep"]["approval_mode"].as_str(),
             Some("prompt")
         );
+    }
+
+    #[test]
+    fn toml_apply_keeps_parent_and_sibling_comments_on_reapply() {
+        let original = "[mcp_servers] # local tools\n\
+                        # used by the build\n\
+                        'team.docs' = { command = \"docs\" } # offline\n";
+        for client in [McpClient::Codex, McpClient::Grok] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            fs::write(&file, original).unwrap();
+            let mut args = args_for(client);
+            args.config_file = Some(file.clone());
+            let apply = || {
+                apply_to_config_file(&Default::default(), &args).unwrap();
+                fs::read_to_string(&file).unwrap()
+            };
+            let first = apply();
+            assert!(first.contains(original), "{first}");
+            assert!(first.contains("[mcp_servers.ai-memory]"));
+            assert_eq!(apply(), first);
+        }
+    }
+
+    #[test]
+    fn toml_apply_moves_inline_comments_outside_the_new_header() {
+        let mut doc: toml_edit::DocumentMut =
+            "# tools\nmcp_servers = { docs = { command = 'docs' } } # local\n"
+                .parse()
+                .unwrap();
+        let args = args_for(McpClient::Codex);
+        codex_upsert_mcp_server(&mut doc, &args).unwrap();
+        let first = doc.to_string();
+        assert!(first.contains("# tools\n[mcp_servers] # local"), "{first}");
+        let mut reopened: toml_edit::DocumentMut = first.parse().unwrap();
+        assert_eq!(
+            reopened["mcp_servers"]["docs"]["command"].as_str(),
+            Some("docs")
+        );
+        codex_upsert_mcp_server(&mut reopened, &args).unwrap();
+        assert_eq!(reopened.to_string(), first);
+    }
+
+    #[test]
+    fn toml_apply_refuses_to_replace_a_non_table_server_section() {
+        for client in [McpClient::Codex, McpClient::Grok] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            let mut args = args_for(client);
+            args.config_file = Some(file.clone());
+            for original in [
+                "mcp_servers = 'custom'\n",
+                "[[mcp_servers]]\nname = 'docs'\n",
+            ] {
+                fs::write(&file, original).unwrap();
+                let error = apply_to_config_file(&Default::default(), &args).unwrap_err();
+                assert!(error.to_string().contains("mcp_servers"));
+                assert_eq!(fs::read_to_string(&file).unwrap(), original);
+            }
+        }
     }
 
     /// Sibling `[mcp_servers.<other>]` entries the user has configured
