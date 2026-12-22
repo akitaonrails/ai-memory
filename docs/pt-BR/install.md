@@ -499,7 +499,7 @@ os navegadores reterão corretamente o cookie da sessão nesse caso.
 > agora, instale primeiro o cliente. No Windows, siga [docs/windows.md](windows.md) e
 > escolha o Cenário B, C ou D conforme use Docker Desktop, binário pré-compilado ou
 > compilação a partir do código-fonte. Nos demais sistemas, consulte
-> [Executando o ai-memory sem docker](#executando-o-ai-memory-sem-docker);
+> [Executando o ai-memory sem docker](#execução-do-ai-memory-sem-o-docker);
 > `mise use -g github:akitaonrails/ai-memory` cobre a maioria dos ambientes. Confirme
 > com `ai-memory --version` antes de continuar; se exibir "command not found", abra um
 > novo terminal para que a atualização do `PATH` entre em vigor.

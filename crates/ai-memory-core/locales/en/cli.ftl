@@ -55,7 +55,7 @@ cli-continue-session-skipping-client-registry-has-an-invalid-linked-at-timestamp
 cli-continue-session-skipping-label = skipping { $value0 }: { $value1 }
 cli-continue-session-continuing-in = continuing { $value0 } in { $value1 }
 cli-continue-session-no-linked-checkout-is-still-usable-skipped-pick-one-explicitly-with-ai-memor = no linked checkout is still usable ({ $value0 } skipped); pick one explicitly with `ai-memory show`
-cli-continue-session-checkout-now-resolves-to = checkout now resolves to { $value0 }/{ $value1 }
+cli-continue-session-checkout-now-resolves-to = checkout now resolves to { $value0 }/{ $value1 }. Run `ai-memory run` in this checkout to relink it.
 cli-curator-choose-either-dry-run-or-stage-not-both = choose either --dry-run or --stage, not both
 cli-delete-page-path-was-passed-empty-specify-the-wiki-page-path-to-delete = --path was passed empty; specify the wiki page path to delete
 cli-delete-page-under = { $value0 } { $value1 } under { $value2 }/{ $value3 }

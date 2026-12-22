@@ -251,36 +251,42 @@ pub fn diff_summary(disk: Option<&[u8]>, server: Option<&[u8]>) -> String {
     };
     let local_lines = line_count(disk);
     let server_lines = line_count(server);
-    // Compare the first missing line too, even when the shared prefix is identical.
-    let first_difference = disk
+    let counts = format!(
+        "local {} bytes/{local_lines} lines vs server {} bytes/{server_lines} lines",
+        disk.len(),
+        server.len()
+    );
+    // Cap the split at the real line count to exclude the empty slice after EOF.
+    let mut differences = disk
         .split(|byte| *byte == b'\n')
+        .take(local_lines)
         .map(Some)
         .chain(std::iter::once(None))
         .zip(
             server
                 .split(|byte| *byte == b'\n')
+                .take(server_lines)
                 .map(Some)
                 .chain(std::iter::once(None)),
         )
-        .position(|(local, remote)| local != remote)
-        .map_or(0, |index| index + 1);
-    let local_line = disk
-        .split(|byte| *byte == b'\n')
-        .nth(first_difference.saturating_sub(1));
-    let server_line = server
-        .split(|byte| *byte == b'\n')
-        .nth(first_difference.saturating_sub(1));
-    format!(
-        "local {} bytes/{} lines vs server {} bytes/{} lines; first difference at line \
-         {}: local {} vs server {}",
-        disk.len(),
-        local_lines,
-        server.len(),
-        server_lines,
-        first_difference,
-        preview(local_line),
-        preview(server_line),
-    )
+        .enumerate();
+    if let Some((index, (local, remote))) = differences.find(|(_, (local, remote))| local != remote)
+    {
+        return format!(
+            "{counts}; first difference at line {}: local {} vs server {}",
+            index + 1,
+            preview(local),
+            preview(remote),
+        );
+    }
+
+    // Line content can match even when the final newline differs.
+    let suffix = match (disk.ends_with(b"\n"), server.ends_with(b"\n")) {
+        (true, false) => "only the local file has a final newline",
+        (false, true) => "only the server file has a final newline",
+        _ => "the file contents are identical",
+    };
+    format!("{counts}; {suffix}")
 }
 
 /// Lines in a file's bytes. Content not ending in a newline still has a
@@ -779,14 +785,13 @@ mod tests {
         let cases: &[Case<'_>] = &[
             (b"one", b"one\nextra", 2, "<end of file>", "\"extra\""),
             (b"one\nextra", b"one", 2, "\"extra\"", "<end of file>"),
-            (b"one\n", b"one\nextra\n", 2, "\"\"", "\"extra\""),
-            (b"one\nextra\n", b"one\n", 2, "\"extra\"", "\"\""),
-            (b"", b"extra", 1, "\"\"", "\"extra\""),
-            (b"extra", b"", 1, "\"extra\"", "\"\""),
-            (b"one", b"one\n", 2, "<end of file>", "\"\""),
-            (b"one\n", b"one", 2, "\"\"", "<end of file>"),
-            (b"", b"\n", 2, "<end of file>", "\"\""),
-            (b"\n", b"", 2, "\"\"", "<end of file>"),
+            (b"one\n", b"one\nextra\n", 2, "<end of file>", "\"extra\""),
+            (b"one\nextra\n", b"one\n", 2, "\"extra\"", "<end of file>"),
+            (b"", b"extra", 1, "<end of file>", "\"extra\""),
+            (b"extra", b"", 1, "\"extra\"", "<end of file>"),
+            (b"", b"\n", 1, "<end of file>", "\"\""),
+            (b"\n", b"", 1, "\"\"", "<end of file>"),
+            (b"one\n\n", b"one\n", 2, "\"\"", "<end of file>"),
             (
                 b"one",
                 b"one\n<end of file>",
@@ -802,6 +807,20 @@ mod tests {
             );
             assert!(summary.ends_with(&expected), "{summary}");
         }
+    }
+
+    #[test]
+    fn diff_summary_reports_a_final_newline_change_separately() {
+        let added = diff_summary(Some(b"one"), Some(b"one\n"));
+        assert!(
+            added.ends_with("; only the server file has a final newline"),
+            "{added}"
+        );
+        let removed = diff_summary(Some(b"one\n"), Some(b"one"));
+        assert!(
+            removed.ends_with("; only the local file has a final newline"),
+            "{removed}"
+        );
     }
 
     #[test]

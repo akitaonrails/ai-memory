@@ -296,23 +296,74 @@ pub(super) fn rekey_scope(
 ) -> Result<()> {
     let server = endpoint.identity();
     update_registry(config, |registry| {
-        let Some(source_index) = registry.links.iter().position(|link| {
-            link.server == server
-                && link.workspace == from_workspace
-                && link.project == from_project
-        }) else {
-            return Ok(false);
-        };
-        let mut source = registry.links.remove(source_index);
-        let destination_exists = registry.links.iter().any(|link| {
-            link.server == server && link.workspace == to_workspace && link.project == to_project
-        });
-        if !destination_exists {
-            source.workspace = to_workspace.to_owned();
-            source.project = to_project.to_owned();
-            registry.links.push(source);
+        Ok(rekey_link(
+            registry,
+            &server,
+            from_workspace,
+            from_project,
+            to_workspace,
+            to_project,
+        ))
+    })
+}
+
+fn rekey_link(
+    registry: &mut ProjectRegistry,
+    server: &str,
+    from_workspace: &str,
+    from_project: &str,
+    to_workspace: &str,
+    to_project: &str,
+) -> bool {
+    let Some(source_index) = registry.links.iter().position(|link| {
+        link.server == server && link.workspace == from_workspace && link.project == from_project
+    }) else {
+        return false;
+    };
+    let mut source = registry.links.remove(source_index);
+    let destination_exists = registry.links.iter().any(|link| {
+        link.server == server && link.workspace == to_workspace && link.project == to_project
+    });
+    if !destination_exists {
+        source.workspace = to_workspace.to_owned();
+        source.project = to_project.to_owned();
+        registry.links.push(source);
+    }
+    true
+}
+
+/// Rename the link and its bindings in one registry write. The checkout
+/// still derives its original name, so keep `requested_project` intact:
+/// `continue` uses that name to validate the link under its new name.
+pub(super) fn rename_project(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    workspace: &str,
+    from: &str,
+    to: &str,
+    project_id: Option<&str>,
+) -> Result<()> {
+    let server = endpoint.identity();
+    // An unparseable id must not abort the link rekey; bindings fall back to
+    // matching the old name.
+    let id = project_id.and_then(|id| id.parse::<ai_memory_core::ProjectId>().ok());
+    update_registry(config, |registry| {
+        let mut changed = rekey_link(registry, &server, workspace, from, workspace, to);
+        for binding in &mut registry.bindings {
+            let matches = match id {
+                Some(id) => binding.scope.project_id == id,
+                None => binding.scope.project == from,
+            };
+            if matches
+                && binding.server == server
+                && binding.workspace == workspace
+                && binding.scope.workspace == workspace
+            {
+                binding.scope.project = to.to_owned();
+                changed = true;
+            }
         }
-        Ok(true)
+        Ok(changed)
     })
 }
 
@@ -621,6 +672,133 @@ mod tests {
             untouched.project_id, emptied,
             "another server keeps its own binding"
         );
+    }
+
+    fn git_checkout(path: &Path) {
+        fs::create_dir(path).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(path)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// A rename rewrites only the renamed project's bindings on this server
+    /// and workspace: the same name on another server or workspace, and a
+    /// different project in the same workspace, stay byte-identical.
+    #[test]
+    fn rename_project_rewrites_only_the_renamed_projects_bindings() {
+        let server = endpoint("http://memory:49374");
+        let other_server = endpoint("http://other:49374");
+        let renamed_id = ai_memory_core::ProjectId::new();
+        let scope = |workspace: &str, project: &str, project_id| ManagedProjectScope {
+            workspace_id: ai_memory_core::WorkspaceId::new(),
+            project_id,
+            workspace: workspace.into(),
+            project: project.into(),
+        };
+        for by_id in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = config_at(&tmp.path().join("data"));
+            let cases = [
+                ("target", &server, scope("default", "api", renamed_id)),
+                (
+                    "other-server",
+                    &other_server,
+                    scope("default", "api", renamed_id),
+                ),
+                (
+                    "other-workspace",
+                    &server,
+                    scope("elsewhere", "api", renamed_id),
+                ),
+                (
+                    "other-project",
+                    &server,
+                    scope("default", "web", ai_memory_core::ProjectId::new()),
+                ),
+            ];
+            for (dir, endpoint, scope) in &cases {
+                let checkout = tmp.path().join(dir);
+                git_checkout(&checkout);
+                let fingerprints = inspect_repository_fingerprints(&checkout).unwrap();
+                record_project_binding(
+                    &config,
+                    endpoint,
+                    &scope.project,
+                    &checkout,
+                    scope,
+                    &fingerprints,
+                )
+                .unwrap();
+            }
+            let before = load_registry(&registry_path(&config)).unwrap();
+            let snapshot = |registry: &ProjectRegistry, dir: &str| {
+                let path = tmp.path().join(dir).canonicalize().unwrap();
+                let binding = registry.bindings.iter().find(|b| b.path == path).unwrap();
+                serde_json::to_value(binding).unwrap()
+            };
+
+            let id = renamed_id.to_string();
+            rename_project(
+                &config,
+                &server,
+                "default",
+                "api",
+                "api-v2",
+                by_id.then_some(id.as_str()),
+            )
+            .unwrap();
+
+            let after = load_registry(&registry_path(&config)).unwrap();
+            let mut expected = snapshot(&before, "target");
+            expected["scope"]["project"] = "api-v2".into();
+            assert_eq!(snapshot(&after, "target"), expected, "by_id={by_id}");
+            for dir in ["other-server", "other-workspace", "other-project"] {
+                assert_eq!(
+                    snapshot(&after, dir),
+                    snapshot(&before, dir),
+                    "{dir} by_id={by_id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rename_project_with_an_unparseable_id_falls_back_to_the_old_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        git_checkout(&checkout);
+        let config = config_at(&tmp.path().join("data"));
+        let server = endpoint("http://memory:49374");
+        let scope = ManagedProjectScope {
+            workspace_id: ai_memory_core::WorkspaceId::new(),
+            project_id: ai_memory_core::ProjectId::new(),
+            workspace: "default".into(),
+            project: "api".into(),
+        };
+        let fingerprints = inspect_repository_fingerprints(&checkout).unwrap();
+        record_project_binding(&config, &server, "api", &checkout, &scope, &fingerprints).unwrap();
+
+        rename_project(
+            &config,
+            &server,
+            "default",
+            "api",
+            "api-v2",
+            Some("not-a-uuid"),
+        )
+        .unwrap();
+
+        let bound = project_binding(&config, &server, "default", "api", &checkout)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.project, "api-v2");
     }
 
     #[test]

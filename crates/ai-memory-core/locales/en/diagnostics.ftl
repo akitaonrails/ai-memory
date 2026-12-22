@@ -589,6 +589,7 @@ diag-ai-memory-first-managed-launch-of-here-2 = ai-memory: first managed launch 
 diag-ai-memory-project-scoped-ai-memory-hooks = ai-memory: project-scoped ai-memory hooks found at { $value0 }; not wiring the user-level Claude Code settings on top of them.
 diag-ai-memory-could-not-auto-install-hooks = ai-memory: could not auto-install { $value0 } hooks ({ $reason }); continuing launch. Wire them manually with `ai-memory install-hooks --agent { $value1 } --apply`.
 diag-ai-memory-keeping-the-existing-session-aware = ai-memory: keeping the existing session-aware { $value0 } MCP bridge; not overwriting it with the static HTTP registration.
+diag-ai-memory-keeping-the-existing-mcp-bridge = ai-memory: keeping the existing { $value0 } MCP bridge; not overwriting it with a static HTTP registration.
 diag-ai-memory-could-not-auto-install-the = ai-memory: could not auto-install the { $value0 } MCP server ({ $reason }); continuing launch. Wire it manually with `ai-memory install-mcp --client { $value1 } --apply`.
 diag-creating-data-directory = creating data directory { $value0 }
 diag-opening-serve-lock = opening serve lock { $value0 }

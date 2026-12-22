@@ -557,19 +557,17 @@ fn pinned_url_tool_profile(url: &str) -> Option<ToolProfileArg> {
     })
 }
 
-/// What the entry `name` in `client`'s config file at `path` targets: an
-/// HTTP entry's URL (`url`, `httpUrl`, `serverUrl`), a bridge entry's
-/// upstream, or the URL a Claude Desktop `mcp-remote` shim forwards to.
-/// `Ok(None)` when the file or the entry is absent, or the entry targets no
-/// URL this installer could have written.
+/// The entry `name` in `client`'s config file at `path`, as JSON. A Codex or
+/// Grok TOML entry is reduced to its `url`, `command` and `args`. `Ok(None)`
+/// when the file or the entry is absent.
 ///
 /// # Errors
 /// The file exists but cannot be read or parsed.
-pub(crate) fn existing_entry_endpoint(
+fn existing_entry_value(
     client: McpClient,
     path: &Path,
     name: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<serde_json::Value>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -591,14 +589,13 @@ pub(crate) fn existing_entry_endpoint(
         else {
             return Ok(None);
         };
-        let as_json = json!({
+        return Ok(Some(json!({
             "url": table.get("url").and_then(toml_edit::Item::as_str),
             "command": table.get("command").and_then(toml_edit::Item::as_str),
             "args": table.get("args").and_then(toml_edit::Item::as_array).map(|args| {
                 args.iter().filter_map(toml_edit::Value::as_str).collect::<Vec<_>>()
             }),
-        });
-        return Ok(entry_endpoint(&as_json).map(str::to_owned));
+        })));
     }
     let Some(location) = json_mcp_location(client) else {
         return Ok(None);
@@ -619,12 +616,31 @@ pub(crate) fn existing_entry_endpoint(
         JsonMcpLocation::RootContextServers => &["/context_servers"],
         JsonMcpLocation::MuseServers => &["/mcpServers", "/mcp_servers"],
     };
-    let Some(entry) = pointers
+    Ok(pointers
         .iter()
         .find_map(|pointer| root.pointer(pointer).and_then(|servers| servers.get(name)))
-    else {
+        .cloned())
+}
+
+/// What the entry `name` in `client`'s config file at `path` targets: an
+/// HTTP entry's URL (`url`, `httpUrl`, `serverUrl`), a bridge entry's
+/// upstream, or the URL a Claude Desktop `mcp-remote` shim forwards to.
+/// `Ok(None)` when the file or the entry is absent, or the entry targets no
+/// URL this installer could have written.
+///
+/// # Errors
+/// The file exists but cannot be read or parsed.
+pub(crate) fn existing_entry_endpoint(
+    client: McpClient,
+    path: &Path,
+    name: &str,
+) -> Result<Option<String>> {
+    let Some(entry) = existing_entry_value(client, path, name)? else {
         return Ok(None);
     };
+    if matches!(client, McpClient::Codex | McpClient::Grok) {
+        return Ok(entry_endpoint(&entry).map(str::to_owned));
+    }
     if let Some(url) = ["url", "httpUrl", "serverUrl"]
         .iter()
         .find_map(|key| entry.get(*key).and_then(serde_json::Value::as_str))
@@ -633,7 +649,7 @@ pub(crate) fn existing_entry_endpoint(
                 .pointer("/transport/url")
                 .and_then(serde_json::Value::as_str)
         })
-        .or_else(|| bridge_entry_url(entry))
+        .or_else(|| bridge_entry_url(&entry))
     {
         return Ok(Some(url.to_owned()));
     }
@@ -1415,6 +1431,33 @@ pub(crate) fn existing_entry_is_session_aware(
         .and_then(serde_json::Value::as_array)
         .is_some_and(|args| args.iter().any(|arg| arg.as_str() == Some("mcp-bridge")));
     is_stdio && runs_bridge
+}
+
+/// True when the client's MCP config already holds an ai-memory `mcp-bridge`
+/// entry under `name` (either session-aware or `--no-session-id`).
+///
+/// Auto-wire consults this when its resolved config has no
+/// `[auth].bearer_token_file`, so a launch running with an inline/env token
+/// (for example `AI_MEMORY_SERVER_URL` + `AI_MEMORY_AUTH_TOKEN` exported in
+/// the shell or inside a manually started `ai-jail`) does not downgrade an
+/// existing token-free `mcp-bridge` entry to a static HTTP entry carrying an
+/// inline bearer header. A missing file or parse error returns `false`.
+pub(crate) fn existing_entry_uses_bridge(
+    client: McpClient,
+    config_file: Option<&Path>,
+    name: &str,
+) -> bool {
+    let path = match config_file {
+        Some(path) => path.to_path_buf(),
+        None => match mcp_config_path(client) {
+            Ok(path) => path,
+            Err(_) => return false,
+        },
+    };
+    existing_entry_value(client, &path, name)
+        .ok()
+        .flatten()
+        .is_some_and(|entry| bridge_entry_url(&entry).is_some())
 }
 
 /// True when Claude Code or Muse still holds an ai-memory bridge entry under

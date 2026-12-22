@@ -50,6 +50,11 @@ it off with `ai-memory run --no-autowire`, `AI_MEMORY_RUN_AUTOWIRE=false`, or
 `run_autowire = false` in config; manual `install-hooks` / `install-mcp` remain
 available for harnesses you never launch through `run`.
 
+A jailed launch, whether the `--jail` re-exec or a jail you started by hand
+(`ai-jail ... -- ai-memory run <harness>`), runs with auto-wiring off: the jail's
+private home is not the harness's real config home. Wire each harness once with
+an unjailed `ai-memory run <harness>` (or `ai-memory setup`) first.
+
 The launcher resolves its executable name through `PATH` directly. It does
 not go through an interactive shell, so a `claude` defined only as a shell
 `alias` in `.bashrc`/`.zshrc` is invisible to it. If you switch Claude

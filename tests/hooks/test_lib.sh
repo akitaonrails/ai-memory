@@ -230,7 +230,17 @@ PAYLOAD='{"session_id":"x","cwd":"/home/u/foo","tool":"Read"}'
 assert_eq "extract cwd from payload"     "/home/u/foo" "$(ai_memory_extract_cwd "$PAYLOAD")"
 assert_eq "extract cwd from empty json"  ""            "$(ai_memory_extract_cwd '{}')"
 PAYLOAD_NESTED='{"session_id":"x","cwd":"/home/u/root","tool_input":{"cwd":"/tmp/nested"}}'
-assert_eq "extract cwd prefers first match" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
+assert_eq "extract cwd keeps the outer cwd before tool input" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
+PAYLOAD_NESTED_FIRST='{"tool_input":{"cwd":"/tmp/nested"},"cwd":"/home/u/root"}'
+assert_eq "extract cwd keeps the outer cwd after tool input" "/home/u/root" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_FIRST")"
+assert_eq "extract cwd ignores a tool result when the event has no cwd" "" \
+    "$(ai_memory_extract_cwd '{"tool_response":[{"cwd":"/tmp/nested"}]}')"
+PAYLOAD_OLD_CURSOR='{"tool_input":{"workspace_roots":["/tmp/nested"]},"cwd":"","workspace_roots":["/home/u/root"]}'
+assert_eq "extract cwd takes only outer roots when cwd is blank" "/home/u/root" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_OLD_CURSOR")"
+assert_eq "extract cwd ignores nested roots when the event has no roots" "" \
+    "$(ai_memory_extract_cwd '{"cursor_version":"1","cwd":"","tool_input":{"workspace_roots":["/tmp/nested"]}}')"
 PAYLOAD_AGY='{"conversationId":"x","workspacePaths":["/home/u/agy","/tmp/other"]}'
 assert_eq "extract cwd from antigravity workspacePaths" "/home/u/agy" "$(ai_memory_extract_cwd "$PAYLOAD_AGY")"
 # Antigravity documents `cwd` as the agent's default command directory and
@@ -1144,7 +1154,7 @@ case "$(command uname -s)" in
         assert_eq "a new spool state dir is owner-only" "drwx------" \
             "$(ls -ld "$PRIVATE_DATA" | cut -c1-10)"
         assert_eq "its briefing and session-id dirs are owner-only" "drwx------ drwx------" \
-            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')"
+            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | cut -c1-10 | tr '\n' ' ' | sed 's/ $//')"
         assert_eq "an existing widened state dir keeps its mode" "drwxr-xr-x" \
             "$(ls -ld "$PRIVATE_EXISTING" | cut -c1-10)"
         assert_eq "its spool dir is still owner-only" "drwx------" \
