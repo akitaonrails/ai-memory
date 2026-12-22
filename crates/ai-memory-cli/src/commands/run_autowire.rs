@@ -618,6 +618,7 @@ pub(crate) fn ensure_wired_with_env(
             }
             Some(args)
                 if wiring_config.auth.token_file_path().is_none()
+                    && wiring_config.auth.renderable_bearer_token().is_some()
                     && !matches!(
                         args.client,
                         McpClient::Muse
@@ -2425,6 +2426,75 @@ mod tests {
         assert!(
             !after.contains("serverUrl"),
             "existing mcp-bridge must not be downgraded to static HTTP: {after}"
+        );
+    }
+
+    /// Control for [`autowire_preserves_existing_mcp_bridge_when_env_token_would_downgrade_to_http`]:
+    /// an anonymous install (no token file, no env token) renders no inline
+    /// secret, so the version-keyed re-wire must still repair a stale bridge
+    /// entry (moved binary, changed server URL).
+    #[test]
+    fn autowire_refreshes_existing_mcp_bridge_on_anonymous_install() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mcp = data.path().join("mcp_config.json");
+        let hooks = data.path().join("hooks.json");
+        let old_bridge_exe = home.path().join("old-bin").join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        let existing_bridge = serde_json::json!({
+            "mcpServers": {
+                "ai-memory": {
+                    "command": old_bridge_exe.to_string_lossy(),
+                    "args": [
+                        "mcp-bridge",
+                        "--no-session-id",
+                        "--server-url",
+                        "https://old.memory.example.invalid/mcp"
+                    ],
+                    "timeout": 5000
+                }
+            }
+        });
+        std::fs::write(
+            &mcp,
+            serde_json::to_string_pretty(&existing_bridge).unwrap(),
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_server_url_for_tests("https://new.memory.example.invalid");
+        let config =
+            Config::load_with_runtime_env(None, Some(data.path().to_path_buf()), runtime_env)
+                .unwrap();
+
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        let after = std::fs::read_to_string(&mcp).unwrap();
+        assert!(
+            after.contains("https://new.memory.example.invalid/mcp"),
+            "anonymous install must still refresh a stale bridge entry: {after}"
+        );
+        assert!(
+            !after.contains("old.memory.example.invalid"),
+            "stale bridge URL must be replaced: {after}"
         );
     }
 
