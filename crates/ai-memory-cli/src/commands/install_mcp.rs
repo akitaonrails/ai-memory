@@ -1313,6 +1313,74 @@ pub(crate) fn existing_entry_is_session_aware(
     is_stdio && runs_bridge
 }
 
+/// True when the client's MCP config already holds an ai-memory `mcp-bridge`
+/// entry under `name` (either session-aware or `--no-session-id`).
+///
+/// Auto-wire consults this when its resolved config has no
+/// `[auth].bearer_token_file`, so a launch running with an inline/env token
+/// (for example `AI_MEMORY_SERVER_URL` + `AI_MEMORY_AUTH_TOKEN` exported in
+/// the shell or inside a manually started `ai-jail`) does not downgrade an
+/// existing token-free `mcp-bridge` entry to a static HTTP entry carrying an
+/// inline bearer header. A missing file or parse error returns `false`.
+pub(crate) fn existing_entry_uses_bridge(
+    client: McpClient,
+    config_file: Option<&Path>,
+    name: &str,
+) -> bool {
+    let path = match config_file {
+        Some(path) => path.to_path_buf(),
+        None => match mcp_config_path(client) {
+            Ok(path) => path,
+            Err(_) => return false,
+        },
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        return false;
+    };
+    if matches!(client, McpClient::Codex | McpClient::Grok) {
+        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+            return false;
+        };
+        let Some(table) = doc
+            .get("mcp_servers")
+            .and_then(|servers| servers.get(name))
+            .and_then(toml_edit::Item::as_table_like)
+        else {
+            return false;
+        };
+        let as_json = json!({
+            "command": table.get("command").and_then(toml_edit::Item::as_str),
+            "args": table.get("args").and_then(toml_edit::Item::as_array).map(|args| {
+                args.iter().filter_map(toml_edit::Value::as_str).collect::<Vec<_>>()
+            }),
+        });
+        return bridge_entry_url(&as_json).is_some();
+    }
+    let Some(location) = json_mcp_location(client) else {
+        return false;
+    };
+    let Ok(parsed) = jsonc_parser::parse_to_ast(
+        &text,
+        &jsonc_parser::CollectOptions::default(),
+        &ParseOptions::default(),
+    ) else {
+        return false;
+    };
+    let root: serde_json::Value = parsed.value.map_or(serde_json::Value::Null, Into::into);
+    let pointers: &[&str] = match location {
+        JsonMcpLocation::RootMcpServers => &["/mcpServers"],
+        JsonMcpLocation::RootMcp => &["/mcp"],
+        JsonMcpLocation::NestedMcpServers => &["/mcp/servers"],
+        JsonMcpLocation::RootServers => &["/servers"],
+        JsonMcpLocation::RootContextServers => &["/context_servers"],
+        JsonMcpLocation::MuseServers => &["/mcpServers", "/mcp_servers"],
+    };
+    pointers
+        .iter()
+        .find_map(|pointer| root.pointer(pointer).and_then(|servers| servers.get(name)))
+        .is_some_and(|entry| bridge_entry_url(entry).is_some())
+}
+
 /// True when Claude Code or Muse still holds an ai-memory bridge entry under
 /// `name` in its default config file. `install-mcp --apply --auth-token`
 /// writes those two without the key, which the bridge then reads from

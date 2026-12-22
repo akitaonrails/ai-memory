@@ -44,6 +44,14 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory continue` skipping an unchanged checkout after
   `rename-project`. The local link and the saved project ID binding now
   agree on the new name even when the directory still has the old name. (#3087)
+- Stopped `ai-memory run --jail` from re-running auto-wiring inside `ai-jail`'s
+  ephemeral private home. The jailed re-exec now receives
+  `AI_MEMORY_RUN_AUTOWIRE=false`, and auto-wiring preserves existing
+  `mcp-bridge` entries instead of downgrading them to static HTTP entries with
+  an inline token when running without `[auth].bearer_token_file`. Previously,
+  a jailed launch without `--no-autowire` could overwrite host harness MCP
+  configs mounted via `--agent-state` (such as `~/.gemini/config/mcp_config.json`)
+  with a hardcoded jail token.
 
 ## [3.7.8] - 2026-12-21
 
