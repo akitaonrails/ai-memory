@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed retrieval evaluations preparing the local reranker after a later
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
-  candidate now report the reranker selected by their final override.
+  candidate now report the reranker selected by their final override. (#3136)
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
   for every transcript. (#3107)
