@@ -19,6 +19,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed a panic in `ai-memory doctor` when an agent updated a transcript
   while the command was sorting sessions. Session scans now read each
   timestamp once so an active writer cannot change the sort order. (#3101)
+- Fixed `ai-memory run gemini` and `backfill --session` missing a linked
+  Gemini CLI session after 2,000 newer transcripts accumulated across projects.
+  The lookup now checks the short ID in the filename first and still verifies
+  the full session ID and checkout. (#3105)
 
 ## [3.7.8] - 2026-12-21
 

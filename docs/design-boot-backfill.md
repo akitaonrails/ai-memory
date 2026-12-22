@@ -34,7 +34,9 @@ The automatic path runs detached and silent; the
 `📼 imported N session(s)` summary is shown on a **manual** `ai-memory backfill` only.
 `backfill --session <id>` looks up that exact native session, including one older
 than the newest 200 sessions enumerated per harness. It retains the adapter's
-checkout and top-level-session checks. The automatic scan and `--max-sessions`
+checkout and top-level-session checks. For Gemini CLI, the first eight UUID
+characters in the filename help locate the transcript. The header must still
+match the full session ID and checkout. The automatic scan and `--max-sessions`
 limit still apply to the normal newest-session listing.
 Failed imports are always written to stderr (the detached worker's
 `logs/backfill.log`), including with `--quiet`. Any failed session makes the
