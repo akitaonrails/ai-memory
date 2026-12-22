@@ -15,6 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Preserved column filters on parenthesized searches such as `title:(alpha
   OR beta)`. Grouped searches keep their column scope across all terms.
+  (#3134)
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
   for every transcript. (#3107)
