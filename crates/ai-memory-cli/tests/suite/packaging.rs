@@ -1007,6 +1007,9 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "AI_MEMORY_LLM_API_KEY_FILE",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
 ];
 
 #[test]
@@ -1049,6 +1052,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
     for key in [
         "AI_MEMORY_COPILOT_CLIENT_ID",
         "AI_MEMORY_WORKSTREAM_ID",
+        "AI_MEMORY_MESSAGING__ENVIRONMENT",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "COPILOT_HOME",
@@ -1062,6 +1066,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1092,6 +1097,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
         "PI_CODING_AGENT_DIR",
     ];
     let expected_name_only_relocation_vars = [
@@ -1114,6 +1120,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -3010,11 +3017,13 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
         .env_remove("MINIMAX_DATA_DIR")
+        .env_remove("QWEN_HOME")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("PI_CONFIG_DIR")
         .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
+        .env_remove("AI_MEMORY_MESSAGING__ENVIRONMENT")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
         // is actually unset rather than silently inheriting whatever the
@@ -5225,6 +5234,7 @@ mod slow {
             ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),
+            ("QWEN_HOME", "/home/alice/.config/qwen"),
         ];
 
         for subcommand in ["backup-agents", "restore-agents"] {
@@ -5314,6 +5324,35 @@ mod slow {
                 );
             }
         }
+    }
+
+    /// `message pop` and `message list --claimable-only` declare this
+    /// machine's environment label (#3008) from inside the helper, so a label
+    /// set only in the environment has to reach it (#3114).
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_forwards_messaging_environment_to_helper_container() {
+        const LABEL: &str = "AI_MEMORY_MESSAGING__ENVIRONMENT";
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[(LABEL, "laptop")],
+        );
+        assert!(
+            args.contains(&format!("-e\n{LABEL}\n")),
+            "wrapper must forward {LABEL}; got {args}"
+        );
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[],
+        );
+        assert!(
+            !args.contains(LABEL),
+            "wrapper must omit unset {LABEL}; got {args}"
+        );
     }
 
     #[cfg(unix)]
@@ -5947,6 +5986,7 @@ mod slow {
             .join(".minimax-work")
             .display()
             .to_string();
+        let qwen_dir = resolved_home_path.join(".qwen-work").display().to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -5984,6 +6024,7 @@ mod slow {
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
                 .env_remove("MINIMAX_DATA_DIR")
+                .env_remove("QWEN_HOME")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -6007,6 +6048,7 @@ mod slow {
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
             ("MINIMAX_DATA_DIR", &minimax_dir),
+            ("QWEN_HOME", &qwen_dir),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -6020,6 +6062,10 @@ mod slow {
         assert!(
             mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
             "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("QWEN_HOME=/host-home/.qwen-work"),
+            "expected $HOME subpath mapped to /host-home/.qwen-work; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -6055,6 +6101,7 @@ mod slow {
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
             "MINIMAX_DATA_DIR",
+            "QWEN_HOME",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {

@@ -427,6 +427,7 @@ $HomeMappedRelocationVars = @(
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
     "MINIMAX_DATA_DIR",
+    "QWEN_HOME",
     "PI_CODING_AGENT_DIR"
 )
 
@@ -445,6 +446,7 @@ foreach ($Name in @(
     "AI_MEMORY_EMBEDDING_DIM",
     "AI_MEMORY_ALLOWED_HOSTS",
     "AI_MEMORY_WORKSTREAM_ID",
+    "AI_MEMORY_MESSAGING__ENVIRONMENT",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "COPILOT_HOME",
@@ -458,6 +460,7 @@ foreach ($Name in @(
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
     "MINIMAX_DATA_DIR",
+    "QWEN_HOME",
     "OMP_PROFILE",
     "PI_PROFILE",
     "PI_CODING_AGENT_DIR",
@@ -477,6 +480,9 @@ foreach ($Name in @(
     "LLM_API_KEY",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
     "RUST_LOG"
 )) {
     $Value = [Environment]::GetEnvironmentVariable($Name)
