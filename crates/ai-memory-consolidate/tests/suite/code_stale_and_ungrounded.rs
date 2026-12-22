@@ -189,6 +189,7 @@ async fn ungrounded_lint_flags_pruned_compiled_page_and_skips_manual_and_session
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

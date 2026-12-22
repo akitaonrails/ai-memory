@@ -30,6 +30,7 @@ const HARNESS_STORE_OVERRIDES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GROK_HOME",
+    "JUNIE_HOME",
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "PI_CODING_AGENT_DIR",

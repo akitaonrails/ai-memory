@@ -194,6 +194,7 @@ async fn status_carries_the_consolidation_queue_and_its_failed_sessions() {
             cwd: Some("/repo".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

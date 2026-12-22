@@ -206,6 +206,7 @@ pub(crate) async fn handler(
         },
         _ => 0,
     };
+    let now = jiff::Timestamp::now();
     let rows = messages
         .into_iter()
         .map(|m| {
@@ -220,6 +221,10 @@ pub(crate) async fn handler(
                 .get(&(m.to_workspace_id.to_string(), m.to_project_id.to_string()))
                 .cloned()
                 .unwrap_or_else(|| i18n.text("web-unreadable-project"));
+            // History retains expired pending mail until the next sweep.
+            // An edit already in progress can still be saved or discarded.
+            let expired =
+                m.state == MessageState::Pending && m.expires_at.is_some_and(|at| at <= now);
             let raw_subject = m.subject.clone().unwrap_or_default();
             MessageRow {
                 id: m.id.to_string(),
@@ -235,8 +240,18 @@ pub(crate) async fn handler(
                     .to_agent
                     .map(|a| agent_label(a).to_owned())
                     .unwrap_or_else(|| i18n.text("web-any-project-agent")),
-                state: m.state.as_str().into(),
-                state_label: if i18n.tag() == "en" {
+                session: m.to_session.map(|s| s.to_string()).unwrap_or_default(),
+                environment: m.to_environment.map(String::from).unwrap_or_default(),
+                expires: m.expires_at.map(|at| at.to_string()).unwrap_or_default(),
+                broadcast: m.broadcast,
+                intent: m
+                    .intent
+                    .map(|intent| intent.as_str().to_owned())
+                    .unwrap_or_default(),
+                state: if expired { "expired" } else { m.state.as_str() }.into(),
+                state_label: if expired {
+                    i18n.text("web-expired")
+                } else if i18n.tag() == "en" {
                     match m.state {
                         MessageState::Pending => "Queued",
                         MessageState::Claimed => "Collected",
@@ -464,10 +479,15 @@ pub(crate) async fn send(
         to_workspace_id: target.workspace_id,
         to_project_id: target.project_id,
         to_agent: Some(agent),
+        to_session: None,
         subject: Some(input.subject.trim().to_owned()),
         body: input.body.trim().to_owned(),
         nature: ai_memory_core::MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
+        expires_at: None,
+        broadcast: false,
     };
     match state.wiki.send_agent_message(message, actor).await {
         Ok(id) => (

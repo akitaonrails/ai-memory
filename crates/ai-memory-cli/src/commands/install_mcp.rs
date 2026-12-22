@@ -2,9 +2,8 @@
 //! snippet for any supported client.
 //!
 //! The snippet format and the config-file location differ across
-//! clients. We render the *content* the user needs to paste; we
-//! deliberately do not auto-edit their config (formats are evolving
-//! upstream and a bad merge is very user-visible).
+//! clients. The default is a preview. Clients with a config writer
+//! also support an explicit `--apply`.
 //!
 //! For clients that don't support remote MCP servers in their JSON
 //! config (Claude Desktop today), the rendered snippet uses the
@@ -86,6 +85,14 @@ pub(crate) fn run_with_opencode_dialect(
         (client, None) => super::opencode_dialect::resolve_client(client, &child_env)?,
         (client, Some(_)) => client,
     };
+    if args.config_file.is_none()
+        && !config.runtime_env.process_env().is_empty()
+        && !matches!(args.client, McpClient::Pi | McpClient::Dsh)
+    {
+        args.config_file = Some(mcp_config_path_with(args.client, &|name| {
+            config.runtime_env.var_os(name)
+        })?);
+    }
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
     let inferred = if args.name == "ai-memory"
@@ -153,7 +160,11 @@ pub(crate) fn run_with_opencode_dialect(
             McpClient::Muse | McpClient::Freebuff | McpClient::Hermes
         ) || (runs_bridge && config.data_dir_explicit))
     {
-        args.bridge_data_dir = Some(config.data_dir.clone());
+        args.bridge_data_dir = Some(if args.client == McpClient::Hermes {
+            super::path_util::canonical_prefix(&config.data_dir)
+        } else {
+            config.data_dir.clone()
+        });
     }
     // An explicit `--auth-token` for an entry that runs `mcp-bridge` goes where
     // the hooks keep theirs, `<data_dir>/auth-token`, and the bridge reads it
@@ -230,6 +241,8 @@ fn preview_snippet(mut args: InstallMcpArgs) -> Result<String> {
         McpClient::QwenCode => render_qwen_code(&args)?,
         McpClient::Qoder => render_json_mcp_fragment(&args)?,
         McpClient::WorkBuddy => render_json_mcp_fragment(&args)?,
+        McpClient::Mcode => render_json_mcp_fragment(&args)?,
+        McpClient::Junie => render_json_mcp_fragment(&args)?,
         McpClient::Openclaw => render_openclaw(&args)?,
         McpClient::Pi => render_pi(&args)?,
         McpClient::Omp => render_omp(&args)?,
@@ -545,7 +558,8 @@ fn pinned_url_tool_profile(url: &str) -> Option<ToolProfileArg> {
 }
 
 /// The entry `name` in `client`'s config file at `path`, as JSON. A Codex or
-/// Grok TOML entry is reduced to its `url`, `command` and `args`. `Ok(None)`
+/// Grok TOML entry is reduced to its `url`, `command` and `args`; a Hermes
+/// YAML entry is returned as parsed. `Ok(None)`
 /// when the file or the entry is absent.
 ///
 /// # Errors
@@ -560,6 +574,11 @@ fn existing_entry_value(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    if client == McpClient::Hermes {
+        let root: serde_json::Value = serde_saphyr::from_str(&text)
+            .map_err(|_| anyhow::anyhow!("parsing {}", path.display()))?;
+        return Ok(Some(root["mcp_servers"][name].clone()).filter(|entry| !entry.is_null()));
+    }
     if matches!(client, McpClient::Codex | McpClient::Grok) {
         let doc: toml_edit::DocumentMut = text
             .parse()
@@ -620,7 +639,10 @@ pub(crate) fn existing_entry_endpoint(
     let Some(entry) = existing_entry_value(client, path, name)? else {
         return Ok(None);
     };
-    if matches!(client, McpClient::Codex | McpClient::Grok) {
+    if matches!(
+        client,
+        McpClient::Codex | McpClient::Grok | McpClient::Hermes
+    ) {
         return Ok(entry_endpoint(&entry).map(str::to_owned));
     }
     if let Some(url) = ["url", "httpUrl", "serverUrl"]
@@ -665,7 +687,8 @@ fn stdio_bridge_entry(args: &InstallMcpArgs) -> Option<serde_json::Value> {
         | McpClient::KiroCli
         | McpClient::Openclaw
         | McpClient::IbmBob
-        | McpClient::Cline => plain(),
+        | McpClient::Cline
+        | McpClient::Junie => plain(),
         McpClient::Qoder => {
             let env = args
                 .auth_token
@@ -682,7 +705,8 @@ fn stdio_bridge_entry(args: &InstallMcpArgs) -> Option<serde_json::Value> {
         | McpClient::VsCodeCopilot
         | McpClient::Swival
         | McpClient::Zero
-        | McpClient::WorkBuddy => typed("stdio"),
+        | McpClient::WorkBuddy
+        | McpClient::Mcode => typed("stdio"),
         McpClient::Freebuff => {
             let env = args
                 .auth_token
@@ -854,7 +878,8 @@ pub(crate) fn mcp_config_path(client: crate::cli::McpClient) -> Result<PathBuf> 
 
 /// [`mcp_config_path`] with the relocation variables (`CLAUDE_CONFIG_DIR`,
 /// `CODEX_HOME`, `COPILOT_HOME`, `GROK_HOME`, `KIMI_CODE_HOME`, `KIRO_HOME`,
-/// `PRIME_AGENT_CODING_AGENT_DIR`, `CLINE_MCP_SETTINGS_PATH`, and OMP's
+/// `PRIME_AGENT_CODING_AGENT_DIR`, `CLINE_MCP_SETTINGS_PATH`,
+/// `MINIMAX_DATA_DIR`, and OMP's
 /// `OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR` and `PI_CONFIG_DIR`) read
 /// through `env`,
 /// so `ai-memory run --env` can point auto-wire at the same config home
@@ -876,6 +901,15 @@ pub(crate) fn mcp_config_path_with(
         // WorkBuddy keeps MCP servers in a dedicated mcp.json beside its
         // settings.json, under the root `mcpServers` map.
         McpClient::WorkBuddy => home()?.join(".workbuddy").join("mcp.json"),
+        // MiniMax Code's user `mcp.json` sits at the root of its data
+        // directory, shared by the TUI, `mcode exec` and `mcode acp`.
+        McpClient::Mcode => {
+            match crate::commands::path_util::agent_config_home(env(MINIMAX_DATA_DIR_ENV)) {
+                Some(dir) => dir,
+                None => home()?.join(".minimax"),
+            }
+            .join("mcp.json")
+        }
         McpClient::Codex => codex_config_path_in(env("CODEX_HOME"))?,
         // Project scope is `.grok/config.toml` under cwd/repo; pass
         // --config-file for that case rather than inventing a second default.
@@ -930,7 +964,7 @@ pub(crate) fn mcp_config_path_with(
             }
         }
         McpClient::GeminiCli => gemini_home_in(env("GEMINI_CLI_HOME"))?.join("settings.json"),
-        McpClient::QwenCode => home()?.join(".qwen").join("settings.json"),
+        McpClient::QwenCode => qwen_home_in(env("QWEN_HOME"))?.join("settings.json"),
         McpClient::Qoder => home()?.join(".qoder").join("settings.json"),
         McpClient::Openclaw => home()?.join(".openclaw").join("config.json"),
         McpClient::Pi => bail!(
@@ -939,7 +973,15 @@ pub(crate) fn mcp_config_path_with(
         McpClient::Dsh => bail!(
             "DeepSeek Harness has no fixed MCP config file; merge the printed snippet into $DSH_HOME/profiles/<profile>/cordis.patch.yml."
         ),
-        McpClient::Hermes => bail!(HERMES_MCP_APPLY_GUIDANCE),
+        McpClient::Hermes => super::path_util::hermes_home_in(
+            env("HERMES_HOME"),
+            env("LOCALAPPDATA"),
+            env("HERMES_DATA_DIR_SUFFIX"),
+            home().ok().as_deref(),
+            cfg!(windows),
+        )
+        .context("could not locate the Hermes home for config.yaml")?
+        .join("config.yaml"),
         // OMP reads mcp.json from its agent dir, the one its extensions live
         // in, so a profile, PI_CODING_AGENT_DIR or PI_CONFIG_DIR moves it too.
         McpClient::Omp => {
@@ -976,6 +1018,11 @@ pub(crate) fn mcp_config_path_with(
         // mcp-config.json there (project `.mcp.json` / `.github/mcp.json`
         // files are left to `--config-file`).
         McpClient::CopilotCli => copilot_home_in(env("COPILOT_HOME"))?.join("mcp-config.json"),
+        // JetBrains Junie CLI stores user-level MCP servers under
+        // $JUNIE_HOME/mcp/mcp.json (default ~/.junie/mcp/mcp.json).
+        McpClient::Junie => junie_home_in(env("JUNIE_HOME"))?
+            .join("mcp")
+            .join("mcp.json"),
         // Droid's user-level MCP servers live in ~/.factory/mcp.json; a
         // project's `.factory/mcp.json` is left to --config-file.
         McpClient::Droid => factory_home(&home()?).join("mcp.json"),
@@ -1203,6 +1250,52 @@ pub(crate) fn gemini_home_in(env_override: Option<std::ffi::OsString>) -> Result
         .join(".gemini"))
 }
 
+/// Qwen Code's configuration directory: `$QWEN_HOME` when set and not blank,
+/// otherwise `~/.qwen`. Qwen Code's `Storage.getGlobalQwenDir()` uses
+/// `QWEN_HOME` as the whole directory (nothing is appended), and
+/// `settings.json` lives directly in it
+/// (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/config/storage.ts>).
+pub(crate) fn qwen_home_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
+        return Ok(dir);
+    }
+    Ok(home_dir()
+        .context("could not locate $HOME for ~/.qwen/settings.json")?
+        .join(".qwen"))
+}
+
+/// The variable MiniMax Code reads its data directory from.
+pub(crate) const MINIMAX_DATA_DIR_ENV: &str = "MINIMAX_DATA_DIR";
+
+/// MiniMax Code's data directory: `$MINIMAX_DATA_DIR` when set and not blank,
+/// otherwise `~/.minimax` (the "data directory" section of the
+/// `@minimax-ai/code` 0.8.3 README). It holds the user `mcp.json` and the
+/// `plugins/` directory mcode loads local plugins, and so hooks, from.
+pub(crate) fn minimax_data_dir_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
+        return Ok(dir);
+    }
+    Ok(home_dir()
+        .context("could not locate $HOME for ~/.minimax")?
+        .join(".minimax"))
+}
+
+/// [`minimax_data_dir_in`] for a caller that already resolved the home
+/// folder.
+pub(crate) fn minimax_data_dir_at(
+    home: &Path,
+    env_override: Option<std::ffi::OsString>,
+) -> PathBuf {
+    crate::commands::path_util::agent_config_home(env_override)
+        .unwrap_or_else(|| home.join(".minimax"))
+}
+
+/// [`qwen_home_in`] for a caller that already resolved the home folder.
+pub(crate) fn qwen_home_at(home: &Path, env_override: Option<std::ffi::OsString>) -> PathBuf {
+    crate::commands::path_util::agent_config_home(env_override)
+        .unwrap_or_else(|| home.join(".qwen"))
+}
+
 /// GitHub Copilot CLI's configuration directory: `$COPILOT_HOME` when set and
 /// not blank, otherwise `~/.copilot`. It holds both `mcp-config.json` and the
 /// user-level `hooks/` directory, so `install-hooks --agent copilot-cli`
@@ -1215,6 +1308,21 @@ pub(crate) fn copilot_home_in(env_override: Option<std::ffi::OsString>) -> Resul
     Ok(home_dir()
         .context("could not locate $HOME for Copilot CLI configuration")?
         .join(".copilot"))
+}
+
+/// JetBrains Junie CLI's home directory: `$JUNIE_HOME` when set to a
+/// non-empty absolute path, otherwise `~/.junie`.
+pub(crate) fn junie_home() -> Result<PathBuf> {
+    junie_home_in(std::env::var_os("JUNIE_HOME"))
+}
+
+pub(crate) fn junie_home_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
+        return Ok(dir);
+    }
+    Ok(home_dir()
+        .context("could not locate $HOME for Junie CLI configuration")?
+        .join(".junie"))
 }
 
 /// Meta Muse Code's user settings file,
@@ -1416,11 +1524,11 @@ fn apply_to_config_file(
     if matches!(args.client, McpClient::Dsh) {
         bail!(dsh_mcp_apply_guidance(args));
     }
-    if matches!(args.client, McpClient::Hermes) {
-        bail!(HERMES_MCP_APPLY_GUIDANCE);
-    }
     let path = resolve_config_file(args)?;
     let outcome = match args.client {
+        McpClient::Hermes => apply_atomic(&path, |existing| {
+            super::hermes_config::merge(existing, "mcp_servers", &render_hermes_snippet(args))
+        })?,
         McpClient::Codex => apply_atomic(&path, |existing| {
             mutate_toml(existing, |doc| codex_upsert_mcp_server(doc, args))
         })?,
@@ -1514,6 +1622,8 @@ fn json_mcp_location(client: McpClient) -> Option<JsonMcpLocation> {
         | McpClient::QwenCode
         | McpClient::Qoder
         | McpClient::WorkBuddy
+        | McpClient::Mcode
+        | McpClient::Junie
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::Devin
@@ -2041,7 +2151,7 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let server_url = flavored.as_str();
     let mut entry = serde_json::Map::new();
     match args.client {
-        McpClient::ClaudeCode | McpClient::WorkBuddy => {
+        McpClient::ClaudeCode | McpClient::WorkBuddy | McpClient::Mcode => {
             if args.client == McpClient::ClaudeCode && args.session_aware {
                 entry.insert("type".into(), json!("stdio"));
                 entry.insert("command".into(), json!(bridge_command()));
@@ -2123,7 +2233,9 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
                 entry.insert("headers".into(), json!({"Authorization": b}));
             }
         }
-        McpClient::KiroCli => {
+        McpClient::KiroCli | McpClient::Junie => {
+            // Junie CLI remote HTTP MCP entries use `url` + optional `headers`
+            // and explicitly omit `type` (junie-cli-mcp-configuration.html).
             entry.insert("url".into(), json!(server_url));
             if let Some(b) = &bearer {
                 entry.insert("headers".into(), json!({"Authorization": b}));
@@ -3010,7 +3122,7 @@ fn dsh_mcp_apply_guidance(args: &InstallMcpArgs) -> String {
 /// `~/.hermes/config.yaml` (`$HERMES_HOME/config.yaml`), keyed by server name
 /// with `command`/`args` for a stdio server
 /// (<https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp>,
-/// v0.22.2). Print the entry to merge by hand; --apply is refused.
+/// v0.22.2). Preview and apply share the same bridge entry.
 ///
 /// The entry is always the session-less stdio bridge. Hermes passes an MCP
 /// server a filtered environment with no session id in it, so the client is
@@ -3029,7 +3141,8 @@ fn render_hermes(args: &InstallMcpArgs) -> String {
         "# Hermes Agent - merge the entry below into the `mcp_servers:` map of\n\
          # the Hermes home's config.yaml (`$HERMES_HOME`, else `~/.hermes` or\n\
          # `%LOCALAPPDATA%\\hermes` on Windows), then restart\n\
-         # Hermes; a running gateway reloads MCP servers within about a minute.\n\
+         # Hermes. Use --apply to add the entry to that file automatically.\n\
+         # A running gateway reloads MCP servers within about a minute.\n\
          #\n\
          # Hermes does not read an MCP server's instructions, so the routing\n\
          # rules reach the model through the ai-memory skills\n\
@@ -3058,9 +3171,6 @@ fn render_hermes_snippet(args: &InstallMcpArgs) -> String {
     }
     out
 }
-
-/// Why `install-mcp --client hermes --apply` writes nothing, and what to do.
-const HERMES_MCP_APPLY_GUIDANCE: &str = "Hermes Agent keeps MCP servers in its home's config.yaml (`$HERMES_HOME`, else `~/.hermes`, or `%LOCALAPPDATA%\\hermes` on Windows), a YAML file ai-memory does not edit; refusing to write MCP config. Re-run without --apply to print the mcp_servers entry, then merge it into that config.yaml.";
 
 fn render_pi(args: &InstallMcpArgs) -> Result<String> {
     Ok(pi_mcp_render_guidance(args))
@@ -3357,6 +3467,7 @@ mod tests {
             McpClient::ClaudeDesktop,
             McpClient::Cline,
             McpClient::GeminiCli,
+            McpClient::Junie,
         ] {
             let snippet = preview_snippet(args_with_token(client)).unwrap();
             assert!(
@@ -3575,6 +3686,27 @@ mod tests {
             path.ends_with(Path::new(".qwen/settings.json")),
             "{}",
             path.display()
+        );
+    }
+
+    /// Qwen Code's `getGlobalQwenDir()` uses `QWEN_HOME` as the whole config
+    /// directory; a blank value falls back to `~/.qwen`.
+    #[test]
+    fn qwen_code_config_path_honors_qwen_home() {
+        let moved = |name: &str| (name == "QWEN_HOME").then(|| std::ffi::OsString::from("/q/home"));
+        assert_eq!(
+            mcp_config_path_with(McpClient::QwenCode, &moved).unwrap(),
+            Path::new("/q/home/settings.json")
+        );
+        assert_eq!(
+            qwen_home_in(Some("/q/home".into())).unwrap(),
+            Path::new("/q/home")
+        );
+        let blank = |name: &str| (name == "QWEN_HOME").then(|| std::ffi::OsString::from("  "));
+        assert!(
+            mcp_config_path_with(McpClient::QwenCode, &blank)
+                .unwrap()
+                .ends_with(Path::new(".qwen/settings.json"))
         );
     }
 
@@ -4352,17 +4484,22 @@ mod tests {
     }
 
     #[test]
-    fn hermes_apply_and_config_path_are_refused_with_guidance() {
+    fn hermes_apply_respects_config_file_and_preserves_an_existing_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.yaml");
         let mut args = args_with_token(McpClient::Hermes);
+        args.config_file = Some(file.clone());
         args.apply = true;
-        let error = apply_to_config_file(&ai_memory_core::i18n::Localizer::default(), &args)
-            .expect_err("apply must be refused");
-        let message = format!("{error}");
-        assert!(message.contains("config.yaml"), "{message}");
-        assert!(message.contains("without --apply"), "{message}");
-        assert!(!message.contains("test-token-deadbeef"), "{message}");
-        let error = mcp_config_path(McpClient::Hermes).expect_err("no writable config");
-        assert!(format!("{error}").contains("config.yaml"));
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        apply_to_config_file(&i18n, &args).unwrap();
+        let installed = fs::read_to_string(&file).unwrap();
+        assert_eq!(installed.trim_end(), render_hermes_snippet(&args));
+        assert!(!installed.contains("test-token-deadbeef"));
+        let original = "mcp_servers:\n  ai-memory:\n    command: something-else\n";
+        fs::write(&file, original).unwrap();
+        assert!(apply_to_config_file(&i18n, &args).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         assert!(json_mcp_location(McpClient::Hermes).is_none());
         assert!(build_json_mcp_entry(&args_for(McpClient::Hermes)).is_err());
     }
@@ -4447,9 +4584,11 @@ mod tests {
             (McpClient::ClaudeCode, "CLAUDE_CONFIG_DIR", ".claude.json"),
             (McpClient::Codex, "CODEX_HOME", "config.toml"),
             (McpClient::CopilotCli, "COPILOT_HOME", "mcp-config.json"),
+            (McpClient::Junie, "JUNIE_HOME", "mcp/mcp.json"),
             (McpClient::Grok, "GROK_HOME", "config.toml"),
             (McpClient::KimiCode, "KIMI_CODE_HOME", "mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", "settings/mcp.json"),
+            (McpClient::Mcode, "MINIMAX_DATA_DIR", "mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", "mcp.json"),
             (
                 McpClient::PrimeAgent,
@@ -4567,6 +4706,7 @@ mod tests {
             (McpClient::Grok, "GROK_HOME", ".grok/config.toml"),
             (McpClient::KimiCode, "KIMI_CODE_HOME", ".kimi-code/mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", ".kiro/settings/mcp.json"),
+            (McpClient::Mcode, "MINIMAX_DATA_DIR", ".minimax/mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", ".omp/agent/mcp.json"),
             (McpClient::Omp, "OMP_PROFILE", ".omp/agent/mcp.json"),
             (McpClient::Omp, "PI_CONFIG_DIR", ".omp/agent/mcp.json"),
@@ -5027,6 +5167,8 @@ mod tests {
             McpClient::QwenCode => render_qwen_code(&args).unwrap(),
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
             McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Mcode => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Junie => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),
@@ -5072,6 +5214,8 @@ mod tests {
             McpClient::QwenCode,
             McpClient::Qoder,
             McpClient::WorkBuddy,
+            McpClient::Mcode,
+            McpClient::Junie,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -5123,6 +5267,8 @@ mod tests {
             McpClient::QwenCode,
             McpClient::Qoder,
             McpClient::WorkBuddy,
+            McpClient::Mcode,
+            McpClient::Junie,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -5204,6 +5350,83 @@ mod tests {
         );
     }
 
+    /// MiniMax Code reads MCP servers from the `mcpServers` map of the
+    /// `mcp.json` at the root of its data directory, `$MINIMAX_DATA_DIR`
+    /// (default `~/.minimax`), and accepts Claude Code's HTTP shape
+    /// (`type: "http"`, `url`, `headers`) as well as a typed stdio entry
+    /// (mcode 0.8.3 `mcp.json` schema).
+    #[test]
+    fn mcode_writes_a_claude_shaped_http_entry_in_its_data_dir() {
+        let mut args = args_with_token(McpClient::Mcode);
+        args.server_url = Some("http://memory:49374/mcp".into());
+        let entry = build_json_mcp_entry(&args).unwrap();
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], "http://memory:49374/mcp");
+        assert_eq!(
+            entry["headers"]["Authorization"],
+            "Bearer test-token-deadbeef"
+        );
+        assert!(matches!(
+            json_mcp_location(McpClient::Mcode),
+            Some(JsonMcpLocation::RootMcpServers)
+        ));
+        let home = |name: &str| (name == "HOME").then(|| std::ffi::OsString::from("/home/alice"));
+        assert_eq!(
+            mcp_config_path_with(McpClient::Mcode, &home).unwrap(),
+            Path::new("/home/alice/.minimax/mcp.json")
+        );
+        let moved = |name: &str| match name {
+            "HOME" => Some(std::ffi::OsString::from("/home/alice")),
+            "MINIMAX_DATA_DIR" => Some(std::ffi::OsString::from("/data/mcode")),
+            _ => None,
+        };
+        assert_eq!(
+            mcp_config_path_with(McpClient::Mcode, &moved).unwrap(),
+            Path::new("/data/mcode/mcp.json")
+        );
+        let blank = |name: &str| match name {
+            "HOME" => Some(std::ffi::OsString::from("/home/alice")),
+            "MINIMAX_DATA_DIR" => Some(std::ffi::OsString::from("  ")),
+            _ => None,
+        };
+        assert_eq!(
+            mcp_config_path_with(McpClient::Mcode, &blank).unwrap(),
+            Path::new("/home/alice/.minimax/mcp.json")
+        );
+        assert_eq!(
+            minimax_data_dir_at(Path::new("/home/alice"), None),
+            Path::new("/home/alice/.minimax")
+        );
+    }
+
+    /// Junie CLI reads MCP servers from `$JUNIE_HOME/mcp/mcp.json` (default
+    /// `~/.junie/mcp/mcp.json`) under `mcpServers`, with HTTP entries using
+    /// `url` + optional `headers` and omitting `"type"`.
+    #[test]
+    fn junie_writes_plain_http_without_type_and_honors_junie_home() {
+        let mut args = args_with_token(McpClient::Junie);
+        args.server_url = Some("http://memory:49374/mcp".into());
+        let entry = build_json_mcp_entry(&args).unwrap();
+        assert!(
+            entry.get("type").is_none(),
+            "Junie HTTP omits type: {entry:#}"
+        );
+        assert_eq!(entry["url"], "http://memory:49374/mcp");
+        assert_eq!(
+            entry["headers"]["Authorization"],
+            "Bearer test-token-deadbeef"
+        );
+        assert!(matches!(
+            json_mcp_location(McpClient::Junie),
+            Some(JsonMcpLocation::RootMcpServers)
+        ));
+        let custom = mcp_config_path_with(McpClient::Junie, &|key| {
+            (key == "JUNIE_HOME").then(|| std::ffi::OsString::from("/custom/junie"))
+        })
+        .unwrap();
+        assert_eq!(custom, PathBuf::from("/custom/junie/mcp/mcp.json"));
+    }
+
     fn render_for_test(client: McpClient) -> String {
         let args = args_for(client);
         match args.client {
@@ -5220,6 +5443,8 @@ mod tests {
             McpClient::QwenCode => render_qwen_code(&args).unwrap(),
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
             McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Mcode => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Junie => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),
@@ -5286,7 +5511,7 @@ mod tests {
         let config = file_token_config(tmp.path());
         let url = DEFAULT_MCP_URL;
         for &client in <McpClient as clap::ValueEnum>::value_variants() {
-            if matches!(client, McpClient::Pi | McpClient::Dsh | McpClient::Hermes) {
+            if matches!(client, McpClient::Pi | McpClient::Dsh) {
                 continue; // no config file: an extension, and print-only
             }
             let ext = if matches!(client, McpClient::Codex | McpClient::Grok) {
@@ -5501,14 +5726,15 @@ mod tests {
     fn bridge_entries_name_a_data_dir_the_install_was_given() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("client-data");
+        // Hermes resolves the existing parent even before client-data exists.
+        // The Windows runner's TEMP can use an 8.3 alias such as RUNNER~1.
+        let resolved = tmp.path().canonicalize().unwrap().join("client-data");
+        let hermes_dir = crate::commands::path_util::display_path(&resolved);
         let installed = |config: &Config, label: &str| {
             let mut bridges = 0;
             for &client in <McpClient as clap::ValueEnum>::value_variants() {
-                if matches!(
-                    client,
-                    McpClient::Pi | McpClient::Dsh | McpClient::Zcode | McpClient::Hermes
-                ) {
-                    continue; // no config file, print-only, HTTP-only, and YAML print-only
+                if matches!(client, McpClient::Pi | McpClient::Dsh | McpClient::Zcode) {
+                    continue; // no config file, print-only, or HTTP-only
                 }
                 let ext = if matches!(client, McpClient::Codex | McpClient::Grok) {
                     "toml"
@@ -5521,10 +5747,18 @@ mod tests {
                 if text.contains("mcp-bridge") {
                     bridges += 1;
                 }
-                let names_dir = text.contains("--data-dir") && names_path(&text, &data_dir);
+                let expected_dir = if client == McpClient::Hermes {
+                    Path::new(&hermes_dir)
+                } else {
+                    &data_dir
+                };
+                let names_dir = text.contains("--data-dir") && names_path(&text, expected_dir);
                 let expected = match label {
                     "explicit" => text.contains("mcp-bridge"),
-                    "default" => matches!(client, McpClient::Muse | McpClient::Freebuff),
+                    "default" => matches!(
+                        client,
+                        McpClient::Muse | McpClient::Freebuff | McpClient::Hermes
+                    ),
                     _ => false,
                 };
                 assert_eq!(names_dir, expected, "{label} {client:?}: {text}");

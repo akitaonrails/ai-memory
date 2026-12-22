@@ -1088,6 +1088,22 @@ in the selected workspace and project, in bounded batches using
 reports matching tool references in `token_call_tools_prunable` without deleting
 anything.
 
+### Expired inbox mail (`forget-sweep`)
+
+An inbox message sent with `expires_at` (#2857) stops being delivered at that
+instant. The forget sweep of the recipient project then deletes it while it is
+still pending, and reports how many in `expired_messages`; a dry run counts them
+without deleting. Claimed, cancelled and held messages are not touched: claimed
+and cancelled mail stays until `ai-memory message purge` removes it. This pass
+is always on, and changes nothing for mail sent without an expiry.
+
+Broadcast mail (#2855) stays pending after sessions claim it, so the sweep
+deletes it once it has expired however many sessions popped it, and its
+per-session receipts (`agent_message_receipts`) go with it. A receipt also
+leaves with its session (`purge-session`) and with its message under
+`message purge` and `purge-project`; `merge-project` carries receipts along
+with their messages.
+
 ### `backfill-session-summaries`
 
 Sessions that ended before `sessions/<id>.md` pages were written automatically can keep raw capture that `[decay] observation_retention_days` never prunes: they have neither a `summary_page_id` nor a watermark. This command writes the same rule-based page the idle auto-end writes, then stamps both fields in one compare-and-set per session. No LLM call, consolidation job or handoff is created.
@@ -1693,6 +1709,34 @@ with the scope's first page, so a project that first appears while the server is
 running is rebuildable from that moment on, with no restart required. The startup
 backfill still runs on every boot and repairs manifests for scopes already in
 SQLite, including scopes created by older releases.
+
+#### Staged rebuild: a failed reindex is safe to retry (#2658)
+
+`reindex` writes workspace and project rows before it reads the pages, so a
+single page that fails to parse used to leave those rows committed in the live
+database. The clean-store guard then refused the retry (`refusing to reindex
+into a non-empty SQLite store (workspaces=1, projects=1)`) even after the
+operator fixed the offending file, and the only recovery was a second, clean
+data directory.
+
+The rebuild is now **staged**: it builds into a throwaway database in a
+`.reindex-staging-<pid>` directory beside `db/` (same filesystem), reading the
+markdown from the real `wiki/`, and the finished database is published into
+`db/` with a single rename only after the whole rebuild succeeds. This is the
+"publish the SQLite output only on success" option from the issue, and it
+follows the atomic-write invariant the rest of the wiki already uses.
+
+Two properties make this correct and the simplest safe choice. First, the
+clean-store guard runs first and requires **every** table empty, not just
+pages, so a rebuild only ever starts from an empty store and nothing it writes
+is irreplaceable. Second, because the live `db/` is never written until the
+staged rebuild is complete, a failed run leaves it exactly as the guard found
+it — empty — so a corrected retry starts clean with no manual cleanup. A failed
+run also removes its staging directory; a staging directory left by a hard kill
+is inert clutter that the next run clears, never a block on retry. The
+alternative the issue raised — keeping a named failed-rebuild artifact and an
+explicit discard flag — would add operator surface and a new disk state for no
+gain over a rebuild that simply never dirties the live store.
 
 ### Link index repair at startup
 

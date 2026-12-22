@@ -1074,6 +1074,23 @@ totais de uso da sessão (`session_usage`) permanecem intactos. Uma execução d
 simulação (`--dry-run` / `dry_run=true`) relata as referências correspondentes em
 `token_call_tools_prunable` sem excluir nada.
 
+### Mensagens expiradas na caixa de entrada (`forget-sweep`)
+
+Uma mensagem enviada com `expires_at` (#2857) deixa de ser entregue nesse
+instante. A varredura de esquecimento do projeto destinatário então a apaga
+enquanto ainda está pendente e informa quantas em `expired_messages`; um dry run
+as conta sem apagar. Mensagens reivindicadas, canceladas ou em edição não são
+tocadas: as reivindicadas e canceladas ficam até `ai-memory message purge`
+removê-las. Esta etapa está sempre ligada e não muda nada para mensagens
+enviadas sem expiração.
+
+Uma transmissão (#2855) continua pendente depois que sessões a reivindicam,
+então a varredura a apaga quando expira, não importa quantas sessões a
+retiraram, e os recibos por sessão (`agent_message_receipts`) vão junto. Um
+recibo também sai com sua sessão (`purge-session`) e com sua mensagem no
+`message purge` e no `purge-project`; o `merge-project` leva os recibos junto
+com as mensagens.
+
 ### `backfill-session-summaries`
 
 Sessões encerradas antes de as páginas `sessions/<id>.md` passarem a ser gravadas automaticamente podem manter captura bruta que `[decay] observation_retention_days` nunca poda: não têm `summary_page_id` nem watermark. Este comando grava a mesma página determinística do término automático por inatividade e depois carimba os dois campos num compare-and-set por sessão. Não faz chamada de LLM, job de consolidação nem handoff.
@@ -1666,6 +1683,37 @@ com a primeira página do escopo, de modo que um projeto que apareça pela prime
 em execução é reconstruível a partir desse momento, sem necessidade de reinicialização. O backfill
 de inicialização ainda é executado a cada boot e repara manifestos para escopos
 já presentes no SQLite, incluindo escopos criados por versões anteriores.
+
+#### Reconstrução encenada: um reindex que falha é seguro para repetir (#2658)
+
+O `reindex` grava as linhas de espaço de trabalho e de projeto antes de ler as
+páginas, então uma única página que falhe ao ser interpretada deixava essas
+linhas gravadas no banco de dados ativo. A verificação de banco limpo então
+recusava a nova tentativa (`refusing to reindex into a non-empty SQLite store
+(workspaces=1, projects=1)`) mesmo depois de o operador corrigir o arquivo
+problemático, e a única recuperação era um segundo diretório de dados limpo.
+
+A reconstrução agora é **encenada**: ela é montada em um banco de dados
+descartável em um diretório `.reindex-staging-<pid>` ao lado de `db/` (mesmo
+sistema de arquivos), lendo o markdown do `wiki/` real, e o banco de dados
+concluído é publicado em `db/` com um único rename apenas depois que toda a
+reconstrução tiver sucesso. Esta é a opção de "publicar a saída SQLite somente
+em caso de sucesso" levantada na issue, e segue o invariante de escrita atômica
+que o resto do wiki já usa.
+
+Duas propriedades tornam isso correto e a escolha segura mais simples. Primeira,
+a verificação de banco limpo roda antes e exige **todas** as tabelas vazias, não
+apenas as páginas, então uma reconstrução só começa de um banco vazio e nada que
+ela grave é insubstituível. Segunda, como o `db/` ativo nunca é gravado até a
+reconstrução encenada terminar, uma execução que falha o deixa exatamente como a
+verificação o encontrou — vazio — então uma nova tentativa corrigida começa
+limpa, sem limpeza manual. Uma execução que falha também remove seu diretório de
+staging; um diretório de staging deixado por um encerramento abrupto é lixo
+inerte que a próxima execução remove, nunca um bloqueio para a nova tentativa. A
+alternativa levantada pela issue — manter um artefato de reconstrução falha
+identificado e um sinalizador explícito para descartá-lo — acrescentaria
+superfície para o operador e um novo estado em disco sem ganho sobre uma
+reconstrução que simplesmente nunca suja o banco ativo.
 
 ### Reparo do índice de links na inicialização
 

@@ -408,6 +408,7 @@ async fn consumed_by_hook_is_reported_only_to_the_session_that_claimed_it() {
             cwd: None,
             actor_user: Some(owner.clone()),
             origin: None,
+            lineage: None,
         })
         .await
         .expect("receiving session");
@@ -499,6 +500,7 @@ async fn claude_session(
             cwd: Some("/repo".into()),
             actor_user: Some(owner.to_owned()),
             origin: None,
+            lineage: None,
         })
         .await
         .expect("session");

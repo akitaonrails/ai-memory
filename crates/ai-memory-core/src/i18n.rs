@@ -56,26 +56,34 @@ const FIXED_ERRORS: &[(&str, &str)] = &[
 ];
 
 /// Supported human interface languages, serialized as BCP 47 tags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum Language {
     /// English is the compatibility fallback.
     #[default]
-    #[serde(rename = "en", alias = "en-US", alias = "en-GB")]
+    #[serde(rename = "en")]
     English,
     /// Brazilian Portuguese.
-    #[serde(rename = "pt-BR", alias = "pt", alias = "pt_BR")]
+    #[serde(rename = "pt-BR")]
     PortugueseBrazil,
+    /// Argentine Spanish, also served to every other Spanish locale.
+    #[serde(rename = "es-AR")]
+    SpanishArgentina,
 }
 
 impl Language {
     /// All compiled interface languages. Keep router-owned catalogs in sync with this list.
-    pub const ALL: &[Self] = &[Self::English, Self::PortugueseBrazil];
+    pub const ALL: &[Self] = &[
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::SpanishArgentina,
+    ];
 
     /// Canonical HTML/HTTP language tag.
     pub const fn tag(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::PortugueseBrazil => "pt-BR",
+            Self::SpanishArgentina => "es-AR",
         }
     }
 
@@ -137,11 +145,24 @@ impl FromStr for Language {
             "c" | "posix" => Ok(Self::English),
             // Every regional tag gets its language's one catalog, as RFC 4647
             // lookup truncates `en-AU` to `en`; otherwise a browser that asks
-            // for `en-AU,pt;q=0.5` gets Portuguese.
+            // for `en-AU,pt;q=0.5` gets Portuguese. Every Spanish locale gets
+            // the one Spanish catalog.
             tag if tag == "en" || tag.starts_with("en-") => Ok(Self::English),
             tag if tag == "pt" || tag.starts_with("pt-") => Ok(Self::PortugueseBrazil),
-            _ => Err("supported languages: en, pt-BR"),
+            tag if tag == "es" || tag.starts_with("es-") => Ok(Self::SpanishArgentina),
+            _ => Err("supported languages: en, pt-BR, es-AR"),
         }
+    }
+}
+
+/// Config and environment values take the same locale spellings as `--language`
+/// and Accept-Language (`es-MX`, `es_ES.UTF-8`, `pt-br`), not only the
+/// canonical tags.
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -466,7 +487,7 @@ impl Localizer {
     pub fn relative(&self, iso: &str) -> String {
         iso.parse::<jiff::Timestamp>().map_or_else(
             |_| iso.to_owned(),
-            |then| self.age((jiff::Timestamp::now() - then).get_seconds()),
+            |then| self.age((jiff::Timestamp::now() - then).as_secs()),
         )
     }
 
@@ -520,6 +541,9 @@ fn bundle(language: Language) -> FluentBundle<FluentResource> {
         Language::English => unic_langid::LanguageIdentifier::from_str("en").unwrap_or_default(),
         Language::PortugueseBrazil => {
             unic_langid::LanguageIdentifier::from_str("pt-BR").unwrap_or_default()
+        }
+        Language::SpanishArgentina => {
+            unic_langid::LanguageIdentifier::from_str("es-AR").unwrap_or_default()
         }
     };
     let mut bundle = FluentBundle::new_concurrent(vec![tag]);
@@ -616,6 +640,13 @@ fn sources(language: Language) -> [&'static str; 5] {
             include_str!("../locales/pt-BR/cli.ftl"),
             include_str!("../locales/pt-BR/cli-help.ftl"),
             include_str!("../locales/pt-BR/diagnostics.ftl"),
+        ],
+        Language::SpanishArgentina => [
+            include_str!("../locales/es-AR/common.ftl"),
+            include_str!("../locales/es-AR/web.ftl"),
+            include_str!("../locales/es-AR/cli.ftl"),
+            include_str!("../locales/es-AR/cli-help.ftl"),
+            include_str!("../locales/es-AR/diagnostics.ftl"),
         ],
     }
 }
@@ -722,10 +753,41 @@ mod tests {
         ] {
             assert_eq!(value.parse(), Ok(Language::English));
         }
+        for value in [
+            "es-AR",
+            "es_AR.UTF-8",
+            "es",
+            "ES-ar",
+            "es_AR@variant",
+            "es-MX",
+            "es_ES.UTF-8",
+            "es-419",
+        ] {
+            assert_eq!(value.parse(), Ok(Language::SpanishArgentina), "{value}");
+        }
         assert_eq!("pt-PT".parse(), Ok(Language::PortugueseBrazil));
-        for value in ["fr", "eng", "pten", "english"] {
+        for value in ["fr", "est", "eo", "eng", "pten", "english"] {
             assert!(value.parse::<Language>().is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn deserialize_accepts_every_from_str_spelling() {
+        for (value, expected) in [
+            ("es-MX", Language::SpanishArgentina),
+            ("es-419", Language::SpanishArgentina),
+            ("es_ES.UTF-8", Language::SpanishArgentina),
+            ("pt-br", Language::PortugueseBrazil),
+            ("en-US", Language::English),
+        ] {
+            let parsed: Language = serde_json::from_value(value.into()).unwrap();
+            assert_eq!(parsed, expected, "{value}");
+        }
+        assert!(serde_json::from_value::<Language>("fr".into()).is_err());
+        assert_eq!(
+            serde_json::to_value(Language::SpanishArgentina).unwrap(),
+            "es-AR"
+        );
     }
 
     #[test]
@@ -745,6 +807,10 @@ mod tests {
             ("pt-BR;q=NaN", Language::English),
             ("pt-BR;q=2", Language::English),
             ("pt-BR;q=oops", Language::English),
+            ("es-AR, en;q=0.8", Language::SpanishArgentina),
+            ("es-MX,es;q=0.9,en;q=0.8", Language::SpanishArgentina),
+            ("es-419;q=0.9,pt-BR;q=0.8", Language::SpanishArgentina),
+            ("es;q=0.4,pt-BR;q=0.6", Language::PortugueseBrazil),
             ("", Language::English),
         ] {
             assert_eq!(Language::negotiate(header), expected, "{header}");

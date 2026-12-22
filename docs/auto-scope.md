@@ -105,6 +105,7 @@ AI_MEMORY_AUTO_SCOPE__MAX_ENTRIES=8192
 | Auth middleware (rung 2 DB user)                   | `user` ← `users.username`  |
 | MCP request header `X-Memory-Actor-Session-Id`     | `session_id` for tool calls |
 | MCP request `_meta["ai.opencode/sessionID"]` (OpenCode 2) | native lifecycle `session_id` for tool calls, before transport-ID fallback |
+| MCP request `_meta["x-codex-turn-metadata"]` (Codex) | native lifecycle `session_id` for tool calls, only when the server already knows that session (see [Managed launches](#managed-launches)) |
 | MCP request header `Mcp-Session-Id`                | fallback `session_id` for tool calls |
 | Anonymous / no token                               | empty actor → single slot  |
 
@@ -237,6 +238,41 @@ wins, and so does the shared slot of a `single`-mode or hook-less install, so a
 call that routes correctly today is never re-routed. The filled scope is
 authorized like an explicit one and never moves the pointer. A directory that
 resolves to no project sends no headers, and the call keeps today's fallback.
+
+### Managed launches
+
+`ai-memory run` resolves a project before it starts the harness. While that run
+is live, a call that names no scope goes to that project, whichever project was
+active last on the server and wherever the session's own pointer has moved
+(#2620). The server finds the run from the native session id the client already
+sends and the caller's own identity. No configuration is needed, and the client
+never sends a run id.
+
+| MCP wiring | Unscoped calls in a managed session |
+|---|---|
+| Codex over direct HTTP | bound to the run through Codex's per-call metadata; a thread started inside the session with `/new` or `/clear` follows the project its own hooks published until the run links to it |
+| Claude Code or Muse through the session-aware bridge | bound to the run through the forwarded session id, also after `/clear` and `/resume` |
+| OpenCode 2 | bound to the run through its native session metadata |
+| Any client through `mcp-bridge --no-session-id` | the bridge's launch directory, as described above |
+| Any other client on a static HTTP entry, Claude Code included | not bound: the request names no session, so it still reads the last active project |
+
+For the last row, move Claude Code to the bridge with `ai-memory install-mcp
+--client claude-code --session-aware --apply`, or have the client pass
+`workspace` and `project`.
+
+An explicit scope always wins. So does a `cwd` inside another registered
+checkout, or outside the launch directory: that is a destination the caller
+stated. The bound scope is authorized like an explicit one, and it never moves a
+pointer. A finished or lapsed run, another operator's run, and a session that
+two live runs of different projects claim bind nothing, and the call resolves as
+it would without a managed launch. So does a run opened with `--project NAME`
+while the hooks capture the session under the checkout's own project; select the
+project with `--project-id` to pin both.
+
+Codex's id also routes a session that is not managed, through the project its
+own hooks published. An id the server has no record of is ignored, so a Codex
+without hooks keeps resolving as before. The design and the alternatives are in
+[`design-managed-launch-binding.md`](design-managed-launch-binding.md).
 
 Use `per_session` only when your client or bridge can send the same
 opaque session id from the hook payload on each MCP request as

@@ -32,6 +32,7 @@ pub(crate) fn private_page(body: String) -> Response {
 
 mod agents;
 mod api;
+mod api_dashboard;
 mod documentation;
 mod graph;
 mod health;
@@ -204,7 +205,11 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
                 "/w/{workspace}/{project}/graph",
                 get(graph::project_handler),
             )
-            .route("/w/{workspace}/{project}/p/{*path}", get(page::handler))
+            .route(
+                "/w/{workspace}/{project}/p/{*path}",
+                get(page::handler)
+                    .with_state((state.clone(), Arc::new(tokio::sync::Semaphore::new(2)))),
+            )
             .route("/w/{workspace}/{project}/h/{*path}", get(history::handler))
             .route(
                 "/w/{workspace}/{project}/s/{session_id}",

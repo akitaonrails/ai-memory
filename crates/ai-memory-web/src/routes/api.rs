@@ -45,6 +45,30 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             axum::routing::get(search_handler).post(search_post_handler),
         )
         .route(
+            "/search/explain",
+            axum::routing::get(search_explain_handler).post(search_explain_post_handler),
+        )
+        .route(
+            "/workspaces/{workspace}/projects/{project}/usage",
+            axum::routing::get(super::api_dashboard::project_usage_handler),
+        )
+        .route(
+            "/workspaces/{workspace}/projects/{project}/sessions/{session_id}/usage",
+            axum::routing::get(super::api_dashboard::session_usage_handler),
+        )
+        .route(
+            "/workspaces/{workspace}/projects/{project}/sessions/{session_id}/retrievals",
+            axum::routing::get(super::api_dashboard::retrievals_handler),
+        )
+        .route(
+            "/workstreams",
+            axum::routing::get(super::api_dashboard::workstreams_handler),
+        )
+        .route(
+            "/inbox/pending-counts",
+            axum::routing::get(super::api_dashboard::pending_counts_handler),
+        )
+        .route(
             "/workspaces/{workspace}/projects/{project}/history/{*path}",
             axum::routing::get(history_handler),
         )
@@ -119,7 +143,7 @@ async fn json_input_errors(response: Response) -> Response {
 /// the server ever running his grant check. `no-store` forbids the browser
 /// from keeping the body at all, so the authorization/filtering path runs on
 /// every request.
-fn with_no_store(resp: Response) -> Response {
+pub(super) fn with_no_store(resp: Response) -> Response {
     let mut resp = resp;
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -504,6 +528,7 @@ async fn search_handler(
         request,
         super::caller_from_auth(level, viewer),
         &owner_filter_for(actor),
+        false,
     )
     .await
 }
@@ -520,8 +545,59 @@ async fn search_post_handler(
         request,
         super::caller_from_auth(level, viewer),
         &owner_filter_for(actor),
+        false,
     )
     .await
+}
+
+/// `GET /api/v1/search/explain`: the same search as `GET /api/v1/search`,
+/// with the recall trace the `/web/search?explain=1` page shows.
+async fn search_explain_handler(
+    State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Response, Response> {
+    let query = SearchQuery::from_raw(raw_query.as_deref()).map_err(ApiFailure::into_response)?;
+    let request = query
+        .try_into_request()
+        .map_err(ApiFailure::into_response)?;
+    search_with_request(
+        &state,
+        request,
+        super::caller_from_auth(level, viewer),
+        &owner_filter_for(actor),
+        true,
+    )
+    .await
+}
+
+/// `POST /api/v1/search/explain`, the JSON-body form of the route above.
+async fn search_explain_post_handler(
+    State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    Json(request): Json<SearchRequest>,
+) -> Result<Response, Response> {
+    search_with_request(
+        &state,
+        request,
+        super::caller_from_auth(level, viewer),
+        &owner_filter_for(actor),
+        true,
+    )
+    .await
+}
+
+/// The explain form's envelope: the hits, each with its ranking details, the
+/// streams that ran and their wall time.
+#[derive(Serialize)]
+struct ApiSearchExplain {
+    hits: Vec<ApiSearchHit>,
+    streams_active: Vec<&'static str>,
+    timings: Option<ai_memory_store::StreamTimings>,
 }
 
 // A global search is FTS5 over every readable repository, as
@@ -533,6 +609,7 @@ async fn search_with_request(
     request: SearchRequest,
     viewer: ScopeCaller,
     owner: &ai_memory_core::OwnerFilter,
+    explain: bool,
 ) -> Result<Response, Response> {
     let term = request.q.trim().to_owned();
     let limit = request.limit.unwrap_or_else(default_limit).clamp(1, 100);
@@ -564,32 +641,65 @@ async fn search_with_request(
         ));
     }
     if term.is_empty() {
-        return Ok(with_no_store(
-            Json(Vec::<ApiSearchHit>::new()).into_response(),
-        ));
+        return Ok(with_no_store(if explain {
+            Json(ApiSearchExplain {
+                hits: Vec::new(),
+                streams_active: Vec::new(),
+                timings: None,
+            })
+            .into_response()
+        } else {
+            Json(Vec::<ApiSearchHit>::new()).into_response()
+        }));
     }
-    let hits = match mode {
-        SearchMode::Global => state.reader.search_pages(term, limit, viewer).await,
+    let (hits, streams_active, timings) = match mode {
+        SearchMode::Global => {
+            let started = explain.then(std::time::Instant::now);
+            let hits = state
+                .reader
+                .search_pages(term, limit, viewer)
+                .await
+                .map_err(internal_error)?;
+            // The cross-project search is FTS-only, as the web trace says.
+            let timings = started.map(|started| ai_memory_store::StreamTimings {
+                fts_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+                ..ai_memory_store::StreamTimings::default()
+            });
+            (
+                hits.into_iter().map(|hit| (hit, None)).collect(),
+                vec!["fts"],
+                timings,
+            )
+        }
         SearchMode::Scoped(scopes) => {
             let scopes: Vec<(WorkspaceId, ProjectId)> = scopes
                 .iter()
                 .map(|scope| (scope.workspace_id, scope.project_id))
                 .collect();
-            crate::recall::search_scopes(state, &scopes, &term, limit, false, owner, filter)
-                .await
-                .map(|result| result.hits.into_iter().map(|(hit, _)| hit).collect())
+            let result =
+                crate::recall::search_scopes(state, &scopes, &term, limit, explain, owner, filter)
+                    .await
+                    .map_err(internal_error)?;
+            (result.hits, result.streams_active, result.timings)
         }
-    }
-    .map_err(internal_error)?;
+    };
+    let hits = enrich_hits(state, hits, viewer).await?;
 
     // `owner` reaches the hybrid ranker, which attaches an observation excerpt
     // only from a session that filter admits, so both the order and each hit's
     // snippet depend on the caller's identity. `private` alone would let a
     // browser cache replay one actor's hits at the same URL after the
     // credentials switch, so the filtering path must run on every request.
-    Ok(with_no_store(
-        Json(enrich_hits(state, hits, viewer).await?).into_response(),
-    ))
+    Ok(with_no_store(if explain {
+        Json(ApiSearchExplain {
+            hits,
+            streams_active,
+            timings,
+        })
+        .into_response()
+    } else {
+        Json(hits).into_response()
+    }))
 }
 
 #[allow(clippy::result_large_err)] // the handler error is the router's `Response`.
@@ -1162,6 +1272,9 @@ fn serves_handoff_body(
 struct ApiHandoffEntry {
     id: String,
     agent: String,
+    /// Canonical session identifier that created the handoff, or `null` when
+    /// created without an attributed session.
+    from_session_id: Option<String>,
     at: String,
     state: String,
     /// Prompt-derived text, withheld from a caller the server can neither name
@@ -1186,6 +1299,10 @@ struct ApiHandoffEntry {
     /// Operator that consumed it, when it has been accepted.
     #[serde(skip_serializing_if = "Option::is_none")]
     accepted_by: Option<String>,
+    /// Agent harness kind that consumed it, or `null` when unaccepted.
+    accepted_by_agent: Option<String>,
+    /// Canonical session identifier that consumed it, or `null` when unrecorded.
+    accepted_by_session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     accepted_at: Option<String>,
 }
@@ -1287,6 +1404,7 @@ async fn handoffs_handler(
         .map(|h| ApiHandoffEntry {
             id: h.scope.id.to_string(),
             agent: h.origin.from_agent.as_str().to_owned(),
+            from_session_id: h.origin.from_session_id.map(|id| id.to_string()),
             at: h.lifecycle.created_at.to_string(),
             state: h.lifecycle.state.as_str().to_owned(),
             summary: with_body.then_some(h.content.summary),
@@ -1297,6 +1415,8 @@ async fn handoffs_handler(
             cwd: h.origin.cwd,
             owner: h.origin.owner_user,
             accepted_by: h.lifecycle.accepted_by_user,
+            accepted_by_agent: h.lifecycle.accepted_by.map(|a| a.as_str().to_owned()),
+            accepted_by_session: h.lifecycle.accepted_by_session.map(|id| id.to_string()),
             accepted_at: h.lifecycle.accepted_at.map(|t| t.to_string()),
         })
         .collect();
@@ -1377,8 +1497,8 @@ async fn project_overview_handler(
 const SESSION_LIST_MAX_LIMIT: usize = 100;
 pub(crate) const SESSION_OBSERVATIONS_MAX_LIMIT: usize = 200;
 pub(crate) const SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS: usize = 4_000;
-const SESSION_OBSERVATIONS_MIN_BODY_CHARS: usize = 200;
-const SESSION_OBSERVATIONS_MAX_BODY_CHARS: usize = 16_384;
+pub(crate) const SESSION_OBSERVATIONS_MIN_BODY_CHARS: usize = 200;
+pub(crate) const SESSION_OBSERVATIONS_MAX_BODY_CHARS: usize = 16_384;
 
 async fn sessions_handler(
     State(state): State<Arc<WebState>>,
@@ -1536,7 +1656,7 @@ pub(crate) fn cap_body(body: &str, max_chars: usize) -> String {
 ///
 /// Every `/api/v1` route is a GET, so the whole surface needs exactly
 /// [`ai_memory_store::ProjectAccess::Read`] and no caller has to choose a level.
-async fn lookup_project(
+pub(super) async fn lookup_project(
     state: &WebState,
     workspace: &str,
     project: &str,
@@ -1583,11 +1703,11 @@ async fn lookup_named_project(
 
 async fn enrich_hits(
     state: &WebState,
-    hits: Vec<PageHit>,
+    hits: Vec<(PageHit, Option<ai_memory_store::SearchExplain>)>,
     caller: ScopeCaller,
 ) -> Result<Vec<ApiSearchHit>, Response> {
     let mut out = Vec::with_capacity(hits.len());
-    for hit in hits {
+    for (hit, explain) in hits {
         if let Some(meta) = state
             .reader
             .page_meta_by_id(hit.id, caller)
@@ -1602,18 +1722,19 @@ async fn enrich_hits(
                 snippet: ai_memory_store::highlighted_snippet_html(&hit.snippet),
                 title: hit.title,
                 workspace: meta.workspace_name,
+                explain,
             });
         }
     }
     Ok(out)
 }
 
-fn internal_error(e: impl std::fmt::Display) -> Response {
+pub(super) fn internal_error(e: impl std::fmt::Display) -> Response {
     tracing::error!(error = %e, "web API internal error");
     json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 
-fn not_found(message: impl Into<String>) -> Response {
+pub(super) fn not_found(message: impl Into<String>) -> Response {
     json_error(StatusCode::NOT_FOUND, message)
 }
 
@@ -1920,6 +2041,10 @@ struct ApiSearchHit {
     kind: String,
     snippet: String,
     rank: f64,
+    /// Ranking details, on `/search/explain` for a project or `scopes`
+    /// search only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explain: Option<ai_memory_store::SearchExplain>,
 }
 
 #[derive(Debug, Serialize)]

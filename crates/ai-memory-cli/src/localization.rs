@@ -116,6 +116,17 @@ pub(crate) fn diagnostic(i18n: &Localizer, text: impl std::fmt::Display) -> Stri
     crate::commands::show::terminal_text(&i18n.diagnostic(&text.to_string()))
 }
 
+/// Whether a confirmation answer means yes in any shipped interface language:
+/// `y`/`yes`, Portuguese `s`/`sim`, or Spanish `s`/`si`/`sí`, ignoring case and
+/// surrounding whitespace. One list keeps every prompt accepting the same words
+/// whatever language rendered it.
+pub(crate) fn is_affirmative(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "y" | "yes" | "s" | "sim" | "si" | "sí"
+    )
+}
+
 /// A catalog line printed by `ai-memory run` and the commands that recover,
 /// resume or report its workstreams. Their values are server or transcript
 /// text (workstream, project and session names, journaled failure reasons),
@@ -245,6 +256,19 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    #[test]
+    fn is_affirmative_accepts_yes_in_every_shipped_language() {
+        for yes in [
+            "y", "Y", "yes", "YES\n", " Yes ", "s", "S", "sim", "SIM", "si", "Si", "sí", "Sí",
+            "SÍ\n",
+        ] {
+            assert!(is_affirmative(yes), "{yes:?}");
+        }
+        for other in ["", "n", "no", "não", "nao", "sin", "yess", "1", "sí sí"] {
+            assert!(!is_affirmative(other), "{other:?}");
+        }
+    }
+
     /// GHSA-6pmr item 3: a configuration parse error echoes the offending
     /// source line, which can hold the bearer. `failure_report` is the single
     /// place every fatal error leaves the process, so it must redact the
@@ -363,7 +387,7 @@ mod tests {
             anyhow::anyhow!("unknown variant `x\u{1b}]52;c;cHduZWQ=\u{7}`")
                 .context("decoding caf\u{e9} \u{202e}reply")
         };
-        for language in [Language::English, Language::PortugueseBrazil] {
+        for &language in Language::ALL {
             let report = failure_report(&localize_failure(failure(), language));
             assert!(
                 !report.contains(['\u{1b}', '\u{7}', '\u{202e}']),
@@ -395,7 +419,7 @@ mod tests {
             format!("{error:#}").contains('\u{1b}'),
             "control: serde quotes the decoded value"
         );
-        for language in [Language::English, Language::PortugueseBrazil] {
+        for &language in Language::ALL {
             let line = diagnostic(
                 &Localizer::new(language),
                 format!("decoding reply ({error:#})"),
@@ -426,10 +450,10 @@ mod tests {
 
     /// #2010: a catalog line around `ai-memory run` quotes a workspace,
     /// project or workstream name the server returned; each value prints
-    /// inert in both languages.
+    /// inert in every shipped language.
     #[test]
     fn run_catalog_lines_neutralize_their_values() {
-        for language in [Language::English, Language::PortugueseBrazil] {
+        for &language in Language::ALL {
             let line = format(
                 &Localizer::new(language),
                 "cli-workstreams-managed-workstreams-for-workspace-project",

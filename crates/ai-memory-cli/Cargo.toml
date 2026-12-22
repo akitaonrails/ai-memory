@@ -57,6 +57,8 @@ dirs.workspace = true
 figment.workspace = true
 flate2.workspace = true
 fs2.workspace = true
+shlex.workspace = true
+pulldown-cmark.workspace = true
 http.workspace = true
 libc.workspace = true
 # `transport-streamable-http-client-reqwest` pulls reqwest in with no TLS backend
@@ -87,6 +89,7 @@ rmcp = { workspace = true, features = [
 # rmcp's choice above is the whole TLS setup.
 reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false }
 rustls = { workspace = true }
+rusqlite.workspace = true
 serde.workspace = true
 serde-saphyr = { workspace = true, features = ["deserialize"] }
 serde_json.workspace = true
@@ -115,7 +118,6 @@ git2.workspace = true
 ruzstd.workspace = true
 tempfile.workspace = true
 rstest.workspace = true
-rusqlite.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
@@ -123,8 +125,11 @@ tokio = { workspace = true, features = ["test-util"] }
 workspace = true
 
 [target."cfg(windows)".dependencies]
-windows-registry = "0.100.0"
+windows-registry = "0.101.0"
 # Stable, safe process creation with an explicit inherited-handle list. std's
 # corresponding Windows APIs are still unstable at our minimum Rust version.
 # Pinned exact: a new 0.1.x is vetted before it ships in a release.
 win-custody = "=0.1.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix.workspace = true

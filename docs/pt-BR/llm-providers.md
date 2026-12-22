@@ -58,6 +58,7 @@ Padrões recomendados:
 | `copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat via `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN`; requer uma assinatura do Copilot. |
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
 | `vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini via Vertex AI, faturados em um projeto do Google Cloud (créditos do Cloud são aceitos). Usa Application Default Credentials do `gcloud`; sem chave de API. |
+| `bedrock` | `global.openai.gpt-6-luna` | Qualquer modelo de chat do Bedrock pela Converse API, faturado em uma conta AWS (créditos da AWS são aceitos). Usa uma chave de API do Bedrock em `AWS_BEARER_TOKEN_BEDROCK` e `AWS_REGION`; sem AWS SDK. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
 | `openai-compat` | sem padrão | OpenRouter, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
@@ -145,6 +146,75 @@ export GOOGLE_CLOUD_PROJECT=my-project
 export AI_MEMORY_LLM_PROVIDER=vertex
 ai-memory llm-test --provider vertex --model gemini-3.5-flash --prompt "Reply with OK"
 ```
+
+`bedrock` chama a
+[Converse API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+do Amazon Bedrock em `bedrock-runtime`, o formato de requisição que funciona
+para todos os modelos de chat que o Bedrock oferece. O consumo é faturado na
+conta AWS dona da chave, então créditos da AWS cobrem o uso. A autenticação é
+uma [chave de API do Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html)
+em `AWS_BEARER_TOKEN_BEDROCK`, a variável que os SDKs da AWS leem, enviada como
+`Authorization: Bearer`. Chaves de acesso, perfis e assinatura SigV4 não são
+aceitos. Uma chave de curto prazo dura no máximo 12 horas e só funciona na
+região em que foi criada; uma de longo prazo dura até a expiração definida.
+Chaves de API só existem em
+[algumas regiões](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-supported.html).
+
+- `AWS_REGION`, senão `AWS_DEFAULT_REGION`, escolhe o host,
+  `https://bedrock-runtime.<região>.amazonaws.com`. Não há região padrão: a
+  construção do provedor falha com uma mensagem que cita `AWS_REGION`.
+- `AI_MEMORY_LLM_BASE_URL` (`llm_base_url`) substitui esse host, para um
+  endpoint FIPS (`https://bedrock-runtime-fips.us-east-1.amazonaws.com`) ou um
+  endpoint de interface de VPC.
+- `AI_MEMORY_LLM_MODEL` usa por padrão `global.openai.gpt-6-luna`, o GPT-6 Luna
+  pelo perfil de inferência global entre regiões: o modelo de baixo custo da
+  OpenAI para trabalho de alto volume, disponível em todas as regiões
+  comerciais. O GovCloud não tem perfil global, então use um modelo `us-gov.`
+  lá. Qualquer id de modelo (`amazon.nova-lite-v1:0`), perfil de inferência
+  (`global.anthropic.claude-haiku-5-5`, `us.…`, `eu.…`) ou ARN de perfil de
+  inferência que atenda a Converse também funciona. O
+  [cartão do modelo](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html)
+  lista os ids e as APIs de cada modelo. A identidade IAM por trás da chave
+  precisa de `bedrock:InvokeModel` no perfil e, para os modelos da OpenAI, no
+  projeto padrão da conta (`arn:aws:bedrock:<região>:<conta>:project/default`).
+
+A saída estruturada usa uma única ferramenta `result`. Claude e Nova recebem
+`toolChoice` forçado nela. A Converse rejeita a escolha forçada em todos os
+outros modelos, então eles ficam em `auto` e podem responder com o JSON em
+texto, que é interpretado da mesma forma. Modelos Claude que rejeitam
+`temperature` diferente do padrão ou uma ferramenta forçada na API da
+Anthropic recebem o mesmo tratamento aqui. `AI_MEMORY_LLM_REASONING_EFFORT` não
+é enviado, e os embeddings não mudam: `bedrock` cobre apenas o provedor de
+chat. Em `[[llm_fallbacks]]`, `bedrock` lê a chave de `api_key_env` como
+`anthropic`, e o host de `base_url`, senão da região.
+
+```bash
+export AWS_BEARER_TOKEN_BEDROCK=...        # Console do Bedrock > API keys
+export AWS_REGION=us-east-1
+export AI_MEMORY_LLM_PROVIDER=bedrock
+ai-memory llm-test --provider bedrock --model global.openai.gpt-6-luna --prompt "Reply with OK"
+```
+
+Tanto `gemini` quanto `vertex` respeitam `AI_MEMORY_LLM_REASONING_EFFORT`
+(`llm_reasoning_effort`): modelos Gemini 3 e Gemini 4 mapeiam o valor para
+`generationConfig.thinkingConfig.thinkingLevel` (limitado aos níveis publicados
+por modelo: `LOW`/`MEDIUM`/`HIGH`/`XHIGH` em `gemini-4-neon` e
+`gemini-4-hydrogen`, `LOW`/`MEDIUM`/`HIGH` em `gemini-4-carbon`,
+`gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.7-flash` e `gemini-3.1-pro`,
+`MINIMAL`/`LOW`/`MEDIUM`/`HIGH` em `gemini-3-flash`, `gemini-3.1-flash-lite`,
+`gemini-3.5-flash`, `gemini-3.5-flash-lite` e `gemini-3.6-flash`, e
+`LOW`/`HIGH` em `gemini-3-pro`), enquanto modelos Gemini 2.5 mapeiam para
+`thinkingBudget` (`0` para `none` em 2.5 Flash / Flash-Lite, `1024` para
+`minimal`/`low` e `none` em 2.5 Pro, `8192` para `medium`, `24576` para `high`
+ou superior). Deixar `llm_reasoning_effort` indefinido mantém os padrões
+atuais: `thinkingBudget: 0` em `gemini-2.5-flash` (incluindo `-lite`),
+`gemini-3.5-flash` (não-lite) e `gemini-3.8-flash` (não-lite), e omitido nos
+demais modelos para que o padrão do modelo seja usado. Defina
+`llm_reasoning_effort = "low"` ao usar `gemini-4-hydrogen` ou `gemini-4-neon`
+para consolidação ou auto-improve, evitando gastar o orçamento padrão `HIGH` de
+pensamento em cada chamada. Tokens de pensamento contam dentro de
+`maxOutputTokens`, portanto elevar o esforço em cargas estruturadas pode exigir
+um orçamento de saída maior.
 
 O modo `file` de armazenamento de credenciais do Codex é aceito. `auto` funciona apenas quando sua
 credencial efetiva estiver presente em `auth.json`; credenciais somente de chaveiro (keyring) e efêmeras
@@ -487,6 +557,10 @@ parâmetros de amostragem não padrão. O `llm-test` envia o mesmo valor represe
 que o pipeline normal antes que o provedor aplique essa regra de
 compatibilidade.
 
+`llm_temperature` (`AI_MEMORY_LLM_TEMPERATURE`) substitui esses valores por carga de trabalho
+para todos os provedores, `llm-test` incluído, quando um endpoint aceita apenas
+sua temperatura padrão. A regra do Claude acima ainda a descarta.
+
 **⚠️ Não oficial e contrário às políticas de uso da Anthropic. Use por sua conta e risco;
 isso pode fazer com que sua conta sofra limitação de taxa (rate-limit) ou seja banida. Veja
 [o aviso em `docs/install.md`](install.md#anthropic-via-claude-subscription-oauth).**
@@ -593,17 +667,40 @@ ao provedor configurado; todos os valores são codificados em JSON e tratados co
 dados não confiáveis. Um tempo limite esgotado, erro do provedor ou conjunto de pontuações incompleto/inválido
 preserva a ordem normal. O tempo limite é de 20 segundos por consulta; aumente-o com
 `AI_MEMORY_RERANK_TIMEOUT_SECS` (ou `rerank_timeout_secs` em `config.toml`)
-quando um provedor lento ou uma cadeia de fallback precisar de mais tempo para responder. `global=true` e ocorrências
+quando um provedor lento ou uma cadeia de fallback precisar de mais tempo para responder. Para dar menos trabalho ao reranker,
+reduza `AI_MEMORY_RERANK_OVERFETCH` (ou `rerank_overfetch`): ele pontua essa quantidade de
+candidatos por resultado pedido, `3` por padrão e `1` no mínimo, e o número de resultados
+retornados não muda. Um conjunto menor pode deixar de fora uma página relevante em posição mais baixa.
+Com `explain=true`, `timings.rerank_candidates` informa quantos foram selecionados. `global=true` e ocorrências
 suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas de LLM em todo o servidor compartilham `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, padrão `4`, limitado a `1..=64`); quando `>= 2`, o escalonador reserva um slot de primeiro plano para `rerank` e `query-answer` para que consolidação ou lint em segundo plano não bloqueiem consultas interativas, e chamadas saturadas de `rerank` mantêm sua classificação local sem aguardar.
 
+Por padrão o reranker LLM pede um objeto `{"candidate": n, "relevance": x}`
+por candidato. `rerank_llm_format = "array"` (ou
+`AI_MEMORY_RERANK_LLM_FORMAT=array`) pede em vez disso um número por candidato,
+na ordem em que os candidatos são numerados, `{"scores": [0.1, 0.9, 0.3]}`, o
+que faz o modelo gerar menos tokens. O prompt, a escala `[0, 1]` e os candidatos
+enviados continuam os mesmos. Um valor só pode ser associado ao seu candidato
+pela posição, então uma resposta com valores a menos ou a mais, ou com qualquer
+valor fora de `[0, 1]`, é rejeitada inteira e a consulta mantém a ordem anterior
+ao rerank. A opção é opt-in enquanto sua qualidade não foi medida: um array bem
+formado ainda pode ordenar os candidatos errado, então compare-o nas suas
+próprias consultas antes de depender dele. Os outros rerankers a ignoram e
+registram um aviso na inicialização.
+
 `reranker = "decisions-choice"` (ou `AI_MEMORY_RERANKER=decisions-choice`) envia uma requisição tipada `POST /v1/decisions` à OpenAI para cada consulta elegível. Requer `OPENAI_API_KEY` pelo resolvedor de autenticação existente e um `llm_model` explícito, sem precisar de provedor generativo. A requisição contém uma pergunta Choice sobre os IDs candidatos, com os mesmos orçamentos de consulta/título/trecho e limite de 30 candidatos (corpo limitado a 64 KiB e resposta a 1 MiB). Tempos esgotados, recusas, erros HTTP e probabilidades malformadas mantêm a ordem local, sem novas tentativas ou redirecionamentos. A chave vai apenas para `https://api.openai.com:443`; `llm_base_url` pode selecionar uma origem IP HTTP de loopback para testes (sem cabeçalho Authorization), ignorando configurações herdadas de proxy. Como probabilidades Choice expressam competição relativa dentro do conjunto candidato e não relevância calibrada, deixe `min_relevance` indefinido globalmente, nos marcadores de projeto e nas chamadas individuais com este backend. Para um endpoint externo de avaliação, consulte o [adaptador Jev](jev-reranker-adapter.md).
+
+Para chegar ao Decisions por um gateway, adicione uma tabela [`[rerank_endpoint]`](../config-properties.md#rerank_endpoint) com a `url` completa do gateway, o `model` (ou apelido) a pedir e `api_key_env`, o nome da variável com a credencial do gateway. A URL é usada como está, caminho incluído, e precisa ser `https`, ou `http` para um IP de loopback; `api_key_env` é obrigatório, exceto para um IP de loopback. Nesse caminho só a credencial nomeada é enviada, `OPENAI_API_KEY` e `llm_model` não são lidos, e uma resposta com um modelo diferente do apelido pedido é aceita (gateways resolvem apelidos) e registrada no log em nível debug. Sem a tabela nada muda: a chave continua indo só para `https://api.openai.com:443` e o modelo da resposta precisa ser igual a `llm_model`.
+
+`reranker = "gemini-decisions"` (ou `AI_MEMORY_RERANKER=gemini-decisions`) envia uma requisição tipada `POST /v1beta/decisions` para a Gemini Developer API (`https://generativelanguage.googleapis.com:443`) usando `gemini-decision-1` e `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`) no cabeçalho `x-goog-api-key`, sem precisar de provedor generativo nem ler `llm_model` ou `llm_base_url`. O Vertex AI não expõe a Decisions API; apenas a Gemini Developer API (`v1beta/decisions`) é suportada diretamente. Cada consulta elegível envia uma entrada JSON compartilhada (`query` e candidatos numerados a partir de 1 com títulos e trechos limitados, sem enviar IDs internos de versão de página) e até 30 perguntas `score` de 4 níveis em paralelo (`c1`..`cN`) avaliadas em uma única passagem com zero tokens de saída. Cada pontuação esperada em `[0, 3]` é normalizada para `[0, 1]` dividindo por `3.0`, gerando relevâncias calibradas por candidato compatíveis com `min_relevance`. O adaptador aplica os mesmos limites de 64 KiB na requisição e 1 MiB na resposta, `rerank_timeout_secs`, slot de LLM de primeiro plano, telemetria da carga `rerank` (contabilizando `usage.total_input_tokens` validado e `0` tokens de saída mesmo quando `prompt_feedback.block_reason` bloqueia o prompt ou uma resposta vem malformada), desvio de proxy, ausência de retentativas e recusa de redirecionamentos do Decisions Choice. Para usar um gateway (ou substituir o modelo), configure [`[rerank_endpoint]`](../config-properties.md#rerank_endpoint): a URL é usada como escrita em `https` (ou `http` para IP de loopback) e apenas a credencial nomeada em `api_key_env` é enviada em `x-goog-api-key` (`GEMINI_API_KEY` e `GOOGLE_API_KEY` nunca são substituídas).
+
+`reranker = "rerank-api"` (ou `AI_MEMORY_RERANKER=rerank-api`) envia um `POST` por consulta elegível à URL que `[rerank_endpoint]` nomeia, no formato documentado pela API de rerank v2 da Cohere: `{"model", "query", "documents", "top_n"}`, em que cada documento é o título e o trecho limitados e `top_n` é o tamanho do conjunto. Jina, vLLM (`/rerank`, `/v1/rerank`, `/v2/rerank`) e OpenRouter (`/api/v1/rerank`) aceitam o mesmo formato; a API própria da Voyage e o `/rerank` nativo do Text Embeddings Inference usam outros nomes de campo. `results[].index` e `results[].relevance_score` da resposta viram as pontuações. A Cohere documenta `relevance_score` como normalizado em `[0, 1]`, então `min_relevance` funciona com ele; uma pontuação fora dessa faixa (logits brutos de um modelo servido sem a ativação sigmoide), ou um índice ausente, duplicado ou fora da faixa, faz a chamada falhar e mantém a ordem local. A tabela exige `url` e `model`; `api_key_env` é obrigatório, exceto para um IP de loopback, e a chave de outro provedor nunca é usada no lugar. O adaptador usa os mesmos limites de requisição, o teto de 1 MiB na resposta, `rerank_timeout_secs`, o slot de LLM de primeiro plano, a telemetria da carga `rerank`, o desvio de proxy e a recusa de redirecionamentos do Decisions Choice.
 
 `reranker = "local"` (apelido `"hs-rerank-1"` ou `AI_MEMORY_RERANKER=local`) executa no processo em CPU, via Candle seguro, o cross-encoder multilíngue `hindsight-ai/hs-rerank-1` (MIT, 114M parâmetros, ModernBERT em `en`, `es`, `fr`, `de`, `pt`, `ja`, `ko` e `zh`, fixado na revisão `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`). Não requer chave de API, provedor generativo nem saída de dados. Quando ativado, `ai-memory serve` baixa o pacote de ~250 MB (`model.safetensors`, `tokenizer.json`, `config.json`) uma única vez em `<data_dir>/models/hs-rerank-1/` e verifica os três digests SHA-256 em memória antes de construir o modelo; hosts offline podem posicionar os três arquivos fixados diretamente lá, enquanto o padrão `reranker = unset` não baixa nada. Cada par `(query, title + snippet)` usa os mesmos orçamentos de bytes de `llm` (`1.000` / `200` / `600` bytes, limitado a `1.024` tokens) e produz uma pontuação sigmoide calibrada em `[0, 1]` compatível com `min_relevance` (`123 ms` de mediana para 10 candidatos e `208 ms` para 20 candidatos em CPU AMD Ryzen 9 7950X3D). Chamadas são registradas na linha `rerank` e no anel `recent_runs` mesmo sem provedor generativo configurado.
 
 ## Telemetria de carga de trabalho
 
 `ai-memory status --json` (a resposta protegida por root de `GET /admin/status`)
-inclui `providers.llm_workloads` sempre que um provedor generativo estiver configurado ou após uma chamada direta a Decisions Choice ou ao reranker local, junto com `providers.llm_scheduler` (capacidade de slots, contagens em andamento de primeiro/segundo plano e eventos de saturação) e o anel delimitado de 50 entradas `providers.recent_runs` (também exibido em `/web/health`). Choice e `reranker = "local"` registram suas chamadas na linha `rerank` existente mesmo sem provedor generativo. Uso validado informado continua contabilizado quando a resposta é recusada ou inválida; um envelope de modelo ou uso inválido não fornece contagem confiável de tokens. Os
+inclui `providers.llm_workloads` sempre que um provedor generativo estiver configurado ou após uma chamada direta a Decisions Choice, Gemini Decisions, `rerank-api` ou ao reranker local, junto com `providers.llm_scheduler` (capacidade de slots, contagens em andamento de primeiro/segundo plano e eventos de saturação) e o anel delimitado de 50 entradas `providers.recent_runs` (também exibido em `/web/health`). Choice, Gemini Decisions, `rerank-api` e `reranker = "local"` registram suas chamadas na linha `rerank` existente mesmo sem provedor generativo. Uso validado informado continua contabilizado quando a resposta é recusada ou inválida; um envelope de modelo ou uso inválido não fornece contagem confiável de tokens. Os
 rótulos fechados são `unspecified`, `consolidation`, `rerank`, `auto-improve`,
 `bootstrap`, `query-answer`, `lint`, `profile`, `dream` e `experience`.
 Cada linha informa chamadas durante a vida útil do processo, sucessos e erros, latência
@@ -651,6 +748,12 @@ para o endpoint padrão do provedor de embeddings. Tanto o caminho exclusivo por
 quanto o híbrido aplicam o mesmo ajuste delimitado de autoridade de página após a geração
 de candidatos; os embeddings melhoram o recall de relevância, mas não decidem qual fonte
 é canônica.
+
+Quando uma chave fica sem crédito ou atinge o limite de taxa, o embedder pode passar
+para chaves reserva do mesmo provedor: liste os nomes das variáveis de ambiente delas em
+`embedding_fallback_api_key_envs`. Os vetores mantêm a mesma identidade
+`{provider, model, dim}`, então nada é reprocessado. Veja
+[Fallback de chave de API dos embeddings](llm-provider-fallback.md#fallback-de-chave-de-api-dos-embeddings).
 
 Modelos de embedding assimétricos, treinados com uma instrução diferente para
 consultas e para o texto que está sendo indexado, precisam que essa instrução seja adicionada ao

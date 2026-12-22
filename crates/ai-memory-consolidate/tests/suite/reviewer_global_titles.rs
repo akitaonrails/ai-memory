@@ -126,6 +126,7 @@ async fn session(fx: &Fixture, project: ProjectId) -> SessionId {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

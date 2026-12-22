@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, ManagedRunId, SessionId};
+use ai_memory_core::{AgentKind, ManagedRunId, SessionId, lower_hex};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::{
     CaptureDecision, CaptureDisposition, CaptureMode, CapturePolicy, CaptureSource, FILE_FIELD_KEY,
@@ -75,6 +75,10 @@ const SESSION_ORIGIN_ENV: &str = "AI_MEMORY_SESSION_ORIGIN";
 /// Per-execution opt-out of the automatic handoff (#1951): a falsy value
 /// (`off`, `0`, `false`, `no`) keeps this session from leaving a baton.
 const AUTO_HANDOFF_ENV: &str = "AI_MEMORY_AUTO_HANDOFF";
+/// Conversation lineage a launcher declares (#2702) when one folder hosts
+/// several concurrent conversations. Inherited execution context, like
+/// `AI_MEMORY_RUN_ID`; only a key `SessionLineage::parse` accepts is forwarded.
+const LINEAGE_ENV: &str = "AI_MEMORY_LINEAGE";
 /// Backlog size at which `post-tool-use` does a mid-session catch-up drain, so a
 /// light session pays only a `read_dir`. Override via the env var above.
 const DEFAULT_INCREMENTAL_THRESHOLD: usize = 32;
@@ -195,6 +199,12 @@ fn compute_session_usage(
         AgentKind::AntigravityCli => {
             let session_id = session_id?;
             super::session_usage::read_antigravity_usage(data_dir, session_id)
+        }
+        AgentKind::Junie => {
+            let session_id = session_id?;
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, session_id)?;
+            super::session_usage::extract_junie_usage(&events)
         }
         _ => None,
     }
@@ -344,6 +354,11 @@ fn compute_backfill_usage(
         }
         AgentKind::AntigravityCli => {
             super::session_usage::read_antigravity_usage(data_dir, old_session_id)
+        }
+        AgentKind::Junie => {
+            let junie_home = super::install_mcp::junie_home().ok()?;
+            let events = super::session_usage::locate_junie_events(&junie_home, old_session_id)?;
+            super::session_usage::extract_junie_usage(&events)
         }
         _ => None,
     }
@@ -530,10 +545,9 @@ fn briefed_marker_path(
 fn briefed_session_key(agent: &str, session_id: Option<&str>, cwd: Option<&str>) -> String {
     session_id.map_or_else(
         || {
-            format!(
-                "{:x}",
-                Sha256::digest(format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes())
-            )
+            lower_hex(Sha256::digest(
+                format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes(),
+            ))
         },
         sanitize_briefed_key,
     )
@@ -1018,7 +1032,10 @@ fn payload_has_session_id(raw: &serde_json::Value) -> bool {
 /// shares one stable id. Agents whose payloads always carry an id never touch
 /// this path.
 fn agent_needs_session_id_state(agent_kind: AgentKind) -> bool {
-    matches!(agent_kind, AgentKind::Devin | AgentKind::Zcode)
+    matches!(
+        agent_kind,
+        AgentKind::Devin | AgentKind::Zcode | AgentKind::Junie
+    )
 }
 
 fn session_id_query_suffix(
@@ -1029,7 +1046,19 @@ fn session_id_query_suffix(
     session_id_pin: Option<&str>,
 ) -> String {
     let agent_kind = AgentKind::from_wire(agent);
-    if !agent_needs_session_id_state(agent_kind) || payload_has_session_id(raw) {
+    if !agent_needs_session_id_state(agent_kind) {
+        return String::new();
+    }
+    if payload_has_session_id(raw) {
+        // Junie sends `session_id` on `SessionStart` and `UserPromptSubmit`,
+        // while subsequent tool/stop/end events may omit it. Persist the
+        // native id whenever a payload carries one so later events without one
+        // stay correlated to the same session.
+        if agent_kind == AgentKind::Junie
+            && let (_, Some(native_id)) = canonical_context_for_agent(agent_kind, raw)
+        {
+            store_session_id(data_dir, agent_kind, &native_id);
+        }
         return String::new();
     }
     if let Some(session_id) = session_id_pin {
@@ -1094,6 +1123,14 @@ fn resolve_hook_cwd_with(
         extract_cwd(raw)
             .or_else(|| env_lookup(QODER_PROJECT_DIR_ENV))
             .filter(|s| !s.trim().is_empty())
+    } else if agent_kind == AgentKind::MinimaxCode {
+        // MiniMax Code exports `MINIMAX_PROJECT_DIR` into plugin hook
+        // subprocesses (`@minimax-ai/code` 0.8.3); its process cwd is never
+        // used as a fallback.
+        let mut env_lookup = env_lookup;
+        extract_cwd(raw)
+            .or_else(|| env_lookup(MINIMAX_PROJECT_DIR_ENV))
+            .filter(|s| !s.trim().is_empty())
     } else {
         extract_cwd(raw).filter(|s| !s.trim().is_empty())
     }
@@ -1107,6 +1144,9 @@ const QWEN_PROJECT_DIR_ENV: &str = "QWEN_PROJECT_DIR";
 
 /// The project directory Qoder exports to hook subprocesses.
 const QODER_PROJECT_DIR_ENV: &str = "QODER_PROJECT_DIR";
+
+/// The project directory MiniMax Code exports to plugin hook subprocesses.
+const MINIMAX_PROJECT_DIR_ENV: &str = "MINIMAX_PROJECT_DIR";
 
 fn cwd_query_suffix(
     agent: &str,
@@ -1270,6 +1310,33 @@ fn session_origin_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<S
         })
 }
 
+/// `&lineage=<key>` when the launcher set a valid `AI_MEMORY_LINEAGE` (#2702).
+/// An invalid value is never sent: the hook writes one bounded line to
+/// `diagnostics` (the value itself is not echoed) and carries on, so a typo
+/// costs the lineage, never the event.
+fn lineage_query_suffix_with(
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
+    diagnostics: &mut impl std::io::Write,
+) -> String {
+    // Unset and blank both mean "no lineage", silently.
+    let Some(raw) = env_lookup(LINEAGE_ENV).filter(|raw| !raw.trim().is_empty()) else {
+        return String::new();
+    };
+    match ai_memory_core::SessionLineage::parse(&raw) {
+        Some(lineage) => format!("&lineage={}", url_encode(lineage.as_str())),
+        None => {
+            let _ = writeln!(
+                diagnostics,
+                "ai-memory hook: ignoring {LINEAGE_ENV} ({} bytes): use 1-{} characters of \
+                 A-Z a-z 0-9 . _ : -",
+                raw.len(),
+                ai_memory_core::SessionLineage::MAX_LEN
+            );
+            String::new()
+        }
+    }
+}
+
 /// `&auto_handoff=0` when `AI_MEMORY_AUTO_HANDOFF` turns the automatic
 /// handoff off for this execution. Inherited execution context, like
 /// `AI_MEMORY_RUN_ID`; anything but an explicit falsy value sends nothing, so
@@ -1349,22 +1416,44 @@ fn should_process_hook_event(agent: AgentKind, event: &str, raw: &serde_json::Va
     antigravity_boundary(agent, event, raw) != AntigravityBoundary::LaterInvocation
 }
 
+/// The SessionStart `source` of an Antigravity conversation that an in-app
+/// `/clear` opened: `clear:<replaced conversation id>`. Its hook payload does
+/// not say how a conversation started, and a nested `agy -p` looks the same,
+/// so the server checks the replaced id against the run before moving it.
+fn antigravity_clear_source(home: Option<&Path>, raw: &serde_json::Value) -> Option<String> {
+    let conversation = raw.get("conversationId")?.as_str()?;
+    let workspace = raw
+        .get("workspacePaths")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|path| !path.trim().is_empty())?;
+    ai_memory_workstream::antigravity_cleared_from(home?, Path::new(workspace), None, conversation)
+        .ok()
+        .flatten()
+        .map(|(replaced, _)| format!("clear:{replaced}"))
+}
+
 /// `<data_dir>/briefed/agy-start-<conversationId>`, which records that an
 /// Antigravity conversation already started; `None` without a conversation id.
+/// A managed run that resumes the conversation starts it again, or it would
+/// never receive what the other harnesses did in between.
 fn antigravity_conversation_start_marker(
     data_dir: &Path,
     raw: &serde_json::Value,
+    managed_run: Option<&str>,
 ) -> Option<PathBuf> {
     let conversation = raw
         .get("conversationId")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
-    Some(
-        data_dir
-            .join("briefed")
-            .join(format!("agy-start-{}", sanitize_briefed_key(conversation))),
-    )
+    let mut name = format!("agy-start-{}", sanitize_briefed_key(conversation));
+    if let Some(run) = managed_run.map(str::trim).filter(|run| !run.is_empty()) {
+        name.push('@');
+        name.push_str(&sanitize_briefed_key(run));
+    }
+    Some(data_dir.join("briefed").join(name))
 }
 
 /// Claims an Antigravity conversation's start atomically. `create_new` lets
@@ -1481,7 +1570,7 @@ fn antigravity_prompt_ingest_key(
         || format!("offset:{}", prompt.line_offset),
         |step| format!("step:{step}"),
     );
-    let text = format!("{:x}", Sha256::digest(prompt.text.as_bytes()));
+    let text = lower_hex(Sha256::digest(prompt.text.as_bytes()));
     let created_at = prompt.created_at.as_deref().unwrap_or("");
     let mut hasher = Sha256::new();
     for part in [
@@ -1494,7 +1583,7 @@ fn antigravity_prompt_ingest_key(
         hasher.update(part.len().to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = lower_hex(hasher.finalize());
     format!("agy_{}", &digest[..60])
 }
 
@@ -1547,7 +1636,7 @@ fn native_tool_ingest_key(
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(lower_hex(hasher.finalize()))
 }
 
 /// Recovered Antigravity prompts (and optional turn-final reply) ready to
@@ -1776,10 +1865,13 @@ fn write_success_response<W: std::io::Write>(
     agent: AgentKind,
     event: HookEvent,
 ) -> std::io::Result<()> {
-    if agent == AgentKind::KiroCli {
+    if matches!(agent, AgentKind::KiroCli | AgentKind::Junie) {
         // Kiro adds successful SessionStart/UserPromptSubmit stdout to model
-        // context, and v2/v3 Stop parse stdout for a block decision. Capture-only
-        // hooks therefore stay silent unless SessionStart has real context.
+        // context, and v2/v3 Stop parse stdout for a block decision. Junie
+        // treats empty stdout as valid on every hook event and injects
+        // non-empty UserPromptSubmit/PreToolUse/PostToolUse/Stop stdout as
+        // context. Capture-only hooks therefore stay silent unless real
+        // context is emitted.
         Ok(())
     } else if matches!(
         agent,
@@ -1789,11 +1881,13 @@ fn write_success_response<W: std::io::Write>(
             | AgentKind::IbmBob
             | AgentKind::QwenCode
             | AgentKind::Qoder
+            | AgentKind::MinimaxCode
     ) && matches!(event, HookEvent::SessionStart | HookEvent::UserPrompt)
     {
         // Muse and IBM Bob add SessionStart and UserPromptSubmit stdout to the
         // turn as context, CodeBuddy and WorkBuddy append exit-0 stdout of both
-        // to the session, and Qwen Code injects both as tagged model context, so a
+        // to the session, and Qwen Code injects both as tagged model context,
+        // and MiniMax Code reads both as additional context, so a
         // capture-only reply stays empty rather than put `{}` in front of the
         // model on every prompt.
         Ok(())
@@ -2063,7 +2157,7 @@ const HERMES_TERMINAL_CWD_ENV: &str = "TERMINAL_CWD";
 const HERMES_GATEWAY_ENV: &str = "_HERMES_GATEWAY";
 
 /// The profile a multiplexing Hermes gateway runs as (`profiles_to_serve`).
-const HERMES_GATEWAY_HOST_PROFILE: &str = "default";
+pub(crate) const HERMES_GATEWAY_HOST_PROFILE: &str = "default";
 
 /// The Hermes session's working directory, when the hook process carries one
 /// that exists here. A container backend can export a path that exists only
@@ -2120,20 +2214,28 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
         runtime_env,
         runtime_env.home_dir().map(Path::new),
     )?;
-    let standalone = hermes_home.file_name() == Some(std::ffi::OsStr::new(profile))
-        && hermes_home
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|parent| parent == "profiles");
-    let dir = if standalone {
-        hermes_home
-    } else {
-        hermes_home.join("profiles").join(profile)
-    };
+    let dir = super::hermes_session::named_profile_dir(hermes_home, profile);
     if !dir.is_absolute() || !dir.join(".ai-memory.toml").is_file() {
         return None;
     }
     dir.to_str().map(str::to_owned)
+}
+
+/// The directory a Hermes gateway session was opened in, as Hermes recorded
+/// it. Inside a gateway neither the payload nor the environment names it (see
+/// `hermes_session`); outside one the hook's own environment is the session's.
+/// Read from the shaped body, so a gateway `/new` asks about the session that
+/// is ending.
+fn hermes_recorded_cwd(
+    runtime_env: &RuntimeEnv,
+    profile: Option<&str>,
+    json: &serde_json::Value,
+) -> Option<String> {
+    if !hermes_in_gateway(runtime_env) {
+        return None;
+    }
+    let session_id = json.get("session_id").and_then(serde_json::Value::as_str)?;
+    super::hermes_session::recorded_cwd(runtime_env, profile, session_id)
 }
 
 /// Run a single hook end-to-end. Always returns Ok and always writes a JSON
@@ -2473,6 +2575,7 @@ where
         let marker = antigravity_conversation_start_marker(
             &resolve_data_dir_with(data_dir.as_deref(), &runtime_env),
             &json,
+            runtime_lookup("AI_MEMORY_RUN_ID").as_deref(),
         );
         let started = match &marker {
             Some(marker) => !claim_conversation_start(marker),
@@ -2525,6 +2628,17 @@ where
     {
         payload = serde_json::to_string(&json)?;
     }
+    let antigravity_clear = (agent_kind == AgentKind::AntigravityCli
+        && hook_event == HookEvent::SessionStart
+        && runtime_lookup(MANAGED_RUN_ENV).is_some())
+    .then(|| antigravity_clear_source(home.as_deref(), &json))
+    .flatten();
+    if let Some(source) = &antigravity_clear
+        && let Some(body) = json.as_object_mut()
+    {
+        body.insert("source".into(), source.as_str().into());
+        payload = serde_json::to_string(&json)?;
+    }
     // The Codex hook supplies the label from the local index, never from stdin.
     if agent_kind == AgentKind::Codex
         && json
@@ -2537,14 +2651,16 @@ where
     let (payload_cwd, canonical_session_id) = hook_context(&args.agent, &json);
     let reported_cwd = reported_command_cwd(agent_kind, &json);
     // Hermes reports its own process cwd on every event, which for a gateway
-    // is wherever the gateway started. The session's working directory is
-    // `terminal.cwd`, which Hermes exports to hooks as `TERMINAL_CWD`, so that
-    // replaces the reported cwd; a gateway's other profiles route by a marker
-    // in their own Hermes home instead. A tool event can still move to
+    // is wherever the gateway started. In a gateway the directory Hermes
+    // recorded for the session replaces it. Without one, the session's
+    // directory is `terminal.cwd`, which Hermes exports to hooks as
+    // `TERMINAL_CWD`; a gateway's other profiles route by a marker in their
+    // own Hermes home instead. A tool event can still move to
     // another checkout its own absolute locations prove (below).
     let payload_cwd = match (agent_kind == AgentKind::Hermes)
         .then(|| {
-            hermes_terminal_cwd(&runtime_env, hermes_profile.as_deref())
+            hermes_recorded_cwd(&runtime_env, hermes_profile.as_deref(), &json)
+                .or_else(|| hermes_terminal_cwd(&runtime_env, hermes_profile.as_deref()))
                 .or_else(|| hermes_profile_marker_cwd(&runtime_env, hermes_profile.as_deref()))
         })
         .flatten()
@@ -2898,7 +3014,13 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let managed_qs = managed_run_query_suffix_with(runtime_lookup, policy_cwd.as_deref());
+    // The lineage rides with the managed-run id: every request this
+    // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
+    let managed_qs = format!(
+        "{}{}",
+        managed_run_query_suffix_with(runtime_lookup, policy_cwd.as_deref()),
+        lineage_query_suffix_with(runtime_lookup, &mut std::io::stderr()),
+    );
     let session_origin_qs = session_origin_query_suffix_with(runtime_lookup);
     let auto_handoff_qs = auto_handoff_query_suffix_with(runtime_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
@@ -3238,10 +3360,14 @@ where
             }
             let client = build_client();
             let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
-            let native_session_qs = canonical_session_id.as_deref().map_or_else(
+            let mut native_session_qs = canonical_session_id.as_deref().map_or_else(
                 || session_qs.clone(),
                 |session_id| format!("&session_id={}", url_encode(session_id)),
             );
+            if let Some(source) = &antigravity_clear {
+                native_session_qs.push_str("&source=");
+                native_session_qs.push_str(&url_encode(source));
+            }
             // Hook-driven workstream attach (#2113) is Claude-only for now and
             // needs the host-computed repository fingerprints the server cannot
             // derive. Compute them only here, on the once-per-session SessionStart
@@ -3454,7 +3580,11 @@ where
         }
         mark_briefed(&profile_path);
         if let Some(handoff) = handoff {
-            writeln!(stdout, "{handoff}")?;
+            if agent_kind == AgentKind::Junie {
+                writeln!(stdout, "{}", user_prompt_context_envelope(&handoff))?;
+            } else {
+                writeln!(stdout, "{handoff}")?;
+            }
         }
         // Never print the usual `{}` here: kimi injects any non-empty stdout
         // into the turn verbatim, so an envelope would become user-visible
@@ -4549,6 +4679,54 @@ mod tests {
     }
 
     #[test]
+    fn lineage_env_forwards_only_a_valid_key() {
+        let lookup = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == LINEAGE_ENV)
+                    .then_some(value)
+                    .flatten()
+                    .map(str::to_owned)
+            }
+        };
+        for (raw, wire) in [
+            ("orca:bot-7.chat_42", "&lineage=orca%3Abot-7.chat_42"),
+            (" conv-1 ", "&lineage=conv-1"),
+        ] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(Some(raw)), &mut diagnostics),
+                wire,
+                "{raw:?}"
+            );
+            assert!(diagnostics.is_empty());
+        }
+        for unset in [None, Some(""), Some("   ")] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(unset), &mut diagnostics),
+                ""
+            );
+            assert!(
+                diagnostics.is_empty(),
+                "an unset or blank lineage is silent"
+            );
+        }
+        let too_long: &'static str = Box::leak("a".repeat(129).into_boxed_str());
+        for bad in ["has space", "semi;colon", "slash/x", "ünï", too_long] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(Some(bad)), &mut diagnostics),
+                "",
+                "{bad:?}"
+            );
+            let text = String::from_utf8(diagnostics).unwrap();
+            assert_eq!(text.lines().count(), 1, "{bad:?}: {text}");
+            assert!(text.contains(LINEAGE_ENV));
+            assert!(!text.contains(bad), "the value is not echoed: {text}");
+        }
+    }
+
+    #[test]
     fn read_capped_stdin_stops_at_the_cap_and_drains_the_rest() {
         for len in [7_usize, 8, 9, 100_000] {
             let mut stdin = std::io::Cursor::new(vec![b'x'; len]);
@@ -5032,6 +5210,21 @@ mod tests {
             (AgentKind::Qoder, HookEvent::SessionStart, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::UserPrompt, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::PostToolUse, b"{}\n".as_slice()),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::SessionStart,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::UserPrompt,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
         ] {
             let mut output = Vec::new();
             write_success_response(&mut output, agent, event).unwrap();
@@ -5381,6 +5574,12 @@ mod tests {
             ("workbuddy", "session-start", serde_json::json!({})),
             ("ibm-bob", "session-start", serde_json::json!({})),
             ("qwen-code", "session-start", serde_json::json!({})),
+            ("mcode", "session-start", serde_json::json!({})),
+            (
+                "junie",
+                "user-prompt-submit",
+                serde_json::json!({"prompt": "continue"}),
+            ),
             ("claude-code", "session-start", serde_json::json!({})),
             ("codex", "session-start", serde_json::json!({})),
             (
@@ -5912,6 +6111,66 @@ mod tests {
         assert_eq!(
             resolve_hook_cwd_with("qoder", &with_cwd, project_dir, process).as_deref(),
             Some("payload-project")
+        );
+    }
+
+    #[test]
+    fn mcode_missing_cwd_uses_minimax_project_dir_only() {
+        let bare = serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"});
+        let project_dir =
+            |name: &str| (name == "MINIMAX_PROJECT_DIR").then(|| "env-project".to_owned());
+        let process = || Some(PathBuf::from("process-project"));
+
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, project_dir, process).as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, |_| None, process),
+            None
+        );
+        let with_cwd =
+            serde_json::json!({"hook_event_name": "SessionStart", "cwd": "payload-project"});
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &with_cwd, project_dir, process).as_deref(),
+            Some("payload-project")
+        );
+        // Another agent never reads MiniMax Code's variable.
+        assert_eq!(
+            resolve_hook_cwd_with("claude-code", &bare, project_dir, process),
+            None
+        );
+    }
+
+    /// Junie runs `$JUNIE_HOME/config.json` hooks from the config directory and
+    /// documents `project_path` and `cwd` only "when the session provides
+    /// them" (<https://junie.jetbrains.com/docs/junie-cli-hooks.html>). A
+    /// payload without either must stay cwd-less, so the server keeps it on its
+    /// session, instead of routing it by the hook process's directory or
+    /// another harness's variable.
+    #[test]
+    fn junie_missing_project_path_and_cwd_uses_no_fallback() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"}
+        });
+        let cwd = resolve_hook_cwd_with(
+            "junie",
+            &raw,
+            |name| (name == "DEVIN_PROJECT_DIR").then(|| "env-project".into()),
+            || Some(PathBuf::from("/home/u/.junie")),
+        );
+        assert_eq!(cwd, None);
+
+        let with_project = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": "/home/u/.junie",
+            "project_path": "/repo"
+        });
+        assert_eq!(
+            resolve_hook_cwd_with("junie", &with_project, |_| None, || None).as_deref(),
+            Some("/repo")
         );
     }
 
@@ -9862,9 +10121,18 @@ mod tests {
         assert_eq!(
             antigravity_conversation_start_marker(
                 dir,
-                &serde_json::json!({"conversationId": "a/b"})
+                &serde_json::json!({"conversationId": "a/b"}),
+                None
             ),
             Some(dir.join("briefed").join("agy-start-a_b"))
+        );
+        assert_eq!(
+            antigravity_conversation_start_marker(
+                dir,
+                &serde_json::json!({"conversationId": "a/b"}),
+                Some("run/1")
+            ),
+            Some(dir.join("briefed").join("agy-start-a_b@run_1"))
         );
         for raw in [
             serde_json::json!({}),
@@ -9872,7 +10140,7 @@ mod tests {
             serde_json::json!({"conversationId": 7}),
         ] {
             assert!(
-                antigravity_conversation_start_marker(dir, &raw).is_none(),
+                antigravity_conversation_start_marker(dir, &raw, Some("run")).is_none(),
                 "{raw}"
             );
         }
@@ -12650,6 +12918,192 @@ mod tests {
         }
     }
 
+    /// Record sessions in a Hermes home's `state.db`, as its gateway does.
+    fn record_hermes_sessions(home: &Path, sessions: &[(&str, Option<&Path>)]) {
+        std::fs::create_dir_all(home).unwrap();
+        let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT)")
+            .unwrap();
+        for (id, cwd) in sessions {
+            db.execute(
+                "INSERT INTO sessions VALUES (?1, ?2)",
+                rusqlite::params![id, cwd.map(|cwd| cwd.to_str().unwrap())],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Sessions of one gateway share its process cwd and its `TERMINAL_CWD`.
+    /// Each routes by the directory Hermes recorded for it; one with none (a
+    /// messaging chat) or one Hermes does not know keeps the old route, and
+    /// outside a gateway the store is not read (#2827).
+    #[tokio::test]
+    async fn hermes_gateway_sessions_route_by_their_recorded_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let repo =
+            |name: &str| repo_with_marker(tmp.path(), name, &format!("project = \"{name}\"\n"));
+        let (alpha, beta, fallback) = (repo("alpha"), repo("beta"), repo("fallback"));
+        record_hermes_sessions(
+            &hermes_home,
+            &[
+                ("in-alpha", Some(&alpha)),
+                ("in-beta", Some(&beta)),
+                ("chat", None),
+            ],
+        );
+        record_hermes_sessions(
+            &hermes_home.join("profiles").join("work"),
+            &[("work-session", Some(&beta))],
+        );
+        let env = |gateway: &str| {
+            RuntimeEnv::with_process_env_for_tests(&[
+                ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                ("TERMINAL_CWD", fallback.to_str().unwrap()),
+                ("_HERMES_GATEWAY", gateway),
+            ])
+        };
+        for (session, profile, gateway, project) in [
+            ("in-alpha", "default", "1", "alpha"),
+            ("in-beta", "default", "1", "beta"),
+            ("chat", "default", "1", "fallback"),
+            ("unknown", "default", "1", "fallback"),
+            // Another profile's session is not looked up in this one's store.
+            ("work-session", "default", "1", "fallback"),
+            ("work-session", "work", "1", "beta"),
+            ("in-alpha", "default", "0", "fallback"),
+        ] {
+            let name = format!("{session}-{profile}-{gateway}");
+            let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+                "pre_llm_call",
+                &hermes_home,
+                pre_llm_call_extra(false),
+            ))
+            .unwrap();
+            payload["session_id"] = session.into();
+            payload["profile"] = profile.into();
+            let data_dir = tmp.path().join(format!("data-{name}"));
+            run_hermes(
+                &data_dir,
+                hermes_args("user-prompt-submit", &dead_server_url()),
+                payload.to_string(),
+                env(gateway),
+            )
+            .await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(
+                query_param(&entries[0].url, "project"),
+                Some(project),
+                "{name}"
+            );
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            assert_eq!(
+                body["cwd"],
+                tmp.path().join(project).to_str().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A gateway `/new` names both sessions; the end belongs to the old one,
+    /// so it routes to the old one's project.
+    #[tokio::test]
+    async fn hermes_gateway_reset_ends_the_old_session_in_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let old = repo_with_marker(tmp.path(), "old-repo", "project = \"old-repo\"\n");
+        let new = repo_with_marker(tmp.path(), "new-repo", "project = \"new-repo\"\n");
+        record_hermes_sessions(
+            &hermes_home,
+            &[("old-session", Some(&old)), ("new-session", Some(&new))],
+        );
+        let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+            "on_session_finalize",
+            &hermes_home,
+            serde_json::json!({
+                "old_session_id": "old-session",
+                "new_session_id": "new-session",
+                "reason": "new_session",
+                "platform": "telegram"
+            }),
+        ))
+        .unwrap();
+        payload["session_id"] = "new-session".into();
+        let data_dir = tmp.path().join("data");
+        run_hermes(
+            &data_dir,
+            hermes_args("session-end", &dead_server_url()),
+            payload.to_string(),
+            RuntimeEnv::with_process_env_for_tests(&[
+                ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                ("_HERMES_GATEWAY", "1"),
+            ]),
+        )
+        .await;
+        let entries = spooled_entries(&data_dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(query_param(&entries[0].url, "project"), Some("old-repo"));
+    }
+
+    /// Adversarial: the recorded directory selects a checkout, so that
+    /// checkout's exclusions, allowlist marker and server profile govern the
+    /// event exactly as if the session had reported it.
+    #[tokio::test]
+    async fn hermes_recorded_directory_applies_the_selected_checkout_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let guarded = repo_with_marker(
+            tmp.path(),
+            "guarded",
+            "project = \"guarded\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        );
+        let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
+        let unmarked = tmp.path().join("unmarked");
+        std::fs::create_dir_all(&unmarked).unwrap();
+        record_hermes_sessions(
+            &hermes_home,
+            &[
+                ("guarded", Some(&guarded)),
+                ("routed", Some(&routed_away)),
+                ("unmarked", Some(&unmarked)),
+            ],
+        );
+        // The route a refused session must not fall back to.
+        let open = repo_with_marker(tmp.path(), "open", "project = \"open\"\n");
+        for (name, session, path, spooled) in [
+            ("excluded read", "guarded", "secret/token.txt", 0),
+            ("public read", "guarded", "README.md", 1),
+            ("refused profile", "routed", "README.md", 0),
+            ("no marker under allowlist", "unmarked", "README.md", 0),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let mut args = hermes_args("post-tool-use", &dead_server_url());
+            args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+            run_hermes(
+                &data_dir,
+                args,
+                serde_json::json!({
+                    "hook_event_name": "post_tool_call",
+                    "tool_name": "read_file",
+                    "tool_input": {"path": path},
+                    "session_id": session,
+                    "cwd": hermes_home,
+                    "profile": "default",
+                    "extra": {"tool_call_id": "call-1", "status": "ok", "result": "SENTINEL"}
+                })
+                .to_string(),
+                RuntimeEnv::with_process_env_for_tests(&[
+                    ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                    ("TERMINAL_CWD", open.to_str().unwrap()),
+                    ("_HERMES_GATEWAY", "1"),
+                ]),
+            )
+            .await;
+            assert_eq!(spooled_entries(&data_dir).len(), spooled, "{name}");
+        }
+    }
+
     /// A Hermes home with one named profile carrying its own marker.
     fn hermes_root_with_profile_marker(parent: &Path, profile: &str, marker: &str) -> PathBuf {
         let root = parent.join("hermes-root");
@@ -13028,10 +13482,9 @@ mod tests {
         assert_eq!(stdout, b"AMWS-HANDOFF-DELTA\n");
         let first = first_request(&mut requests).await.unwrap();
         assert!(first.contains("&briefing=true"), "{first}");
-        let expected_key = format!(
-            "{:x}",
-            Sha256::digest(format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes())
-        );
+        let expected_key = lower_hex(Sha256::digest(
+            format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes(),
+        ));
         assert!(data_dir.join("briefed").join(expected_key).is_file());
 
         let mut stdout = Vec::new();

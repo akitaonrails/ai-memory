@@ -481,6 +481,7 @@ async fn a_copy_purge_merge_requires_its_own_acknowledgement() {
             cwd: Some("/src/proj".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -949,6 +950,7 @@ async fn move_project_true_move_preserves_sessions_and_observations() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2444,6 +2446,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2809,6 +2812,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2941,6 +2945,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3032,6 +3037,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3762,6 +3768,7 @@ async fn merge_project_dry_run_then_preserves_history_and_sessions() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3909,6 +3916,7 @@ async fn merge_project_refuses_open_sessions_and_foreign_ids() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

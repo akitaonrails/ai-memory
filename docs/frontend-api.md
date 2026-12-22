@@ -24,8 +24,10 @@ uses `Cache-Control: no-store`, and contains no message body or subject.
 Notification links open `/web/inbox?workspace=...&project=...&state=pending`.
 The optional `state` filter (`pending`, `claimed`, `cancelled`, or empty for
 all) is applied before history pagination, and unknown states are refused.
-Received mail defaults to `pending` when `state` is omitted, and an empty
-`state=` shows all history. Sent mail defaults to all states.
+Received mail defaults to `pending` when `state` is omitted. In either mailbox,
+the pending filter excludes expired messages before pagination. An empty
+`state=` shows all history, including expired messages until the next forget
+sweep removes them. Sent mail defaults to all states.
 
 Project and session HTML views accept `calls_q` (a literal model, harness or
 response substring, at most 256 characters), `calls_sort=tokens|recent`,
@@ -66,8 +68,9 @@ The builtin wiki also serves `GET {web_slug}/w/{workspace}/{project}/h/{*path}`
 `GET {web_slug}/w/{workspace}/{project}/s/{session_id}` (a session's
 observations in capture order, a page at a time, through the same readers,
 visibility rule and caps as §4.11 and §4.12; `offset`, `limit` clamped
-`1..=200`, default `50`, and `at` to jump to the page holding a 1-based
-position). Both follow the same per-project read rule as the page view.
+`1..=200`, default `50`, `at` to jump to the page holding a 1-based
+position, and `body_max_chars` clamped `200..=16384`, default `4000`, as in
+§4.12; a page that cut a body short links to itself at `16384`). Both follow the same per-project read rule as the page view.
 The builtin wiki also serves `GET {web_slug}/graph` (the HTML twin of
 §4.9: a circular SVG of projects plus a table of page-level edges) and
 `GET {web_slug}/w/{workspace}/{project}/graph` (the HTML twin of §4.9.1).
@@ -356,11 +359,53 @@ Rules:
   server has an embedder), graph and observation streams fused by RRF, the
   bounded authority adjustment (including default `trust_weight` demotion on
   `tool_result` pages via `[retrieval] tool_result_weight = 0.85`), and the
-  optional reranker (`local` `hs-rerank-1`, `llm`, or `decisions-choice`). The
+  optional reranker (`local` `hs-rerank-1`, `llm`, `decisions-choice`,
+  `gemini-decisions`, or `rerank-api`). The
   same query returns the same order as `memory_query`; `rank` is the negated,
   authority-adjusted fused score. Several `scopes` merge by best rank per
   page.
 - `rank`: **lower is better** in both modes.
+
+#### Search with the recall trace
+
+```http
+GET  /api/v1/search/explain?q=karpathy&workspace=default&project=ai-memory
+POST /api/v1/search/explain
+```
+
+This route takes the same request, scope rules, filters and ranking as
+`/api/v1/search` and adds the trace the `/web/search?explain=1` page shows.
+Its response is an object rather than a bare array:
+
+```json
+{
+  "hits": [
+    {
+      "workspace": "default",
+      "project": "ai-memory",
+      "path": "concepts/karpathy-wiki.md",
+      "title": "Karpathy LLM Wiki pattern",
+      "kind": "concept",
+      "snippet": "Andrej <mark>Karpathy</mark>'s LLM wiki design …",
+      "rank": -0.032,
+      "explain": {
+        "fts_rank": 1, "fts_score": -8.4, "entity_rank": 2,
+        "rrf": { "fts": 0.0164, "vector": 0.0, "graph": 0.0, "entity": 0.0161 },
+        "fused": 0.0325
+      }
+    }
+  ],
+  "streams_active": ["fts", "entity", "graph", "observation"],
+  "timings": { "fts_ms": 0.4, "entity_ms": 0.2, "graph_ms": 0.1, "observation_ms": 0.3 }
+}
+```
+
+`explain` carries the per-stream ranks and scores of `memory_query`'s
+`explain=true` (`SearchExplain`) and is present only on a scoped search. A
+global search is FTS5-only, so it reports `streams_active: ["fts"]`, an
+`fts_ms` timing and no per-hit `explain`. A blank `q` returns
+`{"hits": [], "streams_active": [], "timings": null}` after the scope checks.
+The plain `/api/v1/search` response is unchanged.
 
 ### 4.6 Recent
 
@@ -497,6 +542,7 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
     {
       "id": "01930…",
       "agent": "claude-code",
+      "from_session_id": "5f0c…",
       "at": "2026-07-28T12:00:00Z",
       "state": "accepted",
       "summary": "…",
@@ -506,11 +552,19 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
       "files_touched": [],
       "owner": "user:alice",
       "accepted_by": "user:alice",
+      "accepted_by_agent": "codex",
+      "accepted_by_session": "9a71…",
       "accepted_at": "2026-07-28T13:00:00Z"
     }
   ]
 }
 ```
+
+Each row also carries the session ids (#2733): `from_session_id` is the session
+that wrote the handoff and `accepted_by_session` the session that claimed it,
+each the canonical UUID and `null` when none was recorded (never filled in from
+the agent, operator, cwd or time). `accepted_by_agent` is the harness that
+claimed it; `accepted_by` stays the operator.
 
 Bundles what a frontend usually needs on its home view in one round-trip.
 
@@ -846,6 +900,166 @@ Bodies are untrusted page text; render them escaped.
 `author` is omitted for an unattributed write. `status` is `same`, `changed`
 or `too_large`; `from` is `null` when `to` replaced nothing at this path.
 
+### 4.14 Token usage
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/usage?calls_sort=recent&calls_offset=50
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/usage
+```
+
+These return the project page's Tokens tab and the session page's usage panel
+as JSON: coverage totals and one page of up to 50 measured responses. The filters are
+the dashboard's: `calls_q` (literal substring of response id, model or
+harness, at most 256 characters), `calls_sort` (`tokens`, the default, or
+`recent`), `calls_signal` (`all` or `signals`), `calls_offset`, `calls_model`,
+`calls_agent` (an `AgentKind` wire name), `calls_session` (a session id),
+`calls_from` / `calls_until` (RFC 3339 or `YYYY-MM-DD[THH:MM[:SS]]`, UTC,
+`from` before `until`), `calls_turn` and `calls_tool`. An invalid value is
+`400`.
+
+Sessions are owner-filtered like §4.11: a user sees their own and shared
+sessions' responses, root sees every operator's. The session route first
+applies the same visibility predicate as §4.12, so a session that left
+nothing in the project, or belongs to another operator, is `404`. Never
+cached (`no-store`).
+
+```json
+{
+  "workspace": "default",
+  "project": "app",
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "call_count": 12,
+  "input": 48210, "output": 9120, "cache_read": 310000, "cache_write": 21000,
+  "matching_calls": 12,
+  "matching_tokens": 388330,
+  "offset": 0,
+  "page_size": 50,
+  "calls": [
+    {
+      "call_id": "resp_01",
+      "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+      "agent": "codex",
+      "model": "gpt-5",
+      "input": 1200, "output": 900, "cache_read": 104000, "cache_write": 0,
+      "total": 106100,
+      "observed_at": "2026-12-18T10:02:11.000Z",
+      "response_at": null,
+      "turn_id": "turn-7",
+      "response_id": null,
+      "signal": "large_context",
+      "tools": [{ "id": "call_9", "name": "shell", "relation": "requested", "is_error": null }]
+    }
+  ]
+}
+```
+
+`session_id` at the top level is present only on the session route. `signal`
+is the dashboard's Signal column: `above_3x_average` (more than three times
+the mean response, once five or more are measured), `large_context` (100,000
+context tokens or more), `long_output` (20,000 output tokens or more), or
+`null`. Tool entries carry names and ids only, never tool input or output.
+
+### 4.15 Session retrievals
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/retrievals?offset=0&limit=25
+```
+
+The session's opt-in retrieval history (`[retrieval] record_history`), newest first,
+as `/web/w/{workspace}/{project}/s/{id}/retrievals` shows it. The session
+visibility gate is the one in §4.12 (`404` for a session another operator
+owns or that never touched this project). `limit` clamped `1..=200`, default
+`25`; an offset past the end returns an empty `records` list with the real
+`total`. Recorded query text was scrubbed on capture and is still untrusted.
+Never cached (`no-store`).
+
+```json
+{
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "total": 1,
+  "offset": 0,
+  "limit": 25,
+  "records": [
+    {
+      "id": "0198f0b1-…",
+      "created_at": "2026-12-18T10:05:00Z",
+      "query": "token rotation",
+      "scope_kind": "project",
+      "source": "fts,entity",
+      "result_limit": 10,
+      "min_relevance": null,
+      "filters": null,
+      "duration_us": 4200,
+      "result_count": 1,
+      "notice": null,
+      "hits": [
+        { "position": 0, "page_path": "notes/rotation.md", "page_version": null, "relevance": 0.73, "explanation": null }
+      ]
+    }
+  ]
+}
+```
+
+### 4.16 Managed workstreams (root only)
+
+```http
+GET /api/v1/workstreams?page=1
+```
+
+The `/web/workstreams` overview: managed workstreams across every scope,
+100 per page, live and interrupted work first. It crosses scopes, so it is
+root-only once the server distinguishes operators (`401` for anonymous,
+`403` for any other caller); a single-operator install is admitted. Rows
+carry lifecycle state only, never checkout paths, fingerprints, lease owners,
+native session ids or transcript text. Never cached (`no-store`).
+
+```json
+{
+  "page": 1,
+  "has_next": false,
+  "workstreams": [
+    {
+      "workstream_id": "0198…",
+      "workspace": "default",
+      "project": "app",
+      "name": "billing refactor",
+      "status": "active",
+      "latest_run_id": "0198…",
+      "latest_agent": "codex",
+      "event_count": 42,
+      "linked_harnesses": ["codex", "claude-code"],
+      "last_active_at": "2026-12-18T10:00:00Z",
+      "latest_started_at": "2026-12-18T09:00:00Z",
+      "latest_ended_at": null
+    }
+  ]
+}
+```
+
+`status` is `active`, `interrupted`, `completed` or `empty`.
+
+### 4.17 Pending inbox counts
+
+```http
+GET /api/v1/inbox/pending-counts
+```
+
+Pending agent messages per project the caller may read, most pending first.
+The navigation badge (`/web/inbox/notifications`) lists the top five; this
+lists every project. Counts and names only, never a subject or body. Never
+cached (`no-store`).
+
+```json
+{
+  "pending": 3,
+  "project_count": 2,
+  "projects": [
+    { "workspace": "default", "project": "app", "pending": 2 },
+    { "workspace": "default", "project": "docs", "pending": 1 }
+  ]
+}
+```
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session
@@ -1035,6 +1249,7 @@ Read these:
 | | Location |
 |---|---|
 | Route registration + handler bodies | `crates/ai-memory-web/src/routes/api.rs` |
+| Dashboard JSON (usage, retrievals, workstreams, inbox counts) | `crates/ai-memory-web/src/routes/api_dashboard.rs` |
 | Response structs (`PageHit`, `WorkspaceSummary`, `BriefingSnapshot`, `HealthPage`, `SessionSummary`, `ObservationRecord`, …) | `crates/ai-memory-store/src/reader.rs` |
 | Session listing + per-session observation readers (`sessions_for_scope`, `session_summary_scoped`, `session_observations_scoped`) | `crates/ai-memory-store/src/reader.rs` |
 | Page-history readers (`page_versions`, `page_version_body`) and the bounded diff | `crates/ai-memory-store/src/reader.rs`, `crates/ai-memory-web/src/diff.rs` |

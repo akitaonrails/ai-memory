@@ -43,6 +43,7 @@ async fn fixture() -> (
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -150,6 +151,7 @@ async fn operations_project_summary_counts_sessions_in_its_workspace() {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -203,6 +205,7 @@ async fn operations_inbox_filters_initial_agents_by_both_project_coordinates() {
                     actor_user: None,
                     occurred_at: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -288,6 +291,7 @@ async fn operations_browser_can_send_to_an_explicit_other_project() {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -349,6 +353,7 @@ async fn operations_inbox_queue_context_hides_foreign_projects_and_preserves_mai
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -584,6 +589,7 @@ async fn operations_notifications_are_read_only_and_hide_restricted_projects() {
                     actor_user: None,
                     occurred_at: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -704,6 +710,7 @@ async fn operations_pending_mail_is_filtered_before_history_pagination() {
                         project_id: project,
                         claiming_agent: AgentKind::Codex,
                         claiming_session: None,
+                        claiming_environment: None,
                         claiming_user: None,
                     },
                     Some(row["message_id"].as_str().unwrap().parse().unwrap()),
@@ -778,6 +785,61 @@ async fn operations_pending_mail_is_filtered_before_history_pagination() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn operations_pending_mail_skips_expired_messages_before_pagination() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    let app = router(store.reader.clone(), wiki);
+    let live = queue_message(&app).await;
+    // A full page of newer messages expires before the next forget sweep.
+    for _ in 0..50 {
+        queue_message(&app).await;
+    }
+    let live_id = live.parse::<ai_memory_core::MessageId>().unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1 WHERE id <> ?2",
+            rusqlite::params![
+                jiff::Timestamp::now().as_microsecond() - 1,
+                live_id.as_bytes()
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, project)
+            .await
+            .unwrap(),
+        1
+    );
+
+    for suffix in ["", "&state=pending", "&box=outbox&state=pending", "&state="] {
+        let request = Request::builder()
+            .uri(format!("/inbox?workspace=team&project=app{suffix}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = text(response).await;
+        let rows = page.matches(r#"class="mail-row""#).count();
+        if suffix == "&state=" {
+            assert_eq!(rows, 50, "all history still includes unswept mail");
+            assert_eq!(page.matches(r#"data-state="expired""#).count(), 50);
+            assert!(!page.contains(r#"data-message-action="begin""#));
+        } else {
+            assert_eq!(
+                rows, 1,
+                "pending rows should match the badge for {suffix:?}"
+            );
+            assert!(page.contains(&live), "the live message belongs on page one");
+            if suffix.is_empty() {
+                assert!(page.contains(r#"data-message-action="begin""#));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1120,6 +1182,7 @@ async fn operations_message_requires_write_access_to_both_project_coordinates() 
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1209,6 +1272,7 @@ async fn operations_agent_aggregates_and_drilldowns_apply_ownership_before_total
                 actor_user: Some(owner),
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1287,6 +1351,7 @@ async fn operations_root_drilldowns_reach_every_users_sessions_and_users_stay_ow
                 actor_user: Some(ai_memory_core::IdentityKey::User(name.into()).storage_key()),
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1541,6 +1606,7 @@ fn codex_claim(
         project_id: project,
         claiming_agent: AgentKind::Codex,
         claiming_session: None,
+        claiming_environment: None,
         claiming_user: None,
     }
 }
@@ -1921,10 +1987,15 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             to_workspace_id: ws,
             to_project_id: dest,
             to_agent: Some(AgentKind::Codex),
+            to_session: None,
             subject: Some("from the source project".into()),
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap()
@@ -2146,10 +2217,15 @@ async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String 
             to_workspace_id: to.0,
             to_project_id: to.1,
             to_agent: Some(AgentKind::Codex),
+            to_session: None,
+            to_environment: None,
             subject: Some("queued".into()),
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
+            intent: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap()
@@ -2362,6 +2438,7 @@ async fn operations_inbox_and_outbox_tabs_keep_their_default_state_until_filtere
                 claiming_agent: AgentKind::Codex,
                 claiming_session: Some(sid),
                 claiming_user: None,
+                claiming_environment: None,
             },
             Some(claimed_id),
         )
