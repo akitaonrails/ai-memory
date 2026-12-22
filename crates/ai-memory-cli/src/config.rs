@@ -576,8 +576,7 @@ pub struct Config {
     /// Optional temperature pinned on every LLM chat request, replacing the
     /// value each workload picks (consolidation and bootstrap use `0.2`, the
     /// auto-improvement loop `0.1`). Providers that accept only their
-    /// default sampling temperature need this set - OpenAI's reasoning
-    /// models and SubQ require `1.0`. Omitted when unset so each workload's
+    /// default sampling temperature need this set, usually to `1.0`. Omitted when unset so each workload's
     /// own value applies. Must be between `0.0` and `2.0`.
     /// Set with `AI_MEMORY_LLM_TEMPERATURE`.
     pub llm_temperature: Option<f32>,

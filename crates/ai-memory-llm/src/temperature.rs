@@ -1,8 +1,7 @@
 //! Optional operator temperature override.
 //!
 //! Some OpenAI-compatible providers accept only their default sampling
-//! temperature - OpenAI's reasoning models reject anything else, and SubQ
-//! requires exactly `1.0`. ai-memory's workloads pick their own values
+//! temperature, usually `1.0`. ai-memory's workloads pick their own values
 //! (0.1 for auto-improvement, 0.2 for consolidation and bootstrap), so an
 //! operator setting needs one place that rewrites every request instead of a
 //! per-workload special case.

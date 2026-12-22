@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `llm_temperature` (`AI_MEMORY_LLM_TEMPERATURE`) to pin the sampling
+  temperature on every LLM request, for OpenAI-compatible providers that
+  accept only their default value. Unset, consolidation and bootstrap keep
+  0.2 and the learning loop 0.1. Models that ai-memory already sends no
+  temperature to, such as Claude 4.7 and later, are unaffected. Values
+  outside 0.0 to 2.0 stop the server at startup. (#3116)
 - Added a top-five context token estimate to retrieval benchmark reports and
   A/B comparisons, based on the titles and snippets of the first five results.
   (#2755)

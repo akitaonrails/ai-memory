@@ -239,8 +239,8 @@ log_level = "info"
 
 # Temperature pinned on every LLM chat request, replacing the value each
 # workload picks (consolidation and bootstrap use 0.2, auto-improvement 0.1).
-# Providers that accept only their default sampling temperature need this set -
-# OpenAI's reasoning models and SubQ require 1.0. Must be between 0.0 and 2.0.
+# Providers that accept only their default sampling temperature need this set,
+# usually to 1.0. Must be between 0.0 and 2.0.
 # Unset keeps each workload's own value. Env equivalent:
 # `AI_MEMORY_LLM_TEMPERATURE`.
 #   llm_temperature = 1.0

@@ -546,6 +546,10 @@ non-default sampling parameters. `llm-test` sends the same representative 0.2
 value as the normal pipeline before the provider applies that compatibility
 rule.
 
+`llm_temperature` (`AI_MEMORY_LLM_TEMPERATURE`) replaces those per-workload
+values for every provider, `llm-test` included, when an endpoint accepts only
+its default temperature. The Claude rule above still drops it.
+
 **⚠️ Unofficial and against Anthropic's usage policies. Use at your own risk;
 it may get your account rate-limited or banned. See
 [the warning in `docs/install.md`](install.md#anthropic-via-claude-subscription-oauth).**
