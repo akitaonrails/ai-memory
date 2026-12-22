@@ -462,6 +462,23 @@ async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
     assert_eq!(unknown, hidden, "absent and hidden sessions read the same");
     assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
 
+    // An explicit blank is refused too, not queued as shared mail (#3108).
+    for blank in ["", "   "] {
+        let (status, error) = f.post(alice, "/messages/send", addressed(blank)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {error}");
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+    // Control: `null` is shared delivery, and a receiver's blank `session_id`
+    // still declares no session.
+    let mut shared = send_body("open-a", "open-b");
+    shared["to_session"] = Value::Null;
+    let (status, sent) = f.post(alice, "/messages/send", shared).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let mut no_session = scope("open-b");
+    no_session["session_id"] = json!("");
+    let (_, popped) = f.post(alice, "/messages/pop", no_session).await;
+    assert_eq!(popped["message"]["id"], sent["message_id"], "{popped}");
+
     let (status, sent) = f.post(alice, "/messages/send", addressed("s-alice")).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let id = sent["message_id"].as_str().unwrap().to_owned();

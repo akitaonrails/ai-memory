@@ -111,6 +111,8 @@ sessão para que só ela possa reivindicar a mensagem:
   session you can see in the recipient project`), e nada entra na fila. A
   recusa não diz qual dos casos foi, então `to_session` não serve para
   descobrir quais ids de sessão existem.
+- Um `to_session` vazio ou só com espaços também é recusado, e nada entra na
+  fila. Omita o campo (ou envie `null`) para correio compartilhado.
 - Com `to_agent` também, a sessão precisa ser daquele harness.
 - Só essa sessão pode retirar a mensagem, pela fila ou por `message_id`. Um
   cliente com sessão retira como a própria sessão sem passar nada, e nomear um
