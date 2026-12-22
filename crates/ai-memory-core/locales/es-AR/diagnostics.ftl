@@ -598,6 +598,7 @@ diag-ai-memory-project-scoped-ai-memory-hooks = ai-memory: se encontraron hooks 
 diag-ai-memory-could-not-auto-install-hooks = ai-memory: no se pudieron instalar automáticamente los hooks de { $value0 } ({ $reason }); se continúa con el lanzamiento. Configuralos a mano con `ai-memory install-hooks --agent { $value1 } --apply`.
 diag-ai-memory-keeping-the-existing-session-aware = ai-memory: se mantiene el puente MCP de { $value0 } con reconocimiento de sesión existente; no se sobrescribe con el registro HTTP estático.
 diag-ai-memory-keeping-the-existing-mcp-bridge = ai-memory: se mantiene el puente MCP existente de { $value0 }; no se reemplaza por un registro HTTP estático.
+diag-ai-memory-the-bridge-executable-is-missing = ai-memory: no se encontró el ejecutable del puente { $value0 }. Actualizá el comando en { $value1 } para que apunte al binario de ai-memory instalado.
 diag-ai-memory-that-bridge-targets-not-the = ai-memory: ese puente apunta a { $value0 }, no al { $value1 } configurado; cambiá su --server-url en { $value2 } para seguir al servidor.
 diag-ai-memory-a-jailed-launch-does-not-wire = ai-memory: un inicio con jail no configura { $value0 }; ejecutá `ai-memory run { $value1 }` una vez sin --jail (o `ai-memory setup`) para que sus hooks y su entrada MCP estén al día.
 diag-ai-memory-could-not-auto-install-the = ai-memory: no se pudo instalar automáticamente el servidor MCP de { $value0 } ({ $reason }); se continúa con el lanzamiento. Configuralo a mano con `ai-memory install-mcp --client { $value1 } --apply`.

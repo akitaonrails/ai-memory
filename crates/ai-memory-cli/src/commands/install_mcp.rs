@@ -436,33 +436,28 @@ fn bridge_data_dir_args(args: &InstallMcpArgs) -> Vec<String> {
 /// `args`, or OpenCode's single `command` array, running `mcp-bridge` with a
 /// `--server-url`. `None` for any other entry.
 pub(crate) fn bridge_entry_url(entry: &serde_json::Value) -> Option<&str> {
+    bridge_entry_target(entry).map(|(_, url)| url)
+}
+
+fn bridge_entry_target(entry: &serde_json::Value) -> Option<(&str, &str)> {
     let entry = entry
         .get("transport")
         .filter(|transport| transport.is_object())
         .unwrap_or(entry);
-    let argv: Vec<&str> = match entry.get("command")? {
-        serde_json::Value::String(command) if is_bridge_command(command) => entry
-            .get("args")?
-            .as_array()?
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .collect(),
-        serde_json::Value::Array(command) => {
-            let mut words = command.iter().filter_map(serde_json::Value::as_str);
-            if !words.next().is_some_and(is_bridge_command) {
-                return None;
-            }
-            words.collect()
+    let (command, args) = match entry.get("command")? {
+        serde_json::Value::String(command) => {
+            (Some(command.as_str()), entry.get("args")?.as_array()?)
         }
+        serde_json::Value::Array(command) => (None, command),
         _ => return None,
     };
-    if argv.first() != Some(&"mcp-bridge") {
+    let mut argv = args.iter().filter_map(serde_json::Value::as_str);
+    let command = command.or_else(|| argv.next())?;
+    if !is_bridge_command(command) || argv.next()? != "mcp-bridge" {
         return None;
     }
-    argv.iter()
-        .position(|arg| *arg == "--server-url")
-        .and_then(|i| argv.get(i + 1))
-        .copied()
+    argv.find(|arg| *arg == "--server-url")?;
+    Some((command, argv.next()?))
 }
 
 /// Extract an explicit `--profile` / `--tool-profile` `core` flag from a bridge
@@ -1437,64 +1432,48 @@ pub(crate) fn existing_entry_is_session_aware(
     is_stdio && runs_bridge
 }
 
-/// True when the client's MCP config already holds an ai-memory `mcp-bridge`
-/// entry under `name` (either session-aware or `--no-session-id`).
-///
-/// Auto-wire consults this when its resolved config has no
-/// `[auth].bearer_token_file`, so a launch running with an inline/env token
-/// (for example `AI_MEMORY_SERVER_URL` + `AI_MEMORY_AUTH_TOKEN` exported in
-/// the shell or inside a manually started `ai-jail`) does not downgrade an
-/// existing token-free `mcp-bridge` entry to a static HTTP entry carrying an
-/// inline bearer header. A missing file or parse error returns `false`.
-pub(crate) fn existing_entry_uses_bridge(
-    client: McpClient,
-    config_file: Option<&Path>,
-    name: &str,
-) -> bool {
-    existing_bridge(client, config_file, name).is_some()
-}
-
-/// The config file and `--server-url` of the ai-memory bridge entry under
-/// `name`, if the client's MCP config holds one.
-fn existing_bridge(
-    client: McpClient,
-    config_file: Option<&Path>,
-    name: &str,
-) -> Option<(PathBuf, String)> {
-    let path = match config_file {
-        Some(path) => path.to_path_buf(),
-        None => mcp_config_path(client).ok()?,
-    };
-    let entry = existing_entry_value(client, &path, name).ok().flatten()?;
-    let url = bridge_entry_url(&entry)?.to_owned();
-    Some((path, url))
-}
-
-/// A kept bridge entry that targets another server than the configured one.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct StaleBridge {
+/// A preserved MCP bridge and the config file where the user can repair it.
+pub(crate) struct ExistingBridge {
     /// The client config file holding the entry.
     pub file: PathBuf,
-    /// The `--server-url` the entry passes.
+    /// The upstream URL passed to the bridge.
     pub target: String,
-    /// The endpoint this install would register.
-    pub configured: String,
+    command: PathBuf,
 }
 
-/// The existing bridge entry under `args.name` when its `--server-url` is not
-/// the endpoint of an explicitly configured server URL. Without one there is
-/// nothing to compare against: the default loopback URL says nothing about
-/// where the user's bridge should point (#3125).
-pub(crate) fn stale_bridge(config: &Config, args: &InstallMcpArgs) -> Option<StaleBridge> {
-    if !config.server_url_configured() && args.server_url.is_none() {
-        return None;
+impl ExistingBridge {
+    /// Only an absolute path can be checked here. The harness resolves bare
+    /// commands on its own PATH, and an I/O error does not prove absence.
+    pub(crate) fn missing_executable(&self) -> Option<&Path> {
+        (self.command.is_absolute() && matches!(self.command.try_exists(), Ok(false)))
+            .then_some(self.command.as_path())
     }
-    let (file, target) = existing_bridge(args.client, args.config_file.as_deref(), &args.name)?;
-    let configured = effective_mcp_server_url(config, args);
-    (!same_mcp_endpoint(&target, &configured)).then_some(StaleBridge {
+
+    /// A different, explicitly configured endpoint. Without one, the default
+    /// loopback URL says nothing about where this bridge should point (#3125).
+    pub(crate) fn different_server(
+        &self,
+        config: &Config,
+        args: &InstallMcpArgs,
+    ) -> Option<String> {
+        if !config.server_url_configured() && args.server_url.is_none() {
+            return None;
+        }
+        let configured = effective_mcp_server_url(config, args);
+        (!same_mcp_endpoint(&self.target, &configured)).then_some(configured)
+    }
+}
+
+/// Auto-wiring must not downgrade an existing bridge to a static HTTP entry
+/// with an inline bearer. Use the same entry for that decision and its diagnostics.
+pub(crate) fn existing_bridge(args: &InstallMcpArgs) -> Option<ExistingBridge> {
+    let file = resolve_config_file(args).ok()?;
+    let entry = existing_entry_value(args.client, &file, &args.name).ok()??;
+    let (command, url) = bridge_entry_target(&entry)?;
+    Some(ExistingBridge {
         file,
-        target,
-        configured,
+        target: url.to_owned(),
+        command: command.into(),
     })
 }
 
@@ -5618,9 +5597,44 @@ mod tests {
         assert!(yaml.contains("- '--no-session-id'"), "{yaml}");
     }
 
-    /// A flavored upstream URL keeps its query when the bridge normalises it.
-    /// A kept bridge is reported only when it targets another server than the
-    /// configured one (#3125).
+    #[test]
+    fn kept_bridge_checks_only_absolute_executables_and_rereads_after_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mcp.json");
+        let mut args = args_for(McpClient::OpenCode);
+        args.config_file = Some(file.clone());
+        let write = |command: &Path| {
+            let entry = json!({"mcp":{"ai-memory":{
+                "type":"local", "command":[command,"mcp-bridge","--server-url","https://example.invalid/mcp"]
+            }}});
+            fs::write(&file, entry.to_string()).unwrap();
+        };
+        write(Path::new("ai-memory"));
+        assert!(
+            existing_bridge(&args)
+                .unwrap()
+                .missing_executable()
+                .is_none()
+        );
+        let exe = tmp.path().join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        write(&exe);
+        assert_eq!(
+            existing_bridge(&args).unwrap().missing_executable(),
+            Some(exe.as_path())
+        );
+        fs::write(&exe, "").unwrap();
+        assert!(
+            existing_bridge(&args)
+                .unwrap()
+                .missing_executable()
+                .is_none()
+        );
+    }
+
     #[test]
     fn stale_bridge_names_a_bridge_that_targets_another_server() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5647,16 +5661,15 @@ mod tests {
         let configured = config_for(Some("https://memory.example.invalid"));
 
         std::fs::write(&file, bridge("https://old.example.invalid/mcp")).unwrap();
+        let kept = existing_bridge(&args).unwrap();
+        assert_eq!(kept.file, file);
+        assert_eq!(kept.target, "https://old.example.invalid/mcp");
         assert_eq!(
-            stale_bridge(&configured, &args),
-            Some(StaleBridge {
-                file: file.clone(),
-                target: "https://old.example.invalid/mcp".into(),
-                configured: "https://memory.example.invalid/mcp".into(),
-            })
+            kept.different_server(&configured, &args).as_deref(),
+            Some("https://memory.example.invalid/mcp")
         );
         // Without a configured URL there is nothing to call stale.
-        assert_eq!(stale_bridge(&config_for(None), &args), None);
+        assert_eq!(kept.different_server(&config_for(None), &args), None);
         // Controls: the same endpoint, spelled as a base URL or with a flavor.
         for current in [
             "https://memory.example.invalid/mcp",
@@ -5664,7 +5677,13 @@ mod tests {
             "https://memory.example.invalid/mcp?flavor=gemini",
         ] {
             std::fs::write(&file, bridge(current)).unwrap();
-            assert_eq!(stale_bridge(&configured, &args), None, "{current}");
+            assert_eq!(
+                existing_bridge(&args)
+                    .unwrap()
+                    .different_server(&configured, &args),
+                None,
+                "{current}"
+            );
         }
     }
 

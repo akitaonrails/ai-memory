@@ -33,6 +33,9 @@ version in [`docs/changelog/`](docs/changelog/):
   Codex session. Hooks could report to the run that started the shared
   daemon instead of the current run. (#987, #3148)
 
+- Warned when a preserved MCP bridge points to a missing executable, naming
+  the client config file to edit even if the server URL is current. (#3125, #3142)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
