@@ -5,7 +5,7 @@ use crate::templates::{
     project_href, session_href, short_id,
 };
 use ai_memory_core::AgentKind;
-use ai_memory_store::{AgentUsage, SessionSummary, TokenUsageReport};
+use ai_memory_store::{AgentUsage, SessionSummary, TokenCallView, TokenUsageReport};
 
 pub(crate) struct AgentCard {
     pub kind: String,
@@ -259,6 +259,68 @@ pub(crate) fn response_suffix(fields: &[(&str, String)]) -> String {
     suffix
 }
 
+/// Why a measured response stands out, as the usage panel's Signal column and
+/// the `/api/v1` usage routes both report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageSignal {
+    /// More than three times the mean response, once five or more are measured.
+    AboveAverage,
+    /// 100,000 or more context tokens (input plus cache).
+    LargeContext,
+    /// 20,000 or more output tokens.
+    LongOutput,
+}
+
+impl UsageSignal {
+    /// Stable wire name.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::AboveAverage => "above_3x_average",
+            Self::LargeContext => "large_context",
+            Self::LongOutput => "long_output",
+        }
+    }
+
+    /// The dashboard's label.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AboveAverage => "Above 3× average",
+            Self::LargeContext => "Large context",
+            Self::LongOutput => "Long output",
+        }
+    }
+}
+
+/// Mean tokens per measured response across the whole report, cache included.
+pub(crate) fn usage_mean(report: &TokenUsageReport) -> u64 {
+    (report.input + report.cache_read + report.cache_write + report.output)
+        .checked_div(report.call_count)
+        .unwrap_or(0)
+}
+
+/// Every token one response used, cache included.
+pub(crate) fn usage_call_total(call: &TokenCallView) -> u64 {
+    call.input + call.cache_read + call.cache_write + call.output
+}
+
+/// The strongest signal for one response, if any.
+pub(crate) fn usage_signal(
+    call_count: u64,
+    mean: u64,
+    call: &TokenCallView,
+) -> Option<UsageSignal> {
+    let context = call.input + call.cache_read + call.cache_write;
+    if call_count >= 5 && usage_call_total(call) > mean.saturating_mul(3) {
+        Some(UsageSignal::AboveAverage)
+    } else if context >= 100_000 {
+        Some(UsageSignal::LargeContext)
+    } else if call.output >= 20_000 {
+        Some(UsageSignal::LongOutput)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn usage_panel(
     i18n: &ai_memory_core::i18n::Localizer,
     report: TokenUsageReport,
@@ -268,9 +330,7 @@ pub(crate) fn usage_panel(
     base: &str,
 ) -> TokenUsagePanel {
     let input_total = report.input + report.cache_read + report.cache_write;
-    let mean = (input_total + report.output)
-        .checked_div(report.call_count)
-        .unwrap_or(0);
+    let mean = usage_mean(&report);
     let shown = report.calls.len() as u64;
     TokenUsagePanel {
         model: query.calls_model.clone(),
@@ -331,17 +391,9 @@ pub(crate) fn usage_panel(
             .calls
             .into_iter()
             .map(|c| {
-                let context = c.input + c.cache_read + c.cache_write;
-                let total = context + c.output;
-                let signal = if report.call_count >= 5 && total > mean.saturating_mul(3) {
-                    "Above 3× average"
-                } else if context >= 100_000 {
-                    "Large context"
-                } else if c.output >= 20_000 {
-                    "Long output"
-                } else {
-                    "—"
-                };
+                let total = usage_call_total(&c);
+                let signal =
+                    usage_signal(report.call_count, mean, &c).map_or("—", UsageSignal::label);
                 let mut drilldown = query.clone();
                 drilldown.calls_session = c.session_id.clone();
                 drilldown.calls_turn = c.turn_id.clone().unwrap_or_default();

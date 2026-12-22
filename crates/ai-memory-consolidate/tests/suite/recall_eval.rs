@@ -485,6 +485,7 @@ async fn raw_observation_fallback_recovers_detail_when_wiki_misses() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .expect("begin session");
@@ -575,6 +576,7 @@ async fn profile_recall_across_projects() {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .expect("begin session");

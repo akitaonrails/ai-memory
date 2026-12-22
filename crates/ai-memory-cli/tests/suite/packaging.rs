@@ -12,7 +12,7 @@ use std::process::Stdio;
 fn sha256_file(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+    ai_memory_core::lower_hex(Sha256::digest(std::fs::read(path).unwrap()))
 }
 
 fn repo_root() -> PathBuf {
@@ -788,7 +788,10 @@ fn docker_publish_jobs_use_prebuilt_binaries() {
     assert!(release.contains("artifact: ai-memory-linux-aarch64"));
     assert!(release.contains("artifact: ai-memory-macos-aarch64"));
     assert!(release.contains("artifact: ai-memory-macos-x86_64"));
-    assert!(release.contains("needs: [binary, macos, windows, rpm, validate-version]"));
+    assert!(release.contains("needs: [binary, android, macos, windows, rpm, validate-version]"));
+    // The Android tarball reaches the release through the same ai-memory-*
+    // artifact download as the other targets, not a second workflow.
+    assert!(release.contains("name: ai-memory-android-aarch64"));
     assert!(release.contains("target: runtime-prebuilt-amd64"));
     assert!(release.contains("target: runtime-prebuilt-arm64"));
 
@@ -1004,6 +1007,9 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "AI_MEMORY_LLM_API_KEY_FILE",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
     // Vertex AI (#3122).
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT",
@@ -1051,17 +1057,22 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
     for key in [
         "AI_MEMORY_COPILOT_CLIENT_ID",
         "AI_MEMORY_WORKSTREAM_ID",
+        "AI_MEMORY_MESSAGING__ENVIRONMENT",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1085,11 +1096,15 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "PI_CODING_AGENT_DIR",
         // Not agent roots, but host paths the Linux helper must see as
         // /host-home/... all the same (#3122).
@@ -1108,12 +1123,16 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "COPILOT_HOME",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
+        "JUNIE_HOME",
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -2357,6 +2376,207 @@ fn github_actions_are_pinned_to_full_commits() {
     );
 }
 
+/// Why a workflow that publishes to PyPI by OIDC would not hold its own rules.
+/// PyPI trusts the file name and the environment, so whoever can run a step in
+/// the publishing job can publish.
+fn hermes_publish_problems(text: &str) -> Vec<String> {
+    use serde_json::json;
+
+    let workflow = parse_workflow("hermes-publish.yml", text);
+    let mut problems = Vec::new();
+    let mut check = |holds: bool, problem: &str| {
+        if !holds {
+            problems.push(problem.to_owned());
+        }
+    };
+
+    let triggers: Vec<&String> = workflow["on"]
+        .as_object()
+        .map(|on| on.keys().collect())
+        .unwrap_or_default();
+    check(
+        triggers == ["workflow_dispatch"],
+        "a person must start it: `workflow_dispatch` is the only trigger",
+    );
+    check(
+        workflow["on"]["workflow_dispatch"]["inputs"]["version"]["required"] == json!(true),
+        "the `version` input must be required",
+    );
+    check(
+        workflow["permissions"] == json!({}),
+        "the workflow-level token must have no permissions",
+    );
+    let jobs = &workflow["jobs"];
+    let mut names: Vec<&String> = jobs
+        .as_object()
+        .map(|jobs| jobs.keys().collect())
+        .unwrap_or_default();
+    names.sort();
+    check(names == ["build", "publish"], "only `build` and `publish`");
+
+    let (build, publish) = (&jobs["build"], &jobs["publish"]);
+    check(
+        build["permissions"] == json!({ "contents": "read" }),
+        "`build` runs repository code, so it gets `contents: read` and nothing else",
+    );
+    check(
+        publish["permissions"] == json!({ "id-token": "write" }),
+        "`publish` gets `id-token: write` and nothing else",
+    );
+    check(
+        publish["environment"]["name"] == json!("pypi"),
+        "`publish` must wait for the `pypi` environment's reviewer",
+    );
+    check(
+        publish["needs"] == json!("build"),
+        "`publish` needs `build`",
+    );
+    check(
+        publish["if"] == json!("github.ref == 'refs/heads/main'"),
+        "`publish` runs from main only",
+    );
+    let steps = |job: &serde_json::Value| job["steps"].as_array().cloned().unwrap_or_default();
+    let uses: Vec<String> = steps(publish)
+        .iter()
+        .map(|step| {
+            let action = step["uses"].as_str().unwrap_or("a `run` step");
+            action.split('@').next().unwrap_or_default().to_owned()
+        })
+        .collect();
+    check(
+        uses == ["actions/download-artifact", "pypa/gh-action-pypi-publish"],
+        "`publish` only downloads the artifact and uploads it: no checkout, no `run`",
+    );
+    let runs: Vec<String> = steps(build)
+        .iter()
+        .map(|step| step["run"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    check(
+        runs.first().is_some_and(|run| {
+            run.contains("\"$GITHUB_REF\" != refs/heads/main") && run.contains("exit 1")
+        }),
+        "`build` refuses another ref before anything else",
+    );
+    let position = |needle: &str| runs.iter().position(|run| run.contains(needle));
+    let order = [
+        position("already on PyPI"),
+        position("ruff check"),
+        position("pytest"),
+        position("uv build"),
+        position("twine check --strict"),
+        position("hermes_agent.memory_providers"),
+    ];
+    check(
+        order.iter().all(Option::is_some) && order.is_sorted(),
+        "`build` checks the version, lints, tests, builds, then checks and installs the wheel",
+    );
+    check(
+        !runs.iter().any(|run| run.contains("${{")),
+        "inputs reach a script through `env`, never by interpolation",
+    );
+    check(
+        !text.contains("secrets.") && !text.contains("password:"),
+        "trusted publishing needs no stored token",
+    );
+    problems
+}
+
+#[test]
+fn hermes_plugin_publishes_only_by_reviewed_dispatch_from_main() {
+    let text = read_repo(".github/workflows/hermes-publish.yml");
+    assert_eq!(hermes_publish_problems(&text), Vec::<String>::new());
+
+    // Each rule bites: one edit to the real file, one refusal.
+    for (from, to, problem) in [
+        ("on:\n", "on:\n  push:\n    tags: ['v*']\n", "only trigger"),
+        ("required: true", "required: false", "must be required"),
+        (
+            "permissions: {}",
+            "permissions: write-all",
+            "no permissions",
+        ),
+        (
+            "      contents: read\n",
+            "      contents: read\n      id-token: write\n",
+            "runs repository code",
+        ),
+        (
+            "      id-token: write\n",
+            "      id-token: write\n      contents: write\n",
+            "`id-token: write` and nothing else",
+        ),
+        ("      name: pypi\n", "      name: other\n", "reviewer"),
+        ("    needs: build\n", "", "needs `build`"),
+        (
+            "    if: github.ref == 'refs/heads/main'\n",
+            "",
+            "from main only",
+        ),
+        (
+            "      - uses: actions/download-artifact@",
+            "      - run: ./script.sh\n      - uses: actions/download-artifact@",
+            "no checkout, no `run`",
+        ),
+        (
+            "\"$GITHUB_REF\" != refs/heads/main",
+            "-z \"$GITHUB_REF\"",
+            "refuses another ref",
+        ),
+        (
+            "      - run: uv run --no-sync pytest -m 'not integration'\n",
+            "",
+            "lints, tests, builds",
+        ),
+        (
+            "\"$REQUESTED\" != ",
+            "\"${{ inputs.version }}\" != ",
+            "never by interpolation",
+        ),
+        (
+            "        with:\n          name: ai-memory-hermes-dist\n          path: dist\n",
+            "        with:\n          name: ${{ secrets.PYPI_TOKEN }}\n",
+            "no stored token",
+        ),
+    ] {
+        let edited = text.replacen(from, to, 1);
+        assert_ne!(edited, text, "{from:?} is not in the workflow");
+        let found = hermes_publish_problems(&edited);
+        assert!(
+            found.iter().any(|found| found.contains(problem)),
+            "{from:?} -> {to:?} should break {problem:?}, found {found:?}"
+        );
+    }
+}
+
+/// What a PyPI release needs that no Python test sees: one version everywhere,
+/// this repository's license, and a README whose links resolve off GitHub.
+#[test]
+fn hermes_plugin_package_metadata_is_consistent() {
+    let plugin = |path: &str| read_repo(&format!("companions/ai-memory-hermes/{path}"));
+    let quoted_version = |text: &str, prefix: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(|version| version.trim().trim_matches('"').to_owned())
+            .expect("a version line")
+    };
+    let version = quoted_version(&plugin("pyproject.toml"), "version = ");
+    assert_eq!(version, quoted_version(&plugin("plugin.yaml"), "version: "));
+    assert!(
+        plugin("uv.lock").replace("\r\n", "\n").contains(&format!(
+            "name = \"ai-memory-hermes\"\nversion = \"{version}\"\n"
+        )),
+        "run `uv lock` in companions/ai-memory-hermes after changing its version"
+    );
+    assert_eq!(plugin("LICENSE"), read_repo("LICENSE"));
+    for link in plugin("README.md").split("](").skip(1) {
+        assert!(
+            link.starts_with("https://"),
+            "PyPI cannot resolve a relative link: ({}",
+            link.lines().next().unwrap_or_default()
+        );
+    }
+}
+
 #[test]
 fn workflows_take_the_rust_toolchain_from_the_toolchain_file() {
     // rust-toolchain.toml is the one place that names the toolchain. A step
@@ -2801,17 +3021,22 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("HERMES_DATA_DIR_SUFFIX")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
+        .env_remove("MINIMAX_DATA_DIR")
+        .env_remove("QWEN_HOME")
+        .env_remove("QWEN_RUNTIME_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("PI_CONFIG_DIR")
         .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
+        .env_remove("AI_MEMORY_MESSAGING__ENVIRONMENT")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
         // is actually unset rather than silently inheriting whatever the
@@ -5018,9 +5243,12 @@ mod slow {
             ("COPILOT_HOME", "/home/alice/.config/copilot"),
             ("GEMINI_CLI_HOME", "/home/alice/.config/gemini"),
             ("GROK_HOME", "/home/alice/.config/grok"),
+            ("JUNIE_HOME", "/home/alice/.config/junie"),
             ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),
+            ("QWEN_HOME", "/home/alice/.config/qwen"),
+            ("QWEN_RUNTIME_DIR", "/home/alice/.qwen-runtime"),
         ];
 
         for subcommand in ["backup-agents", "restore-agents"] {
@@ -5066,6 +5294,7 @@ mod slow {
             ("HERMES_DATA_DIR_SUFFIX", "-work"),
             ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
             ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
+            ("MINIMAX_DATA_DIR", "/home/alice/.minimax-work"),
             ("OMP_PROFILE", "work"),
             ("PI_PROFILE", "work"),
             ("PI_CODING_AGENT_DIR", "/home/alice/.pi-agent"),
@@ -5109,6 +5338,35 @@ mod slow {
                 );
             }
         }
+    }
+
+    /// `message pop` and `message list --claimable-only` declare this
+    /// machine's environment label (#3008) from inside the helper, so a label
+    /// set only in the environment has to reach it (#3114).
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_forwards_messaging_environment_to_helper_container() {
+        const LABEL: &str = "AI_MEMORY_MESSAGING__ENVIRONMENT";
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[(LABEL, "laptop")],
+        );
+        assert!(
+            args.contains(&format!("-e\n{LABEL}\n")),
+            "wrapper must forward {LABEL}; got {args}"
+        );
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[],
+        );
+        assert!(
+            !args.contains(LABEL),
+            "wrapper must omit unset {LABEL}; got {args}"
+        );
     }
 
     #[cfg(unix)]
@@ -5738,6 +5996,15 @@ mod slow {
         let resolved_home_path = std::path::Path::new(&resolved_home);
 
         let prime_dir = resolved_home_path.join(".prime-work").display().to_string();
+        let minimax_dir = resolved_home_path
+            .join(".minimax-work")
+            .display()
+            .to_string();
+        let qwen_dir = resolved_home_path.join(".qwen-work").display().to_string();
+        let qwen_runtime = resolved_home_path
+            .join(".qwen-runtime")
+            .display()
+            .to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -5774,6 +6041,9 @@ mod slow {
                 .env_remove("HERMES_DATA_DIR_SUFFIX")
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
+                .env_remove("MINIMAX_DATA_DIR")
+                .env_remove("QWEN_HOME")
+                .env_remove("QWEN_RUNTIME_DIR")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -5796,6 +6066,9 @@ mod slow {
         let mapped_args = run_ps1(&[
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
+            ("MINIMAX_DATA_DIR", &minimax_dir),
+            ("QWEN_HOME", &qwen_dir),
+            ("QWEN_RUNTIME_DIR", &qwen_runtime),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -5805,6 +6078,18 @@ mod slow {
         assert!(
             mapped_args.contains("PRIME_AGENT_CODING_AGENT_DIR=/host-home/.prime-work"),
             "expected $HOME subpath mapped to /host-home/.prime-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
+            "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("QWEN_HOME=/host-home/.qwen-work"),
+            "expected $HOME subpath mapped to /host-home/.qwen-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("QWEN_RUNTIME_DIR=/host-home/.qwen-runtime"),
+            "expected $HOME subpath mapped to /host-home/.qwen-runtime; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -5839,6 +6124,9 @@ mod slow {
         for name in [
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
+            "MINIMAX_DATA_DIR",
+            "QWEN_HOME",
+            "QWEN_RUNTIME_DIR",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {

@@ -844,6 +844,7 @@ mod tests {
                     compat_stream: None,
                     request_timeout_secs: 5,
                     reasoning_effort: Some(ReasoningEffort::High),
+                    temperature: None,
                     extra_headers: ExtraHeaders::parse(["x-test: routed"]).unwrap(),
                     request_metadata_headers: false,
                 })

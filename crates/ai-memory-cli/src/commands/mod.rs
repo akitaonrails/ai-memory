@@ -62,6 +62,8 @@ pub mod generate_auth_token;
 pub mod grant;
 pub mod handoffs;
 pub mod healthcheck;
+mod hermes_config;
+mod hermes_session;
 pub mod hook;
 pub mod hook_capture;
 pub mod hook_drain_process;
@@ -1121,3 +1123,5 @@ mod tests {
         assert_eq!(resolve_workspace(&config, Some("ws")).unwrap(), "ws");
     }
 }
+
+pub mod disconnect_profile;

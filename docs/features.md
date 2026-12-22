@@ -114,13 +114,20 @@ several hooks before all responses appear. Large-context, long-output and
 above-average signals are investigation hints, not confirmed failures or
 monetary costs. See [dashboard usage](usage.md#investigate-token-usage-in-the-dashboard).
 
-The agent's Sessions table shows a harness name beside the short ID when available.
-At the end of a turn the native Codex hook checks the last 64 KiB of its session
-index for that thread's latest name. Other adapters can send
+The agent's Sessions table shows a harness name beside the short ID when available,
+and generated `sessions/<id>.md` wiki pages prefer that scoped name for their
+title and leading `# ` heading across rule-based synthesis and LLM session
+consolidation so sessions can be found by their client thread name in Search
+memory. At the end of a turn the native Codex hook checks the last 64 KiB of
+its session index for that thread's latest name. Other adapters can send
 `"_ai_memory_session_name": {"name": "Fix webhook retries", "updated_at": "2026-01-02T12:00:00Z"}`
 on an existing event. Use the name's original RFC 3339 timestamp. An omitted
-name or an older revision leaves the stored label alone. If the session moves
-into another project or workspace, its previous scope's label is cleared.
+name or an older revision leaves the stored label alone; a newer revision also
+refreshes an already-generated `sessions/<id>.md` title while preserving
+compiled LLM prose and citations and leaving agent-curated
+(`consolidated_by: "agent"`) pages untouched. Unnamed sessions keep the
+prompt-derived fallback rules. If the session moves into another project or
+workspace, its previous scope's label is cleared.
 
 ## Themes and responsive navigation
 
@@ -136,6 +143,33 @@ the selected tab for sharing, reloads and browser back/forward. Use Left/Right,
 Home or End while focused on the tabs to navigate by keyboard. "Inbox" and
 "Link graph" open their own pages. The tabs wrap on mobile without hiding
 destinations off-screen.
+
+## Mermaid diagrams in wiki pages
+
+Open an existing wiki page in the built-in browser or add a fenced
+`mermaid` block to a page. For example, this draws a flowchart.
+
+```mermaid
+flowchart LR
+  Agent --> Memory
+  Memory --> SQLite
+  Memory --> Wiki
+```
+
+The server draws static images locally with `mermaid-rs-renderer`. No
+JavaScript, network requests to diagram services or migration are needed.
+Expand **View Mermaid source** to copy the code. Page downloads keep the
+original Markdown.
+
+The viewer supports a subset of Mermaid flowcharts, sequence, class and
+state diagrams. It leaves unsupported blocks, detected
+syntax errors and diagrams with custom styles, initialization directives or clickable
+nodes as code. Diagrams containing non-ASCII text (accented letters, for
+example) also stay code, because measuring that text would make the renderer
+read the system fonts and write a font cache on a page view. The same fallback applies when both rendering slots are
+busy. Each page tries up to eight diagrams, each limited to 8 KiB of source,
+128 lines, 32 ampersands, 64 nodes, 96 edges and 12 subgraphs. The SVG
+must fit within 8192 pixels on each axis and 256 KiB.
 
 ## Agent inbox and directed messages
 
@@ -270,7 +304,10 @@ runs SHA-256-pinned `hindsight-ai/hs-rerank-1` on CPU and produces calibrated
 LLM reranking is separately opt-in through `AI_MEMORY_RERANKER=llm` and requires
 an appropriate configured LLM provider.
 `AI_MEMORY_RERANKER=decisions-choice` uses OpenAI Decisions directly with `OPENAI_API_KEY` and an explicit `llm_model`, without a generative provider.
+A `[rerank_endpoint]` table sends it through a named gateway instead, with only the credential the table names.
 Choice probabilities are relative to the candidate pool; leave `min_relevance` unset.
+`AI_MEMORY_RERANKER=gemini-decisions` calls Google's Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-1`) with `GEMINI_API_KEY` or `GOOGLE_API_KEY` (or an explicit `[rerank_endpoint]` gateway), without a generative provider; its normalized per-candidate `score` values in `[0, 1]` work with `min_relevance`.
+`AI_MEMORY_RERANKER=rerank-api` posts a Cohere-style `/rerank` request (Cohere, Jina, vLLM, OpenRouter) to the URL, model and credential `[rerank_endpoint]` names; its normalized `[0, 1]` scores work with `min_relevance`.
 
 Verify: use query explanations and diagnostics to inspect the active ranking
 streams. Keep provider/model/dimension aligned with stored embeddings; stale

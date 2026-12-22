@@ -473,6 +473,13 @@ fn credential_patterns() -> &'static [CredentialRule] {
                 is_credential: true,
                 added_after_3_7_5: false,
             },
+            // Short-term Amazon Bedrock API keys: `bedrock-api-key-` and a
+            // base64 presigned URL.
+            CredentialRule {
+                rule: SpanRule::new(r"bedrock-api-key-[A-Za-z0-9+/=]{32,}(?:&Version=[0-9]+)?"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
             // GitLab documented token prefixes (excluding `glimt-` so word
             // slugs such as `bodo-glimt-…` survive), including GitLab 17.4+
             // dot-segmented routable tails (`<prefix>-<body>.01.<tail>`).

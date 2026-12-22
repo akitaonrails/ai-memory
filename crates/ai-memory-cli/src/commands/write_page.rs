@@ -31,6 +31,8 @@ struct WritePageBody {
     applies_to: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enforced_by: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allow_text: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +41,47 @@ struct WritePageResponseBody {
     path: String,
     #[serde(default)]
     manifest_warning: Option<String>,
+    /// Present when the server applied `--allow-text`; a server that predates
+    /// the option leaves it out.
+    #[serde(default)]
+    kept_redactions: Option<Vec<KeptRedaction>>,
+}
+
+/// One redaction kind `--allow-text` kept, with how many.
+#[derive(Deserialize)]
+struct KeptRedaction {
+    kind: String,
+    count: usize,
+}
+
+/// What `--allow-text` adds to the output: a stdout line per kept kind, or a
+/// stderr warning when the server ignored the option.
+fn allow_text_report(
+    i18n: &ai_memory_core::i18n::Localizer,
+    sent: bool,
+    kept: Option<&[KeptRedaction]>,
+) -> (Vec<String>, Option<String>) {
+    match (sent, kept) {
+        (false, _) => (Vec::new(), None),
+        (true, None) => (
+            Vec::new(),
+            Some(i18n.text("cli-write-page-allow-text-not-applied")),
+        ),
+        (true, Some(kept)) => (
+            kept.iter()
+                .map(|k| {
+                    i18n.format(
+                        "cli-write-page-allow-text-kept",
+                        &[
+                            ("value0", terminal_text(&k.kind)),
+                            ("value1", k.count.to_string()),
+                        ],
+                    )
+                })
+                .collect(),
+            None,
+        ),
+    }
 }
 
 /// Run the `write-page` subcommand.
@@ -74,6 +117,7 @@ pub async fn run(config: &Config, args: WritePageArgs) -> Result<()> {
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
 
+    let sent_allow_text = !args.allow_text.is_empty();
     let endpoint = ServerEndpoint::for_checkout(config).await?;
     let resp: WritePageResponseBody = post_json(
         &endpoint,
@@ -90,6 +134,7 @@ pub async fn run(config: &Config, args: WritePageArgs) -> Result<()> {
             pinned: args.pinned,
             applies_to: args.applies_to,
             enforced_by: args.enforced_by,
+            allow_text: args.allow_text,
         },
     )
     .await
@@ -117,6 +162,14 @@ pub async fn run(config: &Config, args: WritePageArgs) -> Result<()> {
             ]
         )
     );
+    let (kept_lines, warning) =
+        allow_text_report(i18n, sent_allow_text, resp.kept_redactions.as_deref());
+    for line in kept_lines {
+        println!("{line}");
+    }
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     Ok(())
 }
 
@@ -158,6 +211,7 @@ mod tests {
             pinned: false,
             applies_to: Vec::new(),
             enforced_by: None,
+            allow_text: Vec::new(),
         }
     }
 
@@ -205,5 +259,58 @@ mod tests {
             error.to_string().contains("--project was passed empty"),
             "unexpected error: {error}"
         );
+    }
+
+    fn body_json(allow_text: Vec<String>) -> serde_json::Value {
+        serde_json::to_value(WritePageBody {
+            workspace: "default".into(),
+            project: "app".into(),
+            path: "notes/x.md".into(),
+            body: "text".into(),
+            title: None,
+            kind: None,
+            tier: "semantic".into(),
+            tags: Vec::new(),
+            pinned: false,
+            applies_to: Vec::new(),
+            enforced_by: None,
+            allow_text,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_request_carries_allow_text_only_when_given() {
+        assert!(body_json(Vec::new()).get("allow_text").is_none());
+        assert_eq!(
+            body_json(vec!["credential = keychain".into()])["allow_text"],
+            serde_json::json!(["credential = keychain"])
+        );
+    }
+
+    #[test]
+    fn allow_text_reports_kept_kinds_or_warns_when_the_server_ignored_it() {
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        let kept = [KeptRedaction {
+            kind: "auth_header".into(),
+            count: 1,
+        }];
+        assert_eq!(
+            allow_text_report(&i18n, true, Some(&kept)),
+            (
+                vec!["kept from redaction by --allow-text: auth_header ×1".to_string()],
+                None
+            )
+        );
+        // A server that predates the option drops the field and redacts as usual.
+        let (lines, warning) = allow_text_report(&i18n, true, None);
+        assert!(lines.is_empty());
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("did not apply --allow-text")),
+            "{warning:?}"
+        );
+        assert_eq!(allow_text_report(&i18n, false, None), (Vec::new(), None));
     }
 }

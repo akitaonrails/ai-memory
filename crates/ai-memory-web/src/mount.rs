@@ -535,7 +535,14 @@ fn api_cors_policy(cors_origins: &[String]) -> Option<ApiCors> {
         ])
         .expose_headers([header::ETAG])
         .allow_credentials(true)
-        .max_age(Duration::from_secs(600));
+        .max_age(Duration::from_secs(600))
+        // tower-http 0.7 dropped this default. The allowed origin is echoed
+        // per request, so a shared cache must key on the preflight headers.
+        .vary([
+            header::ORIGIN,
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+        ]);
     info!(origins = ?cors_origins, "CORS policy configured for /api/v1");
     Some(ApiCors(cors))
 }
@@ -1355,6 +1362,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

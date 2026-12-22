@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use ai_memory_core::lower_hex;
 use serde_json::{Value, json};
 
 use crate::e2e_support::hermetic;
@@ -482,7 +483,7 @@ mod slow {
                 event,
                 event_id
             ]);
-            let key = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
+            let key = lower_hex(Sha256::digest(identity.to_string().as_bytes()));
             let mut url = reqwest::Url::parse(&format!("{}/hook", self.base)).unwrap();
             url.query_pairs_mut().extend_pairs([
                 ("event", event),

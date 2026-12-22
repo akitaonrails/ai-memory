@@ -93,6 +93,11 @@ pub(crate) enum WriteCmd {
         criteria: crate::RetrievalCriteria,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    SetProjectExtraScopes {
+        project_id: ProjectId,
+        scopes: Vec<crate::ScopeName>,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     RecordProfileHarvest {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -323,6 +328,7 @@ pub(crate) enum WriteCmd {
         ingest_key: Option<String>,
         moved_from_cwd: Option<String>,
         display_name: Option<SessionDisplayName>,
+        retain_ingest_key: bool,
         reply: oneshot::Sender<StoreResult<HookSessionAdmission>>,
     },
     EndAdmittedSession {
@@ -399,6 +405,7 @@ pub(crate) enum WriteCmd {
     },
     InsertManualHandoff {
         handoff: NewHandoff,
+        scope_inferred: bool,
         reply: oneshot::Sender<StoreResult<HandoffId>>,
     },
     CheckpointSessionHandoff {
@@ -437,6 +444,7 @@ pub(crate) enum WriteCmd {
     /// Send a cross-project message into a recipient project's inbox (V64).
     InsertMessage {
         message: NewAgentMessage,
+        capacity: u64,
         reply: oneshot::Sender<StoreResult<MessageId>>,
     },
     /// Pop (claim exactly once) a message from a recipient project's inbox.
@@ -465,6 +473,21 @@ pub(crate) enum WriteCmd {
         from_workspace_id: WorkspaceId,
         from_project_id: ProjectId,
         specific_id: Option<MessageId>,
+        reply: oneshot::Sender<StoreResult<u64>>,
+    },
+    /// Delete (or preview) claimed and cancelled messages finished before a cutoff.
+    PurgeFinishedMessages {
+        scope: crate::ops::MessagePurgeScope,
+        cutoff_us: i64,
+        mode: crate::ops::PurgeMode,
+        reply: oneshot::Sender<StoreResult<crate::ops::MessagePurgeSummary>>,
+    },
+    /// Delete (or count) a project's expired pending inbox mail (#2857).
+    PurgeExpiredMessages {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        now_us: i64,
+        mode: crate::ops::PurgeMode,
         reply: oneshot::Sender<StoreResult<u64>>,
     },
     /// Retro-fit sessions + observations to per-cwd projects and graveyard
@@ -1078,6 +1101,9 @@ pub(crate) enum WriteCmd {
 #[derive(Clone)]
 pub struct WriterHandle {
     inner: Arc<WriterInner>,
+    /// `[messaging] inbox_capacity` (#3011). Set once at startup through
+    /// [`Self::set_inbox_capacity`]; handles cloned afterwards inherit it.
+    inbox_capacity: u64,
 }
 
 struct WriterInner {
@@ -1107,7 +1133,22 @@ impl WriterHandle {
                 #[cfg(test)]
                 before_join: None,
             }),
+            inbox_capacity: crate::ops::MAX_PENDING_INBOX_MESSAGES,
         }
+    }
+
+    /// Set how many pending or held messages one recipient inbox may hold
+    /// (#3011), clamped to `1..=`[`ai_memory_core::INBOX_CAPACITY_CEILING`].
+    /// Only handles cloned from this one afterwards observe the change, so
+    /// call it before handing the writer out.
+    pub fn set_inbox_capacity(&mut self, capacity: u64) {
+        self.inbox_capacity = capacity.clamp(1, ai_memory_core::INBOX_CAPACITY_CEILING);
+    }
+
+    /// The inbox capacity a send through this handle is checked against.
+    #[must_use]
+    pub fn inbox_capacity(&self) -> u64 {
+        self.inbox_capacity
     }
 
     /// Install the function that derives a page's links from its Markdown,
@@ -1310,6 +1351,28 @@ impl WriterHandle {
         self.send(WriteCmd::SetProjectRetrievalCriteria {
             project_id,
             criteria,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Persist a project's `[recall] extra_scopes` list (forwarded from its
+    /// marker at session start, #2696). Passing an empty list clears the column
+    /// back to `NULL`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error.
+    pub async fn set_project_extra_scopes(
+        &self,
+        project_id: ProjectId,
+        scopes: Vec<crate::ScopeName>,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::SetProjectExtraScopes {
+            project_id,
+            scopes,
             reply: tx,
         })
         .await?;
@@ -2060,6 +2123,33 @@ impl WriterHandle {
         moved_from_cwd: Option<String>,
         display_name: Option<SessionDisplayName>,
     ) -> StoreResult<HookSessionAdmission> {
+        self.admit_hook_session_event_retained(
+            session,
+            obs,
+            owner_filter,
+            ingest_key,
+            moved_from_cwd,
+            display_name,
+            false,
+        )
+        .await
+    }
+
+    /// Admit an event, optionally renaming the session, and mark its ingest
+    /// key durable when `retain_ingest_key` is set (external-corpus replays,
+    /// #2626). A durable key is kept for the session's lifetime instead of
+    /// being swept on the 30-day ordinary-key TTL.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_hook_session_event_retained(
+        &self,
+        session: NewSession,
+        obs: Sanitized<NewObservation>,
+        owner_filter: OwnerFilter,
+        ingest_key: Option<String>,
+        moved_from_cwd: Option<String>,
+        display_name: Option<SessionDisplayName>,
+        retain_ingest_key: bool,
+    ) -> StoreResult<HookSessionAdmission> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AdmitHookSessionEvent {
             session,
@@ -2068,6 +2158,7 @@ impl WriterHandle {
             ingest_key,
             moved_from_cwd,
             display_name,
+            retain_ingest_key,
             reply: tx,
         })
         .await?;
@@ -2320,14 +2411,23 @@ impl WriterHandle {
     }
 
     /// Insert an explicit `memory_handoff_begin` handoff in `open` state. See
-    /// `ops::insert_manual_handoff`.
+    /// `ops::insert_manual_handoff`; `scope_inferred` says the project was a
+    /// guess (#2620).
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
-    pub async fn insert_manual_handoff(&self, handoff: NewHandoff) -> StoreResult<HandoffId> {
+    pub async fn insert_manual_handoff(
+        &self,
+        handoff: NewHandoff,
+        scope_inferred: bool,
+    ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertManualHandoff { handoff, reply: tx })
-            .await?;
+        self.send(WriteCmd::InsertManualHandoff {
+            handoff,
+            scope_inferred,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -2453,15 +2553,19 @@ impl WriterHandle {
 
     /// Send a cross-project message into a recipient project's inbox (V64).
     ///
-    /// Fails when the recipient inbox is already at
-    /// [`crate::ops::MAX_PENDING_INBOX_MESSAGES`] pending or held messages.
+    /// Fails when the recipient inbox already holds [`Self::inbox_capacity`]
+    /// pending or held messages.
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn insert_message(&self, message: NewAgentMessage) -> StoreResult<MessageId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertMessage { message, reply: tx })
-            .await?;
+        self.send(WriteCmd::InsertMessage {
+            message,
+            capacity: self.inbox_capacity,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -2554,6 +2658,54 @@ impl WriterHandle {
             from_workspace_id,
             from_project_id,
             specific_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete claimed and cancelled messages that finished before
+    /// `cutoff_us`, or with [`crate::ops::PurgeMode::Preview`] only report what
+    /// would go. Pending and editing messages are never touched (#2694).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn purge_finished_messages(
+        &self,
+        scope: crate::ops::MessagePurgeScope,
+        cutoff_us: i64,
+        mode: crate::ops::PurgeMode,
+    ) -> StoreResult<crate::ops::MessagePurgeSummary> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PurgeFinishedMessages {
+            scope,
+            cutoff_us,
+            mode,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete the pending mail in a project's inbox that expired at or before
+    /// `now_us`, or with [`crate::ops::PurgeMode::Preview`] only count it
+    /// (#2857). Returns how many messages matched.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn purge_expired_messages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        now_us: i64,
+        mode: crate::ops::PurgeMode,
+    ) -> StoreResult<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PurgeExpiredMessages {
+            workspace_id,
+            project_id,
+            now_us,
+            mode,
             reply: tx,
         })
         .await?;
@@ -4902,6 +5054,15 @@ fn worker_loop(
                 );
                 send_or_warn(reply, result, "set_project_retrieval_criteria");
             }
+            WriteCmd::SetProjectExtraScopes {
+                project_id,
+                scopes,
+                reply,
+            } => {
+                let result =
+                    crate::retrieval_criteria::set_project_extra_scopes(&conn, project_id, &scopes);
+                send_or_warn(reply, result, "set_project_extra_scopes");
+            }
             WriteCmd::RecordProfileHarvest {
                 workspace_id,
                 project_id,
@@ -5380,9 +5541,10 @@ fn worker_loop(
                 ingest_key,
                 moved_from_cwd,
                 display_name,
+                retain_ingest_key,
                 reply,
             } => {
-                let result = ops::admit_hook_session_event(
+                let result = ops::admit_hook_session_event_retained(
                     &mut conn,
                     &session,
                     &obs,
@@ -5390,6 +5552,7 @@ fn worker_loop(
                     ingest_key.as_deref(),
                     moved_from_cwd.as_deref(),
                     display_name.as_ref(),
+                    retain_ingest_key,
                 );
                 send_or_warn(reply, result, "admit_hook_session_event");
             }
@@ -5525,8 +5688,12 @@ fn worker_loop(
                 let result = ops::insert_handoff(&mut conn, &handoff);
                 send_or_warn(reply, result, "insert_handoff");
             }
-            WriteCmd::InsertManualHandoff { handoff, reply } => {
-                let result = ops::insert_manual_handoff(&mut conn, &handoff);
+            WriteCmd::InsertManualHandoff {
+                handoff,
+                scope_inferred,
+                reply,
+            } => {
+                let result = ops::insert_manual_handoff(&mut conn, &handoff, scope_inferred);
                 send_or_warn(reply, result, "insert_manual_handoff");
             }
             WriteCmd::CheckpointSessionHandoff { handoff, reply } => {
@@ -5580,8 +5747,12 @@ fn worker_loop(
                 );
                 send_or_warn(reply, result, "cancel_handoff");
             }
-            WriteCmd::InsertMessage { message, reply } => {
-                let result = ops::insert_message(&mut conn, &message);
+            WriteCmd::InsertMessage {
+                message,
+                capacity,
+                reply,
+            } => {
+                let result = ops::insert_message_with_capacity(&mut conn, &message, capacity);
                 send_or_warn(reply, result, "insert_message");
             }
             WriteCmd::PopMessage {
@@ -5637,6 +5808,31 @@ fn worker_loop(
                     specific_id,
                 );
                 send_or_warn(reply, result, "cancel_messages");
+            }
+            WriteCmd::PurgeFinishedMessages {
+                scope,
+                cutoff_us,
+                mode,
+                reply,
+            } => {
+                let result = ops::purge_finished_messages(&mut conn, scope, cutoff_us, mode);
+                send_or_warn(reply, result, "purge_finished_messages");
+            }
+            WriteCmd::PurgeExpiredMessages {
+                workspace_id,
+                project_id,
+                now_us,
+                mode,
+                reply,
+            } => {
+                let result = ops::purge_expired_messages(
+                    &mut conn,
+                    &workspace_id,
+                    &project_id,
+                    now_us,
+                    mode,
+                );
+                send_or_warn(reply, result, "purge_expired_messages");
             }
             WriteCmd::Reorg {
                 workspace_id,
@@ -7370,6 +7566,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
