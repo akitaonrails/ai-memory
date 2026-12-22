@@ -5,7 +5,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ai_memory_mcp::oauth::{ClientError, ClientOrigin, ClientRegistry, Clock};
+use std::net::IpAddr;
+
+use ai_memory_mcp::oauth::{Caller, ClientError, ClientOrigin, ClientRegistry, Clock};
+
+/// The caller every single-caller test resolves as.
+const PEER: Caller = Caller::Peer(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+fn peer(last: u8) -> Caller {
+    Caller::Peer(IpAddr::from([198, 51, 100, last]))
+}
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
@@ -120,7 +129,9 @@ async fn a_client_outside_the_allowlist_is_refused_without_a_fetch() {
     let (other, other_shared) = serve(vec![("/c.json", json(GOOD))]).await;
     let reg = registry(&other);
     assert_eq!(
-        reg.resolve(&format!("{origin}/c.json")).await.unwrap_err(),
+        reg.resolve(&format!("{origin}/c.json"), PEER)
+            .await
+            .unwrap_err(),
         ClientError::NotAllowed
     );
     let port = other.rsplit(':').next().unwrap();
@@ -136,7 +147,7 @@ async fn a_client_outside_the_allowlist_is_refused_without_a_fetch() {
     ];
     for bad in &bad_ids {
         assert_eq!(
-            reg.resolve(bad).await,
+            reg.resolve(bad, PEER).await,
             Err(ClientError::NotAllowed),
             "{bad}"
         );
@@ -144,7 +155,7 @@ async fn a_client_outside_the_allowlist_is_refused_without_a_fetch() {
     assert_eq!(shared.hits.load(Ordering::SeqCst), 0);
     assert_eq!(other_shared.hits.load(Ordering::SeqCst), 0);
     // Control: the same server with a real path is fetched.
-    reg.resolve(&format!("{other}/c.json")).await.unwrap();
+    reg.resolve(&format!("{other}/c.json"), PEER).await.unwrap();
     assert_eq!(other_shared.hits.load(Ordering::SeqCst), 1);
 }
 
@@ -153,7 +164,7 @@ async fn a_document_whose_client_id_differs_from_its_url_is_refused() {
     let doc = r#"{"client_id":"{ORIGIN}/other.json","redirect_uris":["http://localhost/cb"]}"#;
     let (origin, _) = serve(vec![("/c.json", json(doc))]).await;
     let err = registry(&origin)
-        .resolve(&format!("{origin}/c.json"))
+        .resolve(&format!("{origin}/c.json"), PEER)
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
@@ -283,7 +294,9 @@ async fn documents_are_validated() {
             ("/valid.json", valid_target.clone()),
         ])
         .await;
-        let got = registry(&origin).resolve(&format!("{origin}/c.json")).await;
+        let got = registry(&origin)
+            .resolve(&format!("{origin}/c.json"), PEER)
+            .await;
         match invalid {
             Some(()) => assert!(
                 matches!(got, Err(ClientError::Invalid(_))),
@@ -300,13 +313,13 @@ async fn documents_are_validated() {
     let (origin, _) = serve(vec![("/c.json", charset)]).await;
     assert!(
         registry(&origin)
-            .resolve(&format!("{origin}/c.json"))
+            .resolve(&format!("{origin}/c.json"), PEER)
             .await
             .is_ok()
     );
     let (origin, _) = serve(vec![("/c.json", json(GOOD))]).await;
     let meta = registry(&origin)
-        .resolve(&format!("{origin}/c.json"))
+        .resolve(&format!("{origin}/c.json"), PEER)
         .await
         .unwrap();
     assert_eq!(meta.client_id, format!("{origin}/c.json"));
@@ -329,7 +342,7 @@ const VSCODE: &str = r#"{"client_id":"{ORIGIN}/oauth/client-metadata.json","clie
 async fn a_document_that_lists_none_next_to_another_method_is_accepted() {
     let (origin, _) = serve(vec![("/oauth/client.json", json(CHATGPT))]).await;
     let meta = registry(&origin)
-        .resolve(&format!("{origin}/oauth/client.json"))
+        .resolve(&format!("{origin}/oauth/client.json"), PEER)
         .await
         .unwrap();
     assert_eq!(meta.client_name.as_deref(), Some("ChatGPT"));
@@ -341,7 +354,7 @@ async fn a_document_that_lists_none_next_to_another_method_is_accepted() {
     // Control: VS Code's document, which declares `none`, is accepted.
     let (origin, _) = serve(vec![("/oauth/client-metadata.json", json(VSCODE))]).await;
     let meta = registry(&origin)
-        .resolve(&format!("{origin}/oauth/client-metadata.json"))
+        .resolve(&format!("{origin}/oauth/client-metadata.json"), PEER)
         .await
         .unwrap();
     assert_eq!(meta.client_name.as_deref(), Some("Visual Studio Code"));
@@ -354,16 +367,16 @@ async fn a_valid_document_is_cached_and_refetched_after_ttl() {
     let clock = ManualClock::new();
     let reg = registry_with_clock(&origin, &clock);
     let id = format!("{origin}/c.json");
-    reg.resolve(&id).await.unwrap();
+    reg.resolve(&id, PEER).await.unwrap();
     clock.advance(Duration::from_secs(10 * 60 - 1));
-    reg.resolve(&id).await.unwrap();
+    reg.resolve(&id, PEER).await.unwrap();
     assert_eq!(
         shared.hits.load(Ordering::SeqCst),
         1,
         "served from the cache"
     );
     clock.advance(Duration::from_secs(1));
-    reg.resolve(&id).await.unwrap();
+    reg.resolve(&id, PEER).await.unwrap();
     assert_eq!(
         shared.hits.load(Ordering::SeqCst),
         2,
@@ -390,9 +403,9 @@ async fn a_failed_resolution_is_not_refetched_for_a_minute() {
     ] {
         shared.hits.store(0, Ordering::SeqCst);
         let id = format!("{origin}{path}");
-        assert_eq!(reg.resolve(&id).await, Err(refused.clone()), "{path}");
+        assert_eq!(reg.resolve(&id, PEER).await, Err(refused.clone()), "{path}");
         clock.advance(Duration::from_secs(59));
-        assert_eq!(reg.resolve(&id).await, Err(refused.clone()), "{path}");
+        assert_eq!(reg.resolve(&id, PEER).await, Err(refused.clone()), "{path}");
         assert_eq!(
             shared.hits.load(Ordering::SeqCst),
             1,
@@ -400,7 +413,7 @@ async fn a_failed_resolution_is_not_refetched_for_a_minute() {
         );
         // Control: after the minute the document is fetched again.
         clock.advance(Duration::from_secs(1));
-        assert_eq!(reg.resolve(&id).await, Err(refused), "{path}");
+        assert_eq!(reg.resolve(&id, PEER).await, Err(refused), "{path}");
         assert_eq!(shared.hits.load(Ordering::SeqCst), 2, "{path}");
     }
 }
@@ -417,10 +430,10 @@ async fn a_hanging_server_times_out_and_the_failure_is_remembered() {
     );
     let id = format!("{origin}/c.json");
     let start = Instant::now();
-    assert_eq!(reg.resolve(&id).await, Err(ClientError::Unreachable));
+    assert_eq!(reg.resolve(&id, PEER).await, Err(ClientError::Unreachable));
     // Generous: the bound is the 100 ms timeout, not the 2 s handler.
     assert!(start.elapsed() < Duration::from_millis(1500));
-    assert_eq!(reg.resolve(&id).await, Err(ClientError::Unreachable));
+    assert_eq!(reg.resolve(&id, PEER).await, Err(ClientError::Unreachable));
     assert_eq!(shared.hits.load(Ordering::SeqCst), 1);
 }
 
@@ -428,72 +441,77 @@ async fn a_hanging_server_times_out_and_the_failure_is_remembered() {
 /// alike.
 #[tokio::test]
 async fn the_caches_keep_the_newest_64_entries() {
-    let specs: Vec<(String, Spec)> = (0..65)
-        .map(|i| {
-            let mut spec = json(GOOD);
-            spec.body = GOOD.replace("c.json", &format!("c{i}.json"));
-            (format!("/c{i}.json"), spec)
-        })
-        .collect();
-    let (origin, shared) =
-        serve(specs.iter().map(|(p, s)| (p.as_str(), s.clone())).collect()).await;
+    let (origin, shared) = serve_many(65).await;
     // This test fetches far more than one origin's per-minute budget.
-    let reg = ClientRegistry::with_origin_budget(
+    let reg = ClientRegistry::with_budgets(
         vec![ClientOrigin::parse(&origin).unwrap()],
         Duration::from_secs(5),
         Arc::new(Instant::now),
         usize::MAX,
+        usize::MAX,
     );
     for i in 0..65 {
-        reg.resolve(&format!("{origin}/c{i}.json")).await.unwrap();
+        reg.resolve(&format!("{origin}/c{i}.json"), PEER)
+            .await
+            .unwrap();
     }
     assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
     // The newest is still cached; the first one was evicted.
-    reg.resolve(&format!("{origin}/c64.json")).await.unwrap();
+    reg.resolve(&format!("{origin}/c64.json"), PEER)
+        .await
+        .unwrap();
     assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
-    reg.resolve(&format!("{origin}/c0.json")).await.unwrap();
+    reg.resolve(&format!("{origin}/c0.json"), PEER)
+        .await
+        .unwrap();
     assert_eq!(shared.hits.load(Ordering::SeqCst), 66);
 
     // The same bound holds for failures (404s here).
     shared.hits.store(0, Ordering::SeqCst);
     for i in 0..65 {
         let id = format!("{origin}/gone{i}.json");
-        assert_eq!(reg.resolve(&id).await, Err(ClientError::Unreachable));
+        assert_eq!(reg.resolve(&id, PEER).await, Err(ClientError::Unreachable));
     }
     assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
-    let _ = reg.resolve(&format!("{origin}/gone64.json")).await;
+    let _ = reg.resolve(&format!("{origin}/gone64.json"), PEER).await;
     assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
-    let _ = reg.resolve(&format!("{origin}/gone0.json")).await;
+    let _ = reg.resolve(&format!("{origin}/gone0.json"), PEER).await;
     assert_eq!(shared.hits.load(Ordering::SeqCst), 66);
 }
 
-/// Each distinct path under an allowed origin is a new `client_id`, so an
-/// anonymous caller could otherwise make the server fetch from that origin
-/// without end. Past 30 cache-miss fetches in a minute the origin is refused
-/// without a request; a cached client keeps resolving, the refusal is not
-/// remembered as a failure, and the budget comes back as the window moves.
-#[tokio::test]
-async fn cache_miss_fetches_per_origin_are_bounded_per_minute() {
-    let specs: Vec<(String, Spec)> = (0..32)
+/// A server answering every `/c{i}.json` with a valid document naming it.
+async fn serve_many(n: usize) -> (String, Arc<Shared>) {
+    let specs: Vec<(String, Spec)> = (0..n)
         .map(|i| {
             let mut spec = json(GOOD);
             spec.body = GOOD.replace("c.json", &format!("c{i}.json"));
             (format!("/c{i}.json"), spec)
         })
         .collect();
-    let (origin, shared) =
-        serve(specs.iter().map(|(p, s)| (p.as_str(), s.clone())).collect()).await;
+    serve(specs.iter().map(|(p, s)| (p.as_str(), s.clone())).collect()).await
+}
+
+/// Each distinct path under an allowed origin is a new `client_id`, so an
+/// anonymous caller could otherwise make the server fetch from that origin
+/// without end. Past 30 cache-miss fetches in a minute the caller is refused
+/// without a request; a cached client keeps resolving, the refusal is not
+/// remembered as a failure, and the budget comes back as the window moves.
+#[tokio::test]
+async fn cache_miss_fetches_per_origin_are_bounded_per_minute() {
+    let (origin, shared) = serve_many(32).await;
     let clock = ManualClock::new();
     let reg = registry_with_clock(&origin, &clock);
     for i in 0..30 {
-        reg.resolve(&format!("{origin}/c{i}.json")).await.unwrap();
+        reg.resolve(&format!("{origin}/c{i}.json"), PEER)
+            .await
+            .unwrap();
     }
     assert_eq!(shared.hits.load(Ordering::SeqCst), 30);
 
     // The 31st distinct id in the same minute is refused without a fetch.
     assert_eq!(
-        reg.resolve(&format!("{origin}/c30.json")).await,
-        Err(ClientError::Unreachable)
+        reg.resolve(&format!("{origin}/c30.json"), PEER).await,
+        Err(ClientError::Throttled)
     );
     assert_eq!(
         shared.hits.load(Ordering::SeqCst),
@@ -502,14 +520,72 @@ async fn cache_miss_fetches_per_origin_are_bounded_per_minute() {
     );
 
     // Control: a cached client still resolves, from memory.
-    reg.resolve(&format!("{origin}/c0.json")).await.unwrap();
+    reg.resolve(&format!("{origin}/c0.json"), PEER)
+        .await
+        .unwrap();
     assert_eq!(shared.hits.load(Ordering::SeqCst), 30);
 
     // Once the window has moved on, the refused id is fetched: the refusal
     // was not cached as the document's failure.
     clock.advance(Duration::from_secs(61));
-    reg.resolve(&format!("{origin}/c30.json")).await.unwrap();
+    reg.resolve(&format!("{origin}/c30.json"), PEER)
+        .await
+        .unwrap();
     assert_eq!(shared.hits.load(Ordering::SeqCst), 31);
+}
+
+/// The budget is per caller: one address spending its minute does not stop a
+/// second address from getting a document from the same origin fetched.
+#[tokio::test]
+async fn one_caller_spending_its_budget_does_not_block_another() {
+    let (origin, shared) = serve_many(32).await;
+    let clock = ManualClock::new();
+    let reg = registry_with_clock(&origin, &clock);
+    for i in 0..30 {
+        reg.resolve(&format!("{origin}/c{i}.json"), peer(1))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        reg.resolve(&format!("{origin}/c30.json"), peer(1)).await,
+        Err(ClientError::Throttled)
+    );
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 30);
+
+    // Another caller, same origin, same minute: fetched.
+    reg.resolve(&format!("{origin}/c30.json"), peer(2))
+        .await
+        .unwrap();
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 31);
+}
+
+/// Callers with many addresses still meet the per-origin ceiling of 120
+/// fetches a minute, and a client the caller vouches for as connected
+/// (`Caller::KnownClient`, used only for a `client_id` with a live grant)
+/// is fetched past it.
+#[tokio::test]
+async fn the_origin_ceiling_holds_across_callers_and_spares_known_clients() {
+    let (origin, shared) = serve_many(122).await;
+    let clock = ManualClock::new();
+    let reg = registry_with_clock(&origin, &clock);
+    for i in 0..120u8 {
+        // Four callers, 30 each: every caller stays within its own budget.
+        reg.resolve(&format!("{origin}/c{i}.json"), peer(i / 30))
+            .await
+            .unwrap();
+    }
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 120);
+    assert_eq!(
+        reg.resolve(&format!("{origin}/c120.json"), peer(200)).await,
+        Err(ClientError::Throttled),
+        "a fresh caller is still held to the origin's ceiling"
+    );
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 120);
+
+    reg.resolve(&format!("{origin}/c121.json"), Caller::KnownClient)
+        .await
+        .unwrap();
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 121);
 }
 
 /// The document fetch must go straight to the allow-listed origin. Through a
@@ -524,7 +600,7 @@ async fn documents_are_fetched_directly_never_through_an_inherited_proxy() {
     if std::env::var_os(CHILD).is_some() {
         let origin = std::env::var(ORIGIN).unwrap();
         let meta = registry(&origin)
-            .resolve(&format!("{origin}/c.json"))
+            .resolve(&format!("{origin}/c.json"), PEER)
             .await
             .unwrap();
         assert_eq!(meta.client_id, format!("{origin}/c.json"));
@@ -637,7 +713,7 @@ async fn concurrent_fetches_never_exceed_the_cap() {
         .map(|i| {
             let reg = reg.clone();
             let id = format!("{origin}/c{i}.json");
-            tokio::spawn(async move { reg.resolve(&id).await })
+            tokio::spawn(async move { reg.resolve(&id, PEER).await })
         })
         .collect();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -672,14 +748,14 @@ async fn client_name_is_trimmed_stripped_and_bounded() {
     let long = "a".repeat(300);
     let (origin, _) = serve(vec![("/c.json", named(r"  Claude\u0007  "))]).await;
     let meta = registry(&origin)
-        .resolve(&format!("{origin}/c.json"))
+        .resolve(&format!("{origin}/c.json"), PEER)
         .await
         .unwrap();
     assert_eq!(meta.client_name.as_deref(), Some("Claude"));
 
     let (origin, _) = serve(vec![("/c.json", named(&long))]).await;
     let meta = registry(&origin)
-        .resolve(&format!("{origin}/c.json"))
+        .resolve(&format!("{origin}/c.json"), PEER)
         .await
         .unwrap();
     assert_eq!(

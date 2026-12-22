@@ -23,8 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ClientMetadata, OAuthState, SCOPE, SignInMethods, host_of, is_loopback_host,
-    redirect_uri_matches, resource_is_ours, scope_is_supported,
+    Caller, ClientError, ClientMetadata, OAuthState, SCOPE, SignInMethods, host_of,
+    is_loopback_host, redirect_uri_matches, resource_is_ours, scope_is_supported,
 };
 use crate::human_auth::{declares_json_body, dummy_login_failure, peer_ip};
 
@@ -138,16 +138,45 @@ fn unsupported_media_type() -> Response {
     error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
 }
 
+/// Resolves the client, charging a cache miss to the caller's fetch budget.
+/// When that budget (or the origin's) is spent, a `client_id` that backs a
+/// live grant is fetched anyway: a stranger spending the budget must not lock
+/// connected clients out. The store is asked only in that case.
+async fn resolve_client(
+    state: &OAuthState,
+    client_id: &str,
+    ip: IpAddr,
+) -> Result<ClientMetadata, ClientError> {
+    match state.clients().resolve(client_id, Caller::Peer(ip)).await {
+        Err(ClientError::Throttled) => {
+            let live = state
+                .reader()
+                .oauth_client_has_live_grant(client_id.to_owned())
+                .await
+                .inspect_err(|e| tracing::warn!(error = %e, "oauth authorize: live-grant lookup"))
+                .unwrap_or(false);
+            if live {
+                state
+                    .clients()
+                    .resolve(client_id, Caller::KnownClient)
+                    .await
+            } else {
+                Err(ClientError::Throttled)
+            }
+        }
+        other => other,
+    }
+}
+
 /// Validates the request: the client and its redirect URI first (their errors
 /// must not redirect, the return is not yet trusted), then the protocol
 /// parameters (their errors go back to the client).
 async fn validate(
     state: &OAuthState,
     params: &AuthorizeParams,
+    ip: IpAddr,
 ) -> Result<ClientMetadata, Response> {
-    let client = state
-        .clients()
-        .resolve(&params.client_id)
+    let client = resolve_client(state, &params.client_id, ip)
         .await
         .map_err(|e| {
             tracing::info!(error = ?e, "oauth authorize: client refused");
@@ -184,11 +213,12 @@ async fn check(State(state): State<OAuthState>, req: Request<Body>) -> Response 
     if !declares_json_body(req.headers()) {
         return unsupported_media_type();
     }
+    let ip = peer_ip(req.headers(), req.extensions(), state.trusted_proxy_cidrs());
     let params: AuthorizeParams = match read_json(req.into_body()).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let client = match validate(&state, &params).await {
+    let client = match validate(&state, &params, ip).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -253,7 +283,7 @@ async fn decision(State(state): State<OAuthState>, req: Request<Body>) -> Respon
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let client = match validate(&state, &body.params).await {
+    let client = match validate(&state, &body.params, ip).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };

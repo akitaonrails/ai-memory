@@ -785,3 +785,111 @@ async fn methods_not_configured_are_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "method_unavailable"}));
 }
+
+/// Gives `f.client_id` a live grant for alice straight through the store, so
+/// the engine never fetched (or cached) its document.
+async fn connect_without_fetching(f: &Fixture) {
+    let credential = f
+        .store
+        .reader
+        .list_api_credentials()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.label == "live")
+        .unwrap();
+    let code = ai_memory_store::hash_session_secret(
+        &ai_memory_store::generate_oauth_secret(ai_memory_core::OAUTH_CODE_PREFIX).unwrap(),
+    );
+    let resource = format!("{ISSUER}/mcp");
+    f.store
+        .writer
+        .insert_oauth_code(
+            code,
+            ai_memory_store::NewAuthorizationCode {
+                user_id: credential.user_id,
+                sign_in: ai_memory_store::OAuthSignIn::ApiKey(credential.id),
+                proof: ai_memory_store::SignInProof::ApiKeyHash(hash_token(
+                    &f.alice_key,
+                    &pepper(),
+                )),
+                client_id: f.client_id.clone(),
+                client_name: None,
+                redirect_uri: f.redirect.clone(),
+                code_challenge: CHALLENGE.into(),
+                resource: resource.clone(),
+                scope: "mcp".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let secret = |prefix| {
+        ai_memory_store::hash_session_secret(
+            &ai_memory_store::generate_oauth_secret(prefix).unwrap(),
+        )
+    };
+    let outcome = f
+        .store
+        .writer
+        .exchange_oauth_code(
+            code,
+            ai_memory_store::CodeBinding {
+                client_id: f.client_id.clone(),
+                redirect_uri: f.redirect.clone(),
+                resource,
+            },
+            VERIFIER.into(),
+            ai_memory_store::NewTokenPair {
+                access_hash: secret(ai_memory_core::OAUTH_ACCESS_TOKEN_PREFIX),
+                refresh_hash: secret(ai_memory_core::OAUTH_REFRESH_TOKEN_PREFIX),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ai_memory_store::ExchangeOutcome::Issued { .. }
+    ));
+}
+
+/// Strangers with several addresses can spend an origin's whole fetch
+/// ceiling for the minute. A `client_id` that backs a live grant is still
+/// fetched past it, so connected clients can sign in again; one without a
+/// live grant is refused.
+#[tokio::test]
+async fn a_client_with_a_live_grant_refetches_past_a_spent_origin_ceiling() {
+    let f = fixture().await;
+    let app = f.engine();
+    for i in 0..120u16 {
+        let body = f.params(json!({"client_id": format!("{}/x{i}.json", f.origin)}));
+        let peer = format!("198.51.100.{}:4000", i / 30);
+        let (status, reply) =
+            post_from(&app, CHECK, "application/json", body.to_string(), &peer).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"], "invalid_client");
+    }
+    let fresh = "198.51.100.200:4000";
+
+    // Control: no live grant yet, so the never-fetched client is refused.
+    let (status, reply) = post_from(
+        &app,
+        CHECK,
+        "application/json",
+        f.params(json!({})).to_string(),
+        fresh,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply["error"], "invalid_client");
+
+    connect_without_fetching(&f).await;
+    let (status, reply) = post_from(
+        &app,
+        CHECK,
+        "application/json",
+        f.params(json!({})).to_string(),
+        fresh,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}

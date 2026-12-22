@@ -1226,3 +1226,43 @@ async fn bootstrapping_root_over_an_existing_user_ends_their_password_grants() {
     );
     assert!(lookup(&f, bobs.access).await, "another user's grant ended");
 }
+
+/// Only a connected client (an unrevoked grant with an unexpired, unused
+/// refresh token) may refetch its document outside the anonymous budget.
+#[tokio::test]
+async fn a_live_grant_is_one_unrevoked_with_a_usable_refresh_token() {
+    let f = fixture().await;
+    let client = binding().client_id;
+    let live = |id: String| f.store.reader.oauth_client_has_live_grant(id);
+    assert!(!live(client.clone()).await.unwrap(), "no grant yet");
+    let (grant, _) = connect(&f, OAuthSignIn::Password).await;
+    assert!(live(client.clone()).await.unwrap());
+    assert!(
+        !live("https://other.example/meta.json".into())
+            .await
+            .unwrap(),
+        "another client"
+    );
+    let conn = raw(&f);
+    conn.execute(
+        "UPDATE oauth_tokens SET expires_at = 2 WHERE grant_id = ?1 AND kind = 'refresh'",
+        params![grant.as_bytes().as_slice()],
+    )
+    .unwrap();
+    assert!(
+        !live(client.clone()).await.unwrap(),
+        "refresh token expired"
+    );
+    conn.execute(
+        "UPDATE oauth_tokens SET expires_at = ?2 WHERE grant_id = ?1",
+        params![grant.as_bytes().as_slice(), i64::MAX],
+    )
+    .unwrap();
+    assert!(live(client.clone()).await.unwrap());
+    conn.execute(
+        "UPDATE oauth_grants SET revoked_at = 1 WHERE id = ?1",
+        params![grant.as_bytes().as_slice()],
+    )
+    .unwrap();
+    assert!(!live(client).await.unwrap(), "revoked");
+}

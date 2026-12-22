@@ -584,6 +584,28 @@ pub(crate) fn code_exists(
     .map_err(StoreError::from)
 }
 
+/// Whether `client_id` backs a live connection: an unrevoked grant that still
+/// holds an unexpired refresh token. Such a client may refetch its metadata
+/// document outside the anonymous fetch budget.
+///
+/// # Errors
+/// SQL failures.
+pub(crate) fn client_has_live_grant(
+    conn: &Connection,
+    now: i64,
+    client_id: &str,
+) -> StoreResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM oauth_grants g \
+           JOIN oauth_tokens t ON t.grant_id = g.id \
+           WHERE g.client_id = ?1 AND g.revoked_at IS NULL \
+             AND t.kind = 'refresh' AND t.used_at IS NULL AND t.expires_at > ?2)",
+        params![client_id, now],
+        |r| r.get(0),
+    )
+    .map_err(StoreError::from)
+}
+
 /// Whether a refresh token with this hash is stored, used or not (same
 /// reason as [`code_exists`]; a used one still reaches the writer, whose
 /// rotation revokes the grant on reuse).

@@ -182,10 +182,15 @@ the member's machine. Both of Anthropic's documents fit that rule. A document
 that sends codes anywhere else is refused.
 
 The page is reachable without signing in, and each view with a new `client_id`
-can start a fetch. The server therefore fetches at most 4 documents at a time,
-and starts at most 30 fetches per allow-listed origin in any 60 seconds; past
-that budget a new `client_id` on that origin is refused without a request
-until the window moves on, while cached clients keep working. A request that
+can start a fetch. The server therefore fetches at most 4 documents at a time.
+Each caller, identified by client address the way the `/auth/login` limiter
+identifies it (`trusted_proxy_cidrs` included), may start at most 30 fetches per
+allow-listed origin in any 60 seconds, and all callers together at most 120 per
+origin. Past either budget a new `client_id` is refused without a request until
+the window moves on. Cached clients keep working, and a `client_id` that backs
+a live connection (an unrevoked grant with a usable refresh token) is fetched
+outside both budgets, so strangers spending them cannot stop connected members
+from signing in again. A request that
 waits longer than the 5 second timeout for a free slot fails, and a failed
 resolution is remembered for 60 seconds (at most 64 entries), so the same bad
 `client_id` is not fetched again within that minute.

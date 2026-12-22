@@ -19,8 +19,8 @@ pub use metadata::well_known_router;
 pub use token::token_router;
 
 #[cfg(test)]
-pub(crate) use clients::{ClientError, Clock};
-pub(crate) use clients::{ClientMetadata, ClientRegistry};
+pub(crate) use clients::Clock;
+pub(crate) use clients::{Caller, ClientError, ClientMetadata, ClientRegistry};
 pub(crate) use config::{
     SCOPE, host_of, is_loopback_host, redirect_uri_matches, resource_is_ours, scope_is_supported,
 };

@@ -6,6 +6,7 @@
 //! an arbitrary host.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,12 +29,31 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 /// authorization page can start a fetch, so this bounds the outbound traffic
 /// a stranger can cause; real clients need about one fetch per 10 minutes.
 const MAX_CONCURRENT_FETCHES: usize = 4;
-/// Cache-miss fetches started per allow-listed origin in any
-/// [`ORIGIN_FETCH_WINDOW`]. Every distinct path under an allowed origin is a
-/// new `client_id`, so without this an anonymous caller could keep the server
-/// fetching from that origin, four at a time, for as long as it liked.
-const MAX_ORIGIN_FETCHES_PER_WINDOW: usize = 30;
-const ORIGIN_FETCH_WINDOW: Duration = Duration::from_secs(60);
+/// Cache-miss fetches one caller (client address) may start per allow-listed
+/// origin in any [`FETCH_WINDOW`]. Every distinct path under an allowed origin
+/// is a new `client_id`, so without a budget an anonymous caller could keep
+/// the server fetching from that origin for as long as it liked; keyed per
+/// caller, one caller spending it does not lock everyone else out.
+const MAX_CALLER_FETCHES_PER_WINDOW: usize = 30;
+/// Cache-miss fetches all callers together may start per origin in any
+/// [`FETCH_WINDOW`]: the backstop against a caller with many addresses.
+const MAX_ORIGIN_FETCHES_PER_WINDOW: usize = 120;
+const FETCH_WINDOW: Duration = Duration::from_secs(60);
+/// Callers tracked at once; past it, idle windows are dropped first, then the
+/// oldest, the same bound the login limiter keeps.
+const MAX_TRACKED_CALLERS: usize = 4096;
+
+/// Who a fetch is for, which decides the budget it is charged to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// An anonymous request from this address, derived as `/auth/login`'s
+    /// limiter derives it (trusted proxies honoured).
+    Peer(IpAddr),
+    /// A `client_id` that backs a live grant: a real, connected client whose
+    /// cached document expired. Charged to neither budget, so a stranger
+    /// spending them cannot lock connected clients out of signing in again.
+    KnownClient,
+}
 
 /// Monotonic time source, injectable so tests can move past the TTLs.
 pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -61,6 +81,10 @@ pub enum ClientError {
     Unreachable,
     /// The document was fetched but is not acceptable.
     Invalid(&'static str),
+    /// The caller's or the origin's fetch budget for this minute is spent.
+    /// Nothing was fetched, and nothing is remembered: it says nothing about
+    /// the document.
+    Throttled,
 }
 
 /// Entries by `client_id`, oldest first, at most [`MAX_CACHE_ENTRIES`].
@@ -93,12 +117,73 @@ struct Inner {
     timeout: Duration,
     clock: Clock,
     fetches: Semaphore,
-    /// Start times of recent fetches, keyed by allow-listed origin, so the map
-    /// never holds more keys than the operator configured.
-    origin_fetches: Mutex<HashMap<String, VecDeque<Instant>>>,
+    budgets: Mutex<Budgets>,
+    caller_budget: usize,
     origin_budget: usize,
     valid: Mutex<Recent<ClientMetadata>>,
     failed: Mutex<Recent<ClientError>>,
+}
+
+/// Start times of recent cache-miss fetches, per caller and origin and per
+/// origin. Origin keys are only allow-listed origins; caller keys are bounded
+/// by [`MAX_TRACKED_CALLERS`].
+#[derive(Default)]
+struct Budgets {
+    per_caller: HashMap<(IpAddr, String), VecDeque<Instant>>,
+    per_origin: HashMap<String, VecDeque<Instant>>,
+}
+
+fn prune_window(q: &mut VecDeque<Instant>, now: Instant) {
+    while q
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= FETCH_WINDOW)
+    {
+        q.pop_front();
+    }
+}
+
+impl Budgets {
+    /// Charges one fetch to `ip`'s window for `origin` and to `origin`'s, or
+    /// returns false, charging neither, when either is spent.
+    fn take(
+        &mut self,
+        ip: IpAddr,
+        origin: &str,
+        now: Instant,
+        caller_budget: usize,
+        origin_budget: usize,
+    ) -> bool {
+        let per_origin = self.per_origin.entry(origin.to_owned()).or_default();
+        prune_window(per_origin, now);
+        if per_origin.len() >= origin_budget {
+            return false;
+        }
+        let key = (ip, origin.to_owned());
+        if !self.per_caller.contains_key(&key) && self.per_caller.len() >= MAX_TRACKED_CALLERS {
+            self.per_caller.retain(|_, q| {
+                prune_window(q, now);
+                !q.is_empty()
+            });
+            if self.per_caller.len() >= MAX_TRACKED_CALLERS
+                && let Some(oldest) = self
+                    .per_caller
+                    .iter()
+                    .filter_map(|(k, q)| q.front().map(|at| (k.clone(), *at)))
+                    .min_by_key(|(_, at)| *at)
+                    .map(|(k, _)| k)
+            {
+                self.per_caller.remove(&oldest);
+            }
+        }
+        let per_caller = self.per_caller.entry(key).or_default();
+        prune_window(per_caller, now);
+        if per_caller.len() >= caller_budget {
+            return false;
+        }
+        per_caller.push_back(now);
+        per_origin.push_back(now);
+        true
+    }
 }
 
 /// Fetches and caches client metadata documents.
@@ -116,6 +201,7 @@ impl ClientRegistry {
             origins,
             DEFAULT_TIMEOUT,
             Arc::new(Instant::now),
+            MAX_CALLER_FETCHES_PER_WINDOW,
             MAX_ORIGIN_FETCHES_PER_WINDOW,
         )
     }
@@ -123,25 +209,33 @@ impl ClientRegistry {
     /// Registry with a shorter fetch timeout and a clock the test controls.
     #[cfg(test)]
     pub(crate) fn with_clock(origins: Vec<ClientOrigin>, timeout: Duration, clock: Clock) -> Self {
-        Self::build(origins, timeout, clock, MAX_ORIGIN_FETCHES_PER_WINDOW)
+        Self::build(
+            origins,
+            timeout,
+            clock,
+            MAX_CALLER_FETCHES_PER_WINDOW,
+            MAX_ORIGIN_FETCHES_PER_WINDOW,
+        )
     }
 
-    /// Like [`Self::with_clock`], with another per-origin fetch budget, for
-    /// tests that fetch more documents than one window allows.
+    /// Like [`Self::with_clock`], with other fetch budgets, for tests that
+    /// fetch more documents than one window allows.
     #[cfg(test)]
-    pub(crate) fn with_origin_budget(
+    pub(crate) fn with_budgets(
         origins: Vec<ClientOrigin>,
         timeout: Duration,
         clock: Clock,
+        caller_budget: usize,
         origin_budget: usize,
     ) -> Self {
-        Self::build(origins, timeout, clock, origin_budget)
+        Self::build(origins, timeout, clock, caller_budget, origin_budget)
     }
 
     fn build(
         origins: Vec<ClientOrigin>,
         timeout: Duration,
         clock: Clock,
+        caller_budget: usize,
         origin_budget: usize,
     ) -> Self {
         let http = reqwest::Client::builder()
@@ -163,7 +257,8 @@ impl ClientRegistry {
                 timeout,
                 clock,
                 fetches: Semaphore::new(MAX_CONCURRENT_FETCHES),
-                origin_fetches: Mutex::new(HashMap::new()),
+                budgets: Mutex::new(Budgets::default()),
+                caller_budget,
                 origin_budget,
                 valid: Mutex::new(Recent(VecDeque::new())),
                 failed: Mutex::new(Recent(VecDeque::new())),
@@ -177,11 +272,16 @@ impl ClientRegistry {
     /// [`ClientError::NotAllowed`] when the id is not a URL with a path under
     /// an allowed origin (no request is made), [`ClientError::Unreachable`]
     /// when the fetch fails or no fetch slot frees up within the timeout,
-    /// [`ClientError::Invalid`] when the document is refused. A fetched
-    /// failure is answered from memory for 60 s; a busy slot or a spent
-    /// per-origin fetch budget is not, since neither says anything about the
-    /// document.
-    pub async fn resolve(&self, client_id: &str) -> Result<ClientMetadata, ClientError> {
+    /// [`ClientError::Invalid`] when the document is refused,
+    /// [`ClientError::Throttled`] when `caller` is a peer whose budget, or the
+    /// origin's, is spent for this minute (nothing is fetched). A fetched
+    /// failure is answered from memory for 60 s; a busy slot or a spent budget
+    /// is not, since neither says anything about the document.
+    pub async fn resolve(
+        &self,
+        client_id: &str,
+        caller: Caller,
+    ) -> Result<ClientMetadata, ClientError> {
         if !self.is_allowed(client_id) {
             return Err(ClientError::NotAllowed);
         }
@@ -199,11 +299,11 @@ impl ClientRegistry {
         if let Some(known) = self.remembered(client_id) {
             return known;
         }
-        if !self.take_origin_fetch(client_id) {
-            tracing::warn!(
-                "OAuth client document fetches for one origin exceed the per-minute budget"
-            );
-            return Err(ClientError::Unreachable);
+        if let Caller::Peer(ip) = caller
+            && !self.take_fetch(ip, client_id)
+        {
+            tracing::warn!("OAuth client document fetch budget spent for this minute");
+            return Err(ClientError::Throttled);
         }
         let result = match fetch(http, client_id).await {
             Ok(body) => validate(client_id, &body),
@@ -234,33 +334,28 @@ impl ClientRegistry {
             .is_some_and(|origin| self.inner.origins.iter().any(|o| o.as_str() == origin))
     }
 
-    /// Spends one fetch from the per-origin budget, or returns false when the
-    /// origin already started [`MAX_ORIGIN_FETCHES_PER_WINDOW`] fetches in the
-    /// last [`ORIGIN_FETCH_WINDOW`].
-    fn take_origin_fetch(&self, client_id: &str) -> bool {
-        // `resolve` only gets here for ids `is_allowed` accepted, so the key
-        // is always one of the configured origins.
+    /// Charges one fetch to `ip` and to the origin of `client_id`, or returns
+    /// false when `ip` already started [`MAX_CALLER_FETCHES_PER_WINDOW`] or the
+    /// origin [`MAX_ORIGIN_FETCHES_PER_WINDOW`] fetches in the last
+    /// [`FETCH_WINDOW`].
+    fn take_fetch(&self, ip: IpAddr, client_id: &str) -> bool {
+        // `resolve` only gets here for ids `is_allowed` accepted, so the
+        // origin is always one of the configured ones.
         let Some(origin) = client_id_origin(client_id) else {
             return false;
         };
         let now = (self.inner.clock)();
-        let mut map = self
-            .inner
-            .origin_fetches
+        self.inner
+            .budgets
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let started = map.entry(origin).or_default();
-        while started
-            .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) >= ORIGIN_FETCH_WINDOW)
-        {
-            started.pop_front();
-        }
-        if started.len() >= self.inner.origin_budget {
-            return false;
-        }
-        started.push_back(now);
-        true
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(
+                ip,
+                &origin,
+                now,
+                self.inner.caller_budget,
+                self.inner.origin_budget,
+            )
     }
 
     /// A fresh answer from either cache: a valid document, or the failure a
@@ -453,13 +548,23 @@ mod tests {
             .acquire_many(u32::try_from(MAX_CONCURRENT_FETCHES).unwrap())
             .await
             .unwrap();
-        assert_eq!(registry.resolve(&id).await, Err(ClientError::Unreachable));
+        assert_eq!(
+            registry
+                .resolve(&id, Caller::Peer(IpAddr::from([127, 0, 0, 1])))
+                .await,
+            Err(ClientError::Unreachable)
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 0, "fetched without a slot");
 
         // Control: once a slot is free the same id is fetched, because the
         // busy refusal was not cached as a failure.
         drop(held);
-        assert!(registry.resolve(&id).await.is_ok());
+        assert!(
+            registry
+                .resolve(&id, Caller::Peer(IpAddr::from([127, 0, 0, 1])))
+                .await
+                .is_ok()
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

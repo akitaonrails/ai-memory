@@ -16981,6 +16981,18 @@ impl ReaderPool {
             .await
     }
 
+    /// Whether an OAuth client backs a live grant (unrevoked, with an
+    /// unexpired, unused refresh token), so its metadata document may be
+    /// refetched outside the anonymous fetch budget.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn oauth_client_has_live_grant(&self, client_id: String) -> StoreResult<bool> {
+        let now = now_us();
+        self.with_conn(move |conn| crate::oauth::client_has_live_grant(conn, now, &client_id))
+            .await
+    }
+
     /// Resolve an OAuth access token to its user for `resource`. `None` for
     /// an unknown, expired or revoked token, another resource, or a user the
     /// grant's sign-in method no longer allows.
