@@ -38,6 +38,17 @@ foreach ($suffix in @("", "{")) {
 }
 Assert-Cwd '{"cursor_version":"1","cwd":"/home/u/proj-a","tool_input":{"workspace_roots":["/home/u/proj-b"]}}{' "cursor" "/home/u/proj-a" "nested workspace_roots does not outrank cwd (regex fallback)"
 
+# A truncated event still belongs to the outer checkout (#3123).
+Assert-Cwd '{"tool_input":{"cwd":"C:/tool"},"cwd":"C:/repo","output":' "claude-code" "C:/repo" "truncated after outer cwd"
+Assert-Cwd '{"tool_input":{"cwd":"/tool"},"cwd":"","workspace_roots":["/repo"]' "claude-code" "/repo" "blank cwd falls back to outer roots"
+Assert-Cwd '{"tool_response":[{"workspace_roots":["/tool"]}],"workspace_roots":["/repo"]' "claude-code" "/repo" "nested roots before outer roots"
+Assert-Cwd '{"cwd":"/repo","tool_input":{"cursor_version":"1"},"workspace_roots":["/other"]' "claude-code" "/repo" "a nested version does not select Cursor"
+Assert-Cwd '{"cwd":"/tool","workspace_roots":["/repo"],"cursor_version":"1"' "" "/repo" "outer Cursor version after cwd"
+Assert-Cwd '{"tool_input":{"cwd":"/tool","workspace_roots":["/other"]' "claude-code" $null "truncated inside tool input"
+Assert-Cwd '{"tool_input":{"cwd":"/tool","workspace_roots":["/other"]}}' "claude-code" $null "parsed event without an outer checkout"
+Assert-Cwd '{"cwd":"/tool","workspace_roots":["/repo"],"tail":' "cursor" "/repo" "explicit Cursor agent on a truncated event"
+Assert-Cwd '{"tool_input":{"prompt":"say \"}\"","cwd":"/tool"},"cwd":"/repo"' "claude-code" "/repo" "quoted brace inside tool input"
+
 # Cursor keeps its #2546 precedence.
 Assert-Cwd '{"cursor_version":"2026.11.01","cwd":"/home/u/.config/foo","workspace_roots":["/checkouts/repo-a"]}' "cursor" "/checkouts/repo-a" "cursor workspace_roots over cwd"
 Assert-Cwd '{"session_id":"s","cwd":"/home/u/foo"}' "claude-code" "/home/u/foo" "plain cwd"

@@ -16,22 +16,28 @@ function Write-AiMemoryStdout {
     [Console]::Out.Write($Text)
 }
 
-# The first string of the array under a key of the payload's outermost object,
-# for a payload ConvertFrom-Json refuses. It reads strings and brackets only and
-# counts the nesting, so the same key inside a tool call's arguments or result
-# does not count.
-function Get-AiMemoryTopLevelArrayPath {
-    param([string] $Payload, [string] $Name)
-    $Key = '"' + $Name + '"'
-    if (-not $Payload.Contains($Key)) { return $null }
-    $Value = [regex] '\G\s*:\s*\[\s*"([^"]+)"'
+# A truncated payload can still contain complete checkout fields. Collect
+# only strings at the outer object's depth, then apply the same precedence
+# even when the Cursor marker appears after the paths.
+function Get-AiMemoryFallbackCwd {
+    param([string] $Payload, [bool] $IsCursor)
+    # Anchor each value at the end of its key. A missing value must not
+    # let a later field or a nested object supply the path.
+    $Scalar = [regex] '\G\s*:\s*"([^"]+)"'
+    $Array = [regex] '\G\s*:\s*\[\s*"([^"]+)"'
+    $Fields = @{}
     $Depth = 0
-    $Token = ([regex] '(?s)"(?>[^"\\]+|\\.)*"|[{}\[\]]').Match($Payload)
+    $Token = ([regex] '(?s)"((?>[^"\\]+|\\.)*)"|[{}\[\]]').Match($Payload)
     while ($Token.Success) {
         if ($Token.Length -gt 1) {
-            if ($Depth -eq 1 -and $Token.Value -ceq $Key) {
-                $Found = $Value.Match($Payload, $Token.Index + $Token.Length)
-                if ($Found.Success) { return $Found.Groups[1].Value }
+            if ($Depth -eq 1) {
+                $Name = $Token.Groups[1].Value
+                $Pattern = if ($Name -cin @("cwd", "cursor_version")) { $Scalar }
+                    elseif ($Name -cin @("workspacePaths", "workspace_roots")) { $Array }
+                if ($Pattern -and -not $Fields.ContainsKey($Name)) {
+                    $Found = $Pattern.Match($Payload, $Token.Index + $Token.Length)
+                    if ($Found.Success) { $Fields[$Name] = $Found.Groups[1].Value }
+                }
             }
         } elseif ($Token.Value -eq '{' -or $Token.Value -eq '[') {
             $Depth++
@@ -40,7 +46,12 @@ function Get-AiMemoryTopLevelArrayPath {
         }
         $Token = $Token.NextMatch()
     }
-    return $null
+    if ($IsCursor -or ($Fields.cursor_version -and $Fields.cursor_version.Trim())) {
+        if ($Fields.workspace_roots) { return $Fields.workspace_roots }
+    }
+    if ($Fields.workspacePaths) { return $Fields.workspacePaths }
+    if ($Fields.cwd) { return $Fields.cwd }
+    return $Fields.workspace_roots
 }
 
 function Get-AiMemoryCwd {
@@ -81,21 +92,10 @@ function Get-AiMemoryCwd {
                 return $Paths[0]
             }
         }
+        return $null
     } catch {
+        return Get-AiMemoryFallbackCwd -Payload $Payload -IsCursor $IsCursorAgent
     }
-    $IsCursorRegex = $IsCursorAgent -or [regex]::IsMatch($Payload, '"cursor_version"\s*:\s*"[^"\s][^"]*"')
-    $WorkspaceKeys = if ($IsCursorRegex) { @("workspace_roots", "workspacePaths") } else { @("workspacePaths") }
-    foreach ($Name in $WorkspaceKeys) {
-        $Path = Get-AiMemoryTopLevelArrayPath -Payload $Payload -Name $Name
-        if ($Path) { return $Path }
-    }
-    $match = [regex]::Match($Payload, '"cwd"\s*:\s*"([^"]+)"')
-    if ($match.Success) { return $match.Groups[1].Value }
-    foreach ($Name in @("workspace_roots")) {
-        $workspaceMatch = [regex]::Match($Payload, '"' + $Name + '"\s*:\s*\[\s*"([^"]+)"')
-        if ($workspaceMatch.Success) { return $workspaceMatch.Groups[1].Value }
-    }
-    return $null
 }
 
 function Resolve-AiMemoryCwd {

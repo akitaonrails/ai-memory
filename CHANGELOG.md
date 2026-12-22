@@ -13,6 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept PowerShell hooks from selecting the checkout of a nested tool call
+  when an event is truncated or has no checkout of its own. (#3123)
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
   for every transcript. (#3107)
