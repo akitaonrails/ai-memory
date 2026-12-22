@@ -18,6 +18,12 @@ on:
         description: SignPath signing policy slug
         required: true
         type: string
+    # A called workflow sees only the secrets it declares, even one stored in
+    # the environment its job names. release.yml passes this one explicitly;
+    # the `signpath` environment's value is what the sign job gets.
+    secrets:
+      SIGNPATH_API_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       signing-policy:

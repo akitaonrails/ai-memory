@@ -357,6 +357,8 @@ jobs:
     uses: ./.github/workflows/windows-release.yml
     with:
       signing-policy: release-signing
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
 
   # Gate the publish on the Docker Hub secrets actually being present, so a
   # fresh clone (or a fork) doesn't get a red failing run on every tag. The
