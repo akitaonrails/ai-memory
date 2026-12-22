@@ -5041,6 +5041,7 @@ fn build_opencode2_plugin(
     // `NATIVE_PROJECT_STRATEGY` (#2122); V2 only adds its own `ingest_key`
     // dedup source and the assistant-capture opt-in.
     rebuilt.push_str("import { createHash, randomBytes } from \"node:crypto\";\n");
+    rebuilt.push_str(OPENCODE2_SHARED_SERVICE_ENV);
     rebuilt.push_str("const AiMemoryOpencode2: Plugin.Plugin = {\n  id: \"ai-memory-opencode2\",\n  setup: async (ctx) => {\n");
     rebuilt.push_str(&format!("const CAPTURE_ASSISTANT = {capture_assistant};\n"));
     // A module is shared by location graphs; queues and session ownership are not.
@@ -5072,6 +5073,17 @@ fn replace_opencode_anchor(haystack: &str, from: &str, to: &str, what: &str) -> 
     }
     Ok(haystack.replacen(from, to, 1))
 }
+
+/// The shared `opencode serve --service` process serves every project and keeps
+/// the environment of whichever launch started it, so a managed run id there
+/// belongs to at most one of its sessions. Managed launches use a private
+/// server instead.
+const OPENCODE2_SHARED_SERVICE_ENV: &str = r#"if (process.argv.includes("--service")) {
+  delete process.env.AI_MEMORY_RUN_ID;
+  delete process.env.AI_MEMORY_WORKSTREAM_ID;
+  delete process.env.AI_MEMORY_PREVIOUS_SESSION_HISTORY;
+}
+"#;
 
 /// V2 host binding for the shared capture prelude, written against
 /// `@opencode/plugin@2.0.10`; every event it handles is still emitted by
@@ -16339,6 +16351,67 @@ model = "gpt-5"
             output.status,
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    /// The shared background service keeps the environment of the launch that
+    /// started it, so its run id says nothing about the session at hand.
+    #[test]
+    fn opencode2_plugin_ignores_a_run_id_inherited_by_the_shared_service() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let plugin = temp.path().join("ai-memory-opencode2.ts");
+        fs::write(
+            &plugin,
+            build_opencode2_plugin("http://127.0.0.1:49600", None, None, "denylist", false)
+                .unwrap(),
+        )
+        .unwrap();
+        let host = temp.path().join("host.mjs");
+        fs::write(
+            &host,
+            r#"import { pathToFileURL } from "node:url";
+const runs = new Set();
+globalThis.fetch = async (input) => {
+  runs.add(new URL(input).searchParams.get("managed_run"));
+  return new Response("");
+};
+const { default: plugin } = await import(pathToFileURL(process.argv[2]).href);
+const hooks = new Map();
+const hook = async (name, callback) => { hooks.set(name, callback); return { async dispose() {} }; };
+const dispose = await plugin.setup({
+  location: { directory: process.cwd() },
+  session: { hook, get: async ({ sessionID }) => ({ id: sessionID, location: { directory: process.cwd() } }) },
+  tool: { hook },
+  event: { async *subscribe() {} },
+});
+await hooks.get("context")({ sessionID: "root", system: [] });
+await dispose?.();
+console.log(JSON.stringify([...runs]));
+process.exit(0);
+"#,
+        )
+        .unwrap();
+        let reported = |server: &[&str]| {
+            let output = std::process::Command::new("node")
+                .args(["--experimental-strip-types", "--no-warnings"])
+                .arg(&host)
+                .arg(&plugin)
+                .args(server)
+                .current_dir(temp.path())
+                .env("HOME", temp.path())
+                .env("USERPROFILE", temp.path())
+                .env("AI_MEMORY_DATA_DIR", temp.path().join("data"))
+                .env_remove("AI_MEMORY_AUTH_TOKEN")
+                .env("AI_MEMORY_RUN_ID", "stale-run")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        assert_eq!(reported(&["serve", "--service"]), "[null]");
+        assert_eq!(reported(&["serve", "--stdio"]), r#"["stale-run"]"#);
     }
 
     #[test]

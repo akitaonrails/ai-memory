@@ -4,8 +4,8 @@ use std::str::FromStr as _;
 
 use ai_memory_core::{
     AgentKind, ManagedNativeSessionReference, ManagedRunId, NativeSessionIdentity,
-    NewWorkstreamEvent, ProjectId, Sanitizer, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
-    WorkstreamId, scrub_workstream_provenance,
+    NewWorkstreamEvent, ProjectId, Sanitizer, SessionId, WorkspaceId, WorkstreamEvent,
+    WorkstreamEventKind, WorkstreamId, scrub_workstream_provenance,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
@@ -292,7 +292,7 @@ pub struct ManagedRunHookIdentity {
     pub owner_user: Option<String>,
     /// Startup always checks the checkout, even for an already linked session.
     pub session_start: bool,
-    /// The documented SessionStart boundary this hook reports (Claude Code or Codex).
+    /// The SessionStart boundary this hook reports (Claude Code, Codex or Antigravity).
     pub session_boundary: ManagedSessionBoundary,
 }
 
@@ -301,7 +301,9 @@ pub struct ManagedRunHookIdentity {
 /// separately from `startup` and `compact`
 /// (<https://code.claude.com/docs/en/hooks#sessionstart-input>); Codex emits
 /// `startup` / `clear` for a fresh thread and `resume` when switching to or
-/// resuming an existing thread.
+/// resuming an existing thread. Antigravity documents no source at all
+/// (<https://antigravity.google/docs/hooks/>), so its native hook names the
+/// conversation an in-app `/clear` closed, as `clear:<conversation id>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedSessionBoundary {
     /// Any other event or source: the linked session must match exactly.
@@ -311,6 +313,10 @@ pub enum ManagedSessionBoundary {
     Clear,
     /// Resumed conversation (`/resume`, or Codex `resume`).
     Resume,
+    /// Fresh Antigravity conversation that replaced this one. A nested
+    /// `agy -p` inherits the run id and starts a fresh conversation too, so the
+    /// run must still hold the replaced conversation.
+    Replaces(SessionId),
 }
 
 impl ManagedSessionBoundary {
@@ -325,7 +331,34 @@ impl ManagedSessionBoundary {
             (AgentKind::ClaudeCode, Some("resume")) => Self::Resume,
             (AgentKind::Codex, Some("clear" | "startup")) => Self::Clear,
             (AgentKind::Codex, Some("resume")) => Self::Resume,
+            (AgentKind::AntigravityCli, Some(source)) => source
+                .strip_prefix("clear:")
+                .filter(|replaced| !replaced.is_empty())
+                .map_or(Self::Other, |replaced| {
+                    Self::Replaces(SessionId::from_native(replaced))
+                }),
             _ => Self::Other,
+        }
+    }
+
+    /// Whether `agent` may move a run on this boundary at all.
+    fn relinks(self, agent: AgentKind) -> bool {
+        match self {
+            Self::Other => false,
+            Self::Clear | Self::Resume => {
+                matches!(agent, AgentKind::ClaudeCode | AgentKind::Codex)
+            }
+            Self::Replaces(_) => agent == AgentKind::AntigravityCli,
+        }
+    }
+
+    /// Whether a run linked to `linked` is the one this boundary moves.
+    fn leaves(self, linked: Option<&str>) -> bool {
+        match self {
+            Self::Replaces(replaced) => {
+                linked.is_some_and(|linked| SessionId::from_native(linked) == replaced)
+            }
+            Self::Other | Self::Clear | Self::Resume => true,
         }
     }
 }
@@ -400,9 +433,9 @@ pub(crate) fn pinned_hook_scope(
         || ((linked || delivered)
             && run.native_session.as_deref() != Some(native.as_str())
             && !kiro_v3_migration
-            && !(input.session_boundary != ManagedSessionBoundary::Other
-                && input.session_start
-                && matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex)))
+            && !(input.session_start
+                && input.session_boundary.relinks(input.agent)
+                && input.session_boundary.leaves(run.native_session.as_deref())))
         || ((input.session_start || !linked)
             && !run.is_checkout(input.cwd.as_deref(), input.resolved_cwd.as_deref()))
     {
@@ -1691,13 +1724,13 @@ fn link_native_session_in_transaction(
             .as_deref()
             .is_some_and(|linked| linked != native_session_id)
     {
-        if boundary == ManagedSessionBoundary::Other
-            || !run.scope_by_id
-            || !matches!(agent, AgentKind::ClaudeCode | AgentKind::Codex)
+        if !run.scope_by_id
+            || !boundary.relinks(agent)
+            || !boundary.leaves(run.native_session.as_deref())
         {
             return Ok(false);
         }
-        let admitted = if boundary == ManagedSessionBoundary::Clear {
+        let admitted = if boundary != ManagedSessionBoundary::Resume {
             // A clear/startup starts a fresh conversation. Refuse an old binding
             // (including another workstream's) so a delayed spool replay of a
             // clear cannot rewind the run.
@@ -1861,7 +1894,7 @@ pub(crate) fn link_or_adopt_native_session(
             params![input.supplied_run_id.as_bytes(), now],
             |row| row.get(0),
         )?;
-        if !matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex) || !live_pin {
+        if !boundary.relinks(input.agent) || !live_pin {
             return Ok(ManagedRunSessionLink::Refused);
         }
     }

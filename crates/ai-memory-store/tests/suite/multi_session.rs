@@ -22,9 +22,9 @@ use ai_memory_core::{
     UserRole, WorkspaceId, owner_stamp,
 };
 use ai_memory_store::{
-    ConditionalUpsert, DecayParams, LinkOrAdoptManagedRunSession, ManagedRunSessionLink,
-    ManagedSessionBoundary, PagePrecondition, PrepareWorkstreamRun, Store, StoreError,
-    WorkstreamSelection,
+    ConditionalUpsert, DecayParams, LinkOrAdoptManagedRunSession, ManagedRunHookIdentity,
+    ManagedRunSessionLink, ManagedSessionBoundary, PagePrecondition, PrepareWorkstreamRun, Store,
+    StoreError, WorkstreamSelection,
 };
 
 fn operator(name: &str) -> String {
@@ -2642,6 +2642,149 @@ async fn a_session_linked_by_one_managed_run_is_not_another_runs() {
         status(beta.run_id).await,
         (Some("native-beta".into()), true)
     );
+}
+
+/// An Antigravity `/clear` names the conversation it closed. A nested `agy -p`
+/// inherits the same run id and also starts a fresh conversation, so the run
+/// moves only when it still holds the named one.
+#[tokio::test]
+async fn managed_antigravity_clear_moves_only_the_run_holding_the_replaced_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other_proj = store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: "agy-repo".into(),
+                worktree_fingerprint: "agy-tree".into(),
+                cwd: "/repo".into(),
+                agent: AgentKind::AntigravityCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "agy-test".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    let input = |native: &str| LinkOrAdoptManagedRunSession {
+        supplied_run_id: run.run_id,
+        workspace_id: ws,
+        project_id: proj,
+        cwd: "/repo".into(),
+        resolved_cwd: None,
+        agent: AgentKind::AntigravityCli,
+        native_session_id: native.into(),
+        owner_user: Some(alice.clone()),
+    };
+    let boundary = |source: &str| {
+        ManagedSessionBoundary::from_session_start(AgentKind::AntigravityCli, true, Some(source))
+    };
+    let relink = |input, source: &str| {
+        let boundary = boundary(source);
+        let writer = store.writer.clone();
+        async move {
+            writer
+                .relink_managed_session(input, boundary)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        store
+            .writer
+            .link_or_adopt_managed_run_session(input("first"))
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::Exact(run.run_id)
+    );
+    store
+        .writer
+        .accept_managed_run_context(run.run_id)
+        .await
+        .unwrap();
+
+    let hook = |native: &str, source: &str| ManagedRunHookIdentity {
+        run_id: run.run_id,
+        agent: AgentKind::AntigravityCli,
+        cwd: Some("/repo".into()),
+        resolved_cwd: None,
+        native_session_id: native.into(),
+        owner_user: Some(alice.clone()),
+        session_start: true,
+        session_boundary: boundary(source),
+    };
+    for source in ["clear", "clear:", "clear:unrelated", "startup", "resume"] {
+        assert!(
+            matches!(
+                store
+                    .reader
+                    .managed_run_pinned_scope(hook("nested", source))
+                    .await,
+                Err(StoreError::ManagedRunBoundaryRefused)
+            ),
+            "{source}"
+        );
+        assert_eq!(
+            relink(input("nested"), source).await,
+            ManagedRunSessionLink::Refused,
+            "{source}"
+        );
+    }
+    for case in ["project", "owner", "cwd", "agent"] {
+        let mut rejected = input("second");
+        match case {
+            "project" => rejected.project_id = other_proj,
+            "owner" => rejected.owner_user = Some(operator("bob")),
+            "cwd" => rejected.cwd = "/other-checkout".into(),
+            "agent" => rejected.agent = AgentKind::ClaudeCode,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            relink(rejected, "clear:first").await,
+            ManagedRunSessionLink::Refused,
+            "{case}"
+        );
+    }
+
+    assert_eq!(
+        store
+            .reader
+            .managed_run_pinned_scope(hook("second", "clear:first"))
+            .await
+            .unwrap(),
+        Some((ws, proj))
+    );
+    assert_eq!(
+        relink(input("second"), "clear:first").await,
+        ManagedRunSessionLink::Exact(run.run_id)
+    );
+    // The run left `first`: its delayed replay and a sibling naming it are late.
+    for (native, source) in [("sibling", "clear:first"), ("first", "clear:second")] {
+        assert_eq!(
+            relink(input(native), source).await,
+            ManagedRunSessionLink::Refused,
+            "{native}"
+        );
+    }
+    let status = store
+        .reader
+        .managed_run_status(run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.native_session_id.as_deref(), Some("second"));
 }
 
 /// The clear transition rechecks authority in its writer transaction, even

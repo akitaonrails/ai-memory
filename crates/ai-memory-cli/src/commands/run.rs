@@ -18,12 +18,12 @@ use ai_memory_workstream::{
     JailChecklistItem, JailHostFacts, JailRefusal, JailRisk, JailSupport, JailToggleChoice,
     JailToggleKind, LaunchMode, LaunchPlan, LaunchRoots, ManagedHarness, NativeSessionCandidate,
     ServerReach, ai_jail_contract, ai_jail_harness_name, ai_jail_support,
-    allows_native_session_adoption, antigravity_requests_continue, apply_jail_process_isolation,
-    apply_yolo, build_ai_jail_invocation, build_launch_plan, build_launch_plan_with_env_lookup,
-    checklist_reason, claude_continued_session, claude_continued_sessions,
-    claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
-    contract_invocation, contract_status_invocation, crush_global_config_path,
-    discover_native_session, export_transcript, export_transcript_page,
+    allows_native_session_adoption, antigravity_cleared_from, antigravity_requests_continue,
+    apply_opencode_private_server, apply_yolo, build_ai_jail_invocation, build_launch_plan,
+    build_launch_plan_with_env_lookup, checklist_reason, claude_continued_session,
+    claude_continued_sessions, claude_live_background_attach_id, claude_session_ran_in_background,
+    clean_path, contract_flags, contract_invocation, contract_status_invocation,
+    crush_global_config_path, discover_native_session, export_transcript, export_transcript_page,
     find_kiro_v3_migrated_session, harness_env_names, has_native_session_selector,
     inside_ai_jail_here, inspect_repository, is_interactive_session_invocation,
     is_kiro_v3_session_id, jail_checklist, jail_spec, jail_toggle, kiro_explicit_session_id,
@@ -948,7 +948,7 @@ async fn run_once_with_wiring(
             return Err(augment_connect_error(probe_error, &endpoint, &url)
                 .context("opening managed workstream; the agent was not started"));
         }
-        if jailed && apply_jail_process_isolation(provisional_harness, &mut native_args) {
+        if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
             eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
         }
         return run_degraded_offline(
@@ -1201,8 +1201,15 @@ async fn run_once_with_wiring(
         } else {
             (resolved_harness, prepared.native_session_id.clone())
         };
-    if jailed && apply_jail_process_isolation(harness, &mut native_args) {
-        eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
+    if apply_opencode_private_server(harness, &mut native_args) {
+        let notice = if jailed {
+            config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail")
+        } else {
+            config.i18n.diagnostic(
+                "ai-memory: OpenCode is running --standalone so its plugin reports to this run",
+            )
+        };
+        eprintln!("{notice}");
     }
     if automatic_harness
         && matches!(
@@ -1883,7 +1890,7 @@ async fn run_once_with_wiring(
     let left_behind_session_ids = if let (Some(own), Some(followed)) =
         (own_session_id.as_deref(), native_session_id.as_deref())
     {
-        match claude_left_behind_session_ids(
+        match left_behind_session_ids(
             harness,
             &home,
             &repository.cwd,
@@ -1899,7 +1906,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: could not enumerate Claude sessions left behind by continuation ({error:#}); only the followed session will be imported"
+                            "ai-memory: could not enumerate sessions left behind by continuation ({error:#}); only the followed session will be imported"
                         )
                     )
                 );
@@ -1967,7 +1974,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: offline recovery records only the followed session; verify the left-behind Claude session(s) {} after the server returns",
+                            "ai-memory: offline recovery records only the followed session; verify the left-behind session(s) {} after the server returns",
                             left_behind_session_ids
                                 .iter()
                                 .map(|id| display_session_id(id))
@@ -2031,15 +2038,18 @@ async fn run_once_with_wiring(
         )
     );
     interrupt_task.abort();
-    if let Some((session, finalized)) = finalize_hookless_session(
-        config,
-        harness,
-        own_session_id.as_deref(),
-        &workspace,
-        &project,
-    )
-    .await
-    {
+    // `agy` ends no conversation its `/clear` closes; the last one goes last so
+    // its handoff is the newest.
+    let replaced = left_behind_session_ids
+        .iter()
+        .filter(|_| harness == ManagedHarness::Antigravity)
+        .map(String::as_str);
+    for own in replaced.chain(own_session_id.as_deref()) {
+        let Some((session, finalized)) =
+            finalize_hookless_session(config, harness, Some(own), &workspace, &project).await
+        else {
+            continue;
+        };
         let agent = harness.agent_kind().as_str();
         let session = display_session_id(&session.to_string());
         match finalized {
@@ -4575,9 +4585,19 @@ fn own_native_session(
         return Ok(None);
     }
     if let Some(native_session_id) = &plan.expected_session_id {
-        return Ok(Some(
-            NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string(),
-        ));
+        let expected = NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string();
+        if harness == ManagedHarness::Antigravity
+            && let Some(linked) = server_status
+                .filter(|status| status.native_session_linked)
+                .and_then(|status| status.native_session_id.as_deref())
+            && antigravity_replaced_sessions(home, cwd, plan.session_dir.as_deref(), linked, None)?
+                .contains(&expected)
+        {
+            return Ok(Some(
+                NativeSessionIdentity::parse(linked, sanitizer)?.into_string(),
+            ));
+        }
+        return Ok(Some(expected));
     }
     let Some(linked) = server_status
         .filter(|status| status.native_session_linked)
@@ -4643,6 +4663,66 @@ fn follow_claude_continued_session(
             own
         }
     }
+}
+
+/// Sessions this run worked in before the one it ended in, oldest first.
+#[allow(clippy::too_many_arguments)]
+fn left_behind_session_ids(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    own_session_id: &str,
+    followed_session_id: &str,
+    started_at: SystemTime,
+) -> Result<Vec<String>> {
+    if harness == ManagedHarness::Antigravity {
+        antigravity_replaced_sessions(
+            home,
+            cwd,
+            session_dir,
+            followed_session_id,
+            Some(started_at),
+        )
+    } else {
+        claude_left_behind_session_ids(
+            harness,
+            home,
+            cwd,
+            session_dir,
+            own_session_id,
+            followed_session_id,
+            started_at,
+        )
+    }
+}
+
+/// The Antigravity conversations that in-app `/clear`s typed `since` then
+/// replaced on the way to `session`, oldest first. The hooks move the run past
+/// each one, so the conversation it is linked to is the last.
+fn antigravity_replaced_sessions(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    since: Option<SystemTime>,
+) -> Result<Vec<String>> {
+    let mut sessions = Vec::new();
+    let mut current = session.to_owned();
+    while let Some((replaced, typed_at)) =
+        antigravity_cleared_from(home, cwd, session_dir, &current)?
+    {
+        if since.is_some_and(|since| typed_at < since)
+            || replaced == session
+            || sessions.contains(&replaced)
+        {
+            break;
+        }
+        sessions.push(replaced.clone());
+        current = replaced;
+    }
+    sessions.reverse();
+    Ok(sessions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6373,7 +6453,7 @@ async fn import_managed_run_transcripts(
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: {loss}",
+                                "session {} was left behind before continuation: {loss}",
                                 display_session_id(session_id)
                             ),
                         );
@@ -6383,7 +6463,7 @@ async fn import_managed_run_transcripts(
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: native transcript import reached the per-run window limit",
+                                "session {} was left behind before continuation: native transcript import reached the per-run window limit",
                                 display_session_id(session_id)
                             ),
                         );
@@ -6435,7 +6515,7 @@ async fn import_managed_run_transcripts(
                     push_unique_loss(
                         &mut losses,
                         format!(
-                            "Claude session {} was left behind before continuation: native transcript import failed: {error}",
+                            "session {} was left behind before continuation: native transcript import failed: {error}",
                             display_session_id(session_id)
                         ),
                     );
@@ -6445,9 +6525,7 @@ async fn import_managed_run_transcripts(
         }
     }
 
-    if mode != LaunchMode::Session
-        || harness.transcript_capability() != ai_memory_workstream::TranscriptCapability::Export
-    {
+    if mode != LaunchMode::Session {
         let transcript = ExportedTranscript {
             native_session_id: followed_session_id.unwrap_or_default().to_owned(),
             losses,
