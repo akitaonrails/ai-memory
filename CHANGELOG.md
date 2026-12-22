@@ -97,6 +97,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Honored the web search's All projects selection when an empty `scope`
   appears alongside older `workspace` and `project` query parameters. (#3091)
 
+### Fixed
+
+- Corrected wikisync diff previews at the end of a file, preserving real blank
+  lines and reporting final-newline-only changes separately. (#3092)
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
