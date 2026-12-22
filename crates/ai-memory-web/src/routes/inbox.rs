@@ -105,13 +105,15 @@ pub(crate) async fn handler(
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         },
     };
+    let explicit_state = query
+        .state
+        .as_deref()
+        .map(|_| message_state.map_or("", |state| state.as_str()));
     let filtered_href = |outbox, offset| {
         let mut href = mailbox_href(&workspace, &project, outbox, offset);
-        if let Some(state) = message_state {
+        if let Some(state) = explicit_state {
             href.push_str("&state=");
-            href.push_str(state.as_str());
-        } else {
-            href.push_str("&state=");
+            href.push_str(state);
         }
         href
     };

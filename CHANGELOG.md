@@ -68,6 +68,11 @@ version in [`docs/changelog/`](docs/changelog/):
   characters. Profile statement extraction now also skips fenced code blocks
   and uses CommonMark ATX heading detection, and sentence splitting peels
   blockquote and list markers cleanly before scanning.
+- Preserved each mailbox tab's default state filter in `/web/inbox` instead of
+  carrying the default filter across tabs. Switching from the unfiltered
+  Received tab to Sent no longer hides claimed messages with `&state=pending`,
+  and switching back from unfiltered Sent no longer appends `&state=`; an
+  explicit `state` query parameter still stays sticky across both tabs.
 
 ## [3.7.8] - 2026-12-21
 
