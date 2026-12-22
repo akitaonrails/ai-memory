@@ -9,7 +9,8 @@ network. A containerized Hermes needs no co-located ai-memory binary. The plugin
 speaks only ai-memory's public surfaces (`httpx` is its one dependency):
 
 - recall and the session brief over the read-only `/api/v1` REST API;
-- turn and lifecycle capture over `POST /hook`.
+- turn and lifecycle capture over `POST /hook`;
+- the project those captures are stored in over the read-only `GET /scope`.
 
 The [design note](https://github.com/akitaonrails/ai-memory/blob/main/docs/design-hermes-memory-provider-plugin.md)
 has the hook-to-endpoint mapping and the version-skew contract.
@@ -59,7 +60,17 @@ checkout. The first match wins:
    `acme-api`, in every clone and worktree;
 3. the folder name.
 
-The workspace is the marker's, else `default`. See
+The workspace is the marker's, else `default`.
+
+The server has the last word on where a capture is stored. A second checkout
+that declares the same `identity`, or that uses `identity_style = "host_path"`,
+joins the project the first checkout created, under that checkout's folder
+name. A session in a subdirectory of a repository joins the project opened at
+the repository root. After registering the session, the plugin asks the server
+(`GET /scope`) where it stores it, and recalls and briefs from that project.
+When the server cannot say, because nothing is stored there yet or it predates
+the route (ai-memory 3.8 and earlier), the plugin logs it once and keeps the
+project it resolved itself. See
 [the marker file](https://github.com/akitaonrails/ai-memory/blob/main/docs/marker-file.md)
 for every key. Two cases to know about:
 

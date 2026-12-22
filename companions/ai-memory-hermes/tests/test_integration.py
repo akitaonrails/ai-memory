@@ -257,3 +257,81 @@ def test_the_plugin_routes_like_the_native_hook(isolated_environment, marker, re
         sent = resolve_scope(str(directory)).capture_params
         for key in NATIVE_SCOPE_KEYS:
             assert (native.get(key) or None) == sent.get(key), (directory, key, native)
+
+
+# -- #3144: read from the project the server stored the session in -----------
+
+
+def session_in(server, monkeypatch, cwd, sessions_before):
+    """Start, use and end a session in ``cwd``; wait until the server stored it."""
+    provider, _ = start_session(server, monkeypatch, cwd)
+    provider.sync_turn("business logic", "")
+    provider.on_session_end()
+    with AiMemoryClient(server, token="integration-token") as reader:
+        eventually(
+            lambda: sum(row["session_count"] for row in reader.projects("default")),
+            lambda total: total > sessions_before,
+        )
+    return provider
+
+
+def stored_sessions(server):
+    with AiMemoryClient(server, token="integration-token") as reader:
+        return sum(row["session_count"] for row in reader.projects("default"))
+
+
+@pytest.mark.parametrize(
+    ("marker", "first", "second", "remote", "expected"),
+    [
+        ('identity = "acme/shared-app"\n', "alpha", "beta", "https://github.com/acme/app", None),
+        (
+            'identity_style = "host_path"\n',
+            "hp-api",
+            "fix-login",
+            "git@github.com:acme/hp-api.git",
+            None,
+        ),
+        ("", "other", "other-worktree", "git@github.com:acme/other.git", "acme-other"),
+    ],
+    ids=["explicit", "host_path", "path-control"],
+)
+def test_a_second_checkout_reads_the_project_that_owns_its_identity(
+    server, tmp_path, monkeypatch, marker, first, second, remote, expected
+):
+    projects = []
+    for folder in (first, second):
+        repo = checkout(tmp_path / folder, remote)
+        (repo / ".ai-memory.toml").write_text(marker)
+        provider = session_in(server, monkeypatch, repo, stored_sessions(server))
+        projects.append(provider._client.project)
+        last = provider
+    owner = expected or first
+    assert projects == [owner, owner]
+    counts = eventually(lambda: last._client.briefing().get("counts", {}), lambda c: c)
+    assert counts["sessions"] == 2
+    last.shutdown()
+
+
+def test_a_repository_subdirectory_reads_the_root_project(server, tmp_path, monkeypatch):
+    repo = tmp_path / "subproj"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    sub = repo / "sub"
+    sub.mkdir()
+    projects = []
+    for cwd in (repo, sub):
+        provider = session_in(server, monkeypatch, cwd, stored_sessions(server))
+        projects.append(provider._client.project)
+    assert projects == ["subproj", "subproj"]
+    assert provider._client.briefing()["counts"]["sessions"] == 2
+    provider.shutdown()
+
+
+def test_the_scope_lookup_needs_the_servers_token(server, tmp_path):
+    params = {"agent": "hermes", "cwd": str(tmp_path)}
+    assert httpx.get(f"{server}/scope", params=params).status_code == 401
+    wrong = {"authorization": "Bearer wrong-token"}
+    assert httpx.get(f"{server}/scope", params=params, headers=wrong).status_code == 401
+    # Control: with the token, an unopened scope is simply not found.
+    good = {"authorization": "Bearer integration-token"}
+    assert httpx.get(f"{server}/scope", params=params, headers=good).status_code == 404

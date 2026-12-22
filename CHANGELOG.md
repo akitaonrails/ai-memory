@@ -19,6 +19,15 @@ version in [`docs/changelog/`](docs/changelog/):
   scope no capture has opened yet, and `403` without naming the project when
   the caller cannot read it. (#3144)
 
+### Fixed
+
+- The Hermes plugin now recalls and briefs from the project the server stored
+  the session in. A second checkout declaring the same `identity`, or one using
+  `identity_style = "host_path"`, read a project named after its own folder,
+  and so did a session in a repository subdirectory, while the server stored
+  them in the first checkout's or the root's project. Against a server without
+  `GET /scope` the plugin keeps the project it resolved itself. (#3144)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
