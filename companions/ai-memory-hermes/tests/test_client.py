@@ -57,6 +57,16 @@ def test_recall_text_strips_marks_and_caps_length():
     assert len(capped) == 10
 
 
+def test_recall_restores_page_text_once_before_truncation():
+    snippet = "<mark>if</mark> x &lt; 4 &amp;&amp; y &gt; 3: &quot;Sam&#39;s&quot;"
+    snippet += " &lt;mark&gt;literal&lt;/mark&gt; &amp;lt;"
+    hit = {"title": "Page", "snippet": snippet}
+    client = make_client(lambda request: httpx.Response(200, json=[hit]))
+    expected = """- Page: if x < 4 && y > 3: "Sam's" <mark>literal</mark> &lt;"""
+    assert client.recall_text("if", max_chars=len(expected)) == expected
+    assert client.search("if")[0]["snippet"] == snippet
+
+
 def test_empty_query_skips_request():
     def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("should not be called for an empty query")

@@ -511,6 +511,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `/messages/send` now returns the stored `to_session`, and the CLI reports
   the queued ID and how to cancel it when the server does not confirm the
   address. Sends that name no session keep their existing response. (#3112)
+- Restored the original page text in Hermes recall. Snippets now keep
+  comparisons, quotes and literal markup instead of feeding HTML entities
+  such as `&amp;` to the model. (#3084)
 - Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
   the newest top-level local Antigravity conversation in the current checkout
   so conversations opened through a symlinked path still resume after directory

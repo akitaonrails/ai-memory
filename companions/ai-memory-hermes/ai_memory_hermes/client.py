@@ -8,6 +8,7 @@ ai-memory binary is required on the Hermes side. See
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from collections.abc import Mapping
@@ -24,9 +25,9 @@ AGENT = "hermes"
 _MARK = re.compile(r"</?mark>")
 
 
-def _strip_marks(text: str) -> str:
-    """Remove the ``<mark>`` highlight tags ai-memory wraps matched terms in."""
-    return _MARK.sub("", text)
+def _snippet_text(text: str) -> str:
+    """Strip highlights before decoding so literal ``<mark>`` in a page survives."""
+    return html.unescape(_MARK.sub("", text))
 
 
 class AiMemoryClient:
@@ -109,16 +110,16 @@ class AiMemoryClient:
     def recall_text(self, query: str, *, limit: int = 10, max_chars: int) -> str:
         """Recall formatted as a plain-text context block for a prompt.
 
-        Each hit becomes ``- Title (path): snippet`` with highlight tags
-        stripped. The whole block is truncated to ``max_chars`` so it respects
-        Hermes's prefetch spill ceiling.
+        Each hit becomes ``- Title (path): snippet`` with highlights
+        removed and HTML entities decoded. The block is then truncated to
+        Hermes's prefetch spill ceiling of ``max_chars``.
         """
         hits = self.search(query, limit=limit)
         lines = []
         for hit in hits:
             title = str(hit.get("title") or hit.get("path") or "").strip()
             path = str(hit.get("path") or "").strip()
-            snippet = _strip_marks(str(hit.get("snippet") or "")).strip()
+            snippet = _snippet_text(str(hit.get("snippet") or "")).strip()
             label = f"{title} ({path})" if title and path else (title or path)
             lines.append(f"- {label}: {snippet}" if snippet else f"- {label}")
         block = "\n".join(lines)
