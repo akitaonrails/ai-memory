@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Added
+
+- Added `GET /scope`, a read-only route that names the project a capture with
+  the same parameters is stored in, with its workspace and ids. It takes the
+  `/handoff` query and the same bearer, creates nothing, answers `404` for a
+  scope no capture has opened yet, and `403` without naming the project when
+  the caller cannot read it. (#3144)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
