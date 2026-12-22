@@ -1,5 +1,6 @@
 //! Escaped, bounded view models built from the engine's authenticated responses.
-use super::{Selection, backend::Client};
+use super::Selection;
+use crate::engine::Client;
 use askama::Template;
 use axum::response::Response;
 use serde_json::Value;

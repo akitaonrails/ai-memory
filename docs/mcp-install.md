@@ -337,6 +337,16 @@ or switch identities behind Claude Code.
 `--session-aware` is Claude-Code-only. Other clients keep their documented
 native HTTP or generated bridge paths.
 
+**Remote server with OAuth.** When the server runs with `--enable-oauth`,
+Claude Code can sign in by itself instead of carrying a static key:
+
+```bash
+claude mcp add --transport http ai-memory https://memory.example.com/mcp
+```
+
+It finds the sign-in from the 401 on `/mcp` and opens a browser page. The setup
+and the limits are in [oauth.md](oauth.md).
+
 **Marketplace plugin.** The ai-memory Claude Code plugin
 (`claude plugin install ai-memory@ai-memory`, see
 [install.md](install.md#marketplace-plugins)) registers this same
@@ -947,6 +957,10 @@ stdio shim. Requires Node.js installed on the same machine.
   to install local MCP servers. The ai-memory CLI manages the local
   JSON-config path because it works with localhost/LAN servers and does
   not require publishing an HTTPS connector.
+- To use a remote server with OAuth sign-in, add it as a custom connector with
+  the URL `<issuer>/mcp` instead of the JSON config. On Team and Enterprise
+  the organization Owner adds it once and each member connects. See
+  [oauth.md](oauth.md).
 - Servers in `claude_desktop_config.json` also reach the Code tab's local
   sessions, alongside `~/.claude.json` and `.mcp.json`; when both define a
   server with the same name, the Code tab uses the

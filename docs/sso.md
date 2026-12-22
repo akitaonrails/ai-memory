@@ -41,7 +41,10 @@ for the full command reference and provider setup notes.
 - If you front the server with an OIDC-aware gateway or reverse proxy, that
   gateway can translate accepted OIDC identity into the auth ai-memory
   understands (static bearer / DB-user token). ai-memory itself does not
-  validate OIDC tokens against your IdP for server API access.
+  validate OIDC tokens against your IdP for server API access. The OAuth
+  sign-in that `serve --enable-oauth` adds to `/mcp` is a separate feature:
+  the server issues its own tokens to members who sign in with a password or
+  an `aim_` key, and it does not consult an IdP. See [oauth.md](oauth.md).
 - OIDC/Keycloak `sid` (session) claims describe the identity provider's login
   session, not the coding-agent session ai-memory tracks for per-session
   isolation (`[auto_scope]`). Don't conflate the two when wiring a gateway.

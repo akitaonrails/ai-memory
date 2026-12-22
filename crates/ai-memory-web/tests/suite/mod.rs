@@ -26,3 +26,5 @@ mod design_tokens;
 mod localization;
 
 mod logout;
+
+mod oauth;

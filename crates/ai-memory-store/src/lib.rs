@@ -24,6 +24,7 @@ mod fts_query;
 mod grants;
 mod maintenance;
 mod migrations;
+pub mod oauth;
 mod ops;
 pub mod password;
 mod profile;
@@ -77,6 +78,10 @@ pub use grants::{
 };
 pub use maintenance::MaintenanceJob;
 pub use migrations::{SchemaStatus, schema_status};
+pub use oauth::{
+    CodeBinding, ExchangeOutcome, NewAuthorizationCode, NewTokenPair, OAuthAccessUser, OAuthSignIn,
+    RefreshOutcome, SignInProof, generate_oauth_secret, pkce_s256_matches,
+};
 pub use ops::{
     AdmittedSession, AdoptedProjectIdentity, BootstrapChunkRecord, CompactSummary, Compaction,
     ConditionalBatchUpsert, ConditionalUpsert, ConsolidationChunkRecord, DateOnlyTtlPage,

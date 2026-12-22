@@ -1,9 +1,10 @@
 //! Plain POST form adapters: fixed targets, existing session/CSRF and capability gates.
 use super::{
     Management,
-    backend::{Client, copy_cookies},
+    backend::copy_cookies,
     views::{ConsoleView, Screen, text},
 };
+use crate::engine::Client;
 use ai_memory_core::{ApiCredentialId, SessionId};
 use axum::{
     Form,
@@ -71,7 +72,7 @@ pub(super) async fn submit(
 ) -> Response {
     // Plain login forms lack the JSON/preflight barrier used by /auth/login.
     // Require a same-origin POST before translating any form into JSON.
-    if !same_origin(request.headers()) {
+    if !crate::engine::same_origin(request.headers()) {
         return super::failure(
             &i18n,
             StatusCode::FORBIDDEN,
@@ -259,29 +260,4 @@ impl Command {
             ),
         })
     }
-}
-
-fn same_origin(headers: &axum::http::HeaderMap) -> bool {
-    let origin = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<axum::http::Uri>().ok());
-    let host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok());
-    let origin_matches = origin.is_some_and(|origin| {
-        matches!(origin.scheme_str(), Some("http" | "https"))
-            && origin.path() == "/"
-            && origin.query().is_none()
-            && origin
-                .authority()
-                .zip(host)
-                .is_some_and(|(authority, host)| authority.as_str().eq_ignore_ascii_case(host))
-    });
-    let fetch_site_matches = headers.get("sec-fetch-site").is_none_or(|site| {
-        site.to_str().is_ok_and(|site| {
-            site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")
-        })
-    });
-    origin_matches && fetch_site_matches
 }

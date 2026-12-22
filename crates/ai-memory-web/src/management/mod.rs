@@ -17,7 +17,7 @@ use std::sync::Arc;
 mod backend;
 mod forms;
 mod views;
-use backend::Client;
+use crate::engine::Client;
 use views::{ConsoleView, Identity, Screen};
 
 // UI policy counts Unicode code points; the engine keeps its UTF-8 byte policy.
