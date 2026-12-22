@@ -761,6 +761,31 @@ pub fn apply_opencode_private_server(harness: ManagedHarness, args: &mut Vec<OsS
     true
 }
 
+/// Where `--no-daemon` belongs in a managed Codex launch's final arguments, or
+/// `None` when the launch must not get it.
+///
+/// Interactive Codex joins a shared app-server daemon, whose clients "use the
+/// environment inherited when the daemon started"
+/// (<https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md>).
+/// Its hooks would report the run that started it, not this one. `exec` never
+/// uses the daemon, `agents` and `queue` are about the daemon's own sessions,
+/// and an explicit `--remote` selects a server on purpose.
+#[must_use]
+pub fn codex_no_daemon_position(harness: ManagedHarness, args: &[OsString]) -> Option<usize> {
+    if harness != ManagedHarness::Codex
+        || launch_mode(harness, args) != LaunchMode::Session
+        || codex_exec(args)
+        || ["agents", "queue", "migrate-rollouts", "migrate-nfs-db"]
+            .iter()
+            .any(|command| first_arg_is(args, command))
+        || has_flag(args, &["--no-daemon", "--remote"])
+    {
+        return None;
+    }
+    let subcommand = first_arg_is(args, "resume") || first_arg_is(args, "fork");
+    Some(usize::from(subcommand))
+}
+
 /// Whether a native invocation may use ai-memory's one-time adoption prompt.
 /// Explicit selectors and utility/ephemeral invocations always pass through.
 #[must_use]
@@ -2707,6 +2732,32 @@ mod tests {
             &mut opencode_v1
         ));
         assert!(opencode_v1.is_empty());
+    }
+
+    #[test]
+    fn managed_codex_leaves_the_shared_daemon_only_for_its_own_sessions() {
+        let position = |harness, args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            codex_no_daemon_position(harness, &args)
+        };
+        for (args, expected) in [
+            (&[][..], Some(0)),
+            (&["fix the bug"][..], Some(0)),
+            (&["-m", "some-model"][..], Some(0)),
+            (&["resume", "codex-id"][..], Some(1)),
+            (&["fork", "--last"][..], Some(1)),
+            (&["exec", "inspect"][..], None),
+            (&["e", "inspect"][..], None),
+            (&["agents"][..], None),
+            (&["queue", "codex-id"][..], None),
+            (&["app-server", "daemon", "stop"][..], None),
+            (&["--no-daemon"][..], None),
+            (&["resume", "--remote", "ws://127.0.0.1:4500"][..], None),
+            (&["--remote=ws://127.0.0.1:4500"][..], None),
+        ] {
+            assert_eq!(position(ManagedHarness::Codex, args), expected, "{args:?}");
+        }
+        assert_eq!(position(ManagedHarness::Claude, &[]), None);
     }
 
     #[test]

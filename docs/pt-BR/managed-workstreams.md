@@ -772,6 +772,15 @@ fork. O workstream conserva o histórico que já importou da sessão original.
    continuam recusados. Voltar a uma conversa anterior com `/resume` dentro do `agy` também não
    move a execução.
 
+   Um harness ao qual você volta retoma a própria conversa, cuja sessão a execução anterior já
+   encerrou. Ele ainda recebe tudo o que o ledger ganhou desde o seu último turno. Nesse caso, um
+   handoff pendente continua aberto, porque uma sessão encerrada não pode reivindicá-lo. O Claude
+   Code limita a resposta de um hook a 10.000 caracteres, então nele o pacote omite as etapas de
+   ferramentas concluídas e as notas de importação, encurta o checkpoint e depois descarta as
+   mensagens mais antigas. Uma mensagem que ainda assim seja
+   longa demais perde o meio e mantém o final. O instantâneo de recuperação de outra sessão não
+   encerrada e o resumo do perfil só entram se sobrar espaço.
+
    Cada pacote de workstream entregue começa com um marcador de origem versionado. Se o Claude Code
    persistir esse pacote e sua ferramenta `Read` o retornar, o normalizador de transcrições
    do Claude exclui o resultado marcado em vez de alimentar novamente o histórico entregue
@@ -1223,18 +1232,18 @@ vincula essa execução em uma única transação de escrita. Múltiplos candida
 cujo escopo, checkout ou proprietário não coincida, e uma execução já vinculada por
 outra sessão falham fechados.
 
-Execuções gerenciadas comuns do Codex funcionam, portanto, com o daemon compartilhado. Para
-diagnóstico, ou quando um par intencionalmente concorrente de workstreams nomeados tornar
-a recuperação ambígua, argumentos nativos após o harness ainda são repassados:
+Essa recuperação só cobre uma execução já encerrada, no SessionStart. Enquanto a execução que
+iniciou o daemon continua aberta, o ID dela é válido, e outro Codex gerenciado
+informaria a execução errada. Por isso, `ai-memory run codex` acrescenta
+`--no-daemon` aos lançamentos interativos, `resume` e `fork`: a sessão roda em
+um servidor próprio, com o próprio ambiente. Um daemon que já esteja rodando não é
+encerrado, mas a sessão não pertence a ele. Recursos que passam pelo
+daemon, como o controle remoto, não a alcançam.
 
-```bash
-ai-memory run codex --no-daemon
-```
-
-`--no-daemon` faz essa sessão específica rodar sem o servidor em segundo plano compartilhado,
-mesmo que um já esteja em execução; está disponível nos comandos interativo e
-`resume` do Codex (verificado no Codex 0.156). Ele continua útil para isolamento,
-mas a continuidade normal do workstream não o exige.
+A opção não é acrescentada quando você passa `--remote`, em `codex exec` (que nunca usa
+o daemon) nem em `codex agents` e `codex queue`. Uma versão do Codex cujo `--help` não lista
+`--no-daemon` é iniciada sem alteração, e a recuperação acima continua valendo
+(verificado no Codex 0.179).
 
 ## Instalação e recuperação
 

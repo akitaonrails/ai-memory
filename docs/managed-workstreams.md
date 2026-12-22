@@ -792,6 +792,16 @@ workstream keeps the history it already imported from the original.
    the events after a `/clear` are still refused. Switching to an earlier
    conversation with `/resume` inside `agy` does not move the run either.
 
+   A harness you come back to resumes its own conversation, whose session the
+   previous run already ended. It still receives everything the ledger gained
+   since its last turn. A pending handoff stays open in that case, because an
+   ended session may not claim one. Claude Code caps a hook response at 10,000
+   characters, so there the packet leaves out completed
+   tool steps and import notes, shortens the checkpoint, and then drops the
+   oldest messages. A message that is still too long loses its middle and keeps
+   its ending. The recovery snapshot of another unfinished session and the
+   profile digest are included only if there is room left.
+
    Each delivered workstream packet begins with a versioned origin marker. If Claude Code
    persists that packet and its `Read` tool returns it, the Claude transcript
    normalizer excludes the marked result instead of feeding delivered history
@@ -1247,18 +1257,18 @@ links that run in one writer transaction. Multiple candidates, an active id
 whose scope, checkout, or owner does not match, and a run already linked by
 another session all fail closed.
 
-Ordinary managed Codex launches therefore work with the shared daemon. For
-diagnosis, or when an intentionally concurrent pair of named workstreams makes
-recovery ambiguous, native arguments after the harness are still forwarded:
+That recovery only covers a finished run at SessionStart. While the run that
+started the daemon is still open, its id is valid, so another managed Codex
+would report to the wrong run. `ai-memory run codex` therefore adds
+`--no-daemon` to interactive, `resume` and `fork` launches: the session runs in
+its own server with its own environment. It does not stop a daemon that is
+already running, but the session is not one of that daemon's sessions, so
+features that go through the daemon, such as remote control, do not reach it.
 
-```bash
-ai-memory run codex --no-daemon
-```
-
-`--no-daemon` makes that one session run without the shared background server
-even if one is already running; it is available on Codex's interactive and
-`resume` commands (checked on Codex 0.156). It remains useful for isolation,
-but normal workstream continuity does not require it.
+The option is left out when you pass `--remote`, for `codex exec` (which never
+uses the daemon) and for `codex agents` and `codex queue`. A Codex release
+whose `--help` does not list `--no-daemon` launches unchanged, and the recovery
+above still applies (checked on Codex 0.179).
 
 ## Installation and recovery
 

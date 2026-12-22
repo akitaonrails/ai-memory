@@ -3301,7 +3301,17 @@ async fn fetch_and_accept_handoff_at_for_caller(
             // delivered, instead of the whole response coming back empty.
             Err(e) => {
                 warn!(error = %e, "startup claim refused; delivering the rest of the session-start context");
-                ai_memory_store::StartupContextAcceptance::default()
+                // The ledger belongs to this run whoever takes the baton. A
+                // harness that resumes its conversation always meets this.
+                match managed.as_ref() {
+                    Some(managed) if handoff.is_some() => {
+                        state
+                            .writer
+                            .accept_startup_context(None, Some(managed.run_id), None, busy_since)
+                            .await?
+                    }
+                    _ => ai_memory_store::StartupContextAcceptance::default(),
+                }
             }
         }
     } else {
@@ -3322,11 +3332,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
     } else {
         None
     };
-    let managed_md = if acceptance.managed_context_accepted {
-        managed.and_then(|managed| managed.markdown)
-    } else {
-        None
-    };
+    let managed = managed.filter(|_| acceptance.managed_context_accepted);
     // Non-consuming inbox notice (V64): tell a resuming agent it has pending
     // cross-project mail. SECURITY: this carries ONLY a static integer count
     // and the recipient's own server-side names — never any message-controlled
@@ -3355,7 +3361,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
         handoff_md,
         handoff_notice,
         combine_handoff_and_brief(interrupted_md, continuity_notice),
-        managed_md,
+        managed.as_ref(),
         brief_md,
         inbox_notice,
     ))
@@ -4127,7 +4133,27 @@ fn cap_recovery_item(value: &str) -> String {
 
 struct PendingManagedContext {
     run_id: ManagedRunId,
-    markdown: Option<String>,
+    notice: Option<String>,
+    context: ai_memory_store::ManagedRunContext,
+}
+
+impl PendingManagedContext {
+    /// The packet in at most `max_chars`, newest history first to stay.
+    fn render(&self, max_chars: Option<usize>) -> Option<String> {
+        let notice = self.notice.as_deref();
+        let reserved = notice.map_or(0, |notice| notice.chars().count() + 1);
+        let body = match max_chars {
+            Some(max) => render_managed_context_within(&self.context, max.checked_sub(reserved)?),
+            None => render_managed_context(
+                &self.context.events,
+                &self.context.workstream_name,
+                self.context.workstream_id,
+                self.context.sync_after,
+                self.context.previous_native_session.as_ref(),
+            ),
+        };
+        combine_handoff_and_brief(notice.map(str::to_owned), body)
+    }
 }
 
 /// Outcome of resolving a managed SessionStart's run for `/handoff`.
@@ -4303,16 +4329,10 @@ async fn fetch_managed_context(
     if context.context_delivered {
         return Ok(ManagedStartup::Absent);
     }
-    let rendered = render_managed_context(
-        &context.events,
-        &context.workstream_name,
-        context.workstream_id,
-        context.sync_after,
-        context.previous_native_session.as_ref(),
-    );
     Ok(ManagedStartup::Resolved(PendingManagedContext {
         run_id: selected_run_id,
-        markdown: rendered,
+        notice: None,
+        context,
     }))
 }
 
@@ -4585,27 +4605,16 @@ async fn attached_run_packet(
     if context.agent != agent || context.context_delivered {
         return Ok(ManagedStartup::Absent);
     }
-    let rendered = render_managed_context(
-        &context.events,
-        &context.workstream_name,
-        context.workstream_id,
-        context.sync_after,
-        context.previous_native_session.as_ref(),
-    );
     let notice = busy_fallback.then(|| {
         format!(
             "> **ai-memory: managed workstream `{}` opened** — the newest workstream for this checkout is held by another active session, so this session started in its own workstream instead of stealing that lease.\n",
             context.workstream_name,
         )
     });
-    let markdown = match (notice, rendered) {
-        (Some(notice), Some(body)) => Some(format!("{notice}\n{body}")),
-        (Some(notice), None) => Some(notice),
-        (None, body) => body,
-    };
     Ok(ManagedStartup::Resolved(PendingManagedContext {
         run_id,
-        markdown,
+        notice,
+        context,
     }))
 }
 
@@ -4989,6 +4998,10 @@ fn combine_handoff_and_brief(
 const CLAUDE_ADDITIONAL_CONTEXT_CHARS: usize = 9_800;
 const CLAUDE_PROFILE_CHARS: usize = 2_400;
 const CLAUDE_HANDOFF_CHARS: usize = 4_800;
+/// What an undelivered ledger keeps for itself before the profile and the
+/// recovery snapshot are admitted: enough for the last messages of the harness
+/// that stopped.
+const CLAUDE_LEDGER_CHARS: usize = 4_900;
 
 #[allow(clippy::too_many_arguments)]
 fn combine_startup_context(
@@ -4997,10 +5010,11 @@ fn combine_startup_context(
     handoff: Option<String>,
     handoff_notice: Option<String>,
     continuity_notice: Option<String>,
-    managed: Option<String>,
+    managed: Option<&PendingManagedContext>,
     brief: Option<String>,
     inbox: Option<String>,
 ) -> Option<String> {
+    let full_ledger = managed.and_then(|managed| managed.render(None));
     if agent != AgentKind::ClaudeCode {
         return combine_handoff_and_brief(
             profile,
@@ -5010,7 +5024,10 @@ fn combine_startup_context(
                     handoff_notice,
                     combine_handoff_and_brief(
                         continuity_notice,
-                        combine_handoff_and_brief(managed, combine_handoff_and_brief(brief, inbox)),
+                        combine_handoff_and_brief(
+                            full_ledger,
+                            combine_handoff_and_brief(brief, inbox),
+                        ),
                     ),
                 ),
             ),
@@ -5024,12 +5041,24 @@ fn combine_startup_context(
     let mut selected = [false; 5];
     let mut used = 0usize;
     let mut selected_count = 0usize;
+    let reserved = full_ledger.as_ref().map_or(0, |ledger| {
+        (ledger.chars().count() + 1).min(CLAUDE_LEDGER_CHARS)
+    });
     // Continue-work signals outrank the profile when an unusually large
-    // combination approaches Claude Code's fixed hook-response ceiling.
-    for index in [1, 2, 3, 4, 0] {
+    // combination approaches Claude Code's fixed hook-response ceiling. With a
+    // ledger to deliver, the recovery snapshot goes last: it guesses at an
+    // unfinished session, and the ledger says where the work stopped.
+    let order = if reserved > 0 {
+        [1, 2, 4, 0, 3]
+    } else {
+        [1, 2, 3, 4, 0]
+    };
+    for index in order {
         if let Some(section) = sections[index].as_ref() {
             let separator = usize::from(selected_count > 0);
-            if used + separator + section.chars().count() <= CLAUDE_ADDITIONAL_CONTEXT_CHARS {
+            let held = if index == 1 { 0 } else { reserved };
+            if used + separator + section.chars().count() + held <= CLAUDE_ADDITIONAL_CONTEXT_CHARS
+            {
                 used += separator + section.chars().count();
                 selected[index] = true;
                 selected_count += 1;
@@ -5041,9 +5070,18 @@ fn combine_startup_context(
         .enumerate()
         .filter_map(|(index, section)| selected[index].then_some(section).flatten())
         .collect::<Vec<_>>();
+    let room = CLAUDE_ADDITIONAL_CONTEXT_CHARS
+        .saturating_sub(used)
+        .saturating_sub(usize::from(!kept.is_empty()));
+    let ledger = match full_ledger {
+        Some(full) if full.chars().count() > room => managed
+            .and_then(|managed| managed.render(Some(room)))
+            .or(Some(full)),
+        ledger => ledger,
+    };
     for (section, omission_notice) in [
         (
-            managed,
+            ledger,
             Some(
                 "ai-memory: additional managed-workstream history did not fit Claude Code's inline startup limit. Search the complete visible ledger with `ai-memory workstream-search \"<query>\"`; this managed process already carries the workstream id.",
             ),
@@ -5599,8 +5637,78 @@ pub(crate) fn render_managed_context(
     sync_after: i64,
     previous_native_session: Option<&ai_memory_core::ManagedNativeSessionReference>,
 ) -> Option<String> {
-    const MAX_PACKET_CHARS: usize = 30_000;
+    render_managed_packet(
+        events,
+        workstream_name,
+        workstream_id,
+        sync_after,
+        previous_native_session,
+        30_000,
+    )
+}
+
+/// The managed packet for a harness that caps its hook response. The messages
+/// get the room: completed tool steps carry no payload here and import notes
+/// report losses, so both are left out, and a checkpoint, which lists every
+/// changed path, is shortened. `None` when not even one short message fits.
+fn render_managed_context_within(
+    context: &ai_memory_store::ManagedRunContext,
+    max_chars: usize,
+) -> Option<String> {
+    const MIN_PACKET_CHARS: usize = 400;
+    const CHECKPOINT_BYTES: usize = 600;
+    let events = context
+        .events
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event.kind,
+                WorkstreamEventKind::ToolCall
+                    | WorkstreamEventKind::ToolResult
+                    | WorkstreamEventKind::Annotation
+            )
+        })
+        .cloned()
+        .map(|mut event| {
+            if event.kind == WorkstreamEventKind::Checkpoint {
+                event.content =
+                    ai_memory_core::truncate_utf8_bytes(&event.content, CHECKPOINT_BYTES);
+            }
+            event
+        })
+        .collect::<Vec<_>>();
+    let mut packet = max_chars;
+    while packet >= MIN_PACKET_CHARS {
+        let rendered = render_managed_packet(
+            &events,
+            &context.workstream_name,
+            context.workstream_id,
+            context.sync_after,
+            context.previous_native_session.as_ref(),
+            packet,
+        )?;
+        let over = rendered.chars().count().saturating_sub(max_chars);
+        if over == 0 {
+            return Some(rendered);
+        }
+        packet = packet.saturating_sub(over);
+    }
+    None
+}
+
+fn render_managed_packet(
+    events: &[WorkstreamEvent],
+    workstream_name: &str,
+    workstream_id: ai_memory_core::WorkstreamId,
+    sync_after: i64,
+    previous_native_session: Option<&ai_memory_core::ManagedNativeSessionReference>,
+    max_packet_chars: usize,
+) -> Option<String> {
     const MAX_EVENT_CHARS: usize = 6_000;
+    // What a block's heading may take beside its content, and the least of a
+    // cut message still worth showing.
+    const HEADING_CHARS: usize = 100;
+    const MIN_EVENT_CHARS: usize = 200;
     if events.is_empty() && previous_native_session.is_none() {
         return None;
     }
@@ -5614,10 +5722,31 @@ pub(crate) fn render_managed_context(
         out
     }
 
+    /// A long message is cut before its ending, which is where the work stopped.
+    fn keep_ending(value: &str, max: usize) -> String {
+        const CUT: &str = "\n[…]\n";
+        let total = value.chars().count();
+        if total <= max {
+            return value.to_string();
+        }
+        let room = max.saturating_sub(CUT.chars().count());
+        let head = room / 4;
+        let mut out: String = value.chars().take(head).collect();
+        out.push_str(CUT);
+        out.extend(value.chars().skip(total - (room - head)));
+        out
+    }
+
     let mut selected = Vec::new();
     let mut used = 0_usize;
     let mut first_sequence = 0_i64;
     for event in events.iter().rev() {
+        let room = max_packet_chars
+            .saturating_sub(used)
+            .saturating_sub(HEADING_CHARS);
+        if !selected.is_empty() && room < MIN_EVENT_CHARS {
+            break;
+        }
         let role = event.display_label();
         let content = match event.kind {
             WorkstreamEventKind::ToolCall | WorkstreamEventKind::ToolResult => {
@@ -5635,7 +5764,7 @@ pub(crate) fn render_managed_context(
                     event.content.chars().count()
                 )
             }
-            _ => cap_chars(&event.content, MAX_EVENT_CHARS),
+            _ => keep_ending(&event.content, room.min(MAX_EVENT_CHARS)),
         };
         let block = format!(
             "### {} · {} · event {}\n{}\n",
@@ -5645,7 +5774,7 @@ pub(crate) fn render_managed_context(
             content
         );
         let block_chars = block.chars().count();
-        if !selected.is_empty() && used.saturating_add(block_chars) > MAX_PACKET_CHARS {
+        if !selected.is_empty() && used.saturating_add(block_chars) > max_packet_chars {
             break;
         }
         used = used.saturating_add(block_chars);
@@ -11646,15 +11775,113 @@ pub(crate) mod tests {
         );
     }
 
+    fn pending_ledger(messages: &[(&str, String)]) -> PendingManagedContext {
+        let events = messages
+            .iter()
+            .zip(1..)
+            .map(|((kind, content), sequence)| WorkstreamEvent {
+                sequence,
+                event_id: format!("event-{sequence}"),
+                agent: AgentKind::Codex,
+                native_session_id: "native".into(),
+                source_record_id: None,
+                metadata: serde_json::Value::Null,
+                kind: match *kind {
+                    "tool" => WorkstreamEventKind::ToolCall,
+                    "checkpoint" => WorkstreamEventKind::Checkpoint,
+                    "note" => WorkstreamEventKind::Annotation,
+                    _ => WorkstreamEventKind::Message,
+                },
+                role: Some("assistant".into()),
+                content: content.clone(),
+                occurred_at: None,
+            })
+            .collect();
+        PendingManagedContext {
+            run_id: ManagedRunId::new(),
+            notice: None,
+            context: ai_memory_store::ManagedRunContext {
+                run_id: ManagedRunId::new(),
+                workstream_id: ai_memory_core::WorkstreamId::new(),
+                workstream_name: "default".into(),
+                agent: AgentKind::ClaudeCode,
+                native_session_id: None,
+                previous_native_session: None,
+                sync_after: 0,
+                sync_through: 0,
+                context_delivered: false,
+                events,
+            },
+        }
+    }
+
+    /// Claude Code caps the hook response, and a real ledger never fits whole.
+    /// The ending of the last answer is the one thing that may not be dropped.
+    #[test]
+    fn claude_startup_context_trims_the_ledger_to_its_newest_words() {
+        let mut messages = vec![("message", "OLDEST ".repeat(700))];
+        messages.push((
+            "message",
+            format!("{}LAST PARAGRAPH", "detail ".repeat(3_000)),
+        ));
+        messages.extend((0..60).map(|_| ("tool", "cargo test".to_owned())));
+        // Every run ends its import with these two, after the last answer.
+        messages.push((
+            "checkpoint",
+            format!("Branch: topic\n{}", "- src/changed.rs\n".repeat(900)),
+        ));
+        messages.push(("note", "extraction losses ".repeat(40)));
+        let ledger = pending_ledger(&messages);
+        for (handoff, recovery) in [
+            (None, Some("RECOVERY".repeat(300))),
+            (Some("HANDOFF".repeat(685)), Some("RECOVERY".repeat(300))),
+        ] {
+            let output = combine_startup_context(
+                AgentKind::ClaudeCode,
+                Some("PROFILE".repeat(340)),
+                handoff.clone(),
+                None,
+                recovery,
+                Some(&ledger),
+                Some("project brief".repeat(2_000)),
+                Some("INBOX NOTICE".into()),
+            )
+            .unwrap();
+            assert!(output.chars().count() <= CLAUDE_ADDITIONAL_CONTEXT_CHARS);
+            assert!(output.contains("LAST PARAGRAPH"), "{output}");
+            assert!(output.contains("Branch: topic"));
+            assert!(output.contains("Older unseen events did not fit"));
+            assert!(output.contains("INBOX NOTICE"));
+            assert_eq!(output.contains("HANDOFF"), handoff.is_some());
+            assert_eq!(output.contains("PROFILE"), handoff.is_none());
+            assert_eq!(output.matches(UNTRUSTED_HISTORY_START).count(), 1);
+            assert_eq!(output.matches(UNTRUSTED_HISTORY_END).count(), 1);
+        }
+        // Every other harness still gets the whole packet.
+        let output = combine_startup_context(
+            AgentKind::Codex,
+            None,
+            None,
+            None,
+            None,
+            Some(&ledger),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(output.contains("OLDEST") && output.contains("LAST PARAGRAPH"));
+    }
+
     #[test]
     fn claude_startup_context_stays_inline_and_keeps_must_see_notices() {
+        let ledger = pending_ledger(&[("message", "short ledger".into())]);
         let output = combine_startup_context(
             AgentKind::ClaudeCode,
             Some("profile".repeat(300)),
             Some("HANDOFF".repeat(500)),
             Some("handoff notice".into()),
             Some("continuity notice".into()),
-            Some("managed ledger".repeat(2_000)),
+            Some(&ledger),
             Some("project brief".repeat(2_000)),
             Some("INBOX NOTICE".into()),
         )
@@ -11664,7 +11891,7 @@ pub(crate) mod tests {
         assert!(output.contains("HANDOFF"));
         assert!(output.contains("continuity notice"));
         assert!(output.contains("INBOX NOTICE"));
-        assert!(!output.contains("managed ledger"));
+        assert!(output.contains("short ledger"));
         assert!(!output.contains("project brief"));
     }
 
@@ -27885,6 +28112,18 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn managed_session_start_delivers_ledger_and_pending_handoff() {
+        managed_startup_beside_a_handoff(false).await;
+    }
+
+    /// Switching back to a harness resumes a conversation whose session has
+    /// ended. That session may not take the baton (#840), which used to cost it
+    /// the ledger of its own run as well.
+    #[tokio::test]
+    async fn a_resumed_ended_session_gets_its_ledger_and_leaves_the_handoff_open() {
+        managed_startup_beside_a_handoff(true).await;
+    }
+
+    async fn managed_startup_beside_a_handoff(receiver_ended: bool) {
         use ai_memory_core::{NewWorkstreamEvent, WorkstreamEventKind};
         use ai_memory_store::{FinishWorkstreamRun, PrepareWorkstreamRun, WorkstreamSelection};
 
@@ -27995,6 +28234,21 @@ pub(crate) mod tests {
             aliases: None,
             ..Default::default()
         };
+        if receiver_ended {
+            let id = SessionId::from_native("native-2");
+            let session = NewSession {
+                occurred_at: None,
+                id,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            };
+            state.writer.begin_session(session).await.unwrap();
+            state.writer.end_session(id, None).await.unwrap();
+        }
         let rendered = fetch_and_accept_handoff(&state, query.clone(), None, Vec::new(), None)
             .await
             .unwrap();
@@ -28004,8 +28258,9 @@ pub(crate) mod tests {
             rendered.contains("LEDGER-MARKER"),
             "managed SessionStart must still deliver the workstream ledger: {rendered}"
         );
-        assert!(
+        assert_eq!(
             rendered.contains("HANDOFF-MARKER"),
+            !receiver_ended,
             "the managed ledger must not swallow the pending handoff: {rendered}"
         );
         let linked = state
@@ -28015,7 +28270,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(linked.native_session_id.as_deref(), Some("native-2"));
-        assert!(
+        assert_eq!(
             state
                 .reader
                 .latest_open_handoff(
@@ -28026,14 +28281,15 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap()
-                .is_none(),
+                .is_some(),
+            receiver_ended,
             "a handoff delivered on a managed SessionStart must be marked accepted"
         );
         assert!(
-            fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            !fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
                 .await
                 .unwrap()
-                .is_none(),
+                .is_some_and(|again| again.contains("LEDGER-MARKER")),
             "the combined handoff and managed packet must be delivered only once"
         );
     }

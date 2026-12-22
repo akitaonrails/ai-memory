@@ -98,6 +98,19 @@ version in [`docs/changelog/`](docs/changelog/):
   The run now follows the new conversation and keeps both, while an `agy -p`
   started by the agent still cannot take the run over. Upgrade the server and
   the client together.
+- Fixed a resumed harness opening without what the other harnesses did since,
+  in `ai-memory run`. A pending handoff its ended session could not claim also
+  withheld the workstream history, and Antigravity asked for that history only
+  once per conversation.
+- Fixed Claude Code receiving no workstream history when it did not fit whole in
+  its 10,000-character hook limit. It now gets the newest messages. A long
+  message is shortened in the middle, there and in the stored index, so the
+  point where the work stopped is kept.
+- Fixed `ai-memory run codex` reporting to another run when Codex's shared
+  background daemon had been started by a managed launch that was still open.
+  Managed interactive launches now add `--no-daemon` when the installed Codex
+  supports it, unless you pass `--remote`. Those sessions are not reachable
+  through the daemon's remote control.
 
 ## [3.7.8] - 2026-12-21
 

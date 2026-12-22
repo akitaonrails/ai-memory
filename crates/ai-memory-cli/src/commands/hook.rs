@@ -1369,20 +1369,24 @@ fn antigravity_clear_source(home: Option<&Path>, raw: &serde_json::Value) -> Opt
 
 /// `<data_dir>/briefed/agy-start-<conversationId>`, which records that an
 /// Antigravity conversation already started; `None` without a conversation id.
+/// A managed run that resumes the conversation starts it again, or it would
+/// never receive what the other harnesses did in between.
 fn antigravity_conversation_start_marker(
     data_dir: &Path,
     raw: &serde_json::Value,
+    managed_run: Option<&str>,
 ) -> Option<PathBuf> {
     let conversation = raw
         .get("conversationId")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
-    Some(
-        data_dir
-            .join("briefed")
-            .join(format!("agy-start-{}", sanitize_briefed_key(conversation))),
-    )
+    let mut name = format!("agy-start-{}", sanitize_briefed_key(conversation));
+    if let Some(run) = managed_run.map(str::trim).filter(|run| !run.is_empty()) {
+        name.push('@');
+        name.push_str(&sanitize_briefed_key(run));
+    }
+    Some(data_dir.join("briefed").join(name))
 }
 
 /// Claims an Antigravity conversation's start atomically. `create_new` lets
@@ -2491,6 +2495,7 @@ where
         let marker = antigravity_conversation_start_marker(
             &resolve_data_dir_with(data_dir.as_deref(), &runtime_env),
             &json,
+            runtime_lookup("AI_MEMORY_RUN_ID").as_deref(),
         );
         let started = match &marker {
             Some(marker) => !claim_conversation_start(marker),
@@ -9895,9 +9900,18 @@ mod tests {
         assert_eq!(
             antigravity_conversation_start_marker(
                 dir,
-                &serde_json::json!({"conversationId": "a/b"})
+                &serde_json::json!({"conversationId": "a/b"}),
+                None
             ),
             Some(dir.join("briefed").join("agy-start-a_b"))
+        );
+        assert_eq!(
+            antigravity_conversation_start_marker(
+                dir,
+                &serde_json::json!({"conversationId": "a/b"}),
+                Some("run/1")
+            ),
+            Some(dir.join("briefed").join("agy-start-a_b@run_1"))
         );
         for raw in [
             serde_json::json!({}),
@@ -9905,7 +9919,7 @@ mod tests {
             serde_json::json!({"conversationId": 7}),
         ] {
             assert!(
-                antigravity_conversation_start_marker(dir, &raw).is_none(),
+                antigravity_conversation_start_marker(dir, &raw, Some("run")).is_none(),
                 "{raw}"
             );
         }

@@ -22,17 +22,18 @@ use ai_memory_workstream::{
     apply_opencode_private_server, apply_yolo, build_ai_jail_invocation, build_launch_plan,
     build_launch_plan_with_env_lookup, checklist_reason, claude_continued_session,
     claude_continued_sessions, claude_live_background_attach_id, claude_session_ran_in_background,
-    clean_path, contract_flags, contract_invocation, contract_status_invocation,
-    crush_global_config_path, discover_native_session, export_transcript, export_transcript_page,
-    find_kiro_v3_migrated_session, harness_env_names, has_native_session_selector,
-    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation,
-    is_kiro_v3_session_id, jail_checklist, jail_spec, jail_toggle, kiro_explicit_session_id,
-    kiro_harness_from_source_cursor, kiro_selects_non_default_engine, kiro_selects_v2_engine,
-    kiro_selects_v3_engine, kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store,
-    kiro_yolo_engine_is_unverified, list_native_sessions, marked_choices, native_session_exists,
-    native_session_in_checkout, native_store_root, omp_profile_flag, omp_profile_flag_env,
-    parse_jail_toggles, parse_status, rewrite_antigravity_continue, server_reach, status_refusal,
-    store_override_vars, transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
+    clean_path, codex_no_daemon_position, contract_flags, contract_invocation,
+    contract_status_invocation, crush_global_config_path, discover_native_session,
+    export_transcript, export_transcript_page, find_kiro_v3_migrated_session, harness_env_names,
+    has_native_session_selector, inside_ai_jail_here, inspect_repository,
+    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
+    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
+    kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
+    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
+    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
+    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
+    rewrite_antigravity_continue, server_reach, status_refusal, store_override_vars,
+    transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
     wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -75,6 +76,8 @@ const MAX_EXPORT_PAGES_PER_RUN: usize = 16;
 const ADOPTION_CANDIDATE_LIMIT: usize = 8;
 /// Bound on `claude agents --json`, which only reads the daemon's session list.
 const CLAUDE_AGENTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on `codex --help`, which only prints.
+const CODEX_HELP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default)]
 pub(crate) struct EffectiveChildEnv {
@@ -1268,6 +1271,17 @@ async fn run_once_with_wiring(
         &child_env,
     ));
     resolve_antigravity_continue(harness, &home, &repository.cwd, &mut plan).await;
+    if let Some(position) = codex_no_daemon_position(harness, &plan.args)
+        && codex_knows_no_daemon(&plan.program, &child_env, executable_search).await
+    {
+        plan.args.insert(position, OsString::from("--no-daemon"));
+        eprintln!(
+            "{}",
+            config.i18n.diagnostic(
+                "ai-memory: Codex is running --no-daemon so its hooks report to this run"
+            )
+        );
+    }
     let interactive_session = is_interactive_session_invocation(harness, &native_args);
     let resumes_linked_session = !force_fresh
         && orphaned_session.is_none()
@@ -5616,6 +5630,28 @@ async fn claude_background_attach_id(
         return None;
     }
     claude_live_background_attach_id(&output.stdout, native_session_id, cwd)
+}
+
+/// Whether this Codex has `--no-daemon`: a release from before the shared
+/// daemon rejects the option. A failed probe leaves the launch unchanged, and
+/// the server's stale-run recovery still covers it.
+async fn codex_knows_no_daemon(
+    program: &OsStr,
+    env: &EffectiveChildEnv,
+    search: ExecutableSearch<'_>,
+) -> bool {
+    let program = resolve_program(program, search).unwrap_or_else(|| program.into());
+    let mut command = Command::new(&program);
+    env.apply_to_tokio(&mut command);
+    command
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(CODEX_HELP_TIMEOUT, command.output()).await,
+        Ok(Ok(output)) if String::from_utf8_lossy(&output.stdout).contains("--no-daemon")
+    )
 }
 
 /// Resolve `program` to a concrete path the OS can actually start, or `None`

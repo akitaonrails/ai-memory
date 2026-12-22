@@ -292,6 +292,62 @@ async fn antigravity_replies_reach_the_ledger_and_the_next_harness() {
     }
 }
 
+/// Coming back to a harness resumes a conversation whose session the last run
+/// ended. It must still open on where the other harness stopped, however long
+/// that answer was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_harness_opens_where_the_other_one_stopped() {
+    let fx = Fixture::start().await;
+    let context = fx.root.join("context.json");
+    let received = || fs::read_to_string(&context).unwrap();
+    let long = |ending: &str| format!("{} {ending}", "Earlier detail. ".repeat(1_500));
+    fx.conversation(FIRST, "The parser drops the last token.");
+    fx.typed(FIRST, "why does the parser fail");
+    fx.harness(
+        "agy",
+        &format!("agy_start {FIRST} > '{}'", context.display()),
+    );
+    let claude = |reply: &str| {
+        fx.harness(
+            "claude",
+            &format!(
+                "while [ $# -gt 0 ]; do case \"$1\" in --session-id|--resume) id=$2;; esac; shift; done\n\
+                 printf '{{\"session_id\":\"%s\",\"cwd\":\"%s\",\"source\":\"startup\"}}' \"$id\" \"$PWD\" \
+                 | hook claude-code > '{}'\n\
+                 dir=\"$HOME/.claude/projects/$(printf %s \"$PWD\" | tr -c 'A-Za-z0-9' '-')\"\n\
+                 mkdir -p \"$dir\"\n\
+                 printf '{{\"type\":\"assistant\",\"uuid\":\"%s\",\"sessionId\":\"%s\",\"cwd\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"%s\"}}]}}}}\\n' \
+                 \"turn-$$\" \"$id\" \"$PWD\" '{reply}' >> \"$dir/$id.jsonl\"",
+                context.display()
+            ),
+        );
+    };
+    fx.run(&["agy"]);
+    claude(&long("Claude stopped here."));
+    fx.run(&["claude"]);
+    assert!(received().contains("The parser drops the last token."));
+
+    fx.reply(FIRST, 4, &long("Antigravity stopped here."));
+    fx.run(&["agy"]);
+    assert!(
+        received().contains("Claude stopped here."),
+        "{}",
+        received()
+    );
+
+    claude("Done.");
+    fx.run(&["claude"]);
+    let context: Value = serde_json::from_str(&received()).unwrap();
+    let context = context["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("Antigravity stopped here."), "{context}");
+    assert!(
+        context.chars().count() <= 10_000,
+        "Claude Code spills a longer hook response to a file"
+    );
+}
+
 /// An in-app `/clear` starts a new conversation inside the same `agy`. The run
 /// follows it, and the ledger keeps both. A nested `agy -p` fires the same hook
 /// with the same inherited run id and must not take the run.
@@ -374,5 +430,43 @@ async fn a_managed_opencode_2_launch_gets_a_private_server() {
     ] {
         fx.run(args);
         assert_eq!(fs::read_to_string(&argv).unwrap(), expected, "{args:?}");
+    }
+}
+
+/// Codex's shared daemon likewise keeps the environment, and so the run id, of
+/// the launch that started it. Codex releases without the daemon reject the
+/// option, and `exec` never uses the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_managed_codex_launch_stays_off_the_shared_daemon() {
+    let fx = Fixture::start().await;
+    let argv = fx.root.join("codex-argv.txt");
+    for (help, args, expected) in [
+        ("      --no-daemon", &["codex"][..], "--no-daemon\n"),
+        (
+            "      --no-daemon",
+            &["codex", "exec", "inspect"][..],
+            "exec\ninspect\n",
+        ),
+        (
+            "      --no-daemon",
+            &["codex", "--remote", "ws://127.0.0.1:4500"][..],
+            "--remote\nws://127.0.0.1:4500\n",
+        ),
+        ("      --no-alt-screen", &["codex"][..], "\n"),
+    ] {
+        fx.harness(
+            "codex",
+            &format!(
+                "[ \"${{1-}}\" = --help ] && {{ echo '{help}'; exit 0; }}\n\
+                 printf '%s\\n' \"$@\" > '{}'",
+                argv.display()
+            ),
+        );
+        fx.run(args);
+        assert_eq!(
+            fs::read_to_string(&argv).unwrap(),
+            expected,
+            "{help} {args:?}"
+        );
     }
 }

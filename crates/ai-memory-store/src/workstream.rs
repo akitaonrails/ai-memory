@@ -2271,8 +2271,9 @@ fn finish_run_inner(
         // before durable persistence — scrub with the caller's sanitizer and
         // then bound the free-text `content`, so a caller that ever forgets
         // cannot write unbounded prose (or a secret straddling the cap, cut
-        // into an unmatched prefix, #1113) to the DB.
-        let content = ai_memory_core::truncate_utf8_bytes(
+        // into an unmatched prefix, #1113) to the DB. Both ends stay: the next
+        // harness resumes from how the last answer ended.
+        let content = ai_memory_core::truncate_utf8_bytes_head_tail(
             &input.sanitizer.scrub(&event.content),
             WORKSTREAM_CONTENT_MAX_BYTES,
         );
@@ -2449,7 +2450,10 @@ fn validate_finished_recovery(
             event.kind.as_str(),
             source_record_id.as_deref(),
             event.role.as_deref(),
-            ai_memory_core::truncate_utf8_bytes(&event.content, WORKSTREAM_CONTENT_MAX_BYTES),
+            ai_memory_core::truncate_utf8_bytes_head_tail(
+                &event.content,
+                WORKSTREAM_CONTENT_MAX_BYTES,
+            ),
             event.occurred_at.as_deref(),
             serde_json::to_string(&metadata)?,
         );
@@ -2459,7 +2463,13 @@ fn validate_finished_recovery(
                 && stored.2 == expected.2
                 && stored.3.as_deref() == expected.3
                 && stored.4.as_deref() == expected.4
-                && stored.5 == expected.5
+                && (stored.5 == expected.5
+                    // Releases up to 3.7.8 kept only the start.
+                    || stored.5
+                        == ai_memory_core::truncate_utf8_bytes(
+                            &event.content,
+                            WORKSTREAM_CONTENT_MAX_BYTES,
+                        ))
                 && stored.6.as_deref() == expected.6
                 && stored.7 == expected.7
         });
