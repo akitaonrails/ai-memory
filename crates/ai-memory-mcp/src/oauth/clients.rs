@@ -5,7 +5,7 @@
 //! allow-listed are ever fetched, so a request cannot make the server reach
 //! an arbitrary host.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,12 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 /// authorization page can start a fetch, so this bounds the outbound traffic
 /// a stranger can cause; real clients need about one fetch per 10 minutes.
 const MAX_CONCURRENT_FETCHES: usize = 4;
+/// Cache-miss fetches started per allow-listed origin in any
+/// [`ORIGIN_FETCH_WINDOW`]. Every distinct path under an allowed origin is a
+/// new `client_id`, so without this an anonymous caller could keep the server
+/// fetching from that origin, four at a time, for as long as it liked.
+const MAX_ORIGIN_FETCHES_PER_WINDOW: usize = 30;
+const ORIGIN_FETCH_WINDOW: Duration = Duration::from_secs(60);
 
 /// Monotonic time source, injectable so tests can move past the TTLs.
 pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -87,6 +93,10 @@ struct Inner {
     timeout: Duration,
     clock: Clock,
     fetches: Semaphore,
+    /// Start times of recent fetches, keyed by allow-listed origin, so the map
+    /// never holds more keys than the operator configured.
+    origin_fetches: Mutex<HashMap<String, VecDeque<Instant>>>,
+    origin_budget: usize,
     valid: Mutex<Recent<ClientMetadata>>,
     failed: Mutex<Recent<ClientError>>,
 }
@@ -102,16 +112,38 @@ impl ClientRegistry {
     /// documents and a 60 s cache of failures.
     #[must_use]
     pub fn new(origins: Vec<ClientOrigin>) -> Self {
-        Self::build(origins, DEFAULT_TIMEOUT, Arc::new(Instant::now))
+        Self::build(
+            origins,
+            DEFAULT_TIMEOUT,
+            Arc::new(Instant::now),
+            MAX_ORIGIN_FETCHES_PER_WINDOW,
+        )
     }
 
     /// Registry with a shorter fetch timeout and a clock the test controls.
     #[cfg(test)]
     pub(crate) fn with_clock(origins: Vec<ClientOrigin>, timeout: Duration, clock: Clock) -> Self {
-        Self::build(origins, timeout, clock)
+        Self::build(origins, timeout, clock, MAX_ORIGIN_FETCHES_PER_WINDOW)
     }
 
-    fn build(origins: Vec<ClientOrigin>, timeout: Duration, clock: Clock) -> Self {
+    /// Like [`Self::with_clock`], with another per-origin fetch budget, for
+    /// tests that fetch more documents than one window allows.
+    #[cfg(test)]
+    pub(crate) fn with_origin_budget(
+        origins: Vec<ClientOrigin>,
+        timeout: Duration,
+        clock: Clock,
+        origin_budget: usize,
+    ) -> Self {
+        Self::build(origins, timeout, clock, origin_budget)
+    }
+
+    fn build(
+        origins: Vec<ClientOrigin>,
+        timeout: Duration,
+        clock: Clock,
+        origin_budget: usize,
+    ) -> Self {
         let http = reqwest::Client::builder()
             // A document that redirects could move the fetch to a host the
             // operator never allow-listed.
@@ -128,6 +160,8 @@ impl ClientRegistry {
                 timeout,
                 clock,
                 fetches: Semaphore::new(MAX_CONCURRENT_FETCHES),
+                origin_fetches: Mutex::new(HashMap::new()),
+                origin_budget,
                 valid: Mutex::new(Recent(VecDeque::new())),
                 failed: Mutex::new(Recent(VecDeque::new())),
             }),
@@ -141,8 +175,9 @@ impl ClientRegistry {
     /// an allowed origin (no request is made), [`ClientError::Unreachable`]
     /// when the fetch fails or no fetch slot frees up within the timeout,
     /// [`ClientError::Invalid`] when the document is refused. A fetched
-    /// failure is answered from memory for 60 s; a busy slot is not, since it
-    /// says nothing about the document.
+    /// failure is answered from memory for 60 s; a busy slot or a spent
+    /// per-origin fetch budget is not, since neither says anything about the
+    /// document.
     pub async fn resolve(&self, client_id: &str) -> Result<ClientMetadata, ClientError> {
         if !self.is_allowed(client_id) {
             return Err(ClientError::NotAllowed);
@@ -160,6 +195,12 @@ impl ClientRegistry {
         // Another request may have fetched this document while we waited.
         if let Some(known) = self.remembered(client_id) {
             return known;
+        }
+        if !self.take_origin_fetch(client_id) {
+            tracing::warn!(
+                "OAuth client document fetches for one origin exceed the per-minute budget"
+            );
+            return Err(ClientError::Unreachable);
         }
         let result = match fetch(http, client_id).await {
             Ok(body) => validate(client_id, &body),
@@ -188,6 +229,35 @@ impl ClientRegistry {
         // authorities and ids whose only "path" is `/` or a query.
         client_id_origin(client_id)
             .is_some_and(|origin| self.inner.origins.iter().any(|o| o.as_str() == origin))
+    }
+
+    /// Spends one fetch from the per-origin budget, or returns false when the
+    /// origin already started [`MAX_ORIGIN_FETCHES_PER_WINDOW`] fetches in the
+    /// last [`ORIGIN_FETCH_WINDOW`].
+    fn take_origin_fetch(&self, client_id: &str) -> bool {
+        // `resolve` only gets here for ids `is_allowed` accepted, so the key
+        // is always one of the configured origins.
+        let Some(origin) = client_id_origin(client_id) else {
+            return false;
+        };
+        let now = (self.inner.clock)();
+        let mut map = self
+            .inner
+            .origin_fetches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let started = map.entry(origin).or_default();
+        while started
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= ORIGIN_FETCH_WINDOW)
+        {
+            started.pop_front();
+        }
+        if started.len() >= self.inner.origin_budget {
+            return false;
+        }
+        started.push_back(now);
+        true
     }
 
     /// A fresh answer from either cache: a valid document, or the failure a

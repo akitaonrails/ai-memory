@@ -437,7 +437,13 @@ async fn the_caches_keep_the_newest_64_entries() {
         .collect();
     let (origin, shared) =
         serve(specs.iter().map(|(p, s)| (p.as_str(), s.clone())).collect()).await;
-    let reg = registry(&origin);
+    // This test fetches far more than one origin's per-minute budget.
+    let reg = ClientRegistry::with_origin_budget(
+        vec![ClientOrigin::parse(&origin).unwrap()],
+        Duration::from_secs(5),
+        Arc::new(Instant::now),
+        usize::MAX,
+    );
     for i in 0..65 {
         reg.resolve(&format!("{origin}/c{i}.json")).await.unwrap();
     }
@@ -459,6 +465,51 @@ async fn the_caches_keep_the_newest_64_entries() {
     assert_eq!(shared.hits.load(Ordering::SeqCst), 65);
     let _ = reg.resolve(&format!("{origin}/gone0.json")).await;
     assert_eq!(shared.hits.load(Ordering::SeqCst), 66);
+}
+
+/// Each distinct path under an allowed origin is a new `client_id`, so an
+/// anonymous caller could otherwise make the server fetch from that origin
+/// without end. Past 30 cache-miss fetches in a minute the origin is refused
+/// without a request; a cached client keeps resolving, the refusal is not
+/// remembered as a failure, and the budget comes back as the window moves.
+#[tokio::test]
+async fn cache_miss_fetches_per_origin_are_bounded_per_minute() {
+    let specs: Vec<(String, Spec)> = (0..32)
+        .map(|i| {
+            let mut spec = json(GOOD);
+            spec.body = GOOD.replace("c.json", &format!("c{i}.json"));
+            (format!("/c{i}.json"), spec)
+        })
+        .collect();
+    let (origin, shared) =
+        serve(specs.iter().map(|(p, s)| (p.as_str(), s.clone())).collect()).await;
+    let clock = ManualClock::new();
+    let reg = registry_with_clock(&origin, &clock);
+    for i in 0..30 {
+        reg.resolve(&format!("{origin}/c{i}.json")).await.unwrap();
+    }
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 30);
+
+    // The 31st distinct id in the same minute is refused without a fetch.
+    assert_eq!(
+        reg.resolve(&format!("{origin}/c30.json")).await,
+        Err(ClientError::Unreachable)
+    );
+    assert_eq!(
+        shared.hits.load(Ordering::SeqCst),
+        30,
+        "fetched past the budget"
+    );
+
+    // Control: a cached client still resolves, from memory.
+    reg.resolve(&format!("{origin}/c0.json")).await.unwrap();
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 30);
+
+    // Once the window has moved on, the refused id is fetched: the refusal
+    // was not cached as the document's failure.
+    clock.advance(Duration::from_secs(61));
+    reg.resolve(&format!("{origin}/c30.json")).await.unwrap();
+    assert_eq!(shared.hits.load(Ordering::SeqCst), 31);
 }
 
 /// A document host that holds every request until the test opens the gate,

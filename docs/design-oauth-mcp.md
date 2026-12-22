@@ -290,6 +290,11 @@ On the GET and again on the POST of the authorization endpoint:
    finds no free slot within the 5 s fetch timeout fails as unreachable, and
    that refusal is not cached. The login limiter is not used here: counting
    bad client ids there would let anyone lock members out of sign-in.
+6. Start at most 30 cache-miss fetches per allow-listed origin in any 60
+   seconds. Every distinct path on an allowed origin is a new `client_id`, so
+   without this budget an anonymous caller could keep the server fetching
+   from that origin indefinitely. A request past the budget fails as
+   unreachable without a fetch, and that refusal is not cached either.
 
 The operator trusts whole origins, so any URL on an allowed origin that serves
 a valid document names a client. The same-origin rule in step 3 limits what
