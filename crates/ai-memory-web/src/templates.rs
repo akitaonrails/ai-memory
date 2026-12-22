@@ -568,6 +568,8 @@ pub(crate) struct PageView {
     pub path: String,
     /// Page title.
     pub title: String,
+    /// Anchor inherited from a matching leading Markdown heading.
+    pub title_id: Option<String>,
     /// Semantic kind.
     pub kind: String,
     /// Memory tier.

@@ -76,11 +76,9 @@ pub(crate) async fn handler(
         let (workspace, project) = (workspace.clone(), project.clone());
         move || {
             let doc = wiki.read_page(ws, proj, &page_path).ok()?;
-            // Drop a leading H1 that repeats the title — the template already
-            // renders the title in its header, so leaving it in the body
-            // duplicates it.
             Some(markdown::render_document(
-                markdown::strip_leading_h1(&doc.body, &title),
+                &doc.body,
+                Some(&title),
                 &workspace,
                 &project,
                 &page_path,
@@ -174,6 +172,7 @@ pub(crate) async fn handler(
         project_href,
         path: meta.path,
         title: meta.title,
+        title_id: rendered.title_id,
         kind: meta.kind,
         tier: meta.tier,
         pinned: meta.pinned,

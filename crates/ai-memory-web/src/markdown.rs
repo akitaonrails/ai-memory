@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, PagePath};
-use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, html};
 
 /// Render a markdown body to HTML using GFM-ish defaults.
 ///
@@ -28,14 +28,18 @@ use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 /// Ordinary relative Markdown links on `page` resolve as the link index
 /// resolves them (`ai_memory_wiki::resolve_markdown_link_path`), asking
 /// `page_exists` whether a page of this project exists.
+/// A leading H1 that repeats `title` supplies the title anchor instead of
+/// appearing again in the body.
 #[must_use]
 pub fn render_document(
     body: &str,
+    title: Option<&str>,
     workspace: &str,
     project: &str,
     page: &PagePath,
     page_exists: &dyn Fn(&PagePath) -> bool,
 ) -> Rendered {
+    let hide_title = title.is_some_and(|title| strip_leading_h1(body, title).len() < body.len());
     // Rewrite `[[wikilinks]]` into ordinary markdown links BEFORE parsing.
     // pulldown-cmark consumes `[...]` as reference-link syntax, so the brackets
     // never survive as a single text node — preprocessing the source is the
@@ -45,14 +49,29 @@ pub fn render_document(
 
     let parser = Parser::new_ext(&body, options());
     let mut with_headings = HeadingIdAssigner::new(parser);
-    let sanitized = with_headings
-        .by_ref()
-        .map(|event| sanitize_event(event, workspace, project, page, page_exists));
+    let mut events = with_headings.by_ref().peekable();
+    // Let the renderer reserve the title's ID before hiding its body events.
+    let title_id = if hide_title
+        && let Some(Event::Start(Tag::Heading {
+            level: HeadingLevel::H1,
+            id: Some(id),
+            ..
+        })) = events.peek()
+    {
+        let id = id.to_string();
+        let _ = events.find(|event| matches!(event, Event::End(TagEnd::Heading(HeadingLevel::H1))));
+        Some(id)
+    } else {
+        None
+    };
+    let sanitized =
+        events.map(|event| sanitize_event(event, workspace, project, page, page_exists));
     let mut out = String::with_capacity(body.len() + body.len() / 4);
     html::push_html(&mut out, sanitized);
     Rendered {
         html: out,
         outline: with_headings.outline,
+        title_id,
     }
 }
 
@@ -60,7 +79,7 @@ pub fn render_document(
 #[cfg(test)]
 fn render(body: &str, workspace: &str, project: &str) -> String {
     let root_page = PagePath::new("index.md").expect("valid page path");
-    render_document(body, workspace, project, &root_page, &|_| false).html
+    render_document(body, None, workspace, project, &root_page, &|_| false).html
 }
 
 /// Render bundled product docs with repository-aware links, without wiki routing.
@@ -85,6 +104,7 @@ pub(crate) fn render_reference_document(
     Rendered {
         html,
         outline: headings.outline,
+        title_id: None,
     }
 }
 
@@ -118,6 +138,8 @@ pub struct Rendered {
     pub html: String,
     /// Every heading in document order, with the `id` the HTML carries.
     pub outline: Vec<OutlineEntry>,
+    /// Anchor for the page title when the matching body H1 was hidden.
+    pub title_id: Option<String>,
 }
 
 /// One heading of a rendered page.
@@ -1618,7 +1640,7 @@ mod tests {
         ];
         for (page, body, existing, href) in cases {
             let exists = |path: &PagePath| existing.contains(&path.as_str());
-            let html = render_document(body, "default", "scratch", page, &exists).html;
+            let html = render_document(body, None, "default", "scratch", page, &exists).html;
             assert!(
                 html.contains(&format!(r#"href="w/default/scratch/{href}""#)),
                 "{page} {body} with {existing:?} should open {href}: {html}"
@@ -1631,6 +1653,7 @@ mod tests {
         let page = PagePath::new("concepts/a.md").unwrap();
         let html = render_document(
             "[up](../../x.md) [enc](%2e%2e/%2e%2e/x.md)",
+            None,
             "default",
             "scratch",
             &page,
@@ -1754,6 +1777,7 @@ mod tests {
         let md = "## Intro\n\ntext\n\n### Intro\n\n## Intro\n\n## `Code` & more";
         let rendered = render_document(
             md,
+            None,
             "default",
             "scratch",
             &PagePath::new("index.md").unwrap(),
@@ -1804,6 +1828,7 @@ mod reference_document_tests {
 
         let wiki = super::render_document(
             body,
+            None,
             "default",
             "scratch",
             &ai_memory_core::PagePath::new("index.md").unwrap(),

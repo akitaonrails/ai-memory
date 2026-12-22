@@ -15,7 +15,7 @@
 
 <div class="lg:flex lg:items-start lg:gap-10">
 <article class="max-w-3xl min-w-0 lg:flex-1">
-  <h1 class="text-3xl font-semibold text-text mb-3">{{ title }}</h1>
+  <h1 class="text-3xl font-semibold text-text mb-3"{% if let Some(id) = title_id %} id="{{ id }}"{% endif %}>{{ title }}</h1>
 
   <!-- Metadata row -->
   <div class="flex flex-wrap items-center gap-2 mb-6 text-xs text-muted">
