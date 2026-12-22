@@ -209,6 +209,25 @@ async fn workstream_provenance_legacy_reads_strip_secrets_and_unknown_metadata()
         assert_eq!(hit["metadata"]["parent_id"], "record-0");
         assert!(hit["metadata"].get("dump").is_none());
     }
+    // The ledger has only a `content` column; any FTS5 spelling of a column
+    // filter must be dropped rather than reach SQLite as an unknown column.
+    for query in [
+        "TITLE:(portable OR absent)",
+        "title :(portable)",
+        "Body:portable",
+    ] {
+        let hits = store
+            .reader
+            .search_workstream_events(
+                run.workstream_id,
+                query.into(),
+                10,
+                ai_memory_core::Sanitizer::default(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(hits.len(), 1, "{query}");
+    }
     for malformed in ["not JSON".to_string(), "x".repeat(16 * 1024 + 1)] {
         conn.execute(
             "UPDATE workstream_events SET metadata_json = ?1 WHERE event_id = 'legacy'",

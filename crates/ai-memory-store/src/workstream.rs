@@ -3250,16 +3250,24 @@ pub(crate) fn events_before(
 /// Drop the `title:` / `body:` / `content:` column prefixes the search
 /// surface accepts: the ledger's FTS table has only a `content` column, so a
 /// kept `title:` would fail with "no such column". Only a prefix that starts
-/// a word is a column filter; `subtitle:` or `somebody:` keeps its text.
+/// a word is a column filter; `subtitle:` or `somebody:` keeps its text. FTS5
+/// matches column names case-insensitively and allows whitespace before the
+/// colon, so `TITLE :` is a filter too.
 fn strip_column_prefixes(query: &str) -> String {
-    const PREFIXES: [&str; 3] = ["title:", "body:", "content:"];
+    const COLUMNS: [&str; 3] = ["title", "body", "content"];
     let mut out = String::with_capacity(query.len());
     let mut rest = query;
     let mut prev: Option<char> = None;
     while let Some(c) = rest.chars().next() {
         let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '/'));
-        if starts_word && let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
-            rest = &rest[prefix.len()..];
+        let filter_end = COLUMNS.iter().find_map(|column| {
+            let name = rest.get(..column.len())?;
+            let after = rest[column.len()..].trim_start();
+            (name.eq_ignore_ascii_case(column) && after.starts_with(':'))
+                .then(|| rest.len() - after.len() + 1)
+        });
+        if starts_word && let Some(end) = filter_end {
+            rest = &rest[end..];
             prev = Some(':');
             continue;
         }
@@ -3347,6 +3355,13 @@ mod tests {
             "subtitle:rendering"
         );
         assert_eq!(strip_column_prefixes("somebody: help"), "somebody: help");
+        assert_eq!(
+            strip_column_prefixes("TITLE:(deploy OR rollback)"),
+            "(deploy OR rollback)"
+        );
+        assert_eq!(strip_column_prefixes("title :(a OR b)"), "(a OR b)");
+        assert_eq!(strip_column_prefixes("Body : x"), " x");
+        assert_eq!(strip_column_prefixes("titles: x"), "titles: x");
         assert_eq!(
             strip_column_prefixes("café_title:x a/body:y"),
             "café_title:x a/body:y"
