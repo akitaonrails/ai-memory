@@ -84,6 +84,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Repaired the Fedora system service link and the Portuguese install guide
   link to running without Docker. (#3089)
 
+### Fixed
+
+- Omitted generated slide numbers from PPTX speaker notes. A slide with no
+  text or notes no longer imports its slide number as speaker notes. (#3090)
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
