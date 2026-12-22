@@ -1086,7 +1086,7 @@ case "$(command uname -s)" in
         assert_eq "a new spool state dir is owner-only" "drwx------" \
             "$(ls -ld "$PRIVATE_DATA" | cut -c1-10)"
         assert_eq "its briefing and session-id dirs are owner-only" "drwx------ drwx------" \
-            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')"
+            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | cut -c1-10 | tr '\n' ' ' | sed 's/ $//')"
         assert_eq "an existing widened state dir keeps its mode" "drwxr-xr-x" \
             "$(ls -ld "$PRIVATE_EXISTING" | cut -c1-10)"
         assert_eq "its spool dir is still owner-only" "drwx------" \
