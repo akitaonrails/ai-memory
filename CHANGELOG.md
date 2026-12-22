@@ -56,6 +56,9 @@ version in [`docs/changelog/`](docs/changelog/):
   server override disabled embeddings. Model setup, caching and the report
   now follow the selected provider on each side of an A/B run. External
   providers report `external-embeddings`. An empty provider is rejected. (#3086)
+- Kept project and workspace names in `memory_lint` findings for declared
+  contradictions. When several projects used the same page path, a missing
+  target in another project could make a local page look missing too. (#3088)
 
 ## [3.7.8] - 2026-12-21
 
