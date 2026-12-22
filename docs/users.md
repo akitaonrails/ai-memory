@@ -278,10 +278,12 @@ the ownership stamped on handoffs and sessions all ask this same question.
 ## MCP client activity
 
 `GET /admin/activity/by-client` reports server-wide MCP tool calls rather than
-lifecycle sessions or project-owned data. Stateful HTTP and stdio use the
-sanitized MCP `clientInfo.name`; stateless requests fall back to an
-authenticated proxy's actor-agent label and then `unknown`. Results have the
-stable shape
+lifecycle sessions or project-owned data. A 2026-07-28 request is labelled by
+the client info in its `_meta`; stateful HTTP and stdio sessions use the
+`clientInfo.name` from their `initialize` handshake. Both names are sanitized.
+A request with neither (a stateless legacy call, or a 2026-07-28 call without
+the optional client info) falls back to an authenticated proxy's actor-agent
+label and then `unknown`. Results have the stable shape
 `{"by_client":[{"client":"claude-code","reads":12,"writes":3}]}` and are
 ordered by total calls, then client name.
 

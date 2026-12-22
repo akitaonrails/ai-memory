@@ -37,6 +37,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `/admin/activity/by-client` booking every tool call on a stateless
+  HTTP server to `rmcp`, the server's MCP SDK, instead of the client. A
+  2026-07-28 call is now labelled by the client info it carries, and a
+  stateless legacy call falls back to the proxy's agent label, then
+  `unknown`. (#3153)
+
 - Fixed the container wrapper and standalone hook installer rejecting valid
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
@@ -85,6 +91,16 @@ version in [`docs/changelog/`](docs/changelog/):
   and so did a session in a repository subdirectory, while the server stored
   them in the first checkout's or the root's project. Against a server without
   `GET /scope` the plugin keeps the project it resolved itself. (#3144)
+
+- Re-applying `install-mcp` (and the `ai-memory run` auto-wire that repeats
+  it after an upgrade) no longer drops keys you added to ai-memory's own
+  server entry, or turns a disabled entry back on. On Codex and Grok the
+  rebuilt `[mcp_servers.<name>]` keeps the header comment, settings such as
+  `startup_timeout_sec`, `tool_timeout_sec`, `enabled_tools` and the `oauth`
+  table, and any custom header next to `Authorization`. The JSON and Zed
+  clients keep the user's keys the same way. A user's `enabled = false`, or
+  `"disabled": true` in Cline, now stays, and the installer warns that the
+  client will not load ai-memory until it is turned back on. (#3152)
 
 ## [3.8.1] - 2026-12-22
 

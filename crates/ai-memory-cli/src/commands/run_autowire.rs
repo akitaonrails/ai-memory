@@ -2343,6 +2343,59 @@ mod tests {
         assert!(std::fs::read_to_string(&mcp).is_ok_and(|s| s.contains("ai-memory")));
     }
 
+    /// The version-keyed auto-wire re-runs `install-mcp` after every
+    /// upgrade; for Codex that re-apply keeps the keys the user set on
+    /// ai-memory's own entry, `enabled = false` included (#3152).
+    #[test]
+    fn autowire_keeps_user_keys_on_the_codex_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let config = test_config(home.path(), data.path());
+        let hooks = data.path().join("codex-hooks.json");
+        let mcp = data.path().join("codex-config.toml");
+        std::fs::write(
+            &mcp,
+            "# memory\n\
+             [mcp_servers.ai-memory]\n\
+             command = \"/usr/local/bin/ai-memory\"\n\
+             args = [\"mcp-bridge\"]\n\
+             startup_timeout_sec = 30\n\
+             tool_timeout_sec = 120\n\
+             enabled = false\n\
+             enabled_tools = [\"memory_query\"]\n",
+        )
+        .unwrap();
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Codex,
+            &overrides,
+            &[],
+            &config.data_dir,
+        );
+        let out = std::fs::read_to_string(&mcp).unwrap();
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        let entry = &doc["mcp_servers"]["ai-memory"];
+        assert!(
+            entry.get("url").is_some(),
+            "the entry must be rewired:\n{out}"
+        );
+        assert!(entry.get("command").is_none(), "{out}");
+        assert_eq!(entry["startup_timeout_sec"].as_integer(), Some(30), "{out}");
+        assert_eq!(entry["tool_timeout_sec"].as_integer(), Some(120), "{out}");
+        assert_eq!(entry["enabled"].as_bool(), Some(false), "{out}");
+        assert!(entry.get("enabled_tools").is_some(), "{out}");
+        assert!(
+            out.starts_with("# memory\n[mcp_servers.ai-memory]\n"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn autowire_honors_bearer_token_file_over_ambient_env_token() {
         let home = tempfile::tempdir().unwrap();

@@ -3048,6 +3048,19 @@ impl AiMemoryServer {
         self
     }
 
+    /// Flush buffered client-activity counts now instead of after the
+    /// one-minute interval, so transport tests can read them back through
+    /// `/admin/activity/by-client`.
+    #[cfg(test)]
+    pub(crate) async fn flush_client_activity_now(&self) {
+        flush_client_activity_loop(
+            self.client_activity.clone(),
+            self.writer.clone(),
+            Duration::ZERO,
+        )
+        .await;
+    }
+
     /// Build the [`ActorKey`] for a tool call from the request's stored
     /// extensions and headers.
     ///
@@ -11144,20 +11157,32 @@ impl AiMemoryServer {
     }
 
     /// Record one MCP tool call against its client and start the shared
-    /// background flusher when needed. Client identity
-    /// prefers the MCP `clientInfo.name` from the initialize handshake
-    /// (present in stateful HTTP / stdio); a stateless transport carries
-    /// no handshake, so the `X-Memory-Actor-Agent` overlay is the
-    /// fallback, then the literal `unknown`.
+    /// background flusher when needed. Client identity prefers the
+    /// per-request `_meta` client info a 2026-07-28 call carries, then the
+    /// MCP `clientInfo.name` from the initialize handshake (stateful HTTP /
+    /// stdio). A stateless legacy call carries neither, so the
+    /// `X-Memory-Actor-Agent` overlay is the fallback, then the literal
+    /// `unknown`.
+    ///
+    /// rmcp serves a stateless request with a stand-in `peer_info` whose
+    /// `clientInfo` is the SDK's own build identity; it is skipped so those
+    /// calls are not all booked to `rmcp` (#3153).
     fn record_client_activity(
         &self,
         tool: &str,
         context: &rmcp::service::RequestContext<RoleServer>,
     ) {
         let client = context
-            .peer
-            .peer_info()
-            .and_then(|init| sanitize_client_name(&init.client_info.name))
+            .meta
+            .client_info()
+            .and_then(|info| sanitize_client_name(&info.name))
+            .or_else(|| {
+                context
+                    .peer
+                    .peer_info()
+                    .filter(|init| init.client_info != rmcp::model::Implementation::default())
+                    .and_then(|init| sanitize_client_name(&init.client_info.name))
+            })
             .or_else(|| {
                 context
                     .extensions
