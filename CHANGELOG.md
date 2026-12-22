@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `install-hooks --agent omp --capture-assistant` for a sanitized
+  excerpt of the main Oh My Pi agent's final reply. As with Pi, the server
+  must also enable `capture_assistant`. Off by default. (#3128)
+
 - Added `llm_temperature` (`AI_MEMORY_LLM_TEMPERATURE`) to pin the sampling
   temperature on every LLM request, for OpenAI-compatible providers that
   accept only their default value. Unset, consolidation and bootstrap keep
