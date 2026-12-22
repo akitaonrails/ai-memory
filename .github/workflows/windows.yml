@@ -161,7 +161,7 @@ jobs:
       - run: cargo test --locked --manifest-path companions/ai-memory-wikisync/Cargo.toml
 
   test:
-    name: test (windows-latest)
+    name: test (${{ matrix.os }})
     needs: changes
     # On a pull request, run when a platform-sensitive path changed OR the
     # `windows` label was applied (the manual override for PRs outside those
@@ -170,7 +170,11 @@ jobs:
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'windows') ||
       needs.changes.outputs.platform == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,6 +183,7 @@ jobs:
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ runner.arch }}
       - run: cargo test --workspace --all-targets
       - name: install.ps1 against local releases
         run: pwsh -NoProfile -File tests/install_ps1.ps1 -Binary target/debug/ai-memory.exe

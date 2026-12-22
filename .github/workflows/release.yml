@@ -230,9 +230,19 @@ jobs:
             ${{ matrix.artifact }}.tar.gz.sha256
 
   windows:
-    name: windows x86_64 binary
+    name: windows ${{ matrix.arch }} binary
     needs: validate-version
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+          - arch: aarch64
+            runner: windows-11-arm
+    env:
+      RELEASE_ARTIFACT: ai-memory-windows-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -255,8 +265,6 @@ jobs:
       # checksums block stays uniform across platforms.
       - name: Create release zip
         shell: pwsh
-        env:
-          RELEASE_ARTIFACT: ai-memory-windows-x86_64
         run: |
           $artifact = $env:RELEASE_ARTIFACT
           $stage = "dist/$artifact"
@@ -287,7 +295,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $zip = "ai-memory-windows-x86_64.zip"
+          $zip = "$env:RELEASE_ARTIFACT.zip"
           $smoke = "dist/smoke-windows-zip"
           Expand-Archive $zip -DestinationPath $smoke -Force
           & "$smoke/ai-memory.exe" --version
@@ -304,16 +312,16 @@ jobs:
             }
           }
           $checksum = Get-Content "$zip.sha256" -Raw
-          if ($checksum -cnotmatch '^[0-9a-f]{64}  ai-memory-windows-x86_64\.zip\n$') {
+          if ($checksum -cnotmatch ('^[0-9a-f]{64}  ' + [regex]::Escape($zip) + '\n$')) {
             throw "Windows release zip checksum is not sha256sum format"
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ai-memory-windows-x86_64
+          name: ${{ env.RELEASE_ARTIFACT }}
           path: |
-            ai-memory-windows-x86_64.zip
-            ai-memory-windows-x86_64.zip.sha256
+            ${{ env.RELEASE_ARTIFACT }}.zip
+            ${{ env.RELEASE_ARTIFACT }}.zip.sha256
 
   # Gate the publish on the Docker Hub secrets actually being present, so a
   # fresh clone (or a fork) doesn't get a red failing run on every tag. The

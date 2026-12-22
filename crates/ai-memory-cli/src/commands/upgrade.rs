@@ -438,7 +438,7 @@ fn release_asset_name() -> Option<&'static str> {
 /// Map an OS/arch pair to the GitHub release archive name.
 ///
 /// Pure so every CI host can assert the full matrix (Unix tarballs + Windows
-/// x86_64 zip; Windows aarch64 stays `None` — no release asset) without
+/// x86_64 and aarch64 zips) without
 /// cross-compiling. Callers use [`release_asset_name`] for the running host.
 fn release_asset_name_for(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
@@ -447,6 +447,7 @@ fn release_asset_name_for(os: &str, arch: &str) -> Option<&'static str> {
         ("macos", "aarch64") => Some("ai-memory-macos-aarch64.tar.gz"),
         ("macos", "x86_64") => Some("ai-memory-macos-x86_64.tar.gz"),
         ("windows", "x86_64") => Some("ai-memory-windows-x86_64.zip"),
+        ("windows", "aarch64") => Some("ai-memory-windows-aarch64.zip"),
         _ => None,
     }
 }
@@ -2059,7 +2060,7 @@ mod tests {
             ("macos", "aarch64", Some("ai-memory-macos-aarch64.tar.gz")),
             ("macos", "x86_64", Some("ai-memory-macos-x86_64.tar.gz")),
             ("windows", "x86_64", Some("ai-memory-windows-x86_64.zip")),
-            ("windows", "aarch64", None),
+            ("windows", "aarch64", Some("ai-memory-windows-aarch64.zip")),
             ("linux", "arm", None),
             ("freebsd", "x86_64", None),
             ("unknown", "unknown", None),
