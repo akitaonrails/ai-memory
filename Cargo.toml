@@ -190,7 +190,7 @@ icu_normalizer = "2"
 unicode_categories = "0.1"
 
 # Wiki git versioning.
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 
 # LLM provider HTTP.
 # `rustls-tls` bundles the Mozilla webpki root store and ignores the OS trust
