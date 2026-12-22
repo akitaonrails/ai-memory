@@ -99,7 +99,7 @@ pub const fn ai_jail_harness_name(harness: ManagedHarness) -> Option<&'static st
         ManagedHarness::Grok => Some("grok"),
         ManagedHarness::Antigravity => Some("antigravity"),
         ManagedHarness::Gemini => Some("gemini"),
-        // ai-jail 3.9.0 has no preset for Qwen Code or Junie CLI.
+        // ai-jail 3.10.1 has no preset for Qwen Code or Junie CLI.
         ManagedHarness::CommandCode
         | ManagedHarness::Copilot
         | ManagedHarness::Qwen

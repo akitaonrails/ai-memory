@@ -488,6 +488,47 @@ async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
     );
 }
 
+#[tokio::test]
+async fn page_view_preserves_the_anchor_of_a_deduplicated_title() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/build.md",
+        "# Build Instructions\n\n[Jump](#build-instructions)\n\n## Build Instructions\n\nContent.",
+    ))
+    .await
+    .unwrap();
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let (status, html) = get_text(&app, "/w/default/scratch/p/notes/build.md", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains(r##"href="#build-instructions">Jump</a>"##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"id="build-instructions">Build Instructions</h1>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<h2 id="build-instructions-1">Build Instructions</h2>"#),
+        "{html}"
+    );
+    assert_eq!(html.matches(r#"id="build-instructions""#).count(), 1);
+    assert_eq!(html.matches(">Build Instructions</h1>").count(), 1);
+}
+
 // ── /web HTML chrome for multi-user attribution ──────────────────────
 
 #[tokio::test]

@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `install-hooks --agent omp --capture-assistant` for a sanitized
+  excerpt of the main Oh My Pi agent's final reply. As with Pi, the server
+  must also enable `capture_assistant`. Off by default. (#3128)
+
 - Added `llm_temperature` (`AI_MEMORY_LLM_TEMPERATURE`) to pin the sampling
   temperature on every LLM request, for OpenAI-compatible providers that
   accept only their default value. Unset, consolidation and bootstrap keep
@@ -32,7 +36,8 @@ version in [`docs/changelog/`](docs/changelog/):
   (`global.openai.gpt-6-luna`); any Converse model or inference profile works
   as `AI_MEMORY_LLM_MODEL`. The sanitizer now
   also redacts `AWS_BEARER_TOKEN_BEDROCK=` assignments, which the generic
-  `*_TOKEN` rule missed because the name ends in `_BEDROCK`. (#3066)
+  `*_TOKEN` rule missed because the name ends in `_BEDROCK`, and short-term
+  `bedrock-api-key-…` keys that appear on their own. (#3066)
 - Added a **Show full observation bodies** link to the web session timeline.
   It appears when a page cuts an observation body at the default 4000
   characters and reloads the page at the 16384-character maximum. The timeline
@@ -193,14 +198,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Made the auto-improve session review output limit configurable with
   `[auto_improve] max_output_tokens` on the server. It still defaults
   to 16,000 tokens for manual and scheduled reviews. (#2872, #2877)
-- Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
-  `generationConfig.thinkingConfig` for the `gemini` and `vertex` providers.
-  Gemini 3 and 4 models get a `thinkingLevel` clamped to the levels each model
-  accepts, and Gemini 2.5 models get a `thinkingBudget` (`1024`, `8192` or
-  `24576`). `none` keeps thinking off wherever the unset default already does
-  (`thinkingBudget: 0` on 2.5 Flash and Flash-Lite and on 3.5 and 3.8 Flash).
-  Models with no known thinking levels get no `thinkingConfig`, and response
-  parts marked `thought: true` no longer mix into structured output. (#2835)
 - Added `reranker = "gemini-decisions"` (`AI_MEMORY_RERANKER=gemini-decisions`),
   a post-fusion reranker that scores up to 30 `memory_query` candidates in one
   call to Google's Gemini Decisions API (`gemini-decision-1`), with
@@ -445,12 +442,20 @@ version in [`docs/changelog/`](docs/changelog/):
   repository and commit that built it. The attestations are unsigned and sit
   in the image index as an extra `unknown/unknown` entry; `docker pull` of the
   version and `latest` tags works as before. (#2860)
-- `llm_reasoning_effort` now also applies to `gemini` and `vertex`, including
-  when they serve as a fallback or per-task provider. Before #2835 they
-  ignored it. An install that sets `high` for another provider now has Gemini
-  thinking at `HIGH` (or a 24,576-token budget on 2.5) too. Thinking tokens
-  count against the output limit, so unset the key or raise the output limit
-  if structured calls come back truncated. (#2835)
+- `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) now also applies
+  to `gemini` and `vertex`, including when they serve as a fallback or
+  per-task provider; before #2835 they ignored it. It maps onto
+  `generationConfig.thinkingConfig`: Gemini 3 and 4 models get a
+  `thinkingLevel` clamped to the levels each model accepts, and Gemini 2.5
+  models get a `thinkingBudget` (`1024`, `8192` or `24576`). `none` keeps
+  thinking off wherever the unset default already does (`thinkingBudget: 0` on
+  2.5 Flash and Flash-Lite and on 3.5 and 3.8 Flash), models with no known
+  thinking levels get no `thinkingConfig`, and response parts marked
+  `thought: true` no longer mix into structured output. An install that sets
+  `high` for another provider now has Gemini thinking at `HIGH` (or a
+  24,576-token budget on 2.5) too. Thinking tokens count against the output
+  limit, so unset the key or raise the output limit if structured calls come
+  back truncated. (#2835)
 - The `ai-memory-durable-pages` skill no longer pins every architectural
   decision it records. It pins one only when the user asks or when the
   decision is a standing rule for every session, and a superseded decision is
@@ -462,6 +467,25 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706. (#3137)
+- Kept PowerShell hooks from selecting the checkout of a nested tool call
+  when an event is truncated or has no checkout of its own. (#3123, #3127)
+- Forwarded the Vertex AI variables (`GOOGLE_APPLICATION_CREDENTIALS`,
+  `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `CLOUDSDK_CONFIG`) through
+  the Docker wrappers, so `llm-test`, `setup` and `doctor` see a Vertex setup
+  from the host. On Windows the two paths are mapped into the helper. (#3122)
+- Said which server a kept MCP bridge points at when `ai-memory run` keeps it
+  instead of rewriting it with an environment token, and the configured server
+  URL differs. The bridge used to keep the old `--server-url` silently. (#3125)
+- Imported PPTX decks with the Open XML SDK's unnumbered slide and notes
+  parts. The importer previously accepted only numbered part names. (#3131)
+- Preserved wiki page title anchors in the web viewer when the matching
+  Markdown heading was hidden to avoid repeating the title. (#3133)
+- Preserved column filters on parenthesized searches such as `title:(alpha
+  OR beta)`. Grouped searches keep their column scope across all terms.
+  (#3134)
+- Fixed `ai-memory check-diff` panicking when a pipeline closed stdout
+  early, in both text and JSON output. (#3132)
 - Fixed two `ai-memory run` sessions on one server reading and writing each
   other's memory. MCP calls that name no scope now go to the project the run was
   launched in, whichever project was active last and also after Claude Code's
@@ -524,16 +548,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Restored the original page text in Hermes recall. Snippets now keep
   comparisons, quotes and literal markup instead of feeding HTML entities
   such as `&amp;` to the model. (#3084)
-- Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
-  the newest top-level local Antigravity conversation in the current checkout
-  so conversations opened through a symlinked path still resume after directory
-  canonicalization, pre-linking and finalizing the resumed session on exit;
-  excluded Antigravity subagent databases (`parent_conversation_id` and
-  `nesting_depth` in `trajectory_metadata_blob`) from session discovery and
-  adoption, ordered candidates using regular `.db-wal` sidecar write times, and
-  passed Antigravity CLI 1.5.28 utility subcommands (`acp`, `conversations`,
-  `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
-  without injecting `--conversation`.
 - A `reindex` that failed partway through (for example on a page with malformed
   frontmatter) no longer leaves workspace and project rows in the live store
   that then block the retry after the input is fixed. The rebuild is now staged
@@ -630,6 +644,35 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept each `/web/inbox` tab's own default state filter when switching
   between Received and Sent; an explicit `state` filter still carries over.
   (#3111)
+- Fixed `ai-memory run opencode` losing assistant replies and tool calls on
+  OpenCode 2.6 and later, which store them in a `session_part` table the
+  importer did not read. Replies skipped by an earlier import are not added to
+  the ledger afterwards. (#3138)
+- Fixed `ai-memory run opencode` on OpenCode 2 starting without the previous
+  harness's context, and other OpenCode sessions having their events refused.
+  The shared background service kept reporting the run that had started it.
+  Managed launches now use a private `--standalone` server unless you pass
+  `--server`, and the plugin ignores a run id inherited by the shared service.
+  Restart a running service with `opencode service restart` after upgrading. (#3138)
+- Fixed `ai-memory run agy` leaving Antigravity's prompts, replies and tool
+  records out of the workstream, so the next harness started without them. (#3138)
+- Fixed capture stopping after an in-app `/clear` in a managed `agy` session.
+  The run now follows the new conversation and keeps both, while an `agy -p`
+  started by the agent still cannot take the run over. Upgrade the server and
+  the client together. (#3138)
+- Fixed a resumed harness opening without what the other harnesses did since,
+  in `ai-memory run`. A pending handoff its ended session could not claim also
+  withheld the workstream history, and Antigravity asked for that history only
+  once per conversation. (#3138)
+- Fixed Claude Code receiving no workstream history when it did not fit whole in
+  its 10,000-character hook limit. It now gets the newest messages. A long
+  message is shortened in the middle, there and in the stored index, so the
+  point where the work stopped is kept. (#3138)
+- Fixed `ai-memory run codex` reporting to another run when Codex's shared
+  background daemon had been started by a managed launch that was still open.
+  Managed interactive launches now add `--no-daemon` when the installed Codex
+  supports it, unless you pass `--remote`. Those sessions are not reachable
+  through the daemon's remote control. (#3138)
 
 ## [3.7.8] - 2026-12-21
 

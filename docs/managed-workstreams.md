@@ -17,10 +17,11 @@ closed. `resume` and `continue` also check that a saved link still belongs to
 the checkout's selected server, including its mount path. If the route has
 changed, run `ai-memory run` in that checkout to establish the new link.
 
-On Linux, a jailed OpenCode session uses a private `--standalone` server by
-default. This keeps its server and tool processes inside ai-jail's PID
-namespace so they cannot survive the jail. An explicit native `--server`
-still wins because it deliberately selects an external service. The legacy
+A managed OpenCode V2 session uses a private `--standalone` server by default,
+so its plugin sees this run and no other. On Linux, a jail also keeps that
+server and its tool processes inside ai-jail's PID namespace so they cannot
+survive the jail. An explicit native `--server` still wins because it
+deliberately selects an external service. The legacy
 `opencode2`, `opencode-v2`, and `open-code2` names force the V2 adapter for old
 scripts; they are compatibility aliases, not a second OpenCode harness.
 
@@ -338,7 +339,7 @@ ai-memory run [--workspace NAME] [--project NAME]
               [--workstream NAME [--or-new] | --new NAME] [--executable PATH]
               [--yolo] [--fresh] [--force-unlock] [--no-exit-prompt] [--profile NAME]
               [--env KEY=VALUE]... [--env-file PATH] [--require-server]
-              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot|gemini]
+              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot|gemini|qwen|junie]
               [native arguments...]
 ```
 
@@ -457,8 +458,8 @@ also require the original checkout. The run records the checkout without
 symlinks, while Antigravity reports the path the shell keeps in `PWD`, so on Linux and macOS a hook also sends the symlink-free path as
 `managed_cwd` whenever the two differ, and either may match. Only this check reads it; routing and
 capture exclusions keep the reported path. On `SessionStart`, Claude Code (`clear`,
-`resume`) and Codex (`startup`, `clear`, `resume`) may atomically relink an
-active pinned run to a fresh or same-scope resumed native session under the
+`resume`), Codex (`startup`, `clear`, `resume`) and Antigravity (after an
+in-app `/clear`) may atomically relink an active pinned run to a fresh or same-scope resumed native session under the
 same scope, operator, checkout, lease, and foreign-session checks; a stale
 shared Codex daemon carrying a terminal pinned run ID falls through on
 `SessionStart` to single-candidate adoption of the sole live unlinked run. A
@@ -635,16 +636,14 @@ flavor remains exact. OMP, Grok, Antigravity, Copilot, Gemini, and Qwen remain a
 but are not in the automatic pool. OpenCode's resolved major contributes one
 adapter to the pool, so shared V1/V2 storage never duplicates a candidate.
 
-Non-jailed OpenCode V2 sessions normally run inside a shared background service,
-so its plugin cannot see a managed run's environment the way in-process plugins
-do. Managed OpenCode V2 legs launch with the correct resume selectors, capture
-through hooks, and import the V2 transcript (all verified live), but the
-ledger-delta acknowledgement (`context_delivered`) does not fire, because the
-accept path requires the run id on the session-start hook. When this fails the
-range is redelivered, never lost: a later leg into another harness may receive the range
-again. Until the shared service offers per-invocation plugin context, cross-harness
-continuity into OpenCode V2 arrives through the ordinary handoff loop rather
-than the ledger delta.
+OpenCode V2 normally delegates to one background service per user. That service
+keeps the environment of whichever launch started it, so a plugin inside it
+would report that launch's run id for every later session, and the server would
+refuse those events and context requests. A managed launch therefore adds
+`--standalone`, unless you pass `--server`. The generated plugin also ignores a
+run id inherited by the shared service, so a session opened with plain
+`opencode` is captured as an ordinary one. A service that was already running
+keeps its old plugin until `opencode service restart`.
 
 Bare mode accepts wrapper options but not harness-native arguments or
 `--executable`, because their meaning depends on the selected harness. In a new
@@ -828,6 +827,27 @@ limits.
    same checks. A `resume` is admitted only for a native session this
    workstream already held and that no other live run currently holds.
 
+   Antigravity's in-app `/clear` (alias `/new`) also starts a new conversation,
+   but its hook payload does not say so, and an `agy -p` that the agent runs as
+   a tool inherits the run id and looks the same. The native hook therefore
+   reads `history.jsonl`, where `agy` files the command under the conversation
+   it closes, and names that conversation. The server moves an ID-selected run
+   only while it still holds the named conversation. On exit the launcher
+   imports and finalizes the closed conversations before the last one. The
+   shell and PowerShell fallback hooks do not read the history, so with them
+   the events after a `/clear` are still refused. Switching to an earlier
+   conversation with `/resume` inside `agy` does not move the run either.
+
+   A harness you come back to resumes its own conversation, whose session the
+   previous run already ended. It still receives everything the ledger gained
+   since its last turn. A pending handoff stays open in that case, because an
+   ended session may not claim one. Claude Code caps a hook response at 10,000
+   characters, so there the packet leaves out completed
+   tool steps and import notes, shortens the checkpoint, and then drops the
+   oldest messages. A message that is still too long loses its middle and keeps
+   its ending. The recovery snapshot of another unfinished session and the
+   profile digest are included only if there is room left.
+
    Each delivered workstream packet begins with a versioned origin marker. If Claude Code
    persists that packet and its `Read` tool returns it, the Claude transcript
    normalizer excludes the marked result instead of feeding delivered history
@@ -962,9 +982,10 @@ URL and what the degraded run means, and launches the harness anyway:
   drains unrelated entries, then re-exports the exact native transcript and
   replays session start, content, and session end through the existing
   sanitized `/hook/batch` backfill path. A successful replay deletes the
-  quarantine; failure restores it. Antigravity's native store has no supported
-  transcript exporter, so its degraded launch is still journaled explicitly as
-  spool-only and recovery never invokes its exporter. Its correlated entries
+  quarantine; failure restores it. Antigravity's transcript cannot be read back
+  to an exact end position, so its degraded launch is still journaled explicitly
+  as spool-only and recovery never invokes its exporter. The next managed launch
+  that resumes the conversation imports what the ledger is missing. Its correlated entries
   are quarantined and the journal clears as `recovered-via-spool` only after
   their durable delivery was confirmed.
   An empty spool, a correlated prior drop, or a launch with no hook evidence
@@ -1075,7 +1096,7 @@ change does not add an atomic disk/SQL seal or change lease/retry policy.
 | Claude Code | generated `--session-id` | `--resume <id>` | `~/.claude/projects/**/*.jsonl` |
 | Codex | native default creation | `resume <id>` | `~/.codex/sessions/**/rollout-*.jsonl`, or the `rollout-*.jsonl.zst` copy Codex keeps of a rollout idle for a week (the plain file wins when both exist) |
 | OpenCode V1 | native default creation | `--session <id>` | `~/.local/share/opencode/opencode.db` opened read-only; selected when the exact launch executable reports major 1 |
-| OpenCode V2 | native default creation | `--session <id>` | same `opencode.db` filename, using the `session_v2`/`session_message` tables; selected when the exact launch executable reports major 2 |
+| OpenCode V2 | native default creation | `--session <id>` | same `opencode.db` filename, using the `session_v2`/`session_message` tables and, since OpenCode 2.6, the assistant parts in `session_part`; selected when the exact launch executable reports major 2 |
 | Pi | generated `--session-id` | `--session <id>` | `~/.pi/agent/sessions/**/*.jsonl` |
 | Crush | native default creation | `--session <id>` | `<data dir>/crush.db` opened read-only: `options.data_directory` from Crush's JSON configs, else the closest `.crush` up to the git worktree root, else `<cwd>/.crush` |
 | Kimi Code | native default creation | `--session <id>` | `$KIMI_CODE_HOME/sessions/*/*/agents/main/wire.jsonl` |
@@ -1084,7 +1105,7 @@ change does not add an atomic disk/SQL seal or change lease/retry policy.
 | Kiro CLI v3 | native default creation with `--v3` | `--v3 --resume-id <v3_id>` | `$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/messages.jsonl` (+ sibling `session.json` metadata; `<v3_id>` is `sess_<uuid>` or v2-migrated `cli_<uuid>_<suffix>`) |
 | OMP | native default creation | `--resume=<id>` | `<agent dir>/sessions/**/*.jsonl`, or the XDG session directory described below |
 | Grok Build CLI | generated `--session-id` | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
-| Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata; user prompts from `history.jsonl`, falling back to that conversation's bounded `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` for print mode (assistant and tool steps come from lifecycle-hook capture) |
+| Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata; user prompts from `history.jsonl`; visible replies and execution records (and print-mode prompts) from that conversation's bounded `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` |
 | GitHub Copilot CLI | generated `--session-id` | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` defaults to `~/.copilot`) |
 | Gemini CLI | generated `--session-id` | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` defaults to `$HOME`) |
 | Qwen Code | generated `--session-id` | `--resume <id>` | `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`, where `<base>` is `$QWEN_RUNTIME_DIR`, else the settings' `advanced.runtimeOutputDir`, else `$QWEN_HOME`, else `~/.qwen` |
@@ -1286,18 +1307,18 @@ links that run in one writer transaction. Multiple candidates, an active id
 whose scope, checkout, or owner does not match, and a run already linked by
 another session all fail closed.
 
-Ordinary managed Codex launches therefore work with the shared daemon. For
-diagnosis, or when an intentionally concurrent pair of named workstreams makes
-recovery ambiguous, native arguments after the harness are still forwarded:
+That recovery only covers a finished run at SessionStart. While the run that
+started the daemon is still open, its id is valid, so another managed Codex
+would report to the wrong run. `ai-memory run codex` therefore adds
+`--no-daemon` to interactive, `resume` and `fork` launches: the session runs in
+its own server with its own environment. It does not stop a daemon that is
+already running, but the session is not one of that daemon's sessions, so
+features that go through the daemon, such as remote control, do not reach it.
 
-```bash
-ai-memory run codex --no-daemon
-```
-
-`--no-daemon` makes that one session run without the shared background server
-even if one is already running; it is available on Codex's interactive and
-`resume` commands (checked on Codex 0.156). It remains useful for isolation,
-but normal workstream continuity does not require it.
+The option is left out when you pass `--remote`, for `codex exec` (which never
+uses the daemon) and for `codex agents` and `codex queue`. A Codex release
+whose `--help` does not list `--no-daemon` launches unchanged, and the recovery
+above still applies (checked on Codex 0.179).
 
 ## Installation and recovery
 
@@ -1432,8 +1453,8 @@ session is pre-linked and finalized on exit; if no local conversation matches,
 `--dangerously-skip-permissions`. Step payloads in the conversation SQLite
 store are undocumented, unversioned protobuf blobs and are not decoded; user
 prompts come from `history.jsonl` with a bounded fallback to
-`brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`, while assistant
-and tool steps come from lifecycle-hook capture. The managed launcher accepts
+`brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`, which also
+supplies the visible replies and execution records. The managed launcher accepts
 `antigravity`, `antigravity-cli`, and `agy`. The native contract was verified
 against Antigravity CLI v1.5.28. Antigravity is not part of the no-argument
 auto-detection set; name it explicitly.

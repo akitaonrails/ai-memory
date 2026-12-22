@@ -18,21 +18,22 @@ use ai_memory_workstream::{
     JailChecklistItem, JailHostFacts, JailRefusal, JailRisk, JailSupport, JailToggleChoice,
     JailToggleKind, LaunchMode, LaunchPlan, LaunchRoots, ManagedHarness, NativeSessionCandidate,
     ServerReach, ai_jail_contract, ai_jail_harness_name, ai_jail_support,
-    allows_native_session_adoption, antigravity_requests_continue, apply_jail_process_isolation,
-    apply_yolo, build_ai_jail_invocation, build_launch_plan, build_launch_plan_with_env_lookup,
-    checklist_reason, claude_continued_session, claude_continued_sessions,
-    claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
-    contract_invocation, contract_status_invocation, crush_global_config_path,
-    discover_native_session, export_transcript, export_transcript_page,
-    find_kiro_v3_migrated_session, harness_env_names, has_native_session_selector,
-    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation,
-    is_kiro_v3_session_id, jail_checklist, jail_spec, jail_toggle, kiro_explicit_session_id,
-    kiro_harness_from_source_cursor, kiro_selects_non_default_engine, kiro_selects_v2_engine,
-    kiro_selects_v3_engine, kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store,
-    kiro_yolo_engine_is_unverified, list_native_sessions, marked_choices, native_session_exists,
-    native_session_in_checkout, native_store_root, omp_profile_flag, omp_profile_flag_env,
-    parse_jail_toggles, parse_status, rewrite_antigravity_continue, server_reach, status_refusal,
-    store_override_vars, transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
+    allows_native_session_adoption, antigravity_cleared_from, antigravity_requests_continue,
+    apply_opencode_private_server, apply_yolo, build_ai_jail_invocation, build_launch_plan,
+    build_launch_plan_with_env_lookup, checklist_reason, claude_continued_session,
+    claude_continued_sessions, claude_live_background_attach_id, claude_session_ran_in_background,
+    clean_path, codex_no_daemon_position, contract_flags, contract_invocation,
+    contract_status_invocation, crush_global_config_path, discover_native_session,
+    export_transcript, export_transcript_page, find_kiro_v3_migrated_session, harness_env_names,
+    has_native_session_selector, inside_ai_jail_here, inspect_repository,
+    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
+    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
+    kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
+    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
+    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
+    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
+    rewrite_antigravity_continue, server_reach, status_refusal, store_override_vars,
+    transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
     wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -75,6 +76,8 @@ const MAX_EXPORT_PAGES_PER_RUN: usize = 16;
 const ADOPTION_CANDIDATE_LIMIT: usize = 8;
 /// Bound on `claude agents --json`, which only reads the daemon's session list.
 const CLAUDE_AGENTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on `codex --help`, which only prints.
+const CODEX_HELP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default)]
 pub(crate) struct EffectiveChildEnv {
@@ -950,7 +953,7 @@ async fn run_once_with_wiring(
             return Err(augment_connect_error(probe_error, &endpoint, &url)
                 .context("opening managed workstream; the agent was not started"));
         }
-        if jailed && apply_jail_process_isolation(provisional_harness, &mut native_args) {
+        if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
             eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
         }
         return run_degraded_offline(
@@ -1203,8 +1206,15 @@ async fn run_once_with_wiring(
         } else {
             (resolved_harness, prepared.native_session_id.clone())
         };
-    if jailed && apply_jail_process_isolation(harness, &mut native_args) {
-        eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
+    if apply_opencode_private_server(harness, &mut native_args) {
+        let notice = if jailed {
+            config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail")
+        } else {
+            config.i18n.diagnostic(
+                "ai-memory: OpenCode is running --standalone so its plugin reports to this run",
+            )
+        };
+        eprintln!("{notice}");
     }
     if automatic_harness
         && matches!(
@@ -1263,6 +1273,17 @@ async fn run_once_with_wiring(
         &child_env,
     ));
     resolve_antigravity_continue(harness, &home, &repository.cwd, &mut plan).await;
+    if let Some(position) = codex_no_daemon_position(harness, &plan.args)
+        && codex_knows_no_daemon(&plan.program, &child_env, executable_search).await
+    {
+        plan.args.insert(position, OsString::from("--no-daemon"));
+        eprintln!(
+            "{}",
+            config.i18n.diagnostic(
+                "ai-memory: Codex is running --no-daemon so its hooks report to this run"
+            )
+        );
+    }
     let interactive_session = is_interactive_session_invocation(harness, &native_args);
     let resumes_linked_session = !force_fresh
         && orphaned_session.is_none()
@@ -1885,7 +1906,7 @@ async fn run_once_with_wiring(
     let left_behind_session_ids = if let (Some(own), Some(followed)) =
         (own_session_id.as_deref(), native_session_id.as_deref())
     {
-        match claude_left_behind_session_ids(
+        match left_behind_session_ids(
             harness,
             &home,
             &repository.cwd,
@@ -1901,7 +1922,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: could not enumerate Claude sessions left behind by continuation ({error:#}); only the followed session will be imported"
+                            "ai-memory: could not enumerate sessions left behind by continuation ({error:#}); only the followed session will be imported"
                         )
                     )
                 );
@@ -1969,7 +1990,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: offline recovery records only the followed session; verify the left-behind Claude session(s) {} after the server returns",
+                            "ai-memory: offline recovery records only the followed session; verify the left-behind session(s) {} after the server returns",
                             left_behind_session_ids
                                 .iter()
                                 .map(|id| display_session_id(id))
@@ -2033,15 +2054,18 @@ async fn run_once_with_wiring(
         )
     );
     interrupt_task.abort();
-    if let Some((session, finalized)) = finalize_hookless_session(
-        config,
-        harness,
-        own_session_id.as_deref(),
-        &workspace,
-        &project,
-    )
-    .await
-    {
+    // `agy` ends no conversation its `/clear` closes; the last one goes last so
+    // its handoff is the newest.
+    let replaced = left_behind_session_ids
+        .iter()
+        .filter(|_| harness == ManagedHarness::Antigravity)
+        .map(String::as_str);
+    for own in replaced.chain(own_session_id.as_deref()) {
+        let Some((session, finalized)) =
+            finalize_hookless_session(config, harness, Some(own), &workspace, &project).await
+        else {
+            continue;
+        };
         let agent = harness.agent_kind().as_str();
         let session = display_session_id(&session.to_string());
         match finalized {
@@ -4581,9 +4605,23 @@ fn own_native_session(
         return Ok(None);
     }
     if let Some(native_session_id) = &plan.expected_session_id {
-        return Ok(Some(
-            NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string(),
-        ));
+        let expected = NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string();
+        if harness == ManagedHarness::Antigravity
+            && let Some(linked) = server_status
+                .filter(|status| status.native_session_linked)
+                .and_then(|status| status.native_session_id.as_deref())
+            && linked != expected
+            // An unreadable history only means no `/clear` can be proven, so
+            // the run keeps the session it launched, as it did before.
+            && antigravity_replaced_sessions(home, cwd, plan.session_dir.as_deref(), linked, None)
+                .unwrap_or_default()
+                .contains(&expected)
+        {
+            return Ok(Some(
+                NativeSessionIdentity::parse(linked, sanitizer)?.into_string(),
+            ));
+        }
+        return Ok(Some(expected));
     }
     let Some(linked) = server_status
         .filter(|status| status.native_session_linked)
@@ -4649,6 +4687,66 @@ fn follow_claude_continued_session(
             own
         }
     }
+}
+
+/// Sessions this run worked in before the one it ended in, oldest first.
+#[allow(clippy::too_many_arguments)]
+fn left_behind_session_ids(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    own_session_id: &str,
+    followed_session_id: &str,
+    started_at: SystemTime,
+) -> Result<Vec<String>> {
+    if harness == ManagedHarness::Antigravity {
+        antigravity_replaced_sessions(
+            home,
+            cwd,
+            session_dir,
+            followed_session_id,
+            Some(started_at),
+        )
+    } else {
+        claude_left_behind_session_ids(
+            harness,
+            home,
+            cwd,
+            session_dir,
+            own_session_id,
+            followed_session_id,
+            started_at,
+        )
+    }
+}
+
+/// The Antigravity conversations that in-app `/clear`s typed `since` then
+/// replaced on the way to `session`, oldest first. The hooks move the run past
+/// each one, so the conversation it is linked to is the last.
+fn antigravity_replaced_sessions(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    since: Option<SystemTime>,
+) -> Result<Vec<String>> {
+    let mut sessions = Vec::new();
+    let mut current = session.to_owned();
+    while let Some((replaced, typed_at)) =
+        antigravity_cleared_from(home, cwd, session_dir, &current)?
+    {
+        if since.is_some_and(|since| typed_at < since)
+            || replaced == session
+            || sessions.contains(&replaced)
+        {
+            break;
+        }
+        sessions.push(replaced.clone());
+        current = replaced;
+    }
+    sessions.reverse();
+    Ok(sessions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5525,6 +5623,28 @@ async fn claude_background_attach_id(
     claude_live_background_attach_id(&output.stdout, native_session_id, cwd)
 }
 
+/// Whether this Codex has `--no-daemon`: a release from before the shared
+/// daemon rejects the option. A failed probe leaves the launch unchanged, and
+/// the server's stale-run recovery still covers it.
+async fn codex_knows_no_daemon(
+    program: &OsStr,
+    env: &EffectiveChildEnv,
+    search: ExecutableSearch<'_>,
+) -> bool {
+    let program = resolve_program(program, search).unwrap_or_else(|| program.into());
+    let mut command = Command::new(&program);
+    env.apply_to_tokio(&mut command);
+    command
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(CODEX_HELP_TIMEOUT, command.output()).await,
+        Ok(Ok(output)) if String::from_utf8_lossy(&output.stdout).contains("--no-daemon")
+    )
+}
+
 /// Resolve `program` to a concrete path the OS can actually start, or `None`
 /// when nothing launchable matches.
 ///
@@ -6362,7 +6482,7 @@ async fn import_managed_run_transcripts(
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: {loss}",
+                                "session {} was left behind before continuation: {loss}",
                                 display_session_id(session_id)
                             ),
                         );
@@ -6372,7 +6492,7 @@ async fn import_managed_run_transcripts(
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: native transcript import reached the per-run window limit",
+                                "session {} was left behind before continuation: native transcript import reached the per-run window limit",
                                 display_session_id(session_id)
                             ),
                         );
@@ -6424,7 +6544,7 @@ async fn import_managed_run_transcripts(
                     push_unique_loss(
                         &mut losses,
                         format!(
-                            "Claude session {} was left behind before continuation: native transcript import failed: {error}",
+                            "session {} was left behind before continuation: native transcript import failed: {error}",
                             display_session_id(session_id)
                         ),
                     );
@@ -6434,9 +6554,7 @@ async fn import_managed_run_transcripts(
         }
     }
 
-    if mode != LaunchMode::Session
-        || harness.transcript_capability() != ai_memory_workstream::TranscriptCapability::Export
-    {
+    if mode != LaunchMode::Session {
         let transcript = ExportedTranscript {
             native_session_id: followed_session_id.unwrap_or_default().to_owned(),
             losses,
@@ -15401,6 +15519,41 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn antigravity_resume_keeps_its_session_when_the_clear_history_cannot_be_read() {
+        // A `/clear` can only move a resumed run when the history proves it. A
+        // checkout that no longer resolves must leave the launched session.
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join("agy");
+        std::fs::create_dir_all(store.join("conversations")).unwrap();
+        std::fs::write(store.join("history.jsonl"), "{}\n").unwrap();
+        let mut plan =
+            build_launch_plan(ManagedHarness::Antigravity, None, Vec::new(), None).unwrap();
+        plan.session_dir = Some(store.join("conversations"));
+        let expected = "0b8f6c2e-5d1a-4c3e-9f7a-1e2d3c4b5a69";
+        plan.expected_session_id = Some(expected.into());
+        let status = ManagedRunStatus {
+            run_id: ManagedRunId::new(),
+            workstream_id: WorkstreamId::new(),
+            agent: AgentKind::AntigravityCli,
+            native_session_id: Some("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f".into()),
+            native_session_linked: true,
+            context_delivered: false,
+            state: "active".into(),
+        };
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig::default()).unwrap();
+        let own = own_native_session(
+            &plan,
+            ManagedHarness::Antigravity,
+            home.path(),
+            &home.path().join("removed-checkout"),
+            Some(&status),
+            &sanitizer,
+        )
+        .unwrap();
+        assert_eq!(own.as_deref(), Some(expected));
     }
 
     #[tokio::test]

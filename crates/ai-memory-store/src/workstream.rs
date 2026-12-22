@@ -4,8 +4,8 @@ use std::str::FromStr as _;
 
 use ai_memory_core::{
     AgentKind, ManagedNativeSessionReference, ManagedRunId, NativeSessionIdentity,
-    NewWorkstreamEvent, ProjectId, Sanitizer, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
-    WorkstreamId, scrub_workstream_provenance,
+    NewWorkstreamEvent, ProjectId, Sanitizer, SessionId, WorkspaceId, WorkstreamEvent,
+    WorkstreamEventKind, WorkstreamId, scrub_workstream_provenance,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
@@ -292,7 +292,7 @@ pub struct ManagedRunHookIdentity {
     pub owner_user: Option<String>,
     /// Startup always checks the checkout, even for an already linked session.
     pub session_start: bool,
-    /// The documented SessionStart boundary this hook reports (Claude Code or Codex).
+    /// The SessionStart boundary this hook reports (Claude Code, Codex or Antigravity).
     pub session_boundary: ManagedSessionBoundary,
 }
 
@@ -301,7 +301,9 @@ pub struct ManagedRunHookIdentity {
 /// separately from `startup` and `compact`
 /// (<https://code.claude.com/docs/en/hooks#sessionstart-input>); Codex emits
 /// `startup` / `clear` for a fresh thread and `resume` when switching to or
-/// resuming an existing thread.
+/// resuming an existing thread. Antigravity documents no source at all
+/// (<https://antigravity.google/docs/hooks/>), so its native hook names the
+/// conversation an in-app `/clear` closed, as `clear:<conversation id>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedSessionBoundary {
     /// Any other event or source: the linked session must match exactly.
@@ -311,6 +313,10 @@ pub enum ManagedSessionBoundary {
     Clear,
     /// Resumed conversation (`/resume`, or Codex `resume`).
     Resume,
+    /// Fresh Antigravity conversation that replaced this one. A nested
+    /// `agy -p` inherits the run id and starts a fresh conversation too, so the
+    /// run must still hold the replaced conversation.
+    Replaces(SessionId),
 }
 
 impl ManagedSessionBoundary {
@@ -325,7 +331,34 @@ impl ManagedSessionBoundary {
             (AgentKind::ClaudeCode, Some("resume")) => Self::Resume,
             (AgentKind::Codex, Some("clear" | "startup")) => Self::Clear,
             (AgentKind::Codex, Some("resume")) => Self::Resume,
+            (AgentKind::AntigravityCli, Some(source)) => source
+                .strip_prefix("clear:")
+                .filter(|replaced| !replaced.is_empty())
+                .map_or(Self::Other, |replaced| {
+                    Self::Replaces(SessionId::from_native(replaced))
+                }),
             _ => Self::Other,
+        }
+    }
+
+    /// Whether `agent` may move a run on this boundary at all.
+    fn relinks(self, agent: AgentKind) -> bool {
+        match self {
+            Self::Other => false,
+            Self::Clear | Self::Resume => {
+                matches!(agent, AgentKind::ClaudeCode | AgentKind::Codex)
+            }
+            Self::Replaces(_) => agent == AgentKind::AntigravityCli,
+        }
+    }
+
+    /// Whether a run linked to `linked` is the one this boundary moves.
+    fn leaves(self, linked: Option<&str>) -> bool {
+        match self {
+            Self::Replaces(replaced) => {
+                linked.is_some_and(|linked| SessionId::from_native(linked) == replaced)
+            }
+            Self::Other | Self::Clear | Self::Resume => true,
         }
     }
 }
@@ -400,9 +433,9 @@ pub(crate) fn pinned_hook_scope(
         || ((linked || delivered)
             && run.native_session.as_deref() != Some(native.as_str())
             && !kiro_v3_migration
-            && !(input.session_boundary != ManagedSessionBoundary::Other
-                && input.session_start
-                && matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex)))
+            && !(input.session_start
+                && input.session_boundary.relinks(input.agent)
+                && input.session_boundary.leaves(run.native_session.as_deref())))
         || ((input.session_start || !linked)
             && !run.is_checkout(input.cwd.as_deref(), input.resolved_cwd.as_deref()))
     {
@@ -1784,13 +1817,13 @@ fn link_native_session_in_transaction(
             .as_deref()
             .is_some_and(|linked| linked != native_session_id)
     {
-        if boundary == ManagedSessionBoundary::Other
-            || !run.scope_by_id
-            || !matches!(agent, AgentKind::ClaudeCode | AgentKind::Codex)
+        if !run.scope_by_id
+            || !boundary.relinks(agent)
+            || !boundary.leaves(run.native_session.as_deref())
         {
             return Ok(false);
         }
-        let admitted = if boundary == ManagedSessionBoundary::Clear {
+        let admitted = if boundary != ManagedSessionBoundary::Resume {
             // A clear/startup starts a fresh conversation. Refuse an old binding
             // (including another workstream's) so a delayed spool replay of a
             // clear cannot rewind the run.
@@ -1954,7 +1987,7 @@ pub(crate) fn link_or_adopt_native_session(
             params![input.supplied_run_id.as_bytes(), now],
             |row| row.get(0),
         )?;
-        if !matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex) || !live_pin {
+        if !boundary.relinks(input.agent) || !live_pin {
             return Ok(ManagedRunSessionLink::Refused);
         }
     }
@@ -2331,8 +2364,9 @@ fn finish_run_inner(
         // before durable persistence — scrub with the caller's sanitizer and
         // then bound the free-text `content`, so a caller that ever forgets
         // cannot write unbounded prose (or a secret straddling the cap, cut
-        // into an unmatched prefix, #1113) to the DB.
-        let content = ai_memory_core::truncate_utf8_bytes(
+        // into an unmatched prefix, #1113) to the DB. Both ends stay: the next
+        // harness resumes from how the last answer ended.
+        let content = ai_memory_core::truncate_utf8_bytes_head_tail(
             &input.sanitizer.scrub(&event.content),
             WORKSTREAM_CONTENT_MAX_BYTES,
         );
@@ -2509,7 +2543,10 @@ fn validate_finished_recovery(
             event.kind.as_str(),
             source_record_id.as_deref(),
             event.role.as_deref(),
-            ai_memory_core::truncate_utf8_bytes(&event.content, WORKSTREAM_CONTENT_MAX_BYTES),
+            ai_memory_core::truncate_utf8_bytes_head_tail(
+                &event.content,
+                WORKSTREAM_CONTENT_MAX_BYTES,
+            ),
             event.occurred_at.as_deref(),
             serde_json::to_string(&metadata)?,
         );
@@ -2519,7 +2556,13 @@ fn validate_finished_recovery(
                 && stored.2 == expected.2
                 && stored.3.as_deref() == expected.3
                 && stored.4.as_deref() == expected.4
-                && stored.5 == expected.5
+                && (stored.5 == expected.5
+                    // Releases up to 3.7.8 kept only the start.
+                    || stored.5
+                        == ai_memory_core::truncate_utf8_bytes(
+                            &event.content,
+                            WORKSTREAM_CONTENT_MAX_BYTES,
+                        ))
                 && stored.6.as_deref() == expected.6
                 && stored.7 == expected.7
         });
@@ -3207,16 +3250,24 @@ pub(crate) fn events_before(
 /// Drop the `title:` / `body:` / `content:` column prefixes the search
 /// surface accepts: the ledger's FTS table has only a `content` column, so a
 /// kept `title:` would fail with "no such column". Only a prefix that starts
-/// a word is a column filter; `subtitle:` or `somebody:` keeps its text.
+/// a word is a column filter; `subtitle:` or `somebody:` keeps its text. FTS5
+/// matches column names case-insensitively and allows whitespace before the
+/// colon, so `TITLE :` is a filter too.
 fn strip_column_prefixes(query: &str) -> String {
-    const PREFIXES: [&str; 3] = ["title:", "body:", "content:"];
+    const COLUMNS: [&str; 3] = ["title", "body", "content"];
     let mut out = String::with_capacity(query.len());
     let mut rest = query;
     let mut prev: Option<char> = None;
     while let Some(c) = rest.chars().next() {
         let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '/'));
-        if starts_word && let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
-            rest = &rest[prefix.len()..];
+        let filter_end = COLUMNS.iter().find_map(|column| {
+            let name = rest.get(..column.len())?;
+            let after = rest[column.len()..].trim_start();
+            (name.eq_ignore_ascii_case(column) && after.starts_with(':'))
+                .then(|| rest.len() - after.len() + 1)
+        });
+        if starts_word && let Some(end) = filter_end {
+            rest = &rest[end..];
             prev = Some(':');
             continue;
         }
@@ -3304,6 +3355,13 @@ mod tests {
             "subtitle:rendering"
         );
         assert_eq!(strip_column_prefixes("somebody: help"), "somebody: help");
+        assert_eq!(
+            strip_column_prefixes("TITLE:(deploy OR rollback)"),
+            "(deploy OR rollback)"
+        );
+        assert_eq!(strip_column_prefixes("title :(a OR b)"), "(a OR b)");
+        assert_eq!(strip_column_prefixes("Body : x"), " x");
+        assert_eq!(strip_column_prefixes("titles: x"), "titles: x");
         assert_eq!(
             strip_column_prefixes("café_title:x a/body:y"),
             "café_title:x a/body:y"

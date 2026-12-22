@@ -197,7 +197,7 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 rustix = { version = "1.1.6", features = ["fs"] }
 
 # Wiki git versioning.
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 
 # LLM provider HTTP.
 # `rustls-tls` bundles the Mozilla webpki root store and ignores the OS trust

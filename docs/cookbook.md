@@ -710,7 +710,8 @@ which has three consequences on a solo server:
   `AI_MEMORY_RUN_AUTOWIRE=false`, so it never rewrites host harness configs
   mounted via `--agent-state`, and auto-wiring preserves existing `mcp-bridge`
   entries instead of downgrading them to static HTTP entries with an inline
-  token. Wire each harness once outside `--jail` (or with
+  token. When a kept bridge points at another server than the configured
+  `server_url`, the launch prints its URL and the file to edit. Wire each harness once outside `--jail` (or with
   `ai-memory install-mcp --client <harness> --apply`) so unjailed runs use
   `bearer_token_file` and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
 

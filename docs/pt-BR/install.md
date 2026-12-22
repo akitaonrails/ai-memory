@@ -1190,6 +1190,7 @@ dupla**: ative primeiro no servidor e depois no cliente:
    ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
+   ai-memory install-hooks --agent omp --capture-assistant --apply
    ```
 
 O cliente higieniza (padrões embutidos) e trunca o trecho antes que ele
@@ -1199,8 +1200,8 @@ permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` pr
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
 --apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
 nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
-sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`) e Pi
-(`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
+sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`), Junie,
+OMP (`--agent omp`) e Pi (`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
 compatibilidade. O Pi e o Antigravity CLI obtêm a resposta de forma diferente dos demais —
 o Pi não tem um campo bruto do assistente, então sua extensão lê a mensagem final
 `role: "assistant"` da sessão salva e a envia via pipe pelo binário nativo `ai-memory hook`
@@ -2823,6 +2824,16 @@ carregadas na inicialização. A CLI do ai-memory aceita `--client omp` (ou
 `--client oh-my-pi`) para MCP e `--agent omp` (ou `--agent oh-my-pi`)
 para hooks; ambos visam a superfície nativa de integração `.omp` do OMP.
 
+Para capturar um trecho higienizado da resposta final do agente principal,
+ative `capture_assistant = true` no servidor, reinicie-o, execute
+`ai-memory install-hooks --agent omp --capture-assistant --apply` e reinicie o
+OMP. A extensão usa apenas o texto visível de um `message_end` novo e
+concluído, nunca o histórico repetido em `agent_end.messages`. Ela envia esse
+texto ao hook nativo, que o higieniza antes do spool ou da transmissão. Sem a
+opção, sem uma resposta elegível ou sem o executável nativo, a extensão envia
+apenas os metadados do Stop. Veja acima a dupla opção e as notas de
+privacidade.
+
 O OMP executa subagentes (a ferramenta task, eval `agent()`, clones `/tan`) dentro do seu
 próprio processo e carrega a extensão em cada um. A extensão lê o
 agente a partir do qual uma sessão é executada no `ctx.agent` do OMP (OMP 18.3.2 e posteriores) e envia os
@@ -3505,6 +3516,8 @@ O ai-memory opera em três níveis de intensidade:
 | **+ Reutilização de credenciais Codex** | Os mesmos recursos de LLM usando o login pertencente à CLI do Codex sem copiar ou deter seu token de atualização | `AI_MEMORY_LLM_PROVIDER=codex` + uma CLI do Codex autenticada | Usa sua assinatura do ChatGPT |
 | **+ GitHub Copilot** | Os mesmos recursos de LLM usando uma assinatura do GitHub Copilot | `AI_MEMORY_LLM_PROVIDER=copilot` + `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN` | Usa sua assinatura do Copilot |
 | **+ Assinatura Cursor** | Os mesmos recursos de LLM usando a CLI do Cursor Agent conectada. Somente leitura `--mode ask`; não passa `--yolo` | `AI_MEMORY_LLM_PROVIDER=cursor` + `agent` no `PATH` (ou `AI_MEMORY_CURSOR_AGENT`) | Usa sua assinatura do Cursor |
+| **+ Créditos Google Cloud** | Os mesmos recursos de LLM com Gemini pelo Vertex AI, cobrados em um projeto do Google Cloud para que os créditos do Cloud o paguem | `AI_MEMORY_LLM_PROVIDER=vertex` + `gcloud auth application-default login` (ou `GOOGLE_APPLICATION_CREDENTIALS`) + `GOOGLE_CLOUD_PROJECT` | Cobrado no seu projeto do Google Cloud |
+| **+ Créditos AWS** | Os mesmos recursos de LLM com qualquer modelo de chat do Bedrock (Claude, Nova, Llama, Mistral, …), cobrados em uma conta AWS para que os créditos da AWS o paguem | `AI_MEMORY_LLM_PROVIDER=bedrock` + `AWS_BEARER_TOKEN_BEDROCK` (uma chave de API do Bedrock) + `AWS_REGION` | Cobrado na sua conta AWS |
 | **+ Reranking por LLM** | No máximo uma passada de relevância sobre até 30 candidatos delimitados de busca de projeto/escopos; a ordem normal é preservada em respostas inválidas, falhas, com tempo limite esgotado ou saturação de concorrência | `AI_MEMORY_RERANKER=llm` + qualquer provedor LLM configurado | Uma chamada de LLM por consulta elegível, no máximo quatro simultaneamente |
 | **+ Recuperação híbrida** | Adiciona similaridade de cosseno vetorial ao RRF de FTS5 + entidade + grafo. Melhor recall em consultas parafraseadas | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `OPENAI_API_KEY` (ou `EMBEDDING_API_KEY`) | ~$0.0001 / página no backfill |
 
@@ -3522,6 +3535,8 @@ Se você definir apenas o provedor, o ai-memory escolhe um padrão sensato:
 | `AI_MEMORY_LLM_PROVIDER=copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat. O ai-memory armazena um token de usuário do GitHub em `<data_dir>/auth.json`, troca-o por um token de API de curta duração do Copilot e o renova antes de expirar. |
 | `AI_MEMORY_LLM_PROVIDER=cursor` | `cursor-grok-4.6-high` | Assinatura Cursor via `agent --print --mode ask --trust`. Sem chave de API e sem `--yolo`. Este id é "Grok 4.6" em `agent --list-models`. Substitua o binário com `AI_MEMORY_CURSOR_AGENT`. Qualquer outro id dessa lista funciona como `AI_MEMORY_LLM_MODEL`. |
 | `AI_MEMORY_LLM_PROVIDER=gemini` | `gemini-3.5-flash` | Opção hospedada do Google com um nível gratuito generoso. O ai-memory desativa o raciocínio dinâmico padrão do Gemini 3.5 Flash para que tokens de pensamento ocultos não truncem JSON estrito. Defina `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`). |
+| `AI_MEMORY_LLM_PROVIDER=vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini pelo Vertex AI, cobrados em um projeto do Google Cloud (os créditos do Cloud se aplicam; não cobrem o AI Studio). Autentica com `gcloud auth application-default login` ou uma chave de conta de serviço em `GOOGLE_APPLICATION_CREDENTIALS`. `GOOGLE_CLOUD_PROJECT` escolhe o projeto e `GOOGLE_CLOUD_LOCATION` a região (padrão `global`). Veja [Provedores de LLM](llm-providers.md). |
+| `AI_MEMORY_LLM_PROVIDER=bedrock` | `global.openai.gpt-6-luna` | Amazon Bedrock pela API Converse, cobrado em uma conta AWS. O GPT-6 Luna por seu perfil de inferência global é o padrão de baixo custo; qualquer modelo Converse ou perfil de inferência funciona como `AI_MEMORY_LLM_MODEL`, como `global.anthropic.claude-haiku-5-5`. Autentica com uma chave de API do Bedrock em `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` escolhe a região. Veja [Provedores de LLM](llm-providers.md). |
 | `AI_MEMORY_LLM_PROVIDER=opencode` | `mimo-v2.6-flash` | API em nuvem do [OpenCode](https://opencode.ai). O padrão é o endpoint **Go**, `opencode.ai/zen/go/v1`, um subconjunto de modelos otimizado para custos. Modelos Responses publicados, incluindo GPT-5.6 Luna e GPT-6 Luna, usam `/responses`; modelos Claude e Qwen Messages compatíveis usam `/messages`. MiniMax M3/M2.7 e Qwen3.8 Max usam Messages no Go e Chat Completions no Zen; modelos Go Muse Contributor usam Responses. Alterar a URL base seleciona novamente o transporte e preserva as configurações da requisição. Consulte as tabelas de endpoints do [Go](https://opencode.ai/docs/go/#endpoints) e [Zen](https://opencode.ai/docs/zen/#endpoints). Para o catálogo completo do **Zen**, defina `AI_MEMORY_LLM_BASE_URL=https://opencode.ai/zen/v1` mais um `AI_MEMORY_LLM_MODEL` dele, como `claude-sonnet-5-5`; o id do modelo padrão é o do Go. As requisições identificam o ai-memory por versão e reutilizam um cabeçalho de sessão em tentativas relacionadas. Ambos os endpoints aceitam `OPENCODE_API_KEY` (chave de `opencode.ai/auth`). Alias: `opencode-zen` (histórico); ele seleciona o Go como os outros, e o endpoint é escolhido pela URL base, não pelo alias, sem troca automática de produto de faturamento. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` | `text-embedding-3-small` (1536-dim) | 5× mais econômico do que `-3-large` com perda marginal de recall. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://openrouter.ai/api/v1` | `openai/text-embedding-3-small` via [OpenRouter](https://openrouter.ai) | Usa `EMBEDDING_API_KEY`, caso contrário reutiliza `LLM_API_KEY` ou `OPENAI_API_KEY`, com o cliente de embedding compatível com a OpenAI. |

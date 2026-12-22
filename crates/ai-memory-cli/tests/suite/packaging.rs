@@ -1010,6 +1010,11 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "AWS_BEARER_TOKEN_BEDROCK",
     "AWS_REGION",
     "AWS_DEFAULT_REGION",
+    // Vertex AI (#3122).
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUDSDK_CONFIG",
 ];
 
 #[test]
@@ -1101,6 +1106,10 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "QWEN_HOME",
         "QWEN_RUNTIME_DIR",
         "PI_CODING_AGENT_DIR",
+        // Not agent roots, but host paths the Linux helper must see as
+        // /host-home/... all the same (#3122).
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
     ];
     let expected_name_only_relocation_vars = [
         "HERMES_DATA_DIR_SUFFIX",
