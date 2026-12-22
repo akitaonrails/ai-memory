@@ -92,6 +92,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Omitted generated slide numbers from PPTX speaker notes. A slide with no
   text or notes no longer imports its slide number as speaker notes. (#3090)
 
+### Fixed
+
+- Honored the web search's All projects selection when an empty `scope`
+  appears alongside older `workspace` and `project` query parameters. (#3091)
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed
