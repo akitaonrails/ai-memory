@@ -1846,6 +1846,53 @@ fn wrapper_updates_and_install_docs_use_verified_release_assets() {
     assert!(!hook_installer.contains("raw.githubusercontent.com"));
 }
 
+/// The mawk in Debian 12 and Ubuntu 22.04 (1.3.4 20200120) reads `{N}` in an
+/// awk regex as literal text, so `[a-f0-9]{64}` never matched a real digest and
+/// the checksum gates refused every valid release (#3141). CI's mawk is newer
+/// and cannot see the break, so keep interval expressions out of these scripts
+/// entirely: their checksum checks use `length()` instead.
+#[test]
+fn checksum_scripts_avoid_awk_interval_expressions() {
+    for path in ["bin/ai-memory", "scripts/install-hooks.sh"] {
+        let source = read_repo(path);
+        for (index, line) in source.lines().enumerate() {
+            assert!(
+                interval_expression(line).is_none(),
+                "{path}:{} uses an interval expression, which Debian 12 mawk reads literally: {line}",
+                index + 1
+            );
+        }
+    }
+}
+
+/// Finds a `{N}`, `{N,}` or `{N,M}` quantifier that is not a shell `${N}`.
+fn interval_expression(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    (0..bytes.len()).find(|&start| {
+        if bytes[start] != b'{' || (start > 0 && bytes[start - 1] == b'$') {
+            return false;
+        }
+        let rest = &line[start + 1..];
+        let Some(end) = rest.find('}') else {
+            return false;
+        };
+        let body = &rest[..end];
+        let (low, high) = body.split_once(',').unwrap_or((body, ""));
+        !low.is_empty()
+            && low.bytes().all(|b| b.is_ascii_digit())
+            && high.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+#[test]
+fn interval_expression_scanner_flags_quantifiers_only() {
+    assert!(interval_expression("awk '/sha256:[a-f0-9]{64}/'").is_some());
+    assert!(interval_expression("grep -E '^[0-9]{1,3}$'").is_some());
+    assert!(interval_expression("x{2,}").is_some());
+    assert!(interval_expression("echo \"${10}\" { print $1 }").is_none());
+    assert!(interval_expression("length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/").is_none());
+}
+
 /// `install.ps1` runs only on Windows CI; these source checks keep its safety
 /// properties visible to every platform's gate: the checksum is compared
 /// before anything is unpacked, archive entries escaping the install dir are
