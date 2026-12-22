@@ -432,7 +432,9 @@ session locator. See [managed workstream rename
 behavior](managed-workstreams.md#project-and-directory-renames) before
 physically renaming a checkout that has native sessions.
 After a successful CLI rename, the client also rekeys its local `show` checkout
-link. A direct `/admin/rename-project` request cannot update other machines'
+link and points this client's saved project bindings at the new name. A
+checkout renamed before this release recovers after one `ai-memory run` in it.
+A direct `/admin/rename-project` request cannot update other machines'
 client registries; the next successful managed `run` from a checkout refreshes
 its link.
 
