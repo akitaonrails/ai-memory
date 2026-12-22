@@ -17,6 +17,8 @@ version in [`docs/changelog/`](docs/changelog/):
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3143)
 
+## [3.8.1] - 2026-12-22
+
 ### Security
 
 - The Windows release now ships an Authenticode-signed `ai-memory.exe`, with a
@@ -9207,7 +9209,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.0...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...HEAD
+[3.8.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.1
 [3.8.0]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.0
 [3.7.8]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.8
 [3.7.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.7
