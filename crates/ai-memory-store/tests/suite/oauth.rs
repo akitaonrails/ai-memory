@@ -468,6 +468,65 @@ async fn expired_codes_and_tokens_are_pruned_on_issue() {
     assert_eq!(count("SELECT COUNT(*) FROM oauth_tokens"), 2);
 }
 
+/// Without this the three tables only grow: every connection leaves a used
+/// code and a grant row behind, revoked or not. An issue drops revoked
+/// grants, grants whose every token expired, their tokens, and the used codes
+/// that pointed at them, and keeps a live connection whole.
+#[tokio::test]
+async fn revoked_and_expired_grants_and_their_codes_are_pruned_on_issue() {
+    let f = fixture().await;
+    let (live, _) = connect(&f, OAuthSignIn::Password).await;
+    let (revoked, _) = connect(&f, OAuthSignIn::Password).await;
+    let (expired, _) = connect(&f, OAuthSignIn::Password).await;
+    let conn = raw(&f);
+    conn.execute(
+        "UPDATE oauth_grants SET revoked_at = 1 WHERE id = ?1",
+        params![revoked.as_bytes().as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE oauth_tokens SET expires_at = 2 WHERE grant_id = ?1",
+        params![expired.as_bytes().as_slice()],
+    )
+    .unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM oauth_grants"), 3);
+    assert_eq!(count("SELECT COUNT(*) FROM oauth_codes"), 3);
+    assert_eq!(count("SELECT COUNT(*) FROM oauth_tokens"), 6);
+
+    f.store
+        .writer
+        .insert_oauth_code(code_hash(), new_code(&f, OAuthSignIn::Password))
+        .await
+        .unwrap();
+
+    let ids = |sql: &str| -> Vec<Vec<u8>> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let live = live.as_bytes().to_vec();
+    assert_eq!(ids("SELECT id FROM oauth_grants"), vec![live.clone()]);
+    assert_eq!(
+        ids("SELECT grant_id FROM oauth_tokens"),
+        vec![live.clone(), live.clone()],
+        "only the live grant's pair is left"
+    );
+    // The live grant's used code stays (a replay must still revoke it), and
+    // so does the code this issue just stored.
+    assert_eq!(
+        ids("SELECT grant_id FROM oauth_codes WHERE used_at IS NOT NULL"),
+        vec![live]
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM oauth_codes WHERE used_at IS NULL"),
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_code_replayed_after_expiry_still_revokes_its_grant() {
     let f = fixture().await;
@@ -487,9 +546,14 @@ async fn a_code_replayed_after_expiry_still_revokes_its_grant() {
     assert!(matches!(outcome, ExchangeOutcome::Issued { .. }));
     assert!(lookup(&f, first.access).await);
 
-    // Another issue long after the first code expired triggers the prune.
+    // Another issue after the first code and access token expired, while the grant's refresh
+    // token still lives, triggers the prune. (Once every token has expired
+    // the prune drops the grant and its used code: nothing is left to revoke.)
     let mut conn = raw(&f);
-    let later = i64::MAX / 4;
+    let issued_at: i64 = raw(&f)
+        .query_row("SELECT created_at FROM oauth_grants", [], |r| r.get(0))
+        .unwrap();
+    let later = issued_at + 2 * ACCESS_TOKEN_TTL_SECS * 1_000_000;
     crate::oauth::insert_authorization_code(
         &mut conn,
         later,

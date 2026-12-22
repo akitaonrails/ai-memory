@@ -446,10 +446,12 @@ refresh token is stored at all, used or not. One that is not gets
 
 When the writer issues a code or a token, it deletes the expired codes nobody
 used and the expired tokens. A used code is kept even after it expires, so a
-late replay still finds it and revokes the grant it produced; that leaves one
-code row per connection ever made. Grant rows are never deleted: a revoked
-grant stays for the audit trail and for replay detection. There is no
-scheduler, and the tables are not bounded.
+late replay still finds it and revokes the grant it produced. The same
+transaction then deletes up to 256 grants that are revoked or have no token
+left (their tokens go by `ON DELETE CASCADE`; a grant created in that
+transaction is spared), and up to 256 used codes whose grant is gone, since a
+replay of one has nothing left to revoke. There is no scheduler; the bounded
+deletes keep the tables near the number of live connections.
 
 ### Accepting the token on `/mcp`
 

@@ -178,11 +178,12 @@ waits longer than the 5 second timeout for a free slot fails, and a failed
 resolution is remembered for 60 seconds (at most 64 entries), so the same bad
 `client_id` is not fetched again within that minute.
 
-Expired unused codes and expired tokens are deleted when the server issues new
-ones. A used code stays, so a late replay still revokes the grant it produced,
-and grant rows are never deleted: a revoked grant stays for the audit trail.
-The tables therefore grow by one code row and one grant row per connection ever
-made.
+Each time the server issues a code or a token, it deletes the expired codes
+nobody used and the expired tokens. In the same transaction it deletes up to
+256 grants that are revoked or have no token left, and up to 256 used codes
+whose grant is gone. A used code stays as long as its grant, so a late replay
+still revokes the connection it produced. The tables therefore hold the live
+connections and little else.
 
 ## Revocation
 

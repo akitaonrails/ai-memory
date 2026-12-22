@@ -201,8 +201,10 @@ operator action, both on by default:
 With `serve --enable-oauth`, expired unused authorization codes and expired
 tokens are deleted whenever the server issues new ones. Each connection's grant
 row (the user, the client's id and name, the sign-in method and its timestamps,
-including the last use) and its used code are kept, revoked or not, for the
-audit trail and replay detection ([`docs/oauth.md`](docs/oauth.md)).
+including the last use) and its used code are kept while the connection lives,
+for replay detection. The same issue deletes revoked grants, grants whose every
+token has expired, and the used codes of grants that are gone
+([`docs/oauth.md`](docs/oauth.md)).
 
 Everything else persists until removed. Deletion is filesystem-level: removing
 the data directory removes everything in it. For scoped deletion, a per-project

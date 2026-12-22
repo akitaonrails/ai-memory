@@ -166,9 +166,13 @@ fn uuid_from_blob(bytes: &[u8], idx: usize) -> rusqlite::Result<Uuid> {
     })
 }
 
-/// Drop expired unused codes and expired tokens. Called from the same
-/// transaction that inserts new ones. There is no scheduler, and the tables
-/// are not bounded: used codes and grant rows are kept.
+/// Rows each bounded prune statement removes per call, so a backlog drains
+/// over a few issues instead of in one long transaction on the writer thread.
+const PRUNE_BATCH: i64 = 256;
+
+/// Drop expired unused codes, expired tokens, dead grants and the used codes
+/// of grants that are gone. Called from the same transaction that inserts new
+/// rows; there is no scheduler.
 fn prune_expired(conn: &Connection, now: i64) -> StoreResult<()> {
     // A used code stays (one row per grant) so a late replay still finds it and
     // revokes its grant; only codes nobody redeemed are dropped.
@@ -180,6 +184,30 @@ fn prune_expired(conn: &Connection, now: i64) -> StoreResult<()> {
     // mint anything, and keeping every rotated token would grow the table on
     // each refresh.
     conn.execute("DELETE FROM oauth_tokens WHERE expires_at < ?1", [now])?;
+    // A revoked grant never mints again, and neither does one whose every
+    // token has expired (no refresh token is left to rotate). Its tokens go
+    // with it through `ON DELETE CASCADE`. `created_at < now` spares the grant
+    // an exchange in this same transaction just created, whose tokens are
+    // inserted after the prune.
+    conn.execute(
+        "DELETE FROM oauth_grants WHERE rowid IN ( \
+             SELECT g.rowid FROM oauth_grants g \
+             WHERE g.created_at < ?1 \
+               AND (g.revoked_at IS NOT NULL \
+                    OR NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id)) \
+             LIMIT ?2)",
+        params![now, PRUNE_BATCH],
+    )?;
+    // A used code is kept only so a replay can revoke its grant; once the
+    // grant is gone there is nothing left to revoke.
+    conn.execute(
+        "DELETE FROM oauth_codes WHERE rowid IN ( \
+             SELECT c.rowid FROM oauth_codes c \
+             WHERE c.used_at IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.id = c.grant_id) \
+             LIMIT ?1)",
+        [PRUNE_BATCH],
+    )?;
     Ok(())
 }
 
