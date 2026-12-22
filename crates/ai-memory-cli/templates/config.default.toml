@@ -69,7 +69,7 @@ log_level = "info"
 # hook_rate_burst = 0.0
 
 # Server-side half of the assistant/Stop capture opt-in (#196). When true, the
-# server persists a Claude Code, Codex, OpenCode 2, Antigravity CLI, or Pi Stop
+# server persists a Claude Code, Codex, OpenCode 2, Antigravity CLI, Junie, OMP, or Pi Stop
 # event's final assistant turn (sanitized and capped by
 # `assistant_excerpt_max_bytes`, 2 KB by default) as the Stop body. OFF by
 # default: assistant text is privacy-sensitive — it can quote code, secrets, or

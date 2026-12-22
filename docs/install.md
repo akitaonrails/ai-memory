@@ -1233,6 +1233,7 @@ opt-in**: enable the server first, then the client:
    ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
+   ai-memory install-hooks --agent omp --capture-assistant --apply
    ```
 
 The client sanitizes (built-in patterns) and truncates the excerpt before it
@@ -1243,7 +1244,8 @@ an existing opt-in. To remove it, run `ai-memory uninstall --only hooks
 --apply --yes`, then reinstall without the flag. `--capture-assistant` supports
 Claude Code, Codex, OpenCode 2 (`--agent opencode`, or `--agent opencode2`
 without probing), Antigravity CLI (`--agent antigravity-cli`, alias `antigravity`),
-and Pi (`--agent pi`) on native hook platforms. The installer rejects the flag for
+Junie, OMP (`--agent omp`), and Pi (`--agent pi`) on native hook platforms.
+The installer rejects the flag for
 other agents or when using the compatibility scripts. Pi and Antigravity CLI reach
 the reply differently from Claude Code and Codex — Pi has no raw assistant field, so its extension reads the final
 `role: "assistant"` message from the saved session and pipes it through the native `ai-memory hook`
@@ -2913,6 +2915,15 @@ Restart OMP after installing or changing the extension; extensions are
 loaded at startup. The ai-memory CLI accepts `--client omp` (or
 `--client oh-my-pi`) for MCP and `--agent omp` (or `--agent oh-my-pi`)
 for hooks; both target OMP's native `.omp` integration surface.
+
+To capture a sanitized excerpt of the main agent's final reply, enable
+`capture_assistant = true` on the server, restart it, then run
+`ai-memory install-hooks --agent omp --capture-assistant --apply` and restart
+OMP. The extension consumes only visible text from a fresh, completed
+`message_end`, not the history replayed in `agent_end.messages`. It pipes
+that text to the native hook for sanitization before spooling or transmission.
+Without the opt-in, an eligible reply, or the native executable, the extension
+sends only Stop metadata. See the double opt-in and privacy notes above.
 
 OMP runs subagents (the task tool, eval `agent()`, `/tan` clones) inside its
 own process and loads the extension into each one. The extension reads the

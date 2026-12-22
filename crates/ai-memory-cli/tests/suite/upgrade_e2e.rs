@@ -1022,7 +1022,7 @@ mod slow {
         fn write_old_owned(home: &Path, agent: &str) {
             let path = generated_path(home, agent);
             fs::create_dir_all(path.parent().expect("generated parent")).expect("mkdir generated");
-            let assistant = if agent == "opencode2" {
+            let assistant = if matches!(agent, "opencode2" | "omp") {
                 "const CAPTURE_ASSISTANT = true;\n"
             } else {
                 ""
@@ -1131,9 +1131,10 @@ mod slow {
                 "{agent} lost capture mode"
             );
         }
-        let opencode2 =
-            fs::read_to_string(generated_path(home.path(), "opencode2")).expect("read OpenCode 2");
-        assert!(opencode2.contains("const CAPTURE_ASSISTANT = true;"));
+        for agent in ["opencode2", "omp"] {
+            let content = fs::read_to_string(generated_path(home.path(), agent)).unwrap();
+            assert!(content.contains("const CAPTURE_ASSISTANT = true;"));
+        }
         assert_eq!(
             fs::read_to_string(generated_path(home.path(), "opencode"))
                 .expect("read unowned plugin"),
