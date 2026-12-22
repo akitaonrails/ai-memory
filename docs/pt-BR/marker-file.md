@@ -44,7 +44,12 @@ raiz do checkout mais próxima (arquivo ou diretório `.git`); fora de um checko
 é verificado. Marcadores mais próximos sobrepõem os mais externos. Quando um marcador é encontrado,
 scripts de hook também encaminham o `cwd` atual e a identidade remota normalizada para que
 marcadores contendo apenas o espaço de trabalho resolvam o projeto canônico pelo caminho do repositório, com
-`basename(cwd)` retido apenas quando nenhum remoto válido existir.
+`basename(cwd)` retido apenas quando nenhum remoto válido existir. Um remoto é
+válido quando é normalizado e o servidor aceita o resultado: espaço em branco
+ou um segmento vazio no caminho, ou mais de 512 bytes, fazem o servidor
+ignorá-lo, e então a captura dos hooks e os comandos da CLI usam o nome da
+pasta. Só conta o primeiro remoto que é normalizado; um `upstream` rejeitado
+não recorre ao `origin`.
 
 Um marcador cujo único conteúdo seja uma seção `[capture]` (veja
 [Exclusões de captura](#exclusões-de-captura) abaixo) é **transparente** para essa

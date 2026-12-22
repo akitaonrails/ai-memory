@@ -44,7 +44,12 @@ nearest checkout root (`.git` file or directory); outside a checkout, only cwd
 itself is checked. Closer markers override outer ones. When a marker is found,
 hook scripts also forward the current `cwd` and normalized remote identity so
 workspace-only markers resolve the canonical repository-path project, with
-`basename(cwd)` retained only when no valid remote exists.
+`basename(cwd)` retained only when no valid remote exists. A remote is valid
+when it normalizes and the server accepts the result: whitespace or an empty
+segment in the path, or more than 512 bytes, makes the server ignore it, and
+hook capture and the CLI commands then both use the folder name. Only the
+first remote that normalizes counts; a rejected `upstream` does not fall
+back to `origin`.
 
 A marker whose only content is a `[capture]` section (see
 [Capture exclusions](#capture-exclusions) below) is **transparent** to this

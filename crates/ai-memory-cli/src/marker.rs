@@ -948,16 +948,22 @@ pub(crate) fn routing_selection_with_home(
     }))
 }
 
+/// The checkout's git-remote identity as the server will accept it, or `None`
+/// when there is none or the server would drop it.
+///
+/// Hook capture sends the first remote that normalises (`upstream`, then
+/// `origin`), and the server runs it through [`accept_wire_identity`]: one it
+/// rejects (a space in the path, over 512 bytes) routes by folder name, and
+/// the server does not try `origin` instead. Applying the same check here,
+/// after the same pick, keeps the thin CLI commands on the project capture
+/// writes to (#3147).
 pub(crate) fn discover_remote_identity(cwd: &str) -> Option<RepositoryIdentity> {
     let (upstream, origin) = ai_memory_consolidate::read_identity_remotes(Path::new(cwd));
     [upstream.as_deref(), origin.as_deref()]
         .into_iter()
         .flatten()
         .find_map(ai_memory_core::repository_identity::normalize_remote_url)
-        .map(|identity| RepositoryIdentity {
-            identity,
-            source: IdentitySource::GitRemote,
-        })
+        .and_then(|identity| accept_wire_identity(&identity, IdentitySource::GitRemote.as_str()))
 }
 
 /// Derive a project name from the **main** repository root, so linked
