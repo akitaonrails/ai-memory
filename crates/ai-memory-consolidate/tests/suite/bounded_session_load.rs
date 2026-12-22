@@ -515,10 +515,10 @@ async fn uniform_session_selection_is_byte_identical_to_the_old_full_load_path()
     assert_eq!(new.temperature, oracle.temperature);
 }
 
-/// Same guarantee for the batch (multi-page) request builder, including a
-/// bulk case where the character budget prunes the selection.
+/// The batch builder still agrees byte for byte except where the old
+/// projection clipped the footer instead of making room for it.
 #[tokio::test]
-async fn batch_prompt_is_byte_identical_to_the_old_full_load_path() {
+async fn batch_prompt_matches_the_old_full_load_path_except_for_footer_space() {
     for (count, bulk) in [(100usize, false), (300, false), (300, true)] {
         let tmp = TempDir::new().unwrap();
         let (store, wiki, ws, proj, sid) = seeded_fixture(tmp.path(), count, bulk, true).await;
@@ -556,6 +556,27 @@ async fn batch_prompt_is_byte_identical_to_the_old_full_load_path() {
         let captured = requests.lock().unwrap();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].system, oracle.system);
+        if bulk {
+            // The old clip filled the budget exactly. Reserve the final
+            // footer up front and let the frozen selector independently
+            // pick the remaining blocks with that smaller allowance.
+            let old = &oracle.messages[0].content;
+            assert!(old.contains("[projection text truncated to budget"));
+            let (prefix, dump) = old.split_at(old.find("\n--- observation 1/").unwrap());
+            let new = &captured[0].messages[0].content;
+            let footer = &new[new.rfind("\n[").unwrap()..];
+            assert!(footer.contains("observations omitted from batch consolidation"));
+            let block_budget = dump.chars().count() - footer.chars().count();
+            let expected = frozen::project_observations(
+                &observations,
+                &frozen::ObservationProjectionConfig::new(block_budget, 256, 3_000)
+                    .with_context_label("batch consolidation"),
+            );
+            assert!(expected.selected_count < 256);
+            assert_eq!(new, &format!("{prefix}{}", expected.text));
+            assert!(new.chars().count() <= old.chars().count());
+            continue;
+        }
         assert_eq!(
             captured[0].messages[0].content,
             oracle.messages[0].content,
@@ -565,14 +586,6 @@ async fn batch_prompt_is_byte_identical_to_the_old_full_load_path() {
                 &oracle.messages[0].content
             )
         );
-        if bulk {
-            assert!(
-                !captured[0].messages[0]
-                    .content
-                    .contains("selected 256 of 300"),
-                "bulk batch case must prune below the cap"
-            );
-        }
     }
 }
 
@@ -1310,8 +1323,8 @@ async fn duration_preflight_matches_the_old_refusal() {
 /// The frozen base projection at the sample-cap edges — exactly at the cap
 /// (in-memory branch), one row over and well over it (streaming branch) —
 /// with the residue on and the residue budget swept through 4096, 65536
-/// and 1_000_000 chars, mixed and uniform sessions alike: the new snapshot
-/// path must agree with the old full-load rule on selection and text.
+/// and 1_000_000 chars. At the tightest boundary, charging the marker
+/// before mining residue can displace one more block.
 #[tokio::test]
 async fn projection_at_the_256_257_edges_and_residue_budgets_matches_the_frozen_base() {
     for (count, uniform) in [(256usize, false), (257, false), (300, false), (300, true)] {
@@ -1327,6 +1340,7 @@ async fn projection_at_the_256_257_edges_and_residue_budgets_matches_the_frozen_
             );
             let current_cfg =
                 ObservationProjectionConfig::new(budget, 256, 64).with_verbatim_residue(true);
+            let in_memory = crate::projection::project_observations(&observations, &current_cfg);
             let (current, _stats) = store
                 .reader
                 .read_session_observations_in_scope(ws, proj, sid, move |snap| {
@@ -1335,6 +1349,24 @@ async fn projection_at_the_256_257_edges_and_residue_budgets_matches_the_frozen_
                 .await
                 .unwrap()
                 .expect("rows must project, not fail closed");
+            assert_eq!(current.text, in_memory.text);
+            assert_eq!(current.source_ids, in_memory.source_ids);
+            if count == 300 && budget == 4096 {
+                assert_eq!(current.selected_count + 1, frozen.selected_count);
+                assert!(
+                    current
+                        .selected_indices
+                        .iter()
+                        .all(|idx| frozen.selected_indices.contains(idx))
+                );
+                assert!(current.text.chars().count() <= budget);
+                assert!(current.text.contains("body:\ndone\n\n["));
+                assert!(!current.text.contains("projection text truncated"));
+                if !uniform {
+                    assert!(current.text.contains("src/long/file-244.rs"));
+                }
+                continue;
+            }
             assert_eq!(
                 current.selected_indices, frozen.selected_indices,
                 "selection drift at count={count} budget={budget}"
@@ -2050,7 +2082,13 @@ mod slow {
             )
             .unwrap();
         for idx in 0..count {
-            let (kind, title, body, importance) = fixture_row(idx, count, false);
+            // This oracle tests unchanged selection at scale. Give the
+            // latest Stop a score that wins a slot under both policies.
+            let (kind, title, body, importance) = if idx == count - 2 {
+                ("stop", "stop".into(), "final decision".into(), 10)
+            } else {
+                fixture_row(idx, count, false)
+            };
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&(idx as u64).to_be_bytes());
             id[8..16].copy_from_slice(&((idx as u64).wrapping_mul(7919)).to_be_bytes());

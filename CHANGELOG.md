@@ -17,6 +17,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
 
+- Kept the latest nonblank assistant Stop excerpt in consolidation and
+  auto-improve prompts when sampling long sessions. The projection now
+  reserves room for its footer so it cannot cut off an answer that fits. (#3150)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
