@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the container wrapper and standalone hook installer rejecting valid
+  checksums on systems with older mawk, including Debian 12. The wrapper
+  also detects outdated per-platform images on those systems again. (#3141)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security
