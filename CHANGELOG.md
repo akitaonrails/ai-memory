@@ -16,42 +16,46 @@ version in [`docs/changelog/`](docs/changelog/):
 - Sped up native session scans in `ai-memory doctor` and `ai-memory run`.
   Validating each session ID used to recompile the same built-in patterns
   for every transcript. (#3107)
-- Fixed a panic in `ai-memory doctor` when an agent updated a transcript
-  while the command was sorting sessions. Session scans now read each
-  timestamp once so an active writer cannot change the sort order. (#3101)
+- Fixed a panic in `ai-memory doctor`, `ai-memory run` and `ai-memory show`
+  when an agent updated a transcript or project folder while the command was
+  sorting them. Each scan now reads every timestamp once, so an active writer
+  cannot change the sort order. (#3096, #3101)
 - Fixed `ai-memory run gemini` and `backfill --session` missing a linked
   Gemini CLI session after 2,000 newer transcripts accumulated across projects.
   The lookup now checks the short ID in the filename first and still verifies
   the full session ID and checkout. (#3105)
 - Fixed the shell hooks taking `cwd` or `workspace_roots` from tool input or
-  output when it appeared before the event’s own path. Only top-level fields
+  output when it appeared before the event's own path. Only top-level fields
   now select the checkout, regardless of key order. (#3099)
 - Fixed the opt-in file index recording the wrong file for Pi reads such as
   `@src/report.txt` when both `src/report.txt` and `@src/report.txt` exist.
   Pi opens `src/report.txt` in that case. OMP still prefers the literal path. (#3085)
 - Fixed `ai-memory init --force` reporting the download for the old config.
   The notice now reflects the replacement file and any embedding settings
-  supplied by the environment. (#2772, #3079)
+  supplied by the environment. (#3079)
 - Fixed `ai-memory setup --web --absolute-paths` ignoring the flag when
   applying the plan. The wizard now installs hooks with absolute paths just
   like terminal setup. Without the flag, portable paths still use `$HOME`. (#3081)
+- Honored `--path` in `ai-memory read-page` when the ignored positional query
+  is empty or whitespace-only. (#3093)
 - Preserved the server's file path indexing counters and their start time
   in `ai-memory status --json`. Older servers that omit them still produce
-  the same output. (#1843)
+  the same output. (#3103)
 - Kept native memory paths, file counts and capture status visible in
   `ai-memory doctor` when run from a subdirectory with no coverage row
   for the agent. The JSON report already included these stores. (#3104)
 - Fixed `ai-memory continue` skipping an unchanged checkout after
-  `rename-project`. The local link and the saved project ID binding now
-  agree on the new name even when the directory still has the old name. (#3087)
-- Stopped `ai-memory run --jail` from re-running auto-wiring inside `ai-jail`'s
-  ephemeral private home. The jailed re-exec now receives
-  `AI_MEMORY_RUN_AUTOWIRE=false`, and auto-wiring preserves existing
-  `mcp-bridge` entries instead of downgrading them to static HTTP entries with
-  an inline token when running without `[auth].bearer_token_file`. Previously,
-  a jailed launch without `--no-autowire` could overwrite host harness MCP
-  configs mounted via `--agent-state` (such as `~/.gemini/config/mcp_config.json`)
-  with a hardcoded jail token.
+  `rename-project`. The local link and the saved project binding now follow
+  the new name, keyed by the renamed project's ID. A checkout renamed with an
+  earlier release relinks after one `ai-memory run` in it, and `continue` now
+  says so. (#3087)
+- Stopped `ai-memory run` from auto-wiring inside `ai-jail`. Its private home
+  is not the harness's config home, and with an `[auth]` token only in the
+  environment, the rewrite could replace an `mcp-bridge` entry in a config
+  mounted with `--agent-state` by a static HTTP entry holding the token.
+  Jailed launches now skip auto-wiring, so wire each harness once without the
+  jail, and auto-wiring no longer replaces an `mcp-bridge` entry with one
+  that would hold a token. (#3097)
 - Fixed `ai-memory-eval retrieval` trying to copy a local model after a
   server override disabled embeddings. Model setup, caching and the report
   now follow the selected provider on each side of an A/B run. External
@@ -59,20 +63,22 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept project and workspace names in `memory_lint` findings for declared
   contradictions. When several projects used the same page path, a missing
   target in another project could make a local page look missing too. (#3088)
+- Repaired the Fedora system service link and the Portuguese install guide
+  link to running without Docker. (#3089)
+- Omitted generated slide numbers from PPTX speaker notes. A slide with no
+  text or notes no longer imports its slide number as speaker notes. (#3090)
 - Kept words together when importing DOCX files with phonetic guides. The
   importer now reads the base text without inserting the pronunciation of
   each character into the middle of the word. (#3106)
-- Preserved leading Markdown emphasis (`**Never**`, `*Always*`), CLI flags
-  (`--no-verify`), and non-heading `#`-prefixed prose in profile statements
-  and preference detection instead of stripping leading `*`, `-`, or `#`
-  characters. Profile statement extraction now also skips fenced code blocks
-  and uses CommonMark ATX heading detection, and sentence splitting peels
-  blockquote and list markers cleanly before scanning.
-- Preserved each mailbox tab's default state filter in `/web/inbox` instead of
-  carrying the default filter across tabs. Switching from the unfiltered
-  Received tab to Sent no longer hides claimed messages with `&state=pending`,
-  and switching back from unfiltered Sent no longer appends `&state=`; an
-  explicit `state` query parameter still stays sticky across both tabs.
+- Honored the web search's All projects selection when an empty `scope`
+  appears alongside older `workspace` and `project` query parameters. (#3091)
+- Corrected wikisync diff previews at the end of a file, preserving real blank
+  lines and reporting final-newline-only changes separately. (#3092)
+- Kept leading emphasis, CLI flags and `#123`-style prose intact in profile
+  statements, and stopped reading code blocks as statements. (#3110)
+- Kept each `/web/inbox` tab's own default state filter when switching
+  between Received and Sent; an explicit `state` filter still carries over.
+  (#3111)
 
 ## [3.7.8] - 2026-12-21
 
@@ -87,31 +93,6 @@ version in [`docs/changelog/`](docs/changelog/):
   directory's real path when it differs, used only for the run's own check:
   project routing and `[capture] ignore_paths` still see the reported path.
   Upgrade both the client and the server.
-
-### Fixed
-
-- Honored `--path` in `ai-memory read-page` when the ignored positional query
-  is empty or whitespace-only. (#3093)
-
-### Fixed
-
-- Repaired the Fedora system service link and the Portuguese install guide
-  link to running without Docker. (#3089)
-
-### Fixed
-
-- Omitted generated slide numbers from PPTX speaker notes. A slide with no
-  text or notes no longer imports its slide number as speaker notes. (#3090)
-
-### Fixed
-
-- Honored the web search's All projects selection when an empty `scope`
-  appears alongside older `workspace` and `project` query parameters. (#3091)
-
-### Fixed
-
-- Corrected wikisync diff previews at the end of a file, preserving real blank
-  lines and reporting final-newline-only changes separately. (#3092)
 
 ## [3.7.7] - 2026-12-21
 
