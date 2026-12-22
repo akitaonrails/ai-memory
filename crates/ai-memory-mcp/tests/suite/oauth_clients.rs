@@ -512,6 +512,76 @@ async fn cache_miss_fetches_per_origin_are_bounded_per_minute() {
     assert_eq!(shared.hits.load(Ordering::SeqCst), 31);
 }
 
+/// The document fetch must go straight to the allow-listed origin. Through a
+/// proxy inherited from the server's environment the request would leave by a
+/// route the operator never allow-listed, so the client ignores proxy
+/// variables. The child process gets `http_proxy` and friends aimed at a
+/// counting server; the document must still come from the origin.
+#[tokio::test]
+async fn documents_are_fetched_directly_never_through_an_inherited_proxy() {
+    const CHILD: &str = "AI_MEMORY_TEST_OAUTH_PROXY_CHILD";
+    const ORIGIN: &str = "AI_MEMORY_TEST_OAUTH_PROXY_ORIGIN";
+    if std::env::var_os(CHILD).is_some() {
+        let origin = std::env::var(ORIGIN).unwrap();
+        let meta = registry(&origin)
+            .resolve(&format!("{origin}/c.json"))
+            .await
+            .unwrap();
+        assert_eq!(meta.client_id, format!("{origin}/c.json"));
+        return;
+    }
+    let (origin, origin_shared) = serve(vec![("/c.json", json(GOOD))]).await;
+    let (proxy, proxy_shared) = serve(vec![("/c.json", json(GOOD))]).await;
+    let home = tempfile::tempdir().unwrap();
+    let child_origin = origin.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "integration::oauth_clients::documents_are_fetched_directly_never_through_an_inherited_proxy",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .envs(
+                ["SYSTEMROOT", "WINDIR"]
+                    .into_iter()
+                    .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
+            )
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env(CHILD, "1")
+            .env(ORIGIN, child_origin)
+            .env("http_proxy", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("https_proxy", &proxy)
+            .env("HTTPS_PROXY", &proxy)
+            .env("all_proxy", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env("no_proxy", "")
+            .env("NO_PROXY", "")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated proxy child failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        proxy_shared.hits.load(Ordering::SeqCst),
+        0,
+        "went through the proxy"
+    );
+    assert_eq!(origin_shared.hits.load(Ordering::SeqCst), 1);
+}
+
 /// A document host that holds every request until the test opens the gate,
 /// and records how many it held at once.
 struct Gated {

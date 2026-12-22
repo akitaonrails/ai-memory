@@ -145,6 +145,9 @@ impl ClientRegistry {
         origin_budget: usize,
     ) -> Self {
         let http = reqwest::Client::builder()
+            // A proxy inherited from the server's environment would carry the
+            // fetch by a route the operator never allow-listed.
+            .no_proxy()
             // A document that redirects could move the fetch to a host the
             // operator never allow-listed.
             .redirect(reqwest::redirect::Policy::none())

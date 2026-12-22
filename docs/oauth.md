@@ -161,8 +161,10 @@ tokens are stored only as SHA-256 hashes.
 The server fetches a client's metadata document only for a `client_id` under an
 origin in `oauth.client_origins`. A valid document is cached per `client_id` for
 10 minutes (at most 64 entries), so the sign-in POST normally reuses what the
-page fetched. The fetch has a 5 second timeout, follows no redirects and reads
-at most 64 KiB.
+page fetched. The fetch has a 5 second timeout, follows no redirects, reads
+at most 64 KiB and goes straight to the origin: it ignores `HTTP_PROXY`,
+`HTTPS_PROXY` and `ALL_PROXY`, so the server needs direct outbound HTTPS to
+each listed origin.
 
 Listing an origin trusts every document it serves, so a document may only name
 `https` redirect URIs on its own origin, plus loopback `http` URIs for apps on
