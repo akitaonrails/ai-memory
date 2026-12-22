@@ -470,3 +470,30 @@ async fn a_managed_codex_launch_stays_off_the_shared_daemon() {
         );
     }
 }
+
+/// Automatic session adoption rebuilds the launch plan as a Codex resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_codex_session_stays_off_the_shared_daemon() {
+    let fx = Fixture::start().await;
+    let sessions = fx.root.join("home/.codex/sessions/2026/10/05");
+    fs::create_dir_all(&sessions).unwrap();
+    append(
+        &sessions.join(format!("rollout-2026-10-05T20-43-00-{FIRST}.jsonl")),
+        &json!({"type": "session_meta", "payload": {"id": FIRST, "cwd": fx.root.join("project")}}),
+    );
+    let argv = fx.root.join("codex-argv.txt");
+    fx.harness(
+        "codex",
+        &format!(
+            "[ \"${{1-}}\" = --help ] && {{ echo '      --no-daemon'; exit 0; }}\n\
+             printf '%s\\n' \"$@\" > '{}'",
+            argv.display()
+        ),
+    );
+
+    fx.run(&[]);
+    assert_eq!(
+        fs::read_to_string(argv).unwrap(),
+        format!("resume\n--no-daemon\n{FIRST}\n")
+    );
+}
