@@ -29,6 +29,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the opt-in file index recording the wrong file for Pi reads such as
   `@src/report.txt` when both `src/report.txt` and `@src/report.txt` exist.
   Pi opens `src/report.txt` in that case. OMP still prefers the literal path. (#3085)
+- Fixed `ai-memory init --force` reporting the download for the old config.
+  The notice now reflects the replacement file and any embedding settings
+  supplied by the environment. (#2772, #3079)
 
 ## [3.7.8] - 2026-12-21
 
