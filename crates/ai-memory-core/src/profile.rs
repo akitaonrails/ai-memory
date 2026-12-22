@@ -656,7 +656,7 @@ fn first_prose_line(body: &str) -> Option<String> {
             continue;
         }
         let line = raw_line.trim();
-        if line.is_empty() || line == "---" || is_metadata_field(line) {
+        if line.is_empty() || is_thematic_break(line) || is_metadata_field(line) {
             continue;
         }
         let candidate = match labelled_field(line) {
@@ -670,6 +670,17 @@ fn first_prose_line(body: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A CommonMark thematic break (`---`, `***`, `* * *`, `___`): three or
+/// more of one of `-`, `*`, `_`, optionally spaced.
+fn is_thematic_break(line: &str) -> bool {
+    let mut marks = line.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = marks.next().filter(|c| matches!(c, '-' | '*' | '_')) else {
+        return false;
+    };
+    let rest: Vec<char> = marks.collect();
+    rest.len() >= 2 && rest.iter().all(|c| *c == first)
 }
 
 /// The most words a field label has (`Status`, `Package manager`).
@@ -1828,6 +1839,13 @@ still not prose
             first_prose_line(body).as_deref(),
             Some("**Never** force-push main.")
         );
+        for rule in ["***", "* * *", "___", "- - -"] {
+            assert_eq!(
+                first_prose_line(&format!("{rule}\n\nUse pnpm.")).as_deref(),
+                Some("Use pnpm."),
+                "{rule}"
+            );
+        }
         assert_eq!(
             first_prose_line("*Always* run tests first.").as_deref(),
             Some("*Always* run tests first.")
