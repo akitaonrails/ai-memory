@@ -428,6 +428,7 @@ $HomeMappedRelocationVars = @(
     "CLINE_MCP_SETTINGS_PATH",
     "MINIMAX_DATA_DIR",
     "QWEN_HOME",
+    "QWEN_RUNTIME_DIR",
     "PI_CODING_AGENT_DIR"
 )
 
@@ -461,6 +462,7 @@ foreach ($Name in @(
     "CLINE_MCP_SETTINGS_PATH",
     "MINIMAX_DATA_DIR",
     "QWEN_HOME",
+    "QWEN_RUNTIME_DIR",
     "OMP_PROFILE",
     "PI_PROFILE",
     "PI_CODING_AGENT_DIR",

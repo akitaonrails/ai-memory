@@ -1067,6 +1067,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
         "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1098,6 +1099,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
         "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "PI_CODING_AGENT_DIR",
     ];
     let expected_name_only_relocation_vars = [
@@ -1121,6 +1123,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
         "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -3018,6 +3021,7 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("CLINE_MCP_SETTINGS_PATH")
         .env_remove("MINIMAX_DATA_DIR")
         .env_remove("QWEN_HOME")
+        .env_remove("QWEN_RUNTIME_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
@@ -5235,6 +5239,7 @@ mod slow {
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),
             ("QWEN_HOME", "/home/alice/.config/qwen"),
+            ("QWEN_RUNTIME_DIR", "/home/alice/.qwen-runtime"),
         ];
 
         for subcommand in ["backup-agents", "restore-agents"] {
@@ -5987,6 +5992,10 @@ mod slow {
             .display()
             .to_string();
         let qwen_dir = resolved_home_path.join(".qwen-work").display().to_string();
+        let qwen_runtime = resolved_home_path
+            .join(".qwen-runtime")
+            .display()
+            .to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -6025,6 +6034,7 @@ mod slow {
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
                 .env_remove("MINIMAX_DATA_DIR")
                 .env_remove("QWEN_HOME")
+                .env_remove("QWEN_RUNTIME_DIR")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -6049,6 +6059,7 @@ mod slow {
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
             ("MINIMAX_DATA_DIR", &minimax_dir),
             ("QWEN_HOME", &qwen_dir),
+            ("QWEN_RUNTIME_DIR", &qwen_runtime),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -6066,6 +6077,10 @@ mod slow {
         assert!(
             mapped_args.contains("QWEN_HOME=/host-home/.qwen-work"),
             "expected $HOME subpath mapped to /host-home/.qwen-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("QWEN_RUNTIME_DIR=/host-home/.qwen-runtime"),
+            "expected $HOME subpath mapped to /host-home/.qwen-runtime; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -6102,6 +6117,7 @@ mod slow {
             "CLINE_MCP_SETTINGS_PATH",
             "MINIMAX_DATA_DIR",
             "QWEN_HOME",
+            "QWEN_RUNTIME_DIR",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {
