@@ -76,6 +76,9 @@ serde = { version = "1", features = ["derive"] }
 # alphabetised on every write — semantically equivalent but a giant
 # cosmetic diff the user didn't ask for.
 serde_json = { version = "1", features = ["preserve_order"] }
+# Query strings: `/hook/batch` spool URLs (hooks) and the OAuth redirects the
+# authorization engine builds (mcp). The version axum's `Query` already uses.
+serde_urlencoded = "0.7.1"
 # Wiki frontmatter YAML. Each crate opts into the half it uses.
 serde-saphyr = { version = "3.1", default-features = false }
 # Zed's settings.json is JSONC despite the .json suffix. Its CST lets
