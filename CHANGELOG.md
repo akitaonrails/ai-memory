@@ -79,6 +79,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Honored `--path` in `ai-memory read-page` when the ignored positional query
   is empty or whitespace-only. (#3093)
 
+### Fixed
+
+- Repaired the Fedora system service link and the Portuguese install guide
+  link to running without Docker. (#3089)
+
 ## [3.7.7] - 2026-12-21
 
 ### Fixed

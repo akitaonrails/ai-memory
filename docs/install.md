@@ -725,7 +725,7 @@ the binary, hook sources, system and user systemd units, and system service
 configuration. On a single-user machine, run `ai-memory setup`, as in the
 [one-step native install](#one-step-native-install-installsh--ai-memory-setup).
 For the manual route, follow the [user-level service](#user-level-service) or
-[system service](#system-service) steps below.
+[system service](#system-level-service) steps below.
 
 ## Arch Linux native packages (AUR)
 
