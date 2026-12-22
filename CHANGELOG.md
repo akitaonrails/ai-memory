@@ -20,6 +20,8 @@ version in [`docs/changelog/`](docs/changelog/):
   `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `CLOUDSDK_CONFIG`) through
   the Docker wrappers, so `llm-test`, `setup` and `doctor` see a Vertex setup
   from the host. On Windows the two paths are mapped into the helper. (#3122)
+- Warned when a preserved MCP bridge points to a missing executable, naming
+  the client config file to edit even if the server URL is current. (#3125)
 - Said which server a kept MCP bridge points at when `ai-memory run` keeps it
   instead of rewriting it with an environment token, and the configured server
   URL differs. The bridge used to keep the old `--server-url` silently. (#3125)

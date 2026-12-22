@@ -648,11 +648,7 @@ pub(crate) fn ensure_wired_with_env(
                             | McpClient::Freebuff
                             | McpClient::Hermes
                     )
-                    && install_mcp::existing_entry_uses_bridge(
-                        args.client,
-                        args.config_file.as_deref(),
-                        &args.name,
-                    ) =>
+                    && let Some(bridge) = install_mcp::existing_bridge(&args) =>
             {
                 eprintln!(
                     "{}",
@@ -665,7 +661,20 @@ pub(crate) fn ensure_wired_with_env(
                         )
                     )
                 );
-                if let Some(stale) = install_mcp::stale_bridge(&wiring_config, &args) {
+                if let Some(path) = bridge.missing_executable() {
+                    eprintln!(
+                        "{}",
+                        crate::localization::diagnostic(
+                            &config.i18n,
+                            format!(
+                                "ai-memory: the bridge executable {} is missing. Update the command in {} to point to the installed ai-memory binary.",
+                                path.display(),
+                                bridge.file.display()
+                            )
+                        )
+                    );
+                }
+                if let Some(configured) = bridge.different_server(&wiring_config, &args) {
                     eprintln!(
                         "{}",
                         crate::localization::diagnostic(
@@ -673,9 +682,9 @@ pub(crate) fn ensure_wired_with_env(
                             format!(
                                 "ai-memory: that bridge targets {}, not the configured {}; change \
                          its --server-url in {} to follow the server.",
-                                stale.target,
-                                stale.configured,
-                                stale.file.display()
+                                bridge.target,
+                                configured,
+                                bridge.file.display()
                             )
                         )
                     );
