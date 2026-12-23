@@ -345,10 +345,11 @@ E](#scenario-e-keep-the-server-running-native-windows-service).
 
 ### If Smart App Control blocks `ai-memory.exe`
 
-Releases from 3.8.1 ship an Authenticode-signed `ai-memory.exe`, with
+The release pipeline can ship an Authenticode-signed `ai-memory.exe`, with
 SignPath Foundation as the publisher (see the code-signing item under
-[the exit criteria](#support-tier-experimental--supported-exit-criteria)).
-Earlier releases are unsigned. Smart App Control decides on an unsigned executable from Microsoft's cloud
+[the exit criteria](#support-tier-experimental--supported-exit-criteria)), and
+signed releases start once the Foundation issues its certificate. Releases up
+to and including 3.8.1 are unsigned. Smart App Control decides on an unsigned executable from Microsoft's cloud
 reputation for that file, so it can start blocking a binary that ran the day
 before. The block shows up as Code Integrity events 3033 and 3077 under
 `Microsoft-Windows-CodeIntegrity/Operational` with status `0xC0E90002`. A
@@ -371,8 +372,8 @@ Smart App Control has no per-app exception. Short of turning it off, run
 ai-memory inside WSL2 ([Scenario A](#scenario-a-everything-inside-wsl2)),
 where the Linux binary is not evaluated by Windows Code Integrity.
 
-Windows releases are signed through SignPath Foundation starting with 3.8.1.
-The [code signing policy](code-signing-policy.md) has the details, and
+Windows releases will be signed through SignPath Foundation from the first
+release after its certificate is issued. The [code signing policy](code-signing-policy.md) has the details, and
 [#2772](https://github.com/akitaonrails/ai-memory/issues/2772) tracks it. Microsoft
 says Smart App Control lets an app it has no verdict on run when a
 [certificate authority in its Trusted Root Program](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview)
@@ -524,7 +525,7 @@ service through WinSW, below, and pass `--no-service` to `setup`.
 
 Behaviour-based endpoint protection watches for programs that make
 themselves start at logon, and `ai-memory.exe` is unsigned in releases up to
-3.8.0. Bitdefender's
+3.8.1. Bitdefender's
 Advanced Threat Control has quarantined it after `setup` wrote the logon
 entry ([#1280](https://github.com/akitaonrails/ai-memory/issues/1280)).
 If you or your administrator are deciding whether to allow it, this is what
@@ -540,7 +541,7 @@ If you or your administrator are deciding whether to allow it, this is what
   not answer.
 
 A security product may still flag the program, because it starts itself at logon
-(and, before 3.8.1, because it is unsigned), and each product applies its own rules. Pass
+(and, while releases are unsigned, because it is unsigned), and each product applies its own rules. Pass
 `--no-service` to `setup` if you do not want the logon entry.
 
 **How to tell.** A quarantine removes `ai-memory.exe` and leaves the `Run`
@@ -952,10 +953,11 @@ from what the repository actually ships today.
   because each new Windows path-, lock-, or git-touching change is expected to
   add its own `#[cfg(windows)]` regression before promotion.
 
-- **`.exe` code-signing: done for releases from 3.8.1.** The release
-  `ai-memory.exe` is Authenticode-signed through SignPath Foundation, whose
-  private key stays in SignPath's hardware module, so CI holds only an API
-  token. Releases up to and including 3.8.0 are unsigned. The `build.rs` helper
+- **`.exe` code-signing: ready, waiting on the certificate.** The release
+  pipeline signs `ai-memory.exe` through SignPath Foundation, whose private
+  key stays in SignPath's hardware module, so CI holds only an API token.
+  Signed releases start once the Foundation issues its certificate; releases
+  up to and including 3.8.1 are unsigned. The `build.rs` helper
   executables Cargo emits when building from source remain unsigned. On
   machines enforcing **App Control for Business** or **Smart App Control**,
   unsigned binaries run from user-writable directories are blocked; this is the
