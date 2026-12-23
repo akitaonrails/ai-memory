@@ -54,7 +54,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the OMC wiki import refusing a directory where two file names differ
   only in non-ASCII letters, such as `会議.md` and `設計.md`. Each now gets a
-  digest suffix. A name that does not collide keeps its path.
+  digest suffix. A name that does not collide keeps its path. (#3162)
 
 - CLI commands run in a checkout whose git remote the server does not accept
   as an identity (whitespace or an empty segment in the path, or more than
