@@ -116,6 +116,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `"disabled": true` in Cline, now stays, and the installer warns that the
   client will not load ai-memory until it is turned back on. (#3152)
 
+- Fixed `ai-memory-importer claude-mem` not finding the default database on
+  Windows, where `HOME` is usually unset. On Windows it now reads
+  `USERPROFILE` first, the home directory claude-mem itself uses. (#3164)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security

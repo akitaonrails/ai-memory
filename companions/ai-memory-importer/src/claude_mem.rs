@@ -276,7 +276,9 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
     if args.apply && args.manifest_out.is_none() {
         bail!("--apply requires --manifest-out <path>");
     }
-    let source = resolve_source(args.database.as_deref())?;
+    let source = resolve_source(args.database.as_deref(), cfg!(windows), |name| {
+        std::env::var_os(name)
+    })?;
     crate::validate_manifest_destination(args.manifest_out.as_deref(), &[&source, &args.mapping])?;
     let prefix = validate_dest_prefix(&args.dest_prefix)?;
     let mapping = Mapping::load(&args.mapping)?;
@@ -346,13 +348,33 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_source(explicit: Option<&Path>) -> Result<PathBuf> {
+fn resolve_source(
+    explicit: Option<&Path>,
+    windows: bool,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_owned());
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| {
-        anyhow!("HOME is not set; pass --database instead of relying on {DEFAULT_SOURCE}")
-    })?;
+    // claude-mem puts its data under Node's `os.homedir()`, which reads
+    // USERPROFILE first on Windows, even where Git Bash or MSYS set HOME, and
+    // HOME elsewhere (https://nodejs.org/api/os.html#oshomedir). cmd and
+    // PowerShell leave HOME unset, so it is only the fallback there.
+    let vars: &[&str] = if windows {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME"]
+    };
+    let home = vars
+        .iter()
+        .filter_map(|name| env(name))
+        .find(|home| !home.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "{} is not set; pass --database instead of relying on {DEFAULT_SOURCE}",
+                vars.join(" or ")
+            )
+        })?;
     Ok(PathBuf::from(home).join(".claude-mem/claude-mem.db"))
 }
 
@@ -1080,6 +1102,36 @@ mod tests {
         }
         drop(connection);
         (dir, path)
+    }
+
+    #[test]
+    fn the_default_database_follows_the_node_home_directory() {
+        let resolve = |windows: bool, vars: &[(&str, &str)]| {
+            resolve_source(None, windows, |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.into())
+            })
+        };
+        let under = |home: &str| Path::new(home).join(".claude-mem/claude-mem.db");
+        // Windows: USERPROFILE wins, as in Node, even when HOME is set.
+        assert_eq!(resolve(true, &[("USERPROFILE", "u")]).unwrap(), under("u"));
+        assert_eq!(
+            resolve(true, &[("HOME", "h"), ("USERPROFILE", "u")]).unwrap(),
+            under("u")
+        );
+        assert_eq!(
+            resolve(true, &[("HOME", "h"), ("USERPROFILE", "")]).unwrap(),
+            under("h")
+        );
+        assert!(resolve(true, &[]).is_err());
+        // Elsewhere only HOME counts.
+        assert_eq!(
+            resolve(false, &[("HOME", "h"), ("USERPROFILE", "u")]).unwrap(),
+            under("h")
+        );
+        assert!(resolve(false, &[("USERPROFILE", "u")]).is_err());
+        assert!(resolve(false, &[("HOME", "")]).is_err());
     }
 
     #[test]
