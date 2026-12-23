@@ -1127,7 +1127,8 @@ fn truncate_rule_utf8(text: &str, max_bytes: usize) -> &str {
 /// Parse exclusion items from a [`PROFILE_DO_NOT_RECORD_PATH`] markdown body.
 ///
 /// Skips fenced code blocks (`` ``` `` and `~~~`), HTML comments (`<!-- ... -->`),
-/// blank lines, `#` headings, and `---` horizontal rules. Strips leading list
+/// blank lines, ATX `#` headings (a hash-prefixed line such as `#codename`
+/// is an item), and `---` horizontal rules. Strips leading list
 /// markers (`- `, `* `, `+ `, `1. `, `1) `) and a single pair of surrounding
 /// quotes or backticks when the whole item is wrapped in them, collapses
 /// whitespace, caps each item at [`DO_NOT_RECORD_MAX_ITEM_BYTES`] UTF-8 bytes,
@@ -1149,7 +1150,7 @@ pub fn parse_do_not_record_page(body: &str) -> Vec<String> {
         }
         let cleaned = strip_html_comments_line(raw_line, &mut in_comment);
         let trimmed = cleaned.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" {
+        if trimmed.is_empty() || crate::excerpt::is_atx_heading(trimmed) || trimmed == "---" {
             continue;
         }
         let stripped = unwrap_whole_quotes(strip_list_marker(trimmed).trim());
@@ -1768,6 +1769,7 @@ mod tests {
 ~~~
 
 Plain line item
+#codename-zebra
 - salary figures
 ";
         assert_eq!(
@@ -1779,6 +1781,7 @@ Plain line item
                 "pnpm",
                 "`npm` or `yarn`",
                 "Plain line item",
+                "#codename-zebra",
             ]
         );
 

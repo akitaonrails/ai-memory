@@ -65,6 +65,14 @@ version in [`docs/changelog/`](docs/changelog/):
   the first commit. It now collects the README, docs, and rules even when
   the current branch has no history. (#3179)
 
+### Fixed
+
+- Fixed the auto-improve structure scorer and both example scripts rejecting
+  rules whose only body text starts with an issue reference or a hashtag.
+  Lines such as `#123 tracks the migration` now count as prose. A
+  `profile/_do_not_record.md` line such as `#codename` is now kept as an
+  exclusion rule instead of being skipped as a heading. (#3181, #3192)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

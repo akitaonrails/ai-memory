@@ -88,6 +88,13 @@ function trimmed(text) {
 	return text
 }
 
+# Avoid interval expressions so the example also runs on older mawk.
+function is_atx_heading(line) {
+	if (line ~ /^    /) return 0
+	sub(/^ +/, "", line)
+	return line ~ /^#+([ \t]|$)/ && line !~ /^#######/
+}
+
 # Same checks and weights as score_proposal.py. Sets reasons as a side effect.
 function score_body(path, body,    lines, n, i, line, h1, h2, item, prose, placeholder, score) {
 	n = split(body, lines, "\n")
@@ -97,7 +104,7 @@ function score_body(path, body,    lines, n, i, line, h1, h2, item, prose, place
 		if (line ~ /^#[ \t]+[^ \t]/) h1 = 1
 		if (line ~ /^##[ \t]+[^ \t]/) h2 = 1
 		if (line ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+[^ \t]/) item = 1
-		if (line ~ /[^ \t]/ && line !~ /^[ \t]*#/) prose = 1
+		if (line ~ /[^ \t]/ && !is_atx_heading(line)) prose = 1
 		if (line ~ /(^|[^A-Za-z0-9_])(TODO|TBD)([^A-Za-z0-9_]|$)/) placeholder = 1
 	}
 	score = 0

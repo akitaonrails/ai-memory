@@ -1348,7 +1348,7 @@ fn builtin_structure_score(path: &str, body: &str) -> (f64, Vec<String>) {
     let placeholder = builtin_has_placeholder(&body);
     let prose_beyond_heading = body
         .lines()
-        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+        .any(|line| !line.trim().is_empty() && !ai_memory_core::excerpt::is_atx_heading(line));
 
     if has_h1 {
         score += 0.25;
@@ -3579,6 +3579,21 @@ mod tests {
                 .contains("TODO"),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn builtin_structure_counts_issue_references_and_hashtags_as_rule_text() {
+        for (line, expected) in [
+            ("#123 tracks the migration.", true),
+            ("#release requires a review.", true),
+            ("## Next steps", false),
+            ("   ######\tNotes", false),
+            ("###", false),
+        ] {
+            let body = format!("# Review\n\n{line}\n");
+            let result = builtin_eval_outcome("structure", "_rules/review.md", "", &body).unwrap();
+            assert_eq!(result.passed, expected, "{line}: {result:?}");
+        }
     }
 
     /// CRLF is the same page: a Windows checkout must not pass a rule with no
