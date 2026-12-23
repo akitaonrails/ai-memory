@@ -85,6 +85,10 @@ version in [`docs/changelog/`](docs/changelog/):
   written with backslash folder separators (or `~\`) as loading `AGENTS.md`,
   which Claude Code does not do. (#3200)
 
+- Fixed the PowerShell Docker wrapper losing the project scope or passing
+  a Windows path into the container when the working directory or an agent
+  path such as `CODEX_HOME` used a short name under home. (#3182, #3201)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

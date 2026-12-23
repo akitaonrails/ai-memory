@@ -147,6 +147,9 @@ In this mode, the PowerShell wrapper runs the Linux container but tells
 the CLI to render hook commands for the native Windows agent:
 
 - Config files are written through the mounted Windows home directory.
+- The wrapper maps working directories and agent paths under your home
+  to `/host-home` even when Windows supplies an 8.3 short name. The agent
+  directory (for example, `CODEX_HOME`) can still be missing.
 - Hook scripts are staged under `$HOME\.local\share\ai-memory\hooks\`.
 - Local supported profiles default to host-native commands. Claude Code may use
   its exec form (`command` executable + `args` argv array), while other agents
