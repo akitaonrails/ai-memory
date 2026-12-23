@@ -179,7 +179,7 @@ describe("api listings and search", () => {
     assert.equal(observed.total, 1);
   });
 
-  it("search uses GET for one project or global and POST for scopes", async () => {
+  it("short searches use GET for one project or global and POST for scopes", async () => {
     const { server, memory } = setup();
     const hit = {
       workspace: "demo",
@@ -209,6 +209,21 @@ describe("api listings and search", () => {
     assert.equal(last?.method, "POST");
     assert.deepEqual(last?.body, { q: "retry", scopes });
     assert.equal(hits[0]?.workspace, "demo");
+  });
+
+  it("posts large encoded searches without changing scope or limit", async () => {
+    const { server, memory } = setup();
+    server.routes.set("POST /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const query = "本".repeat(1_000);
+    const scope = { workspace: "other", project: "docs" };
+    await memory.api.search({ query, scope, limit: 3 });
+    await memory.api.searchExplain({ query, global: true, limit: 7 });
+    assert.deepEqual(server.requests.map((r) => r.body), [
+      { q: query, ...scope, limit: 3 },
+      { q: query, limit: 7 },
+    ]);
+    assert.ok(server.requests.every((r) => r.query.size === 0));
   });
 
   it("raises ProtocolError on invalid JSON", async () => {
