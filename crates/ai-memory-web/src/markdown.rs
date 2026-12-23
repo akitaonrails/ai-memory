@@ -1692,6 +1692,43 @@ mod tests {
         assert!(html.contains(r##"href="#""##), "{html}");
     }
 
+    /// #3188: the `.md` probe for an extensionless link runs only on a target
+    /// already resolved inside the project. Even when every probe answers
+    /// yes, a target above the root, an absolute or network path, a scheme
+    /// or a separator gains neither `.md` nor a project route.
+    #[test]
+    fn extensionless_links_outside_the_project_gain_no_page_route() {
+        let page = PagePath::new("concepts/a.md").unwrap();
+        let probed = std::cell::RefCell::new(Vec::new());
+        let exists = |path: &PagePath| {
+            probed.borrow_mut().push(path.as_str().to_owned());
+            true
+        };
+        let body = "[up](../../guide#s) [enc](%2e%2e/%2e%2e/guide) [abs](/guide) \
+                    [net](//host/guide) [js](javascript:guide) [scheme](other:guide) \
+                    [sep](<notes%5Cguide>) [colon](<other%3Aguide>)";
+        let html = render_document(body, None, "default", "scratch", &page, &exists, None).html;
+        assert!(!html.contains("w/default/scratch/p/"), "{html}");
+        assert!(!html.contains("guide.md"), "{html}");
+        assert!(probed.borrow().iter().all(|path| !path.contains("..")));
+
+        // Control: the same name inside the project opens its page.
+        let html = render_document(
+            "[ok](guide#s)",
+            None,
+            "default",
+            "scratch",
+            &page,
+            &|path| path.as_str() == "concepts/guide.md",
+            None,
+        )
+        .html;
+        assert!(
+            html.contains(r##"href="w/default/scratch/p/concepts/guide.md#s""##),
+            "{html}"
+        );
+    }
+
     #[test]
     fn relative_link_with_leading_dot_slash_never_yields_an_empty_segment() {
         let html = render("[a](.//x.md) and [b](././y.md)", "default", "scratch");
