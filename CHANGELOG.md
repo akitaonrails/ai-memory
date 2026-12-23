@@ -63,6 +63,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the Hermes plugin raising an error into the turn when the user's prompt
   was too long for a URL. Recall now sends long prompts in a `POST` body.
+  (#3163)
 
 - Re-applying `install-mcp` (and the `ai-memory run` auto-wire that repeats
   it after an upgrade) no longer drops keys you added to ai-memory's own
