@@ -23,6 +23,11 @@ pub(crate) enum CappedReadError {
     TooLarge,
 }
 
+/// Read a credential file of at most [`MAX_CREDENTIAL_FILE_BYTES`].
+///
+/// Drops a leading UTF-8 byte-order mark, which `serde_json` rejects:
+/// Notepad and Windows PowerShell 5.1 save UTF-8 with one, and every caller
+/// parses the bytes as JSON.
 pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
     use std::io::Read as _;
 
@@ -35,24 +40,21 @@ pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
     if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
         return Err(CappedReadError::TooLarge);
     }
+    if buf.starts_with(b"\xEF\xBB\xBF") {
+        buf.drain(..3);
+    }
     Ok(buf)
 }
 
 /// [`read_capped`] for the shared auth file, with its error wording.
-///
-/// Drops a leading UTF-8 byte-order mark, which `serde_json` rejects.
 fn read_auth_file(path: &Path) -> LlmResult<Vec<u8>> {
-    let mut bytes = read_capped(path).map_err(|error| match error {
+    read_capped(path).map_err(|error| match error {
         CappedReadError::TooLarge => LlmError::Auth(format!(
             "auth file {} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
             path.display()
         )),
         CappedReadError::Io(e) => LlmError::Auth(format!("read auth file {}: {e}", path.display())),
-    })?;
-    if bytes.starts_with(b"\xEF\xBB\xBF") {
-        bytes.drain(..3);
-    }
-    Ok(bytes)
+    })
 }
 
 pub(crate) fn load_entry<T>(path: &Path, key: &str) -> LlmResult<Option<T>>
@@ -256,6 +258,11 @@ mod tests {
 
         let missing = dir.path().join("missing.json");
         assert!(matches!(read_capped(&missing), Err(CappedReadError::Io(_))));
+
+        // Codex's auth.json and Google credentials are read here too.
+        let bom = dir.path().join("bom.json");
+        std::fs::write(&bom, b"\xEF\xBB\xBF{}").unwrap();
+        assert_eq!(read_capped(&bom).unwrap(), b"{}");
     }
 
     #[test]
