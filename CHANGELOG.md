@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Kept WebVTT caption words intact in document imports. The importer used
   to insert ruby pronunciation guides between characters, so a search
-  for `東京` could miss a caption imported as `東とう京きょう`.
+  for `東京` could miss a caption imported as `東とう京きょう`. (#3216)
 
 ## [3.8.1] - 2026-12-23
 
