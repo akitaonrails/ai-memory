@@ -95,6 +95,10 @@ commands for that directory. It never moves data itself. They look like this:
 ai-memory merge-project --workspace default --from-project-id <id> --into acme-api --confirm
 ```
 
+If the history crosses workspaces and the destination already has a project
+with the old name, the notice suggests a temporary rename before the move.
+This keeps that project's history separate.
+
 Leave out `--confirm` to preview the merge. It keeps sessions, observations and
 page history, and it moves everything in the old project, so check the preview
 if other work shared that name. The server refuses while the old project has
