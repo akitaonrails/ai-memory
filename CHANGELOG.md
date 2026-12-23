@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed spaced `title:` and `body:` search filters losing their column and
+  searching every column instead. Whitespace around the colon now works with
+  terms, quoted phrases and explicit operators. (#3221)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

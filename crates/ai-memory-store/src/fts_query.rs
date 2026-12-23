@@ -136,7 +136,7 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         || raw
             .split_whitespace()
             .any(|t| matches!(t, "OR" | "AND" | "NOT" | "NEAR"));
-    let tokens: Vec<String> = fts5_query_tokens(raw)
+    let tokens: Vec<String> = fts5_column_query_tokens(raw)
         // Bare natural-language queries drop stopwords before the
         // OR-join: with no tokenizer-level stopword list, "the/of/a"
         // match nearly every page and BM25 term frequency lets a page
@@ -150,7 +150,7 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         // installs, or none at all. Comparison folds Unicode case (matching
         // `FtsStopwords`'s own fold) but never strips diacritics.
         .filter(|t| explicit_syntax || !stopwords.contains(&t.to_lowercase()))
-        .flat_map(prepare_fts5_token)
+        .flat_map(|t| prepare_fts5_token(&t))
         .collect();
     let tokens = if tokens.is_empty() && !explicit_syntax {
         raw.split_whitespace()
@@ -284,6 +284,36 @@ fn prepare_grouped_column_query(raw: &str) -> Option<String> {
     (has_group && fts5_query_parses(&query)).then_some(query)
 }
 
+fn fts5_column_query_tokens(raw: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let tokens: Vec<&str> = fts5_query_tokens(raw).collect();
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let token = *tokens.get(index)?;
+        index += 1;
+        let (column, term, consumed) = if let Some(column) = token.strip_suffix(':') {
+            (column, tokens.get(index).copied().unwrap_or(""), 1)
+        } else if let Some(term) = tokens.get(index).and_then(|t| t.strip_prefix(':')) {
+            if term.is_empty() {
+                (token, tokens.get(index + 1).copied().unwrap_or(""), 2)
+            } else {
+                (token, term, 1)
+            }
+        } else {
+            return Some(Cow::Borrowed(token));
+        };
+        // An operator or missing operand must keep the existing fallback.
+        if content_column_set(column.trim_start_matches('(')).is_some()
+            && !term.is_empty()
+            && !matches!(term, "OR" | "AND" | "NOT" | "NEAR")
+        {
+            index += consumed;
+            Some(Cow::Owned(format!("{column}:{term}")))
+        } else {
+            Some(Cow::Borrowed(token))
+        }
+    })
+}
+
 fn fts5_query_tokens(raw: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut quotes_left = raw.bytes().filter(|byte| *byte == b'"').count();
@@ -378,7 +408,7 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
     let mut arabic_terms = Vec::new();
     let mut ascii_digit_phrases = Vec::new();
     let mut has_arabic_query = false;
-    for token in bounded.split_whitespace() {
+    for token in fts5_column_query_tokens(&bounded) {
         // Grouping must not turn `(title:term)` into an unqualified match.
         // Like prepare_fts5_token, peel opening parentheses before the column:
         // https://www.sqlite.org/fts5.html#fts5_column_filters
@@ -1372,6 +1402,101 @@ mod tests {
             prepare_fts5_query("title:handoff"),
             "{title title_parts}:handoff"
         );
+    }
+
+    #[test]
+    fn known_column_filters_allow_whitespace_around_the_colon() {
+        for column in ["title", "body"] {
+            for suffix in [
+                "alpha",
+                "alpha beta",
+                r#""alpha beta""#,
+                "alpha OR beta",
+                "alpha AND beta",
+                "alpha NOT beta",
+                r#""alpha beta" OR gamma"#,
+            ] {
+                let expected = prepare_fts5_query(&format!("{column}:{suffix}"));
+                for separator in [": ", " :", " : ", "\t:\n"] {
+                    let raw = format!("{column}{separator}{suffix}");
+                    assert_eq!(prepare_fts5_query(&raw), expected, "{raw}");
+                }
+            }
+        }
+        for raw in [
+            r#""title: alpha""#,
+            r#""body : alpha""#,
+            r#""title: ""alpha beta""""#,
+            "note: alpha",
+            "subtitle: x",
+            "title:",
+            "body:",
+            "title: OR alpha",
+            "title :AND alpha",
+            "body : NOT alpha",
+            "body: NEAR alpha",
+        ] {
+            assert_eq!(
+                fts5_column_query_tokens(raw).collect::<Vec<_>>(),
+                fts5_query_tokens(raw).collect::<Vec<_>>(),
+                "{raw}"
+            );
+        }
+        assert_eq!(prepare_fts5_query(r#""title: alpha""#), r#""title: alpha""#);
+        for (spaced, compact) in [
+            ("(title: alpha)", "(title:alpha)"),
+            (
+                "(title : alpha) OR (body: beta)",
+                "(title:alpha) OR (body:beta)",
+            ),
+        ] {
+            assert_eq!(prepare_fts5_query(spaced), prepare_fts5_query(compact));
+        }
+    }
+
+    #[test]
+    fn cjk_queries_allow_whitespace_around_the_column_colon() {
+        for compact in ["title:支付服务", "body:支付服务", "(title:支付服务)"] {
+            let expected = prepare_cjk_fts5_query(compact);
+            for separator in [": ", " :", " : "] {
+                let spaced = compact.replacen(':', separator, 1);
+                assert_eq!(prepare_cjk_fts5_query(&spaced), expected, "{spaced}");
+            }
+        }
+    }
+
+    #[test]
+    fn spaced_column_filter_matches_only_the_requested_column() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE fts USING fts5(title, body, title_parts, body_parts);
+             INSERT INTO fts VALUES ('alpha', '', 'alpha', '');
+             INSERT INTO fts VALUES ('other', 'alpha', 'other', 'alpha');
+             INSERT INTO fts VALUES ('title', '', 'title', '');",
+        )
+        .unwrap();
+        for expression in [
+            "title: alpha",
+            "title :alpha",
+            "title : alpha",
+            "body: alpha",
+        ] {
+            let query = prepare_fts5_query(expression);
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1 ORDER BY rowid")
+                .unwrap();
+            let matches: Vec<i64> = stmt
+                .query_map([query], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let expected = if expression.starts_with("title") {
+                1
+            } else {
+                2
+            };
+            assert_eq!(matches, [expected], "{expression}");
+        }
     }
 
     /// A known column filter whose term carries punctuation keeps the filter
