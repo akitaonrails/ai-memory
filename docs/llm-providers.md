@@ -751,8 +751,10 @@ comparable. `reported_input_tokens` and `reported_output_tokens` count only
 responses for which the provider supplied usage; `usage_reported_calls` shows
 that coverage. For structured output, the counters use the token counts on
 the response that supplied the decoded JSON. An explicit zero counts as a
-report. Providers that return only text, such as Cursor Agent, contribute
-only to the estimates.
+report. For OpenAI-compatible Chat Completions, a response with only
+`prompt_tokens` or `completion_tokens` contributes that count. If both
+are missing, the answer still works and only the estimates contribute,
+as with text-only providers such as Cursor Agent.
 
 The telemetry stores no prompt, completion, scope, project, or caller-supplied
 label. A fallback chain is measured as one provider-interface invocation, not
