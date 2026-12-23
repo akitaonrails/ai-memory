@@ -5313,6 +5313,47 @@ async fn homepage_memory_explainer_is_collapsed_and_backup_banner_is_gone() {
 // ── #603: namespace (directory) links list pages instead of 404 ──
 
 #[tokio::test]
+async fn project_tree_keeps_a_literal_root_folder_separate_from_top_level_pages() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    for (path, title) in [
+        ("top.md", "Top-level note"),
+        ("(root)/child.md", "Child note"),
+    ] {
+        store
+            .writer
+            .upsert_page(new_page(ws, proj, path, title, "body"))
+            .await
+            .unwrap();
+    }
+
+    let app = router(store.reader.clone(), wiki);
+    let (status, project) = get_body(&app, "/w/default/scratch").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        project.contains(
+            r#"href="w/default/scratch/p/%28root%29/" class="hover:text-green">(root)/</a>"#
+        ),
+        "{project}"
+    );
+    assert!(project.contains("Top-level note"), "{project}");
+
+    let (status, namespace) = get_body(&app, "/w/default/scratch/p/%28root%29/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(namespace.contains("Child note"), "{namespace}");
+    assert!(!namespace.contains("Top-level note"), "{namespace}");
+}
+
+#[tokio::test]
 async fn namespace_path_lists_its_pages() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
