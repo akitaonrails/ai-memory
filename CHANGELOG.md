@@ -59,6 +59,12 @@ version in [`docs/changelog/`](docs/changelog/):
   enabled plugins, disabled hooks, missing hook timeouts and the MCP entry in
   `.claude.json` when those files start with a UTF-8 byte order mark. (#3178)
 
+### Fixed
+
+- Fixed the Windows Git CLI fallback in `ai-memory bootstrap` failing before
+  the first commit. It now collects the README, docs, and rules even when
+  the current branch has no history. (#3179)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
