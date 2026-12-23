@@ -1845,6 +1845,47 @@ async fn sync_import_sends_the_classified_version_and_records_the_new_one() {
     }
 }
 
+#[tokio::test]
+async fn sync_skips_an_import_edited_in_the_repository_during_planning() {
+    // A new file sorts before db.md, so the read of db.md can race
+    // either the planned create or the update without relying on timing.
+    for path in ["decisions/cache.md", "decisions/db.md"] {
+        let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+        let (_tmp, dest) = temp_dest();
+        sync(addr, &dest).await.expect("first sync");
+        let before = state::load(&dest).unwrap();
+        let original = fixture.page(path).map(|page| page.id);
+        let file = dest.join(path);
+        let latest = DECISION_FILE.replace("Use Postgres.", "Final version.");
+        fs::write(
+            &file,
+            DECISION_FILE.replace("Use Postgres.", "Outdated draft."),
+        )
+        .unwrap();
+        fs::write(dest.join("decisions/other.md"), DECISION_FILE).unwrap();
+        *fixture.repository_edit_on_read.lock().unwrap() =
+            Some((file.clone(), latest.as_bytes().to_vec()));
+
+        let result = sync(addr, &dest).await;
+        assert_eq!(fixture.page(path).map(|page| page.id), original);
+        assert_eq!(fs::read_to_string(&file).unwrap(), latest);
+        let after = state::load(&dest).unwrap();
+        assert_eq!(after.pages.get(path), before.pages.get(path));
+        let calls = fixture.mcp_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["arguments"]["path"], "decisions/other.md");
+        let message = result.expect_err("race reported").to_string();
+        assert!(message.contains("changed during this run"), "{message}");
+        assert!(message.contains(path), "{message}");
+
+        sync(addr, &dest)
+            .await
+            .expect("retry imports the latest edit");
+        assert_eq!(fixture.page(path).unwrap().body, "# DB\nFinal version.\n");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 2);
+    }
+}
+
 /// A 304 used to trigger a second, full read for an import's metadata. If
 /// that read saw a concurrent edit, its id silently replaced the classified
 /// version and the import overwrote it instead of failing its precondition.

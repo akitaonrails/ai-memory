@@ -17,6 +17,12 @@ version in [`docs/changelog/`](docs/changelog/):
   after the worker read the session. The existing job now runs once more for
   replies it missed, without creating another handoff. (#3172)
 
+### Fixed
+
+- Fixed `ai-memory-wikisync sync --apply` sending an outdated draft to the
+  server when a repository file changed or disappeared during planning.
+  Sync now skips that import and still applies the other pages. (#3184)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

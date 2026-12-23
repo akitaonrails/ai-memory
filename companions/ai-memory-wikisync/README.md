@@ -213,7 +213,10 @@ Safety rules:
   pages still sync, and the run exits non-zero. Before applying, sync checks
   that the server advertises the tool and precondition for each planned
   mutation. For example, the compact `core` profile permits imports but
-  blocks a batch that would also delete a server page. An export, a file
+  blocks a batch that would also delete a server page. Immediately before
+  sending each import, sync rereads the repository file. If it changed or
+  disappeared, sync skips the import, keeps its previous state, and reports
+  the change so you can run sync again. An export, a file
   delete, or an import's rewrite (below) touches a repository file only
   while it still holds the bytes the plan read, so a file edited during the
   run is kept, reported as "changed in the repository during this run", and
