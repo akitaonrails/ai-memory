@@ -1359,6 +1359,33 @@ async fn provider_response(#[case] error: bool) {
 }
 
 #[tokio::test]
+async fn handoffs_expire_all_emits_json_when_requested() {
+    let report = json!({"expired": 2, "workspace": "ws", "project": "proj"});
+    let fixture = Fixture::json("/admin/handoffs/expire", report.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let output = cli(
+        root.path(),
+        &fixture.url,
+        &[
+            "handoffs",
+            "--workspace",
+            "ws",
+            "--project",
+            "proj",
+            "--expire-all",
+            "--confirm",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        report
+    );
+}
+
+#[tokio::test]
 async fn handoff_refusal_stderr() {
     let fixture = Fixture::start(|_| {
         Router::new()

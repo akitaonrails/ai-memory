@@ -824,7 +824,7 @@ pub struct HandoffsArgs {
     /// Maximum handoffs to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=500))]
     pub limit: u16,
-    /// Emit JSON instead of the human listing.
+    /// Emit the handoff list or expiration report as JSON.
     #[arg(long)]
     pub json: bool,
     /// Expire every open handoff in the scope instead of listing them.

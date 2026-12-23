@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Honored `--json` for `ai-memory handoffs --expire-all --confirm`, which
+  used to print a human-readable confirmation instead of the JSON report.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
