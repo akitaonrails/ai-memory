@@ -30,7 +30,7 @@ use crate::mcp::READ_PAGE_MAX_CHARS;
 use crate::{DEFAULT_SERVER_URL, ImportClient, validate_label};
 
 const IMPORT_VERSION: &str = "claude-mem-sqlite-v1";
-const DEFAULT_SOURCE: &str = "~/.claude-mem/claude-mem.db";
+const DATABASE_NAME: &str = "claude-mem.db";
 const DEFAULT_DEST_PREFIX: &str = "imported/claude-mem";
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MAPPING_BYTES: u64 = 1024 * 1024;
@@ -45,7 +45,7 @@ const MAX_TIMESTAMP_BYTES: usize = 128;
 
 #[derive(Parser, Debug, Clone)]
 pub(crate) struct ClaudeMemArgs {
-    /// claude-mem SQLite database (defaults to ~/.claude-mem/claude-mem.db).
+    /// SQLite database (defaults to claude-mem.db in CLAUDE_MEM_DATA_DIR or ~/.claude-mem).
     #[arg(long, value_name = "PATH")]
     pub(crate) database: Option<PathBuf>,
     /// JSON mapping claude-mem projects/cwds to ai-memory destinations.
@@ -356,7 +356,19 @@ fn resolve_source(
     if let Some(path) = explicit {
         return Ok(path.to_owned());
     }
-    // claude-mem puts its data under Node's `os.homedir()`, which reads
+    let dir = env("CLAUDE_MEM_DATA_DIR")
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| "~/.claude-mem".into());
+    // Match claude-mem's expandHome. A backslash is a filename character
+    // on POSIX, and neither platform expands another user's home.
+    let relative = match dir.to_str() {
+        Some("~") => "",
+        Some(path) if path.starts_with("~/") || (windows && path.starts_with(r"~\")) => {
+            path[2..].trim_start_matches(|c| c == '/' || (windows && c == '\\'))
+        }
+        _ => return Ok(PathBuf::from(dir).join(DATABASE_NAME)),
+    };
+    // claude-mem uses Node's `os.homedir()`, which reads
     // USERPROFILE first on Windows, even where Git Bash or MSYS set HOME, and
     // HOME elsewhere (https://nodejs.org/api/os.html#oshomedir). cmd and
     // PowerShell leave HOME unset, so it is only the fallback there.
@@ -371,11 +383,11 @@ fn resolve_source(
         .find(|home| !home.is_empty())
         .ok_or_else(|| {
             anyhow!(
-                "{} is not set; pass --database instead of relying on {DEFAULT_SOURCE}",
+                "{} is not set. Pass --database to specify the database path.",
                 vars.join(" or ")
             )
         })?;
-    Ok(PathBuf::from(home).join(".claude-mem/claude-mem.db"))
+    Ok(PathBuf::from(home).join(relative).join(DATABASE_NAME))
 }
 
 fn snapshot_database(source: &Path) -> Result<Snapshot> {
@@ -1102,6 +1114,40 @@ mod tests {
         }
         drop(connection);
         (dir, path)
+    }
+
+    #[test]
+    fn claude_mem_data_dir_overrides_home_but_not_an_explicit_database() {
+        let explicit = Path::new("backup.db");
+        assert_eq!(
+            resolve_source(Some(explicit), false, |_| panic!("unexpected lookup")).unwrap(),
+            explicit
+        );
+        let resolve = |windows, dir: &str| {
+            resolve_source(None, windows, |name| match name {
+                "CLAUDE_MEM_DATA_DIR" => Some(dir.into()),
+                "USERPROFILE" => Some("profile".into()),
+                "HOME" => Some("home".into()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let db = |dir: &str| Path::new(dir).join("claude-mem.db");
+        assert_eq!(resolve(false, ""), db("home/.claude-mem"));
+        assert_eq!(resolve(false, "~"), db("home"));
+        assert_eq!(resolve(false, "~/custom"), db("home/custom"));
+        assert_eq!(resolve(true, "~//custom"), db("profile/custom"));
+        assert_eq!(resolve(true, r"~\custom"), db("profile/custom"));
+        #[cfg(not(windows))]
+        assert_eq!(resolve(false, r"~\custom"), db(r"~\custom"));
+        assert_eq!(resolve(false, "~other/custom"), db("~other/custom"));
+        assert_eq!(
+            resolve_source(None, true, |name| {
+                (name == "CLAUDE_MEM_DATA_DIR").then(|| "custom dir".into())
+            })
+            .unwrap(),
+            db("custom dir")
+        );
     }
 
     #[test]

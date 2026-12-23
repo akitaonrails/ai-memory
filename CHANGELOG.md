@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the claude-mem importer ignoring `CLAUDE_MEM_DATA_DIR` when
+  `--database` was omitted. (#3180)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
