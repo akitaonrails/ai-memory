@@ -330,8 +330,16 @@ if ((Get-WrapperSubcommand $CommandArgs) -ceq "upgrade") {
     exit 0
 }
 
-$HomePath = (Resolve-Path -LiteralPath $HOME).Path
+# Resolve-Path keeps an 8.3 short name (C:\Users\RUNNER~1) that the paths
+# compared with home below have already expanded; GetFullPath expands it too.
+$HomePath = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $HOME).Path)
+# The working directory can keep a short spelling as well; expand it so the
+# home check below compares one spelling. A provider-qualified location,
+# which is not a rooted file path, stays as it was.
 $WorkPath = (Get-Location).Path
+if ([IO.Path]::IsPathRooted($WorkPath)) {
+    try { $WorkPath = [IO.Path]::GetFullPath($WorkPath) } catch { }
+}
 $HookHostRoot = ($HomePath -replace '\\', '/') + "/.local/share/ai-memory/hooks"
 
 $HomeRoot = $HomePath.TrimEnd([char[]]@('/', '\'))
@@ -754,7 +762,10 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                 $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
                 $NeedsArchiveMount = $true
                 if ("/$ArchiveRawPath/" -notlike "*/../*" -and "/$ArchiveRawPath/" -notlike "*\..\*") {
-                    if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    # The expanded path covers an argument in 8.3 or mixed spelling.
+                    if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                        ([IO.Path]::IsPathRooted($ArchiveRawPath) -and
+                            $FullArchivePath.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase))) {
                         if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
                             $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
                             $NeedsArchiveMount = $false
