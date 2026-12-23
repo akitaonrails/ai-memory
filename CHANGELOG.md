@@ -22,6 +22,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the container wrapper and standalone hook installer rejecting valid
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
+- Fixed the interactive pickers leaving old rows on screen when a title holds
+  wide characters such as Chinese, Japanese or emoji. Rows are now cut to
+  terminal columns instead of a character count, so none of them wraps.
 
 - Kept the latest nonblank assistant Stop excerpt in consolidation and
   auto-improve prompts when sampling long sessions. The projection now
