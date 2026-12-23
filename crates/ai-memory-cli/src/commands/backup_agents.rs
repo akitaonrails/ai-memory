@@ -218,8 +218,13 @@ pub fn discover_assets(
     // 1. Claude Code / Desktop
     if filter_agent(AgentKind::ClaudeCode) {
         if want_global {
-            let claude_dir = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
-                .unwrap_or_else(|| home.join(".claude"));
+            let claude_override = claude_config_dir(env.var_os("CLAUDE_CONFIG_DIR"));
+            // Without an override, .claude.json sits beside the .claude directory.
+            let claude_mcp = claude_override
+                .as_deref()
+                .unwrap_or(home)
+                .join(".claude.json");
+            let claude_dir = claude_override.unwrap_or_else(|| home.join(".claude"));
             // Global MCP / Settings
             push_if_file(
                 &mut assets,
@@ -235,7 +240,7 @@ pub fn discover_assets(
                 AgentKind::ClaudeCode,
                 AgentAssetKind::McpConfig,
                 AgentAssetScope::Global,
-                home.join(".claude.json"),
+                claude_mcp,
                 ".claude.json",
                 "claude/mcp/claude.json",
             );

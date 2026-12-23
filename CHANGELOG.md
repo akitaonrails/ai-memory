@@ -107,6 +107,11 @@ version in [`docs/changelog/`](docs/changelog/):
   include `AGENTS.md` once, and filtered backups include `.vscode/mcp.json`
   only when VS Code is selected. (#3198)
 
+### Fixed
+
+- Fixed `backup-agents` and `restore-agents` to use the active Claude Code
+  MCP configuration at `$CLAUDE_CONFIG_DIR/.claude.json` when set. (#3199)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
