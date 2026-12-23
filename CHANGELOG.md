@@ -31,6 +31,11 @@ version in [`docs/changelog/`](docs/changelog/):
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)
 
+- Fixed `install-hooks --apply` and `install-mcp --apply` refusing a valid
+  agent config saved with a UTF-8 BOM, as Notepad and Windows PowerShell 5.1
+  save one, with "existing file isn't valid JSON". The BOM is dropped when the
+  file is rewritten; the backup keeps the original bytes.
+
 - Fixed retrieval evaluations preparing the local reranker after a later
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
   candidate now report the reranker selected by their final override. (#3136)
