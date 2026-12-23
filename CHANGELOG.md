@@ -18,9 +18,11 @@ version in [`docs/changelog/`](docs/changelog/):
   2026-07-28 call is now labelled by the client info it carries, and a
   stateless legacy call falls back to the proxy's agent label, then
   `unknown`. (#3153)
+
 - Fixed the desktop installer leaving an install without its hooks when copying
   them failed or was interrupted. The binary was already in place by then, so
   the next run took the install as finished; the hooks are now copied first.
+  (#3165)
 
 - Fixed the container wrapper and standalone hook installer rejecting valid
   checksums on systems with older mawk, including Debian 12. The wrapper
