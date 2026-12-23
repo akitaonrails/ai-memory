@@ -381,8 +381,9 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
 /// re-derives every stored page's links once. Stores that never recorded a
 /// version were indexed by the line scanner before #3041 (version 1 is the
 /// CommonMark code ranges; version 2 decodes character references in a
-/// Markdown link destination, #3070).
-pub const LINK_SCANNER_VERSION: i64 = 2;
+/// Markdown link destination, #3070; version 3 reads `\|` before a wikilink
+/// label, [`split_wikilink_label`]).
+pub const LINK_SCANNER_VERSION: i64 = 3;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
@@ -666,9 +667,7 @@ fn delink_wikilinks_in_segment(
         let raw = &after_start[..end];
         // Parse exactly as `extract_wikilinks` does so a key in `delink`
         // (built from `extract_links` output) hits the same occurrence.
-        let (target_part, label) = raw
-            .split_once('|')
-            .map_or((raw, None), |(t, l)| (t, Some(l)));
+        let (target_part, label) = split_wikilink_label(raw);
         let unlabelled = target_part.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         let delinked = normalize_link_target(&path_part, page_path)
@@ -778,9 +777,7 @@ fn rewrite_wikilink_targets_in_segment(
         // Parse exactly as `extract_wikilinks` does, mirroring
         // `delink_wikilinks_in_segment`, so the occurrence matched here is
         // the occurrence the extractor indexed.
-        let (target_part, label) = raw
-            .split_once('|')
-            .map_or((raw, None), |(t, l)| (t, Some(l)));
+        let (target_part, label) = split_wikilink_label(raw);
         let unlabelled = target_part.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         let redirected = (workspace.is_none() && project.is_none())
@@ -801,9 +798,9 @@ fn rewrite_wikilink_targets_in_segment(
             if let Some(index) = path_part.find(['#', '?']) {
                 out.push_str(&path_part[index..]);
             }
-            if let Some(label) = label {
-                out.push('|');
-                out.push_str(label);
+            if label.is_some() {
+                // The separator as written: `|`, or `\|` in a table cell.
+                out.push_str(&raw[target_part.len()..]);
             } else if label_from_target {
                 out.push('|');
                 out.push_str(unlabelled);
@@ -827,9 +824,7 @@ fn resolve_local_wikilink(
     page_path: &PagePath,
     own_scope: (&str, &str),
 ) -> Option<(String, String)> {
-    let (target_part, label) = raw
-        .split_once('|')
-        .map_or((raw, None), |(t, l)| (t, Some(l)));
+    let (target_part, label) = split_wikilink_label(raw);
     let target_part = target_part.trim();
     let (workspace, project, path_part) = split_scope(target_part);
     let (own_workspace, own_project) = own_scope;
@@ -945,6 +940,18 @@ fn escape_markdown_link_label(label: &str) -> String {
         .replace(')', r"\)")
 }
 
+/// Split the inner text of a `[[target|label]]` wikilink at its first `|`.
+///
+/// Inside a table a bare `|` ends the cell, so the separator is written `\|`
+/// there (Obsidian inserts it that way). That backslash belongs to the
+/// separator: a page path cannot hold one.
+#[must_use]
+pub fn split_wikilink_label(raw: &str) -> (&str, Option<&str>) {
+    raw.split_once('|').map_or((raw, None), |(target, label)| {
+        (target.strip_suffix('\\').unwrap_or(target), Some(label))
+    })
+}
+
 fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKey>) {
     let mut rest = line;
     while let Some(start) = rest.find("[[") {
@@ -955,7 +962,7 @@ fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKe
         let raw = &after_start[..end];
         // Strip the `|label` first, then peel any cross-project scope so the
         // remaining path normalises the same way a bare wikilink does.
-        let unlabelled = raw.split_once('|').map_or(raw, |(target, _)| target).trim();
+        let unlabelled = split_wikilink_label(raw).0.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         if let Some(path) = normalize_link_target(&path_part, page_path) {
             out.insert((workspace, project, path));
@@ -1601,6 +1608,40 @@ mod tests {
         assert_eq!(l.workspace.as_deref(), Some("zommehq"));
         assert_eq!(l.project.as_deref(), Some("zomme"));
         assert_eq!(l.path.as_str(), "decisions/adr-1.md");
+    }
+
+    /// A table cell needs its `|` escaped, so the label separator is `\|`.
+    #[test]
+    fn wikilinks_in_a_table_cell_split_at_the_escaped_pipe() {
+        let body = "| Topic | Page |\n| --- | --- |\n\
+                    | WAL | [[decisions/wal.md\\|WAL mode]] |\n\
+                    | Ops | [[infra:runbooks/02\\|runbook]] |\n";
+        let links = extract_links(body, &page());
+        assert_eq!(
+            links.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(),
+            ["decisions/wal.md", "runbooks/02.md"]
+        );
+        assert_eq!(
+            rewrite_local_wikilinks(body, &page(), ("default", "proj")),
+            body.replace(
+                "[[decisions/wal.md\\|WAL mode]]",
+                "[WAL mode](../decisions/wal.md)"
+            )
+        );
+        let delink = delink_set(body, &page(), &["runbooks/02.md"]);
+        assert_eq!(
+            delink_wikilinks(body, &page(), &delink),
+            body.replace("[[infra:runbooks/02\\|runbook]]", "runbook")
+        );
+        // A retargeted link keeps the escape, or the row gains a cell.
+        let redirects = BTreeMap::from([(
+            "decisions/wal.md".to_owned(),
+            "decisions/wal-mode.md".to_owned(),
+        )]);
+        assert_eq!(
+            rewrite_wikilink_targets(body, &page(), &redirects),
+            body.replace("decisions/wal.md", "decisions/wal-mode.md")
+        );
     }
 
     /// `[[_global:path]]` is a project-only qualifier, but the reserved
