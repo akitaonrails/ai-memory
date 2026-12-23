@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `purge-project --confirm` leaving this client's checkout bound to
   the deleted project ID, which prevented the next `ai-memory run` from
-  starting in that checkout.
+  starting in that checkout. (#3214)
 
 ## [3.8.1] - 2026-12-23
 
