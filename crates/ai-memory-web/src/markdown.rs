@@ -225,13 +225,22 @@ fn scope_relative_link<'a>(
         )
     })
     .flatten();
-    let Some(resolved) = resolved else {
+    let Some(mut resolved) = resolved else {
         return if decoded_path == path_part {
             dest
         } else {
             CowStr::Borrowed("#")
         };
     };
+    // The index supplies .md for extensionless page links. Keep namespace
+    // links (including an explicit trailing slash) on the listing route.
+    let name = decoded_path.rsplit('/').next().unwrap_or_default();
+    if !name.is_empty()
+        && !name.contains('.')
+        && PagePath::new(format!("{resolved}.md")).is_ok_and(|path| page_exists(&path))
+    {
+        resolved.push_str(".md");
+    }
     CowStr::Boxed(
         format!(
             "{}{suffix}",
@@ -1612,7 +1621,17 @@ mod tests {
             (&nested, "[x](b.md)", &["b.md"], "p/b.md"),
             (&nested, "[x](b.md)", &["concepts/b.md"], "p/concepts/b.md"),
             (&nested, "[x](b.md)", &[], "p/b.md"),
-            (&nested, "[x](b)", &["concepts/b.md"], "p/concepts/b"),
+            (&nested, "[x](b)", &["concepts/b.md"], "p/concepts/b.md"),
+            (&nested, "[x](b)", &["b.md", "concepts/b.md"], "p/b.md"),
+            (
+                &nested,
+                "[x](./b#part)",
+                &["concepts/b.md"],
+                "p/concepts/b.md#part",
+            ),
+            (&root, "[x](b?view=1)", &["b.md"], "p/b.md?view=1"),
+            (&root, "[x](b/)", &["b.md"], "p/b"),
+            (&root, "[x](b)", &[], "p/b"),
             (
                 &nested,
                 "[x](sub/c.md#s)",

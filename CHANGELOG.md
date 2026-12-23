@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the web UI opening a directory or returning 404 for Markdown links
+  such as `[setup](guide#setup)` when the index points to `guide.md`. The
+  link now opens that page and keeps the fragment.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
