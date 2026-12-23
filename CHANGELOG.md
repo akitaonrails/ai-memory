@@ -53,6 +53,12 @@ version in [`docs/changelog/`](docs/changelog/):
   the environment variable, then the data directory named in
   `~/.claude-mem/settings.json`, then `~/.claude-mem`. (#3180)
 
+### Fixed
+
+- Fixed Claude Code plugin detection and `ai-memory doctor` overlooking
+  enabled plugins, disabled hooks, missing hook timeouts and the MCP entry in
+  `.claude.json` when those files start with a UTF-8 byte order mark. (#3178)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
