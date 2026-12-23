@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
-  sees the original and stored character counts for each affected field. (#2411)
+  sees the original and stored character counts for each affected field. (#2411, #3210)
 
 - Added opt-in OAuth 2.1 sign-in for the remote `/mcp` endpoint, enabled with
   `serve --enable-oauth` (`AI_MEMORY_ENABLE_OAUTH`) and configured with
