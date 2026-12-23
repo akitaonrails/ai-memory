@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `ai-memory-eval retrieval --no-embedding-cache` reusing document
   vectors when a server override supplied a cache directory. Reports now
-  reflect the effective cache setting on each side of a comparison. (#1973)
+  reflect the effective cache setting on each side of a comparison. (#1973, #3215)
 
 ## [3.8.1] - 2026-12-23
 
