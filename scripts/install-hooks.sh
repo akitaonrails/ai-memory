@@ -171,7 +171,8 @@ trap 'rm -rf "$TMP"' EXIT
 echo "Downloading checksum-verified ai-memory hook bundle from $BASE_URL"
 curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMP/$ARCHIVE"
 curl -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$TMP/$ARCHIVE.sha256"
-expected_sum="$(awk 'NR == 1 && $1 ~ /^[0-9A-Fa-f]{64}$/ { print tolower($1) }' "$TMP/$ARCHIVE.sha256")"
+# The mawk shipped with Debian 12 treats interval expressions as literal text.
+expected_sum="$(awk 'NR == 1 && length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/ { print tolower($1) }' "$TMP/$ARCHIVE.sha256")"
 if command -v sha256sum >/dev/null 2>&1; then
     actual_sum="$(sha256sum "$TMP/$ARCHIVE" | awk '{ print $1 }')"
 elif command -v shasum >/dev/null 2>&1; then

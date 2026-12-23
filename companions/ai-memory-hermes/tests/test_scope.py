@@ -143,6 +143,26 @@ def test_a_checkout_is_named_by_its_remote_not_its_folder(tmp_path):
         }
 
 
+@pytest.mark.parametrize(
+    ("path", "project"),
+    [
+        pytest.param("acme/my repo", "wiki", id="space"),
+        pytest.param("acme/app ", "acme-app", id="trim-before-validation"),
+        pytest.param("acme/package/ ", "wiki", id="empty-segment-after-trim"),
+        pytest.param("acme/app\x1c", "wiki", id="control"),
+        pytest.param("acme/my%20repo", "acme-my-20repo", id="encoded-space"),
+        # "git.test/" takes nine bytes. Count UTF-8 bytes, not characters.
+        pytest.param("é" * 251 + "a", "é" * 251 + "a", id="512-bytes"),
+        pytest.param("é" * 251 + "ab", "wiki", id="513-bytes"),
+    ],
+)
+def test_read_project_follows_the_servers_remote_identity_limit(tmp_path, path, project):
+    repo = checkout(tmp_path / "wiki", origin=f"git@git.test:{path}.git")
+    scope = resolve_scope(str(repo))
+    assert scope.project == project
+    assert scope.capture_params["identity"] == f"git.test/{path}"
+
+
 def test_upstream_wins_over_origin_and_local_remotes_name_nothing(tmp_path):
     fork = checkout(
         tmp_path / "fork",

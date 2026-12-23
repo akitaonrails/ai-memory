@@ -70,6 +70,7 @@ MAX_ROUTE_VALUE_BYTES = 512
 MAX_HOME_ROUTE_FILE_BYTES = 64 * 1024
 MAX_MARKER_ALIASES = 16
 MAX_MARKER_ALIAS_BYTES = 128
+MAX_IDENTITY_BYTES = 512
 
 
 class RoutingRefused(Exception):
@@ -114,6 +115,24 @@ def normalize_remote_url(url: str) -> str | None:
     identity = f"{host}/{path}".lower().rstrip("/").removesuffix(".git").rstrip("/")
     identity = re.sub(r"/{2,}", "/", identity)
     return identity if "/" in identity else None
+
+
+def _accepted_remote(identity: str) -> bool:
+    """Mirror accept_wire_identity for a normalized Git remote.
+
+    Keep sending what the native hook sends. Only derive the read project
+    from a remote the server accepts when routing the capture.
+    """
+    # Rust trims Unicode whitespace before checking bytes and path segments.
+    # Python's strip also drops four ASCII separators that Rust rejects.
+    if re.search(r"[\x1c-\x1f]", identity):
+        return False
+    identity = identity.strip()
+    return (
+        len(identity.encode()) <= MAX_IDENTITY_BYTES
+        and all(identity.split("/"))
+        and not re.search(r"[\s\x00-\x1f\x7f-\x9f]", identity)
+    )
 
 
 def path_style_name(identity: str) -> str:
@@ -693,7 +712,7 @@ def resolve_scope(
 
     if source == "marker" and declared:
         name = declared
-    elif identity and not explicit_identity and style == "path":
+    elif identity and not explicit_identity and style == "path" and _accepted_remote(identity):
         name = path_style_name(identity)
     else:
         name = declared or folder

@@ -17,6 +17,64 @@ version in [`docs/changelog/`](docs/changelog/):
   after the worker read the session. The existing job now runs once more for
   replies it missed, without creating another handoff.
 
+- Fixed `/admin/activity/by-client` booking every tool call on a stateless
+  HTTP server to `rmcp`, the server's MCP SDK, instead of the client. A
+  2026-07-28 call is now labelled by the client info it carries, and a
+  stateless legacy call falls back to the proxy's agent label, then
+  `unknown`. (#3153)
+
+- Fixed the container wrapper and standalone hook installer rejecting valid
+  checksums on systems with older mawk, including Debian 12. The wrapper
+  also detects outdated per-platform images on those systems again. (#3141)
+
+- Kept the latest nonblank assistant Stop excerpt in consolidation and
+  auto-improve prompts when sampling long sessions. The projection now
+  reserves room for its footer so it cannot cut off an answer that fits. (#3150)
+
+- Fixed retrieval comparisons omitting the document embedding cache setting.
+  A/B reports and `retrieval-compare` now mark each side that recorded
+  the cache as enabled. (#3149)
+
+- Fixed retrieval evaluations preparing the local reranker after a later
+  `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
+  candidate now report the reranker selected by their final override. (#3136)
+
+- Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
+  Codex session. Hooks could report to the run that started the shared
+  daemon instead of the current run. (#987, #3148)
+
+- Warned when a preserved MCP bridge points to a missing executable, naming
+  the client config file to edit even if the server URL is current. A kept
+  session-aware Claude Code bridge now gets this warning and the server URL
+  warning too. (#3125, #3142)
+
+- Preserved comments on the parent table and other servers when applying
+  `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
+  the installer now leaves the file untouched and reports the problem. (#3146)
+
+- Fixed missing Hermes recall and session briefings when a Git remote identity
+  exceeded 512 bytes or contained whitespace or control characters. The plugin
+  now reads the project the server used for capture. (#3147)
+
+- CLI commands run in a checkout whose git remote the server does not accept
+  as an identity (whitespace or an empty segment in the path, or more than
+  512 bytes) now use the folder name, the project hook capture writes to,
+  instead of a name built from the remote. `ai-memory doctor` no longer sends
+  such a remote to the server, which refused it. When earlier versions wrote
+  pages, messages or runs under the remote-derived name, `doctor` names it
+  and prints the `ai-memory merge-project` command that joins it to the
+  folder project. (#3147)
+
+- Re-applying `install-mcp` (and the `ai-memory run` auto-wire that repeats
+  it after an upgrade) no longer drops keys you added to ai-memory's own
+  server entry, or turns a disabled entry back on. On Codex and Grok the
+  rebuilt `[mcp_servers.<name>]` keeps the header comment, settings such as
+  `startup_timeout_sec`, `tool_timeout_sec`, `enabled_tools` and the `oauth`
+  table, and any custom header next to `Authorization`. The JSON and Zed
+  clients keep the user's keys the same way. A user's `enabled = false`, or
+  `"disabled": true` in Cline, now stays, and the installer warns that the
+  client will not load ai-memory until it is turned back on. (#3152)
+
 ## [3.8.1] - 2026-12-22
 
 ### Security

@@ -470,3 +470,42 @@ async fn a_managed_codex_launch_stays_off_the_shared_daemon() {
         );
     }
 }
+
+/// Automatic session adoption rebuilds the launch plan as a Codex resume.
+async fn adopted_codex_args(help: &str) -> String {
+    let fx = Fixture::start().await;
+    let sessions = fx.root.join("home/.codex/sessions/2026/10/05");
+    fs::create_dir_all(&sessions).unwrap();
+    append(
+        &sessions.join(format!("rollout-2026-10-05T20-43-00-{FIRST}.jsonl")),
+        &json!({"type": "session_meta", "payload": {"id": FIRST, "cwd": fx.root.join("project")}}),
+    );
+    let argv = fx.root.join("codex-argv.txt");
+    fx.harness(
+        "codex",
+        &format!(
+            "[ \"${{1-}}\" = --help ] && {{ echo '{help}'; exit 0; }}\n\
+             printf '%s\\n' \"$@\" > '{}'",
+            argv.display()
+        ),
+    );
+
+    fx.run(&[]);
+    fs::read_to_string(argv).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_codex_session_stays_off_the_shared_daemon() {
+    assert_eq!(
+        adopted_codex_args("      --no-daemon").await,
+        format!("resume\n--no-daemon\n{FIRST}\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_codex_can_still_adopt_a_session() {
+    assert_eq!(
+        adopted_codex_args("      --no-alt-screen").await,
+        format!("resume\n{FIRST}\n")
+    );
+}

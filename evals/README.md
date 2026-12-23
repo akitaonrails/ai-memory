@@ -629,6 +629,11 @@ because it would let the server start a model download. The report records
 the effective mode as `zero-llm`, `local-embeddings` or `external-embeddings`
 for a provider such as OpenAI.
 
+The last `AI_MEMORY_RERANKER` override also takes priority on each side.
+Only `local` and its alias `hs-rerank-1` need the local cross-encoder.
+For example, `--local-reranker --server-env AI_MEMORY_RERANKER=` skips
+the reranker download and reports `reranker=off`.
+
 The report's config line names every `--server-env` variable and
 prints `<redacted>` for the value of any variable
 with a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
@@ -703,6 +708,10 @@ Configs and question sets may differ, and older reports that lack later
 optional fields, including the digest, still load. Empty runs and runs with
 no shared questions remain supported.
 The comparison labels show each report's recorded concurrency when available.
+A/B reports and `retrieval-compare` also show `embedding_cache=true` on each
+side that recorded the document embedding cache as enabled. This setting
+does not count cache hits. Older reports can omit the field, so a missing
+label alone cannot establish that a run was cold.
 Keep both the question set and concurrency fixed when comparing revisions.
 Each worker queries its project as soon as it finishes ingesting that
 question. Other workers can still be adding rows to the same FTS5 tables.

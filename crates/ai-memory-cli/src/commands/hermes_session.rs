@@ -23,7 +23,12 @@ use super::path_util::{hermes_home, is_hermes_profile_id};
 use crate::config::RuntimeEnv;
 
 /// Longest a hook waits for the whole lookup, filesystem included.
+#[cfg(not(test))]
 const LOOKUP_DEADLINE: Duration = Duration::from_millis(100);
+// Give gateway routing tests room for CI scheduling. The blocked-worker
+// test below supplies its own short deadline.
+#[cfg(test)]
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(5);
 /// Longest SQLite waits for a lock inside that deadline.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(40);
 const MAX_SESSION_ID_BYTES: usize = 256;
@@ -81,19 +86,23 @@ pub(crate) fn recorded_cwd(
     let store_home = profile_home(&root, profile)?;
     let user_home = env.home_dir().map(PathBuf::from);
     let session_id = session_id.to_owned();
+    lookup_before_deadline(LOOKUP_DEADLINE, move || {
+        lookup(&root, &store_home, user_home.as_deref(), &session_id)
+    })
+}
+
+fn lookup_before_deadline(
+    budget: Duration,
+    task: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Option<String> {
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("hermes-session-cwd".into())
         .spawn(move || {
-            let _ = send.send(lookup(
-                &root,
-                &store_home,
-                user_home.as_deref(),
-                &session_id,
-            ));
+            let _ = send.send(task());
         })
         .ok()?;
-    receive.recv_timeout(LOOKUP_DEADLINE).ok().flatten()
+    receive.recv_timeout(budget).ok().flatten()
 }
 
 fn lookup(
@@ -308,6 +317,18 @@ mod tests {
         }
         std::fs::write(fx.root.join("state.db"), "not a database, just text").unwrap();
         assert_eq!(fx.lookup(), None, "corrupt");
+    }
+
+    #[test]
+    fn a_blocked_lookup_is_a_miss_even_if_the_worker_would_find_a_directory() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let result = lookup_before_deadline(Duration::from_millis(20), move || {
+            // Bound the wait even if the caller stops enforcing the deadline.
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            Some("late".to_owned())
+        });
+        drop(release);
+        assert_eq!(result, None);
     }
 
     #[test]

@@ -150,6 +150,17 @@ def start_session(server, monkeypatch, cwd):
     return provider, notices
 
 
+def test_briefing_reads_the_folder_project_when_the_server_ignores_the_remote(
+    server, tmp_path, monkeypatch
+):
+    repo = checkout(tmp_path / "wiki", "git@git.test:acme/my repo.git")
+    provider, _ = start_session(server, monkeypatch, repo)
+    try:
+        eventually(provider._client.briefing, lambda b: b.get("counts", {}).get("sessions") == 1)
+    finally:
+        provider.shutdown()
+
+
 def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_path, monkeypatch):
     repo = checkout(tmp_path / "inplace", "git@github.com:acme/inplace.git")
     old_build_session(server, repo, "inplace")
