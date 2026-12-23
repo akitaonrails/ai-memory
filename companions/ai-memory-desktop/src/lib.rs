@@ -117,6 +117,8 @@ pub fn package_manager_dirs(home: &Path) -> Vec<PathBuf> {
 ///
 /// The copy goes to a temporary name first and is renamed into place, so an
 /// interrupted copy never leaves a half-written binary where `setup` looks.
+/// That rename comes after the hooks: [`choose`] takes an installed binary as
+/// a finished install, so no later run would add hooks that are missing.
 ///
 /// # Errors
 /// When `layout` already holds a binary (it is never replaced), or a copy,
@@ -141,11 +143,11 @@ pub fn install_bundled(
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("making {} executable", staged.display()))?;
     }
-    std::fs::rename(&staged, &target)
-        .with_context(|| format!("moving the binary to {}", target.display()))?;
     if let Some(hooks) = bundled_hooks.filter(|dir| dir.is_dir()) {
         copy_dir(hooks, &layout.lib_dir.join("hooks"))?;
     }
+    std::fs::rename(&staged, &target)
+        .with_context(|| format!("moving the binary to {}", target.display()))?;
     if let Some(link) = &layout.link {
         link_binary(link, &target)?;
     }
@@ -353,6 +355,37 @@ mod tests {
         std::fs::write(bundled.join(EXE_NAME), b"newer").unwrap();
         assert!(install_bundled(&layout, &bundled.join(EXE_NAME), None).is_err());
         assert_eq!(std::fs::read(layout.exe()).unwrap(), b"binary");
+    }
+
+    /// `choose` takes any installed binary as a finished install, so one must
+    /// not appear until its hooks are in place, or no later run adds them.
+    #[test]
+    fn a_failed_hooks_copy_leaves_no_binary_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled = tmp.path().join("bundle");
+        std::fs::create_dir_all(bundled.join("hooks")).unwrap();
+        std::fs::write(bundled.join(EXE_NAME), b"binary").unwrap();
+        std::fs::write(bundled.join("hooks").join("_lib.sh"), b"lib").unwrap();
+        let layout = Layout {
+            lib_dir: tmp.path().join("lib"),
+            link: None,
+        };
+        std::fs::create_dir_all(&layout.lib_dir).unwrap();
+        // A file where the hooks directory goes makes the copy fail.
+        std::fs::write(layout.lib_dir.join("hooks"), b"in the way").unwrap();
+        let install = || {
+            install_bundled(
+                &layout,
+                &bundled.join(EXE_NAME),
+                Some(&bundled.join("hooks")),
+            )
+        };
+        assert!(install().is_err());
+        assert_eq!(choose(&layout, None), Choice::InstallBundled);
+
+        std::fs::remove_file(layout.lib_dir.join("hooks")).unwrap();
+        install().unwrap();
+        assert!(layout.lib_dir.join("hooks").join("_lib.sh").is_file());
     }
 
     #[cfg(unix)]

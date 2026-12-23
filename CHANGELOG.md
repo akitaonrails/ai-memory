@@ -25,6 +25,11 @@ version in [`docs/changelog/`](docs/changelog/):
   separate mount instead of `/host-home`, and agent home variables such as
   `CODEX_HOME` kept their Windows path inside the container. (#3154)
 
+- Fixed the desktop installer leaving an install without its hooks when copying
+  them failed or was interrupted. The binary was already in place by then, so
+  the next run took the install as finished; the hooks are now copied first.
+  (#3165)
+
 - Fixed the container wrapper and standalone hook installer rejecting valid
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
