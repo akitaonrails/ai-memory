@@ -89,6 +89,9 @@ Warp, Kilo Code, Goose and OpenHuman have no
 > next to `Authorization`. If you switched the entry off (`enabled = false`,
 > or `"disabled": true` in Cline), it stays off and the installer warns that
 > the client will not load ai-memory until you turn it back on.
+> For Gemini CLI, Qwen Code and Antigravity CLI, the installer sets `timeout`
+> to 5000 ms only if missing. Your timeout also survives a switch between
+> HTTP and the stdio bridge.
 
 This page documents how to register ai-memory as an MCP server with
 agent CLIs beyond the README quick start. For OpenCode, the generic

@@ -16,6 +16,10 @@ the server's `tools/list` and refuses any call whose tool or argument the
 server does not list, with `UnsupportedServerError`. A development build
 reports what it serves.
 
+If `capabilities({ refresh: true })` opens a new session while a wrapped call
+is waiting to send, the SDK checks that call against the new session's tool
+list. It never resends a call already in flight.
+
 CI runs the integration suite, the schema drift test and every example against
 the server built from the same commit, so the newest tested server is always
 the current branch.

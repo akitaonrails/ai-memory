@@ -343,6 +343,8 @@ configure ai-memory@ai-memory`:
   marketplace update ai-memory` and `claude plugin update ai-memory@ai-memory`
   after replacing the binary; with a package-managed binary (Homebrew, AUR,
   RPM) run those two commands yourself after the package upgrade.
+- Plugin detection and `ai-memory doctor` accept a UTF-8 byte order mark
+  at the start of Claude Code's `settings.json` and `.claude.json`.
 - If `install-hooks` already put ai-memory hooks in
   `~/.claude/settings.json` or a checkout's `.claude/settings.local.json`,
   those win: the plugin skips every event they deliver, so nothing is
@@ -653,6 +655,11 @@ any directory above it. Without that import, sessions that read only
 Project instructions setting, or a developer's own `CLAUDE.local.md`) miss the
 installed block at session start. See
 [Claude Code memory](https://code.claude.com/docs/en/memory#agents-md).
+
+If the importing file is in a parent directory, use a path relative to that
+file. Escape each space with a backslash, as in `@mobile\ app/AGENTS.md`,
+and separate folders with forward slashes, Windows included.
+You can copy the import printed by `install-instructions` directly.
 
 ---
 

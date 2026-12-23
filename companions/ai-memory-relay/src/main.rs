@@ -81,12 +81,7 @@ fn main() {
         Command::Flush {
             queue_dir,
             max_batches,
-        } => relay::flush(
-            &queue_dir,
-            &FlushOptions {
-                max_batches: max_batches.max(1),
-            },
-        ),
+        } => relay::flush(&queue_dir, &FlushOptions { max_batches }),
         Command::Status { queue_dir } => relay::status(&queue_dir),
     };
     std::process::exit(finish(outcome));

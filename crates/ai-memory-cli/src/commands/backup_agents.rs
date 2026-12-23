@@ -218,8 +218,13 @@ pub fn discover_assets(
     // 1. Claude Code / Desktop
     if filter_agent(AgentKind::ClaudeCode) {
         if want_global {
-            let claude_dir = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
-                .unwrap_or_else(|| home.join(".claude"));
+            let claude_override = claude_config_dir(env.var_os("CLAUDE_CONFIG_DIR"));
+            // Without an override, .claude.json sits beside the .claude directory.
+            let claude_mcp = claude_override
+                .as_deref()
+                .unwrap_or(home)
+                .join(".claude.json");
+            let claude_dir = claude_override.unwrap_or_else(|| home.join(".claude"));
             // Global MCP / Settings
             push_if_file(
                 &mut assets,
@@ -235,7 +240,7 @@ pub fn discover_assets(
                 AgentKind::ClaudeCode,
                 AgentAssetKind::McpConfig,
                 AgentAssetScope::Global,
-                home.join(".claude.json"),
+                claude_mcp,
                 ".claude.json",
                 "claude/mcp/claude.json",
             );
@@ -877,6 +882,23 @@ pub fn discover_assets(
                 "opencode.jsonc",
                 "project/opencode/opencode.jsonc",
             );
+            // Keep the existing owner of AGENTS.md in mixed archives so
+            // restore never sees two entries for the same project file.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::OpenCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/opencode/AGENTS.md",
+                );
+            }
         }
     }
 
@@ -1113,7 +1135,7 @@ pub fn discover_assets(
     }
 
     // 13. VS Code / Copilot
-    if want_project {
+    if want_project && filter_agent(AgentKind::Other) {
         push_if_file(
             &mut assets,
             AgentKind::Other,

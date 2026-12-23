@@ -16,7 +16,9 @@ use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, Role,
     complete_structured_with_operation_id,
 };
-use ai_memory_store::{PagePrecondition, ReaderPool, StoreError, WriterHandle};
+use ai_memory_store::{
+    PagePrecondition, ReaderPool, SessionConsolidationJob, StoreError, WriterHandle,
+};
 use ai_memory_wiki::{AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WritePageRequest};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -477,6 +479,7 @@ impl Consolidator {
                 dry_run,
                 &actor,
                 instructions,
+                None,
             )
             .await?
         {
@@ -519,6 +522,29 @@ impl Consolidator {
         session_id: SessionId,
         actor: ai_memory_core::ActorContext,
     ) -> ConsolidatorResult<SessionPageConsolidation> {
+        self.consolidate_keeping_agent_page(session_id, actor, None)
+            .await
+    }
+
+    /// Consolidate a leased job, recording which request the observation read covered.
+    ///
+    /// # Errors
+    /// As [`Self::consolidate_session_keeping_agent_page`].
+    pub async fn consolidate_claimed_session(
+        &self,
+        job: &mut SessionConsolidationJob,
+        actor: ai_memory_core::ActorContext,
+    ) -> ConsolidatorResult<SessionPageConsolidation> {
+        self.consolidate_keeping_agent_page(job.session_id(), actor, Some(job))
+            .await
+    }
+
+    async fn consolidate_keeping_agent_page(
+        &self,
+        session_id: SessionId,
+        actor: ai_memory_core::ActorContext,
+        job: Option<&mut SessionConsolidationJob>,
+    ) -> ConsolidatorResult<SessionPageConsolidation> {
         let (ws, proj) = self.resolve_target(session_id).await?;
         // The version first, the agent check second: an agent write landing
         // between the two reads is either seen by the check or changes the
@@ -555,7 +581,7 @@ impl Consolidator {
             ),
         }
         let prepared = match self
-            .prepare_session_page(ws, proj, session_id, false, &actor, None)
+            .prepare_session_page(ws, proj, session_id, false, &actor, None, job)
             .await?
         {
             SessionPagePlan::DryRun(outcome) | SessionPagePlan::NoWrite(outcome) => {
@@ -601,6 +627,7 @@ impl Consolidator {
 
     /// Everything [`Self::consolidate_session_in_scope`] does before the page
     /// write: the gates, the completion and the link guard.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_session_page(
         &self,
         workspace_id: WorkspaceId,
@@ -609,6 +636,7 @@ impl Consolidator {
         dry_run: bool,
         actor: &ai_memory_core::ActorContext,
         instructions: Option<&str>,
+        job: Option<&mut SessionConsolidationJob>,
     ) -> ConsolidatorResult<SessionPagePlan> {
         let (ws, proj) = (workspace_id, project_id);
 
@@ -678,10 +706,32 @@ impl Consolidator {
             &existing_titles.prompt,
         );
         let cfg = single_projection_cfg(plan.observation_chars, self.verbatim_residue);
-        let projected = self
+        let mut claim = job.as_deref().cloned();
+        let chunking = self.chunking.is_some();
+        let (projected, chunk_rows, observed) = self
             .reader
             .read_session_observations_in_scope(ws, proj, session_id, move |snap| {
-                Ok(project_session_observations(snap, &cfg)?.map(|(projected, _stats)| projected))
+                if let Some(job) = &mut claim {
+                    snap.record_consolidation_request(job)?;
+                }
+                let projected = project_session_observations(snap, &cfg)?.map(|(p, _)| p);
+                // If map-reduce is needed it must see the same rows as the
+                // projection, including when planning falls back to it.
+                let rows = if chunking
+                    && projected
+                        .as_ref()
+                        .is_some_and(|p| p.omitted_count > 0 || p.truncated_bodies > 0)
+                {
+                    let mut rows = Vec::new();
+                    snap.each_row_with_rowid(|_, obs| {
+                        rows.push(obs.clone());
+                        true
+                    })?;
+                    Some(rows)
+                } else {
+                    None
+                };
+                Ok((projected, rows, claim))
             })
             .await
             .map_err(|e| match e {
@@ -693,6 +743,9 @@ impl Consolidator {
         let Some(projected) = projected else {
             return Err(ConsolidatorError::EmptySession(session_id));
         };
+        if let (Some(job), Some(observed)) = (job, observed) {
+            *job = observed;
+        }
         // One LLM operation, one identity: this fresh id (never the agent's
         // session id) is shared by every attempt of this invocation; a
         // re-entry after a crash or a new queue claim is a NEW operation
@@ -704,17 +757,7 @@ impl Consolidator {
         // full, scope-bound load and extra calls. With the key at 0 — or
         // when the session fits — the request below is the untouched
         // single-prompt request.
-        if self.chunking.is_some()
-            && (projected.omitted_count > 0 || projected.truncated_bodies > 0)
-        {
-            let observations = self
-                .reader
-                .observations_for_session_in_scope(ws, proj, session_id)
-                .await
-                .map_err(|e| match e {
-                    StoreError::SessionCollision => ConsolidatorError::EmptySession(session_id),
-                    other => other.into(),
-                })?;
+        if let Some(observations) = chunk_rows {
             match self
                 .consolidate_session_chunked(
                     session_id,

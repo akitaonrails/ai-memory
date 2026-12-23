@@ -176,11 +176,18 @@ def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_p
     provider.shutdown()
 
 
-@pytest.mark.parametrize("workspace", ["default", "team"])
+@pytest.mark.parametrize("workspace", ["default", "team", "occupied"])
 def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypatch, workspace):
     name = f"split-{workspace}"
     repo = checkout(tmp_path / name, f"https://github.com/acme/{name}")
     old_build_session(server, repo, name)
+    if workspace == "occupied":
+        with AiMemoryClient(
+            server, token="integration-token", workspace=workspace, project=name
+        ) as other:
+            assert other.capture("session-start", session_id="unrelated", body={"cwd": "/other"})
+            eventually(lambda: names(client, workspace), lambda found: name in found)
+            unrelated_id = names(client, workspace)[name]
     # The marker names another project, so the server cannot claim the old one.
     project = name if workspace == "team" else "shared"
     (repo / ".ai-memory.toml").write_text(f'workspace = "{workspace}"\nproject = "{project}"\n')
@@ -192,13 +199,16 @@ def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypat
 
     env = {**os.environ, "AI_MEMORY_DATA_DIR": str(tmp_path / "cli")}
     commands = [line for line in notices[0].splitlines() if line.startswith("  ai-memory ")]
-    assert len(commands) == (3 if workspace == "team" else 1)
     for command in commands:
         args = shlex.split(command)[1:]
         done = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
         if "active session's project" in done.stderr:
             done = subprocess.run([BIN, *args, "--force"], env=env, capture_output=True, text=True)
         assert done.returncode == 0, f"{command}: {done.stderr}"
+    assert len(commands) == (1 if workspace == "default" else 3)
+    if workspace == "occupied":
+        assert names(client, workspace)[name] == unrelated_id
+        assert client.has_hermes_sessions(workspace, name, "/other")
     assert not [found for found in names(client) if found.startswith(name)]
     counts = provider._client.briefing()["counts"]
     assert (counts["sessions"], counts["observations"] >= 5) == (2, True)

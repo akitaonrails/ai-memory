@@ -330,10 +330,33 @@ if ((Get-WrapperSubcommand $CommandArgs) -ceq "upgrade") {
     exit 0
 }
 
+# Windows PowerShell can leave an 8.3 prefix in place if the agent has
+# not created its directory yet. Expand the nearest parent that resolves
+# and keep the missing suffix. This does not create directories.
+function Get-ExpandedAgentPath([string]$Path) {
+    $FullPath = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::DirectorySeparatorChar -eq '\' -and $FullPath.Contains('~')) {
+        $Parent = [IO.Path]::GetDirectoryName($FullPath)
+        while ($Parent -and $Parent.Contains('~')) {
+            $Expanded = [IO.Path]::GetFullPath($Parent)
+            if ($Expanded -cne $Parent) {
+                return $Expanded + $FullPath.Substring($Parent.Length)
+            }
+            $Parent = [IO.Path]::GetDirectoryName($Parent)
+        }
+    }
+    return $FullPath
+}
+
 # Resolve-Path keeps an 8.3 short name (C:\Users\RUNNER~1) that the paths
 # compared with home below have already expanded; GetFullPath expands it too.
 $HomePath = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $HOME).Path)
+# Compare the working directory in the same spelling as home. Leave
+# provider-qualified locations alone.
 $WorkPath = (Get-Location).Path
+if ([IO.Path]::IsPathRooted($WorkPath)) {
+    try { $WorkPath = [IO.Path]::GetFullPath($WorkPath) } catch { }
+}
 $HookHostRoot = ($HomePath -replace '\\', '/') + "/.local/share/ai-memory/hooks"
 
 $HomeRoot = $HomePath.TrimEnd([char[]]@('/', '\'))
@@ -512,7 +535,7 @@ foreach ($Name in @(
             if ($NormalizedReloc -match '^[A-Za-z]:[\\/]' -or
                 ($HomeRoot.StartsWith("/") -and $NormalizedReloc.StartsWith("/"))) {
                 try {
-                    $NormalizedReloc = [IO.Path]::GetFullPath($NormalizedReloc)
+                    $NormalizedReloc = Get-ExpandedAgentPath $NormalizedReloc
                 } catch {
                     # Leave unparseable paths untouched.
                 }

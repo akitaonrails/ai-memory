@@ -37,10 +37,11 @@ def split_notice(
     new_workspace, new_project = client.workspace, client.project
     if (old_workspace, old_project) == (new_workspace, new_project):
         return None
+    old_projects = client.projects(old_workspace)
     old_id = next(
         (
             row.get("project_id")
-            for row in client.projects(old_workspace)
+            for row in old_projects
             if row.get("project_name") == old_project
         ),
         None,
@@ -52,11 +53,20 @@ def split_notice(
     commands = []
     if old_workspace != new_workspace:
         move = f"--project-id {old_id} --to-workspace {shlex.quote(new_workspace)} --confirm"
-        if old_project == new_project:
-            # Moving onto an existing name would copy and purge, which loses history.
+        # Any project with the source name blocks a lossless move (#1713).
+        # The session-start capture may not have registered the target yet.
+        taken = {str(row.get("project_name")) for row in client.projects(new_workspace)}
+        taken.add(new_project)
+        if old_project in taken:
+            taken.update(str(row.get("project_name")) for row in old_projects)
+            temporary = f"{old_project}-hermes-old"
+            suffix = 2
+            while temporary in taken:
+                temporary = f"{old_project}-hermes-old-{suffix}"
+                suffix += 1
             commands.append(
                 f"ai-memory rename-project --workspace {shlex.quote(old_workspace)} "
-                f"--project-id {old_id} --to {shlex.quote(old_project + '-hermes-old')}"
+                f"--project-id {old_id} --to {shlex.quote(temporary)}"
             )
         commands.append(
             f"ai-memory move-project --from-workspace {shlex.quote(old_workspace)} {move}"

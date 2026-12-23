@@ -863,6 +863,22 @@ async fn apply_plan(
         project: &args.project,
     };
     for import in &plan.imports {
+        // The server checks its own version, but the repository may also
+        // have changed while the plan was reading the remaining pages.
+        match sync::read_disk(dest_root, &import.path) {
+            Ok(Some(bytes)) if bytes == import.disk => {}
+            Ok(_) => {
+                report_local_change(&import.path);
+                applied.raced.push(import.path.clone());
+                continue;
+            }
+            Err(error) => {
+                state::save(dest_root, &new_state)?;
+                return Err(
+                    error.context(format!("could not recheck {} before import", import.path))
+                );
+            }
+        }
         let written = match write_import(mcp, &scope, import).await {
             Ok(written) => written,
             Err(error) if error.is::<PreconditionFailed>() => {

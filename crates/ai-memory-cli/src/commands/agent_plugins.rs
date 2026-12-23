@@ -108,8 +108,9 @@ pub(crate) fn enabled(
         .find(|plugin| plugin.harness == harness && plugin.enabled)
 }
 
-fn read_json(path: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+pub(super) fn read_json(path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
 }
 
 /// The Claude Code plugin under the config root `root`.
@@ -310,6 +311,17 @@ mod tests {
             r#"{"enabledPlugins":{"ai-memory@ai-memory":false}}"#,
         );
         assert!(enabled(PluginHarness::ClaudeCode, home.path(), &no_env).is_none());
+    }
+
+    #[test]
+    fn claude_settings_with_bom_keep_the_plugin_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        test_support::install_claude_plugin(home.path(), "3.0.0", true);
+        let path = home.path().join(".claude/settings.json");
+        let settings = std::fs::read_to_string(&path).unwrap();
+        write(&path, &format!("\u{feff}{settings}"));
+        let plugin = enabled(PluginHarness::ClaudeCode, home.path(), &no_env).unwrap();
+        assert_eq!(plugin.version.as_deref(), Some("3.0.0"));
     }
 
     #[test]

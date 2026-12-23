@@ -72,6 +72,23 @@ def test_the_same_name_in_another_workspace_is_renamed_first():
     assert "--to api-hermes-old" in commands(text)[0]
 
 
+def test_an_unrelated_destination_project_can_also_block_the_move():
+    projects = [
+        *OLD,
+        ("work", "api", "unrelated"),
+        ("default", "api-hermes-old", "busy"),
+        ("work", "api-hermes-old-2", "taken"),
+    ]
+    steps = commands(notice(client_for(projects, HERE, workspace="work", project="platform")))
+    assert steps == [
+        f"ai-memory rename-project --workspace default --project-id {OLD_ID} --to api-hermes-old-3",
+        f"ai-memory move-project --from-workspace default --project-id {OLD_ID} "
+        "--to-workspace work --confirm",
+        f"ai-memory merge-project --workspace work --from-project-id {OLD_ID} "
+        "--into platform --confirm",
+    ]
+
+
 def test_nothing_is_reported_without_this_directorys_own_sessions():
     # Same name: nothing changed. No old project: nothing to repair.
     assert notice(client_for(OLD, HERE, project="api")) is None

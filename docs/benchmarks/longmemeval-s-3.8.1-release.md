@@ -8,8 +8,12 @@ default zero-LLM FTS mode and with the in-process local embedder. Both modes
 ran with the observation stream on and the reranker off, which are the shipped
 defaults.
 
-- commit: `2097f2859e07f2efb29f12cc4724a1064a41299c`, the 3.8.1 release
-  candidate. Only documentation changed between the run and the tagged commit.
+- commit: `2097f2859e07f2efb29f12cc4724a1064a41299c`, the first 3.8.1 release
+  candidate. The fixes merged after it (#3172 to #3201) change no code this
+  run exercises: ranking, embeddings, capture and the evals harness are
+  untouched, and the only store reader change serves the LLM session-page job,
+  which the retrieval harness does not run. These numbers stand for the tagged
+  commit.
 - dataset: `longmemeval_s` (sha256 `08d8dad4be43ee20…`), the same as 3.8.0
 - hardware: AMD Ryzen 9 7950X3D 16-Core Processor (32 threads), with nothing
   else running locally. The full CI matrix ran on GitHub's runners.

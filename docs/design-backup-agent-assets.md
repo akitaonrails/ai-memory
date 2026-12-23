@@ -38,6 +38,12 @@ Before these commands were added:
 | **GitHub Copilot CLI** | — (MCP and hooks are not archived) | `$COPILOT_HOME/skills/` (default `~/.copilot/skills/`)<br>`.github/skills/` | — | — |
 | **VS Code Copilot** | `.vscode/mcp.json` | — | Extensions | Copilot instructions |
 
+`backup-agents --agents opencode --scope project` includes the project's
+`AGENTS.md`. Mixed backups store that file once. Codex takes precedence,
+followed by Qwen Code, Qoder, MiniMax Code and OpenCode.
+Use that agent when filtering a restore. To include `.vscode/mcp.json` in
+a filtered backup, select VS Code (for example, `--agents opencode,vscode`).
+
 Codex files listed under `~/.codex` use `CODEX_HOME` when set. Archives keep
 portable `.codex/` paths so the files restore into the receiving machine's
 Codex home. Shared skills under `~/.agents/skills` stay under the user home.
@@ -47,6 +53,12 @@ Copilot CLI also reads `~/.agents/skills`, `.agents/skills` and
 `.claude/skills`; those roots are archived once, under Codex and Claude Code.
 `restore-agents` resolves `.copilot/` destinations against `COPILOT_HOME`
 when it is set, as it resolves `.claude/` against `CLAUDE_CONFIG_DIR`.
+
+When `CLAUDE_CONFIG_DIR` is set, Claude Code backups read
+`$CLAUDE_CONFIG_DIR/.claude.json` alongside `settings.json`, matching
+`install-mcp`. Archives keep the portable `.claude.json` entry. Restores
+of new and older archives use the receiving machine's `CLAUDE_CONFIG_DIR`
+or default to `~/.claude.json`.
 
 Claude Desktop config paths use the same platform-aware resolver as
 `install-mcp`, including packaged Windows installs and

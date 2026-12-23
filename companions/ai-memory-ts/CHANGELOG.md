@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Checked pending calls against the refreshed tool list when
+  `capabilities({ refresh: true })` replaced the session before dispatch.
+  A conditional write could previously reach a server that ignored its guard. (#3185)
+
 - Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
   to drop the historical cutoff and return current results. (#1519)
 
@@ -68,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Waited for the active MCP handshake during a capability refresh so a
   superseded response cannot send a call without a stateful session ID. (#2047)
+
+- Fixed HTTP 414 errors in `api.search` and `api.searchExplain` by sending
+  long project and global searches in a JSON request body. (#3186)
 
 - `pages.update` preserves profile stack filters and enforcement metadata on
   a body edit. `pages.write` and `pages.update` accept `appliesTo` and

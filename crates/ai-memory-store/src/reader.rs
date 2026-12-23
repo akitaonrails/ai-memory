@@ -8437,14 +8437,7 @@ impl ReaderPool {
         session_id: SessionId,
     ) -> StoreResult<Option<(WorkspaceId, ProjectId)>> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT workspace_id, project_id \
-                 FROM observations \
-                 WHERE session_id = ?1 \
-                 GROUP BY workspace_id, project_id \
-                 ORDER BY COUNT(*) DESC, MAX(created_at) DESC \
-                 LIMIT 1",
-            )?;
+            let mut stmt = conn.prepare_cached(SESSION_SCOPE_FROM_OBSERVATIONS_SQL)?;
             let mut rows = stmt.query(params![session_id.as_bytes()])?;
             let Some(row) = rows.next()? else {
                 return Ok(None);
@@ -18159,6 +18152,15 @@ pub struct SessionLine {
 /// Title characters a [`SessionLine`] keeps.
 pub const SESSION_LINE_TITLE_CHARS: usize = 80;
 
+/// The scope the worker will actually read for session `?1`. A late
+/// reply in another scope cannot justify refreshing that page.
+pub(crate) const SESSION_SCOPE_FROM_OBSERVATIONS_SQL: &str = "SELECT workspace_id, project_id \
+     FROM observations \
+     WHERE session_id = ?1 \
+     GROUP BY workspace_id, project_id \
+     ORDER BY COUNT(*) DESC, MAX(created_at) DESC \
+     LIMIT 1";
+
 /// The kinds that make a session worth a summary page: a user prompt or a tool
 /// use. The writer's lifecycle-only end
 /// (`end_lifecycle_only_session_in_tx`) and the reader's
@@ -18207,6 +18209,34 @@ pub(crate) fn session_has_substantive_work_after_watermark(
 }
 
 impl SessionObservationSnapshot<'_> {
+    /// Bind the worker's lease to the request visible in this very read.
+    /// A hook can land between claim, preflight, and the actual projection.
+    ///
+    /// # Errors
+    /// Propagates SQL errors.
+    pub fn record_consolidation_request(
+        &self,
+        job: &mut crate::SessionConsolidationJob,
+    ) -> StoreResult<()> {
+        job.snapshot_request = self
+            .conn
+            .query_row(
+                "SELECT requested_at FROM session_consolidation_jobs \
+                 WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                   AND generation = ?4 AND state = 'running' AND claim_id = ?5",
+                params![
+                    self.session_id,
+                    self.workspace_id,
+                    self.project_id,
+                    job.generation(),
+                    job.claim_id.as_bytes()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(())
+    }
+
     /// Rows this snapshot has deserialized into an [`Observation`] or a
     /// [`SessionLine`] so far. Aggregates and the prompt-title queries (the
     /// bounded list and the one-row-at-a-time title walk) are not counted:

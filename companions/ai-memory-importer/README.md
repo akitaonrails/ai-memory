@@ -169,9 +169,14 @@ stubs for them.
 
 ### claude-mem SQLite
 
-`claude-mem --mapping <mapping.json>` reads claude-mem's local SQLite database
-(`~/.claude-mem/claude-mem.db`, under `%USERPROFILE%` on Windows, or
-`--database <path>`). It imports only the model-produced observations and
+`claude-mem --mapping <mapping.json>` reads the SQLite file named by
+`--database <path>`. Without that flag, it looks for `claude-mem.db` where
+claude-mem keeps it: in `CLAUDE_MEM_DATA_DIR`, else in the
+`CLAUDE_MEM_DATA_DIR` that `~/.claude-mem/settings.json` names, else in
+`~/.claude-mem`. A leading `~/` expands to the home directory
+(`%USERPROFILE%` on Windows). Only that one value is read from the settings
+file, which also holds claude-mem's API keys.
+It imports only the model-produced observations and
 session summaries. Raw tool calls and event payloads are never read.
 Observation types `sensitive` and `security_alert` are skipped and counted
 without copying their bodies into the manifest;
@@ -272,6 +277,8 @@ Cells without an explicit address occupy the next column, starting at A in
 each row.
 An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
+A shared-string cell with no value stays blank in its column. A nonempty
+index must still point to an entry in the shared-string table.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
 part alongside numbered worksheet parts.
 

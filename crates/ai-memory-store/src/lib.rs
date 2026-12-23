@@ -172,7 +172,7 @@ pub use workstream::{
     RenewedAttachLease, StoredManagedRunStatus, StoredWorkstreamSummary,
     WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
 };
-pub use writer::{LinkRepairSummary, StartupContextAcceptance, WriterHandle};
+pub use writer::{HookIngestOptions, LinkRepairSummary, StartupContextAcceptance, WriterHandle};
 
 /// Filename used inside the data dir's `db/` subdirectory.
 pub const DB_FILENAME: &str = "memory.sqlite";

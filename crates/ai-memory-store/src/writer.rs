@@ -54,6 +54,15 @@ pub struct StartupContextAcceptance {
     pub managed_context_accepted: bool,
 }
 
+/// Effects admitted alongside a hook observation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HookIngestOptions {
+    /// Keep an importer's key for the lifetime of its session.
+    pub retain_ingest_key: bool,
+    /// An opted-in live assistant excerpt may refresh an existing end job.
+    pub refresh_late_reply: bool,
+}
+
 /// Commands accepted by the writer thread.
 pub(crate) enum WriteCmd {
     GetOrCreateWorkspace {
@@ -328,7 +337,7 @@ pub(crate) enum WriteCmd {
         ingest_key: Option<String>,
         moved_from_cwd: Option<String>,
         display_name: Option<SessionDisplayName>,
-        retain_ingest_key: bool,
+        options: HookIngestOptions,
         reply: oneshot::Sender<StoreResult<HookSessionAdmission>>,
     },
     EndAdmittedSession {
@@ -2173,6 +2182,33 @@ impl WriterHandle {
         display_name: Option<SessionDisplayName>,
         retain_ingest_key: bool,
     ) -> StoreResult<HookSessionAdmission> {
+        self.admit_hook_session_event_with_options(
+            session,
+            obs,
+            owner_filter,
+            ingest_key,
+            moved_from_cwd,
+            display_name,
+            HookIngestOptions {
+                retain_ingest_key,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Apply the hook's opt-ins in the transaction that admits its observation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_hook_session_event_with_options(
+        &self,
+        session: NewSession,
+        obs: Sanitized<NewObservation>,
+        owner_filter: OwnerFilter,
+        ingest_key: Option<String>,
+        moved_from_cwd: Option<String>,
+        display_name: Option<SessionDisplayName>,
+        options: HookIngestOptions,
+    ) -> StoreResult<HookSessionAdmission> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AdmitHookSessionEvent {
             session,
@@ -2181,7 +2217,7 @@ impl WriterHandle {
             ingest_key,
             moved_from_cwd,
             display_name,
-            retain_ingest_key,
+            options,
             reply: tx,
         })
         .await?;
@@ -5651,10 +5687,10 @@ fn worker_loop(
                 ingest_key,
                 moved_from_cwd,
                 display_name,
-                retain_ingest_key,
+                options,
                 reply,
             } => {
-                let result = ops::admit_hook_session_event_retained(
+                let result = ops::admit_hook_session_event_with_options(
                     &mut conn,
                     &session,
                     &obs,
@@ -5662,7 +5698,7 @@ fn worker_loop(
                     ingest_key.as_deref(),
                     moved_from_cwd.as_deref(),
                     display_name.as_ref(),
-                    retain_ingest_key,
+                    options,
                 );
                 send_or_warn(reply, result, "admit_hook_session_event");
             }

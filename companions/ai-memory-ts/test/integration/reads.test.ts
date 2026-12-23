@@ -137,6 +137,14 @@ describe("api namespace", () => {
     assert.equal(result.page.path, path);
   });
 
+  it("searches a project and all projects with text too long for a URL", async () => {
+    const query = "alpha " + "本".repeat(8_000);
+    const hits = await memory.api.search({ query });
+    assert.equal(hits[0]?.path, "notes/a.md");
+    const trace = await memory.api.searchExplain({ query, global: true });
+    assert.ok(trace.hits.some((h) => h.project === "app" && h.path === "notes/a.md"));
+  });
+
   it("listings, search, handoffs and sessions", async () => {
     assert.ok((await memory.api.workspaces()).some((w) => w.name === "it-reads"));
     assert.ok((await memory.api.projects({ workspace: "it-reads" })).some((p) => p.project === "app"));
