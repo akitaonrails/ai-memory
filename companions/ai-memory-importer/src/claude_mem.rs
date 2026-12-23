@@ -276,7 +276,7 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
     if args.apply && args.manifest_out.is_none() {
         bail!("--apply requires --manifest-out <path>");
     }
-    let source = resolve_source(args.database.as_deref())?;
+    let source = resolve_source(args.database.as_deref(), |name| std::env::var_os(name))?;
     crate::validate_manifest_destination(args.manifest_out.as_deref(), &[&source, &args.mapping])?;
     let prefix = validate_dest_prefix(&args.dest_prefix)?;
     let mapping = Mapping::load(&args.mapping)?;
@@ -346,13 +346,24 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_source(explicit: Option<&Path>) -> Result<PathBuf> {
+fn resolve_source(
+    explicit: Option<&Path>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_owned());
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| {
-        anyhow!("HOME is not set; pass --database instead of relying on {DEFAULT_SOURCE}")
-    })?;
+    // cmd and PowerShell set USERPROFILE and leave HOME unset.
+    let home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(env)
+        .find(|home| !home.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "neither HOME nor USERPROFILE is set; pass --database instead of relying on \
+                 {DEFAULT_SOURCE}"
+            )
+        })?;
     Ok(PathBuf::from(home).join(".claude-mem/claude-mem.db"))
 }
 
@@ -1080,6 +1091,28 @@ mod tests {
         }
         drop(connection);
         (dir, path)
+    }
+
+    #[test]
+    fn the_default_database_is_found_without_home_on_windows() {
+        let resolve = |vars: &[(&str, &str)]| {
+            resolve_source(None, |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.into())
+            })
+        };
+        let under = |home: &str| Path::new(home).join(".claude-mem/claude-mem.db");
+        assert_eq!(resolve(&[("USERPROFILE", "u")]).unwrap(), under("u"));
+        assert_eq!(
+            resolve(&[("HOME", ""), ("USERPROFILE", "u")]).unwrap(),
+            under("u")
+        );
+        assert_eq!(
+            resolve(&[("HOME", "h"), ("USERPROFILE", "u")]).unwrap(),
+            under("h")
+        );
+        assert!(resolve(&[]).is_err());
     }
 
     #[test]
