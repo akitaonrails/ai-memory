@@ -14,7 +14,9 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed the claude-mem importer ignoring `CLAUDE_MEM_DATA_DIR` when
-  `--database` was omitted. (#3180)
+  `--database` was omitted. It now finds the database where claude-mem does:
+  the environment variable, then the data directory named in
+  `~/.claude-mem/settings.json`, then `~/.claude-mem`. (#3180)
 
 ## [3.8.1] - 2026-12-23
 

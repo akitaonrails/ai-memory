@@ -170,9 +170,12 @@ stubs for them.
 ### claude-mem SQLite
 
 `claude-mem --mapping <mapping.json>` reads the SQLite file named by
-`--database <path>`. Without that flag, it looks for `claude-mem.db` in
-`CLAUDE_MEM_DATA_DIR` or, if unset or empty, in `~/.claude-mem`. A leading
-`~/` expands to the home directory (`%USERPROFILE%` on Windows).
+`--database <path>`. Without that flag, it looks for `claude-mem.db` where
+claude-mem keeps it: in `CLAUDE_MEM_DATA_DIR`, else in the
+`CLAUDE_MEM_DATA_DIR` that `~/.claude-mem/settings.json` names, else in
+`~/.claude-mem`. A leading `~/` expands to the home directory
+(`%USERPROFILE%` on Windows). Only that one value is read from the settings
+file, which also holds claude-mem's API keys.
 It imports only the model-produced observations and
 session summaries. Raw tool calls and event payloads are never read.
 Observation types `sensitive` and `security_alert` are skipped and counted
