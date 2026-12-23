@@ -34,6 +34,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed HTTP 414 errors in the TypeScript SDK's `api.search` and
   `api.searchExplain` by sending long searches in a JSON request body. (#3186)
 
+### Fixed
+
+- Fixed `install-mcp --apply` resetting a custom `timeout` to 5000 ms on
+  Gemini CLI, Qwen Code and Antigravity CLI. The installer now keeps your
+  timeout for both HTTP and the stdio bridge. (#3187)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
