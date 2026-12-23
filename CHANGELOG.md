@@ -69,6 +69,9 @@ version in [`docs/changelog/`](docs/changelog/):
   the BOM as part of the key or bearer, and stored OAuth logins in `auth.json`,
   Codex's `auth.json` and Google credential files now load. (#3157)
 
+- Fixed a session page keeping its old heading after a title collision when the
+  body used Windows (CRLF) line endings. (#3169)
+
 - Fixed retrieval evaluations preparing the local reranker after a later
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
   candidate now report the reranker selected by their final override. (#3136)

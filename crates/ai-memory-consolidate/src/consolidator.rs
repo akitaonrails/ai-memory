@@ -4812,7 +4812,7 @@ fn disambiguated_session_title(title: &str, session_id: SessionId) -> String {
 fn retitle_leading_h1(body: &str, old: &str, new: &str) -> String {
     let heading = format!("# {old}");
     match body.strip_prefix(&heading) {
-        Some(after) if after.is_empty() || after.starts_with('\n') => {
+        Some(after) if after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n") => {
             format!("# {new}{after}")
         }
         _ => body.to_string(),
@@ -5193,6 +5193,16 @@ mod tests {
         assert!(prompt.contains("id:"));
         assert!(prompt.contains("created_at:"));
         assert!(prompt.contains("importance:"));
+    }
+
+    #[test]
+    fn retitle_leading_h1_accepts_crlf_and_still_needs_the_whole_line() {
+        assert_eq!(
+            retitle_leading_h1("# Old\r\n\r\nBody.\r\n", "Old", "New"),
+            "# New\r\n\r\nBody.\r\n"
+        );
+        let longer = "# Older\r\n\r\nBody.\r\n";
+        assert_eq!(retitle_leading_h1(longer, "Old", "New"), longer);
     }
 
     #[test]
