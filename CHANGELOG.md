@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped `workstream-search --before-sequence` from repeating the newest
+  page when an older server ignored the cursor. The CLI now exits with an
+  error before printing events outside the requested range. (#2491)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

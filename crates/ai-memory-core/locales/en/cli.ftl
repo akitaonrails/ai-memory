@@ -287,6 +287,7 @@ cli-upgrade-skipped-err-re-run-ai-memory-install-hooks-agent-name-scope-project-
 cli-upgrade-skipped-err-re-run-with-the-same-server-url-auth-token-used-originally = { "      " }(skipped — { $value0 }; re-run with the same --server-url / --auth-token used originally)
 cli-upgrade-note-ai-memory-server-url-looks-remote-this-upgrade-refreshed-only-the-local = note: AI_MEMORY_SERVER_URL={ $value0 } looks remote — this upgrade refreshed only the local binary and hooks; redeploy the remote server separately
 cli-workstream-search-no-matching-managed-workstream-events = No matching managed-workstream events.
+cli-workstream-search-ignored-cursor = The server returned events at or after --before-sequence. Upgrade the server to page through older events.
 cli-workstream-search-event = ## Event { $value0 } | { $value1 } | { $value2 }
 cli-workstream-search-source-record = Source record: { $value0 }
 cli-workstream-search-provenance = Provenance: { $value0 }
