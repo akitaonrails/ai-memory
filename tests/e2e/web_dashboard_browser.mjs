@@ -615,6 +615,16 @@ async function main() {
       await cdp.reload();
       assert(await cdp.evaluate(`document.querySelector('.mail-overview').textContent.includes('2 queued')&&document.querySelector('[data-mailbox-workspace="other"]').textContent.includes('1 queued')`), 'Collected messages must leave the queued counts');
     },
+    async 'page-markdown'() {
+      const body = '\n# Page Markdown\n\n## Details\n\n*Notes* & examples.\n';
+      await request('/admin/write-page', {workspace: 'team', project: 'app', path: 'notes/share.md', body});
+      await cdp.goto(project + '/p/notes/share.md', '[data-download-markdown]');
+      await cdp.send('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: artifacts});
+      await cdp.evaluate('document.querySelector("[data-download-markdown]").click()');
+      const file = path.join(artifacts, 'share.md');
+      await until(() => fs.existsSync(file), 'Markdown download did not finish');
+      assert.equal(fs.readFileSync(file, 'utf8'), body, 'The download must contain the original Markdown');
+    },
     async 'fragment-navigation'() {
       for (const mount of [{origin:base,prefix:'',slug:'/web'},{prefix:'/proxy',slug:'/notes'},{prefix:'',slug:'/'}]) {
         if (!mount.origin) {

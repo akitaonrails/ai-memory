@@ -67,7 +67,8 @@
   <div class="markdown-body">
     {{ body_html|safe }}
   </div>
-  <textarea id="page-markdown" hidden readonly>{{ markdown }}</textarea>
+  {# Headings own fragment IDs. A textarea would also strip the first newline. #}
+  <div data-page-markdown hidden>{{ markdown }}</div>
 </article>
 
 <aside aria-label="{{ i18n.text("web-page-navigation") }}" class="mt-8 space-y-6 text-sm lg:mt-0 lg:w-64 lg:shrink-0 lg:sticky lg:top-20 lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
@@ -114,13 +115,13 @@
 </div>
 <script>
 (function(){
-  var source=document.getElementById("page-markdown"),copy=document.querySelector("[data-copy-markdown]"),download=document.querySelector("[data-download-markdown]");
+  var source=document.querySelector("[data-page-markdown]"),copy=document.querySelector("[data-copy-markdown]"),download=document.querySelector("[data-download-markdown]");
   // The clipboard API exists only in a secure context (HTTPS or loopback).
   if(navigator.clipboard&&navigator.clipboard.writeText){
     var label=copy.textContent,timer;
     copy.parentElement.hidden=false;
     copy.addEventListener("click",function(){
-      navigator.clipboard.writeText(source.value).then(function(){
+      navigator.clipboard.writeText(source.textContent).then(function(){
         copy.textContent=copy.dataset.done;
         clearTimeout(timer);
         timer=setTimeout(function(){copy.textContent=label;},1500);
@@ -129,7 +130,7 @@
   }
   download.parentElement.hidden=false;
   download.addEventListener("click",function(){
-    var link=document.createElement("a"),url=URL.createObjectURL(new Blob([source.value],{type:"text/markdown;charset=utf-8"}));
+    var link=document.createElement("a"),url=URL.createObjectURL(new Blob([source.textContent],{type:"text/markdown;charset=utf-8"}));
     link.href=url;link.download=download.dataset.filename.split("/").pop();
     document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);
   });
