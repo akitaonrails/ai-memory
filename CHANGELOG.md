@@ -37,7 +37,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed one consolidation batch splitting a rule in two when it stated the same
   title twice and another title shared its slug: the repeated title now updates
-  the renamed page instead of creating a numbered copy.
+  the renamed page instead of creating a numbered copy. (#3158)
 
 - Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
   Codex session. Hooks could report to the run that started the shared
