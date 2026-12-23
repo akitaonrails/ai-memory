@@ -46,10 +46,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `unknown`. (#3153)
 
 - Fixed the PowerShell wrapper not recognizing paths under home when `$HOME`
-  or the working directory uses an 8.3 short name such as
-  `C:\Users\RUNNER~1`. Archives and working directories under home got a
-  separate mount instead of `/host-home`, and agent home variables such as
-  `CODEX_HOME` kept their Windows path inside the container. (#3154)
+  uses an 8.3 short name such as `C:\Users\RUNNER~1`. Archives and working
+  directories under home got a separate mount instead of `/host-home`.
+  (#3154)
 
 - Fixed the desktop installer leaving an install without its hooks when copying
   them failed or was interrupted. The binary was already in place by then, so
