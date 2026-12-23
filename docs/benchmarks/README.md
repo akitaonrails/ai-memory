@@ -13,6 +13,8 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 
 | date | dataset | mode | overall hit@5 | file |
 |---|---|---|---|---|
+| **2026-12-23** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.1 release)** | **0.953** | [longmemeval-s-3.8.1-release.md](longmemeval-s-3.8.1-release.md) |
+| **2026-12-23** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.1 release)** | **0.943** | [longmemeval-s-3.8.1-release.md](longmemeval-s-3.8.1-release.md) |
 | **2026-12-22** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.0 release)** | **0.953** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
 | **2026-12-22** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.0 release)** | **0.943** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
 | **2026-12-21** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.7 release)** | **0.953** | [longmemeval-s-3.7.7-release.md](longmemeval-s-3.7.7-release.md) |
