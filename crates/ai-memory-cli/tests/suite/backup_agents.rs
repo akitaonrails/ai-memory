@@ -1072,6 +1072,41 @@ fn project_backup_respects_the_agent_filter_for_opencode_and_vscode() {
     }
 }
 
+/// The project files the agent filter now selects (OpenCode's `AGENTS.md`,
+/// VS Code's `.vscode/mcp.json`) are read through the same no-follow check as
+/// every other asset: a symlink to a file outside the project is not archived.
+/// `project_backup_respects_the_agent_filter_for_opencode_and_vscode` is the
+/// regular-file control.
+#[cfg(unix)]
+#[test]
+fn project_backup_does_not_follow_symlinked_opencode_or_vscode_files() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.json");
+    fs::write(&secret, br#"{"token":"must-not-leak"}"#).unwrap();
+    symlink(&secret, project.path().join("AGENTS.md")).unwrap();
+    fs::create_dir(project.path().join(".vscode")).unwrap();
+    symlink(&secret, project.path().join(".vscode/mcp.json")).unwrap();
+
+    for agents in ["opencode", "vscode", "opencode,vscode"] {
+        let archive = home.path().join(format!("{agents}.tar.gz"));
+        let backup = command_with_env(home.path(), project.path())
+            .args(backup_agents_args(&archive, agents))
+            .args(["--scope", "project"])
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        assert!(
+            !archive.exists(),
+            "{agents}: a symlinked project file must not be archived"
+        );
+    }
+}
+
 #[test]
 fn opencode_global_skills_round_trip_through_backup_and_restore() {
     let _guard = cli_test_lock();
