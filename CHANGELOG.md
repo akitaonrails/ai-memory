@@ -30,6 +30,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed retrieval comparisons omitting the document embedding cache setting.
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)
+- Fixed `llm_api_key_file` sending a UTF-8 BOM as part of the key, so a file
+  saved by Notepad or Windows PowerShell 5.1 was rejected by the provider.
 
 - Fixed `install-hooks --apply` and `install-mcp --apply` refusing a valid
   agent config saved with a UTF-8 BOM, as Notepad and Windows PowerShell 5.1
