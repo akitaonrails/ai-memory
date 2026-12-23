@@ -43,6 +43,9 @@ version in [`docs/changelog/`](docs/changelog/):
   the client config file to edit even if the server URL is current. A kept
   session-aware Claude Code bridge now gets this warning and the server URL
   warning too. (#3125, #3142)
+- Fixed reconcile keeping a page's "missing once" mark when a store read failed
+  on a pass that found the file, which let a single later absence remove the
+  page from the index.
 
 - Preserved comments on the parent table and other servers when applying
   `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
