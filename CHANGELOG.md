@@ -44,6 +44,10 @@ version in [`docs/changelog/`](docs/changelog/):
   session-aware Claude Code bridge now gets this warning and the server URL
   warning too. (#3125, #3142)
 
+- Fixed Gemini structured requests failing with "recursive $ref depth exceeded"
+  for schemas that are only deeply nested: the limit now counts followed
+  `$ref`s.
+
 - Preserved comments on the parent table and other servers when applying
   `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
   the installer now leaves the file untouched and reports the problem. (#3146)
