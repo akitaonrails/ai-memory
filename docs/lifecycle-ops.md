@@ -705,10 +705,17 @@ a low-level re-stamp:
    same-project edges and workspace-qualified edges that name another project
    are unaffected.
 
-After a successful CLI true move, or a completed copy-purge move, the client
-rekeys its local `show` checkout link. Existing destination links win during a
-merge. Direct admin API callers leave client-local registries untouched; a
-later successful managed `run` repairs the relevant link.
+After a true move or a completed copy-purge, the CLI updates its local
+`show` checkout link. A true move also returns `moved_scope` with the
+destination workspace and the preserved project ID. The CLI moves its
+saved checkout bindings for that ID along with the link. For example, if
+you renamed the project but kept the directory name, `run` still finds
+the renamed project after you update the workspace in `.ai-memory.toml`.
+An existing destination link or checkout choice takes precedence.
+
+Direct admin API calls leave client registries untouched. Older servers
+omit `moved_scope`, so only the link moves. Use `run --project-id <id>`
+in the destination workspace to restore a missing binding.
 
 Ordering is **rename-FIRST, SQL-commit-LAST**, so the **DB is never ahead of
 disk**: a rename failure touches nothing; a crash between the two steps leaves

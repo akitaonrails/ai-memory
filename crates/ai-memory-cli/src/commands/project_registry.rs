@@ -332,6 +332,51 @@ fn rekey_link(
     true
 }
 
+/// A true move keeps the project ID, even when the checkout still derives
+/// the name the project had before an earlier rename. Keep that alias too.
+pub(super) fn move_project(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    from_workspace: &str,
+    moved: &ManagedProjectScope,
+) -> Result<()> {
+    let server = endpoint.identity();
+    update_registry(config, |registry| {
+        let mut changed = rekey_link(
+            registry,
+            &server,
+            from_workspace,
+            &moved.project,
+            &moved.workspace,
+            &moved.project,
+        );
+        // A checkout can already have a deliberate choice in the destination.
+        // Preserve it and retire the now-stale source binding in that case.
+        let occupied: HashSet<_> = registry
+            .bindings
+            .iter()
+            .filter(|b| b.server == server && b.workspace == moved.workspace)
+            .map(|b| b.path.clone())
+            .collect();
+        registry.bindings.retain_mut(|binding| {
+            if binding.server == server
+                && binding.workspace == from_workspace
+                && binding.scope.workspace == from_workspace
+                && binding.scope.project_id == moved.project_id
+            {
+                changed = true;
+                if occupied.contains(&binding.path) {
+                    return false;
+                }
+                binding.workspace.clone_from(&moved.workspace);
+                binding.scope.clone_from(moved);
+            }
+            true
+        });
+        Ok(changed)
+    })
+}
+
 /// Rename the link and its bindings in one registry write. The checkout
 /// still derives its original name, so keep `requested_project` intact:
 /// `continue` uses that name to validate the link under its new name.
