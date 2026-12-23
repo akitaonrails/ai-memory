@@ -44,6 +44,15 @@ version in [`docs/changelog/`](docs/changelog/):
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)
 
+- Fixed config and credential files saved with a UTF-8 BOM, as Notepad and
+  Windows PowerShell 5.1 save them. `install-hooks --apply` and
+  `install-mcp --apply` no longer refuse such an agent config as "existing
+  file isn't valid JSON"; the BOM is dropped when the file is rewritten and the
+  backup keeps the original bytes. `llm_api_key_file`,
+  `[auth].bearer_token_file` and saved server-profile tokens no longer send
+  the BOM as part of the key or bearer, and stored OAuth logins in `auth.json`,
+  Codex's `auth.json` and Google credential files now load. (#3157)
+
 - Fixed retrieval evaluations preparing the local reranker after a later
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
   candidate now report the reranker selected by their final override. (#3136)
