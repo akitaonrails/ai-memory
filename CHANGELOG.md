@@ -11,6 +11,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.8.1] - 2026-12-23
+
+### Security
+
+- Prepared the Windows release for an Authenticode-signed `ai-memory.exe`, with
+  a SignPath Foundation certificate and each release approved by hand. The exe
+  now carries an embedded product name and version. This release's exe is
+  still unsigned because the Foundation has not issued the certificate yet;
+  check it against its `.sha256` file. Once signing starts, the release refuses
+  to publish an unsigned or mis-signed exe and the release notes carry the
+  SignPath attribution. (#2772)
+
 ### Fixed
 
 - Stopped `ai-memory-wikisync` from turning a derived page title into an
@@ -156,18 +168,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-importer claude-mem` not finding the default database on
   Windows, where `HOME` is usually unset. On Windows it now reads
   `USERPROFILE` first, the home directory claude-mem itself uses. (#3164)
-
-## [3.8.1] - 2026-12-22
-
-### Security
-
-- Prepared the Windows release for an Authenticode-signed `ai-memory.exe`, with
-  a SignPath Foundation certificate and each release approved by hand. The exe
-  now carries an embedded product name and version. This release's exe is
-  still unsigned because the Foundation has not issued the certificate yet;
-  check it against its `.sha256` file. Once signing starts, the release refuses
-  to publish an unsigned or mis-signed exe and the release notes carry the
-  SignPath attribution. (#2772)
 
 ## [3.8.0] - 2026-12-22
 
