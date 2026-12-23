@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `backup-agents` and `restore-agents` to use the active Claude Code
-  MCP configuration at `$CLAUDE_CONFIG_DIR/.claude.json` when set.
+  MCP configuration at `$CLAUDE_CONFIG_DIR/.claude.json` when set. (#3199)
 
 ## [3.8.1] - 2026-12-23
 
