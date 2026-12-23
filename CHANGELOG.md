@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept a wiki directory named `(root)` separate from top-level pages in the
+  web project sidebar, so it has its own folder link and page preview.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
