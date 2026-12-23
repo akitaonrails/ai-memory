@@ -1506,6 +1506,39 @@ fn an_empty_sqlite_file_is_treated_as_fresh() {
     assert_eq!(pending_count(&dir), 0);
 }
 
+#[test]
+fn cli_flush_honors_a_zero_batch_limit() {
+    let root = fixture("zero-batch-limit");
+    let server = stub(vec![Reply::AcceptAll]);
+    let dir = bind(&root, &server.url());
+    enqueue(
+        &dir,
+        &root,
+        "in.json",
+        serde_json::json!([event("e-1", "claude-code", "session-start", "s-1")]),
+    )
+    .unwrap();
+    let flush = |limit| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ai-memory-relay"))
+            .args(["flush", "--queue-dir"])
+            .arg(&dir)
+            .args(["--max-batches", limit])
+            .env_remove("AI_MEMORY_AUTH_TOKEN")
+            .output()
+            .unwrap()
+    };
+
+    let zero = flush("0");
+    assert_eq!(zero.status.code(), Some(3), "{zero:?}");
+    assert!(server.bodies().is_empty());
+    assert_eq!(pending_count(&dir), 1);
+
+    let one = flush("1");
+    assert!(one.status.success(), "{one:?}");
+    assert_eq!(server.bodies().len(), 1);
+    assert_eq!(pending_count(&dir), 0);
+}
+
 // ------------------------------------------------------------------ privacy
 
 #[test]

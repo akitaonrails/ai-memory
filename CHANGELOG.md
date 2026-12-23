@@ -73,6 +73,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `profile/_do_not_record.md` line such as `#codename` is now kept as an
   exclusion rule instead of being skipped as a heading. (#3181, #3192)
 
+### Fixed
+
+- Honored `ai-memory-relay flush --max-batches 0`. Pending events stay queued
+  without sending a batch. (#3193)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
