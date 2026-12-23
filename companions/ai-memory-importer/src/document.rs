@@ -1309,11 +1309,17 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
             continue;
         }
         let payload_start = timing_index.map_or(0, |index| index + 1);
+        // Ruby text can cross line breaks, but never a cue boundary.
+        let mut cue = String::new();
+        let mut ruby = Vec::new();
         for line in &lines[payload_start..] {
-            if line.is_empty() {
-                continue;
+            if !line.is_empty() {
+                append_transcript_markup(line, webvtt, &mut cue, &mut ruby);
+                push_bounded(&mut cue, "\n")?;
             }
-            push_bounded(&mut output, clean_transcript_markup(line, webvtt).trim())?;
+        }
+        for line in cue.lines() {
+            push_bounded(&mut output, line.trim())?;
             push_bounded(&mut output, "\n")?;
         }
         if !output.is_empty() && !output.ends_with("\n\n") {
@@ -1338,7 +1344,12 @@ fn is_timing_line(line: &str) -> bool {
     looks_like_timestamp(start) && looks_like_timestamp(end)
 }
 
-fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
+fn append_transcript_markup(
+    line: &str,
+    webvtt: bool,
+    output: &mut String,
+    ruby: &mut Vec<Option<usize>>,
+) {
     // WebVTT uses HTML character references in text (not attribute) context:
     // https://www.w3.org/TR/webvtt1/#webvtt-cue-text-parsing-rules
     // Decode original text segments once: escaped tags remain literal, and
@@ -1350,14 +1361,13 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
             output.push_str(text);
         }
     };
-    let mut output = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(start) = rest.find('<') {
-        push_text(&mut output, &rest[..start]);
+        push_text(output, &rest[..start]);
         let after_start = &rest[start + 1..];
         let Some(end) = after_start.find('>') else {
-            push_text(&mut output, &rest[start..]);
-            return output;
+            push_text(output, &rest[start..]);
+            return;
         };
         let candidate = &after_start[..end];
         if !is_transcript_tag(candidate, webvtt) {
@@ -1365,10 +1375,33 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
             rest = after_start;
             continue;
         }
+        if webvtt {
+            // Keep the base text. Only discard an annotation once it closes,
+            // so an unfinished <rt> cannot hide the rest of the cue. WebVTT
+            // allows </ruby> to close the final <rt> implicitly.
+            // https://www.w3.org/TR/webvtt1/#webvtt-cue-ruby-span
+            let start = match candidate.split('.').next() {
+                Some("ruby") => {
+                    ruby.push(None);
+                    None
+                }
+                Some("rt") => {
+                    if let Some(offset) = ruby.last_mut() {
+                        *offset = Some(output.len());
+                    }
+                    None
+                }
+                Some("/rt") => ruby.last_mut().and_then(Option::take),
+                Some("/ruby") => ruby.pop().flatten(),
+                _ => None,
+            };
+            if let Some(start) = start {
+                output.truncate(start);
+            }
+        }
         rest = &after_start[end + 1..];
     }
-    push_text(&mut output, rest);
-    output
+    push_text(output, rest);
 }
 
 fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
@@ -3016,6 +3049,31 @@ mod tests {
     }
 
     #[test]
+    fn webvtt_keeps_ruby_base_text_searchable() {
+        let input = "WEBVTT\n\n00:00.000 --> 00:01.000\n\
+            Visit <ruby.place>東<rt>とう</rt>京<rt.reading><i>きょう</i></ruby>駅.\n\
+            <v Narrator> Next <ruby>漢<rt>かん\nKàn</rt>字<rt>じ</rt></ruby> &amp; kana.</v>\n";
+        assert_eq!(
+            extract_transcript(input.as_bytes(), true).unwrap().trim(),
+            "Visit 東京駅.\nNext 漢字 & kana."
+        );
+    }
+
+    #[test]
+    fn webvtt_ruby_does_not_swallow_unrelated_cue_text() {
+        let input = b"WEBVTT\n\n00:00.000 --> 00:01.000\n\
+            <rt>outside</rt> &lt;rt&gt;literal&lt;/rt&gt;\n\
+            <ruby>base<rt>unfinished\n\n00:01.000 --> 00:02.000\n\
+            still here</rt></ruby>\n";
+        assert_eq!(
+            extract_transcript(input, true).unwrap().trim(),
+            "outside <rt>literal</rt>\nbaseunfinished\n\nstill here"
+        );
+        let srt = b"1\n00:00:00,000 --> 00:00:01,000\n<ruby>A<rt>B</rt></ruby>\n";
+        assert_eq!(extract_transcript(srt, false).unwrap().trim(), "AB");
+    }
+
+    #[test]
     fn webvtt_decodes_character_references_in_cue_text() {
         for (payload, expected) in [
             (
@@ -3090,8 +3148,16 @@ mod tests {
             "WARNING Recheck today. <Button> <I-tag> 1 < 2"
         );
         let comparisons = "A < B > C. A < I > C. A < U > C.";
-        assert_eq!(clean_transcript_markup(comparisons, false), comparisons);
-        assert_eq!(clean_transcript_markup("<B>Text</B>", true), "<B>Text</B>");
+        assert_eq!(
+            extract_transcript(comparisons.as_bytes(), false)
+                .unwrap()
+                .trim(),
+            comparisons
+        );
+        assert_eq!(
+            extract_transcript(b"<B>Text</B>", true).unwrap().trim(),
+            "<B>Text</B>"
+        );
     }
 
     #[test]
