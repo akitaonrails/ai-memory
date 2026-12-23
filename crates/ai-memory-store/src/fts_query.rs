@@ -647,14 +647,53 @@ const MAX_FTS_QUERY_BYTES: usize = 4_096;
 /// of the token searchable. Past [`MAX_FTS_QUERY_BYTES`] the text is cut on a
 /// UTF-8 boundary; a cut that lands inside a phrase or paren leaves invalid
 /// FTS5 syntax, which [`fts5_query_parses`] already degrades to the quoted
-/// bag of words. Borrows when neither applies, so the common query path
+/// bag of words. Operators touching a parenthesis are spaced out here too (see
+/// [`space_operators`]). Borrows when none applies, so the common query path
 /// allocates nothing.
 fn bounded_query_text(raw: &str) -> Cow<'_, str> {
     let bounded = &raw[..raw.floor_char_boundary(MAX_FTS_QUERY_BYTES)];
-    if !bounded.contains('\0') {
+    let has_nul = bounded.contains('\0');
+    if !has_nul && !bounded.contains(['(', ')']) {
         return Cow::Borrowed(bounded);
     }
-    Cow::Owned(bounded.replace('\0', " "))
+    Cow::Owned(space_operators(&bounded.replace('\0', " ")))
+}
+
+/// Put a space between a boolean operator and the parenthesis it touches.
+///
+/// FTS5 reads `alpha NOT(beta)` as `alpha NOT (beta)`, but this module splits
+/// on whitespace and would quote `NOT(beta` as a search term, turning the
+/// exclusion into an `OR`. Quoted phrases are left alone.
+fn space_operators(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (index, part) in raw.split('"').enumerate() {
+        if index > 0 {
+            out.push('"');
+        }
+        if !index.is_multiple_of(2) {
+            out.push_str(part);
+            continue;
+        }
+        for piece in part.split_inclusive(|ch: char| matches!(ch, '(' | ')') || ch.is_whitespace())
+        {
+            let operator = ["AND", "OR", "NOT"]
+                .into_iter()
+                .find(|op| piece.trim_end_matches(['(', ')']).trim_end() == *op);
+            if let Some(operator) = operator {
+                if out.ends_with(')') {
+                    out.push(' ');
+                }
+                out.push_str(operator);
+                if piece.ends_with('(') {
+                    out.push(' ');
+                }
+                out.push_str(&piece[operator.len()..]);
+            } else {
+                out.push_str(piece);
+            }
+        }
+    }
+    out
 }
 
 /// Whether FTS5's own parser accepts `query`. Uses a throwaway in-memory
@@ -839,6 +878,57 @@ mod tests {
     /// behaviour exactly).
     fn prepare_fts5_query(raw: &str) -> String {
         super::prepare_fts5_query(raw, &FtsStopwords::default())
+    }
+
+    /// `NOT(beta)` is valid FTS5, so it has to exclude like `NOT (beta)` does.
+    #[test]
+    fn operators_touching_a_parenthesis_keep_their_meaning() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(title, body, title_parts, body_parts);
+             INSERT INTO t(rowid, body) VALUES (1, 'alpha beta'), (2, 'alpha'), (3, 'beta');",
+        )
+        .unwrap();
+        let hits = |raw: &str| -> Vec<i64> {
+            conn.prepare("SELECT rowid FROM t WHERE t MATCH ?1 ORDER BY rowid")
+                .unwrap()
+                .query_map([prepare_fts5_query(raw)], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        for (raw, expected) in [
+            ("alpha NOT(beta)", vec![2]),
+            ("(alpha)NOT(beta)", vec![2]),
+            ("(alpha)NOT beta", vec![2]),
+            ("\"alpha\" NOT(beta)", vec![2]),
+            ("alpha AND(beta)", vec![1]),
+            ("alpha OR(beta)", vec![1, 2, 3]),
+        ] {
+            assert_eq!(hits(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_whole_operators_outside_phrases_are_spaced() {
+        for raw in ["KNOT(x) NOTE(y)", "\"a NOT(b)\"", "a NOT (b) OR c"] {
+            assert_eq!(space_operators(raw), raw);
+        }
+    }
+
+    /// The auxiliary stream is unioned in, so it must not bring back a term
+    /// the query excludes.
+    #[test]
+    fn cjk_stream_declines_operators_touching_a_parenthesis() {
+        for raw in [
+            "東京 NOT(大阪)",
+            "(東京)NOT(大阪)",
+            "(東京)NOT 大阪",
+            "東京 AND(大阪)",
+        ] {
+            assert_eq!(prepare_cjk_fts5_query(raw), None, "{raw}");
+        }
+        assert!(prepare_cjk_fts5_query("東京 OR(大阪)").is_some());
     }
 
     #[test]
