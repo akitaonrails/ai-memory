@@ -356,7 +356,10 @@ jobs:
       actions: read
     uses: ./.github/workflows/windows-release.yml
     with:
-      signing-policy: release-signing
+      # `unsigned` while the SignPath Foundation certificate is pending
+      # (#2772); set back to `release-signing`, and the attribution in the
+      # release notes below, once it is issued.
+      signing-policy: unsigned
     secrets:
       SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
 
@@ -684,9 +687,9 @@ jobs:
           echo "cargo install --locked --git https://github.com/akitaonrails/ai-memory --tag ${GITHUB_REF_NAME}" >> body.md
           echo '```' >> body.md
           echo "" >> body.md
-          echo "Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)" >> body.md
-          echo "" >> body.md
-          echo "[Code signing policy](https://github.com/akitaonrails/ai-memory/blob/main/docs/code-signing-policy.md)" >> body.md
+          # The SignPath attribution belongs only on a signed release; see the
+          # windows job's signing-policy above (#2772).
+          echo "The Windows \`ai-memory.exe\` in this release is unsigned: code signing through SignPath Foundation starts once its certificate is issued. Check the \`.sha256\` file (see the [code signing policy](https://github.com/akitaonrails/ai-memory/blob/main/docs/code-signing-policy.md))." >> body.md
 
       - name: Create GitHub Release
         env:

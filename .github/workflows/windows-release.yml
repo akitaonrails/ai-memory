@@ -5,7 +5,9 @@ name: windows release
 # docs/design-windows-code-signing.md; policy: docs/code-signing-policy.md.
 #
 # release.yml calls this with `release-signing`, which waits for a maintainer to
-# approve the request in SignPath. A manual run uses `test-signing` (untrusted
+# approve the request in SignPath, or with `unsigned` to package the exe as
+# built, which it does only while the SignPath Foundation certificate has not
+# been issued (#2772). A manual run uses `test-signing` (untrusted
 # test certificate, no approval) to exercise the path without publishing
 # anything. Run it from a `v*` ref that release.yml's `v*.*.*` trigger does not
 # match, e.g. `v0-signing-test-1`: the `signpath` environment, which holds
@@ -81,6 +83,7 @@ jobs:
   sign:
     name: windows x86_64 signing (${{ inputs.signing-policy }})
     needs: build
+    if: inputs.signing-policy != 'unsigned'
     runs-on: ubuntu-latest
     environment: signpath
     permissions:
@@ -117,7 +120,11 @@ jobs:
 
   package:
     name: windows x86_64 binary
-    needs: sign
+    needs: [build, sign]
+    # A skipped sign job would skip this one too without the explicit check.
+    if: >-
+      always() && needs.build.result == 'success' &&
+      (needs.sign.result == 'success' || inputs.signing-policy == 'unsigned')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,18 +133,19 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: signed-windows-exe
-          path: signed
+          name: ${{ inputs.signing-policy == 'unsigned' && 'unsigned-windows-exe' || 'signed-windows-exe' }}
+          path: exe
 
       # test-signing uses a certificate Windows does not trust, so only
       # release-signing has to chain to SignPath Foundation's certificate.
       - name: Check the signature
+        if: inputs.signing-policy != 'unsigned'
         shell: pwsh
         env:
           SIGNING_POLICY: ${{ inputs.signing-policy }}
         run: |
           $ErrorActionPreference = "Stop"
-          $exe = "signed/ai-memory.exe"
+          $exe = "exe/ai-memory.exe"
           $expected = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
             Where-Object name -eq "ai-memory-cli" | Select-Object -ExpandProperty version
           $info = (Get-Item $exe).VersionInfo
@@ -169,7 +177,7 @@ jobs:
           $artifact = $env:RELEASE_ARTIFACT
           $stage = "dist/$artifact"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item signed/ai-memory.exe "$stage/ai-memory.exe"
+          Copy-Item exe/ai-memory.exe "$stage/ai-memory.exe"
           Copy-Item -Recurse hooks "$stage/hooks"
           New-Item -ItemType Directory -Force -Path "$stage/crates/ai-memory-cli/templates" | Out-Null
           Copy-Item crates/ai-memory-cli/templates/config.default.toml `
