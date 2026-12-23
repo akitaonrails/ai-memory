@@ -97,6 +97,10 @@ version in [`docs/changelog/`](docs/changelog/):
   for schemas that are only deeply nested: the limit now counts followed
   `$ref`s. (#3160)
 
+- Fixed reconcile keeping a page's "missing once" mark when a store read failed
+  on a pass that found the file, which let a single later absence remove the
+  page from the index. (#3171)
+
 - Preserved comments on the parent table and other servers when applying
   `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
   the installer now leaves the file untouched and reports the problem. (#3146)
