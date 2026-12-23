@@ -73,6 +73,7 @@ cli-merge-project-warning-merge-committed-but-scope-manifest-refresh-failed-warn
 cli-merge-project-ai-memory-projects-merged-but-the-client-local-checkout-link-could-not-be-up = ai-memory: los proyectos se fusionaron, pero no se pudo actualizar el vínculo local del checkout ({ $value0 })
 cli-message-reading-message-body-from-stdin-e = leyendo el cuerpo del mensaje desde stdin: { $value0 }
 cli-message-sent-message-from-from-workspace-from-project-to = Se envió el mensaje { $value0 } de { $value1 }/{ $value2 } a { $value3 }/{ $value4 }.
+cli-message-truncated-field = El servidor truncó { $value0 } de { $value1 } a { $value2 } caracteres.
 cli-message-no-pending-mailbox-messages-for-workspace-project = No hay mensajes { $value0 } pendientes para { $value1 }/{ $value2 }.
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Mensajes { $value0 } pendientes para { $value1 }/{ $value2 } (los más antiguos primero):
 cli-message-id = { "    " }id: { $value0 }

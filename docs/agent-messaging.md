@@ -473,8 +473,16 @@ scheduled empty-project cleanup. The command uses the root-only
 `POST /admin/messages/purge` route.
 
 The CLI resolves the current project as the sender/reader scope, the same way
-`ai-memory handoffs` does. Its message text caps count Unicode characters after
-secret scrubbing.
+`ai-memory handoffs` does. The server caps the body at 8,000 Unicode
+characters, the subject at 200 and evidence at 1,000 after secret scrubbing.
+When a field is cut, `message send` still queues the message and reports its
+original and stored lengths. The stored count includes the trailing ellipsis.
+Send any missing text separately.
+
+Only when a field was cut, `message send --json` and `POST /messages/send`
+include `truncated: true` and a `truncated_fields` entry for each affected
+field with `original_chars` and `stored_chars`. Older servers omit these
+fields even when they truncate the message.
 
 `ai-memory message list` shows 50 pending messages by default and up to
 200 with `--limit`. To read the next page from the shell, use
