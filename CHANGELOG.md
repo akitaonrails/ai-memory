@@ -101,6 +101,12 @@ version in [`docs/changelog/`](docs/changelog/):
   when a blank shared-string cell used paired XML tags or an empty value.
   The cell now stays blank in its column. (#3197)
 
+### Fixed
+
+- Fixed `backup-agents --agents` for project files. OpenCode backups now
+  include `AGENTS.md` once, and filtered backups include `.vscode/mcp.json`
+  only when VS Code is selected. (#3198)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

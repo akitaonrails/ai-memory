@@ -1021,6 +1021,93 @@ fn copilot_cli_skills_follow_copilot_home_on_backup_and_restore() {
 }
 
 #[test]
+fn project_backup_respects_the_agent_filter_for_opencode_and_vscode() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("AGENTS.md"), "# Shared rules").unwrap();
+    fs::create_dir(project.path().join(".vscode")).unwrap();
+    fs::write(project.path().join(".vscode/mcp.json"), r#"{"servers":{}}"#).unwrap();
+
+    // Unfiltered restores expose any extra files in the archive. Filtered
+    // restores also check the owner of the shared instructions.
+    for (agents, restore_as, rules, vscode) in [
+        ("opencode", None, true, false),
+        ("opencode2", Some("opencode"), true, false),
+        ("codex", None, true, false),
+        ("vscode", None, false, true),
+        ("opencode,vs-code", None, true, true),
+        ("opencode,vscode", Some("vs-code"), false, true),
+        ("opencode,codex", Some("codex"), true, false),
+        ("opencode,qwen", Some("qwen"), true, false),
+        ("opencode,qoder", Some("qoder"), true, false),
+        ("opencode,mcode", Some("mcode"), true, false),
+    ] {
+        let archive = home.path().join(format!("{agents}.tar.gz"));
+        let backup = command_with_env(home.path(), project.path())
+            .args(backup_agents_args(&archive, agents))
+            .args(["--scope", "project"])
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        let restored = tempfile::tempdir().unwrap();
+        let mut restore = command_with_env(home.path(), restored.path());
+        restore
+            .args(["restore-agents", "--apply", "-i"])
+            .arg(&archive);
+        if let Some(agent) = restore_as {
+            restore.args(["--agents", agent]);
+        }
+        assert_success(&restore.output().unwrap(), agents);
+        assert_eq!(
+            restored.path().join("AGENTS.md").exists(),
+            rules,
+            "{agents}"
+        );
+        assert_eq!(
+            restored.path().join(".vscode/mcp.json").exists(),
+            vscode,
+            "{agents}"
+        );
+    }
+}
+
+/// The project files the agent filter now selects (OpenCode's `AGENTS.md`,
+/// VS Code's `.vscode/mcp.json`) are read through the same no-follow check as
+/// every other asset: a symlink to a file outside the project is not archived.
+/// `project_backup_respects_the_agent_filter_for_opencode_and_vscode` is the
+/// regular-file control.
+#[cfg(unix)]
+#[test]
+fn project_backup_does_not_follow_symlinked_opencode_or_vscode_files() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.json");
+    fs::write(&secret, br#"{"token":"must-not-leak"}"#).unwrap();
+    symlink(&secret, project.path().join("AGENTS.md")).unwrap();
+    fs::create_dir(project.path().join(".vscode")).unwrap();
+    symlink(&secret, project.path().join(".vscode/mcp.json")).unwrap();
+
+    for agents in ["opencode", "vscode", "opencode,vscode"] {
+        let archive = home.path().join(format!("{agents}.tar.gz"));
+        let backup = command_with_env(home.path(), project.path())
+            .args(backup_agents_args(&archive, agents))
+            .args(["--scope", "project"])
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        assert!(
+            !archive.exists(),
+            "{agents}: a symlinked project file must not be archived"
+        );
+    }
+}
+
+#[test]
 fn opencode_global_skills_round_trip_through_backup_and_restore() {
     let _guard = cli_test_lock();
     let home = tempfile::tempdir().unwrap();

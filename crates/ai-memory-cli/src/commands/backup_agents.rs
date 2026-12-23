@@ -877,6 +877,23 @@ pub fn discover_assets(
                 "opencode.jsonc",
                 "project/opencode/opencode.jsonc",
             );
+            // Keep the existing owner of AGENTS.md in mixed archives so
+            // restore never sees two entries for the same project file.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::OpenCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/opencode/AGENTS.md",
+                );
+            }
         }
     }
 
@@ -1113,7 +1130,7 @@ pub fn discover_assets(
     }
 
     // 13. VS Code / Copilot
-    if want_project {
+    if want_project && filter_agent(AgentKind::Other) {
         push_if_file(
             &mut assets,
             AgentKind::Other,

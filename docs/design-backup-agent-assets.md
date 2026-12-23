@@ -38,6 +38,12 @@ Before these commands were added:
 | **GitHub Copilot CLI** | — (MCP and hooks are not archived) | `$COPILOT_HOME/skills/` (default `~/.copilot/skills/`)<br>`.github/skills/` | — | — |
 | **VS Code Copilot** | `.vscode/mcp.json` | — | Extensions | Copilot instructions |
 
+`backup-agents --agents opencode --scope project` includes the project's
+`AGENTS.md`. Mixed backups store that file once. Codex takes precedence,
+followed by Qwen Code, Qoder, MiniMax Code and OpenCode.
+Use that agent when filtering a restore. To include `.vscode/mcp.json` in
+a filtered backup, select VS Code (for example, `--agents opencode,vscode`).
+
 Codex files listed under `~/.codex` use `CODEX_HOME` when set. Archives keep
 portable `.codex/` paths so the files restore into the receiving machine's
 Codex home. Shared skills under `~/.agents/skills` stay under the user home.
