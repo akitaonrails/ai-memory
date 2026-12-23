@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `backup-agents --agents` for project files. OpenCode backups now
   include `AGENTS.md` once, and filtered backups include `.vscode/mcp.json`
-  only when VS Code is selected.
+  only when VS Code is selected. (#3198)
 
 ## [3.8.1] - 2026-12-23
 
