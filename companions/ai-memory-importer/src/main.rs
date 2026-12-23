@@ -1481,8 +1481,7 @@ fn plan_omc_wiki(
         bail!("--dir must be a directory");
     }
     let manifest = manifest_out.and_then(|path| path.canonicalize().ok());
-    let mut planned = Vec::new();
-    let mut destinations: HashMap<String, String> = HashMap::new();
+    let mut planned: Vec<PlannedPage> = Vec::new();
     for entry in WalkDir::new(&root)
         .min_depth(1)
         .max_depth(1)
@@ -1518,9 +1517,6 @@ fn plan_omc_wiki(
             .ok_or_else(|| anyhow!("invalid filename"))?;
         let dest = format!("omc/{}.md", slugify(stem));
         validate_destination_path(&dest)?;
-        if let Some(other) = destinations.insert(dest.clone(), rel.clone()) {
-            bail!("duplicate destination path collision: {other} and {rel} both map to {dest}");
-        }
         planned.push(PlannedPage {
             source_path: rel,
             source_sha256,
@@ -1538,7 +1534,40 @@ fn plan_omc_wiki(
             },
         });
     }
+    separate_shared_destinations(&mut planned)?;
     Ok(planned)
+}
+
+/// Give each page its own destination.
+///
+/// `slugify` keeps only ASCII letters and digits, so names such as `会議.md`
+/// and `設計.md` share one slug. Those get a digest of the file name, and only
+/// when they collide, so a page that has its slug to itself keeps the path an
+/// earlier import wrote. Names that differ only in ASCII case or punctuation
+/// are still refused.
+fn separate_shared_destinations(planned: &mut [PlannedPage]) -> Result<()> {
+    let mut sharing: HashMap<String, usize> = HashMap::new();
+    for page in planned.iter() {
+        *sharing.entry(page.destination_path.clone()).or_default() += 1;
+    }
+    let mut destinations: HashMap<String, String> = HashMap::new();
+    for page in planned.iter_mut() {
+        let lost_letters = page
+            .source_path
+            .chars()
+            .any(|c| c.is_alphanumeric() && !c.is_ascii());
+        if lost_letters && sharing[&page.destination_path] > 1 {
+            let digest = sha256_hex(page.source_path.as_bytes());
+            let slug = page.destination_path.trim_end_matches(".md");
+            page.destination_path = format!("{slug}-{}.md", &digest[..8]);
+            page.request.path.clone_from(&page.destination_path);
+        }
+        let (dest, rel) = (&page.destination_path, &page.source_path);
+        if let Some(other) = destinations.insert(dest.clone(), rel.clone()) {
+            bail!("duplicate destination path collision: {other} and {rel} both map to {dest}");
+        }
+    }
+    Ok(())
 }
 
 fn normalize_tier(tier: Option<&str>) -> Result<String> {
@@ -2514,6 +2543,31 @@ mod tests {
                 .to_string()
                 .contains("collision")
         );
+    }
+
+    #[test]
+    fn names_that_differ_only_in_non_ascii_letters_import_apart() {
+        let plan = |names: &[&str]| {
+            let td = tempdir().unwrap();
+            for name in names {
+                write(td.path(), name, "# T");
+            }
+            let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
+            for page in &pages {
+                assert_eq!(page.destination_path, page.request.path);
+            }
+            pages
+                .into_iter()
+                .map(|page| (page.source_path, page.destination_path))
+                .collect::<HashMap<_, _>>()
+        };
+        let pages = plan(&["会議.md", "設計.md", "acme 会議.md", "acme.md"]);
+        let distinct: std::collections::HashSet<_> = pages.values().collect();
+        assert_eq!(distinct.len(), 4, "{pages:?}");
+        assert_eq!(pages["acme.md"], "omc/acme.md");
+        assert!(pages["会議.md"].starts_with("omc/page-"), "{pages:?}");
+        // Alone, a name keeps the path earlier imports wrote.
+        assert_eq!(plan(&["会議.md"])["会議.md"], "omc/page.md");
     }
 
     #[test]

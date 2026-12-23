@@ -20,7 +20,8 @@ only on platforms without a prebuilt asset.
 The original importer supports oh-my-claudecode / OMC flat Markdown wiki
 directories. It reads only top-level `*.md` files, skips `index.md` and
 `session-log-*` by default, and writes deterministic destination paths under
-`omc/<slug>.md`.
+`omc/<slug>.md`. File names that share a slug because it drops their non-ASCII
+letters get a digest suffix, `omc/<slug>-<hash>.md`.
 
 ### Generic external conversations
 
