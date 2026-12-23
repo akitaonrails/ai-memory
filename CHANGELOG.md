@@ -39,15 +39,16 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the claude-mem importer ignoring `CLAUDE_MEM_DATA_DIR` when
   `--database` was omitted. It now finds the database where claude-mem does:
   the environment variable, then the data directory named in
-  `~/.claude-mem/settings.json`, then `~/.claude-mem`. (#3180)
+  `~/.claude-mem/settings.json`, then `~/.claude-mem`. (#3180, #3189)
 
 - Fixed Claude Code plugin detection and `ai-memory doctor` overlooking
   enabled plugins, disabled hooks, missing hook timeouts and the MCP entry in
-  `.claude.json` when those files start with a UTF-8 byte order mark. (#3178)
+  `.claude.json` when those files start with a UTF-8 byte order mark.
+  (#3178, #3190)
 
 - Fixed the Windows Git CLI fallback in `ai-memory bootstrap` failing before
   the first commit. It now collects the README, docs, and rules even when
-  the current branch has no history. (#3179)
+  the current branch has no history. (#3179, #3191)
 
 - Fixed the auto-improve structure scorer and both example scripts rejecting
   rules whose only body text starts with an issue reference or a hashtag.
