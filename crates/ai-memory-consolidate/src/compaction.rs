@@ -88,7 +88,7 @@ fn summary_line(fm: &serde_json::Map<String, serde_json::Value>, body: &str) -> 
         let (next, in_code) = CodeFence::step(fence, raw);
         fence = next;
         let line = raw.trim();
-        if in_code || line.is_empty() || line.starts_with('#') {
+        if in_code || line.is_empty() || ai_memory_core::excerpt::is_atx_heading(line) {
             if paragraph.is_empty() {
                 continue;
             }
@@ -186,6 +186,15 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("Later prose."), "{out}");
+    }
+
+    /// An issue reference or hashtag is prose, not a heading.
+    #[test]
+    fn a_line_that_opens_with_an_issue_reference_is_the_summary() {
+        let fm = serde_json::json!({});
+        let body = "# Fix flaky sweep\n\n#123 fixes the sweep race.\n\nLater prose.";
+        let (_fm, out) = build_compacted_markdown(&fm, body);
+        assert!(out.starts_with("#123 fixes the sweep race."), "{out}");
     }
 
     /// A fenced block is code, not the page's summary. Joined onto one line,

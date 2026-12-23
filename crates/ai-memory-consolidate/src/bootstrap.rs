@@ -1088,6 +1088,10 @@ fn collect_git_commits_git2(
     repo: &git2::Repository,
     since_epoch: Option<i64>,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
+    // `git init` with no commit yet: HEAD names a branch that does not exist.
+    if matches!(repo.head(), Err(err) if err.code() == git2::ErrorCode::UnbornBranch) {
+        return Ok(Vec::new());
+    }
     let mut revwalk = repo.revwalk()?;
     revwalk.set_sorting(git2::Sort::TIME)?;
     revwalk.push_head()?;
@@ -1270,8 +1274,10 @@ fn is_conventional_substantive(summary: &str) -> bool {
 fn collect_readme(repo_path: &Path) -> Result<Vec<BootstrapSource>, BootstrapError> {
     for candidate in ["README.md", "README", "Readme.md", "readme.md"] {
         let p = repo_path.join(candidate);
-        if p.is_file() {
-            let text = std::fs::read_to_string(&p)?;
+        // Text that is not UTF-8 is skipped, like docs and rules files.
+        if p.is_file()
+            && let Ok(text) = std::fs::read_to_string(&p)
+        {
             return Ok(vec![BootstrapSource {
                 kind: SourceKind::Readme,
                 label: format!("README ({})", candidate),
@@ -2136,6 +2142,19 @@ mod tests {
         assert_eq!(sources.len(), 1);
     }
 
+    /// A UTF-16 README (what `>` writes in Windows PowerShell) used to fail
+    /// the whole bootstrap, while docs and rules files like it are skipped.
+    #[test]
+    fn a_readme_that_is_not_utf8_does_not_stop_the_other_sources() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("README.md"), b"\xff\xfe#\0 \0h\0i\0").unwrap();
+        fs::write(tmp.path().join("README"), "plain readme\n").unwrap();
+        fs::write(tmp.path().join("CLAUDE.md"), "# Rules\n").unwrap();
+        let sources = collect_sources(tmp.path(), None, false, true, false, false).unwrap();
+        let labels: Vec<_> = sources.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["README (README)", "rules: CLAUDE.md"]);
+    }
+
     /// Conventional Commits marks a breaking change with `!` before the
     /// colon and reads the type case-insensitively, so a short `feat!:` or
     /// `Fix:` commit is as significant as a short `feat:` one.
@@ -2159,6 +2178,17 @@ mod tests {
         ] {
             assert!(!is_conventional_substantive(summary), "{summary}");
         }
+    }
+
+    /// `git init` with no commit yet has no history to collect; that is not
+    /// an error, and the README and rules are still worth reading.
+    #[test]
+    fn a_repository_without_commits_collects_the_other_sources() {
+        let tmp = TempDir::new().unwrap();
+        git2::Repository::init(tmp.path()).unwrap();
+        fs::write(tmp.path().join("README.md"), "# Project\n").unwrap();
+        let sources = collect_sources(tmp.path(), None, true, true, false, false).unwrap();
+        assert_eq!(sources.len(), 1);
     }
 
     #[test]

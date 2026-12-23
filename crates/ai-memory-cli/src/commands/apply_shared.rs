@@ -137,9 +137,12 @@ where
         String::new()
     };
 
-    let new_content = mutator(&original)?;
+    // Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM. It is not part
+    // of the text, and serde_json refuses it.
+    let text = original.strip_prefix('\u{feff}').unwrap_or(&original);
+    let new_content = mutator(text)?;
 
-    if existed && new_content == original {
+    if existed && new_content == text {
         return Ok(ApplyOutcome::NoOp);
     }
 
@@ -402,6 +405,25 @@ mod tests {
             ApplyOutcome::NoOp
         );
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+    }
+
+    /// Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM, and the JSON
+    /// parsers behind the mutators refuse one.
+    #[test]
+    fn a_leading_bom_is_not_part_of_the_config_text() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("settings.json");
+        fs::write(&path, "\u{feff}{}").unwrap();
+        let unchanged = apply_atomic(&path, |text| {
+            assert_eq!(text, "{}");
+            Ok(text.into())
+        });
+        assert_eq!(unchanged.unwrap(), ApplyOutcome::NoOp);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}{}");
+
+        let updated = apply_atomic(&path, |_| Ok(r#"{"hooks":{}}"#.into()));
+        assert_eq!(updated.unwrap(), ApplyOutcome::Updated);
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"hooks":{}}"#);
     }
 
     #[test]

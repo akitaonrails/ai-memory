@@ -79,7 +79,9 @@ fn read_key(path: &Path) -> LlmResult<SecretString> {
     let raw = String::from_utf8(buf).map_err(|e| {
         LlmError::Auth(format!("API key file {} is not UTF-8: {e}", path.display()))
     })?;
-    let key = raw.trim();
+    // Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM, which `trim`
+    // keeps because it is not whitespace.
+    let key = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
     if key.is_empty() {
         return Err(LlmError::Auth(format!(
             "API key file {} is empty",
@@ -113,6 +115,21 @@ mod tests {
         let err = read_key(&path).unwrap_err();
         assert!(matches!(err, LlmError::Auth(_)), "{err:?}");
         assert!(err.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn a_leading_bom_is_not_part_of_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+
+        std::fs::write(&path, "\u{feff}key-a\r\n").unwrap();
+        assert_eq!(read_key(&path).unwrap().expose_secret(), "key-a");
+
+        std::fs::write(&path, "\u{feff}\r\n").unwrap();
+        assert!(
+            read_key(&path).is_err(),
+            "a file holding only a BOM is blank"
+        );
     }
 
     #[test]

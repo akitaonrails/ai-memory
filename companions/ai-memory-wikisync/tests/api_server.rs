@@ -31,6 +31,10 @@ struct FixturePage {
     path: String,
     body: String,
     title: String,
+    /// Whether `title` is the page's own frontmatter `title`, which the
+    /// server returns in `frontmatter`, or one it derived from the body's
+    /// first heading or the path.
+    explicit_title: bool,
     tier: String,
     pinned: bool,
     frontmatter: serde_json::Value,
@@ -43,6 +47,7 @@ impl FixturePage {
             path: path.to_string(),
             body: body.to_string(),
             title: format!("title {path}"),
+            explicit_title: true,
             tier: "semantic".to_string(),
             pinned: false,
             frontmatter: json!({}),
@@ -344,6 +349,9 @@ async fn page_handler(
         return error_json(StatusCode::NOT_FOUND, "page not found");
     };
     let mut frontmatter = page.frontmatter.clone();
+    if page.explicit_title && frontmatter.get("title").is_none() {
+        frontmatter["title"] = json!(page.title);
+    }
     frontmatter["tier"] = json!(page.tier);
     if page.pinned {
         frontmatter["pinned"] = json!(true);
@@ -565,6 +573,9 @@ async fn mcp_handler(
     let mut written = FixturePage::new(&path, &body);
     if let Some(title) = args["title"].as_str() {
         written.title = title.to_string();
+    } else {
+        written.title = derived_title(&path, &body);
+        written.explicit_title = false;
     }
     if let Some(tier) = args["tier"].as_str() {
         written.tier = tier.to_string();
@@ -640,6 +651,21 @@ fn fixture_pages() -> Vec<(String, String)> {
         ("notes/b.md".to_string(), "# B\nbeta\n".to_string()),
         ("notes/c.md".to_string(), "# C\ngamma\n".to_string()),
     ]
+}
+
+/// The server's title for a page without a frontmatter `title`: the body's
+/// first `# ` heading, else the path's file stem.
+fn derived_title(path: &str, body: &str) -> String {
+    body.lines()
+        .find_map(|line| line.strip_prefix("# ").map(str::trim))
+        .filter(|heading| !heading.is_empty())
+        .map_or_else(
+            || {
+                let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+                name.strip_suffix(".md").unwrap_or(name).to_string()
+            },
+            str::to_owned,
+        )
 }
 
 /// The file export writes for a fixture page: the fixture's title as
@@ -1354,6 +1380,36 @@ async fn sync_exports_metadata_and_round_trips_without_writes() {
         fs::read_to_string(dest.join("decisions/db.md")).unwrap(),
         DECISION_FILE
     );
+}
+
+#[tokio::test]
+async fn a_derived_title_is_not_exported_and_keeps_following_the_heading() {
+    let mut page = decision();
+    page.title = "DB".to_string();
+    page.explicit_title = false;
+    page.frontmatter = json!({});
+    page.pinned = false;
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.expect("export");
+    let file = dest.join("decisions/db.md");
+    let exported = fs::read_to_string(&file).unwrap();
+    assert_eq!(exported, "---\n---\n# DB\nUse Postgres.\n");
+
+    fs::write(&file, "---\n---\n# Database\nUse Postgres.\n").unwrap();
+    sync(addr, &dest).await.expect("import");
+    let page = fixture.page("decisions/db.md").unwrap();
+    assert!(
+        !page.explicit_title,
+        "the import must not pin the derived title"
+    );
+    assert_eq!(page.title, "Database");
+
+    fs::write(&file, "---\n---\n# Database engine\nUse Postgres.\n").unwrap();
+    sync(addr, &dest).await.expect("second import");
+    let page = fixture.page("decisions/db.md").unwrap();
+    assert_eq!(page.title, "Database engine");
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -2467,6 +2523,138 @@ async fn sync_upgrades_a_slice_one_export_without_importing() {
     assert_eq!(
         fs::read_to_string(dest.join("decisions/db.md")).unwrap(),
         DECISION_FILE
+    );
+}
+
+/// A repository exported before derived titles were left out has the derived
+/// title as `title:` and that file's hash as the base. Its first edit after
+/// the upgrade imports without a conflict and without pinning the title, and
+/// the next sync rewrites the file without the line.
+#[tokio::test]
+async fn an_old_export_of_a_derived_title_does_not_pin_it_on_the_first_edit() {
+    let mut page = decision();
+    page.explicit_title = false;
+    page.frontmatter = json!({});
+    page.pinned = false;
+    let version = page.id.clone();
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    let old_file = "---\ntitle: \"DB\"\n---\n# DB\nUse Postgres.\n";
+    fs::create_dir_all(dest.join("decisions")).unwrap();
+    fs::write(dest.join("decisions/db.md"), old_file).unwrap();
+    let mut old = SyncState::default();
+    old.pages.insert(
+        "decisions/db.md".into(),
+        state::PageState {
+            hash: state::sha256_hex(old_file.as_bytes()),
+            etag: None,
+            page_id: Some(version),
+            pending_readback: false,
+        },
+    );
+    state::save(&dest, &old).unwrap();
+
+    let edited = old_file.replace("# DB", "# Database");
+    fs::write(dest.join("decisions/db.md"), &edited).unwrap();
+    sync(addr, &dest)
+        .await
+        .expect("first sync after the upgrade");
+    let page = fixture.page("decisions/db.md").unwrap();
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+    assert!(!page.explicit_title, "the old title line must not pin it");
+    assert_eq!(page.title, "Database");
+
+    sync(addr, &dest).await.expect("second sync");
+    assert_eq!(
+        fs::read_to_string(dest.join("decisions/db.md")).unwrap(),
+        "---\n---\n# Database\nUse Postgres.\n"
+    );
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+}
+
+/// A title line a person adds in Git is an explicit title, even when it
+/// matches the heading: only a line an earlier build exported is dropped.
+/// Control: the same edit on a file an earlier build exported (with the
+/// derived title as its base) still leaves the title derived.
+#[tokio::test]
+async fn a_title_added_in_git_is_kept_even_when_it_matches_the_heading() {
+    let mut page = decision();
+    page.explicit_title = false;
+    page.frontmatter = json!({});
+    page.pinned = false;
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.expect("export");
+    let file = dest.join("decisions/db.md");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "---\n---\n# DB\nUse Postgres.\n"
+    );
+
+    fs::write(&file, "---\ntitle: \"DB\"\n---\n# DB\nUse MySQL.\n").unwrap();
+    let outcome = sync(addr, &dest).await.expect("import");
+    assert!(!outcome.blocked);
+    let page = fixture.page("decisions/db.md").unwrap();
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+    assert!(page.explicit_title, "a title set in Git must be sent");
+    assert_eq!(page.title, "DB");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "---\ntitle: \"DB\"\n---\n# DB\nUse MySQL.\n"
+    );
+}
+
+/// A fresh clone has no state, so the base cannot tell an earlier build's
+/// export from an edit. A file that is exactly that export of the current
+/// page is rewritten, not reported as a conflict; nothing is imported.
+#[tokio::test]
+async fn a_fresh_clone_of_an_old_export_rewrites_the_derived_title_without_a_conflict() {
+    let mut page = decision();
+    page.explicit_title = false;
+    page.frontmatter = json!({});
+    page.pinned = false;
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    fs::create_dir_all(dest.join("decisions")).unwrap();
+    fs::write(
+        dest.join("decisions/db.md"),
+        "---\ntitle: \"DB\"\n---\n# DB\nUse Postgres.\n",
+    )
+    .unwrap();
+
+    let outcome = sync(addr, &dest).await.expect("sync");
+    assert!(!outcome.blocked, "an old export is not a conflict");
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fs::read_to_string(dest.join("decisions/db.md")).unwrap(),
+        "---\n---\n# DB\nUse Postgres.\n"
+    );
+}
+
+/// The one-way export treats a fresh clone's earlier-build export the same
+/// way. Control: a file that also differs in its body is still refused.
+#[tokio::test]
+async fn export_into_a_fresh_clone_of_an_old_export_rewrites_only_an_exact_old_file() {
+    let mut page = decision();
+    page.explicit_title = false;
+    page.frontmatter = json!({});
+    page.pinned = false;
+    let (addr, _fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    let file = dest.join("decisions/db.md");
+    fs::create_dir_all(dest.join("decisions")).unwrap();
+    fs::write(&file, "---\ntitle: \"DB\"\n---\n# DB\nUse MySQL.\n").unwrap();
+    run(&args(addr, &dest, &["decisions"]), Mode::Apply)
+        .await
+        .expect_err("an edited file is still divergent");
+
+    fs::write(&file, "---\ntitle: \"DB\"\n---\n# DB\nUse Postgres.\n").unwrap();
+    run(&args(addr, &dest, &["decisions"]), Mode::Apply)
+        .await
+        .expect("an exact old export is rewritten");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "---\n---\n# DB\nUse Postgres.\n"
     );
 }
 
