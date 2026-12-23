@@ -2091,9 +2091,9 @@ const JSON_TRANSPORT_KEYS: &[&str] = &[
 ];
 
 /// Keys ai-memory writes with a default the user may change: the switches
-/// that turn the server off (`enabled`, `disabled`), the auto-approve list
-/// and Copilot CLI's tool filter. The user's value wins (#3152).
-const JSON_USER_STATE_KEYS: &[&str] = &["enabled", "disabled", "autoApprove", "tools"];
+/// that turn the server off (`enabled`, `disabled`), the auto-approve list,
+/// Copilot CLI's tool filter and the timeout. The user's value wins (#3152).
+const JSON_USER_STATE_KEYS: &[&str] = &["enabled", "disabled", "autoApprove", "tools", "timeout"];
 
 /// Insert ai-memory's rebuilt entry, keeping what the user wrote on the old
 /// one (#3152).
@@ -7611,6 +7611,30 @@ mod tests {
                     && !text.contains("cli-install-mcp-entry-kept-disabled"),
                 "{language:?}: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn json_reapply_keeps_custom_timeout_for_http_and_stdio() {
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        for client in [
+            McpClient::GeminiCli,
+            McpClient::QwenCode,
+            McpClient::AntigravityCli,
+        ] {
+            let mut args = args_for(client);
+            let mut root = serde_json::Map::new();
+            upsert_json_mcp_entry(&i18n, &mut root, &args).unwrap();
+            assert_eq!(root["mcpServers"]["ai-memory"]["timeout"], 5000);
+            root["mcpServers"]["ai-memory"]["timeout"] = json!(60_000);
+
+            for stdio in [false, true, false] {
+                args.stdio_bridge = stdio;
+                upsert_json_mcp_entry(&i18n, &mut root, &args).unwrap();
+                let entry = &root["mcpServers"]["ai-memory"];
+                assert_eq!(entry["timeout"], 60_000, "{client:?} stdio={stdio}");
+                assert_eq!(entry.get("command").is_some(), stdio);
+            }
         }
     }
 
