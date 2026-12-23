@@ -1769,19 +1769,21 @@ pub(crate) async fn load_global_pages(
     if global.workspace_id == workspace_id && global.project_id == project_id {
         return Ok(Vec::new());
     }
-    let briefing = reader
-        .briefing_for_project(
-            global.workspace_id,
-            global.project_id,
-            MAX_GLOBAL_TITLES,
-            ai_memory_core::OwnerFilter::Any,
-            false,
-        )
-        .await?;
-    Ok(briefing
-        .recent_pages
+    // Drop session pages before the cap, or a busy `_global` hides its rules.
+    let mut pages = load_project_page_index(reader, global.workspace_id, global.project_id).await?;
+    pages.retain(|page| !page.path.starts_with("sessions/"));
+    pages.sort_by_cached_key(|page| {
+        std::cmp::Reverse(page.updated_at.parse::<jiff::Timestamp>().ok())
+    });
+    pages.truncate(MAX_GLOBAL_TITLES);
+    Ok(pages
         .into_iter()
-        .filter(|page| !page.path.starts_with("sessions/"))
+        .map(|page| BriefingPage {
+            path: page.path,
+            title: page.title,
+            kind: page.kind,
+            updated_at: page.updated_at,
+        })
         .collect())
 }
 
