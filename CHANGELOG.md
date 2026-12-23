@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `install-instructions` suggesting an unusable Claude Code import
+  when the path to `AGENTS.md` contained spaces. (#1298)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

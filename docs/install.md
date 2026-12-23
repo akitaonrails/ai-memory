@@ -654,6 +654,10 @@ Project instructions setting, or a developer's own `CLAUDE.local.md`) miss the
 installed block at session start. See
 [Claude Code memory](https://code.claude.com/docs/en/memory#agents-md).
 
+If the importing file is in a parent directory, use a path relative to that
+file. Escape each space with a backslash, as in `@mobile\ app/AGENTS.md`.
+You can copy the import printed by `install-instructions` directly.
+
 ---
 
 ## Configuring the CLI URL and auth

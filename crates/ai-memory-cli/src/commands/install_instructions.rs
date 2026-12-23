@@ -313,7 +313,10 @@ fn read_bounded_import(path: &Path, remaining: &mut usize) -> Option<String> {
 /// `@../AGENTS.md` and a parent file needs `@app/AGENTS.md`.
 fn suggested_agents_import(importer: &Path, agents: &Path) -> String {
     let from = importer.parent().unwrap_or(importer);
-    format!("@{}", slash_relative(from, agents))
+    // Claude Code stops at the first unescaped space, even on a line by itself.
+    // https://code.claude.com/docs/en/memory#import-additional-files
+    let path = slash_relative(from, agents).replace(' ', r"\ ");
+    format!("@{path}")
 }
 
 fn resolve_claude_import(raw: &str, importer: &Path, home: Option<&Path>) -> PathBuf {
@@ -802,6 +805,24 @@ mod tests {
             std::slice::from_ref(&agents),
             None
         ));
+    }
+
+    #[test]
+    fn suggested_import_loads_agents_through_directories_with_spaces() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("Design Docs").join("mobile app");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let agents = [cwd.join("AGENTS.md")];
+        let claude = root.path().join("CLAUDE.md");
+        std::fs::write(&agents[0], "# Rules\n").unwrap();
+        std::fs::write(&claude, "@Design Docs/mobile app/AGENTS.md\n").unwrap();
+
+        let note = claude_code_skips_agents_md(&agents, &cwd, None).unwrap();
+        let hint = suggested_agents_import(&claude, &agents[0]);
+        assert_eq!(hint, r"@Design\ Docs/mobile\ app/AGENTS.md");
+        assert!(note.contains(&hint));
+        std::fs::write(&claude, hint).unwrap();
+        assert!(claude_code_skips_agents_md(&agents, &cwd, None).is_none());
     }
 
     #[test]
