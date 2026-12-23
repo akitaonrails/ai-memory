@@ -66,7 +66,7 @@ plugin maps each onto a public ai-memory surface:
 | `is_available()` | agent init, no network | local config check only (URL present) |
 | `initialize(session_id, **kwargs)` | once at startup | resolve the project from config, marker, git remote or `cwd`, as the native hooks do; report history left under an older name (`GET /api/v1/projects`, `GET .../sessions`) |
 | `system_prompt_block()` | system-prompt assembly | `GET /api/v1/workspaces/{ws}/projects/{p}/briefing` |
-| `prefetch(query, *, session_id)` | before each turn (recall) | `GET /api/v1/search` (ranks like `memory_query`); bounded to Hermes's spill ceiling |
+| `prefetch(query, *, session_id)` | before each turn (recall) | `GET /api/v1/search`, or `POST` for a long prompt (ranks like `memory_query`); bounded to Hermes's spill ceiling |
 | `queue_prefetch(query, ...)` | after a turn, pre-warm, on Hermes's background worker | same search path, best-effort |
 | `sync_turn(user, assistant, *, session_id, messages)` | after each turn, on Hermes's background worker | `POST /hook/batch` lifecycle observation(s) for the turn, under the turn's own `session_id` |
 | `on_session_switch(new_session_id, ...)` | Hermes starts or resumes another session | none; later captures without a `session_id` use the new id |
