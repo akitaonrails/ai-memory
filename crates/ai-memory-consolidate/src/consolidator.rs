@@ -4512,7 +4512,7 @@ fn usable_summary(raw: Option<&str>, title: &str) -> Option<String> {
     if text.is_empty() || text.contains('\n') {
         return None;
     }
-    if text.starts_with('#')
+    if ai_memory_core::excerpt::is_atx_heading(text)
         || text.starts_with("---")
         || text.starts_with("___")
         || text.starts_with("***")
@@ -6836,6 +6836,15 @@ mod tests {
             );
         }
         assert!(frontmatter_for(None).get("summary").is_none());
+    }
+
+    /// The reader keeps a line that opens with an issue reference or hashtag,
+    /// so this filter must too.
+    #[test]
+    fn a_summary_that_opens_with_an_issue_reference_is_written() {
+        for good in ["#123 fixes the stale status.", "#regression in the sweep"] {
+            assert_eq!(frontmatter_for(Some(good))["summary"], good);
+        }
     }
 
     #[test]
