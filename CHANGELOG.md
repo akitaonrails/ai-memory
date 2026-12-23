@@ -30,13 +30,15 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed retrieval comparisons omitting the document embedding cache setting.
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)
-- Fixed `llm_api_key_file` sending a UTF-8 BOM as part of the key, so a file
-  saved by Notepad or Windows PowerShell 5.1 was rejected by the provider.
 
-- Fixed `install-hooks --apply` and `install-mcp --apply` refusing a valid
-  agent config saved with a UTF-8 BOM, as Notepad and Windows PowerShell 5.1
-  save one, with "existing file isn't valid JSON". The BOM is dropped when the
-  file is rewritten; the backup keeps the original bytes.
+- Fixed config and credential files saved with a UTF-8 BOM, as Notepad and
+  Windows PowerShell 5.1 save them. `install-hooks --apply` and
+  `install-mcp --apply` no longer refuse such an agent config as "existing
+  file isn't valid JSON"; the BOM is dropped when the file is rewritten and the
+  backup keeps the original bytes. `llm_api_key_file`,
+  `[auth].bearer_token_file` and saved server-profile tokens no longer send
+  the BOM as part of the key or bearer, and stored OAuth logins in `auth.json`,
+  Codex's `auth.json` and Google credential files now load. (#3157)
 
 - Fixed retrieval evaluations preparing the local reranker after a later
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
@@ -45,8 +47,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
   Codex session. Hooks could report to the run that started the shared
   daemon instead of the current run. (#987, #3148)
-- Fixed stored OAuth logins failing to load when `auth.json` was saved with a
-  UTF-8 byte-order mark, as some Windows editors do.
 
 - Warned when a preserved MCP bridge points to a missing executable, naming
   the client config file to edit even if the server URL is current. A kept
