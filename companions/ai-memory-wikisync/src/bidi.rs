@@ -199,18 +199,19 @@ pub fn keys_an_import_would_clear(frontmatter: &Value) -> Vec<String> {
         .filter(|key| !RECREATED_KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    // PageMeta::from_server exports only strings. A full write would
-    // silently discard the rest, even on a body-only edit.
-    for key in ["tags", "title", "type"] {
+    // The API's pinned flag is always boolean, even when a reindexed
+    // file has a different value in its frontmatter. A full write would
+    // drop that value just as it would drop a non-string title or tag.
+    for key in ["pinned", "tags", "title", "type"] {
         let Some(value) = map.get(key).filter(|value| !value.is_null()) else {
             continue;
         };
-        let exported = if key == "tags" {
-            value
+        let exported = match key {
+            "pinned" => value.is_boolean(),
+            "tags" => value
                 .as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string))
-        } else {
-            value.is_string()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+            _ => value.is_string(),
         };
         if !exported {
             keys.push(key.to_owned());
@@ -703,7 +704,25 @@ fn plan_import(
         }
     };
     if let Some(page) = current {
-        let lost = keys_an_import_would_clear(&page.frontmatter);
+        if !page.frontmatter.is_null() && !page.frontmatter.is_object() {
+            plan.refused.push(Refusal {
+                path,
+                reason: "cannot import: a full write would replace the server page's scalar or \
+                         list frontmatter; edit it through ai-memory instead"
+                    .to_string(),
+            });
+            return;
+        }
+        let mut lost = keys_an_import_would_clear(&page.frontmatter);
+        // The API reads frontmatter from disk but exports the indexed tier.
+        // A failed reindex can leave those values out of sync. Compare the
+        // server's two values so an intentional tier edit in Git still works.
+        if let Some(tier) = page.frontmatter.get("tier")
+            && tier.as_str() != Some(page.tier.as_str())
+        {
+            lost.push("tier".to_owned());
+            lost.sort();
+        }
         if !lost.is_empty() {
             plan.refused.push(Refusal {
                 path,
@@ -1622,6 +1641,14 @@ mod tests {
             vec!["title", "type"]
         );
         assert!(keys_an_import_would_clear(&json!({"type": null, "title": null})).is_empty());
+        for pinned in [json!(1), json!("true")] {
+            assert_eq!(
+                keys_an_import_would_clear(&json!({"pinned": pinned})),
+                vec!["pinned"]
+            );
+        }
+        assert!(keys_an_import_would_clear(&json!({"pinned": false})).is_empty());
+        assert!(keys_an_import_would_clear(&json!({"pinned": null})).is_empty());
         assert!(keys_an_import_would_clear(&json!(null)).is_empty());
     }
 }

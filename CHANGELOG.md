@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped `ai-memory-wikisync sync` from dropping metadata such as
+  `pinned: yes` or `tier: 1` on a body-only edit. Sync now refuses imports
+  when the server file's declared tier differs from the index, its pin is
+  neither boolean nor null, or its entire frontmatter is a list or non-null
+  scalar. These pages still export.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
