@@ -1019,14 +1019,11 @@ fn managed_skill_installed(skills: &Path) -> bool {
 
 /// Whether the JSON MCP config at `path` registers an `ai-memory` server.
 fn json_mcp_entry(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|doc| {
-            doc.get("mcpServers")
-                .and_then(|s| s.get("ai-memory"))
-                .is_some()
-        })
+    super::agent_plugins::read_json(path).is_some_and(|doc| {
+        doc.get("mcpServers")
+            .and_then(|s| s.get("ai-memory"))
+            .is_some()
+    })
 }
 
 /// The Claude Code user setting that keeps plugin hooks from running.
@@ -1548,10 +1545,13 @@ mod tests {
                 "command": "/bin/ai-memory hook --event stop --agent claude-code --server-url http://h"}]}]}
         });
         std::fs::write(&path, format!("\u{feff}{settings}")).unwrap();
+        let mcp = home.path().join(".claude.json");
+        std::fs::write(&mcp, "\u{feff}{\"mcpServers\":{\"ai-memory\":{}}}").unwrap();
         let reports = plugin_reports(home.path(), home.path(), &|_| None).await;
         assert_eq!(reports[0].hooks_disabled_by, Some("disableAllHooks"));
         assert_eq!(reports[0].settings_hooks.as_deref(), Some(path.as_path()));
         assert_eq!(reports[0].hooks_without_timeout, ["Stop"]);
+        assert_eq!(reports[0].settings_mcp.as_deref(), Some(mcp.as_path()));
     }
 
     /// Doctor reports the plugin and every way the same harness is wired

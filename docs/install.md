@@ -344,7 +344,7 @@ configure ai-memory@ai-memory`:
   after replacing the binary; with a package-managed binary (Homebrew, AUR,
   RPM) run those two commands yourself after the package upgrade.
 - Plugin detection and `ai-memory doctor` accept a UTF-8 byte order mark
-  at the start of Claude Code's `settings.json`.
+  at the start of Claude Code's `settings.json` and `.claude.json`.
 - If `install-hooks` already put ai-memory hooks in
   `~/.claude/settings.json` or a checkout's `.claude/settings.local.json`,
   those win: the plugin skips every event they deliver, so nothing is
