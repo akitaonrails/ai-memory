@@ -38,6 +38,11 @@ version in [`docs/changelog/`](docs/changelog/):
   UTF-16 file Windows PowerShell's `>` writes. The README is now skipped, as
   docs and rules files already were, instead of failing the run. (#3155)
 
+- Fixed the interactive pickers leaving old rows on screen when a title or
+  folder name holds wide characters such as Chinese, Japanese or emoji. Rows
+  are now cut to terminal columns instead of a character count, so none of
+  them wraps. (#3166)
+
 - Kept the latest nonblank assistant Stop excerpt in consolidation and
   auto-improve prompts when sampling long sessions. The projection now
   reserves room for its footer so it cannot cut off an answer that fits. (#3150)
