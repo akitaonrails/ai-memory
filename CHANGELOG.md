@@ -15,7 +15,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the auto-improve structure scorer and both example scripts rejecting
   rules whose only body text starts with an issue reference or a hashtag.
-  Lines such as `#123 tracks the migration` now count as prose. (#3181)
+  Lines such as `#123 tracks the migration` now count as prose. A
+  `profile/_do_not_record.md` line such as `#codename` is now kept as an
+  exclusion rule instead of being skipped as a heading. (#3181, #3192)
 
 ## [3.8.1] - 2026-12-23
 
