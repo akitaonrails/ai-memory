@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Honored `ai-memory-relay flush --max-batches 0`. Pending events stay queued
-  without sending a batch.
+  without sending a batch. (#3193)
 
 ## [3.8.1] - 2026-12-23
 
