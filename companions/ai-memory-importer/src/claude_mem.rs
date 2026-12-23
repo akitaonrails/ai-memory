@@ -452,7 +452,7 @@ fn snapshot_database(source: &Path) -> Result<Snapshot> {
     Ok(Snapshot {
         _dir: dir,
         path,
-        source_sha256: format!("{:x}", hasher.finalize()),
+        source_sha256: crate::hex_digest(hasher.finalize()),
     })
 }
 
