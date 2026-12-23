@@ -95,6 +95,12 @@ version in [`docs/changelog/`](docs/changelog/):
   refuse when an unrelated project in the destination workspace had the old
   name. The notice now suggests a temporary name free in both workspaces. (#3196)
 
+### Fixed
+
+- Fixed `ai-memory-importer document` rejecting an entire XLSX workbook
+  when a blank shared-string cell used paired XML tags or an empty value.
+  The cell now stays blank in its column. (#3197)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
