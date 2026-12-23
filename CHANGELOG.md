@@ -19,9 +19,11 @@ version in [`docs/changelog/`](docs/changelog/):
   stateless legacy call falls back to the proxy's agent label, then
   `unknown`. (#3153)
 
-- Made the PowerShell wrapper recognize paths under home when `$HOME` uses an
-  8.3 short name such as `C:\Users\RUNNER~1`. Archives and working
-  directories under home got a separate mount instead of `/host-home`. (#2995)
+- Fixed the PowerShell wrapper not recognizing paths under home when `$HOME`
+  or the working directory uses an 8.3 short name such as
+  `C:\Users\RUNNER~1`. Archives and working directories under home got a
+  separate mount instead of `/host-home`, and agent home variables such as
+  `CODEX_HOME` kept their Windows path inside the container. (#3154)
 
 - Fixed the container wrapper and standalone hook installer rejecting valid
   checksums on systems with older mawk, including Debian 12. The wrapper
