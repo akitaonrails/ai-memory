@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `profile review` reporting a preference as forgotten after you removed
   a numbered copy left by an older harvest. The harvester now keeps the
-  surviving entry up to date. Removing the last copy still sticks.
+  surviving entry up to date. Removing the last copy still sticks. (#3220)
 
 ## [3.8.1] - 2026-12-23
 
