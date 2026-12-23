@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the Hermes upgrade notice suggesting a move that the server would
   refuse when an unrelated project in the destination workspace had the old
-  name. The notice now suggests a temporary name free in both workspaces.
+  name. The notice now suggests a temporary name free in both workspaces. (#3196)
 
 ## [3.8.1] - 2026-12-23
 
