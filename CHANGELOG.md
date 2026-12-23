@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` rejecting an entire XLSX workbook
+  when a blank shared-string cell used paired XML tags or an empty value.
+  The cell now stays blank in its column.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

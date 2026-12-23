@@ -272,6 +272,8 @@ Cells without an explicit address occupy the next column, starting at A in
 each row.
 An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
+A shared-string cell with no value stays blank in its column. A nonempty
+index must still point to an entry in the shared-string table.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
 part alongside numbered worksheet parts.
 

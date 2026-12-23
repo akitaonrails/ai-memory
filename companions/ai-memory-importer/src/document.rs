@@ -1158,7 +1158,11 @@ fn extract_xlsx_sheet_with_limit(
                 let (kind, raw, column) = cell
                     .take()
                     .ok_or_else(|| anyhow!("XLSX cell ended without a start"))?;
-                let value: Cow<'_, str> = if kind.as_deref() == Some("s") {
+                // A blank <c t="s"></c> has no index to look up, just like <c t="s"/>.
+                // https://www.w3.org/TR/xml/#sec-starttags
+                let value: Cow<'_, str> = if raw.is_empty() {
+                    Cow::Borrowed("")
+                } else if kind.as_deref() == Some("s") {
                     let index = raw
                         .parse::<usize>()
                         .context("XLSX shared-string cell has a non-numeric index")?;
@@ -2629,6 +2633,41 @@ mod tests {
             output,
             "    1\t\t3\n    \t2\t3\n    \t2\t\t4\n    1\t2\t\t4\n"
         );
+    }
+
+    #[test]
+    fn xlsx_empty_shared_string_cells_keep_their_columns() {
+        for empty in [
+            r#"<c t="s"/>"#,
+            r#"<c t="s"></c>"#,
+            r#"<c t="s"><v/></c>"#,
+            r#"<c t="s"><v></v></c>"#,
+        ] {
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c><v>7</v></c>{empty}<c t="s"><v>0</v></c></row></sheetData></worksheet>"#
+            );
+            let mut output = String::new();
+            let mut cells = 0;
+            let shared = ["Last".to_owned()];
+            assert!(extract_xlsx_sheet(&sheet, &shared, &mut cells, &mut output).unwrap());
+            assert_eq!(output, "    7\t\tLast\n", "{empty}");
+            assert_eq!(cells, 3);
+
+            let blank = format!("<worksheet><sheetData><row>{empty}</row></sheetData></worksheet>");
+            assert!(!extract_xlsx_sheet(&blank, &shared, &mut 0, &mut String::new()).unwrap());
+        }
+    }
+
+    #[test]
+    fn xlsx_nonempty_shared_string_indexes_still_require_a_table_entry() {
+        for (index, reason) in [("bad", "non-numeric index"), ("1", "out of range")] {
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c t="s"><v>{index}</v></c></row></sheetData></worksheet>"#
+            );
+            let error = extract_xlsx_sheet(&sheet, &["First".into()], &mut 0, &mut String::new())
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 
     #[test]
