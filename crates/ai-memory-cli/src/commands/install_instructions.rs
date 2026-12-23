@@ -283,12 +283,23 @@ fn imports_within(
     let Some(text) = read_bounded_import(path, remaining) else {
         return false;
     };
-    claude_import_paths(&text).into_iter().any(|raw| {
-        let resolved = resolve_claude_import(&raw, path, home);
-        agents.iter().any(|target| paths_match(&resolved, target))
-            || (resolved.is_file()
-                && imports_within(&resolved, agents, home, hops - 1, seen, remaining))
-    })
+    claude_import_paths(&text)
+        .into_iter()
+        .filter(|raw| !backslash_separated(raw))
+        .any(|raw| {
+            let resolved = resolve_claude_import(&raw, path, home);
+            agents.iter().any(|target| paths_match(&resolved, target))
+                || (resolved.is_file()
+                    && imports_within(&resolved, agents, home, hops - 1, seen, remaining))
+        })
+}
+
+/// Claude Code does not load an import whose folders are separated with
+/// backslashes on Windows
+/// (<https://code.claude.com/docs/en/memory#import-additional-files>), but
+/// `Path` would split on them there and count the file as loaded.
+fn backslash_separated(raw: &str) -> bool {
+    cfg!(windows) && raw.contains('\\')
 }
 
 fn read_bounded_import(path: &Path, remaining: &mut usize) -> Option<String> {
@@ -342,7 +353,7 @@ fn home_relative(raw: &str) -> Option<&str> {
     if raw == "~" {
         Some("")
     } else {
-        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        raw.strip_prefix("~/")
     }
 }
 
@@ -823,6 +834,53 @@ mod tests {
         assert!(note.contains(&hint));
         std::fs::write(&claude, hint).unwrap();
         assert!(claude_code_skips_agents_md(&agents, &cwd, None).is_none());
+    }
+
+    /// Each import form the Claude Code memory doc describes for a path with
+    /// spaces, checked against the reader that decides whether to warn
+    /// (<https://code.claude.com/docs/en/memory#import-additional-files>):
+    /// backslash-escaped spaces load, an unescaped space ends the path even on
+    /// a line of its own, a quoted path never loads, code spans and fences are
+    /// not imports, and backslash folder separators do not load.
+    #[test]
+    fn claude_code_import_forms_for_paths_with_spaces_follow_the_doc() {
+        let cases = [
+            (r"@Design\ Docs/AGENTS.md", true),
+            (r"- API conventions @Design\ Docs/AGENTS.md", true),
+            ("@Design Docs/AGENTS.md", false),
+            (r#"@"Design Docs/AGENTS.md""#, false),
+            (r#"@"Design\ Docs/AGENTS.md""#, false),
+            (r"`@Design\ Docs/AGENTS.md`", false),
+            ("```\n@Design\\ Docs/AGENTS.md\n```", false),
+            (r"@Design\ Docs\AGENTS.md", false),
+        ];
+        let home = tempfile::tempdir().unwrap();
+        for (import, loads) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let cwd = root.path().join("Design Docs");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let agents = cwd.join("AGENTS.md");
+            std::fs::write(&agents, "# Rules\n").unwrap();
+            std::fs::write(root.path().join("CLAUDE.md"), format!("{import}\n")).unwrap();
+            let note =
+                claude_code_skips_agents_md(std::slice::from_ref(&agents), &cwd, Some(home.path()));
+            assert_eq!(note.is_none(), loads, "{import}: {note:?}");
+        }
+    }
+
+    /// `~\` is not the home directory: a backslash is a file-name character on
+    /// Unix and not a separator Claude Code loads on Windows.
+    #[test]
+    fn a_backslash_home_import_does_not_count_as_loaded() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let agents = project.join("AGENTS.md");
+        std::fs::write(&agents, "# agents\n").unwrap();
+        std::fs::write(project.join("CLAUDE.local.md"), "@~\\proj/AGENTS.md\n").unwrap();
+        let note =
+            claude_code_skips_agents_md(std::slice::from_ref(&agents), &project, Some(home.path()));
+        assert!(note.is_some());
     }
 
     #[test]

@@ -14,7 +14,9 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `install-instructions` suggesting an unusable Claude Code import
-  when the path to `AGENTS.md` contained spaces. (#1298)
+  when the path to `AGENTS.md` contained spaces, and counting an import
+  written with backslash folder separators (or `~\`) as loading `AGENTS.md`,
+  which Claude Code does not do. (#3200)
 
 ## [3.8.1] - 2026-12-23
 
