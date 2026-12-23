@@ -624,10 +624,15 @@ each side.
 
 On each side the last `AI_MEMORY_EMBEDDING_PROVIDER` override takes priority
 over the flag. Only `local` seeds local embedding models and enables the
-document cache. Use `none` to turn vectors off. An empty provider is rejected
+document cache by default. Use `none` to turn vectors off. An empty provider is rejected
 because it would let the server start a model download. The report records
 the effective mode as `zero-llm`, `local-embeddings` or `external-embeddings`
 for a provider such as OpenAI.
+
+For a server with embeddings, the last `AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR`
+override on each side selects the document cache directory. An empty value
+disables the cache for that side. `--no-embedding-cache` disables it for
+both sides even if an override names a directory.
 
 The last `AI_MEMORY_RERANKER` override also takes priority on each side.
 Only `local` and its alias `hs-rerank-1` need the local cross-encoder.
