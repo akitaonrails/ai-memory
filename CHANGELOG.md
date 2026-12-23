@@ -20,9 +20,12 @@ version in [`docs/changelog/`](docs/changelog/):
   heading changed. Export now writes `title:` only when the page sets one in
   its frontmatter. A file exported by an earlier version still has the line:
   its first import no longer sends it back while it matches the derived
-  title, and the next sync rewrites the file without it. A page already
-  imported this way keeps its explicit title; delete the `title:` line in Git
-  to let it follow the heading again. (#3173)
+  title, and the next sync rewrites the file without it. In a clone without
+  sync state, `sync` and `export` rewrite such a file instead of refusing it
+  as a conflict, and `sync --check` reports it as drift until the rewrite is
+  committed. A `title:` line added in Git is still sent, even when it matches
+  the heading. A page already imported this way keeps its explicit title;
+  delete the `title:` line in Git to let it follow the heading again. (#3173)
 
 - Fixed `/admin/activity/by-client` booking every tool call on a stateless
   HTTP server to `rmcp`, the server's MCP SDK, instead of the client. A
