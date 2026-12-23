@@ -6,7 +6,7 @@
 //! server identity plus `(workspace, project)`, so two machines may map the
 //! same remote scope to different local directories.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -278,6 +278,37 @@ pub(super) fn record_prepared_checkout(
             linked_at: jiff::Timestamp::now().to_string(),
         });
         Ok(true)
+    })
+}
+
+/// Forget the purged id in this server and workspace only. Links have no id,
+/// so remove one only when its checkout and name match a removed binding.
+pub(super) fn forget_purged_project(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    workspace: &str,
+    project_id: ai_memory_core::ProjectId,
+) -> Result<()> {
+    let server = endpoint.identity();
+    update_registry(config, |registry| {
+        let mut removed = HashMap::new();
+        registry.bindings.retain(|binding| {
+            if binding.server == server
+                && binding.workspace == workspace
+                && binding.scope.workspace == workspace
+                && binding.scope.project_id == project_id
+            {
+                removed.insert(binding.path.clone(), binding.scope.project.clone());
+                return false;
+            }
+            true
+        });
+        registry.links.retain(|link| {
+            link.server != server
+                || link.workspace != workspace
+                || removed.get(&link.path) != Some(&link.project)
+        });
+        Ok(!removed.is_empty())
     })
 }
 

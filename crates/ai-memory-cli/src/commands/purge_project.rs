@@ -267,6 +267,16 @@ pub async fn run(config: &Config, args: PurgeProjectArgs) -> Result<()> {
     )
     .await?;
 
+    if let Some(id) = purged_project_id(&report, &workspace, project_id.as_deref())
+        && let Err(error) =
+            super::project_registry::forget_purged_project(config, &endpoint, &workspace, id)
+    {
+        eprintln!(
+            "{}",
+            i18n.one("cli-purge-project-registry-warning", format!("{error:#}"))
+        );
+    }
+
     // Human-friendly one-liner followed by the raw JSON for scripting.
     let fallback_label = format!("{}/{}", workspace, target_label);
     let label = report["label"].as_str().unwrap_or(&fallback_label);
@@ -296,6 +306,34 @@ pub async fn run(config: &Config, args: PurgeProjectArgs) -> Result<()> {
             "{}", i18n.text("cli-purge-project-note-this-was-a-logical-delete-the-project-is-unreachable-through-the-api-an"));
     }
     Ok(())
+}
+
+/// A name can be reused. Older servers omit the resolved id, so only an
+/// explicit `--project-id` can identify a binding in that case.
+fn purged_project_id(
+    report: &serde_json::Value,
+    workspace: &str,
+    requested: Option<&str>,
+) -> Option<ai_memory_core::ProjectId> {
+    if !matches!(
+        report.get("dry_run"),
+        None | Some(serde_json::Value::Bool(false))
+    ) {
+        return None;
+    }
+    report["label"]
+        .as_str()?
+        .strip_prefix(workspace)?
+        .strip_prefix('/')?;
+    let id = report
+        .get("project_id")
+        .map_or(requested, serde_json::Value::as_str)?
+        .parse()
+        .ok()?;
+    if requested.is_some_and(|raw| raw.parse().ok() != Some(id)) {
+        return None;
+    }
+    Some(id)
 }
 
 #[cfg(test)]
@@ -541,6 +579,94 @@ mod tests {
             force: false,
             compact: false,
             dry_run: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_forgets_only_confirmed_checkout_bindings() {
+        use crate::commands::project_registry;
+        use ai_memory_core::{ManagedProjectScope, ProjectId, WorkspaceId};
+
+        const ID: &str = "0193e7a1-0000-7000-8000-000000000001";
+        const PURGED: &str =
+            r#"{"label":"default/my-project","project_id":"0193e7a1-0000-7000-8000-000000000001"}"#;
+        const PREVIEW: &str = r#"{"dry_run":true,"label":"default/my-project","project_id":"0193e7a1-0000-7000-8000-000000000001"}"#;
+        const LEGACY: &str = r#"{"label":"default/my-project"}"#;
+        const OTHER_ID: &str = "0193e7a1-0000-7000-8000-000000000002";
+        const REUSED: &str =
+            r#"{"label":"default/my-project","project_id":"0193e7a1-0000-7000-8000-000000000002"}"#;
+        for (status, report, confirm, requested, removed) in [
+            (200, PURGED, true, None, true),
+            (200, REUSED, true, None, false),
+            (200, PURGED, true, Some(OTHER_ID), false),
+            (200, PREVIEW, false, None, false),
+            (200, PREVIEW, true, None, false),
+            (409, r#"{"error":"busy"}"#, true, Some(ID), false),
+            (200, LEGACY, true, None, false),
+            (200, LEGACY, true, Some(ID), true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let url = spawn_fixed_response(status, report).await;
+            let config = config_for(&tmp, url.clone());
+            let endpoint = ServerEndpoint::from_pair(Some(url), None);
+            let other = ServerEndpoint::from_pair(Some("http://other.example".into()), None);
+            let checkout = tmp.path();
+            let fingerprints =
+                ai_memory_workstream::inspect_repository_fingerprints(checkout).unwrap();
+            let scopes = [
+                (&endpoint, "default"),
+                (&endpoint, "other"),
+                (&other, "default"),
+            ];
+            for (server, workspace) in scopes {
+                let scope = ManagedProjectScope {
+                    workspace_id: WorkspaceId::new(),
+                    project_id: ID.parse::<ProjectId>().unwrap(),
+                    workspace: workspace.into(),
+                    project: "my-project".into(),
+                };
+                project_registry::record_project_binding(
+                    &config,
+                    server,
+                    "alias",
+                    checkout,
+                    &scope,
+                    &fingerprints,
+                )
+                .unwrap();
+                project_registry::record_prepared_checkout(
+                    &config,
+                    server,
+                    workspace,
+                    "my-project",
+                    checkout,
+                )
+                .unwrap();
+            }
+
+            let mut request = args();
+            request.confirm = confirm;
+            if let Some(id) = requested {
+                request.project = None;
+                request.project_id = Some(id.into());
+            }
+            assert_eq!(
+                run(&config, request).await.is_ok(),
+                confirm && status == 200
+            );
+            for (index, (server, workspace)) in scopes.into_iter().enumerate() {
+                let bound = project_registry::project_binding(
+                    &config, server, workspace, "alias", checkout,
+                )
+                .unwrap();
+                let links = project_registry::links_for_server(&config, server).unwrap();
+                assert_eq!(bound.is_none(), removed && index == 0, "{report}");
+                assert_eq!(
+                    links.iter().any(|link| link.workspace == workspace),
+                    !(removed && index == 0),
+                    "{report}"
+                );
+            }
         }
     }
 

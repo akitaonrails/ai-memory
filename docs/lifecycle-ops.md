@@ -56,6 +56,13 @@ project I meant" (#1642). An explicitly empty flag is already refused: `--projec
 ""` used to pass the "was it named" check and then resolve as if it had not been
 passed, which is how an unset variable in a script reached a real delete.
 
+After a successful `purge-project --confirm`, the CLI removes this client's
+bindings to the purged project ID and their matching checkout links. A later
+`ai-memory run` in that checkout can resolve the project by name again.
+Previews and failed purges leave the registry unchanged. Older servers omit
+`project_id` from the report, so the CLI only clears bindings with those
+servers if you supplied `--project-id`.
+
 State-touching commands route through the HTTP admin API except `reset`,
 `restore`, and `reindex`, which are direct-disk lifecycle operations that
 fundamentally cannot run while another process holds the SQLite WAL writer. See
