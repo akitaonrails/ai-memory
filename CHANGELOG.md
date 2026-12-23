@@ -41,7 +41,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed auto-improve losing sight of `_global` rules once that project had 100
   newer session pages: session pages no longer count toward the limit, so the
-  duplicate check still sees the standing rules.
+  duplicate check still sees the standing rules. (#3159)
 
 - Warned when a preserved MCP bridge points to a missing executable, naming
   the client config file to edit even if the server URL is current. A kept
