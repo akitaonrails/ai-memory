@@ -11,6 +11,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory backfill` (and `backfill --session`) failing to import
+  JSONL and SQLite native transcripts with more than 4,096 events. Backfill
+  now reads paged transcript exports within per-session page, event, and byte
+  caps while emitting one `session-start` and one `session-end` boundary,
+  carrying timestamp inheritance and capture-policy tool-call pairing across
+  page boundaries, skipping Codex self-maintenance memory-agent runs without
+  posting empty sessions, and rejecting non-advancing cursors. (#3212)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
