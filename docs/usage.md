@@ -823,8 +823,10 @@ ai-memory bootstrap
 
 The bootstrap collector reads `git log`, the root README, `docs/`,
 project rule files, and Rust module docs, then POSTs the selected
-sources to the running server. It requires an LLM provider on the
-server. See [Installation cookbook - bootstrap mid-project](install.md#bootstrap-mid-project)
+sources to the running server. Before the first commit, bootstrap still
+collects the other sources, including when it falls back to the Git CLI on
+Windows. It requires an LLM provider on the server.
+See [Installation cookbook - bootstrap mid-project](install.md#bootstrap-mid-project)
 for flags, token budgets, and source priority.
 
 ## Migrate from another memory tool

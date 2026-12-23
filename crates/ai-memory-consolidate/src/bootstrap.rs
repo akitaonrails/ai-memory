@@ -1079,7 +1079,10 @@ fn collect_git_commits(
         .transpose()?;
     let repo = match git2::Repository::open(repo_path) {
         Ok(repo) => repo,
+        #[cfg(windows)]
         Err(err) => return collect_git_commits_fallback(repo_path, since_epoch, err),
+        #[cfg(not(windows))]
+        Err(err) => return Err(err.into()),
     };
     collect_git_commits_git2(&repo, since_epoch)
 }
@@ -1133,7 +1136,7 @@ fn collect_git_commits_git2(
     Ok(out)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn collect_git_commits_fallback(
     repo_path: &Path,
     since_epoch: Option<i64>,
@@ -1144,16 +1147,23 @@ fn collect_git_commits_fallback(
         path = %repo_path.display(),
         "git2 failed to open repository; falling back to git CLI"
     );
-    let output = git_command()
-        .arg("-C")
-        .arg(repo_path)
-        .args([
-            "log",
-            "--date=unix",
-            "--format=%H%x1f%an%x1f%ct%x1f%s%x1f%b%x1e",
-        ])
-        .output()?;
+    let git = |args: &[&str]| git_command().arg("-C").arg(repo_path).args(args).output();
+    let output = git(&[
+        "log",
+        "--date=unix",
+        "--format=%H%x1f%an%x1f%ct%x1f%s%x1f%b%x1e",
+    ])?;
     if !output.status.success() {
+        // An unborn HEAD names a branch but resolves to no object. A failed
+        // log alone could also mean a broken ref or an unreadable repository.
+        if git(&["symbolic-ref", "--quiet", "HEAD"])?.status.success()
+            && git(&["rev-parse", "--verify", "--quiet", "HEAD"])?
+                .status
+                .code()
+                == Some(1)
+        {
+            return Ok(Vec::new());
+        }
         return Err(BootstrapError::Git(original));
     }
 
@@ -1210,13 +1220,9 @@ fn git_command() -> std::process::Command {
     command
 }
 
-#[cfg(not(windows))]
-fn collect_git_commits_fallback(
-    _repo_path: &Path,
-    _since_epoch: Option<i64>,
-    original: git2::Error,
-) -> Result<Vec<BootstrapSource>, BootstrapError> {
-    Err(BootstrapError::Git(original))
+#[cfg(all(test, not(windows)))]
+fn git_command() -> std::process::Command {
+    std::process::Command::new("git")
 }
 
 /// Parse a `git log --since=<x>` value into a unix epoch. Supports
@@ -2189,6 +2195,29 @@ mod tests {
         fs::write(tmp.path().join("README.md"), "# Project\n").unwrap();
         let sources = collect_sources(tmp.path(), None, true, true, false, false).unwrap();
         assert_eq!(sources.len(), 1);
+    }
+
+    #[test]
+    fn git_cli_fallback_accepts_an_unborn_head() {
+        let tmp = TempDir::new().unwrap();
+        let collect = |path: &Path| {
+            collect_git_commits_fallback(path, None, git2::Error::from_str("forced fallback"))
+        };
+        assert!(matches!(
+            collect(&tmp.path().join("missing")),
+            Err(BootstrapError::Git(_))
+        ));
+        let init = git_command()
+            .current_dir(tmp.path())
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        assert!(collect(tmp.path()).unwrap().is_empty());
+
+        let populated = TempDir::new().unwrap();
+        make_repo(populated.path()).expect("git setup");
+        assert_eq!(collect(populated.path()).unwrap().len(), 2);
     }
 
     #[test]

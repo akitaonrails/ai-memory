@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Windows Git CLI fallback in `ai-memory bootstrap` failing before
+  the first commit. It now collects the README, docs, and rules even when
+  the current branch has no history. (#3179)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
