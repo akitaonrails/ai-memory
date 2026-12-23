@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the auto-improve structure scorer and both example scripts rejecting
+  rules whose only body text starts with an issue reference or a hashtag.
+  Lines such as `#123 tracks the migration` now count as prose. (#3181)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
