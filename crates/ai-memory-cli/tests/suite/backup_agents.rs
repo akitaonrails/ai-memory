@@ -566,6 +566,72 @@ fn claude_mcp_follows_claude_config_dir_on_backup_and_restore() {
     );
 }
 
+/// `$CLAUDE_CONFIG_DIR/.claude.json` is a new read and write location: a
+/// symlink there is neither archived on backup nor written through on
+/// restore, with or without `--force`.
+/// `claude_mcp_follows_claude_config_dir_on_backup_and_restore` is the
+/// regular-file control.
+#[cfg(unix)]
+#[test]
+fn claude_config_dir_mcp_symlinks_are_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.json");
+    let secret_body = r#"{"token":"must-not-leak"}"#;
+    fs::write(&secret, secret_body).unwrap();
+    let profile = home.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    symlink(&secret, profile.join(".claude.json")).unwrap();
+
+    let archive = project.path().join("linked.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("CLAUDE_CONFIG_DIR", &profile)
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup linked profile");
+    assert!(
+        !archive.exists(),
+        "a symlinked .claude.json must not be archived"
+    );
+
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let archive = project.path().join("plain.tar.gz");
+    let backup = command_with_env(source.path(), project.path())
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup default home");
+    for force in [false, true] {
+        let mut restore = command_with_env(home.path(), project.path());
+        restore
+            .env("CLAUDE_CONFIG_DIR", &profile)
+            .args(restore_agents_args(&archive, "claude"));
+        if force {
+            restore.arg("--force");
+        }
+        let output = restore.output().unwrap();
+        assert!(!output.status.success(), "force={force}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("symlinked path"),
+            "force={force}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&secret).unwrap(), secret_body);
+        assert!(
+            fs::symlink_metadata(profile.join(".claude.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}
+
 #[test]
 fn codex_assets_follow_codex_home_on_backup_and_restore() {
     let _guard = cli_test_lock();
