@@ -163,8 +163,10 @@ Exit codes are:
 | `3` | Flush ended with events still pending. |
 
 `status` emits a JSON object with counters, including `pending_items`,
-`pending_bytes`, `pending_sessions`, `expired_items` and `receipts`. It does not
-print event bodies. Receipts count acknowledgements, including policy drops.
+`pending_bytes`, `pending_sessions`, `expired_items` and `receipts`. All counters
+come from one snapshot of the queue, even during a concurrent enqueue or flush.
+It does not print event bodies. Receipts count acknowledgements, including
+policy drops.
 
 ## Local data and recovery
 
