@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed **Copy markdown** and **Download .md** returning `undefined` when
   a heading or footnote used the `page-markdown` anchor. Both actions now
-  preserve a leading blank line.
+  preserve a leading blank line. (#3218)
 
 ## [3.8.1] - 2026-12-23
 
