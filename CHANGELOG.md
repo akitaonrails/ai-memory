@@ -31,11 +31,12 @@ version in [`docs/changelog/`](docs/changelog/):
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)
 
+- Fixed a session page keeping its old heading after a title collision when the
+  body used Windows (CRLF) line endings. (#3169)
+
 - Fixed retrieval evaluations preparing the local reranker after a later
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
   candidate now report the reranker selected by their final override. (#3136)
-- Fixed a session page keeping its old heading after a title collision when the
-  body used Windows (CRLF) line endings.
 
 - Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
   Codex session. Hooks could report to the run that started the shared
