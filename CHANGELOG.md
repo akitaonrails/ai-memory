@@ -112,6 +112,13 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `backup-agents` and `restore-agents` to use the active Claude Code
   MCP configuration at `$CLAUDE_CONFIG_DIR/.claude.json` when set. (#3199)
 
+### Fixed
+
+- Fixed `install-instructions` suggesting an unusable Claude Code import
+  when the path to `AGENTS.md` contained spaces, and counting an import
+  written with backslash folder separators (or `~\`) as loading `AGENTS.md`,
+  which Claude Code does not do. (#3200)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
