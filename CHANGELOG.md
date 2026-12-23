@@ -48,6 +48,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
   the installer now leaves the file untouched and reports the problem. (#3146)
 
+- Fixed the OpenCode Responses path accepting a failed or content-filtered run
+  as an answer: it now reports the status and the provider's reason.
+
 - Fixed missing Hermes recall and session briefings when a Git remote identity
   exceeded 512 bytes or contained whitespace or control characters. The plugin
   now reads the project the server used for capture. (#3147)
