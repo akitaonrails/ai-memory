@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed OpenAI-compatible Chat Completions discarding valid answers when
   the provider reported only part of the token usage. A missing count no
   longer triggers a second generation in strict mode or masks a token
-  budget stop.
+  budget stop. (#3217)
 
 ## [3.8.1] - 2026-12-23
 
