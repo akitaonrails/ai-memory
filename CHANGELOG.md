@@ -17,55 +17,37 @@ version in [`docs/changelog/`](docs/changelog/):
   after the worker read the session. The existing job now runs once more for
   replies it missed, without creating another handoff. (#3172)
 
-### Fixed
-
 - Fixed `ai-memory-wikisync sync --apply` sending an outdated draft to the
   server when a repository file changed or disappeared during planning.
   Sync now skips that import and still applies the other pages. (#3184)
-
-### Fixed
 
 - Fixed a race in the TypeScript SDK that could send a conditional write to
   a server without `expected_page_id` support when a concurrent capability
   refresh replaced the session. Pending calls now use the new tool list. (#3185)
 
-### Fixed
-
 - Fixed HTTP 414 errors in the TypeScript SDK's `api.search` and
   `api.searchExplain` by sending long searches in a JSON request body. (#3186)
-
-### Fixed
 
 - Fixed `install-mcp --apply` resetting a custom `timeout` to 5000 ms on
   Gemini CLI, Qwen Code and Antigravity CLI. The installer now keeps your
   timeout for both HTTP and the stdio bridge. (#3187)
 
-### Fixed
-
 - Fixed the web UI opening a directory or returning 404 for Markdown links
   such as `[setup](guide#setup)` when the index points to `guide.md`. The
   link now opens that page and keeps the fragment. (#3188)
-
-### Fixed
 
 - Fixed the claude-mem importer ignoring `CLAUDE_MEM_DATA_DIR` when
   `--database` was omitted. It now finds the database where claude-mem does:
   the environment variable, then the data directory named in
   `~/.claude-mem/settings.json`, then `~/.claude-mem`. (#3180)
 
-### Fixed
-
 - Fixed Claude Code plugin detection and `ai-memory doctor` overlooking
   enabled plugins, disabled hooks, missing hook timeouts and the MCP entry in
   `.claude.json` when those files start with a UTF-8 byte order mark. (#3178)
 
-### Fixed
-
 - Fixed the Windows Git CLI fallback in `ai-memory bootstrap` failing before
   the first commit. It now collects the README, docs, and rules even when
   the current branch has no history. (#3179)
-
-### Fixed
 
 - Fixed the auto-improve structure scorer and both example scripts rejecting
   rules whose only body text starts with an issue reference or a hashtag.
@@ -73,46 +55,30 @@ version in [`docs/changelog/`](docs/changelog/):
   `profile/_do_not_record.md` line such as `#codename` is now kept as an
   exclusion rule instead of being skipped as a heading. (#3181, #3192)
 
-### Fixed
-
 - Honored `ai-memory-relay flush --max-batches 0`. Pending events stay queued
   without sending a batch. (#3193)
-
-### Fixed
 
 - Honored `--json` for `ai-memory handoffs --expire-all --confirm`, which
   used to print a human-readable confirmation instead of the JSON report.
   (#3194)
 
-### Fixed
-
 - Kept a wiki directory named `(root)` separate from top-level pages in the
   web project sidebar, so it has its own folder link and page preview. (#3195)
-
-### Fixed
 
 - Fixed the Hermes upgrade notice suggesting a move that the server would
   refuse when an unrelated project in the destination workspace had the old
   name. The notice now suggests a temporary name free in both workspaces. (#3196)
 
-### Fixed
-
 - Fixed `ai-memory-importer document` rejecting an entire XLSX workbook
   when a blank shared-string cell used paired XML tags or an empty value.
   The cell now stays blank in its column. (#3197)
-
-### Fixed
 
 - Fixed `backup-agents --agents` for project files. OpenCode backups now
   include `AGENTS.md` once, and filtered backups include `.vscode/mcp.json`
   only when VS Code is selected. (#3198)
 
-### Fixed
-
 - Fixed `backup-agents` and `restore-agents` to use the active Claude Code
   MCP configuration at `$CLAUDE_CONFIG_DIR/.claude.json` when set. (#3199)
-
-### Fixed
 
 - Fixed `install-instructions` suggesting an unusable Claude Code import
   when the path to `AGENTS.md` contained spaces, and counting an import
