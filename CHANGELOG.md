@@ -35,6 +35,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
   candidate now report the reranker selected by their final override. (#3136)
 
+- Fixed one consolidation batch splitting a rule in two when it stated the same
+  title twice and another title shared its slug: the repeated title now updates
+  the renamed page instead of creating a numbered copy.
+
 - Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
   Codex session. Hooks could report to the run that started the shared
   daemon instead of the current run. (#987, #3148)
