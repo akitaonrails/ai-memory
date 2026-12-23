@@ -72,7 +72,8 @@ version in [`docs/changelog/`](docs/changelog/):
   client will not load ai-memory until it is turned back on. (#3152)
 
 - Fixed `ai-memory-importer claude-mem` not finding the default database on
-  Windows, where `HOME` is usually unset. It now falls back to `USERPROFILE`.
+  Windows, where `HOME` is usually unset. On Windows it now reads
+  `USERPROFILE` first, the home directory claude-mem itself uses. (#3164)
 
 ## [3.8.1] - 2026-12-22
 
