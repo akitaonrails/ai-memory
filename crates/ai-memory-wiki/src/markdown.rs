@@ -382,7 +382,7 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
 /// version were indexed by the line scanner before #3041 (version 1 is the
 /// CommonMark code ranges; version 2 decodes character references in a
 /// Markdown link destination, #3070; version 3 reads `\|` before a wikilink
-/// label, [`split_wikilink_label`]).
+/// label, #3204).
 pub const LINK_SCANNER_VERSION: i64 = 3;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full

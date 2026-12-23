@@ -17,8 +17,8 @@ version in [`docs/changelog/`](docs/changelog/):
   separator escaped (`[[decisions/wal\|WAL mode]]`, the form Obsidian writes),
   and that form was read as a page name ending in a backslash. The web UI showed
   it as literal text, the link was missing from the link graph and backlinks,
-  and `export-okf` left it unconverted. Stored pages are re-indexed once at
-  the next server start.
+  and `export-okf` left it unconverted. Stored pages get their link rows
+  corrected by a one-time background repair at the next `serve` start. (#3204)
 
 ## [3.8.1] - 2026-12-23
 
