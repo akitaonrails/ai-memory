@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-wikisync sync --apply` sending an outdated draft to the
+  server when a repository file changed or disappeared during planning.
+  Sync now skips that import and still applies the other pages.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
