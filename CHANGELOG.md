@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed HTTP 414 errors in the TypeScript SDK's `api.search` and
-  `api.searchExplain` by sending long searches in a JSON request body.
+  `api.searchExplain` by sending long searches in a JSON request body. (#3186)
 
 ## [3.8.1] - 2026-12-23
 
