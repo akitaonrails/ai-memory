@@ -149,8 +149,9 @@ clock accurate; the retry deadline uses wall-clock timestamps. Recreating a
 queue discards its attempt history and receipts, so it is not a safe way to
 recover an ambiguous delivery after the retry window.
 
-`flush` attempts at most 64 batches by default; `--max-batches` changes that
-count. Requests, transport retries and the total flush duration also have finite
+`flush` attempts at most 64 batches by default. `--max-batches` changes that
+count, and `--max-batches 0` leaves pending events queued without sending a batch.
+Requests, transport retries and the total flush duration also have finite
 bounds. Unfinished work stays queued for the next invocation.
 
 Exit codes are:
