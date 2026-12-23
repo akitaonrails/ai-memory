@@ -357,8 +357,8 @@ where
     let mut doc: toml_edit::DocumentMut = if original.trim().is_empty() {
         toml_edit::DocumentMut::new()
     } else {
-        original.parse().with_context(|| {
-            "existing file isn't valid TOML; refusing to overwrite. Inspect by hand, \
+        crate::config::parse_toml_1_0(original).with_context(|| {
+            "existing file isn't valid TOML 1.0; refusing to overwrite. Inspect by hand, \
              rename it, or delete it before re-running --apply."
         })?
     };

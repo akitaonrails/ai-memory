@@ -92,6 +92,9 @@ Warp, Kilo Code, Goose and OpenHuman have no
 > For Gemini CLI, Qwen Code and Antigravity CLI, the installer sets `timeout`
 > to 5000 ms only if missing. Your timeout also survives a switch between
 > HTTP and the stdio bridge.
+> For Codex and Grok, `--apply` requires TOML 1.0. If your `config.toml` uses
+> TOML 1.1 syntax such as a multiline inline table, the installer leaves it
+> untouched. Run without `--apply` to print the entry for manual insertion.
 
 This page documents how to register ai-memory as an MCP server with
 agent CLIs beyond the README quick start. For OpenCode, the generic

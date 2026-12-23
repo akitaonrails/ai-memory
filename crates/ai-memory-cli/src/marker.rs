@@ -663,7 +663,7 @@ pub(crate) fn inspect_scope_for(
         Ok(None) => {
             if let Some(path) = find_marker_with_home(lookup_cwd, env.home_dir().map(Path::new))
                 && std::fs::read_to_string(path)
-                    .is_ok_and(|text| text.parse::<toml_edit::DocumentMut>().is_err())
+                    .is_ok_and(|text| crate::config::parse_toml_1_0(&text).is_err())
             {
                 return empty("invalid");
             }
@@ -684,7 +684,7 @@ pub(crate) fn inspect_scope_for(
     let Some(text) = text else {
         return empty("unreadable");
     };
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+    let Ok(document) = crate::config::parse_toml_1_0(&text) else {
         return empty("invalid");
     };
     let route_identity = selection.remote_identity;

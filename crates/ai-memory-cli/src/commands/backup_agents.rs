@@ -1538,10 +1538,10 @@ fn scrub_toml_value(key: Option<&str>, val: &mut toml_edit::Value, sanitizer: &S
             }
         }
         toml_edit::Value::InlineTable(inline) => {
-            if let Some(raw) = inline.preamble().as_str()
+            if let Some(raw) = inline.trailing().as_str()
                 && let Some(scrubbed) = scrub_toml_comments(raw, sanitizer)
             {
-                inline.set_preamble(scrubbed);
+                inline.set_trailing(scrubbed);
                 changed = true;
             }
             for (mut k, v) in inline.iter_mut() {
@@ -1943,6 +1943,18 @@ mod tests {
             scrub_mcp_config(Path::new("config.toml"), &scrubbed, &sc).unwrap();
         assert!(!changed_again);
         assert_eq!(second, scrubbed);
+    }
+
+    #[test]
+    fn scrub_toml_keeps_the_comment_after_an_inline_table_trailing_comma() {
+        let secret = "fixture-only-abcdef00112233445566778899";
+        let input =
+            format!("headers = {{ mode = 'local',\n# example: X-API-Key = \"{secret}\"\n}}\n");
+        let (scrubbed, changed) =
+            scrub_mcp_config(Path::new("config.toml"), &input, &test_sanitizer()).unwrap();
+        assert!(changed);
+        assert!(!scrubbed.contains(secret));
+        assert!(scrubbed.contains("mode = 'local',\n# example:"));
     }
 
     #[test]

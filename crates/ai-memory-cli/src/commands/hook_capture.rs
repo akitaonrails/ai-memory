@@ -78,9 +78,8 @@ fn read_capture_config_verbose(marker: &Path) -> Result<CaptureConfig, String> {
     }
     let text =
         String::from_utf8(bytes).map_err(|e| format!("marker file is not valid UTF-8: {e}"))?;
-    let document = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("invalid TOML: {e}"))?;
+    let document =
+        crate::config::parse_toml_1_0(&text).map_err(|e| format!("invalid TOML: {e}"))?;
     let Some(capture) = document.get("capture") else {
         return Ok(CaptureConfig::default());
     };

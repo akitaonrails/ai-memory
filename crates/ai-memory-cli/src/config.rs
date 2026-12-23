@@ -48,6 +48,20 @@ const UNRESOLVED_FALLBACK_KEY: &str = "unresolved-llm-fallback-credential";
 /// Default MCP endpoint URL rendered for client integrations.
 pub const DEFAULT_MCP_URL: &str = "http://127.0.0.1:49374/mcp";
 
+/// Check the same TOML syntax the runtime loader accepts, without merging
+/// defaults or the environment. The editor also accepts TOML 1.1.
+pub(crate) fn validate_toml_syntax(text: &str) -> Result<()> {
+    Toml::from_str::<serde::de::IgnoredAny>(text)?;
+    Ok(())
+}
+
+/// Preserve the TOML 1.0 boundary for markers shared with the script readers
+/// and for edits that convert inline tables, which lose 1.1 inline comments.
+pub(crate) fn parse_toml_1_0(text: &str) -> Result<toml_edit::DocumentMut> {
+    validate_toml_syntax(text)?;
+    Ok(text.parse()?)
+}
+
 /// Default confidence floor for staged auto-improvement proposals.
 pub const DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE: f32 =
     ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE;

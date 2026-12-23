@@ -2910,9 +2910,7 @@ fn merge_existing_toml_server(
     }
     if let Item::Table(table) = existing_item {
         *server.decor_mut() = table.decor().clone();
-        if let Some(position) = table.position() {
-            server.set_position(position);
-        }
+        server.set_position(table.position());
     }
 }
 
@@ -7185,6 +7183,43 @@ mod tests {
             assert!(first.contains(original), "{first}");
             assert!(first.contains("[mcp_servers.ai-memory]"));
             assert_eq!(apply(), first);
+        }
+    }
+
+    #[test]
+    fn toml_apply_keeps_the_server_between_its_neighbors() {
+        let before = "# team tools\n[mcp_servers.'team.docs']\ncommand = 'docs'\n\n";
+        let header = "# memory\n[mcp_servers.ai-memory] # local\n";
+        let setting = "# keep this timeout\ntool_timeout_sec  =  90  # seconds\n";
+        let after = "\n# preferences\n[ui]\ntheme = 'dark'\n";
+        let original = format!("{before}{header}url = 'http://localhost/old'\n{setting}{after}");
+        for client in [McpClient::Codex, McpClient::Grok] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            fs::write(&file, &original).unwrap();
+            let mut args = args_for(client);
+            args.config_file = Some(file.clone());
+            apply_to_config_file(&Default::default(), &args).unwrap();
+            let first = fs::read_to_string(&file).unwrap();
+            assert!(first.starts_with(&format!("{before}{header}")), "{first}");
+            assert!(first.contains(setting), "{first}");
+            assert!(first.ends_with(after), "{first}");
+            apply_to_config_file(&Default::default(), &args).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), first);
+        }
+    }
+
+    #[test]
+    fn toml_apply_leaves_comments_inside_multiline_inline_tables_alone() {
+        let original = "mcp_servers = {\n  # team tools\n  docs = { command = 'docs' },\n}\n";
+        for client in [McpClient::Codex, McpClient::Grok] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            fs::write(&file, original).unwrap();
+            let mut args = args_for(client);
+            args.config_file = Some(file.clone());
+            assert!(apply_to_config_file(&Default::default(), &args).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), original);
         }
     }
 
