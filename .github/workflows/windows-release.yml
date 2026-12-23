@@ -121,9 +121,9 @@ jobs:
   package:
     name: windows x86_64 binary
     needs: [build, sign]
-    # A skipped sign job would skip this one too without the explicit check.
+    # A skipped sign job would skip this one too without the status function.
     if: >-
-      always() && needs.build.result == 'success' &&
+      !cancelled() && needs.build.result == 'success' &&
       (needs.sign.result == 'success' || inputs.signing-policy == 'unsigned')
     runs-on: windows-latest
     steps:

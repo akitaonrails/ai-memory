@@ -123,7 +123,8 @@ until the file or its certificate has enough reputation.
   `test-signing` from a `v*` tag that the `v*.*.*` trigger does not match, so a
   test-signing run publishes nothing.
 - The signed build does not restore a Rust build cache.
-- A missing `SIGNPATH_API_TOKEN` fails the release. There is no skip for forks.
+- Under a signing policy, a missing `SIGNPATH_API_TOKEN` fails the release. There
+  is no skip for forks.
 - For `release-signing` the package job checks a signer certificate, status
   `Valid`, signer `SignPath Foundation`, a timestamp, and that the embedded
   version equals the crate version. For `test-signing` it only checks that a
