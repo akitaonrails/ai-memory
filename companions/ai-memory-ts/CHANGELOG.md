@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Checked pending calls against the refreshed tool list when
+  `capabilities({ refresh: true })` replaced the session before dispatch.
+  A conditional write could previously reach a server that ignored its guard. (#3185)
+
 - Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
   to drop the historical cutoff and return current results. (#1519)
 
