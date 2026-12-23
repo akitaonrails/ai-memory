@@ -1031,8 +1031,7 @@ fn json_mcp_entry(path: &Path) -> bool {
 
 /// The Claude Code user setting that keeps plugin hooks from running.
 fn claude_hooks_disabled_by(settings: &Path) -> Option<&'static str> {
-    let doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(settings).ok()?).ok()?;
+    let doc = super::agent_plugins::read_json(settings)?;
     let set = |key: &str| doc.get(key).and_then(serde_json::Value::as_bool) == Some(true);
     if set("disableAllHooks") {
         Some("disableAllHooks")
@@ -1051,10 +1050,7 @@ fn claude_hooks_disabled_by(settings: &Path) -> Option<&'static str> {
 /// Empty when the file is unreadable, holds no ai-memory hooks, or every
 /// handler is already bounded.
 fn claude_events_without_timeout(path: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Some(doc) = super::agent_plugins::read_json(path) else {
         return Vec::new();
     };
     let Some(hooks) = doc.get("hooks").and_then(serde_json::Value::as_object) else {
@@ -1537,6 +1533,25 @@ mod tests {
             vec!["PreToolUse".to_string()]
         );
         assert!(claude_events_without_timeout(&tmp.path().join("missing.json")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn claude_settings_with_bom_keep_hook_diagnostics() {
+        use crate::commands::agent_plugins::test_support::install_claude_plugin;
+        let home = tempfile::tempdir().unwrap();
+        install_claude_plugin(home.path(), env!("CARGO_PKG_VERSION"), true);
+        let path = home.path().join(".claude/settings.json");
+        let settings = serde_json::json!({
+            "enabledPlugins": {"ai-memory@ai-memory": true},
+            "disableAllHooks": true,
+            "hooks": {"Stop": [{"hooks": [{"type": "command",
+                "command": "/bin/ai-memory hook --event stop --agent claude-code --server-url http://h"}]}]}
+        });
+        std::fs::write(&path, format!("\u{feff}{settings}")).unwrap();
+        let reports = plugin_reports(home.path(), home.path(), &|_| None).await;
+        assert_eq!(reports[0].hooks_disabled_by, Some("disableAllHooks"));
+        assert_eq!(reports[0].settings_hooks.as_deref(), Some(path.as_path()));
+        assert_eq!(reports[0].hooks_without_timeout, ["Stop"]);
     }
 
     /// Doctor reports the plugin and every way the same harness is wired

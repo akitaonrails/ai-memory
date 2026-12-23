@@ -433,6 +433,7 @@ fn native_hook_word(raw: &str, quote: HookCommandQuote) -> Option<String> {
 /// [`document_carries_ai_memory_hooks`] over raw file content; unparsable
 /// content is not an install.
 pub(crate) fn settings_carry_ai_memory_hooks(content: &str) -> bool {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     serde_json::from_str::<serde_json::Value>(content)
         .ok()
         .is_some_and(|document| document_carries_ai_memory_hooks(&document))

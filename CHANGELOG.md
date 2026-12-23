@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Claude Code plugin detection and `ai-memory doctor` overlooking
+  enabled plugins, disabled hooks and missing hook timeouts when
+  `settings.json` starts with a UTF-8 byte order mark. (#3178)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
