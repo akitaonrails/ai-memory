@@ -48,6 +48,12 @@ Copilot CLI also reads `~/.agents/skills`, `.agents/skills` and
 `restore-agents` resolves `.copilot/` destinations against `COPILOT_HOME`
 when it is set, as it resolves `.claude/` against `CLAUDE_CONFIG_DIR`.
 
+When `CLAUDE_CONFIG_DIR` is set, Claude Code backups read
+`$CLAUDE_CONFIG_DIR/.claude.json` alongside `settings.json`, matching
+`install-mcp`. Archives keep the portable `.claude.json` entry. Restores
+of new and older archives use the receiving machine's `CLAUDE_CONFIG_DIR`
+or default to `~/.claude.json`.
+
 Claude Desktop config paths use the same platform-aware resolver as
 `install-mcp`, including packaged Windows installs and
 `$XDG_CONFIG_HOME/Claude` on Linux. OpenCode uses

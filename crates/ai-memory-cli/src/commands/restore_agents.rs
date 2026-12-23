@@ -89,7 +89,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         );
     }
 
-    let claude_override = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"));
+    let claude_override = claude_config_dir(config.runtime_env.var_os("CLAUDE_CONFIG_DIR"));
     let codex_override = agent_config_home(config.runtime_env.var_os("CODEX_HOME"));
     let copilot_override = agent_config_home(std::env::var_os("COPILOT_HOME"));
     // Only Windows moves Devin's user config, to %APPDATA%\devin; elsewhere
@@ -457,9 +457,13 @@ fn resolve_target(
     }
     if entry.agent == AgentKind::ClaudeCode
         && let Some(custom_dir) = overrides.claude
-        && let Some(relative) = entry.target_relative.strip_prefix(".claude/")
     {
-        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+        if entry.target_relative == ".claude.json" {
+            return Ok((custom_dir.to_path_buf(), custom_dir.join(".claude.json")));
+        }
+        if let Some(relative) = entry.target_relative.strip_prefix(".claude/") {
+            return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+        }
     }
     if entry.agent == AgentKind::Codex
         && let Some(custom_dir) = overrides.codex

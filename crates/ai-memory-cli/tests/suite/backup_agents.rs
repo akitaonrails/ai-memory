@@ -509,6 +509,64 @@ fn assert_success(output: &std::process::Output, what: &str) {
 }
 
 #[test]
+fn claude_mcp_follows_claude_config_dir_on_backup_and_restore() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let active = home.path().join("active profile");
+    fs::create_dir(&active).unwrap();
+    let mcp = r#"{"mcpServers":{"active":{}}}"#;
+    let inactive = r#"{"mcpServers":{"inactive":{}}}"#;
+    fs::write(active.join(".claude.json"), mcp).unwrap();
+    fs::write(home.path().join(".claude.json"), inactive).unwrap();
+
+    let archive = project.path().join("active.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("CLAUDE_CONFIG_DIR", &active)
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup relocated profile");
+    let restored = tempfile::tempdir().unwrap();
+    let restore = command_with_env(restored.path(), project.path())
+        .args(restore_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restore into default home");
+    assert_eq!(
+        fs::read_to_string(restored.path().join(".claude.json")).unwrap(),
+        mcp
+    );
+
+    // A default-home archive has the same .claude.json entry as older backups.
+    let archive = project.path().join("default.tar.gz");
+    let backup = command_with_env(restored.path(), project.path())
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup default home");
+    let destination = home.path().join("destination profile");
+    fs::create_dir(&destination).unwrap();
+    let target = destination.join(".claude.json");
+    fs::write(&target, inactive).unwrap();
+    let mut restore = command_with_env(home.path(), project.path());
+    restore
+        .env("CLAUDE_CONFIG_DIR", &destination)
+        .args(restore_agents_args(&archive, "claude"));
+    assert_success(&restore.output().unwrap(), "skip existing MCP config");
+    assert_eq!(fs::read_to_string(&target).unwrap(), inactive);
+    assert_success(
+        &restore.arg("--force").output().unwrap(),
+        "replace relocated MCP config",
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), mcp);
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude.json")).unwrap(),
+        inactive
+    );
+}
+
+#[test]
 fn codex_assets_follow_codex_home_on_backup_and_restore() {
     let _guard = cli_test_lock();
     let home = tempfile::tempdir().unwrap();
