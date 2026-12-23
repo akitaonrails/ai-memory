@@ -61,6 +61,8 @@ import type {
 const EPOCH = "1970-01-01T00:00:00Z";
 /** Bound on cursor rounds so a hostile server cannot loop the client. */
 const DEFAULT_MAX_ROUNDS = 1_000;
+/** Keep GET requests within an 8 KB URL budget, including percent encoding. */
+const MAX_SEARCH_URL_LENGTH = 8_000;
 
 /**
  * One URL path segment. Dot segments are refused: the URL parser would
@@ -254,31 +256,34 @@ export class ApiNamespace {
   ): Promise<unknown> {
     const a = argsObject(args, where) as ApiSearchArgs & Record<string, unknown>;
     requireText(a.query, "query", where);
-    const limit = numberParam(a.limit);
+    let scope: Scope | undefined;
+    let scopes: Scope[] | undefined;
     if (a.global === true) {
       if (a.scope !== undefined || a.scopes !== undefined) {
         throw new ScopeError(`${where}: global: true takes no scope or scopes`);
       }
-      return this.#get(path, { q: a.query, limit }, options);
-    }
-    if (a.scopes !== undefined) {
+    } else if (a.scopes !== undefined) {
       if (a.scope !== undefined) throw new ScopeError(`${where}: pass scope or scopes, not both`);
-      const scopes = validateScopes(a.scopes, where);
-      return this.#core.transport.json(
-        "POST",
-        path,
-        {
-          json: { q: a.query, scopes, ...(a.limit === undefined ? {} : { limit: a.limit }) },
-          route: "api",
-          mutating: false,
-        },
-        options,
-      );
+      scopes = validateScopes(a.scopes, where);
+    } else {
+      scope = this.#core.scope(a.scope as Scope | undefined, where);
     }
-    const scope = this.#core.scope(a.scope as Scope | undefined, where);
-    return this.#get(
+
+    const transport = this.#core.transport;
+    if (scopes === undefined && a.query.length <= MAX_SEARCH_URL_LENGTH) {
+      const query = {
+        q: a.query,
+        ...scope,
+        ...(a.limit === undefined ? {} : { limit: String(a.limit) }),
+      };
+      const urlLength =
+        transport.serverUrl.length + path.length + 1 + new URLSearchParams(query).toString().length;
+      if (urlLength <= MAX_SEARCH_URL_LENGTH) return this.#get(path, query, options);
+    }
+    return transport.json(
+      "POST",
       path,
-      { q: a.query, workspace: scope.workspace, project: scope.project, limit },
+      { json: { q: a.query, ...scope, scopes, limit: a.limit }, route: "api", mutating: false },
       options,
     );
   }
