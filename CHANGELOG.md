@@ -27,6 +27,10 @@ version in [`docs/changelog/`](docs/changelog/):
   scope no capture has opened yet, and `403` without naming the project when
   the caller cannot read it. (#3144)
 
+- Added `kind`, `tier`, `pathPrefix` and `tag` to the TypeScript SDK's
+  `api.search` and `api.searchExplain` for one or more projects. The server
+  applies the filters before ranking and limiting results. (#2492)
+
 ### Changed
 
 - Updated the MCP SDK to rmcp 3.16. The HTTP transport now rejects requests

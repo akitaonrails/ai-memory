@@ -211,6 +211,30 @@ describe("api listings and search", () => {
     assert.equal(hits[0]?.workspace, "demo");
   });
 
+  it("sends all page filters in the query string and the JSON body", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const filters = { kind: "decision", tier: "working", tag: "R&D" } as const;
+    const args = { query: "retry", ...filters, pathPrefix: "reports/weekly " };
+    const expected = { q: args.query, ...filters, path_prefix: args.pathPrefix };
+    const scope = { workspace: "demo", project: "app" };
+    await memory.api.search(args);
+    assert.deepEqual(Object.fromEntries(server.requests[0]?.query ?? []), { ...scope, ...expected });
+    await memory.api.searchExplain({ ...args, scopes: [scope] });
+    assert.deepEqual(server.requests[1]?.body, { scopes: [scope], ...expected });
+  });
+
+  it("rejects global page filters before fetch, even through a variable", async () => {
+    const { server, memory } = setup();
+    const args = { query: "retry", global: true, tag: "adr" } as const;
+    // @ts-expect-error Only scoped HTTP searches accept page filters.
+    await assert.rejects(memory.api.search(args), ScopeError);
+    // @ts-expect-error The explain route has the same scope requirement.
+    await assert.rejects(memory.api.searchExplain(args), ScopeError);
+    assert.equal(server.requests.length, 0);
+  });
+
   it("posts large encoded searches without changing scope or limit", async () => {
     const { server, memory } = setup();
     server.routes.set("POST /api/v1/search", () => json([]));
@@ -219,9 +243,13 @@ describe("api listings and search", () => {
     const scope = { workspace: "other", project: "docs" };
     await memory.api.search({ query, scope, limit: 3 });
     await memory.api.searchExplain({ query, global: true, limit: 7 });
+    const tag = "本".repeat(150);
+    const shorter = "x".repeat(7_000);
+    await memory.api.search({ query: shorter, scope, tag });
     assert.deepEqual(server.requests.map((r) => r.body), [
       { q: query, ...scope, limit: 3 },
       { q: query, limit: 7 },
+      { q: shorter, ...scope, tag },
     ]);
     assert.ok(server.requests.every((r) => r.query.size === 0));
   });

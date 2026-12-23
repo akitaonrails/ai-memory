@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `api.search` and `api.searchExplain` accept `kind`, `tier`, `pathPrefix`
+  and `tag` on scoped searches. The server filters pages before ranking.
 - `briefing` accepts `includeLeaseState`; each recent session then
   carries `leaseState` (`current`, `expired`, `finished` or `unknown`) read
   against the briefing's `observedAt`. (#3013)
