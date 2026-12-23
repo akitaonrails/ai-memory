@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed session consolidation missing a captured assistant reply that arrived
   after the worker read the session. The existing job now runs once more for
-  replies it missed, without creating another handoff.
+  replies it missed, without creating another handoff. (#3172)
 
 - Fixed `/admin/activity/by-client` booking every tool call on a stateless
   HTTP server to `rmcp`, the server's MCP SDK, instead of the client. A
