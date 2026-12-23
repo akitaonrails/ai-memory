@@ -7609,14 +7609,23 @@ async fn process_authorized(
         };
         let result = state
             .writer
-            .admit_hook_session_event_retained(
+            .admit_hook_session_event_with_options(
                 new_session,
                 sanitized,
                 owner_filter.clone(),
                 ingest_key.clone(),
                 moved_from_cwd.clone(),
                 display_name.clone(),
-                env.ingest_retain,
+                ai_memory_store::HookIngestOptions {
+                    retain_ingest_key: env.ingest_retain,
+                    // Only the double opt-in backstop sets this cap. Other
+                    // Stops can carry error details rather than a reply.
+                    refresh_late_reply: env.assistant_excerpt_cap.is_some()
+                        && !env.consolidate_off
+                        && state.consolidate_on_session_end
+                        && state.consolidator.is_some()
+                        && state.session_consolidation_notify.is_some(),
+                },
             )
             .await;
         match result {
@@ -38462,3 +38471,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "session_end_equivalence.rs"]
 mod session_end_equivalence;
+
+#[cfg(test)]
+#[path = "late_stop.rs"]
+mod late_stop;

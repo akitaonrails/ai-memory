@@ -1131,7 +1131,7 @@ async fn run_session_consolidation_worker(
             }
         };
 
-        let Some(job) = job else {
+        let Some(mut job) = job else {
             tokio::select! {
                 () = cancel.cancelled() => return,
                 () = notify.notified() => {},
@@ -1147,8 +1147,6 @@ async fn run_session_consolidation_worker(
         // the session was open or lands during the completion: the write is
         // conditional on the page version read before the check.
         let actor = session_consolidation_actor(&reader, session_id).await;
-        let consolidation = consolidator.consolidate_session_keeping_agent_page(session_id, actor);
-        tokio::pin!(consolidation);
         let result = tokio::select! {
             () = cancel.cancelled() => {
                 if let Err(error) = writer.release_session_consolidation(job).await {
@@ -1156,7 +1154,7 @@ async fn run_session_consolidation_worker(
                 }
                 return;
             }
-            result = &mut consolidation => result,
+            result = consolidator.consolidate_claimed_session(&mut job, actor) => result,
         };
 
         match result {
