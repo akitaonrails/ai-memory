@@ -40,6 +40,12 @@ version in [`docs/changelog/`](docs/changelog/):
   Gemini CLI, Qwen Code and Antigravity CLI. The installer now keeps your
   timeout for both HTTP and the stdio bridge. (#3187)
 
+### Fixed
+
+- Fixed the web UI opening a directory or returning 404 for Markdown links
+  such as `[setup](guide#setup)` when the index points to `guide.md`. The
+  link now opens that page and keeps the fragment. (#3188)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
