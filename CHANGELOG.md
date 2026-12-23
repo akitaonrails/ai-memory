@@ -26,6 +26,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept the latest nonblank assistant Stop excerpt in consolidation and
   auto-improve prompts when sampling long sessions. The projection now
   reserves room for its footer so it cannot cut off an answer that fits. (#3150)
+- Fixed search hits found by meaning, entity or link dropping a line that opens
+  with an issue reference or hashtag (`#123 fixes ...`) from their snippet. It
+  was taken for a Markdown heading.
 
 - Fixed retrieval comparisons omitting the document embedding cache setting.
   A/B reports and `retrieval-compare` now mark each side that recorded
