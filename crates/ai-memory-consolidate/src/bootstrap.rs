@@ -1270,8 +1270,10 @@ fn is_conventional_substantive(summary: &str) -> bool {
 fn collect_readme(repo_path: &Path) -> Result<Vec<BootstrapSource>, BootstrapError> {
     for candidate in ["README.md", "README", "Readme.md", "readme.md"] {
         let p = repo_path.join(candidate);
-        if p.is_file() {
-            let text = std::fs::read_to_string(&p)?;
+        // Text that is not UTF-8 is skipped, like docs and rules files.
+        if p.is_file()
+            && let Ok(text) = std::fs::read_to_string(&p)
+        {
             return Ok(vec![BootstrapSource {
                 kind: SourceKind::Readme,
                 label: format!("README ({})", candidate),
@@ -2134,6 +2136,19 @@ mod tests {
         let sources =
             collect_sources(tmp.path(), Some("30 days ago"), false, true, false, false).unwrap();
         assert_eq!(sources.len(), 1);
+    }
+
+    /// A UTF-16 README (what `>` writes in Windows PowerShell) used to fail
+    /// the whole bootstrap, while docs and rules files like it are skipped.
+    #[test]
+    fn a_readme_that_is_not_utf8_does_not_stop_the_other_sources() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("README.md"), b"\xff\xfe#\0 \0h\0i\0").unwrap();
+        fs::write(tmp.path().join("README"), "plain readme\n").unwrap();
+        fs::write(tmp.path().join("CLAUDE.md"), "# Rules\n").unwrap();
+        let sources = collect_sources(tmp.path(), None, false, true, false, false).unwrap();
+        let labels: Vec<_> = sources.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["README (README)", "rules: CLAUDE.md"]);
     }
 
     /// Conventional Commits marks a breaking change with `!` before the

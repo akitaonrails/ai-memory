@@ -23,6 +23,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
 
+- Kept `ai-memory bootstrap` working when the README is not UTF-8, such as the
+  UTF-16 file Windows PowerShell's `>` writes. The README is now skipped, as
+  docs and rules files already were, instead of failing the run.
+
 - Kept the latest nonblank assistant Stop excerpt in consolidation and
   auto-improve prompts when sampling long sessions. The projection now
   reserves room for its footer so it cannot cut off an answer that fits. (#3150)
