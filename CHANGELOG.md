@@ -50,6 +50,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory bootstrap` failing in a repository with no commits yet. It
   now reads the README, docs and rules files and finds no history. (#3156)
 
+- Fixed a line that opens with an issue reference or hashtag (`#123 fixes
+  ...`) being taken for a Markdown heading. Search hits found by meaning,
+  entity or link no longer drop it from their snippet, consolidation keeps a
+  page summary that starts with one, and compaction and the duplicate-page
+  check read it as the page's first prose. (#3167)
+
 - Fixed retrieval comparisons omitting the document embedding cache setting.
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)

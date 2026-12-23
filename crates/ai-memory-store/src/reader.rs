@@ -406,7 +406,7 @@ fn page_descriptor(raw: &str, title: &str) -> String {
         }
         let line = raw_line.trim();
         if line.is_empty()
-            || line.starts_with('#')
+            || ai_memory_core::excerpt::is_atx_heading(line)
             || line.starts_with("---")
             || line.starts_with("___")
             || line.starts_with("***")
@@ -21588,6 +21588,15 @@ mod tests {
         assert_eq!(like_escape("100%"), "100\\%");
         assert_eq!(like_escape("back\\slash"), "back\\\\slash");
         assert_eq!(like_escape("plain-name"), "plain-name");
+    }
+
+    #[test]
+    fn page_descriptor_keeps_prose_that_opens_with_a_hash() {
+        let body = "# Title\n\n#123 fixes a stale status.\n\nRun nextest after.";
+        assert_eq!(
+            page_descriptor(body, ""),
+            "#123 fixes a stale status. Run nextest after."
+        );
     }
 
     #[test]

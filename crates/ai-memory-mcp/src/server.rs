@@ -11504,7 +11504,7 @@ fn similarity_seed_for_new_page(
         if first_prose.is_none() {
             let trimmed = line.trim();
             if !trimmed.is_empty()
-                && !trimmed.starts_with('#')
+                && !ai_memory_core::excerpt::is_atx_heading(trimmed)
                 && !trimmed.starts_with("---")
                 && !trimmed.starts_with("***")
                 && !trimmed.starts_with("___")
@@ -12359,6 +12359,23 @@ fn test_parts_with_session(session: &str) -> OptionalParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An issue reference or hashtag opening the first prose line is prose,
+    /// and still seeds the duplicate-page check.
+    #[test]
+    fn similarity_seed_keeps_prose_that_opens_with_a_hash() {
+        let path = PagePath::new("notes/fallback.md").unwrap();
+        let null = serde_json::Value::Null;
+        assert_eq!(
+            similarity_seed_for_new_page(
+                None,
+                &null,
+                "# Retry\n\n#123 fixes webhook retries\n",
+                &path
+            ),
+            "Retry #123 fixes webhook retries"
+        );
+    }
 
     /// The duplicate-page check seeds from the title the page will get, so it
     /// reads headings as `derive_title` does (#3073).
