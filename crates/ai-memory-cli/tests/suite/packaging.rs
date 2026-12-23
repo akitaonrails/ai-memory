@@ -1550,6 +1550,91 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     }
 }
 
+/// `$HOME` can carry an 8.3 short name (`C:\Users\RUNNER~1`) while the working
+/// directory, archive and agent home paths use another spelling; all of them
+/// are under home.
+#[cfg(windows)]
+#[test]
+fn powershell_wrapper_recognizes_paths_under_an_8_3_short_home() {
+    use std::os::windows::process::CommandExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let long_root = root.path().join("root with a long name");
+    let long_home = long_root.join("home with a long name");
+    let project = long_home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let short_path = |path: &Path| {
+        let short = Command::new("cmd")
+            .raw_arg(format!(
+                r#"/d /s /c "for %I in ("{}") do @echo %~sI""#,
+                path.display()
+            ))
+            .output()
+            .unwrap();
+        String::from_utf8(short.stdout).unwrap().trim().to_owned()
+    };
+    let short_home = short_path(&long_home);
+    if !short_home.rsplit('\\').next().unwrap().contains('~') {
+        return; // The volume does not create short names.
+    }
+
+    let args_file = root.path().join("docker-args.txt");
+    let docker = root.path().join("docker.cmd");
+    std::fs::write(
+        &docker,
+        "@echo off\r\n>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("snapshot.tar.gz"), b"backup fixture").unwrap();
+
+    // A path can also mix spellings: a short `TEMP` with long names below it.
+    let mixed_home = Path::new(&short_path(&long_root)).join("home with a long name");
+    // The working directory can arrive in either spelling too.
+    let short_project = PathBuf::from(short_path(&project));
+    let cases = [long_home.as_path(), Path::new(&short_home), &mixed_home]
+        .into_iter()
+        .map(|home| (home, project.as_path()))
+        .chain([(long_home.as_path(), short_project.as_path())]);
+    for (home, cwd) in cases {
+        let archive = home.join("project").join("snapshot.tar.gz");
+        let out = Command::new(ai_memory_test_support::powershell_exe())
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive"])
+            .args(["-ExecutionPolicy", "Bypass", "-File"])
+            .arg(repo_root().join("bin/ai-memory.ps1"))
+            .args(["backup", "--to"])
+            .arg(&archive)
+            .current_dir(cwd)
+            .env("HOME", &short_home)
+            .env("USERPROFILE", &short_home)
+            .env("HOMEDRIVE", &short_home[..2])
+            .env("HOMEPATH", &short_home[2..])
+            .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_TEST_DOCKER_ARGS", &args_file)
+            .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+            .env("CODEX_HOME", home.join(".codex"))
+            .env_remove("AI_MEMORY_DATA_DIR")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert!(
+            recorded.contains("CODEX_HOME=/host-home/.codex"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("/host-home/project/snapshot.tar.gz"),
+            "{}: {recorded}",
+            archive.display()
+        );
+        assert!(!recorded.contains("/host-archive"), "{recorded}");
+        assert!(
+            recorded.contains("AI_MEMORY_SCOPE_CWD=/host-home/project"),
+            "{}: {recorded}",
+            cwd.display()
+        );
+    }
+}
+
 #[test]
 fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     #[cfg(windows)]

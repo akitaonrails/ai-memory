@@ -27,6 +27,10 @@ _MARK = re.compile(r"</?mark>")
 # Session-list pages read before giving up. The scan runs while Hermes starts,
 # so a project with thousands of other agents' sessions must not stall it.
 _MAX_SESSION_PAGES = 20
+# Longer recall queries go in a POST body. Hermes passes the whole user prompt,
+# and httpx refuses a URL component over 65536 characters with InvalidURL, which
+# is not an HTTPError; proxies often stop a request line at 8 KiB.
+_MAX_URL_QUERY_CHARS = 500
 
 
 # Recall is stored project text that a hostile repository may have shaped;
@@ -118,16 +122,17 @@ class AiMemoryClient:
         query = (query or "").strip()
         if not query:
             return []
+        search = {
+            "q": query,
+            "workspace": self.workspace,
+            "project": self.project,
+            "limit": limit,
+        }
         try:
-            resp = self._client.get(
-                "/api/v1/search",
-                params={
-                    "q": query,
-                    "workspace": self.workspace,
-                    "project": self.project,
-                    "limit": limit,
-                },
-            )
+            if len(query) > _MAX_URL_QUERY_CHARS:
+                resp = self._client.post("/api/v1/search", json=search)
+            else:
+                resp = self._client.get("/api/v1/search", params=search)
             resp.raise_for_status()
             data = resp.json()
         except (httpx.HTTPError, ValueError) as exc:

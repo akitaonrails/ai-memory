@@ -738,13 +738,14 @@ fn inline_refs(
                 *value = resolved;
                 return Ok(());
             }
+            // Only a followed `$ref` counts: plain nesting cannot recurse.
             for v in map.values_mut() {
-                inline_refs(v, defs, depth + 1)?;
+                inline_refs(v, defs, depth)?;
             }
         }
         serde_json::Value::Array(items) => {
             for v in items {
-                inline_refs(v, defs, depth + 1)?;
+                inline_refs(v, defs, depth)?;
             }
         }
         _ => {}
@@ -903,6 +904,32 @@ mod tests {
     #[test]
     fn prepare_schema_rejects_unresolved_ref() {
         let schema = json!({ "$ref": "#/$defs/Missing" });
+        let err = prepare_schema_for_gemini(schema).unwrap_err();
+        assert!(matches!(err, LlmError::Schema(_)));
+    }
+
+    #[test]
+    fn prepare_schema_accepts_deep_nesting_without_refs() {
+        let mut schema = json!({ "type": "string" });
+        for _ in 0..12 {
+            schema = json!({ "type": "object", "properties": { "child": schema } });
+        }
+        let prepared = prepare_schema_for_gemini(schema.clone()).unwrap();
+        assert_eq!(prepared, schema);
+    }
+
+    #[test]
+    fn prepare_schema_rejects_recursive_refs() {
+        let schema = json!({
+            "$ref": "#/$defs/Node",
+            "$defs": { "Node": {
+                "type": "object",
+                "properties": {
+                    "left": { "$ref": "#/$defs/Node" },
+                    "right": { "$ref": "#/$defs/Node" }
+                }
+            }}
+        });
         let err = prepare_schema_for_gemini(schema).unwrap_err();
         assert!(matches!(err, LlmError::Schema(_)));
     }

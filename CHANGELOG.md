@@ -37,44 +37,143 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- The Hermes plugin now recalls and briefs from the project the server stored
+  the session in. A second checkout declaring the same `identity`, or one using
+  `identity_style = "host_path"`, read a project named after its own folder,
+  and so did a session in a repository subdirectory, while the server stored
+  them in the first checkout's or the root's project. Against a server without
+  `GET /scope` the plugin keeps the project it resolved itself. (#3144)
+
+## [3.8.1] - 2026-12-23
+
+### Security
+
+- Prepared the Windows release for an Authenticode-signed `ai-memory.exe`, with
+  a SignPath Foundation certificate and each release approved by hand. The exe
+  now carries an embedded product name and version. This release's exe is
+  still unsigned because the Foundation has not issued the certificate yet;
+  check it against its `.sha256` file. Once signing starts, the release refuses
+  to publish an unsigned or mis-signed exe and the release notes carry the
+  SignPath attribution. (#2772)
+
+### Fixed
+
+- Stopped `ai-memory-wikisync` from turning a derived page title into an
+  explicit one. Export wrote the title the server derives from the body's
+  first `# ` heading (or the path) as `title:` in the file's frontmatter,
+  and the next import sent it back, so the page kept that title after its
+  heading changed. Export now writes `title:` only when the page sets one in
+  its frontmatter. A file exported by an earlier version still has the line:
+  its first import no longer sends it back while it matches the derived
+  title, and the next sync rewrites the file without it. In a clone without
+  sync state, `sync` and `export` rewrite such a file instead of refusing it
+  as a conflict, and `sync --check` reports it as drift until the rewrite is
+  committed. A `title:` line added in Git is still sent, even when it matches
+  the heading. A page already imported this way keeps its explicit title;
+  delete the `title:` line in Git to let it follow the heading again. (#3173)
+
 - Fixed `/admin/activity/by-client` booking every tool call on a stateless
   HTTP server to `rmcp`, the server's MCP SDK, instead of the client. A
   2026-07-28 call is now labelled by the client info it carries, and a
   stateless legacy call falls back to the proxy's agent label, then
   `unknown`. (#3153)
 
+- Fixed the PowerShell wrapper not recognizing paths under home when `$HOME`
+  or the working directory uses an 8.3 short name such as
+  `C:\Users\RUNNER~1`. Archives and working directories under home got a
+  separate mount instead of `/host-home`, and agent home variables such as
+  `CODEX_HOME` kept their Windows path inside the container. (#3154)
+
+- Fixed the desktop installer leaving an install without its hooks when copying
+  them failed or was interrupted. The binary was already in place by then, so
+  the next run took the install as finished; the hooks are now copied first.
+  (#3165)
+
 - Fixed the container wrapper and standalone hook installer rejecting valid
   checksums on systems with older mawk, including Debian 12. The wrapper
   also detects outdated per-platform images on those systems again. (#3141)
+
+- Kept `ai-memory bootstrap` working when the README is not UTF-8, such as the
+  UTF-16 file Windows PowerShell's `>` writes. The README is now skipped, as
+  docs and rules files already were, instead of failing the run. (#3155)
+
+- Fixed the interactive pickers leaving old rows on screen when a title or
+  folder name holds wide characters such as Chinese, Japanese or emoji. Rows
+  are now cut to terminal columns instead of a character count, so none of
+  them wraps. (#3166)
 
 - Kept the latest nonblank assistant Stop excerpt in consolidation and
   auto-improve prompts when sampling long sessions. The projection now
   reserves room for its footer so it cannot cut off an answer that fits. (#3150)
 
+- Fixed `ai-memory bootstrap` failing in a repository with no commits yet. It
+  now reads the README, docs and rules files and finds no history. (#3156)
+
+- Fixed a line that opens with an issue reference or hashtag (`#123 fixes
+  ...`) being taken for a Markdown heading. Search hits found by meaning,
+  entity or link no longer drop it from their snippet, consolidation keeps a
+  page summary that starts with one, and compaction and the duplicate-page
+  check read it as the page's first prose. (#3167)
+
 - Fixed retrieval comparisons omitting the document embedding cache setting.
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)
+
+- Fixed config and credential files saved with a UTF-8 BOM, as Notepad and
+  Windows PowerShell 5.1 save them. `install-hooks --apply` and
+  `install-mcp --apply` no longer refuse such an agent config as "existing
+  file isn't valid JSON"; the BOM is dropped when the file is rewritten and the
+  backup keeps the original bytes. `llm_api_key_file`,
+  `[auth].bearer_token_file` and saved server-profile tokens no longer send
+  the BOM as part of the key or bearer, and stored OAuth logins in `auth.json`,
+  Codex's `auth.json` and Google credential files now load. (#3157)
+
+- Fixed a session page keeping its old heading after a title collision when the
+  body used Windows (CRLF) line endings. (#3169)
 
 - Fixed retrieval evaluations preparing the local reranker after a later
   `AI_MEMORY_RERANKER` override disabled or replaced it. The baseline and
   candidate now report the reranker selected by their final override. (#3136)
 
+- Fixed one consolidation batch splitting a rule in two when it stated the same
+  title twice and another title shared its slug: the repeated title now updates
+  the renamed page instead of creating a numbered copy. (#3158)
+
 - Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
   Codex session. Hooks could report to the run that started the shared
   daemon instead of the current run. (#987, #3148)
+
+- Fixed auto-improve losing sight of `_global` rules once that project had 100
+  newer session pages: session pages no longer count toward the limit, so the
+  duplicate check still sees the standing rules. (#3159)
 
 - Warned when a preserved MCP bridge points to a missing executable, naming
   the client config file to edit even if the server URL is current. A kept
   session-aware Claude Code bridge now gets this warning and the server URL
   warning too. (#3125, #3142)
 
+- Fixed Gemini structured requests failing with "recursive $ref depth exceeded"
+  for schemas that are only deeply nested: the limit now counts followed
+  `$ref`s. (#3160)
+
+- Fixed reconcile keeping a page's "missing once" mark when a store read failed
+  on a pass that found the file, which let a single later absence remove the
+  page from the index. (#3171)
+
 - Preserved comments on the parent table and other servers when applying
   `install-mcp` to Codex or Grok. If `mcp_servers` is not a TOML table,
   the installer now leaves the file untouched and reports the problem. (#3146)
 
+- Fixed the OpenCode Responses path accepting a failed or content-filtered run
+  as an answer: it now reports the status and the provider's reason. (#3161)
+
 - Fixed missing Hermes recall and session briefings when a Git remote identity
   exceeded 512 bytes or contained whitespace or control characters. The plugin
   now reads the project the server used for capture. (#3147)
+
+- Fixed the OMC wiki import refusing a directory where two file names differ
+  only in non-ASCII letters, such as `会議.md` and `設計.md`. Each now gets a
+  digest suffix. A name that does not collide keeps its path. (#3162)
 
 - CLI commands run in a checkout whose git remote the server does not accept
   as an identity (whitespace or an empty segment in the path, or more than
@@ -85,12 +184,9 @@ version in [`docs/changelog/`](docs/changelog/):
   and prints the `ai-memory merge-project` command that joins it to the
   folder project. (#3147)
 
-- The Hermes plugin now recalls and briefs from the project the server stored
-  the session in. A second checkout declaring the same `identity`, or one using
-  `identity_style = "host_path"`, read a project named after its own folder,
-  and so did a session in a repository subdirectory, while the server stored
-  them in the first checkout's or the root's project. Against a server without
-  `GET /scope` the plugin keeps the project it resolved itself. (#3144)
+- Fixed the Hermes plugin raising an error into the turn when the user's prompt
+  was too long for a URL. Recall now sends long prompts in a `POST` body.
+  (#3163)
 
 - Re-applying `install-mcp` (and the `ai-memory run` auto-wire that repeats
   it after an upgrade) no longer drops keys you added to ai-memory's own
@@ -102,15 +198,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `"disabled": true` in Cline, now stays, and the installer warns that the
   client will not load ai-memory until it is turned back on. (#3152)
 
-## [3.8.1] - 2026-12-22
-
-### Security
-
-- The Windows release now ships an Authenticode-signed `ai-memory.exe`, with a
-  SignPath Foundation certificate and each release approved by hand. The exe
-  carries an embedded product name and version, the release refuses to publish
-  an unsigned or mis-signed exe, and the release notes carry the SignPath
-  attribution. (#2772)
+- Fixed `ai-memory-importer claude-mem` not finding the default database on
+  Windows, where `HOME` is usually unset. On Windows it now reads
+  `USERPROFILE` first, the home directory claude-mem itself uses. (#3164)
 
 ## [3.8.0] - 2026-12-22
 

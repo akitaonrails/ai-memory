@@ -653,8 +653,9 @@ pode notar que já existe e, portanto, o que ele pode repropor de forma redundan
   correção permanecem limitadas a `_rules/` e `procedures/` de qualquer maneira.
 - **A lista de "páginas recentes" é ordenada por recência, uma linha por página** (caminho,
   título, tipo, data de atualização), extraída do briefing do projeto. Com
-  `include_global_titles` ligado, uma segunda lista no mesmo formato traz até 100 páginas do
-  escopo reservado `_global`. Por ser uma lista plana
+  `include_global_titles` ligado, uma segunda lista no mesmo formato traz as 100 páginas
+  atualizadas mais recentemente do escopo reservado `_global`, sem contar as de `sessions/`,
+  que saem antes do corte. Por ser uma lista plana
   delimitada, um projeto com muitas páginas exibe ao revisor apenas as atualizadas mais
   recentemente. Para manter esses slots para o conhecimento durável, o revisor
   de autoaprimoramento exclui páginas de `sessions/` do *seu* contexto de páginas recentes

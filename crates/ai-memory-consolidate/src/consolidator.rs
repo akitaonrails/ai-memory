@@ -3704,6 +3704,8 @@ fn resolve_rule_path_collisions(
         .iter()
         .map(|r| r.path.as_str().to_owned())
         .collect();
+    // (contested path, title key) -> the name its first claimant took.
+    let mut assigned: HashMap<(PagePath, String), PagePath> = HashMap::new();
     for (req, outcome) in requests.iter_mut().zip(outcomes.iter_mut()) {
         if !contested.contains(req.path.as_str()) {
             continue;
@@ -3711,6 +3713,12 @@ fn resolve_rule_path_collisions(
         let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
             continue;
         };
+        let claim = (req.path.clone(), title_collision_key(title));
+        if let Some(path) = assigned.get(&claim) {
+            req.path = path.clone();
+            outcome.path = path.clone();
+            continue;
+        }
         let Some(hex) = crate::slug_digest::title_digest_key(title)
             .as_deref()
             .map(crate::slug_digest::digest_hex8)
@@ -3736,6 +3744,7 @@ fn resolve_rule_path_collisions(
             continue;
         };
         taken.insert(candidate);
+        assigned.insert(claim, path.clone());
         req.path = path.clone();
         outcome.path = path;
     }
@@ -4512,7 +4521,7 @@ fn usable_summary(raw: Option<&str>, title: &str) -> Option<String> {
     if text.is_empty() || text.contains('\n') {
         return None;
     }
-    if text.starts_with('#')
+    if ai_memory_core::excerpt::is_atx_heading(text)
         || text.starts_with("---")
         || text.starts_with("___")
         || text.starts_with("***")
@@ -4803,7 +4812,7 @@ fn disambiguated_session_title(title: &str, session_id: SessionId) -> String {
 fn retitle_leading_h1(body: &str, old: &str, new: &str) -> String {
     let heading = format!("# {old}");
     match body.strip_prefix(&heading) {
-        Some(after) if after.is_empty() || after.starts_with('\n') => {
+        Some(after) if after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n") => {
             format!("# {new}{after}")
         }
         _ => body.to_string(),
@@ -5184,6 +5193,16 @@ mod tests {
         assert!(prompt.contains("id:"));
         assert!(prompt.contains("created_at:"));
         assert!(prompt.contains("importance:"));
+    }
+
+    #[test]
+    fn retitle_leading_h1_accepts_crlf_and_still_needs_the_whole_line() {
+        assert_eq!(
+            retitle_leading_h1("# Old\r\n\r\nBody.\r\n", "Old", "New"),
+            "# New\r\n\r\nBody.\r\n"
+        );
+        let longer = "# Older\r\n\r\nBody.\r\n";
+        assert_eq!(retitle_leading_h1(longer, "Old", "New"), longer);
     }
 
     #[test]
@@ -6776,6 +6795,38 @@ mod tests {
         assert!(!a.contains(|c: char| !c.is_ascii()), "{a}");
     }
 
+    /// A title restated in the same batch must land on the page its first
+    /// copy was renamed to, not on a numbered fork of it.
+    #[test]
+    fn a_restated_title_reuses_its_renamed_rule_path() {
+        let prefix = "always gate deploys on the checklist that ships with the repository";
+        let (mut requests, mut outcomes): (Vec<_>, Vec<_>) = ["alpha", "beta", "alpha"]
+            .into_iter()
+            .map(|word| {
+                let mut update = update_with_summary(None);
+                update.path = "_rules/placeholder.md".into();
+                update.kind = crate::types::PageKind::Rule;
+                update.title = format!("{prefix} {word}");
+                build_update(
+                    WorkspaceId::new(),
+                    ProjectId::new(),
+                    &update,
+                    true,
+                    &ai_memory_core::ActorContext::default(),
+                    None,
+                )
+                .expect("build_update")
+            })
+            .unzip();
+        assert_eq!(requests[0].path, requests[1].path, "the slugs must collide");
+
+        resolve_rule_path_collisions(&mut requests, &mut outcomes);
+
+        assert_ne!(requests[0].path, requests[1].path);
+        assert_eq!(requests[0].path, requests[2].path);
+        assert_eq!(outcomes[2].path, requests[2].path);
+    }
+
     fn update_with_summary(summary: Option<&str>) -> crate::types::ConsolidatedPageUpdate {
         crate::types::ConsolidatedPageUpdate {
             path: "concepts/queue.md".into(),
@@ -6836,6 +6887,15 @@ mod tests {
             );
         }
         assert!(frontmatter_for(None).get("summary").is_none());
+    }
+
+    /// The reader keeps a line that opens with an issue reference or hashtag,
+    /// so this filter must too.
+    #[test]
+    fn a_summary_that_opens_with_an_issue_reference_is_written() {
+        for good in ["#123 fixes the stale status.", "#regression in the sweep"] {
+            assert_eq!(frontmatter_for(Some(good))["summary"], good);
+        }
     }
 
     #[test]

@@ -5293,7 +5293,9 @@ pub fn read_hook_auth_token(data_dir: &Path) -> Option<String> {
 /// missing, unreadable, or blank file is `None` — never an empty bearer.
 pub(crate) fn read_trimmed_secret(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
+    // Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM, which `trim`
+    // keeps because it is not whitespace.
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
@@ -6898,6 +6900,27 @@ mod tests {
         );
         let config = load_auth(tmp.path(), &toml, None).unwrap();
         assert_eq!(config.auth.bearer_token.as_deref(), Some("abs-token"));
+    }
+
+    /// A token file written by Notepad or Windows PowerShell 5.1 starts with a
+    /// UTF-8 BOM. It is not part of the bearer, and `trim` alone keeps it.
+    #[test]
+    fn a_bearer_token_file_saved_with_a_bom_reads_the_bare_token() {
+        let tmp = TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("secret");
+        std::fs::write(&elsewhere, "\u{feff}bom-token\r\n").unwrap();
+        let toml = format!(
+            "[auth]\nbearer_token_file = {}\n",
+            toml_edit::Value::from(elsewhere.to_string_lossy().as_ref())
+        );
+        let config = load_auth(tmp.path(), &toml, None).unwrap();
+        assert_eq!(config.auth.bearer_token.as_deref(), Some("bom-token"));
+
+        std::fs::write(&elsewhere, "\u{feff}\r\n").unwrap();
+        assert!(
+            read_trimmed_secret(&elsewhere).is_none(),
+            "a lone BOM is blank"
+        );
     }
 
     /// A configured file that is missing or blank yields no bearer, never an

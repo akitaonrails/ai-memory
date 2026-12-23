@@ -20,7 +20,8 @@ only on platforms without a prebuilt asset.
 The original importer supports oh-my-claudecode / OMC flat Markdown wiki
 directories. It reads only top-level `*.md` files, skips `index.md` and
 `session-log-*` by default, and writes deterministic destination paths under
-`omc/<slug>.md`.
+`omc/<slug>.md`. File names that share a slug because it drops their non-ASCII
+letters get a digest suffix, `omc/<slug>-<hash>.md`.
 
 ### Generic external conversations
 
@@ -169,10 +170,11 @@ stubs for them.
 ### claude-mem SQLite
 
 `claude-mem --mapping <mapping.json>` reads claude-mem's local SQLite database
-(`~/.claude-mem/claude-mem.db`, or `--database <path>`). It imports only the
-model-produced observations and session summaries. Raw tool calls and event
-payloads are never read. Observation types `sensitive` and `security_alert`
-are skipped and counted without copying their bodies into the manifest;
+(`~/.claude-mem/claude-mem.db`, under `%USERPROFILE%` on Windows, or
+`--database <path>`). It imports only the model-produced observations and
+session summaries. Raw tool calls and event payloads are never read.
+Observation types `sensitive` and `security_alert` are skipped and counted
+without copying their bodies into the manifest;
 `security_note` is retained as an ai-memory `gotcha`.
 
 The mapping format follows `agentmemory-export`: `projects` maps claude-mem's

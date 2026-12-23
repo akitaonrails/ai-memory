@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -88,6 +90,21 @@ def test_empty_query_skips_request():
 
     client = make_client(handler)
     assert client.search("   ") == []
+
+
+def test_a_prompt_too_long_for_a_url_is_still_searched():
+    """Hermes passes the whole user prompt; httpx raises InvalidURL, which is
+    not an HTTPError, once a URL component passes 65536 characters."""
+    prompt = "stack trace line\n" * 5000
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json=[{"title": "Deploy", "path": "notes/d.md"}])
+
+    hits = make_client(handler).search(prompt)
+    assert hits[0]["path"] == "notes/d.md"
+    assert seen["q"] == prompt.strip()
 
 
 def test_search_failure_degrades_to_empty():
