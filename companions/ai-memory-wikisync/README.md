@@ -88,8 +88,10 @@ pinned: true
 ```
 
 Only the fields `memory_write_page` accepts and this tool round-trips appear:
-`title`, `tags` (when there are any), `pinned` (when true), and `tier` (when
-it is not the default `semantic`). The values are JSON strings and lists,
+`title` (when the page sets one in its frontmatter), `tags` (when there are
+any), `pinned` (when true), and `tier` (when it is not the default
+`semantic`). A title the server derives from the body's first `# ` heading
+or the path is left out, so after an import it still follows the heading. The values are JSON strings and lists,
 which are also valid YAML. A title keeps its line breaks inside the quoted
 string as escapes such as `\n`. A sync sends these fields back with every
 import, because the tool clears whatever a write omits. Server-generated keys

@@ -160,7 +160,9 @@ pub fn decide(
                     // bytes. Only a matching version proves no server edit.
                     same_version == Some(true)
                 } else {
-                    base.hash == server_hash
+                    // The same version id also proves it when an upgrade
+                    // changed how the page renders.
+                    base.hash == server_hash || same_version == Some(true)
                 }
             });
             match disk_hash {
@@ -677,7 +679,7 @@ fn plan_import(
     disk: Vec<u8>,
     current: Option<&ApiPage>,
 ) {
-    let (meta, body) = match page_file::parse(&disk) {
+    let (mut meta, body) = match page_file::parse(&disk) {
         Ok(parsed) => parsed,
         Err(error) => {
             plan.refused.push(Refusal {
@@ -713,6 +715,11 @@ fn plan_import(
                 ),
             });
             return;
+        }
+        // A file exported by an earlier build carries the server's derived title
+        // as `title:`. Sending it back would pin the title.
+        if page.frontmatter.get("title").is_none() && meta.title.as_deref() == Some(&page.title) {
+            meta.title = None;
         }
     }
     plan.imports.push(Import {
@@ -1366,6 +1373,45 @@ mod tests {
         assert_eq!(
             decide(Some(repo), None, ServerSide::Absent, none),
             Action::Import { create: true }
+        );
+    }
+
+    /// A newer build can render an unchanged page differently, such as
+    /// dropping a derived `title:`. The unchanged version id still proves
+    /// the server untouched, so a repository edit imports; control: a new
+    /// version id with different bytes is still a conflict.
+    #[test]
+    fn an_unchanged_version_id_is_not_a_server_edit_when_the_rendering_changed() {
+        let old = b"---\ntitle: \"DB\"\n---\n# DB\n".as_slice();
+        let rerendered = b"---\n---\n# DB\n".as_slice();
+        let repo = b"---\ntitle: \"DB\"\n---\n# Database\n".as_slice();
+        let none = Policy::default();
+        assert_eq!(
+            decide(
+                Some(repo),
+                Some(&base(old)),
+                ServerSide::Rendered(rerendered, Some("v1")),
+                none
+            ),
+            Action::Import { create: false }
+        );
+        assert_eq!(
+            decide(
+                Some(old),
+                Some(&base(old)),
+                ServerSide::Rendered(rerendered, Some("v1")),
+                none
+            ),
+            Action::Export { create: false }
+        );
+        assert_eq!(
+            decide(
+                Some(repo),
+                Some(&base(old)),
+                ServerSide::Rendered(rerendered, Some("v2")),
+                none
+            ),
+            Action::Conflict
         );
     }
 

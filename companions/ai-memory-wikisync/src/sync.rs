@@ -235,7 +235,7 @@ pub fn render_page(page: &ApiPage) -> Result<String> {
             page.body_markdown.len()
         );
     }
-    let meta = PageMeta::from_server(&page.title, &page.tier, page.pinned, &page.frontmatter);
+    let meta = PageMeta::from_server(&page.tier, page.pinned, &page.frontmatter);
     Ok(page_file::render(&meta, &page.body_markdown))
 }
 

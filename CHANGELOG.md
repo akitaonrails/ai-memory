@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped `ai-memory-wikisync` from turning a derived page title into an
+  explicit one. Export wrote the title the server derives from the body's
+  first `# ` heading (or the path) as `title:` in the file's frontmatter,
+  and the next import sent it back, so the page kept that title after its
+  heading changed. Export now writes `title:` only when the page sets one in
+  its frontmatter. A file exported by an earlier version still has the line:
+  its first import no longer sends it back while it matches the derived
+  title, and the next sync rewrites the file without it. A page already
+  imported this way keeps its explicit title; delete the `title:` line in Git
+  to let it follow the heading again. (#3173)
+
 - Fixed `/admin/activity/by-client` booking every tool call on a stateless
   HTTP server to `rmcp`, the server's MCP SDK, instead of the client. A
   2026-07-28 call is now labelled by the client info it carries, and a
