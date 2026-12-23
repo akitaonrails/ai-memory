@@ -27,6 +27,9 @@ version in [`docs/changelog/`](docs/changelog/):
   auto-improve prompts when sampling long sessions. The projection now
   reserves room for its footer so it cannot cut off an answer that fits. (#3150)
 
+- Fixed `ai-memory bootstrap` failing in a repository with no commits yet. It
+  now reads the README, docs and rules files and finds no history.
+
 - Fixed retrieval comparisons omitting the document embedding cache setting.
   A/B reports and `retrieval-compare` now mark each side that recorded
   the cache as enabled. (#3149)
