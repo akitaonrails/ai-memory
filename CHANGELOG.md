@@ -38,6 +38,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory run` dropping `--no-daemon` when adopting an existing
   Codex session. Hooks could report to the run that started the shared
   daemon instead of the current run. (#987, #3148)
+- Fixed stored OAuth logins failing to load when `auth.json` was saved with a
+  UTF-8 byte-order mark, as some Windows editors do.
 
 - Warned when a preserved MCP bridge points to a missing executable, naming
   the client config file to edit even if the server URL is current. A kept

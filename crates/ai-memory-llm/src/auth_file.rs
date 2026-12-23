@@ -39,14 +39,20 @@ pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
 }
 
 /// [`read_capped`] for the shared auth file, with its error wording.
+///
+/// Drops a leading UTF-8 byte-order mark, which `serde_json` rejects.
 fn read_auth_file(path: &Path) -> LlmResult<Vec<u8>> {
-    read_capped(path).map_err(|error| match error {
+    let mut bytes = read_capped(path).map_err(|error| match error {
         CappedReadError::TooLarge => LlmError::Auth(format!(
             "auth file {} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
             path.display()
         )),
         CappedReadError::Io(e) => LlmError::Auth(format!("read auth file {}: {e}", path.display())),
-    })
+    })?;
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        bytes.drain(..3);
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn load_entry<T>(path: &Path, key: &str) -> LlmResult<Option<T>>
@@ -259,6 +265,24 @@ mod tests {
         save_entry(&path, "test", Some(sample_entry())).unwrap();
         let loaded = load_entry::<TestEntry>(&path, "test").unwrap();
         assert_eq!(loaded, Some(sample_entry()));
+    }
+
+    /// Windows editors and PowerShell 5.1 save UTF-8 with a byte-order mark.
+    #[test]
+    fn a_leading_utf8_bom_is_ignored_on_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        save_entry(&path, "test", Some(sample_entry())).unwrap();
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(std::fs::read(&path).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+
+        let loaded = load_entry::<TestEntry>(&path, "test").unwrap();
+        assert_eq!(loaded, Some(sample_entry()));
+
+        save_entry(&path, "other", Some(sample_entry())).unwrap();
+        let kept = load_entry::<TestEntry>(&path, "test").unwrap();
+        assert_eq!(kept, Some(sample_entry()));
     }
 
     #[test]
