@@ -1394,6 +1394,58 @@ mod tests {
         }
     }
 
+    /// The two non-completed runs `reject_unfinished` leaves to the callers
+    /// keep their typed errors: an output-budget stop is `TruncatedResponse`
+    /// so structured batches can split, and an incomplete run with no text is
+    /// `EmptyContent`, not an unexpected shape.
+    #[tokio::test]
+    async fn an_output_budget_stop_and_an_empty_incomplete_run_keep_their_errors() {
+        let truncated = {
+            let mut body = responses_response_with_content(r#"{"ok":"#);
+            body.as_object_mut().unwrap().extend(
+                json!({
+                    "status": "incomplete",
+                    "incomplete_details": { "reason": "max_output_tokens" },
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            body
+        };
+        let empty = json!({
+            "model": "gpt-5.6-luna",
+            "status": "incomplete",
+            "incomplete_details": { "reason": "content_filter" },
+            "output": [],
+        });
+        for (label, body, class) in [
+            ("output budget", truncated, "truncated-response"),
+            ("no text", empty, "empty-content"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            let provider = OpenCodeProvider::new_with_base_url(
+                SecretString::from("sk-test"),
+                "gpt-5.6-luna",
+                server.uri(),
+            )
+            .unwrap();
+            let err = provider
+                .complete_structured_raw(
+                    ChatRequest::user_prompt("emit JSON"),
+                    json!({ "type": "object" }),
+                )
+                .await
+                .expect_err("an unfinished structured run is never an answer");
+            assert_eq!(err.class(), class, "{label}: {err:?}");
+        }
+    }
+
     #[tokio::test]
     async fn luna_structured_completion_uses_responses_api() {
         let server = MockServer::start().await;
