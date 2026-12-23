@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a race in the TypeScript SDK that could send a conditional write to
+  a server without `expected_page_id` support when a concurrent capability
+  refresh replaced the session. Pending calls now use the new tool list.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

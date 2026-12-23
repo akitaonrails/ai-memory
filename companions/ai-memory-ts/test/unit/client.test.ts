@@ -1157,6 +1157,37 @@ describe("capability gating", () => {
     assert.equal(server.toolCalls().length, 0);
   });
 
+  it("checks a pending write against the session that will receive it", async () => {
+    const { server, memory } = setup();
+    const write = server.schemas["memory_write_page"];
+    assert.ok(write !== undefined);
+    server.tools.set("memory_write_page", () => payloads.write);
+    server.sessionId = "first";
+    await memory.capabilities();
+
+    const args = { path: "notes/retries.md", body: "x", expectedPageId: payloads.PAGE_ID };
+    const properties = structuredClone(write.properties);
+    delete write.properties["expected_page_id"];
+    server.sessionId = "older-server";
+    // Refresh in the same turn, while the write is awaiting its cached schema.
+    const pending = memory.pages.write(args);
+    await Promise.all([
+      assert.rejects(pending, UnsupportedServerError),
+      memory.capabilities({ refresh: true }),
+    ]);
+    assert.equal(server.toolCalls().length, 0);
+
+    write.properties = properties;
+    server.sessionId = "newer-server";
+    await Promise.all([memory.pages.write(args), memory.capabilities({ refresh: true })]);
+    assert.equal(server.toolCalls().length, 1);
+    const call = server.requests.find(
+      (r) => (r.body as { method?: string } | undefined)?.method === "tools/call",
+    );
+    assert.equal(call?.headers["mcp-session-id"], "newer-server");
+    assert.equal(server.lastArgs()["expected_page_id"], payloads.PAGE_ID);
+  });
+
   it("a server without a tool refuses its wrapper", async () => {
     const { server, memory } = setup();
     delete server.schemas["memory_message_send"];
