@@ -29,7 +29,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Added `kind`, `tier`, `pathPrefix` and `tag` to the TypeScript SDK's
   `api.search` and `api.searchExplain` for one or more projects. The server
-  applies the filters before ranking and limiting results. (#2492)
+  applies the filters before ranking and limiting results. (#2492, #3209)
 
 ### Changed
 
