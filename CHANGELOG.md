@@ -46,6 +46,13 @@ version in [`docs/changelog/`](docs/changelog/):
   such as `[setup](guide#setup)` when the index points to `guide.md`. The
   link now opens that page and keeps the fragment. (#3188)
 
+### Fixed
+
+- Fixed the claude-mem importer ignoring `CLAUDE_MEM_DATA_DIR` when
+  `--database` was omitted. It now finds the database where claude-mem does:
+  the environment variable, then the data directory named in
+  `~/.claude-mem/settings.json`, then `~/.claude-mem`. (#3180)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
