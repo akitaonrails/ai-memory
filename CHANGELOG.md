@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `move-project` losing a renamed checkout's project selection on a
   true move. After switching the checkout to the destination workspace,
-  `run` could start a second project under the old name.
+  `run` could start a second project under the old name. (#3219)
 
 ## [3.8.1] - 2026-12-23
 
