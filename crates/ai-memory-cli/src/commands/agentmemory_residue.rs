@@ -237,6 +237,7 @@ fn read_bounded(path: &Path, max: u64) -> Option<String> {
 /// TOML): an entry named `agentmemory`, or any entry launching the
 /// `@agentmemory/` package.
 pub(crate) fn scan_mcp_config(path: &Path, text: &str) -> Vec<ResidueFinding> {
+    let text = super::apply_shared::without_bom(text);
     let value = if path.extension().and_then(|e| e.to_str()) == Some("toml") {
         text.parse::<toml_edit::DocumentMut>()
             .ok()
@@ -520,6 +521,15 @@ mod tests {
         let found = scan_mcp_config(Path::new("/h/.codex/config.toml"), codex);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].location, "mcp_servers.agentmemory");
+
+        // Notepad and Windows PowerShell 5.1 save JSON with a BOM, which the
+        // JSONC parser refuses.
+        let found = scan_mcp_config(
+            Path::new("/h/.cursor/mcp.json"),
+            &format!("\u{feff}{cursor}"),
+        );
+        assert_eq!(found.len(), 1, "saved with a BOM");
+        assert_eq!(found[0].location, "mcpServers.agentmemory");
     }
 
     #[test]

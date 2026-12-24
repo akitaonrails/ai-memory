@@ -349,12 +349,17 @@ async fn page_handler(
         return error_json(StatusCode::NOT_FOUND, "page not found");
     };
     let mut frontmatter = page.frontmatter.clone();
-    if page.explicit_title && frontmatter.get("title").is_none() {
-        frontmatter["title"] = json!(page.title);
-    }
-    frontmatter["tier"] = json!(page.tier);
-    if page.pinned {
-        frontmatter["pinned"] = json!(true);
+    // A reindexed file may have a sequence or scalar for the entire YAML block.
+    if frontmatter.is_object() {
+        if page.explicit_title && frontmatter.get("title").is_none() {
+            frontmatter["title"] = json!(page.title);
+        }
+        if frontmatter.get("tier").is_none() {
+            frontmatter["tier"] = json!(page.tier);
+        }
+        if page.pinned {
+            frontmatter["pinned"] = json!(true);
+        }
     }
     let mut document = json!({
         "id": page.id,
@@ -1438,13 +1443,15 @@ async fn sync_imports_body_edits_without_losing_an_exported_multiline_title() {
 async fn sync_imports_a_repo_edit_with_its_metadata() {
     let mut page = decision();
     page.frontmatter["type"] = json!("Decision");
+    page.tier = "working".to_string();
     let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
     let (_tmp, dest) = temp_dest();
     sync(addr, &dest).await.expect("first sync");
     let base = state::load(&dest).unwrap().pages["decisions/db.md"].clone();
 
-    let edited =
-        "---\ntitle: \"DB\"\ntags: [\"db\", \"ops\"]\npinned: true\n---\n# DB\nUse Postgres 17.\n";
+    // A tier typed in Git may differ from the one the server exported.
+    let edited = "---\ntitle: \"DB\"\ntags: [\"db\", \"ops\"]\npinned: true\n\
+                  tier: \"episodic\"\n---\n# DB\nUse Postgres 17.\n";
     fs::write(dest.join("decisions/db.md"), edited).unwrap();
     // Dry-run first: nothing reaches the server.
     bidi::run(&sync_args(addr, &dest, None), SyncMode::DryRun)
@@ -1466,6 +1473,7 @@ async fn sync_imports_a_repo_edit_with_its_metadata() {
     );
     let page = fixture.page("decisions/db.md").unwrap();
     assert_eq!(page.body, "# DB\nUse Postgres 17.\n");
+    assert_eq!(page.tier, "episodic");
     assert!(
         page.pinned,
         "the write re-sent pinned, so the replace kept it"
@@ -1671,10 +1679,21 @@ async fn sync_refuses_to_drop_server_tags_on_a_body_only_edit() {
 }
 
 #[tokio::test]
-async fn sync_refuses_to_drop_a_non_string_type_or_title_on_a_body_only_edit() {
-    for (key, value) in [("type", json!(["Decision", "ADR"])), ("title", json!(2026))] {
+async fn sync_refuses_to_drop_unrepresentable_frontmatter_on_a_body_only_edit() {
+    for frontmatter in [
+        json!({"type": ["Decision", "ADR"]}),
+        json!({"title": 2026}),
+        json!({"pinned": "yes"}),
+        json!({"tier": 1}),
+        json!({"tier": null}),
+        json!({"tier": ["working"]}),
+        json!({"tier": "nonsense"}),
+        json!({"tier": "working"}), // The index still reports semantic.
+        json!(["decision", "review"]),
+        json!("reference-only"),
+    ] {
         let mut page = decision();
-        page.frontmatter[key] = value.clone();
+        page.frontmatter = frontmatter.clone();
         page.pinned = false;
         let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
         let (_tmp, dest) = temp_dest();
@@ -1688,13 +1707,17 @@ async fn sync_refuses_to_drop_a_non_string_type_or_title_on_a_body_only_edit() {
         fs::write(&path, &edit).unwrap();
 
         let check = bidi::run(&args, SyncMode::Check).await.unwrap();
-        assert_eq!(check.status(), CheckStatus::Blocked, "{key}: {value}");
+        assert_eq!(check.status(), CheckStatus::Blocked, "{frontmatter}");
         let err = sync(addr, &dest).await.expect_err("would lose the value");
-        assert!(err.to_string().contains("refused"), "{key}: {err}");
-        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0, "{key}");
+        assert!(err.to_string().contains("refused"), "{frontmatter}: {err}");
         assert_eq!(
-            fixture.page("decisions/db.md").unwrap().frontmatter[key],
-            value
+            fixture.mcp_writes.load(Ordering::SeqCst),
+            0,
+            "{frontmatter}"
+        );
+        assert_eq!(
+            fixture.page("decisions/db.md").unwrap().frontmatter,
+            frontmatter
         );
         assert_eq!(fs::read_to_string(path).unwrap(), edit);
     }

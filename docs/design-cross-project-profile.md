@@ -206,6 +206,10 @@ exists but its generated metadata was removed by a manual or public page
 rewrite, the ledger topic remains a matching alias: convergence leaves that
 page alone instead of recreating the former wording at a suffixed path.
 
+Removing a duplicate does not block an update to a surviving page when
+both paths belong to the same statement and both ledger rows carry its
+exact topic. This covers numbered copies left by older stack harvests.
+
 ### 5.4 Deliver
 
 - **SessionStart digest.** A fenced section, first in the payload (ahead of

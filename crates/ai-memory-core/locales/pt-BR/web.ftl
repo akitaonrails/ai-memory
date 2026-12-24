@@ -20,6 +20,7 @@ web-output = saída
 web-cache = cache
 web-explore-sessions = Explorar sessões
 web-message = Mensagem
+web-message-too-long = Use até 200 caracteres no assunto e 8.000 na mensagem.
 web-open-means-no-session-end-event-was-received-it-does-not-confirm-that-an-agent-is-cur = Aberta significa que nenhum evento de fim de sessão foi recebido. Isso não confirma que um agente esteja em execução. Uso não informado é desconhecido, nunca zero.
 web-missing-usage = Uso não informado
 web-refresh-unavailable = Atualização indisponível

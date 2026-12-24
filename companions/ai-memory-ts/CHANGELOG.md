@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pages.update` now refuses to drop a supported metadata field whose value
+  has an incompatible type. A body edit could erase every tag when a YAML
+  list included a number. The caller can replace or clear the field explicitly. (#3228)
+
 - Checked pending calls against the refreshed tool list when
   `capabilities({ refresh: true })` replaced the session before dispatch.
   A conditional write could previously reach a server that ignored its guard. (#3185)

@@ -28,8 +28,7 @@ pub struct Report {
     /// Human-readable knob summary for this config (e.g.
     /// `embeddings=local reranker=off`).
     pub config: String,
-    /// Haystack document vectors came from the eval embedding cache when
-    /// present (query embeddings are always live).
+    /// Document embedding cache enabled, regardless of hits. Queries stay live.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub embedding_cache: bool,
     pub questions_scored: usize,
@@ -345,7 +344,7 @@ pub fn to_markdown(r: &Report) -> String {
     md.push_str(&provenance_md(r));
     md.push_str(&format!("- mode: {}\n- config: {}\n", r.mode, r.config));
     if r.embedding_cache {
-        md.push_str("- document embeddings: eval cache (`evals/.cache/embeddings`)\n");
+        md.push_str("- document embeddings: eval cache\n");
     }
     md.push('\n');
     md.push_str(&slices_table_md(r));
@@ -674,6 +673,21 @@ mod tests {
         let ab = AbReport::new(baseline, candidate);
         assert_eq!(ab.delta.top_five_context_tokens_mean, Some(25.0));
         assert!(ab_to_markdown(&ab).contains("| top 5 ctx tok mean | 50.0 | 75.0 | +25.0 |"));
+    }
+
+    #[test]
+    fn custom_embedding_cache_does_not_claim_the_default_directory() {
+        let mut run = report(
+            "embeddings=local env:AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR=/custom",
+            0.5,
+            0.25,
+            0.0,
+        );
+        run.embedding_cache = true;
+        let md = to_markdown(&run);
+        assert!(md.contains("document embeddings: eval cache"));
+        assert!(md.contains("AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR=/custom"));
+        assert!(!md.contains("evals/.cache/embeddings"));
     }
 
     #[test]

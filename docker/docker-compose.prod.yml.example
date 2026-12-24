@@ -18,7 +18,7 @@ services:
     # Pin a release tag (docs/deploy.md: pin a version rather than
     # `latest`, so an update is a deliberate change of tag). The release
     # publishes `akitaonrails/ai-memory:<version>`.
-    image: akitaonrails/ai-memory:3.8.1
+    image: akitaonrails/ai-memory:3.8.2
     container_name: ai-memory
     restart: unless-stopped
     user: "1000:1000"

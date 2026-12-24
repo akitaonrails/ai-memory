@@ -311,13 +311,7 @@ fn rewrite_wikilinks_in_text(seg: &str, workspace: &str, project: &str, out: &mu
         out.push_str(&rest[..open]);
         let raw = &after[..close];
         match wikilink_href_label(raw, workspace, project) {
-            Some((href, label)) => {
-                out.push('[');
-                out.push_str(&escape_link_label(&label));
-                out.push_str("](");
-                out.push_str(&href);
-                out.push(')');
-            }
+            Some((href, label)) => ai_memory_wiki::push_wikilink(out, &label, &href),
             None => {
                 out.push_str("[[");
                 out.push_str(raw);
@@ -328,34 +322,17 @@ fn rewrite_wikilinks_in_text(seg: &str, workspace: &str, project: &str, out: &mu
     }
 }
 
-/// Escape the characters that would prematurely close a markdown link label.
-///
-/// The wikilink rewriter emits `[<label>](<href>)`. Brackets and the
-/// backslash need to escape, but so do parentheses — `]` plus an
-/// unbalanced `(` inside the label lets the next `)` end the link
-/// markup early. Without this, `[[a|x](y]]` rendered as
-/// `[x](y](href)` and pulldown-cmark closed the link at the first `)`.
-fn escape_link_label(label: &str) -> String {
-    label
-        .replace('\\', r"\\")
-        .replace('[', r"\[")
-        .replace(']', r"\]")
-        .replace('(', r"\(")
-        .replace(')', r"\)")
-}
-
 /// Resolve a `[[…]]` target (inner text, no brackets) into a relative page
 /// href + display label. Returns `None` for empty/external/malformed targets
 /// (callers then keep the literal `[[…]]`).
 ///
 /// A `|` inside `raw` separates target from label at the FIRST pipe —
 /// `[[a|b|c]]` → target `a`, label `b|c`. Targets are paths and must
-/// not contain pipes; labels are display text and may.
+/// not contain pipes; labels are display text and may. The pipe can be
+/// escaped (`[[a\|b]]`), as a table cell requires.
 fn wikilink_href_label(raw: &str, workspace: &str, project: &str) -> Option<(String, String)> {
-    let (target, label) = match raw.split_once('|') {
-        Some((t, l)) => (t.trim(), Some(l.trim())),
-        None => (raw.trim(), None),
-    };
+    let (target, label) = ai_memory_wiki::split_wikilink_label(raw);
+    let (target, label) = (target.trim(), label.map(str::trim));
     if target.is_empty() {
         return None;
     }
@@ -1212,6 +1189,22 @@ mod tests {
     }
 
     #[test]
+    fn wikilink_after_exclamation_mark_is_a_page_link() {
+        let html = render(
+            "![[notes/b|Setup]] ![map](map.png) ![[map.png]]",
+            "default",
+            "scratch",
+        );
+        assert!(
+            html.contains(r#"!<a href="w/default/scratch/p/notes/b.md">Setup</a>"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("<img ").count(), 1, "{html}");
+        assert!(html.contains(r#"src="map.png""#), "{html}");
+        assert!(html.contains("![[map.png]]"), "{html}");
+    }
+
+    #[test]
     fn wikilink_resolves_against_current_project() {
         let html = render("see [[notes/foo]] here", "default", "scratch");
         assert!(
@@ -1564,6 +1557,23 @@ mod tests {
         let html = render("[[a|b|c]]", "default", "scratch");
         assert!(html.contains(r#"href="w/default/scratch/p/a.md""#));
         assert!(html.contains("b|c"), "label keeps later pipes: {html}");
+    }
+
+    /// Obsidian writes the label separator as `\|` inside a table, where a
+    /// bare `|` would end the cell.
+    #[test]
+    fn wikilink_with_an_escaped_pipe_links_from_a_table_cell() {
+        let html = render(
+            "| Topic | Page |\n| --- | --- |\n| WAL | [[decisions/wal\\|WAL mode]] |\n",
+            "default",
+            "scratch",
+        );
+        assert!(
+            html.contains(
+                r#"<td><a href="w/default/scratch/p/decisions/wal.md">WAL mode</a></td>"#
+            ),
+            "{html}"
+        );
     }
 
     /// External schemes inside `[[…]]` all stay literal — the wikilink

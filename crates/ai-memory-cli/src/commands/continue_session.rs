@@ -12,7 +12,7 @@
 //! server never exposes host filesystem paths, and a stale or retargeted
 //! link must be rejected on this host anyway.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
@@ -94,11 +94,12 @@ pub async fn run(config: &Config, args: ContinueArgs) -> Result<i32> {
             &target,
         )?
         .map(|scope| scope.project_id);
+        let project = launch_project(config, &target, &link.project, project_id)?;
         return crate::commands::run::run_from(
             config,
             RunArgs {
                 workspace: Some(link.workspace),
-                project: project_id.is_none().then_some(link.project),
+                project: Some(project),
                 project_id,
                 workstream: None,
                 new_workstream: None,
@@ -225,6 +226,22 @@ pub(super) fn resolve_target(config: &Config, link: &ProjectLink) -> Result<Path
         );
     }
     Ok(path)
+}
+
+/// The project name to pass `run` for a listed checkout. With a bound ID,
+/// `run` saves the name as the binding's requested project, so it must be the
+/// name the checkout derives itself, not one derived from the caller's
+/// directory. After `rename-project` the two differ (#3239).
+pub(super) fn launch_project(
+    config: &Config,
+    target: &Path,
+    listed_project: &str,
+    project_id: Option<ai_memory_core::ProjectId>,
+) -> Result<String> {
+    match project_id {
+        Some(_) => Ok(super::resolve_scope_for_path(config, target)?.1),
+        None => Ok(listed_project.to_owned()),
+    }
 }
 
 fn scope_label(link: &ProjectLink) -> String {
@@ -372,6 +389,27 @@ mod tests {
         assert_eq!(
             resolve_target(&config_at(tmp.path()), &link).unwrap(),
             project
+        );
+    }
+
+    /// `run` saves the name passed with an ID as the binding's requested
+    /// project. A renamed checkout must pass its marker's name, not the
+    /// renamed one or a name derived from the caller's directory (#3239).
+    #[test]
+    fn a_launch_by_id_passes_the_name_the_checkout_derives() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let checkout = make_project(tmp.path(), "app");
+        std::fs::write(checkout.join(".ai-memory.toml"), b"project = \"old\"\n").unwrap();
+        let config = config_at(tmp.path());
+        let id = Some(ai_memory_core::ProjectId::new());
+
+        assert_eq!(
+            launch_project(&config, &checkout, "renamed", id).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            launch_project(&config, &checkout, "renamed", None).unwrap(),
+            "renamed"
         );
     }
 

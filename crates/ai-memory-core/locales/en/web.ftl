@@ -20,6 +20,7 @@ web-output = output
 web-cache = cache
 web-explore-sessions = Explore sessions
 web-message = Message
+web-message-too-long = Use up to 200 characters for the subject and 8,000 for the message.
 web-open-means-no-session-end-event-was-received-it-does-not-confirm-that-an-agent-is-cur = Open means no session-end event was received. It does not confirm that an agent is currently running. Missing token usage is unknown, never zero.
 web-missing-usage = Missing usage
 web-refresh-unavailable = Refresh unavailable

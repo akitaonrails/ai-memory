@@ -843,9 +843,11 @@ pub fn render_digest(
     let room = budget.saturating_sub(head.len() + tail.len());
     let mut body = String::new();
     let mut listed = 0;
+    // The "more entries" line needs room only when something is left out.
+    let all_fit = lines.iter().map(String::len).sum::<usize>() <= room;
     for line in &lines {
         let remaining = lines.len() - listed - 1;
-        let more = if remaining == 0 {
+        let more = if all_fit || remaining == 0 {
             0
         } else {
             omitted_line(remaining).len()
@@ -881,19 +883,19 @@ fn select_entries<'a>(
 }
 
 /// `- [scope] statement (`path`)`, with every fence and managed-block
-/// delimiter in the statement neutralized so stored text can never close a
-/// region it is rendered into.
+/// delimiter in the line neutralized so stored text (statement, scope tag or
+/// path) can never close a region it is rendered into.
 fn entry_line(entry: &ProfileEntry) -> String {
     let scope = if entry.applies_to.is_empty() {
         String::new()
     } else {
         format!("[{}] ", entry.applies_to.join(", "))
     };
-    format!(
+    escape_fences(&format!(
         "- {scope}{statement} (`{path}`)",
-        statement = escape_fences(&entry.statement),
+        statement = entry.statement,
         path = entry.path,
-    )
+    ))
 }
 
 /// Opening delimiter of the rules-file block `ai-memory profile apply` manages.
@@ -1483,6 +1485,31 @@ mod tests {
             render_digest(&entries, &tags, 100, false, false).is_none(),
             "no room for one line"
         );
+    }
+
+    /// The "more entries" line needs room only when something is left out, so
+    /// a set that fits the budget is listed whole.
+    #[test]
+    fn digest_lists_every_entry_when_all_of_them_fit() {
+        let entries = [
+            entry("profile/a/long.md", &"y".repeat(200), &[]),
+            entry("profile/b/x.md", "x", &[]),
+            entry("profile/c/z.md", "z", &[]),
+        ];
+        let tags = BTreeSet::new();
+        let whole = render_digest(&entries, &tags, 10_000, false, false).unwrap();
+        let exact = render_digest(&entries, &tags, whole.len(), false, false).unwrap();
+        assert_eq!(exact, whole);
+    }
+
+    /// `applies_to` comes from hand-edited frontmatter too, so it is as
+    /// untrusted as the statement.
+    #[test]
+    fn a_scope_tag_cannot_close_the_fence_around_the_digest() {
+        let entries = [entry("profile/a.md", "Use pnpm", &[UNTRUSTED_HISTORY_END])];
+        let tags = BTreeSet::from([UNTRUSTED_HISTORY_END.to_owned()]);
+        let digest = render_digest(&entries, &tags, 3_000, false, false).unwrap();
+        assert_eq!(digest.matches(UNTRUSTED_HISTORY_END).count(), 1, "{digest}");
     }
 
     #[test]

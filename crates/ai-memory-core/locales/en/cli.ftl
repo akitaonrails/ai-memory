@@ -161,6 +161,7 @@ cli-purge-project-purge-project-is-destructive-and-irreversible-re-run-with-conf
 cli-purge-project-the-following-workstream-segment-directories-are-now-orphaned-under-data-dir = The following workstream segment directories are now orphaned under <data_dir>/raw/workstreams/ and can be removed:
 cli-purge-project-warning-wiki-file-s-could-not-be-removed-from-disk-db-rows-are-gone = Warning: { $value0 } wiki file(s) could not be removed from disk (DB rows are gone).
 cli-purge-project-database-compacted-freed-bytes-reclaimed = Database compacted: freed bytes reclaimed.
+cli-purge-project-registry-warning = The server purged the project, but the client could not update the local checkout registry ({ $value0 }).
 cli-purge-project-note-this-was-a-logical-delete-the-project-is-unreachable-through-the-api-an = Note: this was a logical delete. The project is unreachable through the API and search, but its bytes remain in the database file until it is rewritten. Re-run with --compact to reclaim them (slow), and see docs/lifecycle-ops.md for what that does and does not guarantee.
 cli-purge-session-session-id-session-id-is-not-a-uuid-pass-the-full-sessions-id-value-a-prefix = `--session-id { $value0 }` is not a UUID. Pass the full `sessions.id` value; a prefix or a workstream id will not match.
 cli-purge-session-purge-session-is-destructive-and-irreversible-re-run-with-confirm-to-proceed = purge-session is destructive and irreversible.{ "\u000A" }Re-run with --confirm to proceed:{ "\u000A" }{ "\u000A" }  ai-memory purge-session --workspace { $value0 } --project { $value1 } --session-id { $value2 } --confirm
@@ -264,6 +265,7 @@ cli-show-ai-memory-client-project-registry-unavailable-using-scan-results = ai-m
 cli-show-ai-memory-ignored-stale-client-project-link = ai-memory: ignored stale client project link { $value0 }/{ $value1 } ({ $value2 })
 cli-show-ai-memory-ignored-additional-stale-client-project-links = ai-memory: ignored { $value0 } additional stale client project links
 cli-show-checkout-scope-changed-after-it-was-listed-expected-found-rerun-ai-memory-sh = checkout scope changed after it was listed: expected { $value0 }/{ $value1 }, found { $value2 }/{ $value3 }; rerun `ai-memory show`
+cli-show-renamed-checkout-needs-the-server = { $value0 }/{ $value1 } is selected by its project ID because the checkout's marker still names { $value2 }. Like `ai-memory run` in that checkout, an ID-selected launch needs a reachable server; start it and retry.
 cli-uninstall-would-run-program = would run `{ $value0 } { $value1 }`
 cli-uninstall-note-run-ai-memory-uninstall-only-hooks-apply-inside-every-other-checkout-th = note: run `ai-memory uninstall --only hooks --apply` inside every other checkout that used `install-hooks --scope project`; their .claude/settings.local.json keeps calling this binary and data dir.
 cli-uninstall-would-purge = would purge { $value0 }
@@ -288,6 +290,7 @@ cli-upgrade-skipped-err-re-run-ai-memory-install-hooks-agent-name-scope-project-
 cli-upgrade-skipped-err-re-run-with-the-same-server-url-auth-token-used-originally = { "      " }(skipped — { $value0 }; re-run with the same --server-url / --auth-token used originally)
 cli-upgrade-note-ai-memory-server-url-looks-remote-this-upgrade-refreshed-only-the-local = note: AI_MEMORY_SERVER_URL={ $value0 } looks remote — this upgrade refreshed only the local binary and hooks; redeploy the remote server separately
 cli-workstream-search-no-matching-managed-workstream-events = No matching managed-workstream events.
+cli-workstream-search-ignored-cursor = The server returned events at or after --before-sequence. Upgrade the server to page through older events.
 cli-workstream-search-event = ## Event { $value0 } | { $value1 } | { $value2 }
 cli-workstream-search-source-record = Source record: { $value0 }
 cli-workstream-search-provenance = Provenance: { $value0 }
@@ -340,6 +343,9 @@ cli-auto-improve-report-findings = Findings: { $value0 }
 cli-auto-improve-report-more = { "  " }... { $value0 } more
 cli-backfill-locating-the-local-harness-session-stores = locating the local harness session stores
 cli-backfill-ai-memory-session-skipped-skipped-oversized-transcript-record-s-the-rest-was = ai-memory: { $value0 } session { $value1 }: skipped { $value2 } oversized transcript record(s); the rest was imported
+cli-backfill-session-stopped-at-the-page-limit = ai-memory: { $value0 } session { $value1 }: imported { $value2 } event(s) and stopped at the { $value3 } page backfill limit; later events were not imported
+cli-backfill-session-stopped-at-the-event-limit = ai-memory: { $value0 } session { $value1 }: imported { $value2 } event(s) and stopped at the { $value3 } event backfill limit; later events were not imported
+cli-backfill-session-stopped-at-the-byte-limit = ai-memory: { $value0 } session { $value1 }: imported { $value2 } event(s) and stopped at the { $value3 } byte backfill limit; later events were not imported
 cli-backfill-ai-memory-capture-mode-is-allowlist-and-this-checkout-has-no-ai-memory-toml = ai-memory: capture mode is allowlist and this checkout has no .ai-memory.toml marker opting in (or its marker is unreadable) — nothing to backfill for { $value0 }/{ $value1 }.
 cli-backfill-ai-memory-already-has-captured-sessions-nothing-to-backfill-use-force-to-imp = ai-memory: { $value0 }/{ $value1 } already has captured sessions — nothing to backfill (use --force to import anyway).
 cli-backfill-ai-memory-would-import-local-session-s-into-dry-run = ai-memory: would import { $value0 } local session(s) into { $value1 }/{ $value2 } (dry run).

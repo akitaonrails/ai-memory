@@ -32,15 +32,32 @@ function Get-EnvOrDefault {
 }
 
 # Resolve the real subcommand, skipping the global options that may precede
-# it. `--config` and `--data-dir` take a separate value, so their argument has
-# to be stepped over as well or it would be mistaken for the subcommand.
+# it. Skip separate values too so they are not mistaken for subcommands.
 function Get-WrapperSubcommandIndex {
     param([string[]]$WrapperArgs)
 
     $Index = 0
+    $WrapperLanguage = $null
     while ($Index -lt $WrapperArgs.Count) {
         $Arg = $WrapperArgs[$Index]
-        if ($Arg -ceq "--config" -or $Arg -ceq "--data-dir") {
+        if ($Arg -ceq "--language" -or $Arg -clike "--language=*") {
+            if ($null -ne $WrapperLanguage) {
+                return -1
+            }
+            if ($Arg -ceq "--language") {
+                $Index += 1
+                if ($Index -ge $WrapperArgs.Count) {
+                    return -1
+                }
+                $WrapperLanguage = $WrapperArgs[$Index]
+            } else {
+                $WrapperLanguage = $Arg.Substring("--language=".Length)
+            }
+            if ([string]::IsNullOrEmpty($WrapperLanguage) -or $WrapperLanguage.StartsWith("-")) {
+                return -1
+            }
+            $Index += 1
+        } elseif ($Arg -ceq "--config" -or $Arg -ceq "--data-dir") {
             if ($Index + 1 -ge $WrapperArgs.Count -or
                 [string]::IsNullOrEmpty($WrapperArgs[$Index + 1]) -or
                 ($WrapperArgs[$Index + 1].Length -gt 1 -and
@@ -57,6 +74,12 @@ function Get-WrapperSubcommandIndex {
             # Leave unknown and malformed options to the CLI parser.
             return -1
         } else {
+            # Only upgrade bypasses the CLI parser. Match Language::from_str
+            # so an unsupported locale cannot trigger an image pull.
+            if ($Arg -ceq "upgrade" -and $WrapperLanguage -and
+                $WrapperLanguage.Trim() -notmatch '^(c|posix|(en|pt|es)([-_].*)?)([.@].*)?$') {
+                return -1
+            }
             return $Index
         }
     }
@@ -461,6 +484,7 @@ $HomeMappedRelocationVars = @(
 )
 
 foreach ($Name in @(
+    "AI_MEMORY_LANGUAGE",
     "AI_MEMORY_SERVER_URL",
     "AI_MEMORY_AUTH_TOKEN",
     "AI_MEMORY_LLM_PROVIDER",

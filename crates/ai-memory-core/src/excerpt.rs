@@ -144,7 +144,10 @@ pub fn is_atx_heading(line: &str) -> bool {
 /// `line` is a fence line or code inside one (CommonMark §4.5, as the wiki's
 /// title and link scanners track it). Code is not prose: a page that opens
 /// with a command block would otherwise lead its excerpt with the command.
-fn fence_step(current: Option<(char, usize)>, line: &str) -> (Option<(char, usize)>, bool) {
+pub(crate) fn fence_step(
+    current: Option<(char, usize)>,
+    line: &str,
+) -> (Option<(char, usize)>, bool) {
     let in_fence = current.is_some();
     let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
     if leading_spaces > 3 {

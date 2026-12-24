@@ -5795,6 +5795,8 @@ struct PurgeProjectRequest {
 pub struct PurgeProjectReport {
     /// Human-readable `workspace/project` label.
     pub label: String,
+    /// Stable id resolved for the purge, so the client can forget its binding.
+    pub project_id: String,
     /// Number of `pages` rows deleted (all versions).
     pub pages_deleted: u64,
     /// Number of `sessions` rows deleted.
@@ -6054,6 +6056,7 @@ async fn handle_purge_project(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -6155,6 +6158,7 @@ async fn purge_project_preview(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -7462,6 +7466,9 @@ pub struct MoveProjectReport {
     pub from: String,
     /// `to_workspace/project` label.
     pub to: String,
+    /// Only a true move keeps the managed project's identity and history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_scope: Option<ai_memory_core::ManagedProjectScope>,
     /// `true` when the destination workspace already held a same-named
     /// project — the copy MERGED into it rather than creating a fresh one.
     pub merged_into_existing: bool,
@@ -7648,6 +7655,12 @@ async fn true_move_project(
     let report = MoveProjectReport {
         from: format!("{}/{}", req.from_workspace, project_name),
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: Some(ai_memory_core::ManagedProjectScope {
+            workspace_id: dst_ws,
+            project_id: src_proj,
+            workspace: req.to_workspace.clone(),
+            project: project_name.to_owned(),
+        }),
         merged_into_existing: false,
         moved_via: "true-move",
         pages_copied: summary.pages_moved,
@@ -9280,6 +9293,7 @@ async fn copy_purge_merge(
         let report = MoveProjectReport {
             from: format!("{}/{}", req.from_workspace, project_name),
             to: format!("{}/{}", req.to_workspace, project_name),
+            moved_scope: None,
             // copy_purge_merge is only reached from the merge branch
             // of handle_move_project; the destination project pre-existed.
             merged_into_existing: true,
@@ -9413,6 +9427,7 @@ async fn copy_purge_merge(
     let report = MoveProjectReport {
         from: label,
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: None,
         // copy_purge_merge is only reached from the merge branch.
         merged_into_existing: true,
         moved_via: "copy-purge",

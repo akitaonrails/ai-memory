@@ -14,7 +14,6 @@
 //! profile's `~/.omp/profiles/<name>/agent`, or `$PI_CODING_AGENT_DIR`) with
 //! the same `mcpServers` root as several other clients.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -100,7 +99,7 @@ pub(crate) fn run_with_opencode_dialect(
         && (needs_inferred_url || needs_inferred_token)
     {
         let path = resolve_config_file(&args)?;
-        fs::read_to_string(path)
+        super::apply_shared::read_config(path)
             .ok()
             .map(|content| infer_owned_opencode_mcp_config(i18n, &content, args.client))
             .transpose()?
@@ -501,7 +500,7 @@ pub(crate) fn existing_entry_tool_profile(
     path: &Path,
     name: &str,
 ) -> Option<ToolProfileArg> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = super::apply_shared::read_config(path).ok()?;
     if matches!(client, McpClient::Codex | McpClient::Grok) {
         let doc: toml_edit::DocumentMut = text.parse().ok()?;
         let table = doc.get("mcp_servers")?.get(name)?.as_table_like()?;
@@ -564,7 +563,7 @@ fn existing_entry_value(
     path: &Path,
     name: &str,
 ) -> Result<Option<serde_json::Value>> {
-    let text = match fs::read_to_string(path) {
+    let text = match super::apply_shared::read_config(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -1415,7 +1414,7 @@ pub(crate) fn existing_entry_is_session_aware(
             Err(_) => return false,
         },
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = super::apply_shared::read_config(&path) else {
         return false;
     };
     let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1529,7 +1528,9 @@ fn apply_to_config_file(
             ApplyOutcome::NoOp => "already up to date",
         }
     );
-    if fs::read_to_string(&path).is_ok_and(|content| installed_entry_disabled(args, &content)) {
+    if super::apply_shared::read_config(&path)
+        .is_ok_and(|content| installed_entry_disabled(args, &content))
+    {
         eprintln!(
             "{}",
             crate::localization::format(

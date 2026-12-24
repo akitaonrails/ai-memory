@@ -293,6 +293,8 @@ VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
 between cues. WebVTT skips comments, styles, and regions. When the next line
 contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
 and the importer keeps the spoken text.
+For WebVTT ruby annotations, the importer keeps the base text and skips
+the pronunciation in `<rt>` so words remain searchable.
 WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.

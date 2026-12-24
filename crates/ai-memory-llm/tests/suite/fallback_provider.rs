@@ -169,15 +169,13 @@ async fn a_real_client_timeout_advances_to_the_next_candidate() {
 // ---------------------------------------------------------------------------
 
 mod quota {
-    use std::time::Duration;
-
     use ai_memory_llm::types::ChatRequest;
     use ai_memory_llm::{
-        Candidate, ExtraHeaders, FallbackLlmProvider, LlmError, LlmProvider, ProviderAuth,
-        ProviderChoice, ProviderConfig, build_provider,
+        Candidate, DEFAULT_QUOTA_COOLDOWN, ExtraHeaders, FallbackLlmProvider, LlmError,
+        LlmProvider, ProviderAuth, ProviderChoice, ProviderConfig, build_provider,
     };
     use secrecy::SecretString;
-    use wiremock::matchers::any;
+    use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::ok_response_body;
@@ -290,22 +288,24 @@ mod quota {
     #[tokio::test]
     async fn anthropic_out_of_credit_fails_over_to_openai_then_recovers() {
         let primary = MockServer::start().await;
-        Mock::given(any())
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
             .respond_with(
                 ResponseTemplate::new(400)
                     .set_body_raw(ANTHROPIC_CREDIT.as_bytes(), "application/json"),
             )
             .up_to_n_times(1)
+            .expect(1)
             .mount(&primary)
             .await;
-        Mock::given(any())
+        let recovery = Mock::given(method("POST"))
+            .and(path("/v1/messages"))
             .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_ok("from anthropic")))
-            .mount(&primary)
+            .mount_as_scoped(&primary)
             .await;
         let fallback = answering_ok("from openai").await;
         let chain =
-            FallbackLlmProvider::new(vec![anthropic(primary.uri()), openai(fallback.uri())])
-                .with_quota_cooldown(Duration::from_secs(1));
+            FallbackLlmProvider::new(vec![anthropic(primary.uri()), openai(fallback.uri())]);
 
         for _ in 0..2 {
             let response = chain
@@ -314,9 +314,8 @@ mod quota {
                 .unwrap();
             assert_eq!(response.text, "from openai");
         }
-        assert_eq!(
-            hits(&primary).await,
-            1,
+        assert!(
+            recovery.received_requests().await.is_empty(),
             "the exhausted primary is not hammered"
         );
         assert_eq!(hits(&fallback).await, 2);
@@ -325,7 +324,12 @@ mod quota {
         assert_eq!(health[0].circuit_reason.as_deref(), Some("quota-exhausted"));
         assert!(health[1].last_selected);
 
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        // Only pause between calls. Auto-advancing a paused clock during real
+        // socket I/O could fire the HTTP client's timeout before the reply.
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_QUOTA_COOLDOWN).await;
+        tokio::time::resume();
+        assert!(chain.candidate_health()[0].circuit_open_until.is_none());
         let response = chain
             .complete(ChatRequest::user_prompt("hi"))
             .await
@@ -334,7 +338,7 @@ mod quota {
             response.text, "from anthropic",
             "the topped-up primary takes back over"
         );
-        assert_eq!(hits(&primary).await, 2);
+        assert_eq!(recovery.received_requests().await.len(), 1);
         assert_eq!(hits(&fallback).await, 2);
         assert!(chain.candidate_health()[0].last_selected);
     }

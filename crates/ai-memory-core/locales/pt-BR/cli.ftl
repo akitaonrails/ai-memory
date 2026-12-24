@@ -161,6 +161,7 @@ cli-purge-project-purge-project-is-destructive-and-irreversible-re-run-with-conf
 cli-purge-project-the-following-workstream-segment-directories-are-now-orphaned-under-data-dir = Os seguintes diretórios de segmentos de workstreams ficaram órfãos em <data_dir>/raw/workstreams/ e podem ser removidos:
 cli-purge-project-warning-wiki-file-s-could-not-be-removed-from-disk-db-rows-are-gone = Aviso: { $value0 } arquivo(s) da wiki não puderam ser removidos do disco (os registros do banco foram removidos).
 cli-purge-project-database-compacted-freed-bytes-reclaimed = Banco de dados compactado: bytes liberados recuperados.
+cli-purge-project-registry-warning = O servidor excluiu o projeto, mas o cliente não conseguiu atualizar o registro local de checkouts ({ $value0 }).
 cli-purge-project-note-this-was-a-logical-delete-the-project-is-unreachable-through-the-api-an = Nota: esta foi uma exclusão lógica. O projeto está inacessível pela API e pela busca, mas seus bytes permanecem no arquivo do banco até sua reescrita. Execute novamente com --compact para recuperá-los (operação lenta) e veja docs/lifecycle-ops.md para entender suas garantias e limitações.
 cli-purge-session-session-id-session-id-is-not-a-uuid-pass-the-full-sessions-id-value-a-prefix = `--session-id { $value0 }` não é um UUID. Informe o valor completo de `sessions.id`; um prefixo ou ID de workstream não corresponderá.
 cli-purge-session-purge-session-is-destructive-and-irreversible-re-run-with-confirm-to-proceed = purge-session é destrutivo e irreversível.{ "\u000A" }Execute novamente com --confirm para prosseguir:{ "\u000A" }{ "\u000A" }  ai-memory purge-session --workspace { $value0 } --project { $value1 } --session-id { $value2 } --confirm
@@ -264,6 +265,7 @@ cli-show-ai-memory-client-project-registry-unavailable-using-scan-results = ai-m
 cli-show-ai-memory-ignored-stale-client-project-link = ai-memory: vínculo de projeto desatualizado ignorado { $value0 }/{ $value1 } ({ $value2 })
 cli-show-ai-memory-ignored-additional-stale-client-project-links = ai-memory: { $value0 } vínculos adicionais de projetos desatualizados ignorados
 cli-show-checkout-scope-changed-after-it-was-listed-expected-found-rerun-ai-memory-sh = o escopo do checkout mudou desde a listagem: esperado { $value0 }/{ $value1 }, encontrado { $value2 }/{ $value3 }; execute `ai-memory show` novamente
+cli-show-renamed-checkout-needs-the-server = { $value0 }/{ $value1 } é selecionado pelo ID do projeto porque o marcador do checkout ainda indica { $value2 }. Assim como `ai-memory run` nesse checkout, uma inicialização selecionada por ID precisa de um servidor acessível; inicie-o e tente novamente.
 cli-uninstall-would-run-program = executaria `{ $value0 } { $value1 }`
 cli-uninstall-note-run-ai-memory-uninstall-only-hooks-apply-inside-every-other-checkout-th = nota: execute `ai-memory uninstall --only hooks --apply` em cada outro checkout que usou `install-hooks --scope project`; seu .claude/settings.local.json continua chamando este binário e diretório de dados.
 cli-uninstall-would-purge = eliminaria { $value0 }
@@ -288,6 +290,7 @@ cli-upgrade-skipped-err-re-run-ai-memory-install-hooks-agent-name-scope-project-
 cli-upgrade-skipped-err-re-run-with-the-same-server-url-auth-token-used-originally = { "      " }(ignorado — { $value0 }; execute novamente com os mesmos --server-url / --auth-token usados originalmente)
 cli-upgrade-note-ai-memory-server-url-looks-remote-this-upgrade-refreshed-only-the-local = nota: AI_MEMORY_SERVER_URL={ $value0 } parece remoto — esta atualização modificou somente o binário e os hooks locais; implante o servidor remoto separadamente
 cli-workstream-search-no-matching-managed-workstream-events = Nenhum evento de workstream gerenciado correspondente.
+cli-workstream-search-ignored-cursor = O servidor retornou eventos com sequência igual ou superior à indicada por --before-sequence. Atualize o servidor para paginar os eventos anteriores.
 cli-workstream-search-event = ## Evento { $value0 } | { $value1 } | { $value2 }
 cli-workstream-search-source-record = Registro de origem: { $value0 }
 cli-workstream-search-provenance = Proveniência: { $value0 }
@@ -340,6 +343,9 @@ cli-auto-improve-report-findings = Constatações: { $value0 }
 cli-auto-improve-report-more = { "  " }... mais { $value0 }
 cli-backfill-locating-the-local-harness-session-stores = localizando os armazenamentos locais de sessões dos clientes
 cli-backfill-ai-memory-session-skipped-skipped-oversized-transcript-record-s-the-rest-was = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } registro(s) de transcrição acima do tamanho limite ignorado(s); o restante foi importado
+cli-backfill-session-stopped-at-the-page-limit = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } evento(s) importado(s); a importação parou no limite de backfill de { $value3 } páginas e os eventos posteriores não foram importados
+cli-backfill-session-stopped-at-the-event-limit = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } evento(s) importado(s); a importação parou no limite de backfill de { $value3 } eventos e os eventos posteriores não foram importados
+cli-backfill-session-stopped-at-the-byte-limit = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } evento(s) importado(s); a importação parou no limite de backfill de { $value3 } bytes e os eventos posteriores não foram importados
 cli-backfill-ai-memory-capture-mode-is-allowlist-and-this-checkout-has-no-ai-memory-toml = ai-memory: o modo de captura é allowlist e este checkout não tem um marcador .ai-memory.toml que habilite a captura (ou o marcador está ilegível) — nada para importar em { $value0 }/{ $value1 }.
 cli-backfill-ai-memory-already-has-captured-sessions-nothing-to-backfill-use-force-to-imp = ai-memory: { $value0 }/{ $value1 } já contém sessões capturadas — nada para importar (use --force para importar mesmo assim).
 cli-backfill-ai-memory-would-import-local-session-s-into-dry-run = ai-memory: importaria { $value0 } sessão(ões) local(is) para { $value1 }/{ $value2 } (simulação).

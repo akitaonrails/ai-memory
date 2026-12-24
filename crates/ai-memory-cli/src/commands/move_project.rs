@@ -167,8 +167,24 @@ pub async fn run(config: &Config, args: MoveProjectArgs) -> Result<()> {
         );
     }
 
-    if (moved_via == "true-move" || purged)
-        && let Err(error) = super::project_registry::rekey_scope(
+    let moved = report
+        .get("moved_scope")
+        .and_then(|value| {
+            serde_json::from_value::<ai_memory_core::ManagedProjectScope>(value.clone()).ok()
+        })
+        .filter(|scope| {
+            moved_via == "true-move"
+                && scope.workspace == args.to_workspace
+                && scope.project == target_label
+                && project_id
+                    .as_deref()
+                    .is_none_or(|id| id.parse().ok() == Some(scope.project_id))
+        });
+    let update = if let Some(scope) = moved {
+        super::project_registry::move_project(config, &endpoint, &from_workspace, &scope)
+    } else if moved_via == "true-move" || purged {
+        // An older server reports only names. A copy-purge moves no bindings.
+        super::project_registry::rekey_scope(
             config,
             &endpoint,
             &from_workspace,
@@ -176,7 +192,10 @@ pub async fn run(config: &Config, args: MoveProjectArgs) -> Result<()> {
             &args.to_workspace,
             &target_label,
         )
-    {
+    } else {
+        Ok(())
+    };
+    if let Err(error) = update {
         eprintln!(
             "{}",
             crate::localization::format(
@@ -272,6 +291,92 @@ mod tests {
             on_conflict: "block".into(),
             allow_lossy_merge: false,
         }
+    }
+
+    #[tokio::test]
+    async fn move_project_keeps_the_id_selected_by_a_renamed_checkout() {
+        use crate::commands::project_registry::{project_binding, record_project_binding};
+        use crate::http_client::ServerEndpoint;
+        use ai_memory_core::{ManagedProjectScope, ProjectId, WorkspaceId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("old");
+        std::fs::create_dir(&checkout).unwrap();
+        let fingerprints =
+            ai_memory_workstream::inspect_repository_fingerprints(&checkout).unwrap();
+        let source = ManagedProjectScope {
+            workspace_id: WorkspaceId::new(),
+            project_id: ProjectId::new(),
+            workspace: "default".into(),
+            project: "api".into(),
+        };
+        let moved = ManagedProjectScope {
+            workspace_id: WorkspaceId::new(),
+            workspace: "team".into(),
+            ..source.clone()
+        };
+        let reply = serde_json::json!({
+            "from": "default/api", "to": "team/api", "moved_via": "true-move",
+            "moved_scope": moved,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/admin/move-project",
+            axum::routing::post(move || std::future::ready(axum::Json(reply.clone()))),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::config::Config {
+            data_dir: tmp.path().join("data"),
+            server_url: url.clone(),
+            runtime_env: crate::config::RuntimeEnv::for_checkout_tests(
+                checkout.to_string_lossy(),
+                tmp.path().to_string_lossy(),
+                Some(&url),
+                true,
+            ),
+            ..Default::default()
+        };
+        let endpoint = ServerEndpoint::from_pair(Some(url), None);
+        record_project_binding(&config, &endpoint, "old", &checkout, &source, &fingerprints)
+            .unwrap();
+        let other = ServerEndpoint::from_pair(Some("http://other.example".into()), None);
+        record_project_binding(&config, &other, "old", &checkout, &source, &fingerprints).unwrap();
+        let occupied = tmp.path().join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        let existing = ManagedProjectScope {
+            project_id: ProjectId::new(),
+            project: "chosen".into(),
+            ..moved.clone()
+        };
+        let identity = ai_memory_workstream::inspect_repository_fingerprints(&occupied).unwrap();
+        for scope in [&source, &existing] {
+            record_project_binding(&config, &endpoint, "old", &occupied, scope, &identity).unwrap();
+        }
+        let binding = |workspace, project| {
+            project_binding(&config, &endpoint, workspace, project, &checkout).unwrap()
+        };
+        let mut request = args();
+        request.confirm = true;
+        super::run(&config, request).await.unwrap();
+        server.abort();
+
+        // The directory still derives "old" after the rename and move.
+        assert_eq!(binding("team", "old").as_ref(), Some(&moved));
+        assert_eq!(binding("team", "api").as_ref(), Some(&moved));
+        assert_eq!(binding("default", "old"), None);
+        assert_eq!(
+            project_binding(&config, &other, "default", "old", &checkout).unwrap(),
+            Some(source)
+        );
+        assert_eq!(
+            project_binding(&config, &endpoint, "team", "old", &occupied).unwrap(),
+            Some(existing)
+        );
+        assert_eq!(
+            project_binding(&config, &endpoint, "default", "old", &occupied).unwrap(),
+            None
+        );
     }
 
     /// The command the refusal hands the operator must round-trip every flag

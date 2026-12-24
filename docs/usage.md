@@ -670,12 +670,16 @@ section body preserves the blank-line padding around it for both LF and CRLF
 pages. The replacement also removes sections nested in it, so another
 edit to one of those is an overlapping target. `replace_section` refuses the
 level 1 title with `title_section`, because the title's section is the whole
-page; use `memory_write_page` to change text under the title. Duplicate
-headings, stale page
-or section tokens, overlapping targets, failed admission, or a concurrent
-writer reject the whole batch. Existing frontmatter is preserved; the final
-body still passes through the normal sanitizer, admission, attribution,
-versioning, index and git-checkpoint path.
+page. Use `memory_write_page` to change text under the title.
+
+The tool checks the combined edits for duplicate headings, including those
+in `content`. For example, when appending to `## Log`, send only the new
+entry. Repeating `## Log` would make the next edit ambiguous. An unrelated
+duplicate already on the page can stay. A new duplicate, stale page or
+section token, overlapping targets, failed admission, or a concurrent writer
+rejects the whole batch. Existing frontmatter is preserved. The final body
+still passes through the normal sanitizer, admission, attribution, versioning,
+index and git-checkpoint path.
 
 ## Install the routing snippet and Agent Skills
 
@@ -970,8 +974,9 @@ first, with the author where the write was attributed, and a unified diff
 between any two of them (by default the latest against the version it
 replaced). A version another write replaced stays listed; an expired one does
 not, and a page whose TTL has passed has no history. Next to that link,
-**Copy markdown** and **Download .md** hand over the page's markdown source,
-for sharing a page with someone who has no access to the server. Copy needs
+**Copy markdown** and **Download .md** share the Markdown body, including
+leading blank lines and the original heading, even when the page shows that
+heading only once as its title. They omit the YAML frontmatter. Copy needs
 HTTPS or a loopback address, where browsers allow clipboard access. The project page
 lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
@@ -1190,6 +1195,11 @@ native clients as well as the server to collect these fields. Old rows with no
 source metadata stay unknown. The
 [feature guide](features.md#token-accounting-and-investigation) explains
 timestamp fallbacks, filtered totals and capture prerequisites.
+
+If a dashboard link specifies fractional seconds in `calls_from` or
+`calls_until`, the corresponding field shows UTC text such as
+`2026-10-01T12:00:00.123456Z`. Keep the `Z` when editing a fractional time.
+Whole-second times use the browser's date and time picker.
 
 Open a project under `/web` and select the Token usage tab. Updated native Claude Code and
 Codex hooks send measured response usage on `post-tool-use`, `stop`,

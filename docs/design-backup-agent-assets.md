@@ -179,8 +179,12 @@ Stored in the root of the generated tarball:
      descendant below the approved home/project/config root.
 3. **Path Traversal Protection:**
    - Restoring rejects traversal and permits only allowlisted agent destinations. Claude Desktop uses the same platform-specific path resolver as `install-mcp`.
-   - Archive entries are regular UTF-8 paths only, and entry count, manifest,
-     per-file, and total expanded sizes are bounded before content is staged.
+   - Archive paths use UTF-8 and forward slashes. If a file or directory name
+     contains a literal backslash or is not valid UTF-8, `backup-agents` stops
+     and leaves any previous archive intact. Rename the reported item and retry.
+     File contents can still be binary.
+   - Restore accepts only regular files. It limits the entry count, manifest
+     size, individual file sizes, and total expanded size before staging content.
    - Restore checks the gzip checksum and size trailer before applying any
      assets. It accepts up to 1 MiB of padding after the tar end marker.
    - Every manifest entry must have exactly one body and a well-formed SHA-256;

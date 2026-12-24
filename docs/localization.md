@@ -20,6 +20,12 @@ configuration is loaded, so they use the flag or environment preference.
 A `--language` after the harness in `ai-memory run` belongs to that harness,
 just like its other native arguments.
 
+The Docker and Podman wrappers pass `AI_MEMORY_LANGUAGE` to the helper
+container. You can also put `--language` before a command. For example,
+`ai-memory --language pt-BR show` still discovers projects on the host,
+and `ai-memory --language es-AR backup --to /tmp/snapshot.tar.gz` writes
+the archive to the host path.
+
 The web interface negotiates `Accept-Language` on each request. The language
 selector saves an `ai_memory_language` preference cookie scoped to the
 installation's URL prefix. It takes precedence over the browser header. Two
@@ -146,7 +152,8 @@ selectors.
 
 Copy all five English resources into a new BCP 47 language directory, translate
 them, then register the tag, accepted aliases and embedded resources in
-`ai-memory-core::i18n`. Add the language to the browser selector. Preserve the
+`ai-memory-core::i18n`. Add the language to the browser selector and the
+`upgrade` locale checks in `bin/ai-memory` and `bin/ai-memory.ps1`. Preserve the
 parameters in each message; use Fluent selectors for the language's plural
 forms. Keep technical tokens inside translated prose unchanged.
 

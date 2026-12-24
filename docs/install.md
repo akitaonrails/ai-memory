@@ -1672,7 +1672,10 @@ out of the conversation are refused. One hook reads at most 8 MiB under a
 100 ms filesystem deadline; a timeout leaves the cursor untouched so the next
 hook retries. The bounded cursor under
 `<data_dir>/hook-state/antigravity-transcripts/` resumes where the previous
-read stopped. Steps a hook injected are skipped, the text inside
+read stopped. If a tool output line exceeds 8 MiB, successive hooks skip it
+in chunks. With assistant capture enabled, a checkpoint `Stop` can resume
+that skip after a prompt-only hook and pick up the reply that follows.
+Steps a hook injected are skipped, the text inside
 the CLI's `<USER_REQUEST>` wrapper is kept, and each prompt is capped and
 scrubbed like any other before the server sanitizes it again. Its ingest key
 comes from the conversation and step, so a repeated read stores it once. The

@@ -876,7 +876,7 @@ struct MuseReport {
 /// [`MuseReport`] for the settings file at `path`; `None` when it does not
 /// exist or is not a JSON object.
 fn muse_report(path: &Path) -> Option<MuseReport> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = super::apply_shared::read_config(path).ok()?;
     let root: serde_json::Value = serde_json::from_str(&text).ok()?;
     let root = root.as_object()?;
     let mcp_entry = ["mcpServers", "mcp_servers"].into_iter().find(|key| {
@@ -981,7 +981,7 @@ async fn plugin_reports(
                     .is_ok_and(|text| text.contains("ai-memory") && text.contains(" hook --event "))
                     .then_some(hooks);
                 let config = codex.join("config.toml");
-                report.settings_mcp = std::fs::read_to_string(&config)
+                report.settings_mcp = super::apply_shared::read_config(&config)
                     .ok()
                     .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
                     .is_some_and(|doc| {
@@ -1488,6 +1488,13 @@ mod tests {
         )
         .unwrap();
         let wired = muse_report(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        assert_eq!(
+            muse_report(&path).as_ref(),
+            Some(&wired),
+            "saved with a BOM"
+        );
         assert!(wired.hooks_wired);
         assert_eq!(wired.mcp_entry, Some("mcp_servers"));
         assert!(!wired.conflicting_server_maps);

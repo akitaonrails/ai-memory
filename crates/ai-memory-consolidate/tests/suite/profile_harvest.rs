@@ -1097,6 +1097,68 @@ async fn a_forgotten_entry_is_not_recreated_until_said_again() {
     assert_eq!(profile_pages(&fx, "_global").len(), 1);
 }
 
+/// Older harvests wrote numbered copies of stack statements. Forgetting a
+/// copy must leave the surviving page eligible for updates from old evidence.
+#[tokio::test]
+async fn forgetting_a_numbered_copy_keeps_the_surviving_entry_active() {
+    let fx = fixture().await;
+    let cfg = single_user();
+    let statement = "Always use Rust in every project.";
+    let alpha = project(&fx, "alpha").await;
+    prompt(&fx, alpha, statement, 1).await;
+    pass(&fx, &cfg).await;
+    let scope = ai_memory_store::lookup_global_scope(&fx.store.reader)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, ledger) = fx
+        .store
+        .reader
+        .profile_scope_pages(scope.workspace_id, scope.project_id)
+        .await
+        .unwrap();
+    let path = &ledger[0].path;
+    assert!(path.starts_with("profile/stack/"), "{path}");
+    // After a forget, only the copy's ledger row remains.
+    let mut copy = ledger[0].clone();
+    copy.path = path.replace(".md", "-10.md");
+    fx.store
+        .writer
+        .record_profile_entries(scope.workspace_id, scope.project_id, vec![copy])
+        .await
+        .unwrap();
+
+    let review = ai_memory_consolidate::profile::profile_review(&fx.store.reader, &cfg, None, None)
+        .await
+        .unwrap();
+    assert!(review.forgotten.is_empty(), "{review:?}");
+    assert_eq!(pass(&fx, &cfg).await.entries_unchanged, 1);
+
+    // A second project contributes evidence predating the copy's last write.
+    let beta = project(&fx, "beta").await;
+    prompt(&fx, beta, statement, 3).await;
+    let report = pass(&fx, &cfg).await;
+    assert_eq!(report.entries_written, 1, "{report:?}");
+    let pages = profile_pages(&fx, "_global");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(&pages[0].0, path);
+
+    // "Never" and "always" drop out of the topic key. A separate removal
+    // for the opposite ruling still blocks the group, even with a copy.
+    let mut opposite = ledger[0].clone();
+    opposite.path = path.replace("always-", "never-");
+    let forgotten = opposite.path.clone();
+    fx.store
+        .writer
+        .record_profile_entries(scope.workspace_id, scope.project_id, vec![opposite])
+        .await
+        .unwrap();
+    let review = ai_memory_consolidate::profile::profile_review(&fx.store.reader, &cfg, None, None)
+        .await
+        .unwrap();
+    assert_eq!(review.forgotten, [forgotten]);
+}
+
 /// An entry the harvester wrote stays its own after the scope grows past 200
 /// pages. The scope read stopped at 200 rows in path order, so an entry
 /// sorting after them looked deleted by the user and was reported forgotten

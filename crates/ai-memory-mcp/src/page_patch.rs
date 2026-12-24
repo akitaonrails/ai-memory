@@ -356,6 +356,23 @@ pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, Patch
     for change in merged.into_iter().rev() {
         result.replace_range(change.range, &change.replacement);
     }
+    // Content can introduce headings too, including a collision between
+    // separate edits. Check the merged Markdown so fences and comments are
+    // interpreted in context. Leave pre-existing duplicates alone.
+    let mut scanner = HeadingScanner::default();
+    let mut counts = HashMap::<String, usize>::new();
+    for (_, anchor) in result.lines().filter_map(|line| scanner.scan_line(line)) {
+        if anchor.is_empty() {
+            continue;
+        }
+        let normalized = normalize_anchor(&anchor);
+        let allowed = by_anchor.get(normalized.as_str()).map_or(1, Vec::len);
+        let count = counts.entry(normalized).or_default();
+        *count += 1;
+        if *count > allowed {
+            return Err(PatchError::HeadingExists(anchor));
+        }
+    }
     Ok(result)
 }
 
@@ -1015,6 +1032,65 @@ mod tests {
             apply(body, &edits),
             Err(PatchError::DuplicateTarget(_))
         ));
+    }
+
+    #[test]
+    fn patch_rejects_new_duplicate_headings_across_edit_content() {
+        let body = "# Status\n## Log\nold\n";
+        let append = |text: &str| PagePatchEdit::Append {
+            target: AppendTarget::Section,
+            anchor: Some("Log".into()),
+            content: text.into(),
+        };
+        let add = |text: &str| PagePatchEdit::AddSection {
+            anchor: "## Next steps".into(),
+            content: text.into(),
+        };
+        for edits in [
+            vec![PagePatchEdit::Append {
+                target: AppendTarget::EndOfPage,
+                anchor: None,
+                content: "### Log".into(),
+            }],
+            vec![append("## LOG\nnew")],
+            vec![add("## Next   steps\nnew")],
+            vec![append("### NEXT steps"), add("new")],
+            vec![add("new"), append("### NEXT steps")],
+        ] {
+            assert!(
+                matches!(apply(body, &edits), Err(PatchError::HeadingExists(_))),
+                "{edits:?}"
+            );
+        }
+
+        // Parse the finished Markdown. The heading in the example is literal,
+        // and an unrelated duplicate already in the source can stay.
+        let original = "# Status\n## Log\n## Day\n## Day\n";
+        let result = apply(
+            original,
+            &[append("~~~\n## LOG\n~~~"), add("<!--\n## Log\n-->")],
+        )
+        .unwrap();
+        assert!(result.contains("~~~\n## LOG\n~~~"));
+        assert!(result.contains("## Next steps"));
+    }
+
+    #[test]
+    fn patch_can_reuse_a_replaced_subheading_but_not_a_sibling() {
+        let body = "## One\n### Child\nold\n## Two\nother\n";
+        let replace = |name: &str| PagePatchEdit::ReplaceSection {
+            anchor: "One".into(),
+            section_sha256: one_hash(body),
+            content: format!("### {name}\nnew"),
+        };
+        assert_eq!(
+            apply(body, &[replace("Child")]).unwrap(),
+            body.replace("old", "new")
+        );
+        assert_eq!(
+            apply(body, &[replace("Two")]),
+            Err(PatchError::HeadingExists("Two".into()))
+        );
     }
 
     #[test]

@@ -43,9 +43,10 @@ use ai_memory_core::{NewWorkstreamEvent, WorkstreamEventKind, lower_hex};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::payload::BACKFILL_EXTENSION;
 use ai_memory_workstream::{
-    LaunchRoots, ManagedHarness, OVERSIZED_RECORD_LOSS, build_launch_plan_with_env,
-    export_transcript, export_transcript_delta, export_transcript_prompts, export_transcript_range,
-    find_native_session, list_native_sessions, wait_for_transcript_flush,
+    ExportedTranscriptPage, LaunchRoots, ManagedHarness, OVERSIZED_RECORD_LOSS,
+    build_launch_plan_with_env, export_transcript_delta_page, export_transcript_page,
+    export_transcript_prompts, export_transcript_range, find_native_session, list_native_sessions,
+    wait_for_transcript_flush,
 };
 
 use super::doctor::{SCANNED_HARNESSES, relocated_session_dir};
@@ -56,8 +57,16 @@ use crate::http_client::{ServerEndpoint, get_json, http_client, post_json};
 
 /// Circuit breaker on total imported events across the whole bootstrap. Once
 /// reached, no further sessions are started; the remaining sessions are
-/// reported as skipped rather than partially imported.
+/// reported as skipped. A session that would cross the remaining budget
+/// imports what fits and reports where it stopped.
 const MAX_EVENTS_TOTAL: usize = 50_000;
+
+/// Upper bound on pages read while backfilling one native session.
+const MAX_BACKFILL_PAGES_PER_SESSION: usize = 16;
+
+/// Upper bound on serialized hook payload bytes buffered for one backfilled
+/// session.
+const MAX_BACKFILL_BYTES_PER_SESSION: usize = 128 * 1024 * 1024;
 
 /// Newest local sessions to enumerate per harness before applying `--max-sessions`.
 const PER_HARNESS_SCAN_LIMIT: usize = 200;
@@ -461,6 +470,7 @@ async fn run_in(config: &Config, args: crate::cli::BackfillArgs, cwd: PathBuf) -
             &capture,
             &session,
             session_dir.as_deref(),
+            MAX_EVENTS_TOTAL - report.imported_events,
         )
         .await
         {
@@ -783,6 +793,7 @@ async fn import_one(
         capture,
         session,
         session_dir.as_deref(),
+        MAX_EVENTS_TOTAL,
     )
     .await
 }
@@ -817,6 +828,7 @@ async fn import_one_with_session_dir(
     capture: &TranscriptCapture,
     session: &SessionRef,
     session_dir: Option<&Path>,
+    max_events: usize,
 ) -> Result<usize> {
     import_exact_session(
         endpoint,
@@ -829,6 +841,7 @@ async fn import_one_with_session_dir(
         session_dir,
         None,
         capture,
+        max_events,
     )
     .await
 }
@@ -890,23 +903,41 @@ pub(crate) async fn import_exact_session(
     session_dir: Option<&Path>,
     source_cursor: Option<&str>,
     capture: &TranscriptCapture,
+    max_events: usize,
 ) -> Result<usize> {
     let _ = wait_for_transcript_flush(harness, home, cwd, session_dir, native_session_id).await;
-    let transcript = if let Some(cursor) = source_cursor {
-        export_transcript_delta(harness, home, cwd, session_dir, native_session_id, cursor).await
-    } else {
-        export_transcript(harness, home, cwd, session_dir, native_session_id, None).await
-    }
-    .with_context(|| format!("reading the {} transcript", harness.as_str()))?;
-    import_exported_transcript(
+    import_transcript_pages_with_budget(
         endpoint,
         workspace,
         project,
         harness,
         native_session_id,
         None,
-        transcript,
+        source_cursor,
         capture,
+        BackfillPageBudget {
+            max_events,
+            ..BackfillPageBudget::DEFAULT
+        },
+        |cursor| {
+            let cursor = cursor.map(str::to_owned);
+            async move {
+                if let Some(cursor) = cursor.as_deref() {
+                    export_transcript_delta_page(
+                        harness,
+                        home,
+                        cwd,
+                        session_dir,
+                        native_session_id,
+                        cursor,
+                    )
+                    .await
+                } else {
+                    export_transcript_page(harness, home, cwd, session_dir, native_session_id, None)
+                        .await
+                }
+            }
+        },
     )
     .await
 }
@@ -922,12 +953,203 @@ async fn import_exported_transcript(
     transcript: ai_memory_workstream::ExportedTranscript,
     capture: &TranscriptCapture,
 ) -> Result<usize> {
+    let mut page = Some(ExportedTranscriptPage {
+        transcript,
+        has_more: false,
+    });
+    import_transcript_pages(
+        endpoint,
+        workspace,
+        project,
+        harness,
+        native_session_id,
+        recovery_interval_id,
+        None,
+        capture,
+        |_| {
+            let next = page.take().unwrap_or_default();
+            async move { Ok(next) }
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct OccurredAtTracker {
+    seen_any: bool,
+    first_valid: Option<jiff::Timestamp>,
+    last_valid: Option<jiff::Timestamp>,
+    earliest: Option<jiff::Timestamp>,
+    latest: Option<jiff::Timestamp>,
+}
+
+impl OccurredAtTracker {
+    fn observe(&mut self, raw: Option<&str>) -> Option<jiff::Timestamp> {
+        self.seen_any = true;
+        if let Some(ts) = raw.and_then(|s| s.parse::<jiff::Timestamp>().ok()) {
+            if self.first_valid.is_none() {
+                self.first_valid = Some(ts);
+            }
+            self.last_valid = Some(ts);
+            self.earliest = Some(self.earliest.map_or(ts, |m| m.min(ts)));
+            self.latest = Some(self.latest.map_or(ts, |m| m.max(ts)));
+        }
+        self.last_valid
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LeadingTimestampSource {
+    General,
+    Prompt,
+}
+
+/// Incremental equivalent of [`resolve_import_occurred_at`] across transcript
+/// pages: forward-inherits timestamps across page boundaries, tracks leading
+/// events that need backfill once a first valid timestamp appears, and
+/// computes session-wide `earliest` and `latest` boundary times.
+struct ImportOccurredAtTracker {
+    harness: ManagedHarness,
+    general: OccurredAtTracker,
+    prompts: OccurredAtTracker,
+}
+
+impl ImportOccurredAtTracker {
+    fn new(harness: ManagedHarness) -> Self {
+        Self {
+            harness,
+            general: OccurredAtTracker::default(),
+            prompts: OccurredAtTracker::default(),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        event: &NewWorkstreamEvent,
+    ) -> std::result::Result<jiff::Timestamp, LeadingTimestampSource> {
+        let general = self.general.observe(event.occurred_at.as_deref());
+        if self.harness == ManagedHarness::Antigravity
+            && event.kind == WorkstreamEventKind::Message
+            && event.role.as_deref() == Some("user")
+        {
+            self.prompts
+                .observe(event.occurred_at.as_deref())
+                .ok_or(LeadingTimestampSource::Prompt)
+        } else {
+            general.ok_or(LeadingTimestampSource::General)
+        }
+    }
+
+    fn first_valid(&self, source: LeadingTimestampSource) -> Option<String> {
+        match source {
+            LeadingTimestampSource::General => self.general.first_valid.map(|t| t.to_string()),
+            LeadingTimestampSource::Prompt => self.prompts.first_valid.map(|t| t.to_string()),
+        }
+    }
+
+    fn boundaries(&self) -> (Option<String>, Option<String>) {
+        let tracker = if self.harness == ManagedHarness::Antigravity && self.prompts.seen_any {
+            &self.prompts
+        } else {
+            &self.general
+        };
+        (
+            tracker.earliest.map(|t| t.to_string()),
+            tracker.latest.map(|t| t.to_string()),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BackfillPageBudget {
+    max_pages: usize,
+    max_events: usize,
+    max_bytes: usize,
+}
+
+impl BackfillPageBudget {
+    const DEFAULT: Self = Self {
+        max_pages: MAX_BACKFILL_PAGES_PER_SESSION,
+        max_events: MAX_EVENTS_TOTAL,
+        max_bytes: MAX_BACKFILL_BYTES_PER_SESSION,
+    };
+}
+
+/// The per-session cap a backfill stopped at. What fit is still imported
+/// (`docs/design-boot-backfill.md` §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackfillLimit {
+    Pages(usize),
+    Events(usize),
+    Bytes(usize),
+}
+
+fn cursor_is_at_zero_offset(cursor: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(cursor)
+        .ok()
+        .and_then(|value| value.get("offset")?.as_u64())
+        == Some(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_transcript_pages<F, Fut>(
+    endpoint: &ServerEndpoint,
+    workspace: &str,
+    project: &str,
+    harness: ManagedHarness,
+    native_session_id: &str,
+    recovery_interval_id: Option<&str>,
+    initial_cursor: Option<&str>,
+    capture: &TranscriptCapture,
+    fetch_page: F,
+) -> Result<usize>
+where
+    F: FnMut(Option<&str>) -> Fut,
+    Fut: std::future::Future<Output = Result<ExportedTranscriptPage>>,
+{
+    import_transcript_pages_with_budget(
+        endpoint,
+        workspace,
+        project,
+        harness,
+        native_session_id,
+        recovery_interval_id,
+        initial_cursor,
+        capture,
+        BackfillPageBudget::DEFAULT,
+        fetch_page,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_transcript_pages_with_budget<F, Fut>(
+    endpoint: &ServerEndpoint,
+    workspace: &str,
+    project: &str,
+    harness: ManagedHarness,
+    native_session_id: &str,
+    recovery_interval_id: Option<&str>,
+    initial_cursor: Option<&str>,
+    capture: &TranscriptCapture,
+    budget: BackfillPageBudget,
+    mut fetch_page: F,
+) -> Result<usize>
+where
+    F: FnMut(Option<&str>) -> Fut,
+    Fut: std::future::Future<Output = Result<ExportedTranscriptPage>>,
+{
     let i18n = &endpoint.i18n;
     let sid = native_session_id;
     let agent = harness.agent_kind().as_str();
-    let resolved = resolve_import_occurred_at(harness, &transcript.events);
-    let mut items = Vec::with_capacity(transcript.events.len() + 2);
-    items.push(hook_item(
+    let mut capture_state = capture.session_state();
+    if capture_state.is_dropped_codex_memory_agent() {
+        return Ok(0);
+    }
+    let mut timestamps = ImportOccurredAtTracker::new(harness);
+    // Reserve index 0 for `session-start` so its `occurred_at` carries the
+    // earliest timestamp observed across every page.
+    let start_item = hook_item(
         endpoint,
         workspace,
         project,
@@ -936,36 +1158,109 @@ async fn import_exported_transcript(
         sid,
         &replay_ingest_key(recovery_interval_id, sid, "session-start", "boundary"),
         None,
-        serde_json::json!({ "session_id": sid, "occurred_at": resolved.earliest }),
-    )?);
+        serde_json::json!({ "session_id": sid, "occurred_at": Option::<String>::None }),
+    )?;
+    let mut buffered_bytes = serde_json::to_vec(&start_item)?.len();
+    let mut items = vec![start_item];
+    let mut leading_items: Vec<(usize, LeadingTimestampSource)> = Vec::new();
     let mut content = 0usize;
-    let captures = capture.decide(&transcript.events);
-    for ((event, occurred_at), capture) in transcript
-        .events
-        .iter()
-        .zip(&resolved.per_event)
-        .zip(&captures)
-    {
-        if let Some(mapped) = map_event(
-            recovery_interval_id,
-            sid,
-            event,
-            occurred_at.as_deref(),
-            capture,
-        ) {
-            items.push(hook_item(
-                endpoint,
-                workspace,
-                project,
-                agent,
-                &mapped.event,
-                sid,
-                &mapped.ingest_key,
-                mapped.source_event.as_deref(),
-                mapped.body,
-            )?);
-            content += 1;
+    let mut total_events = 0usize;
+    let mut pages = 0usize;
+    let mut skipped = 0usize;
+    let mut cursor = initial_cursor.map(str::to_owned);
+    let mut seen_cursors = std::collections::HashSet::new();
+    if let Some(initial) = cursor.as_ref() {
+        seen_cursors.insert(initial.clone());
+    }
+
+    let mut truncated = None;
+
+    'pages: loop {
+        pages += 1;
+        let mut page = fetch_page(cursor.as_deref())
+            .await
+            .with_context(|| format!("reading the {} transcript", harness.as_str()))?;
+        let remaining = budget.max_events.saturating_sub(total_events);
+        if page.transcript.events.len() > remaining {
+            page.transcript.events.truncate(remaining);
+            truncated = Some(BackfillLimit::Events(budget.max_events));
         }
+        total_events += page.transcript.events.len();
+        skipped += page
+            .transcript
+            .losses
+            .iter()
+            .filter(|loss| loss.starts_with(OVERSIZED_RECORD_LOSS))
+            .count();
+        let captures = capture.decide_stateful(&mut capture_state, &page.transcript.events);
+        if capture_state.is_dropped_codex_memory_agent() {
+            return Ok(0);
+        }
+        for (event, decision) in page.transcript.events.iter().zip(&captures) {
+            let occurred_at = timestamps.observe(event);
+            let occurred_at_str = occurred_at.as_ref().ok().map(ToString::to_string);
+            if let Some(mapped) = map_event(
+                recovery_interval_id,
+                sid,
+                event,
+                occurred_at_str.as_deref(),
+                decision,
+            ) {
+                let item = hook_item(
+                    endpoint,
+                    workspace,
+                    project,
+                    agent,
+                    &mapped.event,
+                    sid,
+                    &mapped.ingest_key,
+                    mapped.source_event.as_deref(),
+                    mapped.body,
+                )?;
+                let item_bytes = serde_json::to_vec(&item)?.len();
+                if buffered_bytes.saturating_add(item_bytes) > budget.max_bytes {
+                    truncated = Some(BackfillLimit::Bytes(budget.max_bytes));
+                    break 'pages;
+                }
+                buffered_bytes += item_bytes;
+                let idx = items.len();
+                items.push(item);
+                if let Err(source) = occurred_at {
+                    leading_items.push((idx, source));
+                }
+                content += 1;
+            }
+        }
+        if truncated.is_some() || !page.has_more {
+            break;
+        }
+        if pages == budget.max_pages {
+            truncated = Some(BackfillLimit::Pages(budget.max_pages));
+            break;
+        }
+        let Some(next_cursor) = page.transcript.source_cursor else {
+            bail!("native transcript pagination did not advance its cursor");
+        };
+        if next_cursor.is_empty()
+            || (cursor.is_none() && cursor_is_at_zero_offset(&next_cursor))
+            || !seen_cursors.insert(next_cursor.clone())
+        {
+            bail!("native transcript pagination did not advance its cursor");
+        }
+        cursor = Some(next_cursor);
+    }
+
+    for (idx, source) in leading_items {
+        if let Some(ts) = timestamps.first_valid(source)
+            && let Some(object) = items[idx].body.as_object_mut()
+        {
+            object.insert("occurred_at".into(), ts.into());
+        }
+    }
+
+    let (earliest, latest) = timestamps.boundaries();
+    if let Some(object) = items[0].body.as_object_mut() {
+        object.insert("occurred_at".into(), earliest.into());
     }
     items.push(hook_item(
         endpoint,
@@ -976,20 +1271,55 @@ async fn import_exported_transcript(
         sid,
         &replay_ingest_key(recovery_interval_id, sid, "session-end", "boundary"),
         None,
-        serde_json::json!({ "session_id": sid, "occurred_at": resolved.latest }),
+        serde_json::json!({ "session_id": sid, "occurred_at": latest }),
     )?);
 
     post_hook_items(endpoint, &items).await?;
     // The import is partial by design here, so it is reported on stderr even
     // under `--quiet`: the automatic worker's stderr is the operator's log.
-    let skipped = transcript
-        .losses
-        .iter()
-        .filter(|loss| loss.starts_with(OVERSIZED_RECORD_LOSS))
-        .count();
     if skipped > 0 {
         eprintln!(
-            "{}", i18n.format("cli-backfill-ai-memory-session-skipped-skipped-oversized-transcript-record-s-the-rest-was", &[("value0", harness.as_str().to_string()), ("value1", run::display_session_id(display_id(sid)).to_string()), ("value2", format!("{}", skipped))]));
+            "{}",
+            i18n.format(
+                "cli-backfill-ai-memory-session-skipped-skipped-oversized-transcript-record-s-the-rest-was",
+                &[
+                    ("value0", harness.as_str().to_string()),
+                    (
+                        "value1",
+                        run::display_session_id(display_id(sid)).to_string()
+                    ),
+                    ("value2", format!("{}", skipped))
+                ]
+            )
+        );
+    }
+    if let Some(limit) = truncated {
+        let (key, limit) = match limit {
+            BackfillLimit::Pages(limit) => {
+                ("cli-backfill-session-stopped-at-the-page-limit", limit)
+            }
+            BackfillLimit::Events(limit) => {
+                ("cli-backfill-session-stopped-at-the-event-limit", limit)
+            }
+            BackfillLimit::Bytes(limit) => {
+                ("cli-backfill-session-stopped-at-the-byte-limit", limit)
+            }
+        };
+        eprintln!(
+            "{}",
+            i18n.format(
+                key,
+                &[
+                    ("value0", harness.as_str().to_string()),
+                    (
+                        "value1",
+                        run::display_session_id(display_id(sid)).to_string()
+                    ),
+                    ("value2", content.to_string()),
+                    ("value3", limit.to_string()),
+                ]
+            )
+        );
     }
     Ok(content)
 }
@@ -1085,9 +1415,11 @@ struct ResolvedOccurredAt {
     /// A transcript is not guaranteed to be time-sorted (a reordered or
     /// clock-skewed import), so the first *entry* is not reliably the
     /// earliest *time*.
+    #[cfg(test)]
     earliest: Option<String>,
     /// The latest valid event time — the session-end's `occurred_at`, same
     /// reasoning as `earliest`.
+    #[cfg(test)]
     latest: Option<String>,
 }
 
@@ -1099,90 +1431,32 @@ fn resolve_import_occurred_at(
     harness: ManagedHarness,
     events: &[NewWorkstreamEvent],
 ) -> ResolvedOccurredAt {
-    let mut resolved = resolve_occurred_at(events);
-    if harness == ManagedHarness::Antigravity {
-        let prompts: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event.kind == WorkstreamEventKind::Message && event.role.as_deref() == Some("user")
-            })
-            .cloned()
-            .collect();
-        if !prompts.is_empty() {
-            let previous = resolve_occurred_at(&prompts);
-            resolved.earliest = previous.earliest;
-            resolved.latest = previous.latest;
-            for ((index, _), occurred_at) in events
-                .iter()
-                .enumerate()
-                .filter(|(_, event)| {
-                    event.kind == WorkstreamEventKind::Message
-                        && event.role.as_deref() == Some("user")
-                })
-                .zip(previous.per_event)
-            {
-                resolved.per_event[index] = occurred_at;
-            }
-        }
+    let mut tracker = ImportOccurredAtTracker::new(harness);
+    let mut observed = Vec::with_capacity(events.len());
+    for event in events {
+        observed.push(tracker.observe(event));
     }
-    resolved
-}
-
-/// Resolve each event's effective `occurred_at`, letting one missing or
-/// unparsable own timestamp inherit the nearest preceding *valid* one; an
-/// event before the first valid timestamp inherits that first one instead of
-/// staying unresolved (there is nothing earlier to inherit from). A value
-/// that fails to parse as RFC 3339 is treated exactly like a missing one — it
-/// never reaches the hook body, so a malformed transcript timestamp cannot
-/// masquerade as a validated one downstream.
-fn resolve_occurred_at(events: &[NewWorkstreamEvent]) -> ResolvedOccurredAt {
-    let valid: Vec<Option<jiff::Timestamp>> = events
-        .iter()
-        .map(|event| {
-            event
-                .occurred_at
-                .as_deref()
-                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+    let per_event = observed
+        .into_iter()
+        .map(|entry| match entry {
+            Ok(ts) => Some(ts.to_string()),
+            Err(source) => tracker.first_valid(source),
         })
         .collect();
-
-    let mut per_event: Vec<Option<jiff::Timestamp>> = Vec::with_capacity(events.len());
-    let mut last_valid: Option<jiff::Timestamp> = None;
-    for ts in &valid {
-        if ts.is_some() {
-            last_valid = *ts;
-        }
-        per_event.push(last_valid);
-    }
-    // Backward-fill the leading gap: events before the first valid timestamp
-    // had nothing preceding them to inherit above.
-    if let Some(first_valid) = valid.iter().copied().flatten().next() {
-        for slot in per_event.iter_mut() {
-            match slot {
-                Some(_) => break,
-                None => *slot = Some(first_valid),
-            }
-        }
-    }
-
-    let (earliest, latest) = valid.into_iter().flatten().fold(
-        (None, None),
-        |(min, max): (Option<jiff::Timestamp>, Option<jiff::Timestamp>), ts| {
-            (
-                Some(min.map_or(ts, |m| m.min(ts))),
-                Some(max.map_or(ts, |m| m.max(ts))),
-            )
-        },
-    );
-
+    #[cfg(test)]
+    let (earliest, latest) = tracker.boundaries();
     ResolvedOccurredAt {
-        per_event: per_event
-            .into_iter()
-            .map(|ts| ts.map(|t| t.to_string()))
-            .collect(),
-        earliest: earliest.map(|t| t.to_string()),
-        latest: latest.map(|t| t.to_string()),
+        per_event,
+        #[cfg(test)]
+        earliest,
+        #[cfg(test)]
+        latest,
     }
+}
+
+#[cfg(test)]
+fn resolve_occurred_at(events: &[NewWorkstreamEvent]) -> ResolvedOccurredAt {
+    resolve_import_occurred_at(ManagedHarness::Claude, events)
 }
 
 /// A transcript event mapped to its `/hook` shape.
@@ -3885,5 +4159,1008 @@ mod tests {
             claim_inflight(&config.data_dir, &cwd).is_some(),
             "free for the next run"
         );
+    }
+
+    fn hook_query_pair(item: &serde_json::Value, key: &str) -> Option<String> {
+        let url = item["url"].as_str()?;
+        reqwest::Url::parse(url)
+            .ok()?
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    }
+
+    async fn mock_hook_batch_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let posted = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = posted.clone();
+        let app = Router::new().route(
+            "/hook/batch",
+            post(
+                move |axum::Json(items): axum::Json<Vec<serde_json::Value>>| {
+                    let captured = captured.clone();
+                    async move {
+                        let accepted = items.len();
+                        captured.lock().unwrap().extend(items);
+                        let results: Vec<_> = (0..accepted)
+                            .map(|index| serde_json::json!({ "index": index, "outcome": "stored" }))
+                            .collect();
+                        axum::Json(serde_json::json!({ "accepted": accepted, "results": results }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), posted, server)
+    }
+
+    /// The bootstrap hands each session what remains of its event total; a
+    /// session past that imports the oldest events that fit (#3212).
+    #[tokio::test]
+    async fn import_exact_session_stops_at_the_remaining_event_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let sid = "11111111-2222-4333-8444-666666666666";
+        let session_file = home
+            .path()
+            .join(".claude/projects")
+            .join(ai_memory_workstream::claude_project_dir_name(repo.path()))
+            .join(format!("{sid}.jsonl"));
+        std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+        let records: String = (0..5)
+            .map(|index| {
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("u-{index}"),
+                    "sessionId": sid,
+                    "cwd": repo.path(),
+                    "timestamp": "2026-09-01T09:00:00Z",
+                    "message": { "role": "user", "content": format!("prompt {index}") },
+                })
+                .to_string()
+                    + "\n"
+            })
+            .collect();
+        std::fs::write(&session_file, records).unwrap();
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+        let (base_url, posted, server) = mock_hook_batch_server().await;
+        let endpoint = ServerEndpoint::for_hook_target(base_url, None);
+
+        let imported = import_exact_session(
+            &endpoint,
+            "ws",
+            "proj",
+            home.path(),
+            repo.path(),
+            ManagedHarness::Claude,
+            sid,
+            None,
+            None,
+            &capture,
+            3,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(imported, 3);
+        let items = posted.lock().unwrap();
+        let prompts: Vec<_> = items
+            .iter()
+            .filter_map(|item| item["body"]["prompt"].as_str())
+            .collect();
+        assert_eq!(prompts, ["prompt 0", "prompt 1", "prompt 2"]);
+        assert_eq!(items.len(), 5, "one session-start and one session-end");
+    }
+
+    /// #3212: transcripts with more than 4,096 events must be paged cleanly:
+    /// one `session-start` and one `session-end`, stateful tool-call capture
+    /// pairing and timestamp inheritance across page boundaries, and identical
+    /// ingest keys on retry.
+    #[tokio::test]
+    async fn import_exact_session_pages_past_the_4096_event_limit() {
+        use std::io::Write as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"docs/adr/**\"]\n",
+        )
+        .unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let session_file = home
+            .path()
+            .join(".claude/projects")
+            .join(ai_memory_workstream::claude_project_dir_name(repo.path()))
+            .join(format!("{sid}.jsonl"));
+        std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+
+        let adr_path = repo.path().join("docs/adr/secret.md");
+        let pub_path = repo.path().join("src/lib.rs");
+        {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&session_file).unwrap());
+            let write_record = |file: &mut std::io::BufWriter<std::fs::File>,
+                                uuid: &str,
+                                role: &str,
+                                timestamp: Option<&str>,
+                                content: serde_json::Value| {
+                let mut record = serde_json::json!({
+                    "type": role,
+                    "uuid": uuid,
+                    "sessionId": sid,
+                    "cwd": repo.path(),
+                    "message": { "role": role, "content": content },
+                });
+                if let Some(ts) = timestamp {
+                    record["timestamp"] = ts.into();
+                }
+                writeln!(file, "{record}").unwrap();
+            };
+
+            // Event 0: missing timestamp -> must backfill from event 1.
+            write_record(&mut file, "u-0000", "user", None, "leading prompt".into());
+            // Event 1: earliest valid timestamp in the session.
+            write_record(
+                &mut file,
+                "u-0001",
+                "user",
+                Some("2026-09-01T09:00:00Z"),
+                "prompt 1".into(),
+            );
+            // Events 2..4094: fill page 1 up to 4,094 prompt events.
+            for index in 2..4_094 {
+                write_record(
+                    &mut file,
+                    &format!("u-{index:04}"),
+                    "user",
+                    Some("2026-09-01T09:30:00Z"),
+                    format!("prompt {index}").into(),
+                );
+            }
+            // Event 4094 (4,095th, page 1): excluded Read call.
+            write_record(
+                &mut file,
+                "a-4094",
+                "assistant",
+                Some("2026-09-01T10:00:10Z"),
+                serde_json::json!([{
+                    "type": "tool_use",
+                    "id": "toolu_adr",
+                    "name": "Read",
+                    "input": { "file_path": adr_path },
+                }]),
+            );
+            // Event 4095 (4,096th, final event of page 1): public Read call.
+            write_record(
+                &mut file,
+                "a-4095",
+                "assistant",
+                Some("2026-09-01T10:00:20Z"),
+                serde_json::json!([{
+                    "type": "tool_use",
+                    "id": "toolu_pub",
+                    "name": "Read",
+                    "input": { "file_path": pub_path },
+                }]),
+            );
+            // Event 4096 (4,097th, first event of page 2): excluded tool result
+            // with no timestamp -> must be dropped via cross-page capture state.
+            write_record(
+                &mut file,
+                "u-4096",
+                "user",
+                None,
+                serde_json::json!([{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_adr",
+                    "content": "ADRSENTINEL private decision",
+                }]),
+            );
+            // Event 4097 (4,098th, second event of page 2): public tool result
+            // with no timestamp -> must be kept via cross-page capture state
+            // and inherit 10:00:20Z from the end of page 1.
+            write_record(
+                &mut file,
+                "u-4097",
+                "user",
+                None,
+                serde_json::json!([{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_pub",
+                    "content": "PUBLICCONTROL page 2 output",
+                }]),
+            );
+            // Event 4098 (4,099th, page 2): latest timestamp in the session.
+            write_record(
+                &mut file,
+                "a-4098",
+                "assistant",
+                Some("2026-09-01T10:00:30Z"),
+                "final page 2 answer".into(),
+            );
+            file.flush().unwrap();
+        }
+
+        let (base_url, posted, server) = mock_hook_batch_server().await;
+        let endpoint = ServerEndpoint::for_hook_target(base_url, None);
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+
+        let first_count = import_exact_session(
+            &endpoint,
+            "ws",
+            "proj",
+            home.path(),
+            repo.path(),
+            ManagedHarness::Claude,
+            sid,
+            None,
+            None,
+            &capture,
+            MAX_EVENTS_TOTAL,
+        )
+        .await
+        .unwrap();
+        // 4,094 prompts + 1 public call + 1 public result + 1 final assistant;
+        // the excluded call and its page-2 result are both dropped.
+        assert_eq!(first_count, 4_097);
+
+        let first_items = std::mem::take(&mut *posted.lock().unwrap());
+        assert_eq!(first_items.len(), 4_097 + 2);
+
+        let starts: Vec<_> = first_items
+            .iter()
+            .filter(|item| hook_query_pair(item, "event").as_deref() == Some("session-start"))
+            .collect();
+        let ends: Vec<_> = first_items
+            .iter()
+            .filter(|item| hook_query_pair(item, "event").as_deref() == Some("session-end"))
+            .collect();
+        assert_eq!(starts.len(), 1, "exactly one session-start across pages");
+        assert_eq!(ends.len(), 1, "exactly one session-end across pages");
+        assert_eq!(starts[0]["body"]["occurred_at"], "2026-09-01T09:00:00Z");
+        assert_eq!(ends[0]["body"]["occurred_at"], "2026-09-01T10:00:30Z");
+        assert_eq!(
+            first_items[1]["body"]["occurred_at"], "2026-09-01T09:00:00Z",
+            "leading event without timestamp inherits first valid timestamp"
+        );
+
+        let dumped = serde_json::to_string(&first_items).unwrap();
+        assert!(
+            !dumped.contains("ADRSENTINEL"),
+            "excluded page-2 tool result must be dropped via page-1 call state"
+        );
+        assert!(
+            !dumped.contains("secret.md"),
+            "excluded page-1 tool call must be dropped"
+        );
+
+        let public_result = first_items
+            .iter()
+            .find(|item| {
+                item["body"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("PUBLICCONTROL page 2 output"))
+            })
+            .expect("page-2 tool result paired with page-1 public call must be kept");
+        assert_eq!(
+            hook_query_pair(public_result, "event").as_deref(),
+            Some("backfill.tool_result")
+        );
+        assert_eq!(
+            public_result["body"]["occurred_at"], "2026-09-01T10:00:20Z",
+            "page-2 event without timestamp must inherit from page 1"
+        );
+        assert!(
+            first_items.iter().any(|item| {
+                item["body"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("final page 2 answer"))
+            }),
+            "final page-2 message must be imported"
+        );
+
+        // Retrying the same session must emit identical ingest keys in order.
+        let retry_count = import_exact_session(
+            &endpoint,
+            "ws",
+            "proj",
+            home.path(),
+            repo.path(),
+            ManagedHarness::Claude,
+            sid,
+            None,
+            None,
+            &capture,
+            MAX_EVENTS_TOTAL,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_count, first_count);
+        let retry_items = std::mem::take(&mut *posted.lock().unwrap());
+        let keys = |items: &[serde_json::Value]| -> Vec<(String, String)> {
+            items
+                .iter()
+                .map(|item| {
+                    let event = hook_query_pair(item, "event").expect("event query param");
+                    let key = hook_query_pair(item, "ingest_key").expect("ingest_key query param");
+                    assert!(!key.is_empty(), "ingest_key must be non-empty");
+                    (event, key)
+                })
+                .collect()
+        };
+        let first_keys = keys(&first_items);
+        let unique_keys: std::collections::HashSet<&str> =
+            first_keys.iter().map(|(_, key)| key.as_str()).collect();
+        assert_eq!(
+            unique_keys.len(),
+            first_items.len(),
+            "every posted item in one session must carry a distinct ingest_key"
+        );
+        assert_eq!(first_keys, keys(&retry_items));
+        server.abort();
+    }
+
+    /// End-to-end verification against the real `ai_memory_hooks::hook_router`
+    /// and SQLite `Store`: a >4,096-event transcript imports into one session
+    /// across pages, and a full retry acknowledges every item as `replayed` /
+    /// `ignored_end` without duplicating observations (#3212).
+    #[tokio::test]
+    async fn import_exact_session_real_hook_router_replays_over_4096_events_idempotently() {
+        use ai_memory_core::{ActiveProject, IngestMetrics, Sanitizer, SessionId};
+        use ai_memory_hooks::{
+            CwdProbes, HookState, IngestGates, IngestRateLimiter, ProjectCacheStore, SessionAgents,
+            SubagentSessionSet, hook_router,
+        };
+        use ai_memory_store::Store;
+        use ai_memory_wiki::Wiki;
+        use std::io::Write as _;
+        use std::sync::{Arc, Mutex};
+        use tower::ServiceExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let workspace_id = store.writer.get_or_create_workspace("ws").await.unwrap();
+        let project_id = store
+            .writer
+            .get_or_create_project(workspace_id, "project", None)
+            .await
+            .unwrap();
+        let state = HookState {
+            workspace_id,
+            project_id,
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki: Wiki::new(temp.path(), store.writer.clone()).unwrap(),
+            consolidator: None,
+            sanitizer: Sanitizer::default(),
+            project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+            active_project: ActiveProject::new(),
+            ingest_metrics: Arc::new(IngestMetrics::default()),
+            ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
+            ingest_gates: IngestGates::default(),
+            session_agents: SessionAgents::default(),
+            project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+            cwd_probes: CwdProbes::default(),
+            ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::disabled())),
+            consolidate_on_session_end: false,
+            session_consolidation_notify: None,
+            profile_notify: None,
+            capture_assistant_enabled: false,
+            assistant_excerpt_max_bytes: ai_memory_hooks::ASSISTANT_EXCERPT_MAX_BYTES,
+            claim_handoff_on_session_start: true,
+            deliver_handoff_on_session_start: true,
+            deliver_recovery_on_session_start: true,
+            create_handoff_on_session_end: false,
+            subagent_sessions: Arc::new(tokio::sync::Mutex::new(SubagentSessionSet::default())),
+            home_dir: None,
+            trusted_proxy_identity: false,
+            per_user_slots: false,
+            mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+            profile: ai_memory_core::profile::ProfileSettings::default(),
+            ingest_drop_list: ai_memory_hooks::IngestDropList::default(),
+            record_tool_names: false,
+            skip_wiki_checkpoints: false,
+            index_file_paths: false,
+        };
+
+        let outcomes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = outcomes.clone();
+        let inner = hook_router(state);
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let inner = inner.clone();
+            let recorded = recorded.clone();
+            async move {
+                let response = inner.oneshot(request).await.unwrap();
+                let (parts, body) = response.into_parts();
+                let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                if let Ok(ack) = serde_json::from_slice::<HookBatchAck>(&bytes) {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .extend(ack.results.into_iter().map(|r| r.outcome));
+                }
+                axum::http::Response::from_parts(parts, axum::body::Body::from(bytes))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let sid = "22222222-3333-4444-8555-666666666666";
+        let session_file = home
+            .path()
+            .join(".claude/projects")
+            .join(ai_memory_workstream::claude_project_dir_name(repo.path()))
+            .join(format!("{sid}.jsonl"));
+        std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+        {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&session_file).unwrap());
+            for index in 0..4_098 {
+                let record = serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("u-{index:04}"),
+                    "sessionId": sid,
+                    "cwd": repo.path(),
+                    "timestamp": "2026-09-01T10:00:00Z",
+                    "message": { "role": "user", "content": format!("real router prompt {index}") },
+                });
+                writeln!(file, "{record}").unwrap();
+            }
+            file.flush().unwrap();
+        }
+
+        let endpoint = ServerEndpoint::for_hook_target(format!("http://{address}"), None);
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+
+        let first = import_exact_session(
+            &endpoint,
+            "ws",
+            "project",
+            home.path(),
+            repo.path(),
+            ManagedHarness::Claude,
+            sid,
+            None,
+            None,
+            &capture,
+            MAX_EVENTS_TOTAL,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, 4_098);
+        let first_outcomes = std::mem::take(&mut *outcomes.lock().unwrap());
+        assert_eq!(first_outcomes.len(), 4_098 + 2);
+        assert!(first_outcomes.iter().all(|o| o == "stored"));
+
+        let stored_after_first = store
+            .reader
+            .observations_for_session(SessionId::from_native(sid))
+            .await
+            .unwrap();
+        assert_eq!(stored_after_first.len(), 4_098 + 2);
+
+        // Retry against the real hook router: every item must replay cleanly
+        // and leave the single session's observation count unchanged.
+        let second = import_exact_session(
+            &endpoint,
+            "ws",
+            "project",
+            home.path(),
+            repo.path(),
+            ManagedHarness::Claude,
+            sid,
+            None,
+            None,
+            &capture,
+            MAX_EVENTS_TOTAL,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, 4_098);
+        let second_outcomes = std::mem::take(&mut *outcomes.lock().unwrap());
+        assert_eq!(second_outcomes.len(), 4_098 + 2);
+        assert!(
+            !second_outcomes.iter().any(|o| o == "stored"),
+            "retry must not store duplicate observations"
+        );
+        assert_eq!(
+            second_outcomes
+                .iter()
+                .filter(|o| o.as_str() == "replayed")
+                .count(),
+            4_099
+        );
+        assert_eq!(
+            second_outcomes
+                .iter()
+                .filter(|o| o.as_str() == "ignored_end")
+                .count(),
+            1
+        );
+
+        let stored_after_retry = store
+            .reader
+            .observations_for_session(SessionId::from_native(sid))
+            .await
+            .unwrap();
+        assert_eq!(stored_after_retry.len(), stored_after_first.len());
+        let sessions = store
+            .reader
+            .sessions_for_scope(
+                workspace_id,
+                project_id,
+                ai_memory_core::OwnerFilter::Any,
+                true,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sessions.len(), 1, "exactly one session synthesized");
+        server.abort();
+    }
+
+    /// Codex's background memory-writing agent (#1674) detected on a later page
+    /// must stop paging immediately and post zero items (never a phantom empty
+    /// `[session-start, session-end]` session).
+    #[tokio::test]
+    async fn import_transcript_pages_drops_codex_memory_agent_on_later_page_without_posting() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+        let (base_url, posted, server) = mock_hook_batch_server().await;
+        let endpoint = ServerEndpoint::for_hook_target(base_url, None);
+
+        let mut calls = 0usize;
+        let imported = import_transcript_pages(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Codex,
+            "codex-mem-sid",
+            None,
+            None,
+            &capture,
+            |_| {
+                calls += 1;
+                let call = calls;
+                async move {
+                    match call {
+                        1 => Ok(ExportedTranscriptPage {
+                            transcript: ai_memory_workstream::ExportedTranscript {
+                                native_session_id: "codex-mem-sid".into(),
+                                source_cursor: Some("c1".into()),
+                                events: vec![NewWorkstreamEvent {
+                                    event_id: "e1".into(),
+                                    agent: ai_memory_core::AgentKind::Codex,
+                                    native_session_id: "codex-mem-sid".into(),
+                                    source_record_id: None,
+                                    kind: WorkstreamEventKind::Message,
+                                    role: Some("assistant".into()),
+                                    content: "page 1 message".into(),
+                                    occurred_at: Some("2026-09-01T10:00:00Z".into()),
+                                    metadata: serde_json::Value::Null,
+                                }],
+                                losses: Vec::new(),
+                            },
+                            has_more: true,
+                        }),
+                        2 => Ok(ExportedTranscriptPage {
+                            transcript: ai_memory_workstream::ExportedTranscript {
+                                native_session_id: "codex-mem-sid".into(),
+                                source_cursor: Some("c2".into()),
+                                events: vec![NewWorkstreamEvent {
+                                    event_id: "e2".into(),
+                                    agent: ai_memory_core::AgentKind::Codex,
+                                    native_session_id: "codex-mem-sid".into(),
+                                    source_record_id: None,
+                                    kind: WorkstreamEventKind::Message,
+                                    role: Some("user".into()),
+                                    content: "## Memory Writing Agent: Phase 1\n\nconsolidate"
+                                        .into(),
+                                    occurred_at: Some("2026-09-01T10:01:00Z".into()),
+                                    metadata: serde_json::Value::Null,
+                                }],
+                                losses: Vec::new(),
+                            },
+                            has_more: true,
+                        }),
+                        other => panic!(
+                            "must stop paging once Codex memory agent latches (call {other})"
+                        ),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(imported, 0);
+        assert_eq!(calls, 2);
+        assert!(
+            posted.lock().unwrap().is_empty(),
+            "dropped Codex self-maintenance run must not post session-start/session-end"
+        );
+        server.abort();
+    }
+
+    /// Pagination must reject missing, zero-offset, non-advancing, or cyclic
+    /// cursors when `has_more` is true, enforce per-session page/event/byte
+    /// budget caps and propagate later-page errors without posting partial
+    /// data, handle empty intermediate pages, and backfill leading missing
+    /// timestamps across pages.
+    #[tokio::test]
+    async fn import_transcript_pages_guards_cursors_budgets_and_cross_page_timestamps() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+        let (base_url, posted, server) = mock_hook_batch_server().await;
+        let endpoint = ServerEndpoint::for_hook_target(base_url, None);
+
+        let make_event = |id: &str, text: &str, ts: Option<&str>| NewWorkstreamEvent {
+            event_id: id.into(),
+            agent: ai_memory_core::AgentKind::ClaudeCode,
+            native_session_id: "sid-guard".into(),
+            source_record_id: None,
+            kind: WorkstreamEventKind::Message,
+            role: Some("user".into()),
+            content: text.into(),
+            occurred_at: ts.map(str::to_owned),
+            metadata: serde_json::Value::Null,
+        };
+
+        // Case 1: has_more = true with source_cursor = None.
+        let err = import_transcript_pages(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            |_| async {
+                Ok(ExportedTranscriptPage {
+                    transcript: ai_memory_workstream::ExportedTranscript {
+                        native_session_id: "sid-guard".into(),
+                        source_cursor: None,
+                        events: vec![make_event("e1", "hello", None)],
+                        losses: Vec::new(),
+                    },
+                    has_more: true,
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("did not advance its cursor"),
+            "unexpected error: {err:#}"
+        );
+        assert!(posted.lock().unwrap().is_empty());
+
+        // Case 2: has_more = true on page 1 with zero-offset FileCursor
+        // rejects immediately without re-fetching page 1.
+        let mut calls = 0usize;
+        let err = import_transcript_pages(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            |_| {
+                calls += 1;
+                async {
+                    Ok(ExportedTranscriptPage {
+                        transcript: ai_memory_workstream::ExportedTranscript {
+                            native_session_id: "sid-guard".into(),
+                            source_cursor: Some(
+                                serde_json::json!({ "path": "/tmp/s.jsonl", "offset": 0 })
+                                    .to_string(),
+                            ),
+                            events: vec![make_event("e1", "hello", None)],
+                            losses: Vec::new(),
+                        },
+                        has_more: true,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 1, "must fail before re-fetching page 1");
+        assert!(
+            err.to_string().contains("did not advance its cursor"),
+            "unexpected error: {err:#}"
+        );
+        assert!(posted.lock().unwrap().is_empty());
+
+        // Case 3: cyclic cursor (c1 -> c2 -> c1) with has_more = true.
+        let mut calls = 0usize;
+        let err = import_transcript_pages(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            |cursor| {
+                calls += 1;
+                let call = calls;
+                let cursor = cursor.map(str::to_owned);
+                async move {
+                    let next = match call {
+                        1 => {
+                            assert_eq!(cursor, None);
+                            "c1"
+                        }
+                        2 => {
+                            assert_eq!(cursor.as_deref(), Some("c1"));
+                            "c2"
+                        }
+                        3 => {
+                            assert_eq!(cursor.as_deref(), Some("c2"));
+                            "c1"
+                        }
+                        other => panic!("loop did not stop on cyclic cursor (call {other})"),
+                    };
+                    Ok(ExportedTranscriptPage {
+                        transcript: ai_memory_workstream::ExportedTranscript {
+                            native_session_id: "sid-guard".into(),
+                            source_cursor: Some(next.into()),
+                            events: vec![make_event(&format!("e{call}"), "p", None)],
+                            losses: Vec::new(),
+                        },
+                        has_more: true,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 3);
+        assert!(
+            err.to_string().contains("did not advance its cursor"),
+            "unexpected error: {err:#}"
+        );
+        assert!(posted.lock().unwrap().is_empty());
+
+        // Case 4: page 2 read error propagates cleanly without partial posts.
+        let mut calls = 0usize;
+        let err = import_transcript_pages(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            |_| {
+                calls += 1;
+                let call = calls;
+                async move {
+                    if call == 1 {
+                        Ok(ExportedTranscriptPage {
+                            transcript: ai_memory_workstream::ExportedTranscript {
+                                native_session_id: "sid-guard".into(),
+                                source_cursor: Some("c1".into()),
+                                events: vec![make_event("e1", "p1", None)],
+                                losses: Vec::new(),
+                            },
+                            has_more: true,
+                        })
+                    } else {
+                        bail!("page 2 boom")
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("page 2 boom"),
+            "unexpected error: {err:#}"
+        );
+        assert!(posted.lock().unwrap().is_empty());
+
+        // Case 5: the per-session page, event and byte caps import what fit
+        // and stop there instead of failing the whole session.
+        let mut page_calls = 0usize;
+        let imported = import_transcript_pages_with_budget(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            BackfillPageBudget {
+                max_pages: 2,
+                max_events: 100,
+                max_bytes: 1024 * 1024,
+            },
+            |_| {
+                page_calls += 1;
+                let call = page_calls;
+                async move {
+                    Ok(ExportedTranscriptPage {
+                        transcript: ai_memory_workstream::ExportedTranscript {
+                            native_session_id: "sid-guard".into(),
+                            source_cursor: Some(format!("p{call}")),
+                            events: vec![make_event(&format!("ep{call}"), "p", None)],
+                            losses: Vec::new(),
+                        },
+                        has_more: true,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((imported, page_calls), (2, 2), "the page cap stops paging");
+        let items = std::mem::take(&mut *posted.lock().unwrap());
+        let urls: Vec<_> = items
+            .iter()
+            .map(|item| item["url"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(urls.len(), 4, "{urls:?}");
+        assert!(urls[0].contains("session-start") && urls[3].contains("session-end"));
+        assert_eq!(items[2]["body"]["prompt"], "p");
+
+        let imported = import_transcript_pages_with_budget(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            BackfillPageBudget {
+                max_pages: 10,
+                max_events: 1,
+                max_bytes: 1024 * 1024,
+            },
+            |_| async {
+                Ok(ExportedTranscriptPage {
+                    transcript: ai_memory_workstream::ExportedTranscript {
+                        native_session_id: "sid-guard".into(),
+                        source_cursor: Some("c1".into()),
+                        events: vec![
+                            make_event("ev1", "one", None),
+                            make_event("ev2", "two", None),
+                        ],
+                        losses: Vec::new(),
+                    },
+                    has_more: false,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported, 1, "the event cap keeps the first event only");
+        let items = std::mem::take(&mut *posted.lock().unwrap());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1]["body"]["prompt"], "one");
+
+        let imported = import_transcript_pages_with_budget(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            BackfillPageBudget {
+                max_pages: 10,
+                max_events: 100,
+                max_bytes: 2048,
+            },
+            |_| async {
+                Ok(ExportedTranscriptPage {
+                    transcript: ai_memory_workstream::ExportedTranscript {
+                        native_session_id: "sid-guard".into(),
+                        source_cursor: Some("c1".into()),
+                        events: vec![
+                            make_event("eb1", "small", None),
+                            make_event("eb2", &"x".repeat(4096), None),
+                            make_event("eb3", "after", None),
+                        ],
+                        losses: Vec::new(),
+                    },
+                    has_more: false,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported, 1, "the byte cap stops before the oversized item");
+        let items = std::mem::take(&mut *posted.lock().unwrap());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1]["body"]["prompt"], "small");
+
+        // Case 6: empty intermediate page + leading gap on page 1 backfilling
+        // from page 3's first valid timestamp, with global min/max boundaries.
+        let mut calls = 0usize;
+        let imported = import_transcript_pages(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Claude,
+            "sid-guard",
+            None,
+            None,
+            &capture,
+            |_| {
+                calls += 1;
+                let call = calls;
+                async move {
+                    match call {
+                        1 => Ok(ExportedTranscriptPage {
+                            transcript: ai_memory_workstream::ExportedTranscript {
+                                native_session_id: "sid-guard".into(),
+                                source_cursor: Some("c1".into()),
+                                events: vec![make_event("e1", "p1-no-ts", None)],
+                                losses: Vec::new(),
+                            },
+                            has_more: true,
+                        }),
+                        2 => Ok(ExportedTranscriptPage {
+                            transcript: ai_memory_workstream::ExportedTranscript {
+                                native_session_id: "sid-guard".into(),
+                                source_cursor: Some("c2".into()),
+                                events: Vec::new(),
+                                losses: Vec::new(),
+                            },
+                            has_more: true,
+                        }),
+                        _ => Ok(ExportedTranscriptPage {
+                            transcript: ai_memory_workstream::ExportedTranscript {
+                                native_session_id: "sid-guard".into(),
+                                source_cursor: Some("c3".into()),
+                                events: vec![
+                                    make_event("e2", "p3-first-ts", Some("2026-09-01T12:00:00Z")),
+                                    make_event("e3", "p3-earlier-ts", Some("2026-09-01T10:00:00Z")),
+                                ],
+                                losses: Vec::new(),
+                            },
+                            has_more: false,
+                        }),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported, 3);
+        assert_eq!(calls, 3);
+        let items = std::mem::take(&mut *posted.lock().unwrap());
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0]["body"]["occurred_at"], "2026-09-01T10:00:00Z");
+        assert_eq!(items[1]["body"]["occurred_at"], "2026-09-01T12:00:00Z");
+        assert_eq!(items[2]["body"]["occurred_at"], "2026-09-01T12:00:00Z");
+        assert_eq!(items[3]["body"]["occurred_at"], "2026-09-01T10:00:00Z");
+        assert_eq!(items[4]["body"]["occurred_at"], "2026-09-01T12:00:00Z");
+
+        server.abort();
     }
 }

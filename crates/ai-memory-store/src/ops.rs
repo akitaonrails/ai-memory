@@ -3366,7 +3366,8 @@ fn insert_page_sources_in_tx(
             tx.execute(
                 "INSERT OR IGNORE INTO page_sources \
                      (workspace_id, project_id, page_id, observation_id, created_at) \
-                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 FROM observations o \
+                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 \
+                 FROM observations o INDEXED BY idx_observations_session \
                  WHERE o.session_id = ?3 AND o.workspace_id = ?4 AND o.project_id = ?5",
                 params![
                     page_id.as_bytes(),
@@ -9760,7 +9761,7 @@ pub(crate) fn purge_session_with_owner(
         // decides what to delete — via `SELECT`, never a `DELETE` rolled
         // back. Nothing was written, so rolling back here is free.
         let observations_deleted: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM observations \
+            "SELECT COUNT(*) FROM observations INDEXED BY idx_observations_session \
               WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
             rusqlite::params![&sid[..], &wid[..], &pid[..]],
             |row| row.get(0),
@@ -9821,7 +9822,7 @@ pub(crate) fn purge_session_with_owner(
     // makes the text unsearchable, and the tokens stay in the FTS5 segments
     // either way until a `rebuild`. See the scope note on this function.
     let observations_deleted = tx.execute(
-        "DELETE FROM observations \
+        "DELETE FROM observations INDEXED BY idx_observations_session \
           WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
         rusqlite::params![&sid[..], &wid[..], &pid[..]],
     )? as u64;

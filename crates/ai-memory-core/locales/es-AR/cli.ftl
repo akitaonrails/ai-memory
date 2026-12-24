@@ -153,6 +153,7 @@ cli-purge-project-purge-project-is-destructive-and-irreversible-re-run-with-conf
 cli-purge-project-the-following-workstream-segment-directories-are-now-orphaned-under-data-dir = Los siguientes directorios de segmentos de workstreams quedaron huérfanos en <data_dir>/raw/workstreams/ y se pueden eliminar:
 cli-purge-project-warning-wiki-file-s-could-not-be-removed-from-disk-db-rows-are-gone = Advertencia: no se pudieron eliminar del disco { $value0 } archivo(s) de la wiki (las filas de la base ya no están).
 cli-purge-project-database-compacted-freed-bytes-reclaimed = Base de datos compactada: se recuperaron los bytes liberados.
+cli-purge-project-registry-warning = El servidor eliminó el proyecto, pero el cliente no pudo actualizar el registro local de checkouts ({ $value0 }).
 cli-purge-project-note-this-was-a-logical-delete-the-project-is-unreachable-through-the-api-an = Nota: fue un borrado lógico. El proyecto ya no es accesible por la API ni por la búsqueda, pero sus bytes siguen en el archivo de la base de datos hasta que se reescriba. Volvé a ejecutar con --compact para recuperarlos (es lento) y consultá docs/lifecycle-ops.md para ver qué garantiza eso y qué no.
 cli-purge-session-session-id-session-id-is-not-a-uuid-pass-the-full-sessions-id-value-a-prefix = `--session-id { $value0 }` no es un UUID. Pasá el valor completo de `sessions.id`; un prefijo o un id de workstream no va a coincidir.
 cli-purge-session-purge-session-is-destructive-and-irreversible-re-run-with-confirm-to-proceed = purge-session es destructivo e irreversible.{ "\u000A" }Volvé a ejecutar con --confirm para continuar:{ "\u000A" }{ "\u000A" }  ai-memory purge-session --workspace { $value0 } --project { $value1 } --session-id { $value2 } --confirm
@@ -254,6 +255,7 @@ cli-show-ai-memory-client-project-registry-unavailable-using-scan-results = ai-m
 cli-show-ai-memory-ignored-stale-client-project-link = ai-memory: se ignoró un vínculo de proyecto desactualizado del cliente { $value0 }/{ $value1 } ({ $value2 })
 cli-show-ai-memory-ignored-additional-stale-client-project-links = ai-memory: se ignoraron otros { $value0 } vínculos de proyecto desactualizados del cliente
 cli-show-checkout-scope-changed-after-it-was-listed-expected-found-rerun-ai-memory-sh = el alcance del checkout cambió después de listarse: se esperaba { $value0 }/{ $value1 } y se encontró { $value2 }/{ $value3 }; volvé a ejecutar `ai-memory show`
+cli-show-renamed-checkout-needs-the-server = { $value0 }/{ $value1 } se selecciona por su ID de proyecto porque el marcador del checkout todavía dice { $value2 }. Igual que `ai-memory run` en ese checkout, un inicio seleccionado por ID necesita el servidor disponible; inicialo y volvé a intentar.
 cli-uninstall-would-run-program = se ejecutaría `{ $value0 } { $value1 }`
 cli-uninstall-note-run-ai-memory-uninstall-only-hooks-apply-inside-every-other-checkout-th = nota: ejecutá `ai-memory uninstall --only hooks --apply` dentro de cada uno de los demás checkouts que usaron `install-hooks --scope project`; su .claude/settings.local.json sigue llamando a este binario y a este directorio de datos.
 cli-uninstall-would-purge = se purgaría { $value0 }
@@ -278,6 +280,7 @@ cli-upgrade-skipped-err-re-run-ai-memory-install-hooks-agent-name-scope-project-
 cli-upgrade-skipped-err-re-run-with-the-same-server-url-auth-token-used-originally = { "      " }(omitido — { $value0 }; volvé a ejecutar con los mismos --server-url / --auth-token que usaste originalmente)
 cli-upgrade-note-ai-memory-server-url-looks-remote-this-upgrade-refreshed-only-the-local = nota: AI_MEMORY_SERVER_URL={ $value0 } parece remoto — esta actualización solo actualizó el binario y los hooks locales; volvé a desplegar el servidor remoto por separado
 cli-workstream-search-no-matching-managed-workstream-events = No hay eventos de workstreams gestionados que coincidan.
+cli-workstream-search-ignored-cursor = El servidor devolvió eventos con una secuencia igual o posterior a la indicada por --before-sequence. Actualizá el servidor para paginar los eventos anteriores.
 cli-workstream-search-event = ## Evento { $value0 } | { $value1 } | { $value2 }
 cli-workstream-search-source-record = Registro de origen: { $value0 }
 cli-workstream-search-provenance = Procedencia: { $value0 }
@@ -330,6 +333,9 @@ cli-auto-improve-report-findings = Hallazgos: { $value0 }
 cli-auto-improve-report-more = { "  " }... { $value0 } más
 cli-backfill-locating-the-local-harness-session-stores = buscando los almacenes locales de sesiones de los clientes de agente
 cli-backfill-ai-memory-session-skipped-skipped-oversized-transcript-record-s-the-rest-was = ai-memory: { $value0 }, sesión { $value1 }: se omitieron { $value2 } registro(s) de transcripción demasiado grande(s); el resto se importó
+cli-backfill-session-stopped-at-the-page-limit = ai-memory: { $value0 }, sesión { $value1 }: se importaron { $value2 } evento(s) y se frenó en el límite de backfill de { $value3 } páginas; los eventos posteriores no se importaron
+cli-backfill-session-stopped-at-the-event-limit = ai-memory: { $value0 }, sesión { $value1 }: se importaron { $value2 } evento(s) y se frenó en el límite de backfill de { $value3 } eventos; los eventos posteriores no se importaron
+cli-backfill-session-stopped-at-the-byte-limit = ai-memory: { $value0 }, sesión { $value1 }: se importaron { $value2 } evento(s) y se frenó en el límite de backfill de { $value3 } bytes; los eventos posteriores no se importaron
 cli-backfill-ai-memory-capture-mode-is-allowlist-and-this-checkout-has-no-ai-memory-toml = ai-memory: el modo de captura es allowlist y este checkout no tiene un marcador .ai-memory.toml que lo habilite (o el marcador no se puede leer) — no hay nada que importar para { $value0 }/{ $value1 }.
 cli-backfill-ai-memory-already-has-captured-sessions-nothing-to-backfill-use-force-to-imp = ai-memory: { $value0 }/{ $value1 } ya tiene sesiones capturadas — no hay nada que importar (usá --force para importar igual).
 cli-backfill-ai-memory-would-import-local-session-s-into-dry-run = ai-memory: se importarían { $value0 } sesión(es) local(es) en { $value1 }/{ $value2 } (simulación).

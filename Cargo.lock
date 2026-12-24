@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-cli"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-consolidate"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-core"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-eval"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-hooks"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-llm"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-mcp"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-store"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -308,14 +308,14 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-test-support"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "socket2",
 ]
 
 [[package]]
 name = "ai-memory-web"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-wiki"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-workstream"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -2742,9 +2742,9 @@ dependencies = [
 
 [[package]]
 name = "notify"
-version = "8.2.2"
+version = "9.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c41a04a5f59df9322cc657286dd2d79f90816119b22c5f847607c850110205ab"
+checksum = "e881f5cf1b314c98756a76a7e169f7108228ab74654c749b1c7bcf9127ce257f"
 dependencies = [
  "bitflags",
  "inotify",
@@ -2756,7 +2756,8 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-services",
  "walkdir",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -5470,6 +5471,12 @@ dependencies = [
  "libc",
  "rustix",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yansi"

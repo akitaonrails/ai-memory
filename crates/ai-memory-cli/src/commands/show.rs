@@ -229,26 +229,39 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
     };
     let harness = harnesses[harness_index];
 
-    let (target, workspace, project) = if let Some(name) = new_project {
+    let (target, workspace, project, renamed) = if let Some(name) = new_project {
         let workspace = args.workspace.as_deref().unwrap_or(DEFAULT_WORKSPACE);
         let target = create_project(i18n, &root, &name, workspace, harness, &config.runtime_env)?;
-        (target, workspace.to_owned(), name)
+        (target, workspace.to_owned(), name, None)
     } else {
         let candidate = &candidates[project_index - 1];
-        let target = revalidate_candidate(config, candidate)?;
+        let (target, renamed) = revalidate_candidate(config, &endpoint, candidate)?;
+        if renamed.is_some()
+            && ServerEndpoint::for_checkout_at(config, &target)
+                .await?
+                .identity()
+                != endpoint.identity()
+        {
+            bail!(
+                "this checkout now selects a different server; run `ai-memory run` there to link it before resuming"
+            );
+        }
         (
             target,
             candidate.workspace.clone(),
             candidate.project.clone(),
+            renamed,
         )
     };
+    let project_id = renamed.as_ref().map(|renamed| renamed.project_id);
+    let requested = super::continue_session::launch_project(config, &target, &project, project_id)?;
 
-    crate::commands::run::run_from(
+    let launched = crate::commands::run::run_from(
         config,
         RunArgs {
-            project_id: None,
-            workspace: Some(workspace),
-            project: Some(project),
+            project_id,
+            workspace: Some(workspace.clone()),
+            project: Some(requested),
             workstream: None,
             new_workstream: None,
             or_new: false,
@@ -273,7 +286,26 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
         },
         &target,
     )
-    .await
+    .await;
+    match renamed {
+        // An ID-selected run cannot degrade offline. Say why this one is
+        // selected by ID, since the marker names a different project.
+        Some(renamed) => launched.map_err(|error| {
+            if crate::http_client::server_unreachable(&error) {
+                error.context(i18n.format(
+                    "cli-show-renamed-checkout-needs-the-server",
+                    &[
+                        ("value0", terminal_text(&workspace)),
+                        ("value1", terminal_text(&project)),
+                        ("value2", terminal_text(&renamed.marker_project)),
+                    ],
+                ))
+            } else {
+                error
+            }
+        }),
+        None => launched,
+    }
 }
 
 async fn collect_candidates(
@@ -330,7 +362,9 @@ async fn collect_candidates(
         {
             continue;
         }
-        let path = match validate_registered_path(&link.path) {
+        // A stale link would win the path deduplication over the checkout's
+        // current marker. Use the same scope and binding checks as continue.
+        let path = match super::continue_session::resolve_target(config, &link) {
             Ok(path) => path,
             Err(error) => {
                 if stale_warnings < 3 {
@@ -497,15 +531,42 @@ pub(super) fn validate_registered_path(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn revalidate_candidate(config: &Config, candidate: &Candidate) -> Result<PathBuf> {
+/// A listed checkout whose marker still names the project it had before a
+/// server-side rename. Its binding maps that name to the renamed project.
+#[derive(Debug, PartialEq, Eq)]
+struct RenamedCheckout {
+    marker_project: String,
+    project_id: ai_memory_core::ProjectId,
+}
+
+fn revalidate_candidate(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    candidate: &Candidate,
+) -> Result<(PathBuf, Option<RenamedCheckout>)> {
     let i18n = &config.i18n;
     let path = validate_registered_path(&candidate.path)?;
     let (workspace, project) = super::resolve_scope_for_path(config, &path)?;
     if workspace != candidate.workspace || project != candidate.project {
+        // The same check `continue` applies to a saved link (#3087).
+        let bound =
+            project_registry::project_binding(config, endpoint, &workspace, &project, &path)?;
+        if let Some(scope) = bound
+            && scope.workspace == candidate.workspace
+            && scope.project == candidate.project
+        {
+            return Ok((
+                path,
+                Some(RenamedCheckout {
+                    marker_project: project,
+                    project_id: scope.project_id,
+                }),
+            ));
+        }
         bail!(
             "{}", i18n.format("cli-show-checkout-scope-changed-after-it-was-listed-expected-found-rerun-ai-memory-sh", &[("value0", terminal_text(&candidate.workspace).to_string()), ("value1", terminal_text(&candidate.project).to_string()), ("value2", terminal_text(&workspace).to_string()), ("value3", terminal_text(&project).to_string())]));
     }
-    Ok(path)
+    Ok((path, None))
 }
 
 fn scan_for_projects(root: &Path) -> Vec<PathBuf> {
@@ -1420,6 +1481,52 @@ mod tests {
         assert_eq!(document["workspace"].as_str(), Some("Team \"One\""));
     }
 
+    #[tokio::test]
+    async fn stale_registry_link_does_not_hide_the_scanned_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config_at(&tmp.path().join("data"));
+        let root = tmp.path().join("projects");
+        let path = make_project(&root, "checkout", ".ai-memory.toml");
+        let marker = path.join(".ai-memory.toml");
+        std::fs::write(&marker, "project = \"old\"\n").unwrap();
+
+        // Both projects still exist on the server. Only the local marker changed.
+        let app = axum::Router::new().route(
+            "/api/v1/projects",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!([
+                    {"workspace_name": "default", "project_name": "old", "page_count": 1},
+                    {"workspace_name": "default", "project_name": "new", "page_count": 2}
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{addr}")), None);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        project_registry::record_prepared_checkout(&config, &endpoint, "default", "old", &path)
+            .unwrap();
+
+        let before = collect_candidates(&config, &endpoint, &root, None, true).await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].source, CandidateSource::Registry);
+        assert_eq!(before[0].page_count, Some(1));
+
+        std::fs::write(marker, "project = \"new\"\n").unwrap();
+        let scanned = collect_candidates(&config, &endpoint, &root, None, true).await;
+        let saved = collect_candidates(&config, &endpoint, &root, None, false).await;
+        server.abort();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].project, "new");
+        assert_eq!(scanned[0].source, CandidateSource::Scan);
+        assert_eq!(scanned[0].page_count, Some(2));
+        assert_eq!(
+            revalidate_candidate(&config, &endpoint, &scanned[0]).unwrap(),
+            (path, None)
+        );
+        assert!(saved.is_empty());
+    }
+
     #[test]
     fn candidate_is_rejected_when_its_scope_changes_after_listing() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1444,7 +1551,79 @@ mod tests {
         )
         .unwrap();
 
-        assert!(revalidate_candidate(&config_at(tmp.path()), &candidate).is_err());
+        let endpoint = ServerEndpoint::from_pair(None, None);
+        assert!(revalidate_candidate(&config_at(tmp.path()), &endpoint, &candidate).is_err());
+    }
+
+    /// After `rename-project` the marker still names the old project. Only a
+    /// binding to the renamed project lets the picker launch it, by ID (#3239).
+    #[test]
+    fn renamed_checkout_launches_by_id_only_through_its_binding() {
+        use ai_memory_core::{ManagedProjectScope, ProjectId, WorkspaceId};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = config_at(&tmp.path().join("data"));
+        let path = make_project(tmp.path(), "app", ".ai-memory.toml");
+        let marker = path.join(".ai-memory.toml");
+        std::fs::write(&marker, b"project = \"old\"\n").unwrap();
+        let endpoint = ServerEndpoint::from_pair(Some("http://127.0.0.1:49374".into()), None);
+        let other = ServerEndpoint::from_pair(Some("http://other.example".into()), None);
+        let candidate = |project: &str| Candidate {
+            workspace: "default".to_owned(),
+            project: project.to_owned(),
+            path: path.clone(),
+            source: CandidateSource::Registry,
+            page_count: None,
+            last_updated: None,
+            activity_us: None,
+        };
+        let scope = |project: &str| ManagedProjectScope {
+            workspace_id: WorkspaceId::new(),
+            project_id: ProjectId::new(),
+            workspace: "default".to_owned(),
+            project: project.to_owned(),
+        };
+        let fingerprints = ai_memory_workstream::inspect_repository_fingerprints(&path).unwrap();
+        let bind = |server: &ServerEndpoint, scope: &ManagedProjectScope| {
+            project_registry::record_project_binding(
+                &config,
+                server,
+                "old",
+                &path,
+                scope,
+                &fingerprints,
+            )
+            .unwrap();
+        };
+
+        // No binding: a stale marker is still refused.
+        assert!(revalidate_candidate(&config, &endpoint, &candidate("renamed")).is_err());
+        // Another server's binding, or one to another project, does not count.
+        let renamed = scope("renamed");
+        bind(&other, &renamed);
+        assert!(revalidate_candidate(&config, &endpoint, &candidate("renamed")).is_err());
+        bind(&endpoint, &scope("elsewhere"));
+        assert!(revalidate_candidate(&config, &endpoint, &candidate("renamed")).is_err());
+
+        bind(&endpoint, &renamed);
+        assert_eq!(
+            revalidate_candidate(&config, &endpoint, &candidate("renamed")).unwrap(),
+            (
+                path.clone(),
+                Some(RenamedCheckout {
+                    marker_project: "old".to_owned(),
+                    project_id: renamed.project_id,
+                })
+            )
+        );
+        // A checkout whose marker matches launches by name, as before.
+        assert_eq!(
+            revalidate_candidate(&config, &endpoint, &candidate("old")).unwrap(),
+            (path.clone(), None)
+        );
+        // A later marker edit away from the bound name is refused again.
+        std::fs::write(&marker, b"project = \"other\"\n").unwrap();
+        assert!(revalidate_candidate(&config, &endpoint, &candidate("renamed")).is_err());
     }
 
     #[cfg(unix)]

@@ -354,7 +354,7 @@ def test_explicit_settings_win(tmp_path):
     repo = checkout(tmp_path / "api", origin="https://github.com/acme/api")
     mark(repo, 'workspace = "work"\nproject = "platform"\n')
     scope = resolve_scope(str(repo), workspace="ws", project="mine")
-    assert scope.capture_params == {"workspace": "ws", "project": "mine"}
+    assert scope.capture_params == {"cwd": str(repo), "workspace": "ws", "project": "mine"}
     scope = resolve_scope(str(repo), workspace="ws")
     assert (scope.workspace, scope.project) == ("ws", "platform")
     assert scope.capture_params["workspace"] == "ws"

@@ -139,7 +139,7 @@ where
 
     // Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM. It is not part
     // of the text, and serde_json refuses it.
-    let text = original.strip_prefix('\u{feff}').unwrap_or(&original);
+    let text = without_bom(&original);
     let new_content = mutator(text)?;
 
     if existed && new_content == text {
@@ -183,6 +183,16 @@ where
     } else {
         ApplyOutcome::Created
     })
+}
+
+/// Read an agent config as text without the UTF-8 BOM Notepad and Windows
+/// PowerShell 5.1 save, which the JSON parser refuses.
+pub(crate) fn read_config(path: impl AsRef<Path>) -> std::io::Result<String> {
+    fs::read_to_string(path).map(|text| without_bom(&text).to_owned())
+}
+
+pub(crate) fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// Follow final-component symlinks to the path that an atomic rename should

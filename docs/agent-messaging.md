@@ -700,6 +700,11 @@ send succeeds or fails. It is never saved in a cookie, a URL or browser
 storage. Existing human sessions use their normal CSRF authentication and do
 not show the field.
 
+The composer and the inline editor accept up to 200 Unicode code points in
+the subject and 8,000 in the body. A character such as 📬 counts once. If
+you paste more than the limit, the field keeps the entire draft and the
+browser blocks sending or saving until you shorten it.
+
 The destination harness is stored as `to_agent`. A matching agent claims the
 message with `memory_message_pop`, passing `agent: "codex"` for example when
 session metadata does not identify the harness, or with

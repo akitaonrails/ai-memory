@@ -54,7 +54,12 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
-exceptions = []
+exceptions = [
+    # notify 9 hashes watched paths with xxhash-rust, published under the
+    # Boost Software License 1.0 (permissive, OSI-approved). Allowed for this
+    # crate only, so any other BSL-1.0 dependency is still reviewed first.
+    { allow = ["BSL-1.0"], crate = "xxhash-rust" },
+]
 
 [bans]
 multiple-versions = "allow"

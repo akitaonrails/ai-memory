@@ -56,6 +56,13 @@ project I meant" (#1642). An explicitly empty flag is already refused: `--projec
 ""` used to pass the "was it named" check and then resolve as if it had not been
 passed, which is how an unset variable in a script reached a real delete.
 
+After a successful `purge-project --confirm`, the CLI removes this client's
+bindings to the purged project ID and their matching checkout links. A later
+`ai-memory run` in that checkout can resolve the project by name again.
+Previews and failed purges leave the registry unchanged. Older servers omit
+`project_id` from the report, so the CLI only clears bindings with those
+servers if you supplied `--project-id`.
+
 State-touching commands route through the HTTP admin API except `reset`,
 `restore`, and `reindex`, which are direct-disk lifecycle operations that
 fundamentally cannot run while another process holds the SQLite WAL writer. See
@@ -705,10 +712,17 @@ a low-level re-stamp:
    same-project edges and workspace-qualified edges that name another project
    are unaffected.
 
-After a successful CLI true move, or a completed copy-purge move, the client
-rekeys its local `show` checkout link. Existing destination links win during a
-merge. Direct admin API callers leave client-local registries untouched; a
-later successful managed `run` repairs the relevant link.
+After a true move or a completed copy-purge, the CLI updates its local
+`show` checkout link. A true move also returns `moved_scope` with the
+destination workspace and the preserved project ID. The CLI moves its
+saved checkout bindings for that ID along with the link. For example, if
+you renamed the project but kept the directory name, `run` still finds
+the renamed project after you update the workspace in `.ai-memory.toml`.
+An existing destination link or checkout choice takes precedence.
+
+Direct admin API calls leave client registries untouched. Older servers
+omit `moved_scope`, so only the link moves. Use `run --project-id <id>`
+in the destination workspace to restore a missing binding.
 
 Ordering is **rename-FIRST, SQL-commit-LAST**, so the **DB is never ahead of
 disk**: a rename failure touches nothing; a crash between the two steps leaves
@@ -1748,7 +1762,8 @@ blocks, fences inside blockquotes and inline code spans that cross a line break
 as links, and those rows showed up as extra backlinks and graph edges.
 Before #3070 it kept character references in a Markdown link destination
 verbatim, so `[R&D](notes/r&amp;d.md)` pointed at `notes/r&amp;d.md` while the
-web page opened `notes/r&d.md`.
+web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
+a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and

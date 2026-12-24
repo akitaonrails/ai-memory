@@ -505,12 +505,26 @@ By default the picker combines valid saved links with a bounded depth-1 scan of
 the current directory. The scan recognizes common project markers, ignores
 symlinks plus dependency/build directories, and resolves each candidate through
 the same marker and repository rules as `run`. `--no-scan` uses saved links
-only, while `--workspace NAME` filters both sources. Stale, retargeted, or
-scope-mismatched links are skipped and a successful later `run` repairs the
-entry. If the server is temporarily unavailable, saved links and scan results
+only, while `--workspace NAME` filters both sources. The picker skips stale,
+retargeted, or scope-mismatched links before combining the two lists. If you
+change a checkout's project in `.ai-memory.toml`, the scan can list it under
+its new name even while the old project exists on the server. A successful
+`run` saves the new link.
+
+If the server is temporarily unavailable, saved links and scan results
 remain selectable and a launch from the picker degrades exactly like any other
 `run` (see [Degraded offline launches](#degraded-offline-launches)) rather
 than failing closed; pass `--require-server` to refuse the launch instead.
+
+After `rename-project`, a checkout's marker can still name the old project. The
+picker lists the saved link under the new name and launches it by the project
+ID saved in the checkout's binding, as `run` does inside that checkout. Like
+any ID-selected run, that launch needs the server, so while the server is
+unreachable the picker refuses it instead of degrading. A marker changed to a
+name that no binding maps to the listed project is still refused. `show`,
+`continue` and `resume` pass the checkout's own marker name with the ID, so the
+binding they refresh still matches the checkout when they run from another
+directory.
 
 Interactive mode begins with `+ New project`. The launcher accepts a portable
 lowercase ASCII directory name, builds the marker, instruction routing, and
@@ -887,7 +901,10 @@ ai-memory workstream-search --before-sequence 42 --limit 20
 another shell, pass `--workstream-id <uuid>` explicitly. Pass
 `--before-sequence <seq>` without a text query to page backwards through events
 older than `<seq>` (combining `--before-sequence` with a non-blank text query is
-rejected). Search results preserve
+rejected). Use the last sequence on a page as the next cursor. An empty
+page ends the history. If a server returns an event at or after the cursor,
+the CLI exits with an error before printing the page. Upgrade older servers
+to 3.7 or later for cursor support. Search results preserve
 the source harness, role, event sequence, and content. Historical tool activity
 is labelled completed evidence and must never be replayed as a pending call.
 

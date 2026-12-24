@@ -319,6 +319,37 @@ async fn workstreams_labels_an_explicit_project_id_instead_of_the_checkout_proje
     assert!(!String::from_utf8_lossy(&output.stderr).contains("other-project"));
 }
 
+#[tokio::test]
+async fn workstream_search_refuses_a_page_that_ignores_before_sequence() {
+    let root = tempfile::tempdir().unwrap();
+    // A pre-3.7 server always sends the newest page for an empty query.
+    let fixture = Fixture::json(
+        &format!("/workstream/{ID}/events"),
+        json!([{"sequence": 42, "event_id": "event", "agent": "codex",
+            "native_session_id": "native", "kind": "message", "content": "latest"}]),
+    )
+    .await;
+    for (cursor, valid) in [("42", false), ("41", false), ("43", true)] {
+        let args = [
+            "workstream-search",
+            "--workstream-id",
+            ID,
+            "--before-sequence",
+            cursor,
+            "--json",
+        ];
+        let output = cli(root.path(), &fixture.url, &args).await;
+        assert_eq!(output.status.success(), valid, "{output:?}");
+        if valid {
+            let events: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(events[0]["sequence"], 42);
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--before-sequence"));
+        }
+    }
+}
+
 #[rstest::rstest]
 #[case::unchanged(false, None)]
 #[case::changed(true, Some(TEXT))]
