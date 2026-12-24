@@ -610,6 +610,77 @@ mod tests {
         );
     }
 
+    /// A read bounded by one session must not depend on planner statistics to
+    /// stay bounded: they can be missing, and the sampled ones estimate a huge
+    /// project below a session. A statement that names the index cannot be
+    /// prepared without it, which checks the statements the methods really run.
+    #[tokio::test]
+    async fn session_scoped_observation_reads_name_the_session_index() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "session-index").await;
+        let session = aged_open_session(&store, ws, proj, 1, 2).await;
+        Connection::open(store.db_path())
+            .unwrap()
+            .execute_batch("DROP INDEX idx_observations_session;")
+            .unwrap();
+
+        let mut results = store
+            .reader
+            .read_session_observations(ws, proj, session, |snapshot| {
+                Ok(vec![
+                    ("kind_summary", snapshot.kind_summary().err()),
+                    ("projection_totals", snapshot.projection_totals().err()),
+                    ("tool_titles", snapshot.tool_titles().err()),
+                    ("least_trusted_class", snapshot.least_trusted_class().err()),
+                ])
+            })
+            .await
+            .unwrap();
+        results.push((
+            "read_session_observations_in_scope",
+            store
+                .reader
+                .read_session_observations_in_scope(ws, proj, session, |_| Ok(()))
+                .await
+                .err(),
+        ));
+        results.push((
+            "observations_for_session_in_scope",
+            store
+                .reader
+                .observations_for_session_in_scope(ws, proj, session)
+                .await
+                .err(),
+        ));
+        results.push((
+            "observations_for_file",
+            store
+                .reader
+                .observations_for_file(ws, proj, OwnerFilter::Any, "src/lib.rs".into(), 5)
+                .await
+                .err(),
+        ));
+        for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+            results.push((
+                "purge_session",
+                store
+                    .writer
+                    .purge_session(ws, proj, session, None, Compaction::Skip, mode)
+                    .await
+                    .err(),
+            ));
+        }
+
+        for (read, error) in results {
+            let error = error.map(|error| error.to_string()).unwrap_or_default();
+            assert!(
+                error.contains("no such index: idx_observations_session"),
+                "{read} left the index to the planner: {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn open_snapshot_migrates_a_snapshot_from_the_first_schema() {
         let tmp = TempDir::new().unwrap();

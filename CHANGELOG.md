@@ -171,6 +171,17 @@ version in [`docs/changelog/`](docs/changelog/):
   also stopped saving that binding under a name derived from the directory
   they were started in, which broke the next launch. (#3239)
 
+### Fixed
+
+- Fixed session summaries, consolidation, late assistant replies and session
+  purges reading every observation of the project to answer for one session.
+  Eleven statements filtered by session and by project, and SQLite picked the
+  project index: on a store without planner statistics, and on a large one
+  because the sampled statistics can estimate the project to be smaller than a
+  session. On a 1.7-million-observation store, delivering queued hooks read
+  about 50 MB per event and the hook spool grew faster than it drained. The
+  statements now name the session index. (#3248)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
