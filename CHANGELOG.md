@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced CPU time for long search prompts on pages and observations with
+  many matches. Search now shows an excerpt around the first body match
+  for long queries and keeps all terms for FTS5 ranking. (#3225)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
