@@ -183,6 +183,13 @@ version in [`docs/changelog/`](docs/changelog/):
   could appear to succeed and disappear with the helper container. Both
   wrappers now pass `AI_MEMORY_LANGUAGE` to the helper. (#3244)
 
+### Fixed
+
+- Prevented duplicate session page titles when several sessions started close
+  together with the same prompt and shared the first eight characters of their
+  IDs. If the short suffix is already in use, the title and matching heading
+  now use the full session ID. (#3245)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
