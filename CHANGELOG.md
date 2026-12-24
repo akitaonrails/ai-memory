@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `memory_query` returning the pages a query excludes when `NOT` touches
   a parenthesis, as in `alpha NOT(beta)`. `AND(` had the same problem and
-  matched pages holding only one of the terms.
+  matched pages holding only one of the terms. (#3230)
 
 ## [3.8.1] - 2026-12-23
 
