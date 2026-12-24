@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept fractional-second time filters when sorting or filtering token usage
+  in the project and session dashboards.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

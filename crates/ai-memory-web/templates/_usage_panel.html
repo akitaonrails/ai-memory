@@ -8,8 +8,11 @@
     <label for="call-filter" class="sr-only">{{ i18n.text("web-filter-calls-by-model-agent-or-response") }}</label><input id="call-filter" name="calls_q" maxlength="256" type="search" placeholder="{{ i18n.text("web-find-a-model-agent-or-response") }}" value="{{ token_usage.search }}" data-filter-calls>
     <label for="call-signal" class="sr-only">{{ i18n.text("web-filter-investigation-signals") }}</label><select id="call-signal" name="calls_signal" data-filter-calls><option value="all">{{ i18n.text("web-all-responses") }}</option><option value="signals" {% if token_usage.signals_only %}selected{% endif %}>{{ i18n.text("web-investigation-signals") }}</option></select>
     <label for="call-sort" class="sr-only">{{ i18n.text("web-sort-calls") }}</label><select id="call-sort" name="calls_sort" data-filter-calls><option value="tokens">{{ i18n.text("web-largest-usage-first") }}</option><option value="recent" {% if token_usage.recent %}selected{% endif %}>{{ i18n.text("web-recent-response-time-first") }}</option></select>
-    <label>{{ i18n.text("web-from-utc") }}<input type="datetime-local" step="1" name="calls_from" value="{{ token_usage.from }}" data-filter-calls></label>
-    <label>{{ i18n.text("web-until-utc-exclusive") }}<input type="datetime-local" step="1" name="calls_until" value="{{ token_usage.until }}" data-filter-calls></label>
+    {# datetime-local drops microseconds and submits milliseconds without the UTC suffix. #}
+    <label>{{ i18n.text("web-from-utc") }}<input name="calls_from" data-filter-calls
+      {% if token_usage.from.contains(".") %}type="text" value="{{ token_usage.from }}Z"{% else %}type="datetime-local" step="1" value="{{ token_usage.from }}"{% endif %}></label>
+    <label>{{ i18n.text("web-until-utc-exclusive") }}<input name="calls_until" data-filter-calls
+      {% if token_usage.until.contains(".") %}type="text" value="{{ token_usage.until }}Z"{% else %}type="datetime-local" step="1" value="{{ token_usage.until }}"{% endif %}></label>
     <label>{{ i18n.text("web-model-exact") }}<input type="text" name="calls_model" maxlength="128" value="{{ token_usage.model }}" placeholder="{{ i18n.text("web-all-models") }}" data-filter-calls></label>
     <label>{{ i18n.text("web-harness") }}<select name="calls_agent" data-filter-calls><option value="">{{ i18n.text("web-all-harnesses") }}</option>{% for agent in token_usage.agents %}<option value="{{ agent.value }}" {% if agent.selected %}selected{% endif %}>{{ agent.label }}</option>{% endfor %}</select></label>
     <label>{{ i18n.text("web-session-id") }}<input type="text" name="calls_session" value="{{ token_usage.session }}" placeholder="{{ i18n.text("web-all-sessions-in-this-scope") }}" data-filter-calls></label>
