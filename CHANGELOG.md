@@ -14,7 +14,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `ai-memory-wikisync` creating directories on the other side of a symlink
-  or junction before refusing a `--dest` that goes through it.
+  or junction before refusing a `--dest` that goes through it, including a
+  `--dest` that climbs out of a link with `..`. (#3236)
 
 ## [3.8.1] - 2026-12-23
 
