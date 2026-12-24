@@ -142,6 +142,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the web inbox cutting off valid text after emoji when composing or
   editing a message. Overlong pastes stay in the field for correction. (#3247)
 
+### Fixed
+
+- Fixed `purge-project --confirm` leaving this client's checkout bound to
+  the deleted project ID, which prevented the next `ai-memory run` from
+  starting in that checkout. (#3214)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
