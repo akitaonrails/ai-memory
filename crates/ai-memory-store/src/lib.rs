@@ -2929,6 +2929,58 @@ mod tests {
         assert_eq!(scoped[0].snippet, *snippet);
     }
 
+    /// The global `memory_query` path and the `as_of` path bound long-query
+    /// excerpts like `search_pages` does (#3225).
+    #[tokio::test]
+    async fn long_fts_queries_bound_global_and_as_of_excerpts() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let word = "é".repeat(400);
+        store
+            .writer
+            .upsert_page(sample_page(
+                ws,
+                proj,
+                "late.md",
+                &format!("{word} needle {word}"),
+            ))
+            .await
+            .unwrap();
+        let query = "aa bb cc dd ee ff gg hh ii jj kk ll needle";
+        let bounded = |snippet: &str| {
+            let html = highlighted_snippet_html(snippet);
+            assert!(html.contains("<mark>needle</mark>"), "{html}");
+            assert!(snippet.chars().count() <= 24 * 10 + 3, "{html}");
+        };
+
+        let global = store
+            .reader
+            .search_pages_with_meta(query.into(), 5, None, None, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(global.len(), 1);
+        bounded(&global[0].snippet);
+
+        let as_of = jiff::Timestamp::now().as_microsecond();
+        let historical = store
+            .reader
+            .search_pages_for_project_at(ws, proj, query.into(), 5, as_of, false)
+            .await
+            .unwrap();
+        assert_eq!(historical.len(), 1);
+        bounded(&historical[0].0.snippet);
+    }
+
     #[tokio::test]
     async fn search_finds_inserted_page_and_counts_reflect_supersession() {
         let tmp = TempDir::new().unwrap();
