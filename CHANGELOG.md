@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the web inbox cutting off valid text after emoji when composing or
+  editing a message. Overlong pastes stay in the field for correction.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
