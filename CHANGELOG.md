@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the web UI and `export-okf` turning a page link such as
   `![[notes/setup|Setup]]` into an image. The link now stays clickable
-  and survives reindexing the exported page.
+  and survives reindexing the exported page. (#3242)
 
 ## [3.8.1] - 2026-12-23
 
