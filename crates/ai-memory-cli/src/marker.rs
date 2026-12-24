@@ -2420,6 +2420,23 @@ project = "infra" # this is fine
         assert!(inspection.fields.identity.is_none());
     }
 
+    /// The hook scripts read markers with TOML 1.0 rules, so a
+    /// marker that needs 1.1 (here a multiline inline table) stays invalid
+    /// after the `toml_edit` 0.25 update (#3211).
+    #[test]
+    fn strict_inspection_rejects_a_toml_1_1_marker() {
+        let tmp = TempDir::new().unwrap();
+        let body = "workspace = \"acme\"\nproject = \"infra\"\n";
+        write_marker(tmp.path(), &format!("{body}extra = {{\n}}\n"));
+        let inspection = inspect_scope(tmp.path().to_str().unwrap(), &RuntimeEnv::default());
+        assert_eq!(inspection.status, "invalid");
+        assert!(inspection.scope.is_none());
+
+        write_marker(tmp.path(), &format!("{body}extra = {{}}\n"));
+        let inspection = inspect_scope(tmp.path().to_str().unwrap(), &RuntimeEnv::default());
+        assert_eq!(inspection.status, "valid");
+    }
+
     #[test]
     fn strict_inspection_uses_the_same_capture_only_walk_as_scope_resolution() {
         let tmp = TempDir::new().unwrap();

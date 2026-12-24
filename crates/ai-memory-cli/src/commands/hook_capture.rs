@@ -3706,6 +3706,22 @@ drop_subagent_captures = "true"
         assert!(reason.contains("invalid TOML"), "{reason}");
     }
 
+    /// The hook scripts read the same marker with TOML 1.0 rules, so the
+    /// native capture path must refuse 1.1-only syntax too (#3211).
+    #[test]
+    fn capture_config_problem_reports_toml_1_1_syntax() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let capture = "[capture]\nignore_paths = [\"**/.env\"]\n";
+        std::fs::write(&marker, format!("extra = {{\n}}\n\n{capture}")).unwrap();
+        let (_, reason) = capture_config_problem(tmp.path().to_str().unwrap())
+            .expect("a TOML 1.1 marker must be reported");
+        assert!(reason.contains("invalid TOML"), "{reason}");
+
+        std::fs::write(&marker, format!("extra = {{}}\n\n{capture}")).unwrap();
+        assert!(capture_config_problem(tmp.path().to_str().unwrap()).is_none());
+    }
+
     #[test]
     fn capture_config_problem_reports_an_unsupported_capture_key() {
         let tmp = tempfile::TempDir::new().unwrap();
