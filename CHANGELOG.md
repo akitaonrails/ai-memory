@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed retained facts losing their edges when a cold episodic page is
+  compacted. `Vec<String>` was kept as `Vec<String`, `load_pages()` as
+  `load_pages`, `.env` as `env`, and `.github/workflows/ci.yml` or
+  `/etc/caddy/site.conf` without the leading dot or slash. Code spans are now
+  kept as written and paths keep their start.
+
 ## [3.8.2] - 2026-12-24
 
 ### Fixed
