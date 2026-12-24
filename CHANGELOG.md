@@ -118,6 +118,11 @@ version in [`docs/changelog/`](docs/changelog/):
   name longer than 120. Titles, long cells and sheet names are now redacted
   before they are shortened. (#3231)
 
+### Fixed
+
+- Fixed `install-instructions`, `profile apply` and `uninstall` acting on a
+  managed block shown in a fenced code example instead of the real one. (#3232)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

@@ -16,6 +16,8 @@
 //! Keeping the snippet in one constant means "what gets written" stays
 //! consistent across both paths; updating it once propagates.
 
+use crate::excerpt::fence_step;
+
 /// HTML-comment marker that opens the managed section. Anything that
 /// edits a CLAUDE.md must key off this exact string — install /
 /// uninstall / refresh all locate the block by these markers.
@@ -269,12 +271,47 @@ pub fn find_marker_line(haystack: &str, marker: &str, from: usize) -> Option<usi
     None
 }
 
+/// [`find_marker_line`] for a rules file being edited: a marker shown in a
+/// fenced code example documents the block and is not one of its delimiters.
+/// Kept apart from [`find_marker_line`], whose other callers cut ai-memory's
+/// blocks out of untrusted text and must not let a fence keep one in.
+fn find_block_marker_line(haystack: &str, marker: &str, mut from: usize) -> Option<usize> {
+    while let Some(pos) = find_marker_line(haystack, marker, from) {
+        let line_start = haystack[..pos].rfind('\n').map_or(0, |n| n + 1);
+        if !in_closed_fence(haystack, line_start) {
+            return Some(pos);
+        }
+        from = pos + marker.len();
+    }
+    None
+}
+
+/// Whether the line at `line_start` is inside a fenced code block that is
+/// closed later. An unclosed fence is a typo, not an example: hiding the block
+/// after it would append a new copy on every refresh.
+fn in_closed_fence(text: &str, line_start: usize) -> bool {
+    let mut fence = None;
+    let mut offset = 0;
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        fence = fence_step(fence, line).0;
+        if offset == line_start {
+            inside = fence.is_some();
+        }
+        if offset >= line_start && fence.is_none() {
+            return inside;
+        }
+        offset += line.len();
+    }
+    false
+}
+
 /// Locate the managed block: the first line-anchored [`MARKER_END`] after a
 /// [`MARKER_START`], paired with the last start marker before it. Returns the
 /// offsets of the start and end markers. A start marker whose end line was
 /// deleted by hand is left alone, so it is never paired with the end of a
 /// block appended after it and the text between the two is never replaced
-/// or stripped.
+/// or stripped. Markers inside a closed fenced code example are skipped.
 #[must_use]
 pub fn find_managed_block(haystack: &str) -> Option<(usize, usize)> {
     find_delimited_block(haystack, MARKER_START, MARKER_END)
@@ -288,9 +325,11 @@ pub(crate) fn find_delimited_block(
     start_marker: &str,
     end_marker: &str,
 ) -> Option<(usize, usize)> {
-    let mut start = find_marker_line(haystack, start_marker, 0)?;
-    let end = find_marker_line(haystack, end_marker, start)?;
-    while let Some(next) = find_marker_line(haystack, start_marker, start + start_marker.len()) {
+    let mut start = find_block_marker_line(haystack, start_marker, 0)?;
+    let end = find_block_marker_line(haystack, end_marker, start)?;
+    while let Some(next) =
+        find_block_marker_line(haystack, start_marker, start + start_marker.len())
+    {
         if next >= end {
             break;
         }
@@ -356,6 +395,24 @@ mod tests {
         );
         // Other delimiters are not these: the routing block is no match.
         assert!(find_delimited_block(&full_span("body"), start_marker, end_marker).is_none());
+    }
+
+    /// A rules file can document the block in a code example. Refresh and
+    /// uninstall must act on the real one.
+    #[test]
+    fn find_managed_block_skips_a_fenced_example() {
+        for (open, close) in [("```markdown", "```"), ("~~~~", "~~~~")] {
+            let example = format!("# Docs\n{open}\n{}\n{close}\n", full_span("example"));
+            assert!(find_managed_block(&example).is_none(), "{example}");
+
+            let text = format!("{example}\n{}\n", full_span("real"));
+            let (start, end) = find_managed_block(&text).unwrap();
+            assert_eq!(&text[start..end + MARKER_END.len()], full_span("real"));
+        }
+        // An unclosed fence is a typo, not an example: losing the block there
+        // would append a new copy on every refresh.
+        let unclosed = format!("```\nnotes\n\n{}\n", full_span("real"));
+        assert!(find_managed_block(&unclosed).is_some());
     }
 
     #[test]
