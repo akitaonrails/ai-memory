@@ -81,6 +81,8 @@ pub async fn run(config: &Config, args: ResumeArgs) -> Result<i32> {
             &target,
         )?
         .map(|scope| scope.project_id);
+        let project =
+            continue_session::launch_project(config, &target, &selected.link.project, project_id)?;
         let harness = selected_harness(harness_indices[index], &harnesses);
         eprintln!(
             "{}",
@@ -108,7 +110,7 @@ pub async fn run(config: &Config, args: ResumeArgs) -> Result<i32> {
             config,
             RunArgs {
                 workspace: Some(selected.link.workspace.clone()),
-                project: project_id.is_none().then(|| selected.link.project.clone()),
+                project: Some(project),
                 project_id,
                 workstream: Some(selected.summary.name.clone()),
                 new_workstream: None,

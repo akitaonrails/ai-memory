@@ -263,6 +263,7 @@ cli-show-ai-memory-client-project-registry-unavailable-using-scan-results = ai-m
 cli-show-ai-memory-ignored-stale-client-project-link = ai-memory: vínculo de projeto desatualizado ignorado { $value0 }/{ $value1 } ({ $value2 })
 cli-show-ai-memory-ignored-additional-stale-client-project-links = ai-memory: { $value0 } vínculos adicionais de projetos desatualizados ignorados
 cli-show-checkout-scope-changed-after-it-was-listed-expected-found-rerun-ai-memory-sh = o escopo do checkout mudou desde a listagem: esperado { $value0 }/{ $value1 }, encontrado { $value2 }/{ $value3 }; execute `ai-memory show` novamente
+cli-show-renamed-checkout-needs-the-server = { $value0 }/{ $value1 } é selecionado pelo ID do projeto porque o marcador do checkout ainda indica { $value2 }. Assim como `ai-memory run` nesse checkout, uma inicialização selecionada por ID precisa de um servidor acessível; inicie-o e tente novamente.
 cli-uninstall-would-run-program = executaria `{ $value0 } { $value1 }`
 cli-uninstall-note-run-ai-memory-uninstall-only-hooks-apply-inside-every-other-checkout-th = nota: execute `ai-memory uninstall --only hooks --apply` em cada outro checkout que usou `install-hooks --scope project`; seu .claude/settings.local.json continua chamando este binário e diretório de dados.
 cli-uninstall-would-purge = eliminaria { $value0 }
