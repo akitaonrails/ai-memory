@@ -190,6 +190,11 @@ version in [`docs/changelog/`](docs/changelog/):
   IDs. If the short suffix is already in use, the title and matching heading
   now use the full session ID. (#3245)
 
+### Fixed
+
+- Kept fractional-second time filters when sorting or filtering token usage
+  in the project and session dashboards. (#3246)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

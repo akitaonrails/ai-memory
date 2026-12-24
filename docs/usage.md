@@ -1196,6 +1196,11 @@ source metadata stay unknown. The
 [feature guide](features.md#token-accounting-and-investigation) explains
 timestamp fallbacks, filtered totals and capture prerequisites.
 
+If a dashboard link specifies fractional seconds in `calls_from` or
+`calls_until`, the corresponding field shows UTC text such as
+`2026-10-01T12:00:00.123456Z`. Keep the `Z` when editing a fractional time.
+Whole-second times use the browser's date and time picker.
+
 Open a project under `/web` and select the Token usage tab. Updated native Claude Code and
 Codex hooks send measured response usage on `post-tool-use`, `stop`,
 `pre-compact` and `session-end`. The server stores usage as it arrives, including while a

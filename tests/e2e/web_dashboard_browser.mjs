@@ -485,8 +485,24 @@ async function main() {
       const hook='/hook?'+new URLSearchParams({workspace:'investigation',project:'app',agent:'codex',event:'post-tool-use'});
       await request('/hook?'+new URLSearchParams({workspace:'investigation',project:'app',agent:'codex',event:'session-start'}),{session_id:sid});
       const rows=Array.from({length:57},(_,n)=>({call_id:'context-'+n,model:n===56?'rare-model':'bulk-model',input_tokens:20,output_tokens:2,cache_read_tokens:0,cache_write_tokens:0,context:{turn_id:'native-turn',response_id:'native-'+n,recorded_at:'2026-10-01T12:00:00Z',tools:[{id:'exec-1',name:'exec_command',relation:'turn',is_error:true}]}}));
+      rows[0].context.recorded_at='2026-10-01T12:00:00.123456Z';
+      rows[1].context.recorded_at='2026-10-01T12:00:00.123457Z';
       await request(hook,{session_id:sid,tool_name:'Bash',tool_input:{command:'echo synthetic'},tool_response:'synthetic',_ai_memory_usage_calls:rows});
       await until(async()=> (await (await request('/web/w/investigation/app')).text()).includes('Captured calls</span><strong>57</strong>'),'Context fixture never reached storage');
+      for(const [from,untilTime,count] of [
+        [rows[0].context.recorded_at,rows[1].context.recorded_at,1],
+        ['2026-10-01T12:00:00.123Z','2026-10-01T12:00:00.124Z',2],
+      ]) {
+        await cdp.goto(href+'?tab=tokens&calls_from='+from+'&calls_until='+untilTime,'#token-usage');
+        assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),count);
+        await cdp.evaluate(`document.getElementById('call-sort').value='recent';document.getElementById('call-sort').dispatchEvent(new Event('change',{bubbles:true}))`);
+        await until(()=>cdp.evaluate('new URL(location.href).searchParams.get("calls_sort")==="recent"&&!document.querySelector("#call-query").hasAttribute("aria-busy")'),'Sorting the filtered responses did not finish');
+        assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),count,'Changing the sort order lost the fractional UTC window');
+        assert.equal(await cdp.evaluate('document.getElementById("token-refresh-status").textContent'),'');
+        const sorted=new URL(await cdp.evaluate('location.href')).searchParams;
+        assert.equal(sorted.get('calls_from'),from);
+        assert.equal(sorted.get('calls_until'),untilTime);
+      }
       await cdp.goto(href+'?tab=tokens','#token-usage');
       await cdp.evaluate(`document.querySelector('[name=calls_model]').value='rare-model';document.querySelector('[name=calls_agent]').value='codex';document.querySelector('[name=calls_session]').value=${literal(sid)};document.querySelector('[name=calls_from]').value='2026-10-01T12:00:00';document.querySelector('[name=calls_until]').value='2026-10-01T12:00:01';document.querySelector('[name=calls_tool]').value='exec_command';document.getElementById('call-query').requestSubmit()`);
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===1&&!document.querySelector("#call-query").hasAttribute("aria-busy")'),'Server investigation filters did not isolate the response outside the first fifty');
