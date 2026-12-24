@@ -57,9 +57,8 @@ use crate::http_client::{ServerEndpoint, get_json, http_client, post_json};
 
 /// Circuit breaker on total imported events across the whole bootstrap. Once
 /// reached, no further sessions are started; the remaining sessions are
-/// reported as skipped rather than partially imported. Also bounds one
-/// backfilled session's total events so a runaway transcript fails closed
-/// instead of exhausting memory.
+/// reported as skipped. A session that would cross the remaining budget
+/// imports what fits and reports where it stopped.
 const MAX_EVENTS_TOTAL: usize = 50_000;
 
 /// Upper bound on pages read while backfilling one native session.
@@ -471,6 +470,7 @@ async fn run_in(config: &Config, args: crate::cli::BackfillArgs, cwd: PathBuf) -
             &capture,
             &session,
             session_dir.as_deref(),
+            MAX_EVENTS_TOTAL - report.imported_events,
         )
         .await
         {
@@ -793,6 +793,7 @@ async fn import_one(
         capture,
         session,
         session_dir.as_deref(),
+        MAX_EVENTS_TOTAL,
     )
     .await
 }
@@ -827,6 +828,7 @@ async fn import_one_with_session_dir(
     capture: &TranscriptCapture,
     session: &SessionRef,
     session_dir: Option<&Path>,
+    max_events: usize,
 ) -> Result<usize> {
     import_exact_session(
         endpoint,
@@ -839,6 +841,7 @@ async fn import_one_with_session_dir(
         session_dir,
         None,
         capture,
+        max_events,
     )
     .await
 }
@@ -900,9 +903,10 @@ pub(crate) async fn import_exact_session(
     session_dir: Option<&Path>,
     source_cursor: Option<&str>,
     capture: &TranscriptCapture,
+    max_events: usize,
 ) -> Result<usize> {
     let _ = wait_for_transcript_flush(harness, home, cwd, session_dir, native_session_id).await;
-    import_transcript_pages(
+    import_transcript_pages_with_budget(
         endpoint,
         workspace,
         project,
@@ -911,6 +915,10 @@ pub(crate) async fn import_exact_session(
         None,
         source_cursor,
         capture,
+        BackfillPageBudget {
+            max_events,
+            ..BackfillPageBudget::DEFAULT
+        },
         |cursor| {
             let cursor = cursor.map(str::to_owned);
             async move {
@@ -1067,6 +1075,15 @@ impl BackfillPageBudget {
     };
 }
 
+/// The per-session cap a backfill stopped at. What fit is still imported
+/// (`docs/design-boot-backfill.md` §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackfillLimit {
+    Pages(usize),
+    Events(usize),
+    Bytes(usize),
+}
+
 fn cursor_is_at_zero_offset(cursor: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(cursor)
         .ok()
@@ -1156,24 +1173,19 @@ where
         seen_cursors.insert(initial.clone());
     }
 
-    loop {
+    let mut truncated = None;
+
+    'pages: loop {
         pages += 1;
-        if pages > budget.max_pages {
-            bail!(
-                "native transcript exceeds the {} page backfill limit",
-                budget.max_pages
-            );
-        }
-        let page = fetch_page(cursor.as_deref())
+        let mut page = fetch_page(cursor.as_deref())
             .await
             .with_context(|| format!("reading the {} transcript", harness.as_str()))?;
-        total_events = total_events.saturating_add(page.transcript.events.len());
-        if total_events > budget.max_events {
-            bail!(
-                "native transcript exceeds the {} event backfill limit",
-                budget.max_events
-            );
+        let remaining = budget.max_events.saturating_sub(total_events);
+        if page.transcript.events.len() > remaining {
+            page.transcript.events.truncate(remaining);
+            truncated = Some(BackfillLimit::Events(budget.max_events));
         }
+        total_events += page.transcript.events.len();
         skipped += page
             .transcript
             .losses
@@ -1205,13 +1217,12 @@ where
                     mapped.source_event.as_deref(),
                     mapped.body,
                 )?;
-                buffered_bytes = buffered_bytes.saturating_add(serde_json::to_vec(&item)?.len());
-                if buffered_bytes > budget.max_bytes {
-                    bail!(
-                        "native transcript exceeds the {} byte backfill limit",
-                        budget.max_bytes
-                    );
+                let item_bytes = serde_json::to_vec(&item)?.len();
+                if buffered_bytes.saturating_add(item_bytes) > budget.max_bytes {
+                    truncated = Some(BackfillLimit::Bytes(budget.max_bytes));
+                    break 'pages;
                 }
+                buffered_bytes += item_bytes;
                 let idx = items.len();
                 items.push(item);
                 if let Err(source) = occurred_at {
@@ -1220,7 +1231,11 @@ where
                 content += 1;
             }
         }
-        if !page.has_more {
+        if truncated.is_some() || !page.has_more {
+            break;
+        }
+        if pages == budget.max_pages {
+            truncated = Some(BackfillLimit::Pages(budget.max_pages));
             break;
         }
         let Some(next_cursor) = page.transcript.source_cursor else {
@@ -1274,6 +1289,34 @@ where
                         run::display_session_id(display_id(sid)).to_string()
                     ),
                     ("value2", format!("{}", skipped))
+                ]
+            )
+        );
+    }
+    if let Some(limit) = truncated {
+        let (key, limit) = match limit {
+            BackfillLimit::Pages(limit) => {
+                ("cli-backfill-session-stopped-at-the-page-limit", limit)
+            }
+            BackfillLimit::Events(limit) => {
+                ("cli-backfill-session-stopped-at-the-event-limit", limit)
+            }
+            BackfillLimit::Bytes(limit) => {
+                ("cli-backfill-session-stopped-at-the-byte-limit", limit)
+            }
+        };
+        eprintln!(
+            "{}",
+            i18n.format(
+                key,
+                &[
+                    ("value0", harness.as_str().to_string()),
+                    (
+                        "value1",
+                        run::display_session_id(display_id(sid)).to_string()
+                    ),
+                    ("value2", content.to_string()),
+                    ("value3", limit.to_string()),
                 ]
             )
         );
@@ -4159,6 +4202,65 @@ mod tests {
         (format!("http://{address}"), posted, server)
     }
 
+    /// The bootstrap hands each session what remains of its event total; a
+    /// session past that imports the oldest events that fit (#3212).
+    #[tokio::test]
+    async fn import_exact_session_stops_at_the_remaining_event_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let sid = "11111111-2222-4333-8444-666666666666";
+        let session_file = home
+            .path()
+            .join(".claude/projects")
+            .join(ai_memory_workstream::claude_project_dir_name(repo.path()))
+            .join(format!("{sid}.jsonl"));
+        std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+        let records: String = (0..5)
+            .map(|index| {
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("u-{index}"),
+                    "sessionId": sid,
+                    "cwd": repo.path(),
+                    "timestamp": "2026-09-01T09:00:00Z",
+                    "message": { "role": "user", "content": format!("prompt {index}") },
+                })
+                .to_string()
+                    + "\n"
+            })
+            .collect();
+        std::fs::write(&session_file, records).unwrap();
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+        let (base_url, posted, server) = mock_hook_batch_server().await;
+        let endpoint = ServerEndpoint::for_hook_target(base_url, None);
+
+        let imported = import_exact_session(
+            &endpoint,
+            "ws",
+            "proj",
+            home.path(),
+            repo.path(),
+            ManagedHarness::Claude,
+            sid,
+            None,
+            None,
+            &capture,
+            3,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(imported, 3);
+        let items = posted.lock().unwrap();
+        let prompts: Vec<_> = items
+            .iter()
+            .filter_map(|item| item["body"]["prompt"].as_str())
+            .collect();
+        assert_eq!(prompts, ["prompt 0", "prompt 1", "prompt 2"]);
+        assert_eq!(items.len(), 5, "one session-start and one session-end");
+    }
+
     /// #3212: transcripts with more than 4,096 events must be paged cleanly:
     /// one `session-start` and one `session-end`, stateful tool-call capture
     /// pairing and timestamp inheritance across page boundaries, and identical
@@ -4303,6 +4405,7 @@ mod tests {
             None,
             None,
             &capture,
+            MAX_EVENTS_TOTAL,
         )
         .await
         .unwrap();
@@ -4377,6 +4480,7 @@ mod tests {
             None,
             None,
             &capture,
+            MAX_EVENTS_TOTAL,
         )
         .await
         .unwrap();
@@ -4530,6 +4634,7 @@ mod tests {
             None,
             None,
             &capture,
+            MAX_EVENTS_TOTAL,
         )
         .await
         .unwrap();
@@ -4558,6 +4663,7 @@ mod tests {
             None,
             None,
             &capture,
+            MAX_EVENTS_TOTAL,
         )
         .await
         .unwrap();
@@ -4874,10 +4980,10 @@ mod tests {
         );
         assert!(posted.lock().unwrap().is_empty());
 
-        // Case 5: per-session page, event, and byte budget caps fail closed
-        // without posting any partial data.
+        // Case 5: the per-session page, event and byte caps import what fit
+        // and stop there instead of failing the whole session.
         let mut page_calls = 0usize;
-        let err = import_transcript_pages_with_budget(
+        let imported = import_transcript_pages_with_budget(
             &endpoint,
             "ws",
             "proj",
@@ -4887,7 +4993,7 @@ mod tests {
             None,
             &capture,
             BackfillPageBudget {
-                max_pages: 1,
+                max_pages: 2,
                 max_events: 100,
                 max_bytes: 1024 * 1024,
             },
@@ -4908,14 +5014,18 @@ mod tests {
             },
         )
         .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("page backfill limit"),
-            "unexpected error: {err:#}"
-        );
-        assert!(posted.lock().unwrap().is_empty());
+        .unwrap();
+        assert_eq!((imported, page_calls), (2, 2), "the page cap stops paging");
+        let items = std::mem::take(&mut *posted.lock().unwrap());
+        let urls: Vec<_> = items
+            .iter()
+            .map(|item| item["url"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(urls.len(), 4, "{urls:?}");
+        assert!(urls[0].contains("session-start") && urls[3].contains("session-end"));
+        assert_eq!(items[2]["body"]["prompt"], "p");
 
-        let err = import_transcript_pages_with_budget(
+        let imported = import_transcript_pages_with_budget(
             &endpoint,
             "ws",
             "proj",
@@ -4945,14 +5055,13 @@ mod tests {
             },
         )
         .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("event backfill limit"),
-            "unexpected error: {err:#}"
-        );
-        assert!(posted.lock().unwrap().is_empty());
+        .unwrap();
+        assert_eq!(imported, 1, "the event cap keeps the first event only");
+        let items = std::mem::take(&mut *posted.lock().unwrap());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1]["body"]["prompt"], "one");
 
-        let err = import_transcript_pages_with_budget(
+        let imported = import_transcript_pages_with_budget(
             &endpoint,
             "ws",
             "proj",
@@ -4964,14 +5073,18 @@ mod tests {
             BackfillPageBudget {
                 max_pages: 10,
                 max_events: 100,
-                max_bytes: 512,
+                max_bytes: 2048,
             },
             |_| async {
                 Ok(ExportedTranscriptPage {
                     transcript: ai_memory_workstream::ExportedTranscript {
                         native_session_id: "sid-guard".into(),
                         source_cursor: Some("c1".into()),
-                        events: vec![make_event("eb1", &"x".repeat(600), None)],
+                        events: vec![
+                            make_event("eb1", "small", None),
+                            make_event("eb2", &"x".repeat(4096), None),
+                            make_event("eb3", "after", None),
+                        ],
                         losses: Vec::new(),
                     },
                     has_more: false,
@@ -4979,12 +5092,11 @@ mod tests {
             },
         )
         .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("byte backfill limit"),
-            "unexpected error: {err:#}"
-        );
-        assert!(posted.lock().unwrap().is_empty());
+        .unwrap();
+        assert_eq!(imported, 1, "the byte cap stops before the oversized item");
+        let items = std::mem::take(&mut *posted.lock().unwrap());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1]["body"]["prompt"], "small");
 
         // Case 6: empty intermediate page + leading gap on page 1 backfilling
         // from page 3's first valid timestamp, with global min/max boundaries.

@@ -13,13 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Fixed `ai-memory backfill` (and `backfill --session`) failing to import
-  JSONL and SQLite native transcripts with more than 4,096 events. Backfill
-  now reads paged transcript exports within per-session page, event, and byte
-  caps while emitting one `session-start` and one `session-end` boundary,
-  carrying timestamp inheritance and capture-policy tool-call pairing across
-  page boundaries, skipping Codex self-maintenance memory-agent runs without
-  posting empty sessions, and rejecting non-advancing cursors. (#3212)
+- Fixed `ai-memory backfill` importing nothing from a native transcript with
+  more than 4,096 events. Backfill now reads the transcript in pages and
+  imports it as one session. A session that reaches the per-session page,
+  event or byte cap, or the rest of the run's 50,000-event total, imports what
+  fit and says where it stopped. (#3212, #3223)
 
 ## [3.8.1] - 2026-12-23
 
