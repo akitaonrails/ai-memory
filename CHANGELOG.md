@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` leaving SRT position and style blocks
+  such as `{\an8}` in the imported transcript. Other text in braces is kept.
+
 ## [3.8.2] - 2026-12-24
 
 ### Fixed
