@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   unresolved after scope lookup. The inbox now matches the resolved project's
   stored name for the scope selector, composer availability and `?agent=`
   pre-selection, and uses the unambiguous project name in tab, editing,
-  pagination, state-filter, and project links.
+  pagination, state-filter, and project links (#3224).
 
 ## [3.8.1] - 2026-12-23
 
