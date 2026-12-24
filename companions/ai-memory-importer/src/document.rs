@@ -903,6 +903,20 @@ fn required_office_relationship_id(
     found.ok_or_else(|| anyhow!("missing {description}"))
 }
 
+/// Characters kept from one XLSX cell, after flattening it to one line.
+const MAX_XLSX_CELL_CHARS: usize = 4_096;
+
+/// One cell as a single bounded line. A cell long enough to be cut is redacted
+/// first: the cut can leave the start of a private key or a shortened token
+/// that the document-wide pass no longer recognizes.
+fn xlsx_cell_text(text: &str) -> String {
+    if text.chars().count() > MAX_XLSX_CELL_CHARS {
+        one_line(&sanitize_external_text(text), MAX_XLSX_CELL_CHARS)
+    } else {
+        one_line(text, MAX_XLSX_CELL_CHARS)
+    }
+}
+
 fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
     let mut reader = XmlReader::from_str(xml);
     // An empty <si/> still occupies an index in the shared string table.
@@ -944,7 +958,7 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
             }
             Event::End(tag) if tag.local_name().as_ref() == "t" => in_text = false,
             Event::End(tag) if tag.local_name().as_ref() == "si" => {
-                strings.push(one_line(&current.take().unwrap_or_default(), 4_096));
+                strings.push(xlsx_cell_text(&current.take().unwrap_or_default()));
                 if strings.len() > MAX_SHARED_STRINGS {
                     bail!("XLSX exceeds the {MAX_SHARED_STRINGS}-shared-string limit");
                 }
@@ -1175,7 +1189,7 @@ fn extract_xlsx_sheet_with_limit(
                             .as_str(),
                     )
                 } else {
-                    Cow::Owned(one_line(&raw, 4_096))
+                    Cow::Owned(xlsx_cell_text(&raw))
                 };
                 has_text |= has_extractable_text(&value);
                 let row_cells = row_cells
@@ -2682,6 +2696,30 @@ mod tests {
             assert_eq!(output, "    \tLabel\tLast\n", "{empty}");
             assert_eq!(cells, 3);
         }
+    }
+
+    #[test]
+    fn xlsx_cells_cut_at_the_cell_limit_are_redacted_first() {
+        let key = "Ab3".repeat(1_500);
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{key}\n-----END PRIVATE KEY-----");
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let cut = format!("{} {token}", "x".repeat(MAX_XLSX_CELL_CHARS - 10));
+        for content in [pem, cut] {
+            let shared = format!(
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{content}</t></si></sst>"#
+            );
+            let inline = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{content}</t></is></c></row></sheetData></worksheet>"#
+            );
+            let mut output = xlsx_shared_strings(&shared).unwrap().join("\n");
+            extract_xlsx_sheet(&inline, &[], &mut 0, &mut output).unwrap();
+            assert!(!output.contains("Ab3Ab3"), "{output}");
+            assert!(!output.contains("sk-123"), "{output}");
+        }
+        // Control: a cell under the limit is kept as written; the
+        // document-wide pass redacts it later.
+        let short = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>plain  cell</t></si></sst>"#;
+        assert_eq!(xlsx_shared_strings(short).unwrap(), ["plain cell"]);
     }
 
     #[test]
