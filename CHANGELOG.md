@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `install-instructions`, `profile apply` and `uninstall` acting on a
-  managed block shown in a fenced code example instead of the real one.
+  managed block shown in a fenced code example instead of the real one. (#3232)
 
 ## [3.8.1] - 2026-12-23
 
