@@ -71,6 +71,12 @@ version in [`docs/changelog/`](docs/changelog/):
   a numbered copy left by an older harvest. The harvester now keeps the
   surviving entry up to date. Removing the last copy still sticks. (#3220)
 
+### Fixed
+
+- Fixed spaced `title:` and `body:` search filters losing their column and
+  searching every column instead. Whitespace around the colon now works with
+  terms, quoted phrases and explicit operators. (#3221, #3222)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
