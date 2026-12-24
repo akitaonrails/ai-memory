@@ -1187,43 +1187,59 @@ fn collect_dir_assets(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
         if file_type.is_dir() {
-            let dir_name = entry.file_name();
-            let dir_name_str = dir_name.to_string_lossy();
             // A plugin's manifest directory is the one dot-directory a
             // restored plugin or marketplace cannot load without.
-            if (dir_name_str.starts_with('.')
-                && dir_name_str != ".claude-plugin"
-                && dir_name_str != ".codex-plugin")
-                || dir_name_str == "cache"
-                || dir_name_str == "node_modules"
-                || dir_name_str == "target"
-                || dir_name_str == "venv"
-                || dir_name_str == "__pycache__"
-                || dir_name_str == "site-packages"
+            if (bytes.starts_with(b".") && name != ".claude-plugin" && name != ".codex-plugin")
+                || name == "cache"
+                || name == "node_modules"
+                || name == "target"
+                || name == "venv"
+                || name == "__pycache__"
+                || name == "site-packages"
             {
                 continue;
             }
-            let sub_target = format!("{target_prefix}/{dir_name_str}");
-            let sub_archive = format!("{archive_prefix}/{dir_name_str}");
-            collect_dir_assets(assets, agent, kind, scope, &path, &sub_target, &sub_archive)?;
-        } else if file_type.is_file() {
-            let file_name = entry.file_name();
-            let file_name_str = file_name.to_string_lossy();
-            if file_name_str == ".DS_Store"
-                || file_name_str.ends_with(".pyc")
-                || file_name_str.ends_with(".pyo")
-            {
-                continue;
-            }
-            let target_rel = format!("{target_prefix}/{file_name_str}");
-            let archive_path = format!("{archive_prefix}/{file_name_str}");
+        } else if !file_type.is_file()
+            || name == ".DS_Store"
+            || bytes.ends_with(b".pyc")
+            || bytes.ends_with(b".pyo")
+        {
+            continue;
+        }
+
+        // Lossy conversion can merge distinct filenames. Restore also rejects
+        // literal backslashes even on hosts where they are legal in a name.
+        let name = name
+            .to_str()
+            .filter(|name| !name.contains('\\'))
+            .with_context(|| {
+                format!(
+                    "cannot archive {:?}. Use UTF-8 names without backslashes.",
+                    path
+                )
+            })?;
+        let target_relative = format!("{target_prefix}/{name}");
+        let archive_path = format!("{archive_prefix}/{name}");
+        if file_type.is_dir() {
+            collect_dir_assets(
+                assets,
+                agent,
+                kind,
+                scope,
+                &path,
+                &target_relative,
+                &archive_path,
+            )?;
+        } else {
             assets.push(DiscoveredAsset {
                 agent,
                 kind,
                 scope,
                 source_path: path,
-                target_relative: target_rel,
+                target_relative,
                 archive_path,
             });
         }
