@@ -20,19 +20,13 @@ version in [`docs/changelog/`](docs/changelog/):
   and `export-okf` left it unconverted. Stored pages get their link rows
   corrected by a one-time background repair at the next `serve` start. (#3204)
 
-### Fixed
-
 - Stopped `workstream-search --before-sequence` from repeating the newest
   page when an older server ignored the cursor. The CLI now exits with an
   error before printing events outside the requested range. (#2491, #3207)
 
-### Fixed
-
 - Fixed `ai-memory-relay status` counting the same event as both pending and
   acknowledged when a flush completed between counter reads. Each report now
   reads all counters from one snapshot of the queue. (#3208)
-
-### Fixed
 
 - Stopped `ai-memory-wikisync sync` from dropping metadata such as
   `pinned: yes` or `tier: 1` on a body-only edit. Sync now refuses imports
@@ -40,44 +34,30 @@ version in [`docs/changelog/`](docs/changelog/):
   neither boolean nor null, or its entire frontmatter is a list or non-null
   scalar. These pages still export. (#3213)
 
-### Fixed
-
 - Fixed `ai-memory-eval retrieval --no-embedding-cache` reusing document
   vectors when a server override supplied a cache directory. Reports now
   reflect the effective cache setting on each side of a comparison. (#1973, #3215)
 
-### Fixed
-
 - Kept WebVTT caption words intact in document imports. The importer used
   to insert ruby pronunciation guides between characters, so a search
   for `東京` could miss a caption imported as `東とう京きょう`. (#3216)
-
-### Fixed
 
 - Fixed OpenAI-compatible Chat Completions discarding valid answers when
   the provider reported only part of the token usage. A missing count no
   longer triggers a second generation in strict mode or masks a token
   budget stop. (#3217)
 
-### Fixed
-
 - Fixed **Copy markdown** and **Download .md** returning `undefined` when
   a heading or footnote used the `page-markdown` anchor. Both actions now
   preserve a leading blank line. (#3218)
-
-### Fixed
 
 - Fixed `profile review` reporting a preference as forgotten after you removed
   a numbered copy left by an older harvest. The harvester now keeps the
   surviving entry up to date. Removing the last copy still sticks. (#3220)
 
-### Fixed
-
 - Fixed spaced `title:` and `body:` search filters losing their column and
   searching every column instead. Whitespace around the colon now works with
   terms, quoted phrases and explicit operators. (#3221, #3222)
-
-### Fixed
 
 - Fixed `/web/inbox?workspace=<ws>&project=<alias>` leaving a project alias
   unresolved after scope lookup. The inbox now matches the resolved project's
@@ -85,32 +65,22 @@ version in [`docs/changelog/`](docs/changelog/):
   pre-selection, and uses the unambiguous project name in tab, editing,
   pagination, state-filter, and project links. (#3224)
 
-### Fixed
-
 - Fixed the Hermes plugin losing the working directory after a session
   switch with `AI_MEMORY_PROJECT` set. The first prompt in the new session
   now records the directory under the configured project. (#3227)
-
-### Fixed
 
 - Stopped the TypeScript SDK's `pages.update` from silently dropping metadata
   with incompatible types. A body edit on a page with `tags: [rust, 2026]`
   used to erase both tags. The SDK now reports the field before writing so
   the caller can replace or clear it explicitly. (#3228)
 
-### Fixed
-
 - Reduced CPU time for long search prompts on pages and observations with
   many matches. Search now shows an excerpt around the first body match
   for long queries and keeps all terms for FTS5 ranking. (#3225, #3229)
 
-### Fixed
-
 - Fixed `memory_query` returning the pages a query excludes when `NOT` touches
   a parenthesis, as in `alpha NOT(beta)`. `AND(` had the same problem and
   matched pages holding only one of the terms. (#3230)
-
-### Fixed
 
 - Fixed the agentmemory and claude-mem importers leaving the start of a private
   key or a shortened token in a page title, and the document importer doing
@@ -118,39 +88,25 @@ version in [`docs/changelog/`](docs/changelog/):
   name longer than 120. Titles, long cells and sheet names are now redacted
   before they are shortened. (#3231)
 
-### Fixed
-
 - Fixed `install-instructions`, `profile apply` and `uninstall` acting on a
   managed block shown in a fenced code example instead of the real one. (#3232)
-
-### Fixed
 
 - Fixed the Windows git fallback committing half-written pages, and failing to
   read the history of a wiki that has no commits yet. (#3233)
 
-### Fixed
-
 - Fixed the profile digest leaving entries out, or not appearing at all, when
   every entry fit the budget but the "more entries" line did not. (#3234)
-
-### Fixed
 
 - Fixed a profile entry's `applies_to` tag or path being able to close the
   untrusted-content fence around the digest. Only the statement was escaped.
   (#3235)
 
-### Fixed
-
 - Fixed `ai-memory-wikisync` creating directories on the other side of a symlink
   or junction before refusing a `--dest` that goes through it, including a
   `--dest` that climbs out of a link with `..`. (#3236)
 
-### Fixed
-
 - Fixed a session started at a Windows drive root being filed under a project
   named `C:`. A drive root now has no project name, like `/`. (#3237)
-
-### Fixed
 
 - Fixed agent configs saved with a UTF-8 BOM (Notepad, Windows PowerShell 5.1)
   being treated as unreadable. `uninstall` stopped with an error, and
@@ -158,44 +114,30 @@ version in [`docs/changelog/`](docs/changelog/):
   `--no-capture-prompts` and dropped the project strategy. `doctor` also
   missed a leftover agentmemory MCP entry in such a file. (#3238)
 
-### Fixed
-
 - Fixed Antigravity reply capture getting stuck after a tool output line
   exceeded the 8 MiB transcript scan limit. With assistant capture enabled,
   later hooks can reach the reply without repeating the prompt. (#3240)
-
-### Fixed
 
 - Fixed the web UI and `export-okf` turning a page link such as
   `![[notes/setup|Setup]]` into an image. The link now stays clickable
   and survives reindexing the exported page. (#3242)
 
-### Fixed
-
 - Stopped `memory_patch_page` from writing duplicate headings through edit
   content. An append that repeated a section heading could leave the next
   edit unable to address that section by name. (#3243)
-
-### Fixed
 
 - Fixed the container wrappers skipping host command routing and archive
   mounts when `--language` preceded the command. Backups to external paths
   could appear to succeed and disappear with the helper container. Both
   wrappers now pass `AI_MEMORY_LANGUAGE` to the helper. (#3244)
 
-### Fixed
-
 - Prevented duplicate session page titles when several sessions started close
   together with the same prompt and shared the first eight characters of their
   IDs. If the short suffix is already in use, the title and matching heading
   now use the full session ID. (#3245)
 
-### Fixed
-
 - Kept fractional-second time filters when sorting or filtering token usage
   in the project and session dashboards. (#3246)
-
-### Fixed
 
 - Fixed the web inbox cutting off valid text after emoji when composing or
   editing a message. Overlong pastes stay in the field for correction. (#3247)
