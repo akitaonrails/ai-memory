@@ -213,14 +213,14 @@ pub(crate) fn installed_hook_url(config: &Config, args: &InstallHooksArgs) -> Op
         // `run` resolves the CODEX_HOME-relative file into `args.config_file`
         // before reading it; resolve it the same way here.
         (AgentChoice::Codex, None) => {
-            fs::read_to_string(codex_hooks_path(&config.runtime_env).ok()?).ok()?
+            super::apply_shared::read_config(codex_hooks_path(&config.runtime_env).ok()?).ok()?
         }
         (AgentChoice::Mcode, None) => {
-            fs::read_to_string(mcode_hooks_path(&config.runtime_env).ok()?).ok()?
+            super::apply_shared::read_config(mcode_hooks_path(&config.runtime_env).ok()?).ok()?
         }
         // DSH's hook config is the `hooks.json` its `--apply` generates beside
         // the staged scripts, which DSH's patch points at.
-        (AgentChoice::Dsh, None) => fs::read_to_string(
+        (AgentChoice::Dsh, None) => super::apply_shared::read_config(
             hook_staging_root(
                 &config.data_dir,
                 ai_memory_wiki::backup::running_in_container(),
@@ -442,7 +442,7 @@ pub(crate) fn settings_carry_ai_memory_hooks(content: &str) -> bool {
 /// [`settings_carry_ai_memory_hooks`] over a file; a missing or unreadable
 /// file is not an install.
 pub(crate) fn settings_file_carries_ai_memory_hooks(path: &Path) -> bool {
-    fs::read_to_string(path)
+    super::apply_shared::read_config(path)
         .ok()
         .is_some_and(|content| settings_carry_ai_memory_hooks(&content))
 }
@@ -485,7 +485,9 @@ pub(crate) fn hooks_file_delivers_ai_memory_event(
     {
         return false;
     }
-    let Ok(document) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(document) =
+        serde_json::from_str::<serde_json::Value>(super::apply_shared::without_bom(&raw))
+    else {
         return false;
     };
     let event_map = match shape {
@@ -621,7 +623,9 @@ pub(crate) fn cursor_native_hooks_installed_in(path: &Path) -> bool {
     {
         return false;
     }
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(root) =
+        serde_json::from_str::<serde_json::Value>(super::apply_shared::without_bom(&raw))
+    else {
         return false;
     };
     root.get("hooks")
@@ -2097,7 +2101,7 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Junie => junie_config_path().ok()?,
         }
     };
-    std::fs::read_to_string(path).ok()
+    super::apply_shared::read_config(path).ok()
 }
 
 /// Whether a generated TypeScript integration carries the ownership banner and
@@ -2329,7 +2333,7 @@ fn infer_first_toml_mcp_config(
     paths: impl IntoIterator<Item = PathBuf>,
 ) -> Option<InferredMcpConfig> {
     paths.into_iter().find_map(|path| {
-        fs::read_to_string(path)
+        super::apply_shared::read_config(path)
             .ok()
             .and_then(|content| infer_toml_mcp_config(&content))
     })
@@ -2369,7 +2373,7 @@ fn infer_installed_mcp_config(
             std::iter::once(path).chain(legacy),
         ));
     }
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(content) = super::apply_shared::read_config(path) else {
         return Ok(None);
     };
     match client {
@@ -3824,7 +3828,7 @@ fn apply_to_cursor_settings(
 /// `install-hooks` keeps those beside the native entries it adds, so every
 /// event would then be captured twice (#721). Best effort: never fails apply.
 fn warn_unrecognized_ai_memory_hooks(path: &Path) {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = super::apply_shared::read_config(path) else {
         return;
     };
     let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -4508,8 +4512,8 @@ fn preflight_kiro_cli_agent_configs(
 ) -> Result<Vec<(PathBuf, Option<ProjectStrategyArg>)>> {
     let mut prepared = Vec::with_capacity(targets.len());
     for path in targets {
-        let existing =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let existing = super::apply_shared::read_config(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
         let strategy =
             explicit_strategy.or_else(|| baked_project_strategy(AgentChoice::KiroCli, &existing));
         render_kiro_cli_agent_hooks(
@@ -4602,7 +4606,7 @@ fn apply_to_kiro_cli_v3_hooks(
         Some(path) => path.clone(),
         None => kiro_cli_v3_hooks_path()?,
     };
-    let existing = match fs::read_to_string(&path) {
+    let existing = match super::apply_shared::read_config(&path) {
         Ok(existing) => existing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
@@ -9545,7 +9549,7 @@ const DROID_INSTALL_NOTES: &str = "\
 /// since a settings file may carry comments; one that cannot be parsed is
 /// refused rather than guessed at.
 fn droid_settings_hold_hooks(settings: &Path) -> Result<bool> {
-    let text = match fs::read_to_string(settings) {
+    let text = match super::apply_shared::read_config(settings) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("reading {}", settings.display())),
@@ -13364,6 +13368,52 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert_eq!(
             install_project_strategy(&args),
             Some(ProjectStrategyArg::RepoRoot)
+        );
+    }
+
+    /// Notepad and Windows PowerShell 5.1 save JSON with a BOM. A re-apply
+    /// that cannot read such a file turned prompt capture back on, dropped the
+    /// project strategy and forgot the server the hooks report to.
+    #[test]
+    fn a_reapply_keeps_the_choices_of_a_config_saved_with_a_bom() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("settings.json");
+        std::fs::write(
+            &cfg,
+            format!(
+                "\u{feff}{}",
+                serde_json::json!({
+                    "hooks": { "SessionStart": [{ "hooks": [{
+                        "command": "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/ai-memory/session-start.sh"
+                    }]}] }
+                })
+            ),
+        )
+        .unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::ClaudeCode,
+            config_file: Some(cfg.clone()),
+            project_strategy: None,
+            ..default_hook_args()
+        };
+        let existing = existing_agent_config(&args).unwrap();
+        assert_eq!(baked_claude_prompt_capture(&existing), Some(false));
+        assert_eq!(
+            install_project_strategy(&args),
+            Some(ProjectStrategyArg::RepoRoot)
+        );
+
+        let cursor = tmp.path().join("hooks.json");
+        let hooks = serde_json::json!({ "version": 1, "hooks": { "stop": [{
+            "command": "ai-memory hook --event stop --agent cursor --server-url http://h"
+        }] } })
+        .to_string();
+        std::fs::write(&cursor, &hooks).unwrap();
+        assert!(cursor_native_hooks_installed_in(&cursor));
+        std::fs::write(&cursor, format!("\u{feff}{hooks}")).unwrap();
+        assert!(
+            cursor_native_hooks_installed_in(&cursor),
+            "saved with a BOM"
         );
     }
 
