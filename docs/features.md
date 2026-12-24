@@ -129,6 +129,11 @@ compiled LLM prose and citations and leaving agent-curated
 prompt-derived fallback rules. If the session moves into another project or
 workspace, its previous scope's label is cleared.
 
+When another page in the project already has the same title, the session page
+adds the first eight characters of its session ID to the title and a matching
+opening heading. If that title is also taken, the page uses the full session ID
+and adds a number only if the full ID still leaves a duplicate.
+
 ## Themes and responsive navigation
 
 Choose "Light", "Dark" or "System" in the header. The browser saves your

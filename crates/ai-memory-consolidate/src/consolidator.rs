@@ -4837,10 +4837,8 @@ pub(crate) fn title_collision_key(title: &str) -> String {
         .to_lowercase()
 }
 
-/// Deterministic disambiguation for a session page title that collided
-/// with another latest page. The suffix carries the session's short id,
-/// unique per page, so one application always breaks the tie and
-/// re-consolidation of the same session is stable.
+/// First candidate for a colliding session title. UUIDv7 sessions started
+/// close together can share this eight-character timestamp prefix.
 fn disambiguated_session_title(title: &str, session_id: SessionId) -> String {
     format!(
         "{} (session {})",
@@ -5048,8 +5046,9 @@ async fn briefing_page_titles(
 /// single-page and batch consolidations, and `memory_write_page` with a
 /// `session_id`.
 /// When `title` already names another latest page (case-insensitive,
-/// whitespace-collapsed — the M8 grouping), suffix the session short
-/// id and retitle a matching leading H1. `None` when the title is free.
+/// whitespace-collapsed — the M8 grouping), try the short session id,
+/// then the full id, and retitle a matching leading H1. `None` when the
+/// title is free.
 pub fn disambiguate_colliding_session_title(
     title: &str,
     body: &str,
@@ -5063,7 +5062,17 @@ pub fn disambiguate_colliding_session_title(
     if !taken.contains(&title_collision_key(title)) {
         return None;
     }
-    let new_title = disambiguated_session_title(title, session_id);
+    let mut new_title = disambiguated_session_title(title, session_id);
+    if taken.contains(&title_collision_key(&new_title)) {
+        let full = format!("{} (session {session_id})", title.trim());
+        new_title.clone_from(&full);
+        // An explicitly named page can occupy even the full-id title.
+        let mut n = 2;
+        while taken.contains(&title_collision_key(&new_title)) {
+            new_title = format!("{full} ({n})");
+            n += 1;
+        }
+    }
     warn!(
         session = %session_id,
         old = %title,
@@ -6036,6 +6045,35 @@ mod tests {
             .is_none(),
             "a free title is left verbatim"
         );
+    }
+
+    #[test]
+    fn session_title_retries_when_uuidv7_prefix_is_taken() {
+        // UUIDv7 sessions started a millisecond apart can share a short id.
+        let first: SessionId = "0193e7a1-0000-7000-8000-000000000001".parse().unwrap();
+        let next: SessionId = "0193e7a1-0001-7000-8000-000000000002".parse().unwrap();
+        let resolve = |sid, taken: &[String]| {
+            disambiguate_colliding_session_title(
+                "Weekly audit",
+                "# Weekly audit\r\n\r\nNotes",
+                taken,
+                sid,
+            )
+            .expect("collision")
+        };
+        let mut taken = vec!["Weekly audit".to_string()];
+        let (short, _) = resolve(first, &taken);
+        assert_eq!(short, "Weekly audit (session 0193e7a1)");
+        taken.push(short.to_uppercase().replace(' ', "  "));
+
+        let full = format!("Weekly audit (session {next})");
+        for suffix in ["", " (2)"] {
+            let (title, body) = resolve(next, &taken);
+            assert_eq!(title, format!("{full}{suffix}"));
+            assert_eq!(body, format!("# {title}\r\n\r\nNotes"));
+            assert_eq!(resolve(next, &taken).0, title, "stable on retry");
+            taken.push(title);
+        }
     }
 
     #[test]
