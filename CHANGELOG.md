@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the Hermes plugin losing the working directory after a session
   switch with `AI_MEMORY_PROJECT` set. The first prompt in the new session
-  now records the directory under the configured project.
+  now records the directory under the configured project. (#3227)
 
 ## [3.8.1] - 2026-12-23
 
