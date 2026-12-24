@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed a session started at a Windows drive root being filed under a project
-  named `C:`. A drive root now has no project name, like `/`.
+  named `C:`. A drive root now has no project name, like `/`. (#3237)
 
 ## [3.8.1] - 2026-12-23
 
