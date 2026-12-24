@@ -32,6 +32,14 @@ version in [`docs/changelog/`](docs/changelog/):
   acknowledged when a flush completed between counter reads. Each report now
   reads all counters from one snapshot of the queue. (#3208)
 
+### Fixed
+
+- Stopped `ai-memory-wikisync sync` from dropping metadata such as
+  `pinned: yes` or `tier: 1` on a body-only edit. Sync now refuses imports
+  when the server file's declared tier differs from the index, its pin is
+  neither boolean nor null, or its entire frontmatter is a list or non-null
+  scalar. These pages still export. (#3213)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
