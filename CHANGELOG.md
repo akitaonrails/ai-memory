@@ -128,6 +128,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the Windows git fallback committing half-written pages, and failing to
   read the history of a wiki that has no commits yet. (#3233)
 
+### Fixed
+
+- Fixed the profile digest leaving entries out, or not appearing at all, when
+  every entry fit the budget but the "more entries" line did not. (#3234)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
