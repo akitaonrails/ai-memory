@@ -2352,6 +2352,52 @@ mod tests {
         assert!(stop.prompts.is_empty());
     }
 
+    /// A cursor an older version saved can have the prompt position past the
+    /// oversized line while the reply position still sits at its start. The
+    /// reply scan pulls the prompt position back into the line; that must
+    /// neither repeat a prompt nor lose the reply after it.
+    #[test]
+    fn a_reply_scan_behind_a_finished_prompt_skip_repeats_no_prompt() {
+        let home = tempdir().unwrap();
+        let budget = usize::try_from(MAX_TRANSCRIPT_SCAN_BYTES).unwrap();
+        let giant = format!(
+            r#"{{"type":"TOOL","content":"{}"}}"#,
+            "x".repeat(budget + 1024)
+        );
+        let tool = r#"{"type":"TOOL","content":"small"}"#;
+        let reply = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Finished"}"#;
+        let path = write_transcript(
+            home.path(),
+            "antigravity-cli",
+            "conv-1",
+            "transcript_full.jsonl",
+            &[&user_input(0, "check output"), &giant, tool, reply],
+        );
+        let len = fs::metadata(&path).unwrap().len();
+
+        let start = read_transcript_prompts(&path, &TranscriptCursor::default()).unwrap();
+        assert_eq!(texts(&start), ["check output"]);
+        let first = read_transcript_prompts(&path, &start.cursor).unwrap();
+        let second = read_transcript_prompts(&path, &first.cursor).unwrap();
+        assert!(first.prompts.is_empty() && second.prompts.is_empty());
+        assert_eq!(second.cursor.offset, len);
+        // An older version moved only the prompt position past the line.
+        let mut behind = second.cursor;
+        behind.reply_offset = start.cursor.reply_offset;
+
+        let stop = read_transcript_turn(&path, &behind, true).unwrap();
+        assert!(stop.reply.is_none());
+        assert!(stop.prompts.is_empty());
+        let stop = read_transcript_turn(&path, &stop.cursor, true).unwrap();
+        assert_eq!(stop.reply.unwrap().text, "Finished");
+        assert!(stop.prompts.is_empty());
+        assert_eq!(stop.cursor.offset, len);
+        let after = read_transcript_prompts(&path, &stop.cursor).unwrap();
+        assert!(after.prompts.is_empty());
+        let again = read_transcript_turn(&path, &stop.cursor, true).unwrap();
+        assert!(again.reply.is_none());
+    }
+
     #[test]
     fn one_read_returns_a_bounded_number_of_prompts() {
         let home = tempdir().unwrap();
