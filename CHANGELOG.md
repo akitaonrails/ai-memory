@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `install-instructions`, `profile apply` and `uninstall` acting on a
+  managed block shown in a fenced code example instead of the real one.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
