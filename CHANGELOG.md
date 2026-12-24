@@ -16,7 +16,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed agent configs saved with a UTF-8 BOM (Notepad, Windows PowerShell 5.1)
   being treated as unreadable. `uninstall` stopped with an error, and
   re-applying `install-hooks` turned prompt capture back on after
-  `--no-capture-prompts` and dropped the project strategy.
+  `--no-capture-prompts` and dropped the project strategy. `doctor` also
+  missed a leftover agentmemory MCP entry in such a file. (#3238)
 
 ## [3.8.1] - 2026-12-23
 
