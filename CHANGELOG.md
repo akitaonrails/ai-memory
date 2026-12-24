@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped an outdated checkout link from hiding the current project in
   `ai-memory show` and `show --json` after a marker change. With `--no-scan`,
-  the picker now skips the stale link.
+  the picker now skips the stale link. (#3241)
 
 ## [3.8.1] - 2026-12-23
 
