@@ -364,6 +364,72 @@ async fn strict_empty_content_is_terminal_without_fallback() {
     );
 }
 
+/// A missing counter does not make an otherwise valid answer malformed.
+/// In strict mode, a wire decode error would trigger a second generation.
+#[rstest::rstest]
+#[case::input_only(json!({"prompt_tokens": 12}), Some((12, 0)))]
+#[case::output_only(json!({"completion_tokens": 5}), Some((0, 5)))]
+#[case::zero(json!({"completion_tokens": 0}), Some((0, 0)))]
+#[case::total_only(json!({"total_tokens": 17}), None)]
+#[tokio::test]
+async fn partial_usage_preserves_the_first_answer(
+    #[case] usage: serde_json::Value,
+    #[case] expected: Option<(u32, u32)>,
+) {
+    let server = MockServer::start().await;
+    let mut body = qwen_body(Some(r#"{"findings":[]}"#), "stop", 5);
+    body["usage"] = usage;
+    body_mock(body).mount(&server).await;
+    let provider = tolerant_provider(server.uri()).with_strict(true);
+    let result = provider
+        .complete_structured_with_usage(tiny_request(), tiny_schema(), None)
+        .await;
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "{result:?}"
+    );
+    let response = result.unwrap();
+    assert_eq!(response.value, json!({"findings": []}));
+    assert_eq!(
+        response.usage.map(|u| (u.input_tokens, u.output_tokens)),
+        expected
+    );
+}
+
+#[rstest::rstest]
+#[case::input_only(json!({"prompt_tokens": 12}), None)]
+#[case::zero(json!({"completion_tokens": 0}), Some(0))]
+#[tokio::test]
+async fn partial_usage_preserves_the_budget_stop(
+    #[case] usage: serde_json::Value,
+    #[case] expected: Option<u32>,
+) {
+    for strict in [true, false] {
+        let server = MockServer::start().await;
+        let mut body = qwen_body(Some(TRUNCATED_JSON), "length", 0);
+        body["usage"] = usage.clone();
+        body_mock(body).mount(&server).await;
+        let provider = tolerant_provider(server.uri()).with_strict(strict);
+        let err = provider
+            .complete_structured_raw(tiny_request(), tiny_schema())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "{err:?}"
+        );
+        assert!(
+            matches!(
+                err,
+                LlmError::TruncatedResponse { completion_tokens, .. } if completion_tokens == expected
+            ),
+            "{err:?}"
+        );
+    }
+}
+
 /// Control: an intact response — including a reasoning model's
 /// think-block prefix with a complete JSON object after it, the
 /// normal Qwen flow — still parses and succeeds.

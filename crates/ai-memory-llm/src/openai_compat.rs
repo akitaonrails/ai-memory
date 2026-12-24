@@ -16,9 +16,7 @@ use secrecy::SecretString;
 use tracing::debug;
 
 use crate::error::{LlmError, LlmResult};
-use crate::openai::{
-    OpenAiProvider, RequestDialect, enforce_strict_object_schemas, is_length_truncated,
-};
+use crate::openai::{OpenAiProvider, RequestDialect, enforce_strict_object_schemas};
 use crate::provider::LlmProvider;
 use crate::text::{suffix_within_bytes, truncate_with_ellipsis};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
@@ -412,21 +410,10 @@ impl OpenAiCompatProvider {
         // honour `response_format`. Put the schema in the prompt before
         // extracting the first balanced `{…}` object from the response.
         let request = with_tolerant_schema_prompt(request, &schema)?;
-        let (res, finish_reason) = self
+        let res = self
             .inner
-            .complete_with_operation_id_and_finish_reason(request, operation_id)
+            .complete_for_tolerant_parser(request, operation_id)
             .await?;
-        // A `length` stop means the engine hit its output budget before
-        // the JSON could finish (the Qwen3-with-thinking-on case this
-        // guard exists for). Terminal and content-free: a tolerant retry
-        // would just re-truncate and double the token spend, and the old
-        // `unexpected-shape` / `serde` classes pointed at the wrong cause.
-        if is_length_truncated(finish_reason.as_deref()) {
-            return Err(LlmError::TruncatedResponse {
-                model: res.model,
-                completion_tokens: res.usage.as_ref().map(|u| u.output_tokens),
-            });
-        }
         // No content at all (missing, empty, or whitespace-only) is a
         // distinct terminal failure: nothing was produced to parse.
         if res.text.trim().is_empty() {
