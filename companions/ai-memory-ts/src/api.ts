@@ -228,8 +228,10 @@ export class ApiNamespace {
 
   /**
    * Search pages. One project (the call's `scope` or the default) and
-   * `scopes` use the same hybrid ranker as `query`; `global: true` is the
-   * cross-project FTS5 search. `GET` or `POST /api/v1/search`.
+   * `scopes` use the same hybrid ranker as `query`. On server 3.7 and later
+   * they accept `kind`, `tier`, `pathPrefix` and `tag` before ranking.
+   * `global: true` runs cross-project FTS5 without page filters.
+   * `GET` or `POST /api/v1/search`.
    */
   async search(args: ApiSearchArgs, options?: CallOptions): Promise<ApiSearchHit[]> {
     const body = await this.#search("/api/v1/search", "api.search", args, options);
@@ -256,11 +258,20 @@ export class ApiNamespace {
   ): Promise<unknown> {
     const a = argsObject(args, where) as ApiSearchArgs & Record<string, unknown>;
     requireText(a.query, "query", where);
+    const filters = {
+      ...(a.kind === undefined ? {} : { kind: a.kind }),
+      ...(a.tier === undefined ? {} : { tier: a.tier }),
+      ...(a.pathPrefix === undefined ? {} : { path_prefix: a.pathPrefix }),
+      ...(a.tag === undefined ? {} : { tag: a.tag }),
+    };
     let scope: Scope | undefined;
     let scopes: Scope[] | undefined;
     if (a.global === true) {
       if (a.scope !== undefined || a.scopes !== undefined) {
         throw new ScopeError(`${where}: global: true takes no scope or scopes`);
+      }
+      if (Object.values(filters).some((value) => typeof value !== "string" || value.trim() !== "")) {
+        throw new ScopeError(`${where}: page filters require a project or scopes`);
       }
     } else if (a.scopes !== undefined) {
       if (a.scope !== undefined) throw new ScopeError(`${where}: pass scope or scopes, not both`);
@@ -274,6 +285,7 @@ export class ApiNamespace {
       const query = {
         q: a.query,
         ...scope,
+        ...filters,
         ...(a.limit === undefined ? {} : { limit: String(a.limit) }),
       };
       const urlLength =
@@ -283,7 +295,7 @@ export class ApiNamespace {
     return transport.json(
       "POST",
       path,
-      { json: { q: a.query, ...scope, scopes, limit: a.limit }, route: "api", mutating: false },
+      { json: { q: a.query, ...scope, scopes, ...filters, limit: a.limit }, route: "api", mutating: false },
       options,
     );
   }

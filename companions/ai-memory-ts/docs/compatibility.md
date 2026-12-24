@@ -31,6 +31,10 @@ Anchored page patches and section metadata shipped in 3.3.0. On older
 supported servers, `pages.read` returns an empty `sections` list and
 `sectionsTruncated: false`. `pages.patch` still requires the patch tool.
 
+Page filters on `api.search` require server 3.7.0 or newer. Earlier servers
+ignore them. For a literal `pathPrefix` with leading or trailing spaces use
+3.7.6 or newer. The `api.searchExplain` route shipped in 3.8.0.
+
 ## MCP protocol versions
 
 The client offers `2025-03-26` in `initialize` and accepts `2025-03-26` or

@@ -122,9 +122,14 @@ unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,
 also return `globalScopeHits`: standing preferences from the reserved
 `_global` scope.
 
-The read-only HTTP methods `api.search` and `api.searchExplain` send a JSON
-POST when you pass `scopes` or the encoded URL would exceed 8,000 bytes.
-Otherwise they use GET.
+The read-only HTTP methods `api.search` and `api.searchExplain` accept the
+same four page filters for a single project or `scopes`. For example,
+`api.search({ query: "deploy", tag: "infra", limit: 1 })` returns the best
+match within that tag. A nonblank `pathPrefix` keeps its spaces. A global
+HTTP search with an active filter raises `ScopeError`.
+
+These methods send a JSON POST when you pass `scopes` or the encoded URL
+would exceed 8,000 bytes. Otherwise they use GET.
 
 `recent` (with optional `pathPrefix`), `briefing` and `explore` give a project overview without a search.
 `explore` writes prose only when the server has an LLM provider; otherwise it

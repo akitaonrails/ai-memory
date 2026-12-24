@@ -145,6 +145,23 @@ describe("api namespace", () => {
     assert.ok(trace.hits.some((h) => h.project === "app" && h.path === "notes/a.md"));
   });
 
+  it("filters search and explain before the result limit", async () => {
+    const project = { workspace: "it-reads", project: "filters" };
+    const body = "# Topic\nreleaseguide";
+    const target = "reports/weekly summary.md";
+    const other = "reports/weekly-summary.md";
+    await memory.pages.write({ scope: project, path: target, body, tags: ["weekly"] });
+    await memory.pages.write({ scope: project, path: other, body, kind: "decision", pinned: true });
+
+    const query = "releaseguide";
+    const args = { scope: project, query, limit: 1 };
+    assert.equal((await memory.api.search(args))[0]?.path, other);
+    const filtered = { ...args, tag: "weekly" };
+    assert.equal((await memory.api.search(filtered))[0]?.path, target);
+    const multi = { query, scopes: [scope, project], limit: 1, pathPrefix: "reports/weekly " };
+    assert.equal((await memory.api.searchExplain(multi)).hits[0]?.path, target);
+  });
+
   it("listings, search, handoffs and sessions", async () => {
     assert.ok((await memory.api.workspaces()).some((w) => w.name === "it-reads"));
     assert.ok((await memory.api.projects({ workspace: "it-reads" })).some((p) => p.project === "app"));
