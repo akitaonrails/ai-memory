@@ -31,7 +31,7 @@ pub use ledger::is_rotated_event_ledger;
 pub use markdown::{
     LINK_SCANNER_VERSION, Literal, Markdown, atx_h1_title, decode_markdown_destination_path,
     delink_wikilinks, derive_title, emit, extract_links, extract_relation_links, literal_ranges,
-    markdown_options, normalize_wikilink_path, parse, resolve_markdown_link_path,
+    markdown_options, normalize_wikilink_path, parse, push_wikilink, resolve_markdown_link_path,
     retarget_title_wikilinks, rewrite_local_wikilinks, rewrite_wikilink_targets,
     split_wikilink_label,
 };

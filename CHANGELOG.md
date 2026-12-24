@@ -164,6 +164,12 @@ version in [`docs/changelog/`](docs/changelog/):
   exceeded the 8 MiB transcript scan limit. With assistant capture enabled,
   later hooks can reach the reply without repeating the prompt. (#3240)
 
+### Fixed
+
+- Fixed the web UI and `export-okf` turning a page link such as
+  `![[notes/setup|Setup]]` into an image. The link now stays clickable
+  and survives reindexing the exported page. (#3242)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

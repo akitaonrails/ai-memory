@@ -578,6 +578,28 @@ fn split_line_terminator(raw: &str) -> (&str, &str) {
     }
 }
 
+/// Append a resolved wikilink to the surrounding Markdown for export or
+/// web rendering. The caller supplies the destination in Markdown syntax.
+pub fn push_wikilink(out: &mut String, label: &str, destination: &str) {
+    // A literal exclamation mark just before the opening bracket would turn
+    // this page link into an image. An odd run of backslashes already escapes it.
+    if let Some(prefix) = out.strip_suffix('!')
+        && prefix
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            .is_multiple_of(2)
+    {
+        out.insert(prefix.len(), '\\');
+    }
+    out.push('[');
+    out.push_str(&escape_markdown_link_label(label));
+    out.push_str("](");
+    out.push_str(destination);
+    out.push(')');
+}
+
 fn rewrite_wikilinks_in_segment(
     seg: &str,
     page_path: &PagePath,
@@ -600,13 +622,7 @@ fn rewrite_wikilinks_in_segment(
         let resolved = resolve_local_wikilink(raw, page_path, own_scope)
             .and_then(|(href, label)| Some((markdown_destination(&href)?, label)));
         match resolved {
-            Some((destination, label)) => {
-                out.push('[');
-                out.push_str(&escape_markdown_link_label(&label));
-                out.push_str("](");
-                out.push_str(&destination);
-                out.push(')');
-            }
+            Some((destination, label)) => push_wikilink(out, &label, &destination),
             None => {
                 out.push_str("[[");
                 out.push_str(raw);
@@ -2600,6 +2616,26 @@ mod tests {
         for target in CODE_FORMS_CODE {
             assert!(retargeted.contains(&format!("[[{target}]]")), "{target}");
         }
+    }
+
+    #[test]
+    fn wikilink_after_exclamation_mark_survives_export_and_reindex() {
+        let page = PagePath::new("concepts/a.md").unwrap();
+        for (prefix, escaped) in [("!", r"\!"), (r"\!", r"\!"), (r"\\!", r"\\\!")] {
+            let source = format!("{prefix}[[notes/b#setup|Setup]]");
+            let links = extract_links(&source, &page);
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].path.as_str(), "notes/b.md");
+            let exported = rewrite_local_wikilinks(&source, &page, ("default", "proj"));
+            assert_eq!(extract_links(&exported, &page), links, "{exported}");
+            assert_eq!(exported, format!("{escaped}[Setup](../notes/b.md#setup)"));
+        }
+
+        let unchanged = "![[map.png]] ![map](map.png) ![[other:b]] `![[b]]`";
+        assert_eq!(
+            rewrite_local_wikilinks(unchanged, &page, ("default", "proj")),
+            unchanged
+        );
     }
 
     #[test]
