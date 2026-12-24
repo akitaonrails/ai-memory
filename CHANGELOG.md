@@ -169,6 +169,12 @@ version in [`docs/changelog/`](docs/changelog/):
   Previously, `restore-agents` could reject the new archive or restore a file
   under a different name. (#3226)
 
+### Fixed
+
+- Stopped an outdated checkout link from hiding the current project in
+  `ai-memory show` and `show --json` after a marker change. With `--no-scan`,
+  the picker now skips the stale link. (#3241)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
