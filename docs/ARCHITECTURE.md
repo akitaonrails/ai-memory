@@ -1613,6 +1613,9 @@ input_token_safety_margin = 0.8    # scales the char budget, (0.0, 1.0]; the
                                    # 0.8 default buys pt-BR/code headroom
 # chunk_input_tokens = 0           # > 0 enables checkpointed map-reduce stages for
                                    # oversized sessions instead of single-call clipping (#2550)
+outage_pause_initial_secs = 60     # first queue pause when no provider can answer and
+                                   # one is out of service; doubles with each outage in a row
+outage_pause_max_secs = 600        # longest such pause; 0 in either key turns it off
 
 [auto_improve]                     # default-available learning reviewer
 require_approval = false           # true leaves proposals pending for review

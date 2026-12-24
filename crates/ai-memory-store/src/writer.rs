@@ -397,6 +397,7 @@ pub(crate) enum WriteCmd {
     },
     ReleaseSessionConsolidation {
         job: SessionConsolidationJob,
+        defer_until: Option<i64>,
         reply: oneshot::Sender<StoreResult<()>>,
     },
     ReconcileSessionConsolidationCompleted {
@@ -2417,9 +2418,31 @@ impl WriterHandle {
         &self,
         job: SessionConsolidationJob,
     ) -> StoreResult<()> {
+        self.release_consolidation(job, None).await
+    }
+
+    /// Return an in-flight job to the durable queue without spending an
+    /// attempt, due again at `until` and behind the other due jobs.
+    pub async fn defer_session_consolidation(
+        &self,
+        job: SessionConsolidationJob,
+        until: i64,
+    ) -> StoreResult<()> {
+        self.release_consolidation(job, Some(until)).await
+    }
+
+    async fn release_consolidation(
+        &self,
+        job: SessionConsolidationJob,
+        defer_until: Option<i64>,
+    ) -> StoreResult<()> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::ReleaseSessionConsolidation { job, reply: tx })
-            .await?;
+        self.send(WriteCmd::ReleaseSessionConsolidation {
+            job,
+            defer_until,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -5810,8 +5833,12 @@ fn worker_loop(
                 let result = crate::session_consolidation::fail(&mut conn, &job, &error, retry_at);
                 send_or_warn(reply, result, "fail_session_consolidation");
             }
-            WriteCmd::ReleaseSessionConsolidation { job, reply } => {
-                let result = crate::session_consolidation::release(&mut conn, &job);
+            WriteCmd::ReleaseSessionConsolidation {
+                job,
+                defer_until,
+                reply,
+            } => {
+                let result = crate::session_consolidation::release(&mut conn, &job, defer_until);
                 send_or_warn(reply, result, "release_session_consolidation");
             }
             WriteCmd::ReconcileSessionConsolidationCompleted { session_id, reply } => {

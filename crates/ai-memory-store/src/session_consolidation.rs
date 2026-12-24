@@ -334,12 +334,16 @@ pub fn claim_next(
     // Ordering alternates across projects by each project's latest `started_at`
     // (0 when never started), breaking same-microsecond ties by per-project
     // started count, then intra-project FIFO (`requested_at ASC, generation ASC`).
+    // A deferred job, the only pending one with a `started_at`, counts as
+    // requested when it is due again, so it goes behind the work it held up.
     // Materialize the ordering keys for each eligible project so the writer
     // scans that project's history once even when it has many due jobs.
     let row = tx
         .query_row(
             "WITH due_jobs AS MATERIALIZED ( \
-                 SELECT session_id, workspace_id, project_id, generation, attempts, state, requested_at \
+                 SELECT session_id, workspace_id, project_id, generation, attempts, state, \
+                        CASE WHEN state = 'pending' AND started_at IS NOT NULL \
+                             THEN next_attempt_at ELSE requested_at END AS requested_at \
                  FROM session_consolidation_jobs \
                  WHERE (state = 'pending' AND next_attempt_at <= ?2 \
                         AND (attempts < ?1 OR (attempts = ?1 AND last_error IS NULL))) \
@@ -535,23 +539,30 @@ pub fn fail(
     }
 }
 
-/// Release an in-flight claim during graceful shutdown without spending an
-/// attempt. The next server process can claim it immediately.
-pub fn release(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreResult<()> {
+/// Release an in-flight claim without spending an attempt: at once during
+/// graceful shutdown, or no earlier than `defer_until`. A deferred job keeps
+/// its `started_at`, which sends it and its project to the back of the queue.
+pub fn release(
+    conn: &mut Connection,
+    job: &SessionConsolidationJob,
+    defer_until: Option<i64>,
+) -> StoreResult<()> {
     let now = Timestamp::now().as_microsecond();
     let changed = conn.execute(
         "UPDATE session_consolidation_jobs \
-         SET state = 'pending', next_attempt_at = ?1, started_at = NULL, \
+         SET state = 'pending', next_attempt_at = ?1, \
+             started_at = CASE WHEN ?6 THEN started_at END, \
              attempts = CASE WHEN ?2 = 1 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
              claim_id = NULL \
          WHERE session_id = ?3 AND generation = ?4 \
            AND state = 'running' AND claim_id = ?5",
         params![
-            now,
+            defer_until.unwrap_or(now),
             i64::from(job.attempt_spent),
             job.session_id.as_bytes(),
             generation_i64(job),
             job.claim_id.as_bytes(),
+            defer_until.is_some(),
         ],
     )?;
     require_claim_update(changed)
@@ -1842,6 +1853,58 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    /// Two deferred jobs must not take turns ahead of a third one, whether they
+    /// share its project or live in projects that never finished any work.
+    #[tokio::test]
+    async fn a_deferred_job_goes_behind_the_other_due_jobs() {
+        for projects in [[0, 0, 0], [0, 1, 2]] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let writer = &store.writer;
+            let workspace = writer.get_or_create_workspace("default").await.unwrap();
+            let mut ids = Vec::new();
+            for name in ["a", "b", "c"] {
+                let project = writer.get_or_create_project(workspace, name, None).await;
+                ids.push(project.unwrap());
+            }
+            let claim = async |now| {
+                let job = writer.claim_session_consolidation(now, 0).await.unwrap();
+                job.expect("a due job")
+            };
+            // The waiting job's project already has a finished one.
+            enqueue_ended_session_at(&store, workspace, ids[projects[2]], 1).await;
+            let done = claim(1).await;
+            writer.complete_session_consolidation(done).await.unwrap();
+
+            let mut sessions = Vec::new();
+            for (project, requested_at) in projects.into_iter().zip(2..) {
+                let project = ids[project];
+                sessions
+                    .push(enqueue_ended_session_at(&store, workspace, project, requested_at).await);
+            }
+            for (session, now) in [(0, 10), (1, 20)] {
+                let job = claim(now).await;
+                assert_eq!(job.session_id(), sessions[session], "{projects:?}");
+                writer
+                    .defer_session_consolidation(job, now + 5)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                job_state_and_attempts(&store, sessions[0]),
+                ("pending".to_owned(), 0, 15)
+            );
+            // All three are due. The one never tried goes first, then the
+            // others in the order they came back.
+            for session in [2, 0, 1] {
+                let job = claim(30).await;
+                assert_eq!(job.session_id(), sessions[session], "{projects:?}");
+                assert_eq!(job.attempts(), 1);
+                writer.complete_session_consolidation(job).await.unwrap();
+            }
         }
     }
 }
