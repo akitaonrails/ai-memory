@@ -156,8 +156,11 @@ pub(crate) fn memory_kind_tier(memory_type: &str) -> (&'static str, &'static str
     }
 }
 
-/// The first `max` characters of a one-line rendering of `text`.
+/// The first `max` characters of a redacted, one-line rendering of `text`.
+/// Redaction runs first: flattening breaks a key block's lines and the cut can
+/// shorten a token, and the rules match neither remainder.
 pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let text = ai_memory_client::sanitize_external_text(text);
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     flat.chars().take(max).collect()
 }
@@ -168,10 +171,7 @@ pub(crate) fn tags_from<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<Strin
     let mut tags = vec![IMPORT_TAG.to_owned()];
     seen.insert(IMPORT_TAG.to_owned());
     for tag in raw {
-        let tag = one_line(
-            &ai_memory_client::sanitize_external_text(tag),
-            MAX_TAG_CHARS,
-        );
+        let tag = one_line(tag, MAX_TAG_CHARS);
         if tag.is_empty() || !seen.insert(tag.clone()) {
             continue;
         }
