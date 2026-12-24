@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity reply capture getting stuck after a tool output line
+  exceeded the 8 MiB transcript scan limit. With assistant capture enabled,
+  later hooks can reach the reply without repeating the prompt.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
