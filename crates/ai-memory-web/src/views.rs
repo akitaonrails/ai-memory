@@ -20,6 +20,7 @@ pub(crate) struct AgentView {
 pub(crate) struct ScopeOption {
     pub workspace: String,
     pub project: String,
+    pub route_project: String,
     pub selected: bool,
     pub pending: u64,
     pub inbox_href: String,
@@ -64,6 +65,7 @@ pub(crate) struct InboxView {
     pub i18n: ai_memory_core::i18n::Localizer,
     pub workspace: String,
     pub project: String,
+    pub link_project: String,
     pub project_href: String,
     pub scopes: Vec<ScopeOption>,
     pub pending_total: u64,

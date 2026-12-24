@@ -111,8 +111,8 @@ CASES = [
     {
         "name": "edit-mail-with-read-only-sender", "file": "crates/ai-memory-web/src/routes/inbox.rs",
         "start": "async fn editable_message(", "end": "/// Take a queued message",
-        "before": "&origin.project_name,\n        writer.caller,\n        ProjectAccess::Write",
-        "after": "&origin.project_name,\n        writer.caller,\n        ProjectAccess::Read",
+        "before": "message.origin.from_project_id,\n        writer.caller,\n        ProjectAccess::Write",
+        "after": "message.origin.from_project_id,\n        writer.caller,\n        ProjectAccess::Read",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_edit_needs_write_access_to_the_sender_project_too"],
     },
     {

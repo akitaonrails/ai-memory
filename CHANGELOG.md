@@ -77,6 +77,14 @@ version in [`docs/changelog/`](docs/changelog/):
   searching every column instead. Whitespace around the colon now works with
   terms, quoted phrases and explicit operators. (#3221, #3222)
 
+### Fixed
+
+- Fixed `/web/inbox?workspace=<ws>&project=<alias>` leaving a project alias
+  unresolved after scope lookup. The inbox now matches the resolved project's
+  stored name for the scope selector, composer availability and `?agent=`
+  pre-selection, and uses the unambiguous project name in tab, editing,
+  pagination, state-filter, and project links. (#3224)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
