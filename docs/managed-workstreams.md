@@ -887,7 +887,10 @@ ai-memory workstream-search --before-sequence 42 --limit 20
 another shell, pass `--workstream-id <uuid>` explicitly. Pass
 `--before-sequence <seq>` without a text query to page backwards through events
 older than `<seq>` (combining `--before-sequence` with a non-blank text query is
-rejected). Search results preserve
+rejected). Use the last sequence on a page as the next cursor. An empty
+page ends the history. If a server returns an event at or after the cursor,
+the CLI exits with an error before printing the page. Upgrade older servers
+to 3.7 or later for cursor support. Search results preserve
 the source harness, role, event sequence, and content. Historical tool activity
 is labelled completed evidence and must never be replayed as a pending call.
 

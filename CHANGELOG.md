@@ -20,6 +20,12 @@ version in [`docs/changelog/`](docs/changelog/):
   and `export-okf` left it unconverted. Stored pages get their link rows
   corrected by a one-time background repair at the next `serve` start. (#3204)
 
+### Fixed
+
+- Stopped `workstream-search --before-sequence` from repeating the newest
+  page when an older server ignored the cursor. The CLI now exits with an
+  error before printing events outside the requested range. (#2491, #3207)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
