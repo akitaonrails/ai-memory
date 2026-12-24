@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a profile entry's `applies_to` tag or path being able to close the
+  untrusted-content fence around the digest. Only the statement was escaped.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
