@@ -113,9 +113,11 @@ The provider captures each turn's user prompt and the session lifecycle, the
 same shape ai-memory records for a natively hooked session. Assistant text is
 reconstructed by the server's consolidation from the captured prompts rather
 than sent as its own event. When Hermes switches sessions, queued prompts
-keep their original session ID. Recall surfaces consolidated memory, so a
-just-captured turn becomes searchable after the next consolidation pass, not
-instantly.
+keep their original session ID. The new session records the same working
+directory even when `AI_MEMORY_PROJECT` sets the project explicitly.
+
+Recall surfaces consolidated memory. A new turn becomes searchable after the
+next consolidation pass.
 
 ## Prior art
 

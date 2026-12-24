@@ -672,10 +672,12 @@ def resolve_scope(
     fields = _routing_fields(directory, home, git)
     read_workspace = workspace or fields.workspace or DEFAULT_WORKSPACE
     if project:
-        # An explicit name is the whole answer: no directory and no identity
-        # travel with it, so the server cannot route it elsewhere.
+        # The project override wins without any repository identity. Keep cwd
+        # on every capture: after a switch the first event can be a prompt.
         return Scope(
-            read_workspace, project, {"workspace": read_workspace, "project": project}
+            read_workspace,
+            project,
+            {"cwd": directory, "workspace": read_workspace, "project": project},
         )
 
     declared = fields.project
