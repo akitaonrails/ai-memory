@@ -193,7 +193,7 @@ fn scope_relative_link<'a>(
         || trimmed.starts_with('#')
         || trimmed.starts_with('/')
         || trimmed.starts_with('\\')
-        || trimmed.contains(':')
+        || colon_before_suffix(trimmed)
     {
         return dest;
     }
@@ -674,6 +674,13 @@ fn sanitize_event_with_links<'a>(
     }
 }
 
+/// Whether a `:` that could end a scheme precedes the `#anchor` / `?query` of
+/// `url`. One inside the suffix (`foo.md#step:1`) is ordinary text.
+pub(crate) fn colon_before_suffix(url: &str) -> bool {
+    url.find([':', '#', '?'])
+        .is_some_and(|at| url[at..].starts_with(':'))
+}
+
 fn safe_url(url: CowStr<'_>) -> CowStr<'_> {
     let trimmed = url.trim_start();
     let lower = trimmed.to_ascii_lowercase();
@@ -682,7 +689,7 @@ fn safe_url(url: CowStr<'_>) -> CowStr<'_> {
         || lower.starts_with("mailto:")
         || lower.starts_with('/')
         || lower.starts_with('#')
-        || !lower.contains(':')
+        || !colon_before_suffix(&lower)
     {
         url
     } else {
@@ -1286,6 +1293,32 @@ mod tests {
             !html.contains("[["),
             "both wikilinks render as links: {html}"
         );
+    }
+
+    #[test]
+    fn a_colon_after_the_path_does_not_disable_a_page_link() {
+        let html = render(
+            "[[notes/foo#Step 1: build|wiki]] [md](notes/foo.md#step:1) \
+             [query](notes/foo.md?at=10:30) [ns](concepts/#a:b)",
+            "default",
+            "scratch",
+        );
+        for link in [
+            r#"href="w/default/scratch/p/notes/foo.md#Step%201:%20build">wiki</a>"#,
+            r#"href="w/default/scratch/p/notes/foo.md#step:1">md</a>"#,
+            r#"href="w/default/scratch/p/notes/foo.md?at=10:30">query</a>"#,
+            r#"href="w/default/scratch/p/concepts#a:b">ns</a>"#,
+        ] {
+            assert!(html.contains(link), "{link} missing: {html}");
+        }
+
+        // A scheme always comes before the fragment and the query.
+        let html = render(
+            "[a](javascript:alert#1) [b](JavaScript:alert?x) [c](data:text/html#x) [d](x:y/z)",
+            "default",
+            "scratch",
+        );
+        assert_eq!(html.matches(r##"href="#""##).count(), 4, "{html}");
     }
 
     #[test]

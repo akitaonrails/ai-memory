@@ -11,6 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Web: a page link whose `#anchor` or `?query` contains a colon opens the page. `[[notes/foo#Step 1: build]]` and `[x](foo.md#step:1)` rendered as a dead `#` link, although the link index already counted them.
+
 ## [3.8.2] - 2026-12-24
 
 ### Fixed
