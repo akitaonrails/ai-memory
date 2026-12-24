@@ -139,6 +139,12 @@ version in [`docs/changelog/`](docs/changelog/):
   untrusted-content fence around the digest. Only the statement was escaped.
   (#3235)
 
+### Fixed
+
+- Fixed `ai-memory-wikisync` creating directories on the other side of a symlink
+  or junction before refusing a `--dest` that goes through it, including a
+  `--dest` that climbs out of a link with `..`. (#3236)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
