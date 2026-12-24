@@ -11489,7 +11489,15 @@ fn similarity_seed_for_new_page(
     let mut fence = None;
     let mut first_h1: Option<&str> = None;
     let mut first_prose: Option<&str> = None;
+    let mut in_comment = false;
     for line in body.lines() {
+        if fence.is_none() {
+            let (next, is_comment) = ai_memory_wiki::html_comment_step(in_comment, line);
+            in_comment = next;
+            if is_comment {
+                continue;
+            }
+        }
         let (next, in_code) = step_markdown_fence(fence, line);
         fence = next;
         if in_code {
@@ -12388,6 +12396,7 @@ mod tests {
             "#\tWebhook retry policy\n",
             "# Webhook retry policy ###\n",
             "# ###\n# Webhook retry policy\n",
+            "<!--\n# Template\n-->\n# Webhook retry policy\n",
         ] {
             assert_eq!(
                 similarity_seed_for_new_page(None, &null, body, &path),
