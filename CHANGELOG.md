@@ -14,8 +14,9 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed the agentmemory and claude-mem importers leaving the start of a private
-  key or a shortened token in a page title. Titles are now redacted before
-  they are shortened.
+  key or a shortened token in a page title, and the document importer doing
+  the same for a spreadsheet cell longer than 4,096 characters. Titles and
+  long cells are now redacted before they are shortened. (#3231)
 
 ## [3.8.1] - 2026-12-23
 
