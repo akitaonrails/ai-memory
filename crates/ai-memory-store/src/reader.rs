@@ -5264,7 +5264,7 @@ impl ReaderPool {
                    ORDER BY last_seen DESC, o.session_id \
                    LIMIT ?4) \
                  SELECT hit.session_id, hit.hits, hit.last_seen, \
-                   (SELECT COUNT(*) FROM observations b \
+                   (SELECT COUNT(*) FROM observations b INDEXED BY idx_observations_session \
                     WHERE b.session_id = hit.session_id \
                       AND b.workspace_id = ?1 AND b.project_id = ?2 \
                       AND (b.created_at, b.id) < \
@@ -5972,7 +5972,7 @@ impl ReaderPool {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, session_id, workspace_id, project_id, kind, extension, source_event, \
                         title, body, importance, created_at, trust_class \
-                 FROM observations \
+                 FROM observations INDEXED BY idx_observations_session \
                  WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
                  ORDER BY created_at ASC",
             )?;
@@ -6150,7 +6150,7 @@ impl ReaderPool {
             let tx = conn.unchecked_transaction()?;
             let in_scope = tx.query_row(
                 "SELECT EXISTS(\
-                    SELECT 1 FROM observations \
+                    SELECT 1 FROM observations INDEXED BY idx_observations_session \
                     WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3\
                 )",
                 params![
@@ -17884,6 +17884,14 @@ fn page_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<P
 /// rows by `created_at` and then `rowid`, which is the order
 /// [`ReaderPool::observations_for_session`] returns them in (the
 /// `(session_id, created_at)` index carries the rowid as its last key).
+///
+/// A query without that ordering names `idx_observations_session` itself. Its
+/// scope filter also matches `idx_observations_project_created`, and the
+/// planner prefers that one, reading every observation of the project, both
+/// without `sqlite_stat1` and with the sampled statistics of
+/// [`crate::ops::optimize_planner_stats`]: `analysis_limit` stops counting
+/// after a few hundred rows, so a project of a million rows is estimated to
+/// be smaller than a session.
 pub struct SessionObservationSnapshot<'c> {
     conn: &'c Connection,
     session_id: Vec<u8>,
@@ -18114,7 +18122,7 @@ impl SessionObservationSnapshot<'_> {
                     MAX(CASE WHEN kind = ?2 THEN created_at END), \
                     COALESCE(SUM(kind = ?6 AND {failed}), 0), \
                     MAX(CASE WHEN kind = ?6 AND {failed} THEN created_at END) \
-             FROM observations \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND workspace_id = ?9 AND project_id = ?10"
         );
         let summary = self.conn.query_row(
@@ -18192,7 +18200,7 @@ impl SessionObservationSnapshot<'_> {
     pub fn projection_totals(&self) -> StoreResult<ObservationProjectionTotals> {
         let (total, first, last): (i64, Option<i64>, Option<i64>) = self.conn.query_row(
             "SELECT COUNT(*), MIN(created_at), MAX(created_at) \
-             FROM observations \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
             params![self.session_id, self.workspace_id, self.project_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -18210,7 +18218,8 @@ impl SessionObservationSnapshot<'_> {
     /// Propagates any SQL error.
     pub fn tool_titles(&self) -> StoreResult<SessionToolTitles> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT kind, title, COUNT(*) FROM observations \
+            "SELECT kind, title, COUNT(*) \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND kind IN (?2, ?3) AND title <> '' \
                AND workspace_id = ?4 AND project_id = ?5 \
              GROUP BY kind, title",
@@ -18556,7 +18565,7 @@ impl SessionObservationSnapshot<'_> {
                  WHEN 'model_generated' THEN 1 \
                  ELSE 2 \
              END) \
-             FROM observations \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
             params![self.session_id, self.workspace_id, self.project_id],
             |row| row.get(0),
