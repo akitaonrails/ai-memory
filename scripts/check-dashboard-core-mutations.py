@@ -60,7 +60,7 @@ CASES = [
     },
     {
         "name": "ignore-message-state-before-pagination", "file": "crates/ai-memory-store/src/dashboard.rs",
-        "start": "pub async fn message_history_filtered(", "end": "/// Read this session",
+        "start": "fn message_history_sql(", "end": "impl ReaderPool {",
         "before": "(?5 IS NULL OR state=?5)", "after": "(?5 IS NULL OR ?5 IS NOT NULL)",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_pending_mail_is_filtered_before_history_pagination"],
     },
