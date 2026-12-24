@@ -42,6 +42,22 @@ pub struct AgentUsage {
     pub calls: u64,
 }
 
+/// One page of a mailbox's history, newest first, in one state or in all.
+pub(crate) fn message_history_sql(mailbox: MessageBox) -> String {
+    let side = match mailbox {
+        MessageBox::Inbox => "to",
+        MessageBox::Outbox => "from",
+    };
+    format!(
+        "SELECT {} FROM agent_messages \
+         WHERE {side}_workspace_id=?1 AND {side}_project_id=?2 \
+         AND (?5 IS NULL OR state=?5) \
+         AND (?6 IS NULL OR expires_at IS NULL OR expires_at > ?6) \
+         ORDER BY created_at DESC,id DESC LIMIT ?3 OFFSET ?4",
+        crate::ops::MESSAGE_COLUMNS
+    )
+}
+
 impl ReaderPool {
     /// List registered project/harness recipients in one access-filtered query.
     pub async fn registered_agents(
@@ -204,25 +220,11 @@ impl ReaderPool {
         offset: usize,
     ) -> StoreResult<Vec<AgentMessage>> {
         self.with_conn(move |conn| {
-            let scope = match mailbox {
-                MessageBox::Inbox => "to_workspace_id",
-                MessageBox::Outbox => "from_workspace_id",
-            };
-            let proj = match mailbox {
-                MessageBox::Inbox => "to_project_id",
-                MessageBox::Outbox => "from_project_id",
-            };
             // Only the pending view tracks deliverable mail. The unfiltered
             // history and the editing view must keep their rows until removal.
             let pending_at = (state == Some(MessageState::Pending))
                 .then(|| jiff::Timestamp::now().as_microsecond());
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
-                 AND (?5 IS NULL OR state=?5) \
-                 AND (?6 IS NULL OR expires_at IS NULL OR expires_at > ?6) \
-                 ORDER BY created_at DESC,id DESC LIMIT ?3 OFFSET ?4",
-                crate::ops::MESSAGE_COLUMNS
-            ))?;
+            let mut stmt = conn.prepare(&message_history_sql(mailbox))?;
             let rows = stmt.query_map(
                 params![
                     ws.as_bytes(),
