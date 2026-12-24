@@ -109,14 +109,6 @@ pub(crate) async fn handler(
         .state
         .as_deref()
         .map(|_| message_state.map_or("", |state| state.as_str()));
-    let filtered_href = |outbox, offset| {
-        let mut href = mailbox_href(&workspace, &project, outbox, offset);
-        if let Some(state) = explicit_state {
-            href.push_str("&state=");
-            href.push_str(state);
-        }
-        href
-    };
     // An ambiguous name is a data problem the operator fixes with
     // `merge-project`, not a reason to lose the whole console: keep the page,
     // show no messages and say why.
@@ -151,16 +143,58 @@ pub(crate) async fn handler(
             Err(e) => return super::page::localized_refusal_response(&i18n, &e),
         }
     };
+    let (project, link_project) = match scope {
+        Some(s) => {
+            let stored = match state
+                .reader
+                .project_name_by_id(s.workspace_id, s.project_id)
+                .await
+            {
+                Ok(Some(name)) => name,
+                Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            // Keep the unambiguous request alias in generated links when the
+            // stored display name is itself ambiguous with another project.
+            let link = if stored == project {
+                stored.clone()
+            } else {
+                match super::resolve_read_scope(&state, viewer, &workspace, &stored).await {
+                    Ok(by_stored)
+                        if by_stored.workspace_id == s.workspace_id
+                            && by_stored.project_id == s.project_id =>
+                    {
+                        stored.clone()
+                    }
+                    Ok(_) | Err(ScopeResolutionError::ProjectNameAmbiguous { .. }) => project,
+                    Err(e) => return super::page::localized_refusal_response(&i18n, &e),
+                }
+            };
+            (stored, link)
+        }
+        None => (project.clone(), project),
+    };
+    let filtered_href = |outbox, offset| {
+        let mut href = mailbox_href(&workspace, &link_project, outbox, offset);
+        if let Some(state) = explicit_state {
+            href.push_str("&state=");
+            href.push_str(state);
+        }
+        href
+    };
     let recipients = directory
         .into_iter()
         .map(|r| {
-            let selected = r.workspace == workspace
-                && r.project == project
-                && query.agent.as_deref() == Some(r.agent.as_str());
+            let is_current = r.workspace == workspace && r.project == project;
+            let selected = is_current && query.agent.as_deref() == Some(r.agent.as_str());
             RecipientOption {
                 label: agent_label(r.agent).into(),
                 workspace: r.workspace,
-                project: r.project,
+                project: if is_current {
+                    link_project.clone()
+                } else {
+                    r.project
+                },
                 agent: r.agent.as_str().into(),
                 selected,
             }
@@ -268,18 +302,30 @@ pub(crate) async fn handler(
         .collect();
     let scopes: Vec<_> = projects
         .into_iter()
-        .map(|p| ScopeOption {
-            pending: pending
-                .get(&(p.workspace_name.clone(), p.project_name.clone()))
-                .copied()
-                .unwrap_or(0),
-            inbox_href: format!(
-                "{}&state=pending",
-                mailbox_href(&p.workspace_name, &p.project_name, false, 0)
-            ),
-            selected: p.workspace_name == workspace && p.project_name == project,
-            workspace: p.workspace_name,
-            project: p.project_name,
+        .map(|p| {
+            let selected = scope.is_some_and(|s| {
+                p.workspace_id == s.workspace_id.to_string()
+                    && p.project_id == s.project_id.to_string()
+            });
+            let route_project = if selected {
+                link_project.clone()
+            } else {
+                p.project_name.clone()
+            };
+            ScopeOption {
+                pending: pending
+                    .get(&(p.workspace_name.clone(), p.project_name.clone()))
+                    .copied()
+                    .unwrap_or(0),
+                inbox_href: format!(
+                    "{}&state=pending",
+                    mailbox_href(&p.workspace_name, &route_project, false, 0)
+                ),
+                selected,
+                workspace: p.workspace_name,
+                project: p.project_name,
+                route_project,
+            }
         })
         .collect();
     let view = InboxView {
@@ -292,7 +338,7 @@ pub(crate) async fn handler(
         editing_count,
         editing_href: format!(
             "{}&state=editing",
-            mailbox_href(&workspace, &project, false, 0)
+            mailbox_href(&workspace, &link_project, false, 0)
         ),
         inbox_href: filtered_href(false, 0),
         outbox_href: filtered_href(true, 0),
@@ -307,14 +353,16 @@ pub(crate) async fn handler(
         } else {
             String::new()
         },
-        can_send: recipients
-            .iter()
-            .any(|r| r.workspace == workspace && r.project == project),
+        can_send: scope.is_some()
+            && recipients
+                .iter()
+                .any(|r| r.workspace == workspace && r.project == link_project),
         needs_write_token: legacy.is_some(),
         warning,
-        project_href: project_href(&workspace, &project),
+        project_href: project_href(&workspace, &link_project),
         workspace,
         project,
+        link_project,
         recipients,
         rows,
         inbox,
@@ -575,10 +623,10 @@ async fn editable_message(
             "You cannot edit mail sent from a project you cannot write to.",
         ));
     };
-    lookup_existing_scope_guarded_for_caller(
+    lookup_project_id_guarded_for_caller(
         &state.reader,
         &origin.workspace_name,
-        &origin.project_name,
+        message.origin.from_project_id,
         writer.caller,
         ProjectAccess::Write,
     )
