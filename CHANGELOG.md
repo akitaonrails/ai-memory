@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Stopped `backup-agents` from replacing a working archive when a file or
   directory name contains a literal backslash or cannot be encoded as UTF-8.
   Previously, `restore-agents` could reject the new archive or restore a file
-  under a different name.
+  under a different name. (#3226)
 
 ## [3.8.1] - 2026-12-23
 
