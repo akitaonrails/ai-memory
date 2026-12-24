@@ -76,6 +76,7 @@ diag-hook-item-was-not-durably-stored-keeping = hook item { $index } was not dur
 diag-hook-processing-failed-at-item-keeping-transcript = hook processing failed at item { $index }; keeping transcript for retry
 diag-reading-the-transcript = reading the { $value0 } transcript
 diag-native-transcript-range-no-longer-matches-its = native transcript range no longer matches its exact ordered semantic identity
+diag-native-transcript-pagination-did-not-advance-its = native transcript pagination did not advance its cursor
 diag-building-the-hook-url-for-backfill = building the hook URL for backfill
 diag-one-sanitized-hook-item-exceeds-the-recovery = one sanitized hook item exceeds the recovery request byte limit
 diag-replaying-transcript-events-through-hook-batch = replaying transcript events through /hook/batch

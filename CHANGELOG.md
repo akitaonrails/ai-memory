@@ -154,6 +154,14 @@ version in [`docs/changelog/`](docs/changelog/):
   true move. After switching the checkout to the destination workspace,
   `run` could start a second project under the old name. (#3219)
 
+### Fixed
+
+- Fixed `ai-memory backfill` importing nothing from a native transcript with
+  more than 4,096 events. Backfill now reads the transcript in pages and
+  imports it as one session. A session that reaches the per-session page,
+  event or byte cap, or the rest of the run's 50,000-event total, imports what
+  fit and says where it stopped. (#3212, #3223)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

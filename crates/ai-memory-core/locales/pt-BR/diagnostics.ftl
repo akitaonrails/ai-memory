@@ -59,6 +59,7 @@ diag-hook-item-was-not-durably-stored-keeping = o item de hook { $index } não f
 diag-hook-processing-failed-at-item-keeping-transcript = o processamento de hooks falhou no item { $index }; mantendo a transcrição para nova tentativa
 diag-reading-the-transcript = lendo a transcrição de { $value0 }
 diag-native-transcript-range-no-longer-matches-its = o intervalo da transcrição nativa não corresponde mais à identidade semântica ordenada exata
+diag-native-transcript-pagination-did-not-advance-its = a paginação da transcrição nativa não avançou o cursor
 diag-building-the-hook-url-for-backfill = montando a URL de hook para o backfill
 diag-one-sanitized-hook-item-exceeds-the-recovery = um item de hook sanitizado excede o limite de bytes da requisição de recuperação
 diag-replaying-transcript-events-through-hook-batch = reproduzindo eventos da transcrição por /hook/batch
