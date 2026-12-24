@@ -171,8 +171,6 @@ version in [`docs/changelog/`](docs/changelog/):
   also stopped saving that binding under a name derived from the directory
   they were started in, which broke the next launch. (#3239)
 
-### Fixed
-
 - Fixed session summaries, consolidation, late assistant replies and session
   purges reading every observation of the project to answer for one session.
   Eleven statements filtered by session and by project, and SQLite picked the
