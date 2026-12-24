@@ -246,9 +246,8 @@ pub fn full_block() -> String {
 /// on their own lines, so this matches the true markers while skipping any
 /// inline mention of the marker strings — a marker quoted inside prose or
 /// code — which a naive [`str::find`] would hit first, truncating the
-/// managed block and leaving an orphan tail on every refresh. Markers in a
-/// fenced code example are skipped too. Returns `None` when no line-anchored
-/// occurrence exists.
+/// managed block and leaving an orphan tail on every refresh. Returns
+/// `None` when no line-anchored occurrence exists.
 #[must_use]
 pub fn find_marker_line(haystack: &str, marker: &str, from: usize) -> Option<usize> {
     if marker.is_empty() || from > haystack.len() || !haystack.is_char_boundary(from) {
@@ -264,13 +263,25 @@ pub fn find_marker_line(haystack: &str, marker: &str, from: usize) -> Option<usi
             .split('\n')
             .next()
             .unwrap_or("");
-        if before.trim().is_empty()
-            && after.trim().is_empty()
-            && !in_closed_fence(haystack, line_start)
-        {
+        if before.trim().is_empty() && after.trim().is_empty() {
             return Some(pos);
         }
         idx = pos + marker.len();
+    }
+    None
+}
+
+/// [`find_marker_line`] for a rules file being edited: a marker shown in a
+/// fenced code example documents the block and is not one of its delimiters.
+/// Kept apart from [`find_marker_line`], whose other callers cut ai-memory's
+/// blocks out of untrusted text and must not let a fence keep one in.
+fn find_block_marker_line(haystack: &str, marker: &str, mut from: usize) -> Option<usize> {
+    while let Some(pos) = find_marker_line(haystack, marker, from) {
+        let line_start = haystack[..pos].rfind('\n').map_or(0, |n| n + 1);
+        if !in_closed_fence(haystack, line_start) {
+            return Some(pos);
+        }
+        from = pos + marker.len();
     }
     None
 }
@@ -300,7 +311,7 @@ fn in_closed_fence(text: &str, line_start: usize) -> bool {
 /// offsets of the start and end markers. A start marker whose end line was
 /// deleted by hand is left alone, so it is never paired with the end of a
 /// block appended after it and the text between the two is never replaced
-/// or stripped.
+/// or stripped. Markers inside a closed fenced code example are skipped.
 #[must_use]
 pub fn find_managed_block(haystack: &str) -> Option<(usize, usize)> {
     find_delimited_block(haystack, MARKER_START, MARKER_END)
@@ -314,9 +325,11 @@ pub(crate) fn find_delimited_block(
     start_marker: &str,
     end_marker: &str,
 ) -> Option<(usize, usize)> {
-    let mut start = find_marker_line(haystack, start_marker, 0)?;
-    let end = find_marker_line(haystack, end_marker, start)?;
-    while let Some(next) = find_marker_line(haystack, start_marker, start + start_marker.len()) {
+    let mut start = find_block_marker_line(haystack, start_marker, 0)?;
+    let end = find_block_marker_line(haystack, end_marker, start)?;
+    while let Some(next) =
+        find_block_marker_line(haystack, start_marker, start + start_marker.len())
+    {
         if next >= end {
             break;
         }
