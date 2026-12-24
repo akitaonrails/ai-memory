@@ -176,6 +176,13 @@ version in [`docs/changelog/`](docs/changelog/):
   content. An append that repeated a section heading could leave the next
   edit unable to address that section by name. (#3243)
 
+### Fixed
+
+- Fixed the container wrappers skipping host command routing and archive
+  mounts when `--language` preceded the command. Backups to external paths
+  could appear to succeed and disappear with the helper container. Both
+  wrappers now pass `AI_MEMORY_LANGUAGE` to the helper. (#3244)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
