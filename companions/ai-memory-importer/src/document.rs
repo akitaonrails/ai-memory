@@ -1193,6 +1193,13 @@ fn extract_xlsx_sheet_with_limit(
                             })?
                             .as_str(),
                     )
+                } else if kind.as_deref() == Some("b") {
+                    // Stored as 1 or 0, shown as TRUE or FALSE in the sheet.
+                    Cow::Owned(match raw.as_str() {
+                        "1" => "TRUE".to_owned(),
+                        "0" => "FALSE".to_owned(),
+                        other => xlsx_cell_text(other),
+                    })
                 } else {
                     Cow::Owned(xlsx_cell_text(&raw))
                 };
@@ -2618,6 +2625,24 @@ mod tests {
             output,
             "    Item\tCost\tOwner\n    Widget\t\tPat\n    \t44\tChris\n    Near\tFar\n"
         );
+    }
+
+    #[test]
+    fn xlsx_boolean_cells_read_as_true_and_false() {
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="b"><v>1</v></c>
+              <c r="B1" t="b"><f>A1=2</f><v>0</v></c>
+              <c r="C1"><v>1</v></c>
+              <c r="D1" t="b"/>
+              <c r="E1"><v>0</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        assert_eq!(output, "    TRUE\tFALSE\t1\t\t0\n");
     }
 
     #[test]

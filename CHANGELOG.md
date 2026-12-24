@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` importing XLSX checkbox and formula
+  booleans as `1` and `0`, which read as numbers. They now import as `TRUE`
+  and `FALSE`, as the sheet shows them.
+
 ## [3.8.2] - 2026-12-24
 
 ### Fixed
