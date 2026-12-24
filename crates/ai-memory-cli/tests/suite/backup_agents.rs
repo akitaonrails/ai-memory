@@ -2697,6 +2697,68 @@ fn backup_agents_keeps_plugin_manifest_directories() {
     );
 }
 
+// Linux accepts non-UTF-8 names and literal backslashes in a filename.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonportable_agent_asset_names_keep_the_previous_archive() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let archive = project.path().join("agents.tar.gz");
+    let backup = || {
+        command_with_env(home.path(), project.path())
+            .args(["--language", "en"])
+            .args(backup_agents_args(&archive, "claude"))
+            .output()
+            .unwrap()
+    };
+
+    let skill = home.path().join(".claude/skills/notes");
+    fs::create_dir_all(&skill).unwrap();
+    // Excluded files and directories must not prevent the backup.
+    fs::create_dir(skill.join(OsStr::from_bytes(b".cache-\xe9"))).unwrap();
+    fs::write(skill.join(OsStr::from_bytes(b"notes-\xe9.pyc")), b"ignored").unwrap();
+    // U+FFFD itself is valid. Lossy conversion of the first case below
+    // would give two distinct files this same archive path.
+    let valid = "notes-\u{fffd}.md";
+    fs::write(skill.join(valid), b"original").unwrap();
+    assert_success(&backup(), "backing up a UTF-8 filename");
+    let previous = fs::read(&archive).unwrap();
+
+    for name in [
+        b"notes-\xe9.md".as_slice(),
+        b"caf\xe9/notes.md",
+        br"notes\setup.md",
+        br"notes\local/setup.md",
+    ] {
+        let path = skill.join(OsStr::from_bytes(name));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"other").unwrap();
+        let rejected = backup();
+        assert!(!rejected.status.success(), "{path:?}: {rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("UTF-8"));
+        assert_eq!(fs::read(&archive).unwrap(), previous);
+        fs::remove_file(&path).unwrap();
+        if path.parent() != Some(skill.as_path()) {
+            fs::remove_dir(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    let restored = tempfile::tempdir().unwrap();
+    let restore = command_with_env(restored.path(), project.path())
+        .args(restore_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restoring the previous archive");
+    assert_eq!(
+        fs::read(restored.path().join(".claude/skills/notes").join(valid)).unwrap(),
+        b"original"
+    );
+}
+
 #[test]
 fn failed_backup_leaves_the_previous_archive_intact() {
     let _guard = cli_test_lock();

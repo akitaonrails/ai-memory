@@ -74,6 +74,7 @@ diag-opencode-config-path-has-no-parent-directory = o caminho da configuração 
 diag-inspecting = inspecionando { $value0 }
 diag-refusing-to-archive-bytes-exceeds-the-per = recusando arquivar { $value0 }: { $value1 } bytes excedem o limite por item de { $value2 }
 diag-refusing-to-archive-stored-size-exceeds-the-per = recusando arquivar { $value0 }: o tamanho armazenado de { $size } bytes excede o limite por item de { $max_asset_bytes }
+diag-agent-backup-nonportable-name = não foi possível arquivar { $value0 }. Use nomes em UTF-8 sem barras invertidas.
 diag-agent-backup-would-exceed-entries-including-manifest = o backup de agentes excederia { $max_archive_entries } entradas, incluindo o manifest.json. Selecione menos itens com --agents ou --scope.
 diag-agent-backup-exceeds-the-restore-payload-limit = o backup de agentes excede o limite de conteúdo aceito pela restauração. Selecione menos itens com --agents ou --scope.
 diag-backup-manifest-exceeds-the-byte-limit = o manifesto do backup excede o limite de { $max_manifest_bytes } bytes. Selecione menos itens com --agents ou --scope.

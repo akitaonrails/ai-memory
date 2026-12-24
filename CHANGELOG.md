@@ -162,6 +162,13 @@ version in [`docs/changelog/`](docs/changelog/):
   event or byte cap, or the rest of the run's 50,000-event total, imports what
   fit and says where it stopped. (#3212, #3223)
 
+### Fixed
+
+- Stopped `backup-agents` from replacing a working archive when a file or
+  directory name contains a literal backslash or cannot be encoded as UTF-8.
+  Previously, `restore-agents` could reject the new archive or restore a file
+  under a different name. (#3226)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

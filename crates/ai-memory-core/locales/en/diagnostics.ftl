@@ -91,6 +91,7 @@ diag-opencode-config-path-has-no-parent-directory = OpenCode config path has no 
 diag-inspecting = inspecting { $value0 }
 diag-refusing-to-archive-bytes-exceeds-the-per = refusing to archive { $value0 }: { $value1 } bytes exceeds the per-asset limit of { $value2 }
 diag-refusing-to-archive-stored-size-exceeds-the-per = refusing to archive { $value0 }: stored size of { $size } bytes exceeds the per-asset limit of { $max_asset_bytes }
+diag-agent-backup-nonportable-name = cannot archive { $value0 }. Use UTF-8 names without backslashes.
 diag-agent-backup-would-exceed-entries-including-manifest = agent backup would exceed { $max_archive_entries } entries including manifest.json. Select fewer assets with --agents or --scope.
 diag-agent-backup-exceeds-the-restore-payload-limit = agent backup exceeds the restore payload limit. Select fewer assets with --agents or --scope.
 diag-backup-manifest-exceeds-the-byte-limit = backup manifest exceeds the { $max_manifest_bytes } byte limit. Select fewer assets with --agents or --scope.
