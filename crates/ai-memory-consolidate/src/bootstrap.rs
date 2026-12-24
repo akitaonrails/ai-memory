@@ -1037,7 +1037,7 @@ pub enum ProjectNameStrategy {
 /// the project record use it; CLI callers ignore it.
 ///
 /// `None` is returned only for degenerate paths that cannot be
-/// reduced to a non-empty basename (e.g. `/`, `""`).
+/// reduced to a non-empty basename (e.g. `/`, `C:\`, `""`).
 #[must_use]
 pub fn derive_project_name(
     cwd: &Path,
@@ -1060,6 +1060,13 @@ pub fn derive_project_name(
 fn basename_with_alt_separators(path: &Path) -> Option<String> {
     let s = path.to_str()?;
     let name = s.rsplit(['/', '\\']).find(|seg| !seg.is_empty())?;
+    // `C:\` is a drive root: like `/`, it has no basename.
+    if let [drive, b':'] = name.as_bytes()
+        && drive.is_ascii_alphabetic()
+        && s.starts_with(name)
+    {
+        return None;
+    }
     Some(name.to_string())
 }
 
@@ -2565,6 +2572,11 @@ mod tests {
     fn derive_project_name_rejects_degenerate_paths() {
         assert!(derive_project_name(Path::new("/"), ProjectNameStrategy::Basename).is_none());
         assert!(derive_project_name(Path::new(""), ProjectNameStrategy::Basename).is_none());
+        // A Windows drive root is a root too, also on a Linux server.
+        for root in [r"C:\", "d:/", "C:"] {
+            let name = derive_project_name(Path::new(root), ProjectNameStrategy::Basename);
+            assert!(name.is_none(), "{root}: {name:?}");
+        }
     }
 
     /// `MainRepoRoot` strategy walks up to the main repo and uses its
