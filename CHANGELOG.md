@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped `memory_patch_page` from writing duplicate headings through edit
   content. An append that repeated a section heading could leave the next
-  edit unable to address that section by name.
+  edit unable to address that section by name. (#3243)
 
 ## [3.8.1] - 2026-12-23
 
