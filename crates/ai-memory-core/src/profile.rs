@@ -883,19 +883,19 @@ fn select_entries<'a>(
 }
 
 /// `- [scope] statement (`path`)`, with every fence and managed-block
-/// delimiter in the statement neutralized so stored text can never close a
-/// region it is rendered into.
+/// delimiter in the line neutralized so stored text (statement, scope tag or
+/// path) can never close a region it is rendered into.
 fn entry_line(entry: &ProfileEntry) -> String {
     let scope = if entry.applies_to.is_empty() {
         String::new()
     } else {
         format!("[{}] ", entry.applies_to.join(", "))
     };
-    format!(
+    escape_fences(&format!(
         "- {scope}{statement} (`{path}`)",
-        statement = escape_fences(&entry.statement),
+        statement = entry.statement,
         path = entry.path,
-    )
+    ))
 }
 
 /// Opening delimiter of the rules-file block `ai-memory profile apply` manages.
@@ -1500,6 +1500,16 @@ mod tests {
         let whole = render_digest(&entries, &tags, 10_000, false, false).unwrap();
         let exact = render_digest(&entries, &tags, whole.len(), false, false).unwrap();
         assert_eq!(exact, whole);
+    }
+
+    /// `applies_to` comes from hand-edited frontmatter too, so it is as
+    /// untrusted as the statement.
+    #[test]
+    fn a_scope_tag_cannot_close_the_fence_around_the_digest() {
+        let entries = [entry("profile/a.md", "Use pnpm", &[UNTRUSTED_HISTORY_END])];
+        let tags = BTreeSet::from([UNTRUSTED_HISTORY_END.to_owned()]);
+        let digest = render_digest(&entries, &tags, 3_000, false, false).unwrap();
+        assert_eq!(digest.matches(UNTRUSTED_HISTORY_END).count(), 1, "{digest}");
     }
 
     #[test]

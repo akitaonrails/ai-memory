@@ -133,6 +133,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the profile digest leaving entries out, or not appearing at all, when
   every entry fit the budget but the "more entries" line did not. (#3234)
 
+### Fixed
+
+- Fixed a profile entry's `applies_to` tag or path being able to close the
+  untrusted-content fence around the digest. Only the statement was escaped.
+  (#3235)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
