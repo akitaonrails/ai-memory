@@ -150,6 +150,28 @@ def start_session(server, monkeypatch, cwd):
     return provider, notices
 
 
+def test_switched_session_keeps_its_directory_with_an_explicit_project(
+    server, tmp_path, monkeypatch
+):
+    repo = checkout(tmp_path / "switch", "git@github.com:acme/switch.git")
+    (repo / ".ai-memory.toml").write_text('project = "marked"\n')
+    monkeypatch.setenv("AI_MEMORY_PROJECT", "pinned")
+    provider, _ = start_session(server, monkeypatch, repo)
+    try:
+        provider.on_session_switch("switched", reset=True)
+        provider.sync_turn("in the new session", "reply")
+
+        eventually(provider._client.briefing, lambda b: b.get("counts", {}).get("sessions") == 2)
+        rows = httpx.get(
+            f"{server}/api/v1/workspaces/default/projects/pinned/sessions",
+            headers={"authorization": "Bearer integration-token"},
+            params={"include_open": "true"},
+        ).json()["sessions"]
+        assert [row["cwd"] for row in rows] == [str(repo), str(repo)]
+    finally:
+        provider.shutdown()
+
+
 def test_briefing_reads_the_folder_project_when_the_server_ignores_the_remote(
     server, tmp_path, monkeypatch
 ):

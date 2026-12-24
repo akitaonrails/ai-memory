@@ -85,6 +85,12 @@ version in [`docs/changelog/`](docs/changelog/):
   pre-selection, and uses the unambiguous project name in tab, editing,
   pagination, state-filter, and project links. (#3224)
 
+### Fixed
+
+- Fixed the Hermes plugin losing the working directory after a session
+  switch with `AI_MEMORY_PROJECT` set. The first prompt in the new session
+  now records the directory under the configured project. (#3227)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
