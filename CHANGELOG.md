@@ -142,19 +142,13 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the web inbox cutting off valid text after emoji when composing or
   editing a message. Overlong pastes stay in the field for correction. (#3247)
 
-### Fixed
-
 - Fixed `purge-project --confirm` leaving this client's checkout bound to
   the deleted project ID, which prevented the next `ai-memory run` from
   starting in that checkout. (#3214)
 
-### Fixed
-
 - Fixed `move-project` losing a renamed checkout's project selection on a
   true move. After switching the checkout to the destination workspace,
   `run` could start a second project under the old name. (#3219)
-
-### Fixed
 
 - Fixed `ai-memory backfill` importing nothing from a native transcript with
   more than 4,096 events. Backfill now reads the transcript in pages and
@@ -162,14 +156,10 @@ version in [`docs/changelog/`](docs/changelog/):
   event or byte cap, or the rest of the run's 50,000-event total, imports what
   fit and says where it stopped. (#3212, #3223)
 
-### Fixed
-
 - Stopped `backup-agents` from replacing a working archive when a file or
   directory name contains a literal backslash or cannot be encoded as UTF-8.
   Previously, `restore-agents` could reject the new archive or restore a file
   under a different name. (#3226)
-
-### Fixed
 
 - Stopped an outdated checkout link from hiding the current project in
   `ai-memory show` and `show --json` after a marker change. With `--no-scan`,
