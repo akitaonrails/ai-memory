@@ -1,6 +1,6 @@
 # Design: signing the Windows release in CI
 
-**Status: implemented; 3.8.1 shipped unsigned while the certificate was pending.** This is the CI work that followed SignPath
+**Status: implemented; 3.8.1 and 3.8.2 shipped unsigned while the certificate was pending.** This is the CI work that followed SignPath
 Foundation accepting the project, which applied on 2026-12-20
 ([#2772](https://github.com/akitaonrails/ai-memory/issues/2772)). The text below
 is the design record; see [Where the implementation differs](#where-the-implementation-differs). The public
@@ -131,7 +131,7 @@ until the file or its certificate has enough reputation.
   signature exists and the version.
 - A third policy value, `unsigned`, skips the sign job and packages the exe as
   built. The section above rules out falling back to it automatically;
-  `release.yml` names it by hand, and did for 3.8.1, because SignPath Foundation
+  `release.yml` names it by hand, and did for 3.8.1 and 3.8.2, because SignPath Foundation
   had not issued the certificate and no signed release had shipped yet. Set it
   back to `release-signing` once the certificate is issued.
 
