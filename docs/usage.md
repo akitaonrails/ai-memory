@@ -970,8 +970,9 @@ first, with the author where the write was attributed, and a unified diff
 between any two of them (by default the latest against the version it
 replaced). A version another write replaced stays listed; an expired one does
 not, and a page whose TTL has passed has no history. Next to that link,
-**Copy markdown** and **Download .md** hand over the page's markdown source,
-for sharing a page with someone who has no access to the server. Copy needs
+**Copy markdown** and **Download .md** share the Markdown body, including
+leading blank lines and the original heading, even when the page shows that
+heading only once as its title. They omit the YAML frontmatter. Copy needs
 HTTPS or a loopback address, where browsers allow clipboard access. The project page
 lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's

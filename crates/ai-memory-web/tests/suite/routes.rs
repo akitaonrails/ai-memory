@@ -377,12 +377,13 @@ async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
         .get_or_create_project(ws, "scratch", None)
         .await
         .unwrap();
-    // A body that tries to close the holding element and open a script.
+    // The heading owns the page-markdown anchor. The source must keep the
+    // leading newline and a literal closing tag without closing its holder.
     wiki.write_page(wiki_req(
         ws,
         proj,
         "notes/share.md",
-        "# Share\n\n- **bold** item\n\n</textarea><script>alert(1)</script>",
+        "\n# Page Markdown\n\n- **bold** item\n\n</div><script>alert(1)</script>",
     ))
     .await
     .unwrap();
@@ -399,17 +400,19 @@ async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
         .unwrap();
     let text = std::str::from_utf8(&body).unwrap();
 
+    assert_eq!(text.matches(r#"id="page-markdown""#).count(), 1);
+    assert!(text.contains(r#"id="page-markdown">Page Markdown</h1>"#));
     let start = text
-        .find(r#"<textarea id="page-markdown""#)
+        .find("<div data-page-markdown hidden>")
         .expect("source holder");
-    let holder = &text[start..start + text[start..].find("</textarea>").unwrap()];
-    // The source, not the rendered HTML, with its leading H1 kept.
-    assert!(holder.contains("# Share"), "{holder}");
+    let holder = &text[start..start + text[start..].find("</div>").unwrap()];
+    assert!(holder.contains("\n# Page Markdown"), "{holder}");
     assert!(holder.contains("- **bold** item"), "{holder}");
-    // The first `</textarea>` after the holder opens is the template's own,
-    // so the body's copy and its script tag arrived escaped.
     assert!(!holder.contains("<script>"), "{holder}");
-    assert!(holder.contains("&lt;script&gt;alert(1)"), "{holder}");
+    assert!(
+        holder.contains("&lt;/div&gt;&lt;script&gt;alert(1)"),
+        "{holder}"
+    );
     assert!(text.contains("data-copy-markdown"), "copy action");
     assert!(
         text.contains(r#"data-download-markdown data-filename="notes/share.md""#),
