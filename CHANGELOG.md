@@ -158,6 +158,12 @@ version in [`docs/changelog/`](docs/changelog/):
   `--no-capture-prompts` and dropped the project strategy. `doctor` also
   missed a leftover agentmemory MCP entry in such a file. (#3238)
 
+### Fixed
+
+- Fixed Antigravity reply capture getting stuck after a tool output line
+  exceeded the 8 MiB transcript scan limit. With assistant capture enabled,
+  later hooks can reach the reply without repeating the prompt. (#3240)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
