@@ -670,12 +670,16 @@ section body preserves the blank-line padding around it for both LF and CRLF
 pages. The replacement also removes sections nested in it, so another
 edit to one of those is an overlapping target. `replace_section` refuses the
 level 1 title with `title_section`, because the title's section is the whole
-page; use `memory_write_page` to change text under the title. Duplicate
-headings, stale page
-or section tokens, overlapping targets, failed admission, or a concurrent
-writer reject the whole batch. Existing frontmatter is preserved; the final
-body still passes through the normal sanitizer, admission, attribution,
-versioning, index and git-checkpoint path.
+page. Use `memory_write_page` to change text under the title.
+
+The tool checks the combined edits for duplicate headings, including those
+in `content`. For example, when appending to `## Log`, send only the new
+entry. Repeating `## Log` would make the next edit ambiguous. An unrelated
+duplicate already on the page can stay. A new duplicate, stale page or
+section token, overlapping targets, failed admission, or a concurrent writer
+rejects the whole batch. Existing frontmatter is preserved. The final body
+still passes through the normal sanitizer, admission, attribution, versioning,
+index and git-checkpoint path.
 
 ## Install the routing snippet and Agent Skills
 
