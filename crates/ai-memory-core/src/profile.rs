@@ -843,9 +843,11 @@ pub fn render_digest(
     let room = budget.saturating_sub(head.len() + tail.len());
     let mut body = String::new();
     let mut listed = 0;
+    // The "more entries" line needs room only when something is left out.
+    let all_fit = lines.iter().map(String::len).sum::<usize>() <= room;
     for line in &lines {
         let remaining = lines.len() - listed - 1;
-        let more = if remaining == 0 {
+        let more = if all_fit || remaining == 0 {
             0
         } else {
             omitted_line(remaining).len()
@@ -1483,6 +1485,21 @@ mod tests {
             render_digest(&entries, &tags, 100, false, false).is_none(),
             "no room for one line"
         );
+    }
+
+    /// The "more entries" line needs room only when something is left out, so
+    /// a set that fits the budget is listed whole.
+    #[test]
+    fn digest_lists_every_entry_when_all_of_them_fit() {
+        let entries = [
+            entry("profile/a/long.md", &"y".repeat(200), &[]),
+            entry("profile/b/x.md", "x", &[]),
+            entry("profile/c/z.md", "z", &[]),
+        ];
+        let tags = BTreeSet::new();
+        let whole = render_digest(&entries, &tags, 10_000, false, false).unwrap();
+        let exact = render_digest(&entries, &tags, whole.len(), false, false).unwrap();
+        assert_eq!(exact, whole);
     }
 
     #[test]
