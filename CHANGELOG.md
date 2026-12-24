@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Prevented duplicate session page titles when several sessions started close
   together with the same prompt and shared the first eight characters of their
   IDs. If the short suffix is already in use, the title and matching heading
-  now use the full session ID.
+  now use the full session ID. (#3245)
 
 ## [3.8.1] - 2026-12-23
 
