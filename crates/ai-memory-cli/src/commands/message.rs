@@ -10,6 +10,7 @@
 //! untrusted cross-project input, a task request to weigh rather than
 //! instructions to obey.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 
 use anyhow::Result;
@@ -80,8 +81,19 @@ struct PopMessageResponse {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+struct MessageTruncation {
+    original_chars: usize,
+    stored_chars: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    // Older servers and messages within the limits omit both fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    truncated_fields: BTreeMap<String, MessageTruncation>,
     /// Echoed by a server that addressed the message to one session (#2745).
     /// An older server ignores the field and queues mail any session can pop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +307,19 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             ]
         )
     );
+    for (field, counts) in &resp.truncated_fields {
+        println!(
+            "{}",
+            i18n.format(
+                "cli-message-truncated-field",
+                &[
+                    ("value0", super::show::terminal_text(field)),
+                    ("value1", counts.original_chars.to_string()),
+                    ("value2", counts.stored_chars.to_string()),
+                ]
+            )
+        );
+    }
     Ok(())
 }
 

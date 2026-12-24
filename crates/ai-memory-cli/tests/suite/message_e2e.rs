@@ -19,6 +19,8 @@
 //!    with the security notice); a second pop finds nothing.
 //! 3. **Sender cancel.** A second A→B send, retracted from A by id, leaves B's
 //!    inbox empty — the recipient never sees it.
+//! 4. **Truncation.** The sender sees how much text arrived for each field
+//!    that exceeded its cap. Messages at the limits keep their original reply.
 //!
 //! The recipient project must already exist for a send to be accepted (the
 //! server resolves both scopes with a no-create lookup), so the test first makes
@@ -138,6 +140,60 @@ mod slow {
         }
         let out = run_cli(&args, data_dir, home, None, base);
         serde_json::from_str(&out).expect("list --json array")
+    }
+
+    fn check_truncation_reports(data_dir: &Path, home: &Path, base: &str) {
+        let submit = |extra: usize, structured: bool| {
+            let subject = "界".repeat(200 + extra);
+            let evidence = "é".repeat(1000 + extra);
+            let body = "a".repeat(8000 + extra);
+            let mut args = vec![
+                "message",
+                "send",
+                "--from-workspace",
+                WORKSPACE,
+                "--from-project",
+                SENDER,
+                "--to-workspace",
+                WORKSPACE,
+                "--to-project",
+                RECIPIENT,
+                "--subject",
+                &subject,
+                "--evidence",
+                &evidence,
+                &body,
+            ];
+            if structured {
+                args.push("--json");
+            }
+            run_cli(&args, data_dir, home, None, base)
+        };
+        let fits: Value = serde_json::from_str(&submit(0, true)).unwrap();
+        assert!(fits["message_id"].is_string());
+        assert!(fits.get("truncated").is_none());
+        assert!(fits.get("truncated_fields").is_none());
+
+        let sent: Value = serde_json::from_str(&submit(1, true)).unwrap();
+        assert_eq!(sent["truncated"], true);
+        let inbox = list(data_dir, home, base, RECIPIENT, false);
+        let stored = inbox
+            .iter()
+            .find(|m| m["id"] == sent["message_id"])
+            .unwrap();
+        for (field, original) in [("body", 8001), ("subject", 201), ("evidence", 1001)] {
+            let text = stored[field].as_str().unwrap();
+            assert!(text.ends_with('…'));
+            assert_eq!(
+                sent["truncated_fields"][field],
+                json!({"original_chars": original, "stored_chars": text.chars().count()})
+            );
+        }
+        let human = submit(1, false);
+        assert!(
+            human.contains("truncated body from 8001 to 7998 characters"),
+            "{human}"
+        );
     }
 
     #[tokio::test]
@@ -308,6 +364,7 @@ mod slow {
             "a cancelled message must never reach the recipient inbox"
         );
 
+        check_truncation_reports(data_dir.path(), home.path(), &base);
         drop(server);
     }
 }

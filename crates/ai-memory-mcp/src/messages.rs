@@ -413,16 +413,33 @@ pub(crate) async fn send(
     .await?;
 
     let sanitizer = ai_memory_core::Sanitizer::builtin();
-    let body = cap_message_chars(&sanitizer.scrub(&req.body), MESSAGE_BODY_MAX_CHARS);
+    let mut truncated_fields = serde_json::Map::new();
+    let mut cap = |field: &str, raw: &str, limit| {
+        let scrubbed = sanitizer.scrub(raw);
+        let stored = cap_message_chars(&scrubbed, limit);
+        if stored.len() < scrubbed.len() {
+            // The ellipsis takes three bytes. Count the actual stored
+            // characters, which can be fewer than the nominal cap.
+            truncated_fields.insert(
+                field.to_owned(),
+                json!({
+                    "original_chars": scrubbed.chars().count(),
+                    "stored_chars": stored.chars().count(),
+                }),
+            );
+        }
+        stored
+    };
+    let body = cap("body", &req.body, MESSAGE_BODY_MAX_CHARS);
     let subject = req
         .subject
         .as_deref()
-        .map(|s| cap_message_chars(&sanitizer.scrub(s), MESSAGE_SUBJECT_MAX_CHARS))
+        .map(|s| cap("subject", s, MESSAGE_SUBJECT_MAX_CHARS))
         .filter(|s| !s.is_empty());
     let evidence = req
         .evidence
         .as_deref()
-        .map(|s| cap_message_chars(&sanitizer.scrub(s), MESSAGE_EVIDENCE_MAX_CHARS))
+        .map(|s| cap("evidence", s, MESSAGE_EVIDENCE_MAX_CHARS))
         .filter(|s| !s.trim().is_empty());
     if req.nature == ai_memory_core::MessageNature::Measured && evidence.is_none() {
         return Err((
@@ -541,6 +558,10 @@ pub(crate) async fn send(
     }
     if let Some(label) = to_environment {
         reply["to_environment"] = json!(label.as_str());
+    }
+    if !truncated_fields.is_empty() {
+        reply["truncated"] = json!(true);
+        reply["truncated_fields"] = Value::Object(truncated_fields);
     }
     Ok((StatusCode::OK, Json(reply)))
 }
