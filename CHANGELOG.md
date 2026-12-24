@@ -104,6 +104,12 @@ version in [`docs/changelog/`](docs/changelog/):
   many matches. Search now shows an excerpt around the first body match
   for long queries and keeps all terms for FTS5 ranking. (#3225, #3229)
 
+### Fixed
+
+- Fixed `memory_query` returning the pages a query excludes when `NOT` touches
+  a parenthesis, as in `alpha NOT(beta)`. `AND(` had the same problem and
+  matched pages holding only one of the terms. (#3230)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
