@@ -233,6 +233,12 @@ pub fn prepare_dest(dest: &Path) -> Result<PathBuf> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Creating first would leave directories behind the link that the
+            // check below then refuses.
+            let lexical = lexical_absolute(dest);
+            if let Some(existing) = lexical.ancestors().find(|dir| dir.exists()) {
+                refuse_linked(existing)?;
+            }
             fs::create_dir_all(dest)
                 .with_context(|| format!("cannot create --dest {}", dest.display()))?;
         }
@@ -241,9 +247,14 @@ pub fn prepare_dest(dest: &Path) -> Result<PathBuf> {
                 .context(format!("cannot inspect --dest {}", dest.display()));
         }
     }
-    let lexical = lexical_absolute(dest);
-    let canonical = fs::canonicalize(dest)
-        .with_context(|| format!("cannot canonicalize --dest {}", dest.display()))?;
+    refuse_linked(dest)
+}
+
+/// Canonicalize an existing `path`, refusing one reached through a link.
+fn refuse_linked(path: &Path) -> Result<PathBuf> {
+    let lexical = lexical_absolute(path);
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("cannot canonicalize --dest {}", path.display()))?;
     if !destination_paths_match(&canonical, &lexical) {
         bail!(
             "--dest reaches through a symlink ({} -> {}); pass the resolved path instead",
@@ -445,6 +456,7 @@ mod tests {
             let through = link.join("sub");
             let err = prepare_dest(&through).unwrap_err().to_string();
             assert!(err.contains("symlink"), "{err}");
+            assert!(!child.join("sub").exists(), "created through the symlink");
         }
 
         let file = dest.join("file");
@@ -547,12 +559,20 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        for dest in [&junction, &junction.join("child")] {
+        for dest in [
+            &junction,
+            &junction.join("child"),
+            &junction.join("new").join("nested"),
+        ] {
             let err = prepare_dest(dest).unwrap_err().to_string();
             assert!(err.contains("symlink"), "{err}");
         }
         assert_eq!(fs::read(&canary).unwrap(), b"untouched");
         assert_eq!(fs::read_dir(&child).unwrap().count(), 1);
+        assert!(
+            !outside.join("new").exists(),
+            "created through the junction"
+        );
         fs::remove_dir(&junction).unwrap();
         assert!(canary.is_file());
     }
