@@ -26,6 +26,12 @@ version in [`docs/changelog/`](docs/changelog/):
   page when an older server ignored the cursor. The CLI now exits with an
   error before printing events outside the requested range. (#2491, #3207)
 
+### Fixed
+
+- Fixed `ai-memory-relay status` counting the same event as both pending and
+  acknowledged when a flush completed between counter reads. Each report now
+  reads all counters from one snapshot of the queue. (#3208)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

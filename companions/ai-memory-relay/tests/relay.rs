@@ -20,7 +20,7 @@ use ai_memory_relay::queue::Queue;
 use ai_memory_relay::relay::{self, FlushOptions};
 
 // Compile the same queue source with private test hooks; the shipped library
-// has no hook API. These hooks place a real SQLite holder at the WAL transition.
+// has no hook API. They let a second connection act between SQLite operations.
 use ai_memory_relay::fsguard;
 #[allow(dead_code)]
 #[path = "../src/queue.rs"]
@@ -1600,6 +1600,47 @@ fn the_bearer_token_never_reaches_output_or_disk() {
         authorization.split_once(':').unwrap().1.trim(),
         format!("Bearer {token}")
     );
+}
+
+#[test]
+fn status_reads_one_snapshot_while_another_connection_confirms_delivery() {
+    let root = fixture("status-snapshot");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut writer = Queue::open(&dir).unwrap();
+    let reader = queue_under_test::Queue::open(&dir).unwrap();
+    let event = valid("first", "codex", "session-start", "session");
+    writer.enqueue(std::slice::from_ref(&event), 100).unwrap();
+    writer
+        .stamp_attempt(std::slice::from_ref(&event.ingest_key), 101)
+        .unwrap();
+
+    // Commit after the pending count but before the session and receipt counts.
+    let during = reader
+        .stats_inner(102, || {
+            assert_eq!(
+                writer
+                    .confirm(&[(event.ingest_key, "stored")], 102)
+                    .unwrap(),
+                1
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            during.pending_items,
+            during.pending_sessions,
+            during.receipts
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(during.receipt_outcomes["stored"], 0);
+
+    let after = reader.stats(103).unwrap();
+    assert_eq!(
+        (after.pending_items, after.pending_sessions, after.receipts),
+        (0, 0, 1)
+    );
+    assert_eq!(after.receipt_outcomes["stored"], 1);
 }
 
 #[test]
