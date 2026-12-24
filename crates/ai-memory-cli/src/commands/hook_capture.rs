@@ -78,9 +78,8 @@ fn read_capture_config_verbose(marker: &Path) -> Result<CaptureConfig, String> {
     }
     let text =
         String::from_utf8(bytes).map_err(|e| format!("marker file is not valid UTF-8: {e}"))?;
-    let document = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("invalid TOML: {e}"))?;
+    let document =
+        crate::config::parse_toml_1_0(&text).map_err(|e| format!("invalid TOML: {e}"))?;
     let Some(capture) = document.get("capture") else {
         return Ok(CaptureConfig::default());
     };
@@ -3705,6 +3704,22 @@ drop_subagent_captures = "true"
             capture_config_problem(tmp.path().to_str().unwrap()).expect("malformed TOML");
         assert_eq!(reported_marker, marker);
         assert!(reason.contains("invalid TOML"), "{reason}");
+    }
+
+    /// The hook scripts read the same marker with TOML 1.0 rules, so the
+    /// native capture path must refuse 1.1-only syntax too (#3211).
+    #[test]
+    fn capture_config_problem_reports_toml_1_1_syntax() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let capture = "[capture]\nignore_paths = [\"**/.env\"]\n";
+        std::fs::write(&marker, format!("extra = {{\n}}\n\n{capture}")).unwrap();
+        let (_, reason) = capture_config_problem(tmp.path().to_str().unwrap())
+            .expect("a TOML 1.1 marker must be reported");
+        assert!(reason.contains("invalid TOML"), "{reason}");
+
+        std::fs::write(&marker, format!("extra = {{}}\n\n{capture}")).unwrap();
+        assert!(capture_config_problem(tmp.path().to_str().unwrap()).is_none());
     }
 
     #[test]

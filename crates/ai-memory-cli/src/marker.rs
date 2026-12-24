@@ -663,7 +663,7 @@ pub(crate) fn inspect_scope_for(
         Ok(None) => {
             if let Some(path) = find_marker_with_home(lookup_cwd, env.home_dir().map(Path::new))
                 && std::fs::read_to_string(path)
-                    .is_ok_and(|text| text.parse::<toml_edit::DocumentMut>().is_err())
+                    .is_ok_and(|text| crate::config::parse_toml_1_0(&text).is_err())
             {
                 return empty("invalid");
             }
@@ -684,7 +684,7 @@ pub(crate) fn inspect_scope_for(
     let Some(text) = text else {
         return empty("unreadable");
     };
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+    let Ok(document) = crate::config::parse_toml_1_0(&text) else {
         return empty("invalid");
     };
     let route_identity = selection.remote_identity;
@@ -2418,6 +2418,23 @@ project = "infra" # this is fine
         assert!(inspection.fields.workspace.is_none());
         assert!(inspection.fields.project.is_none());
         assert!(inspection.fields.identity.is_none());
+    }
+
+    /// The hook scripts read markers with TOML 1.0 rules, so a
+    /// marker that needs 1.1 (here a multiline inline table) stays invalid
+    /// after the `toml_edit` 0.25 update (#3211).
+    #[test]
+    fn strict_inspection_rejects_a_toml_1_1_marker() {
+        let tmp = TempDir::new().unwrap();
+        let body = "workspace = \"acme\"\nproject = \"infra\"\n";
+        write_marker(tmp.path(), &format!("{body}extra = {{\n}}\n"));
+        let inspection = inspect_scope(tmp.path().to_str().unwrap(), &RuntimeEnv::default());
+        assert_eq!(inspection.status, "invalid");
+        assert!(inspection.scope.is_none());
+
+        write_marker(tmp.path(), &format!("{body}extra = {{}}\n"));
+        let inspection = inspect_scope(tmp.path().to_str().unwrap(), &RuntimeEnv::default());
+        assert_eq!(inspection.status, "valid");
     }
 
     #[test]

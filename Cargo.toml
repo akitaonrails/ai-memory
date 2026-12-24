@@ -118,7 +118,7 @@ dirs = "7"
 # Format-preserving TOML editor for install-mcp --apply against
 # Codex's config.toml. Plain `toml` round-trips destroy comments;
 # `toml_edit` doesn't.
-toml_edit = "0.22"
+toml_edit = "0.25"
 
 # Secrets + constant-time / RNG primitives for bearer-token auth.
 secrecy = { version = "0.10", features = ["serde"] }
