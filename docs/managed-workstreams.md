@@ -505,9 +505,13 @@ By default the picker combines valid saved links with a bounded depth-1 scan of
 the current directory. The scan recognizes common project markers, ignores
 symlinks plus dependency/build directories, and resolves each candidate through
 the same marker and repository rules as `run`. `--no-scan` uses saved links
-only, while `--workspace NAME` filters both sources. Stale, retargeted, or
-scope-mismatched links are skipped and a successful later `run` repairs the
-entry. If the server is temporarily unavailable, saved links and scan results
+only, while `--workspace NAME` filters both sources. The picker skips stale,
+retargeted, or scope-mismatched links before combining the two lists. If you
+change a checkout's project in `.ai-memory.toml`, the scan can list it under
+its new name even while the old project exists on the server. A successful
+`run` saves the new link.
+
+If the server is temporarily unavailable, saved links and scan results
 remain selectable and a launch from the picker degrades exactly like any other
 `run` (see [Degraded offline launches](#degraded-offline-launches)) rather
 than failing closed; pass `--require-server` to refuse the launch instead.

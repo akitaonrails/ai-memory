@@ -330,7 +330,9 @@ async fn collect_candidates(
         {
             continue;
         }
-        let path = match validate_registered_path(&link.path) {
+        // A stale link would win the path deduplication over the checkout's
+        // current marker. Use the same scope and binding checks as continue.
+        let path = match super::continue_session::resolve_target(config, &link) {
             Ok(path) => path,
             Err(error) => {
                 if stale_warnings < 3 {
@@ -1418,6 +1420,49 @@ mod tests {
         let marker = std::fs::read_to_string(path.join(".ai-memory.toml")).unwrap();
         let document = marker.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(document["workspace"].as_str(), Some("Team \"One\""));
+    }
+
+    #[tokio::test]
+    async fn stale_registry_link_does_not_hide_the_scanned_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config_at(&tmp.path().join("data"));
+        let root = tmp.path().join("projects");
+        let path = make_project(&root, "checkout", ".ai-memory.toml");
+        let marker = path.join(".ai-memory.toml");
+        std::fs::write(&marker, "project = \"old\"\n").unwrap();
+
+        // Both projects still exist on the server. Only the local marker changed.
+        let app = axum::Router::new().route(
+            "/api/v1/projects",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!([
+                    {"workspace_name": "default", "project_name": "old", "page_count": 1},
+                    {"workspace_name": "default", "project_name": "new", "page_count": 2}
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{addr}")), None);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        project_registry::record_prepared_checkout(&config, &endpoint, "default", "old", &path)
+            .unwrap();
+
+        let before = collect_candidates(&config, &endpoint, &root, None, true).await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].source, CandidateSource::Registry);
+        assert_eq!(before[0].page_count, Some(1));
+
+        std::fs::write(marker, "project = \"new\"\n").unwrap();
+        let scanned = collect_candidates(&config, &endpoint, &root, None, true).await;
+        let saved = collect_candidates(&config, &endpoint, &root, None, false).await;
+        server.abort();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].project, "new");
+        assert_eq!(scanned[0].source, CandidateSource::Scan);
+        assert_eq!(scanned[0].page_count, Some(2));
+        assert_eq!(revalidate_candidate(&config, &scanned[0]).unwrap(), path);
+        assert!(saved.is_empty());
     }
 
     #[test]
