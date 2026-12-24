@@ -148,38 +148,53 @@ function existingTargetWire(
 }
 
 /** The metadata a page's frontmatter carries, in write-argument form. */
-function metadataFromFrontmatter(frontmatter: Raw): PageMetadata {
+function metadataFromFrontmatter(frontmatter: Raw, change: PageChange): PageMetadata {
   const meta: PageMetadata = {};
-  const text = (key: string): string | undefined => {
-    const value = frontmatter[key];
-    return typeof value === "string" ? value : undefined;
+  // A whole-page write clears omitted fields. Only an explicit replacement
+  // or removal lets us skip a value we cannot send back to the server.
+  const checkOmission = (field: keyof PageMetadata, value: unknown): void => {
+    if (value !== undefined && value !== null && change[field] === undefined) {
+      throw new ProtocolError(
+        `pages.update cannot preserve ${field}. Replace it or clear it explicitly with null.`,
+      );
+    }
   };
-  const texts = (key: string): string[] | undefined => {
+  const text = (field: keyof PageMetadata, key: string = field): string | undefined => {
     const value = frontmatter[key];
-    return Array.isArray(value) && value.every((item) => typeof item === "string")
-      ? (value as string[])
-      : undefined;
+    if (typeof value === "string") return value;
+    checkOmission(field, value);
+    return undefined;
+  };
+  const texts = (field: keyof PageMetadata, key: string = field): string[] | undefined => {
+    const value = frontmatter[key];
+    if (field === "appliesTo" && typeof value === "string") return [value];
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value;
+    checkOmission(field, value);
+    return undefined;
   };
   const title = text("title");
   if (title !== undefined) meta.title = title;
   const tier = text("tier");
-  if (tier !== undefined && TIERS.includes(tier)) meta.tier = tier as Tier;
+  if (tier !== undefined) {
+    if (TIERS.includes(tier)) meta.tier = tier as Tier;
+    else checkOmission("tier", tier);
+  }
   const tags = texts("tags");
   if (tags !== undefined) meta.tags = tags;
-  if (frontmatter["pinned"] === true) meta.pinned = true;
+  const pinned = frontmatter["pinned"];
+  if (pinned === true) meta.pinned = true;
+  else if (pinned !== false) checkOmission("pinned", pinned);
   const kind = text("kind");
   if (kind !== undefined) meta.kind = kind;
   const entities = texts("entities");
   if (entities !== undefined) meta.entities = entities;
   const abstractText = text("abstract");
   if (abstractText !== undefined) meta.abstract = abstractText;
-  const expiresAt = text("expires_at");
+  const expiresAt = text("expiresAt", "expires_at");
   if (expiresAt !== undefined) meta.expiresAt = expiresAt;
-  const appliesTo = texts("applies_to");
-  const singleStack = text("applies_to");
+  const appliesTo = texts("appliesTo", "applies_to");
   if (appliesTo !== undefined) meta.appliesTo = appliesTo;
-  else if (singleStack !== undefined) meta.appliesTo = [singleStack];
-  const enforcedBy = text("enforced_by");
+  const enforcedBy = text("enforcedBy", "enforced_by");
   if (enforcedBy !== undefined) meta.enforcedBy = enforcedBy;
   const relations = frontmatter["relations"];
   if (relations !== null && typeof relations === "object" && !Array.isArray(relations)) {
@@ -188,9 +203,13 @@ function metadataFromFrontmatter(frontmatter: Raw): PageMetadata {
       const targets = (relations as Record<string, unknown>)[name];
       if (Array.isArray(targets) && targets.every((item) => typeof item === "string")) {
         kept[name] = targets as string[];
+      } else {
+        checkOmission("relations", targets);
       }
     }
     if (Object.keys(kept).length > 0) meta.relations = kept;
+  } else {
+    checkOmission("relations", relations);
   }
   const sourceFiles = frontmatter["source_files"];
   if (
@@ -207,6 +226,8 @@ function metadataFromFrontmatter(frontmatter: Raw): PageMetadata {
       path: item["path"] as string,
       commit: item["commit"] as string,
     }));
+  } else {
+    checkOmission("sourceFiles", sourceFiles);
   }
   return meta;
 }
@@ -545,7 +566,9 @@ export class PagesNamespace {
    * Read a page, apply `change`, and write it back only if nobody changed it
    * in between (`expectedPageId`). The page's current metadata (title, tier,
    * tags, pinned, kind, entities, abstract, relations, TTL, source files) is carried over
-   * unless `change` sets it; `null` clears a field.
+   * unless `change` sets it. Use `null` to clear a field. If a supported field
+   * has an incompatible type, the update throws {@link ProtocolError} before
+   * writing unless `change` replaces or clears that field.
    *
    * One attempt, no retry: on a concurrent change it throws
    * {@link PreconditionFailedError} and writes nothing, so the caller can
@@ -586,13 +609,15 @@ export class PagesNamespace {
     if (delta === null || typeof delta !== "object" || Array.isArray(delta)) {
       throw new ArgumentError(`${where}: change must return an object`);
     }
-    const merged: Record<string, unknown> = { ...metadataFromFrontmatter(current.frontmatter) };
-    for (const [key, value] of Object.entries(delta)) {
-      if (key === "body") continue;
+    const { body: newBody, ...fields } = delta;
+    const merged: Record<string, unknown> = {
+      ...metadataFromFrontmatter(current.frontmatter, fields),
+    };
+    for (const [key, value] of Object.entries(fields)) {
       if (value === null) delete merged[key];
       else if (value !== undefined) merged[key] = value;
     }
-    const body = delta.body ?? current.body;
+    const body = newBody ?? current.body;
     return this.write(
       { ...(merged as PageMetadata), path: current.path, body, expectedPageId: current.pageId, scope },
       callOptions,

@@ -425,6 +425,51 @@ describe("pages", () => {
     });
   });
 
+  it("update refuses to discard metadata it cannot carry to a write", async () => {
+    for (const frontmatter of [
+      { tags: ["rust", 2026] },
+      { entities: ["compiler", false] },
+      { applies_to: ["typescript", 42] },
+      { relations: { fixes: ["notes/a.md"], causes: ["notes/b.md", 7] } },
+      { source_files: [{ path: "deploy.sh", commit: "3f2a9c1" }, { path: "README.md" }] },
+      { relations: ["notes/a.md"] },
+      { pinned: "yes" },
+      { tier: "custom" },
+      { title: 2026 },
+      { kind: ["howto"] },
+      { abstract: false },
+      { expires_at: 2026 },
+      { enforced_by: ["eslint"] },
+    ]) {
+      const { server, memory } = setup();
+      server.tools.set("memory_read_page", () => ({ ...payloads.read, frontmatter }));
+      server.tools.set("memory_write_page", () => payloads.write);
+      await assert.rejects(
+        memory.pages.update("notes/retries.md", () => ({ body: "new body" })),
+        (error: unknown) => error instanceof ProtocolError && error.message.includes("cannot preserve"),
+      );
+      assert.deepEqual(server.toolCalls().map((call) => call.name), ["memory_read_page"]);
+    }
+  });
+
+  it("update can explicitly replace or clear malformed metadata", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_read_page", () => ({
+      ...payloads.read,
+      frontmatter: { tags: ["rust", 2026], entities: ["compiler", false], tier: "working" },
+    }));
+    server.tools.set("memory_write_page", () => payloads.write);
+    await memory.pages.update("notes/retries.md", () => ({ tags: ["rust", "2026"], entities: null }));
+    assert.deepEqual(server.lastArgs(), {
+      ...SCOPE,
+      path: "notes/retries.md",
+      body: payloads.read.body,
+      tags: ["rust", "2026"],
+      tier: "working",
+      expected_page_id: payloads.PAGE_ID,
+    });
+  });
+
   it("update rereads a truncated page and guards on the complete version", async () => {
     const { server, memory } = setup();
     const complete = "x".repeat(12_344) + "!";
