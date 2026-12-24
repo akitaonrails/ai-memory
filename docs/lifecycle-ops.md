@@ -1748,7 +1748,8 @@ blocks, fences inside blockquotes and inline code spans that cross a line break
 as links, and those rows showed up as extra backlinks and graph edges.
 Before #3070 it kept character references in a Markdown link destination
 verbatim, so `[R&D](notes/r&amp;d.md)` pointed at `notes/r&amp;d.md` while the
-web page opened `notes/r&d.md`.
+web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
+a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and

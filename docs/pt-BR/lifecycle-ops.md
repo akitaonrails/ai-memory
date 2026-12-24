@@ -1726,7 +1726,9 @@ blocos cercados dentro de citações e de trechos de código inline que cruzam u
 quebra de linha, e essas linhas apareciam como backlinks e arestas do grafo a
 mais. Antes do #3070, ele mantinha literais as referências de caractere no
 destino de um link Markdown, então `[R&D](notes/r&amp;d.md)` apontava para
-`notes/r&amp;d.md` enquanto a página web abria `notes/r&d.md`.
+`notes/r&amp;d.md` enquanto a página web abria `notes/r&d.md`. Antes do #3204,
+ele ignorava um wikilink com rótulo em uma célula de tabela, onde o separador é
+escapado (`[[decisions/wal\|WAL mode]]`).
 
 O `serve` corrige isso uma vez por versão do leitor, em segundo plano, logo
 depois da inicialização. Ele percorre a versão mais recente de cada página em

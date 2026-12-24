@@ -350,12 +350,11 @@ fn escape_link_label(label: &str) -> String {
 ///
 /// A `|` inside `raw` separates target from label at the FIRST pipe —
 /// `[[a|b|c]]` → target `a`, label `b|c`. Targets are paths and must
-/// not contain pipes; labels are display text and may.
+/// not contain pipes; labels are display text and may. The pipe can be
+/// escaped (`[[a\|b]]`), as a table cell requires.
 fn wikilink_href_label(raw: &str, workspace: &str, project: &str) -> Option<(String, String)> {
-    let (target, label) = match raw.split_once('|') {
-        Some((t, l)) => (t.trim(), Some(l.trim())),
-        None => (raw.trim(), None),
-    };
+    let (target, label) = ai_memory_wiki::split_wikilink_label(raw);
+    let (target, label) = (target.trim(), label.map(str::trim));
     if target.is_empty() {
         return None;
     }
@@ -1564,6 +1563,23 @@ mod tests {
         let html = render("[[a|b|c]]", "default", "scratch");
         assert!(html.contains(r#"href="w/default/scratch/p/a.md""#));
         assert!(html.contains("b|c"), "label keeps later pipes: {html}");
+    }
+
+    /// Obsidian writes the label separator as `\|` inside a table, where a
+    /// bare `|` would end the cell.
+    #[test]
+    fn wikilink_with_an_escaped_pipe_links_from_a_table_cell() {
+        let html = render(
+            "| Topic | Page |\n| --- | --- |\n| WAL | [[decisions/wal\\|WAL mode]] |\n",
+            "default",
+            "scratch",
+        );
+        assert!(
+            html.contains(
+                r#"<td><a href="w/default/scratch/p/decisions/wal.md">WAL mode</a></td>"#
+            ),
+            "{html}"
+        );
     }
 
     /// External schemes inside `[[…]]` all stay literal — the wikilink
