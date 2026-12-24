@@ -30,8 +30,8 @@
       <template id="message-agent-options">{% for recipient in recipients %}<option value="{{ loop.index }}" data-workspace="{{ recipient.workspace }}" data-project="{{ recipient.project }}" data-agent="{{ recipient.agent }}">{{ recipient.label }}</option>{% endfor %}</template>
       <p id="message-agent-hint" class="field-hint" role="status" aria-live="polite">{% if can_send %}{{ i18n.text("web-only-agents-registered-in-the-destination-project-are-shown") }}{% else %}{{ i18n.text("web-no-agents-registered-in-this-project-yet-capture-a-session-or-choose-another-destinat") }}{% endif %}</p>
       {% if needs_write_token %}<div class="delivery-note"><p>{{ i18n.text("web-your-current-browser-sign-in-permits-reading-to-send-this-message-re-enter-a-token-wi") }}</p></div><label class="field-label" for="message-access-token">{{ i18n.text("web-write-access-token") }}</label><input id="message-access-token" type="password" class="field-input" autocomplete="off" spellcheck="false" required placeholder="{{ i18n.text("web-used-only-for-this-message") }}">{% endif %}
-      <label class="field-label" for="message-subject">{{ i18n.text("web-subject") }} <span>{{ i18n.text("web-optional") }}</span></label><input id="message-subject" class="field-input" maxlength="200" placeholder="{{ i18n.text("web-what-needs-to-happen") }}">
-      <label class="field-label" for="message-body">{{ i18n.text("web-message") }}</label><textarea id="message-body" class="field-input" rows="7" maxlength="8000" required placeholder="{{ i18n.text("web-describe-the-request-relevant-context-and-what-a-successful-result-looks-like") }}"></textarea>
+      <label class="field-label" for="message-subject">{{ i18n.text("web-subject") }} <span>{{ i18n.text("web-optional") }}</span></label><input id="message-subject" class="field-input" data-message-limit="200" placeholder="{{ i18n.text("web-what-needs-to-happen") }}">
+      <label class="field-label" for="message-body">{{ i18n.text("web-message") }}</label><textarea id="message-body" class="field-input" rows="7" data-message-limit="8000" required placeholder="{{ i18n.text("web-describe-the-request-relevant-context-and-what-a-successful-result-looks-like") }}"></textarea>
       <div class="composer-meta"><span>{{ i18n.text("web-plain-text-secrets-are-scrubbed") }}</span><span id="message-count">0 / 8,000</span></div>
       <div class="delivery-note"><span aria-hidden="true">{% include "_icon_clock.html" %}</span><p>{{ i18n.text("web-queued-for-this-agent-s-next-inbox-check-sending-a-message-does-not-start-an-agent-or") }}</p></div>
       <button class="primary-button send-button" type="submit" {% if !can_send %}disabled{% endif %}>{{ i18n.text("web-queue-message") }} <span aria-hidden="true">↗</span></button>
@@ -59,7 +59,16 @@
   document.getElementById("compose-shortcut").href=location.href.split("#")[0]+"#compose";
   document.getElementById("mail-state").addEventListener("change",function(){this.form.requestSubmit();});
   project.addEventListener("change",function(){var o=project.selectedOptions[0],url=new URL("inbox",document.baseURI);url.searchParams.set("workspace",o.dataset.workspace);url.searchParams.set("project",o.dataset.project);var current=new URL(location.href);if(current.searchParams.has("state"))url.searchParams.set("state",current.searchParams.get("state"));if(current.searchParams.has("box"))url.searchParams.set("box",current.searchParams.get("box"));location.assign(url.href);});
-  body.addEventListener("input",function(){document.getElementById("message-count").textContent=Array.from(body.value).length+" / 8,000";});
+  // Native maxlength clips pasted text by UTF-16 code units. Count code points
+  // like the send and save routes, including in dynamically opened editors.
+  document.querySelector(".inbox-layout").addEventListener("input",function(event){
+    var field=event.target,limit=field.dataset.messageLimit;
+    if(!limit)return;
+    var count=0;
+    for(var ch of field.value)count++;
+    field.setCustomValidity(count>Number(limit)?{{ i18n.js("web-message-too-long")|safe }}:"");
+    if(field===body)document.getElementById("message-count").textContent=count+" / 8,000";
+  });
   form.addEventListener("submit",async function(event){
     event.preventDefault();if(!form.reportValidity())return;
     if(button.disabled)return;
@@ -113,8 +122,8 @@
     var pill=row.querySelector(".status-pill");pill.textContent={{ i18n.js("web-editing")|safe }};pill.className="status-pill message-editing";
     var form=document.createElement("form"),subjectInput=document.createElement("input"),bodyInput=document.createElement("textarea"),status=document.createElement("p"),actions=document.createElement("div"),save=document.createElement("button"),discard=document.createElement("button"),hint=document.createElement("p");
     form.className="mail-editor";
-    subjectInput.className="field-input";subjectInput.maxLength=200;subjectInput.value=subject;
-    bodyInput.className="field-input";bodyInput.rows=8;bodyInput.maxLength=8000;bodyInput.required=true;bodyInput.value=body;
+    subjectInput.className="field-input";subjectInput.dataset.messageLimit="200";subjectInput.value=subject;
+    bodyInput.className="field-input";bodyInput.rows=8;bodyInput.dataset.messageLimit="8000";bodyInput.required=true;bodyInput.value=body;
     hint.className="section-note";hint.textContent={{ i18n.js("web-this-message-is-held-while-you-edit-it-agents-cannot-collect-it-until-you-save-or-dis")|safe }};
     status.setAttribute("role","status");status.setAttribute("aria-live","polite");
     actions.className="mail-actions";

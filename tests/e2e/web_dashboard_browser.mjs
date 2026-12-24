@@ -218,6 +218,19 @@ async function main() {
   const changeScope = (field, workspace, project) => cdp.evaluate(`(()=>{const s=document.getElementById(${literal(field)});s.selectedIndex=Array.from(s.options).findIndex(o=>o.dataset.workspace===${literal(workspace)}&&o.dataset.project===${literal(project)});if(s.selectedIndex<0)throw Error('Scope missing');s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   const recipients = () => cdp.evaluate(`Array.from(document.getElementById('message-to').options).filter(o=>o.dataset.agent).map(o=>[o.dataset.workspace,o.dataset.project,o.dataset.agent])`);
   const chooseAgent = agent => cdp.evaluate(`(()=>{const s=document.getElementById('message-to');s.value=Array.from(s.options).find(o=>o.dataset.agent===${literal(agent)}).value;})()`);
+  // Assigning .value bypasses native maxlength. Insert real input to catch
+  // UTF-16 clipping of a valid final character after a non-BMP character.
+  const enterMessageText = async (id, text) => {
+    const field = `document.getElementById(${literal(id)})`;
+    await cdp.evaluate(`${field}.focus();${field}.select()`);
+    await cdp.send('Input.insertText', {text});
+    assert.equal(await cdp.evaluate(`${field}.value.endsWith('!')`), true, id + ' lost the last character');
+    await cdp.send('Input.insertText', {text: '?'});
+    assert.equal(await cdp.evaluate(`${field}.checkValidity()`), false, id + ' must reject excess input');
+    await cdp.evaluate(`${field}.select()`);
+    await cdp.send('Input.insertText', {text});
+    assert.equal(await cdp.evaluate(`${field}.checkValidity()`), true);
+  };
   const cases = {
     async notifications() {
       await cdp.goto(base+'/web/docs','.docs-search');
@@ -304,6 +317,9 @@ async function main() {
       assert.equal(await cdp.evaluate('document.getElementById("message-access-token").value'), '');
       assert.equal(await cdp.evaluate('JSON.stringify({local:Object.entries(localStorage),session:Object.entries(sessionStorage)})'), storage);
       assert.equal(await cdp.evaluate('document.getElementById("message-body").value'), 'Synthetic request');
+      const body = '📬' + 'a'.repeat(7998) + '!';
+      await enterMessageText('message-body', body);
+      assert.equal(await cdp.evaluate('document.getElementById("message-count").textContent'), '8000 / 8,000');
       cdp.delayMessages = true;
       await cdp.evaluate(`document.getElementById('message-access-token').value=${literal(token)};document.getElementById('message-subject').value='Review <script>window.fixtureXss=true</script>';document.querySelector('#message-composer button[type=submit]').click()`);
       await until(() => !!cdp.pausedMessage, 'Message request was not issued');
@@ -325,7 +341,7 @@ async function main() {
         const result = spawnSync(binary, ['message','pop','--workspace','other','--project','app','--agent',agent,'--id',messageId,'--json'], {env: {...env, AI_MEMORY_SERVER_URL: base, AI_MEMORY_DATA_DIR: path.join(artifacts, 'client')}, encoding: 'utf8', timeout: 15000});
         assert.equal(result.status, 0, 'Native message pop failed');return JSON.parse(result.stdout).message;
       };
-      assert.equal(pop('codex'), null);assert.equal(pop('gemini-cli').id, messageId);assert.equal(pop('gemini-cli'), null);
+      assert.equal(pop('codex'), null);const delivered = pop('gemini-cli');assert.equal(delivered.id, messageId);assert.equal(delivered.body, body);assert.equal(pop('gemini-cli'), null);
     },
     async 'message-editing'() {
       const inbox = base + '/web/inbox?workspace=team&project=app';
@@ -353,11 +369,13 @@ async function main() {
         assert.equal(await cdp.evaluate(`document.getElementById(${literal('edit-body-' + savedId)}).value`), 'Original request.');
         assert.equal(pop(savedId), null, 'Opening the editor must hold the real queued message, even for a claim by id');
         const editedBody = 'Updated <b>literal text</b> for the agent.';
-        await fill(savedId, 'Updated subject', editedBody);
+        const subject = '📬' + 'a'.repeat(198) + '!';
+        await fill(savedId, '', editedBody);
+        await enterMessageText('edit-subject-' + savedId, subject);
         await cdp.evaluate(`document.querySelector(${literal(row(savedId) + ' .mail-editor button[type=submit]')}).click()`);
         await requeued(savedId);
         assert(await cdp.evaluate(`document.querySelector(${literal(row(savedId) + ' .message-body')}).textContent===${literal(editedBody)}&&!document.querySelector(${literal(row(savedId) + ' .message-body b')})`), 'Saved text must render escaped');
-        const saved = pop(savedId);assert.equal(saved.id, savedId);assert.equal(saved.subject, 'Updated subject');assert.equal(saved.body, editedBody);assert.equal(pop(savedId), null);
+        const saved = pop(savedId);assert.equal(saved.id, savedId);assert.equal(saved.subject, subject);assert.equal(saved.body, editedBody);assert.equal(pop(savedId), null);
 
         const discardId = await queue('Keep this subject', 'Keep this request.');
         await cdp.goto(inbox, row(discardId));await open(discardId, 'begin');

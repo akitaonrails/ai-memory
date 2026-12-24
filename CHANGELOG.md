@@ -195,6 +195,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept fractional-second time filters when sorting or filtering token usage
   in the project and session dashboards. (#3246)
 
+### Fixed
+
+- Fixed the web inbox cutting off valid text after emoji when composing or
+  editing a message. Overlong pastes stay in the field for correction. (#3247)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
