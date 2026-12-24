@@ -114,6 +114,8 @@ fi
 
 run_upgrade_case prefixed 1 --config '/tmp/ai memory.toml'
 assert_contains "${TMP_ROOT}/prefixed/docker.log" "compose up -d"
+run_upgrade_case localized 1 --language=es_AR.UTF-8
+assert_contains "${TMP_ROOT}/localized/docker.log" "compose up -d"
 
 # A compose file that pins a release tag keeps the container on it after the
 # pull; the upgrade must say so rather than imply the server moved (#2931).
@@ -458,11 +460,15 @@ assert_no_container "hook-drain"
 # helper container. Inspect each argument separately so paths with spaces and
 # harness arguments remain intact, and preserve the native child's exit code.
 for subcommand in run show continue resume workstreams rename-workstream install-hooks mcp-bridge hook hook-drain; do
-  for option in config data-dir; do
+  for option in config data-dir language; do
+    value='/tmp/ai memory'
+    if [ "${option}" = language ]; then
+      value='pt-BR'
+    fi
     for form in separate equals; do
-      prefix=("--${option}" '/tmp/ai memory')
+      prefix=("--${option}" "${value}")
       if [ "${form}" = equals ]; then
-        prefix=("--${option}=/tmp/ai memory")
+        prefix=("--${option}=${value}")
       fi
       args=("${prefix[@]}" "${subcommand}" '--' 'argument with spaces')
       : >"${HOOK_CASE_DIR}/native.log"
@@ -491,10 +497,14 @@ run_hook_case "${HOOK_NATIVE}" --config run search hook </dev/null
 [ ! -s "${HOOK_CASE_DIR}/native.log" ] || fail "a config value was intercepted as a host command"
 assert_contains "${HOOK_CASE_DIR}/docker.log" '--config run search hook'
 
+: >"${HOOK_CASE_DIR}/docker.log"
+AI_MEMORY_LANGUAGE=es-AR run_hook_case "${HOOK_NATIVE}" status </dev/null
+assert_contains "${HOOK_CASE_DIR}/docker.log" '-e AI_MEMORY_LANGUAGE'
+
 # Help, version and malformed arguments must reach the CLI without running
 # wrapper-only upgrade side effects, even when followed by that command name.
-for option in --help --version --not-an-option; do
-  for prefix in none config data-dir; do
+for option in --help --version --not-an-option --language=unknown; do
+  for prefix in none config data-dir language; do
     args=("${option}" upgrade)
     if [ "${prefix}" != none ]; then
       args=("--${prefix}" "${args[@]}")
@@ -508,7 +518,14 @@ for option in --help --version --not-an-option; do
   done
 done
 
-for option in config data-dir; do
+for option in --language=unknown --language=en; do
+  : >"${HOOK_CASE_DIR}/docker.log"
+  run_hook_case "${HOOK_NATIVE}" --language pt-BR "${option}" upgrade </dev/null
+  assert_not_contains "${HOOK_CASE_DIR}/docker.log" 'pull '
+  assert_contains "${HOOK_CASE_DIR}/docker.log" "--language pt-BR ${option} upgrade"
+done
+
+for option in config data-dir language; do
   for form in separate equals; do
     args=("--${option}" '' upgrade)
     if [ "${form}" = equals ]; then

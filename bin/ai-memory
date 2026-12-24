@@ -799,12 +799,25 @@ refresh_volume_token() {
 # Resolve the command once for host interception and container URL routing.
 # Keep the original argv intact: the native client parses the same global options.
 WRAPPER_SUBCOMMAND=""
+WRAPPER_LANGUAGE=""
 EXPLICIT_HOST_CONFIG=0
 WRAPPER_ARGS=("$@")
 idx=0
 while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
   arg="${WRAPPER_ARGS[$idx]}"
   case "${arg}" in
+    --language | --language=*)
+      [ -z "${WRAPPER_LANGUAGE}" ] || break
+      if [ "${arg}" = --language ]; then
+        idx=$((idx + 1))
+        [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ] || break
+        WRAPPER_LANGUAGE="${WRAPPER_ARGS[$idx]}"
+      else
+        WRAPPER_LANGUAGE="${arg#--language=}"
+      fi
+      case "${WRAPPER_LANGUAGE}" in "" | -*) break ;; esac
+      idx=$((idx + 1))
+      ;;
     --config= | --data-dir=)
       break
       ;;
@@ -832,6 +845,12 @@ while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
       break
       ;;
     *)
+      # Only upgrade bypasses the CLI parser. Match Language::from_str here
+      # so an unsupported locale cannot trigger an image pull.
+      if [ "${arg}" = upgrade ] && [ -n "${WRAPPER_LANGUAGE}" ]; then
+        locale_pattern='^[[:space:]]*([cC]|[pP][oO][sS][iI][xX]|([eE][nNsS]|[pP][tT])([-_].*)?)([.@].*)?[[:space:]]*$'
+        [[ "${WRAPPER_LANGUAGE}" =~ ${locale_pattern} ]] || break
+      fi
       WRAPPER_SUBCOMMAND="${arg}"
       break
       ;;
@@ -910,6 +929,7 @@ export AI_MEMORY_HOOK_PLATFORM="${AI_MEMORY_HOOK_PLATFORM:-posix}"
 
 ENV_ARGS=()
 for var in \
+  AI_MEMORY_LANGUAGE \
   AI_MEMORY_SERVER_URL \
   AI_MEMORY_AUTH_TOKEN \
   AI_MEMORY_LLM_PROVIDER \

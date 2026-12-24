@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the container wrappers skipping host command routing and archive
+  mounts when `--language` preceded the command. Backups to external paths
+  could appear to succeed and disappear with the helper container. Both
+  wrappers now pass `AI_MEMORY_LANGUAGE` to the helper.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
