@@ -91,6 +91,13 @@ version in [`docs/changelog/`](docs/changelog/):
   switch with `AI_MEMORY_PROJECT` set. The first prompt in the new session
   now records the directory under the configured project. (#3227)
 
+### Fixed
+
+- Stopped the TypeScript SDK's `pages.update` from silently dropping metadata
+  with incompatible types. A body edit on a page with `tags: [rust, 2026]`
+  used to erase both tags. The SDK now reports the field before writing so
+  the caller can replace or clear it explicitly. (#3228)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

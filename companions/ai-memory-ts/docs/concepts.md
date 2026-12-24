@@ -65,6 +65,12 @@ field to `null` in the change to clear it. For profile entries, this includes
 `appliesTo` and `enforcedBy`. Use the explicit profile scope, for example
 `{ workspace: "default", project: "_global" }` for a single-operator profile.
 
+Hand-edited YAML can contain values a write cannot represent. For example,
+`tags: [rust, 2026]` contains a number, and `pages.write` takes only strings
+as tags. In this case `update` raises `ProtocolError` before writing. Return
+`{ tags: ["rust", "2026"] }` to repair the list, `{ tags: null }` to clear it,
+or use `pages.patch` to edit the body and keep the original tags.
+
 If the first read is truncated and the reported size is at most 64,000
 characters, `update` reads the page once more with that cap and uses the
 version from the second read. If the body cannot be read in full, `update`
