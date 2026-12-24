@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed the Windows git fallback committing half-written pages, and failing to
-  read the history of a wiki that has no commits yet.
+  read the history of a wiki that has no commits yet. (#3233)
 
 ## [3.8.1] - 2026-12-23
 
