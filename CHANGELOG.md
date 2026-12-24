@@ -65,6 +65,12 @@ version in [`docs/changelog/`](docs/changelog/):
   a heading or footnote used the `page-markdown` anchor. Both actions now
   preserve a leading blank line. (#3218)
 
+### Fixed
+
+- Fixed `profile review` reporting a preference as forgotten after you removed
+  a numbered copy left by an older harvest. The harvester now keeps the
+  surviving entry up to date. Removing the last copy still sticks. (#3220)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
