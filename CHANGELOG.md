@@ -40,6 +40,12 @@ version in [`docs/changelog/`](docs/changelog/):
   neither boolean nor null, or its entire frontmatter is a list or non-null
   scalar. These pages still export. (#3213)
 
+### Fixed
+
+- Fixed `ai-memory-eval retrieval --no-embedding-cache` reusing document
+  vectors when a server override supplied a cache directory. Reports now
+  reflect the effective cache setting on each side of a comparison. (#1973, #3215)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

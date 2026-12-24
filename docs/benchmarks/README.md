@@ -337,17 +337,19 @@ the dataset's own dates included, is a miss and embeds live. Only document
 embeddings are cached: query embeddings, ranking and fusion run live, so a
 cached run still measures the code under test.
 
-The harness turns the cache on for every local-embeddings server it starts,
-through the eval-only server variable `AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR`.
+The harness enables the cache by default for local embeddings through the
+eval-only server variable `AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR`.
 Like the checkpoint variable above, no product path sets it, the server reads
 it once at startup, and it is absent from `config.toml`. Zero-LLM runs have no
-embedder and never use it. A report whose document vectors came from the cache
-says so on a `document embeddings: eval cache` line and in `embedding_cache`
-in `report.json`.
+embedder and never use it. The report's `embedding_cache` field in
+`report.json` records whether the cache was enabled, even on a first run
+with no hits.
 
-Pass `--no-embedding-cache` for a fully cold run, and delete
-`evals/.cache/embeddings/` (or run cold) after a change to the embedding code
-itself: the key names the model, not the code that turns text into a vector.
+Pass `--no-embedding-cache` for a fully cold run. This disables the cache
+even when `--server-env` or `--candidate-server-env` sets a cache directory.
+After a change to the embedding code, run cold or delete the cache directory
+(default `evals/.cache/embeddings/`). The key identifies the model and
+cannot detect changes to the code that turns text into a vector.
 
 Measured on `--stratify 40 --embeddings local` (230 questions, checkpoints
 skipped), on the 32-thread benchmark box while other builds kept its load
