@@ -11,6 +11,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed native hooks losing transcript data when the hook spool was full. A
+  hook whose event was dropped at the 10,000-event cap still marked the
+  transcript as read, so its per-response token usage (Claude Code, Codex) or
+  prompts and captured reply (Antigravity) never reached the server, even after
+  the spool drained. Usage and prompts now go out with a later event that fits;
+  a reply does so only if its turn stops again before the next prompt. A
+  dropped lifecycle event, unless it carries such a reply, also gets one direct
+  delivery attempt of up to 200 ms, as an oversized one already did. (#3256)
+
 ## [3.8.2] - 2026-12-24
 
 ### Fixed
