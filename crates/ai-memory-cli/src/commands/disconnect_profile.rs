@@ -290,6 +290,16 @@ pub(super) fn validate_instruction_ownership(content: &str) -> anyhow::Result<()
                 anyhow::bail!("profile instruction ownership marker is quoted");
             }
         }
+    } else {
+        // `find_managed_block` skips a fenced example, so without a real block
+        // the markers in one still have to stop the disconnect.
+        for (event, range) in Parser::new(content).into_offset_iter() {
+            if matches!(event, Event::Start(Tag::CodeBlock(_)))
+                && content[range].contains(ai_memory_core::MARKER_START)
+            {
+                anyhow::bail!("profile instruction ownership marker is quoted");
+            }
+        }
     }
     Ok(())
 }
