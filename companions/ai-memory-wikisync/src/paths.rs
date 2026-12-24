@@ -234,11 +234,15 @@ pub fn prepare_dest(dest: &Path) -> Result<PathBuf> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // Creating first would leave directories behind the link that the
-            // check below then refuses.
-            let lexical = lexical_absolute(dest);
-            if let Some(existing) = lexical.ancestors().find(|dir| dir.exists()) {
-                refuse_linked(existing)?;
-            }
+            // check below then refuses. Walk `dest` as written: a `..` after
+            // a link climbs from the link's target, which a lexically
+            // normalized ancestor would hide. A relative `dest` with no
+            // existing component is created under the working directory.
+            let existing = dest
+                .ancestors()
+                .find(|dir| dir.exists())
+                .unwrap_or(Path::new("."));
+            refuse_linked(existing)?;
             fs::create_dir_all(dest)
                 .with_context(|| format!("cannot create --dest {}", dest.display()))?;
         }
@@ -457,6 +461,20 @@ mod tests {
             let err = prepare_dest(&through).unwrap_err().to_string();
             assert!(err.contains("symlink"), "{err}");
             assert!(!child.join("sub").exists(), "created through the symlink");
+            // `..` after the link climbs from the link's target, not from
+            // the directory holding the link, so a lexical ancestor check
+            // would pass and create beside the target.
+            let outside = dest.join("outside");
+            let inner = outside.join("inner");
+            fs::create_dir_all(&inner).unwrap();
+            let climb = child.join("climb");
+            std::os::unix::fs::symlink(&inner, &climb).unwrap();
+            let err = prepare_dest(&climb.join("..").join("new"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("symlink"), "{err}");
+            assert!(!outside.join("new").exists(), "created beside the target");
+            assert!(!child.join("new").exists());
         }
 
         let file = dest.join("file");
