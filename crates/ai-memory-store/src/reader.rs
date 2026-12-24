@@ -375,8 +375,8 @@ fn is_metadata_bullet(line: &str) -> bool {
 
 /// Page-intrinsic descriptor for a retrieval hit.
 ///
-/// The FTS path centres its excerpt on the matched terms through
-/// `snippet(pages_fts, ...)`. The vector, entity-match, graph-neighbour and
+/// The FTS path builds its excerpt around matches with [`FtsSnippet`].
+/// The vector, entity-match, graph-neighbour and
 /// recency paths have no matched term to centre on. They previously returned
 /// `substr(body, 1, 240)`, which on a compiled page is the `# Title` line plus
 /// the `## Session metadata` block under it — the title the hit already
@@ -511,6 +511,77 @@ const OBSERVATION_SNIPPET_TOKENS: usize = 16;
 pub const FTS_HIGHLIGHT_START: &str = "\u{1e}";
 /// Closing delimiter paired with [`FTS_HIGHLIGHT_START`].
 pub const FTS_HIGHLIGHT_END: &str = "\u{1f}";
+
+/// FTS5 snippet() scores candidate windows across the matches. On a dense
+/// page that dominates the search for a whole prompt (#3225). For long
+/// queries let FTS5 mark the matches once and keep the first body window.
+/// The MATCH expression and rank still use every term.
+struct FtsSnippet {
+    tokens: usize,
+    first_match: bool,
+}
+
+impl FtsSnippet {
+    fn new(query: &str, tokens: usize) -> Self {
+        // A cheap estimate on the normalized query, excluding the ORs
+        // inserted between bare words. This only selects the excerpt.
+        const MAX_BEST_WINDOW_TERMS: usize = 12;
+        let first_match = query
+            .split_whitespace()
+            .filter(|word| !matches!(*word, "OR" | "AND" | "NOT"))
+            .nth(MAX_BEST_WINDOW_TERMS)
+            .is_some();
+        Self {
+            tokens,
+            first_match,
+        }
+    }
+
+    fn sql(&self, table: &'static str) -> String {
+        if self.first_match {
+            format!("highlight({table}, 1, char(30), char(31))")
+        } else {
+            format!(
+                "snippet({table}, 1, char(30), char(31), '…', {})",
+                self.tokens
+            )
+        }
+    }
+
+    fn read(&self, row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<String> {
+        if !self.first_match {
+            return row.get(column);
+        }
+        // Borrow SQLite's highlighted body. Allow ten characters per token,
+        // including delimiters, with a quarter of the window for context.
+        let body = row.get_ref(column)?.as_str()?;
+        let budget = self.tokens * 10;
+        let first = body.find(FTS_HIGHLIGHT_START).unwrap_or(0);
+        let start = body[..first]
+            .char_indices()
+            .rev()
+            .nth(budget / 4 - 1)
+            .map_or(0, |(i, _)| i);
+        let tail = &body[start..];
+        let end = tail
+            .char_indices()
+            .nth(budget)
+            .map_or(tail.len(), |(i, _)| i);
+        let mut snippet = String::new();
+        if start > 0 {
+            snippet.push('…');
+        }
+        let window = tail[..end].trim_end_matches(FTS_HIGHLIGHT_START);
+        snippet.push_str(window);
+        if end < tail.len() {
+            if window.rfind(FTS_HIGHLIGHT_START) > window.rfind(FTS_HIGHLIGHT_END) {
+                snippet.push_str(FTS_HIGHLIGHT_END);
+            }
+            snippet.push('…');
+        }
+        Ok(snippet)
+    }
+}
 
 /// Remove internal FTS highlight delimiters without altering page text.
 #[must_use]
@@ -3838,9 +3909,11 @@ impl ReaderPool {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
                 readable_repository_filter("pages.project_id", caller, 4);
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
@@ -3862,7 +3935,7 @@ impl ReaderPool {
                 let id_bytes: Vec<u8> = row.get(0)?;
                 let path: String = row.get(1)?;
                 let title: String = row.get(2)?;
-                let snippet: String = row.get(3)?;
+                let snippet = excerpt.read(row, 3)?;
                 let rank: f64 = row.get(4)?;
                 let tier: String = row.get(5)?;
                 let pinned = row.get::<_, i64>(6)? != 0;
@@ -4038,9 +4111,11 @@ impl ReaderPool {
             filter.sql("pages", numbered_placeholders(4 + visible_params.len()));
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.id, pages.trust_class \
                  FROM pages_fts \
@@ -4066,7 +4141,7 @@ impl ReaderPool {
                 let project_name: String = row.get(1)?;
                 let path: String = row.get(2)?;
                 let title: String = row.get(3)?;
-                let snippet: String = row.get(4)?;
+                let snippet = excerpt.read(row, 4)?;
                 let rank: f64 = row.get(5)?;
                 let tier: String = row.get(6)?;
                 let pinned = row.get::<_, i64>(7)? != 0;
@@ -4485,9 +4560,11 @@ impl ReaderPool {
         let (kept, kept_params) = filter.sql("pages", numbered_placeholders(6));
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
@@ -4514,7 +4591,7 @@ impl ReaderPool {
                 let id_bytes: Vec<u8> = row.get(0)?;
                 let path: String = row.get(1)?;
                 let title: String = row.get(2)?;
-                let snippet: String = row.get(3)?;
+                let snippet = excerpt.read(row, 3)?;
                 let rank: f64 = row.get(4)?;
                 let tier: String = row.get(5)?;
                 let pinned = row.get::<_, i64>(6)? != 0;
@@ -4684,9 +4761,11 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let limit_placeholder = 7 + kept_params.len();
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
@@ -4716,7 +4795,7 @@ impl ReaderPool {
                 let id_bytes: Vec<u8> = row.get(0)?;
                 let path: String = row.get(1)?;
                 let title: String = row.get(2)?;
-                let snippet: String = row.get(3)?;
+                let snippet = excerpt.read(row, 3)?;
                 let rank: f64 = row.get(4)?;
                 let tier: String = row.get(5)?;
                 let pinned = row.get::<_, i64>(6)? != 0;
@@ -5107,10 +5186,12 @@ impl ReaderPool {
                        AND s.actor_user IS NULL)"
                 }
             };
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("observations_fts");
             let mut stmt = conn.prepare(&format!(
                 "SELECT observations.id, observations.session_id, observations.kind, \
                         observations.title, \
-                        snippet(observations_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         observations_fts.rank, observations.created_at \
                  FROM observations_fts \
                  JOIN observations ON observations.rowid = observations_fts.rowid \
@@ -5141,7 +5222,7 @@ impl ReaderPool {
                 let session_bytes: Vec<u8> = row.get(1)?;
                 let kind: String = row.get(2)?;
                 let title: String = row.get(3)?;
-                let snippet: String = row.get(4)?;
+                let snippet = excerpt.read(row, 4)?;
                 let rank: f64 = row.get(5)?;
                 let created_us: i64 = row.get(6)?;
                 Ok((
@@ -5418,10 +5499,11 @@ impl ReaderPool {
                 // CROSS JOIN pins the FTS table as the outer loop: left to
                 // itself the planner drives from the observations scope index
                 // and re-enters FTS once per row, which is far slower.
+                let excerpt = FtsSnippet::new(&fts_query, OBSERVATION_SNIPPET_TOKENS);
+                let snippet_sql = excerpt.sql("observations_fts");
                 let mut stmt = tx.prepare(&format!(
                     "SELECT observations.id, observations.session_id, \
-                            snippet(observations_fts, 1, char(30), char(31), '…', \
-                                    {OBSERVATION_SNIPPET_TOKENS}) \
+                            {snippet_sql} \
                      FROM observations_fts \
                      CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
                      WHERE observations_fts MATCH ?1 \
@@ -5456,7 +5538,7 @@ impl ReaderPool {
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
                         row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, String>(2)?,
+                        excerpt.read(row, 2)?,
                     ))
                 })?;
                 for row in rows {

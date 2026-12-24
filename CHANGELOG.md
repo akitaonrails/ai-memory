@@ -98,6 +98,12 @@ version in [`docs/changelog/`](docs/changelog/):
   used to erase both tags. The SDK now reports the field before writing so
   the caller can replace or clear it explicitly. (#3228)
 
+### Fixed
+
+- Reduced CPU time for long search prompts on pages and observations with
+  many matches. Search now shows an excerpt around the first body match
+  for long queries and keeps all terms for FTS5 ranking. (#3225, #3229)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security

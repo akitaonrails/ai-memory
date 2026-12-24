@@ -1027,3 +1027,39 @@ async fn preflight_skips_observation_votes_when_metadata_filter_excludes_all_ses
         Some(1)
     );
 }
+
+/// A long prompt bounds observation excerpts the same way as page excerpts
+/// (#3225): both observation queries highlight the late match within the
+/// character budget instead of returning FTS5's token window.
+#[tokio::test]
+async fn long_queries_bound_observation_excerpts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    store.reader.set_retrieval_tuning(stream_on());
+    let (ws, proj) = scope(&store, "default", "app").await;
+    let sid = session(&store, ws, proj).await;
+    session_page(&store, ws, proj, sid, "User asked about weekend plans.").await;
+    // One oversized token on each side: a token-counted window keeps it all.
+    let word = "é".repeat(400);
+    observe(&store, ws, proj, sid, &format!("{word} needle {word}")).await;
+    let query = "aa bb cc dd ee ff gg hh ii jj kk ll needle";
+
+    let raw = store
+        .reader
+        .search_observations_for_project(ws, proj, query.into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(raw.len(), 1);
+    let html = ai_memory_store::highlighted_snippet_html(&raw[0].snippet);
+    assert!(html.contains("<mark>needle</mark>"), "{html}");
+    assert!(raw[0].snippet.chars().count() <= 24 * 10 + 3, "{html}");
+
+    let hits = search(&store, ws, proj, query).await;
+    let (hit, _) = hits
+        .iter()
+        .find(|(hit, _)| hit.path.as_str() == format!("sessions/{sid}.md"))
+        .expect("the observation votes for its session page");
+    let html = ai_memory_store::highlighted_snippet_html(&hit.snippet);
+    assert!(html.contains("<mark>needle</mark>"), "{html}");
+    assert!(hit.snippet.chars().count() <= 16 * 10 + 3, "{html}");
+}
