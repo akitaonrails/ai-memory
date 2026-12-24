@@ -516,6 +516,16 @@ remain selectable and a launch from the picker degrades exactly like any other
 `run` (see [Degraded offline launches](#degraded-offline-launches)) rather
 than failing closed; pass `--require-server` to refuse the launch instead.
 
+After `rename-project`, a checkout's marker can still name the old project. The
+picker lists the saved link under the new name and launches it by the project
+ID saved in the checkout's binding, as `run` does inside that checkout. Like
+any ID-selected run, that launch needs the server, so while the server is
+unreachable the picker refuses it instead of degrading. A marker changed to a
+name that no binding maps to the listed project is still refused. `show`,
+`continue` and `resume` pass the checkout's own marker name with the ID, so the
+binding they refresh still matches the checkout when they run from another
+directory.
+
 Interactive mode begins with `+ New project`. The launcher accepts a portable
 lowercase ASCII directory name, builds the marker, instruction routing, and
 Agent Skills in a hidden staging directory, and renames it into place only when

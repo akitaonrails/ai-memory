@@ -674,7 +674,9 @@ async fn run_once_with_wiring(
         yolo: false,
         no_autowire: args.no_autowire,
         workspace: args.workspace.clone(),
-        project: args.project.clone(),
+        // `--project` would override the ID in the repeated command; inside
+        // the checkout its binding selects the same project again.
+        project: args.project.clone().filter(|_| args.project_id.is_none()),
         profile: args.profile.clone(),
         env_file: args.env_file.clone(),
         had_env: !args.env.is_empty(),
@@ -14032,7 +14034,9 @@ mod tests {
         confirms.store(false, Ordering::SeqCst);
         args.project = None;
         args.project_id = Some(scope.project_id);
-        let error = run_from(&config, args, repo.path()).await.unwrap_err();
+        let error = run_from(&config, args.clone(), repo.path())
+            .await
+            .unwrap_err();
         assert!(
             error.to_string().contains("did not confirm project-ID"),
             "{error:#}"
@@ -14043,9 +14047,33 @@ mod tests {
             "old-server response must not start the child"
         );
         assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        // A launcher outside the checkout (show, continue, resume) passes the
+        // checkout's own name with the ID. The ID still selects the project,
+        // and the binding answers that name afterwards (#3239).
+        confirms.store(true, Ordering::SeqCst);
+        args.project = Some("checkout-name".into());
+        args.project_id = Some(scope.project_id);
+        assert_eq!(
+            run_from(&config, args.clone(), repo.path()).await.unwrap(),
+            0
+        );
+        let endpoint = ServerEndpoint::for_checkout_at(&config, repo.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            super::super::project_registry::project_binding(
+                &config,
+                &endpoint,
+                "ws",
+                "checkout-name",
+                repo.path(),
+            )
+            .unwrap(),
+            Some(scope.clone())
+        );
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        for index in [0, 1, 3] {
+        assert_eq!(requests.len(), 5);
+        for index in [0, 1, 3, 4] {
             assert_eq!(requests[index].project_id, Some(scope.project_id));
             assert!(
                 requests[index].project.is_empty(),

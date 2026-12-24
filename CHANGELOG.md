@@ -174,6 +174,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Stopped an outdated checkout link from hiding the current project in
   `ai-memory show` and `show --json` after a marker change. With `--no-scan`,
   the picker now skips the stale link. (#3241)
+- Fixed `ai-memory show` refusing to launch a checkout after `rename-project`
+  when its marker still named the old project. The picker now launches it by
+  the project ID saved in the checkout's binding, and refuses it with an
+  explanation while the server is unreachable. `show`, `continue` and `resume`
+  also stopped saving that binding under a name derived from the directory
+  they were started in, which broke the next launch. (#3239)
 
 ## [3.8.1] - 2026-12-23
 
