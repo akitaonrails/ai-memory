@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the agentmemory and claude-mem importers leaving the start of a private
+  key or a shortened token in a page title. Titles are now redacted before
+  they are shortened.
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
