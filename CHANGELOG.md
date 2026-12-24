@@ -123,6 +123,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `install-instructions`, `profile apply` and `uninstall` acting on a
   managed block shown in a fenced code example instead of the real one. (#3232)
 
+### Fixed
+
+- Fixed the Windows git fallback committing half-written pages, and failing to
+  read the history of a wiki that has no commits yet. (#3233)
+
 ## [3.8.1] - 2026-12-23
 
 ### Security
