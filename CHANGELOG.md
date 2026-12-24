@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Stopped the TypeScript SDK's `pages.update` from silently dropping metadata
   with incompatible types. A body edit on a page with `tags: [rust, 2026]`
   used to erase both tags. The SDK now reports the field before writing so
-  the caller can replace or clear it explicitly.
+  the caller can replace or clear it explicitly. (#3228)
 
 ## [3.8.1] - 2026-12-23
 
