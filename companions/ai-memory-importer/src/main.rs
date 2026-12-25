@@ -22,6 +22,7 @@ mod document;
 mod mcp;
 #[cfg(test)]
 mod test_http;
+mod xlsx_dates;
 
 const IMPORT_VERSION: &str = "omc-wiki-v1";
 const CONVERSATION_IMPORT_VERSION: &str = "external-conversation-v1";

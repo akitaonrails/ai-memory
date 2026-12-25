@@ -27,6 +27,7 @@ use zip::ZipArchive;
 use crate::ImportClient;
 use crate::agentmemory::{validate_dest_prefix, validate_planned_path};
 use crate::mcp::{McpWrite, Precondition, PreconditionFailed};
+use crate::xlsx_dates::XlsxDates;
 
 const IMPORT_VERSION: &str = "document-v1";
 const DEFAULT_DEST_PREFIX: &str = "imported/documents";
@@ -697,6 +698,8 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
         Some(xml) => xlsx_shared_strings(&xml)?,
         None => Vec::new(),
     };
+    let styles = read_zip_entry(&mut archive, "xl/styles.xml")?;
+    let dates = XlsxDates::parse(&workbook, styles.as_deref())?;
     let mut output = String::new();
     let mut cells = 0_usize;
     let mut has_text = false;
@@ -713,7 +716,7 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
                 one_line(&sanitize_external_text(&name), 120)
             ),
         )?;
-        has_text |= extract_xlsx_sheet(&xml, &shared_strings, &mut cells, &mut output)?;
+        has_text |= extract_xlsx_sheet(&xml, &shared_strings, &dates, &mut cells, &mut output)?;
         push_bounded(&mut output, "\n")?;
     }
     if !has_text {
@@ -981,10 +984,18 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
 fn extract_xlsx_sheet(
     xml: &str,
     shared_strings: &[String],
+    dates: &XlsxDates,
     cells: &mut usize,
     output: &mut String,
 ) -> Result<bool> {
-    extract_xlsx_sheet_with_limit(xml, shared_strings, cells, output, MAX_WORKING_TEXT_BYTES)
+    extract_xlsx_sheet_with_limit(
+        xml,
+        shared_strings,
+        dates,
+        cells,
+        output,
+        MAX_WORKING_TEXT_BYTES,
+    )
 }
 
 /// Column index of an A1-style cell reference. `A` is 0 and `XFD` is 16383.
@@ -1007,16 +1018,20 @@ fn xlsx_column_index(reference: &str) -> Option<u32> {
     (letters > 0).then(|| index.checked_sub(1)).flatten()
 }
 
-fn xlsx_cell_meta(
-    tag: &quick_xml::events::BytesStart<'_>,
-) -> Result<(Option<String>, Option<u32>)> {
-    let mut kind = None;
-    let mut column = None;
+#[derive(Default)]
+struct XlsxCellMeta {
+    kind: Option<String>,
+    column: Option<u32>,
+    style: Option<usize>,
+}
+
+fn xlsx_cell_meta(tag: &quick_xml::events::BytesStart<'_>) -> Result<XlsxCellMeta> {
+    let mut meta = XlsxCellMeta::default();
     for attribute in tag.attributes() {
         let attribute = attribute.context("parse XLSX cell attribute")?;
         match attribute.key.local_name().as_ref() {
             "t" => {
-                kind = Some(
+                meta.kind = Some(
                     attribute
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
                         .into_owned(),
@@ -1024,12 +1039,16 @@ fn xlsx_cell_meta(
             }
             "r" => {
                 let reference = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
-                column = xlsx_column_index(&reference);
+                meta.column = xlsx_column_index(&reference);
+            }
+            "s" => {
+                let style = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+                meta.style = style.parse().ok();
             }
             _ => {}
         }
     }
-    Ok((kind, column))
+    Ok(meta)
 }
 
 /// How many omitted columns to emit before this cell.
@@ -1085,6 +1104,7 @@ fn push_xlsx_cell(
 fn extract_xlsx_sheet_with_limit(
     xml: &str,
     shared_strings: &[String],
+    dates: &XlsxDates,
     cells: &mut usize,
     output: &mut String,
     max_output_bytes: usize,
@@ -1092,7 +1112,7 @@ fn extract_xlsx_sheet_with_limit(
     let mut reader = XmlReader::from_str(xml);
     let mut row_cells = None::<usize>;
     let mut next_column = 0;
-    let mut cell = None::<(Option<String>, String, Option<u32>)>;
+    let mut cell = None::<(XlsxCellMeta, String)>;
     let mut capture_value = false;
     let mut has_text = false;
     // Inline strings use the same phonetic markup as shared strings.
@@ -1122,8 +1142,7 @@ fn extract_xlsx_sheet_with_limit(
                 if *cells > MAX_SPREADSHEET_CELLS {
                     bail!("XLSX exceeds the {MAX_SPREADSHEET_CELLS}-cell extraction limit");
                 }
-                let (kind, column) = xlsx_cell_meta(&tag)?;
-                cell = Some((kind, String::new(), column));
+                cell = Some((xlsx_cell_meta(&tag)?, String::new()));
             }
             Event::Empty(tag) if tag.local_name().as_ref() == "c" => {
                 *cells = cells
@@ -1132,7 +1151,7 @@ fn extract_xlsx_sheet_with_limit(
                 if *cells > MAX_SPREADSHEET_CELLS {
                     bail!("XLSX exceeds the {MAX_SPREADSHEET_CELLS}-cell extraction limit");
                 }
-                let (_, column) = xlsx_cell_meta(&tag)?;
+                let column = xlsx_cell_meta(&tag)?.column;
                 let row_cells = row_cells
                     .as_mut()
                     .ok_or_else(|| anyhow!("XLSX cell appears outside a row"))?;
@@ -1153,17 +1172,17 @@ fn extract_xlsx_sheet_with_limit(
                 capture_value = true;
             }
             Event::Text(text) if capture_value && phonetic_depth == 0 => {
-                if let Some((_, value, _)) = cell.as_mut() {
+                if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
             Event::CData(text) if capture_value && phonetic_depth == 0 => {
-                if let Some((_, value, _)) = cell.as_mut() {
+                if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
             Event::GeneralRef(reference) if capture_value => {
-                if let Some((_, value, _)) = cell.as_mut() {
+                if let Some((_, value)) = cell.as_mut() {
                     let decoded = xml_reference(&reference)?;
                     if phonetic_depth == 0 {
                         push_bounded(value, &decoded)?;
@@ -1174,14 +1193,14 @@ fn extract_xlsx_sheet_with_limit(
                 capture_value = false;
             }
             Event::End(tag) if tag.local_name().as_ref() == "c" => {
-                let (kind, raw, column) = cell
+                let (meta, raw) = cell
                     .take()
                     .ok_or_else(|| anyhow!("XLSX cell ended without a start"))?;
                 // A blank <c t="s"></c> has no index to look up, just like <c t="s"/>.
                 // https://www.w3.org/TR/xml/#sec-starttags
                 let value: Cow<'_, str> = if raw.is_empty() {
                     Cow::Borrowed("")
-                } else if kind.as_deref() == Some("s") {
+                } else if meta.kind.as_deref() == Some("s") {
                     let index = raw
                         .parse::<usize>()
                         .context("XLSX shared-string cell has a non-numeric index")?;
@@ -1193,13 +1212,17 @@ fn extract_xlsx_sheet_with_limit(
                             })?
                             .as_str(),
                     )
-                } else if kind.as_deref() == Some("b") {
+                } else if meta.kind.as_deref() == Some("b") {
                     // Stored as 1 or 0, shown as TRUE or FALSE in the sheet.
                     Cow::Owned(match raw.as_str() {
                         "1" => "TRUE".to_owned(),
                         "0" => "FALSE".to_owned(),
                         other => xlsx_cell_text(other),
                     })
+                } else if matches!(meta.kind.as_deref(), None | Some("n"))
+                    && let Some(date) = dates.text(meta.style, &raw)
+                {
+                    Cow::Owned(date)
                 } else {
                     Cow::Owned(xlsx_cell_text(&raw))
                 };
@@ -1211,7 +1234,7 @@ fn extract_xlsx_sheet_with_limit(
                     output,
                     row_cells,
                     &mut next_column,
-                    column,
+                    meta.column,
                     &value,
                     max_output_bytes,
                 )?;
@@ -1865,6 +1888,8 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    const NO_DATES: &XlsxDates = &XlsxDates::NONE;
 
     fn write_zip(path: &Path, entries: &[(&str, &str)]) {
         let file = File::create(path).unwrap();
@@ -2629,7 +2654,7 @@ mod tests {
           </sheetData>
         </worksheet>"#;
         let mut output = String::new();
-        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
         assert_eq!(
             output,
             "    Item\tCost\tOwner\n    Widget\t\tPat\n    \t44\tChris\n    Near\tFar\n"
@@ -2650,8 +2675,49 @@ mod tests {
           </sheetData>
         </worksheet>"#;
         let mut output = String::new();
-        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
         assert_eq!(output, "    TRUE\tFALSE\t1\t\t0\n");
+    }
+
+    #[test]
+    fn xlsx_date_cells_read_as_iso_dates() {
+        let workbook = r#"<workbook><workbookPr/></workbook>"#;
+        // The first `xf` is not a cell style; cells count from `cellXfs`.
+        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <numFmts count="2">
+            <numFmt numFmtId="164" formatCode="dd/mm/yyyy\ hh:mm"/>
+            <numFmt numFmtId="165" formatCode="0.0\ &quot;days&quot;"/>
+          </numFmts>
+          <cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs>
+          <cellXfs count="4">
+            <xf numFmtId="0"/>
+            <xf numFmtId="14" applyNumberFormat="1"><alignment horizontal="left"/></xf>
+            <xf numFmtId="164"/>
+            <xf numFmtId="165"/>
+          </cellXfs>
+        </styleSheet>"#;
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" s="1"><v>46381</v></c>
+              <c r="B1" s="2" t="n"><f>A1+0.5</f><v>46381.5</v></c>
+              <c r="C1" s="3"><v>46381</v></c>
+              <c r="D1" s="0"><v>46381</v></c>
+              <c r="E1"><v>46381</v></c>
+              <c r="F1" s="1"/>
+              <c r="G1" s="1" t="str"><v>46381</v></c>
+              <c r="H1" s="1" t="s"><v>0</v></c>
+              <c r="I1" s="1" t="b"><v>1</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let dates = XlsxDates::parse(workbook, Some(styles)).unwrap();
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &["tbd".into()], &dates, &mut 0, &mut output).unwrap();
+        assert_eq!(
+            output,
+            "    2026-12-25\t2026-12-25 12:00:00\t46381\t46381\t46381\t\t46381\ttbd\tTRUE\n"
+        );
     }
 
     #[test]
@@ -2666,7 +2732,7 @@ mod tests {
             );
             let mut cells = 0;
             let mut output = String::new();
-            assert!(extract_xlsx_sheet(&sheet, &[], &mut cells, &mut output).unwrap());
+            assert!(extract_xlsx_sheet(&sheet, &[], NO_DATES, &mut cells, &mut output).unwrap());
             assert_eq!(output, "    10\n    \n    30\n", "{empty_row}");
             assert_eq!(cells, 2, "{empty_row}");
         }
@@ -2678,7 +2744,7 @@ mod tests {
             let nested =
                 format!("<worksheet><sheetData><row>{empty_row}</row></sheetData></worksheet>");
             assert!(
-                extract_xlsx_sheet(&nested, &[], &mut 0, &mut String::new())
+                extract_xlsx_sheet(&nested, &[], NO_DATES, &mut 0, &mut String::new())
                     .unwrap_err()
                     .to_string()
                     .contains("nested XLSX row"),
@@ -2687,7 +2753,7 @@ mod tests {
 
             let sheet = format!("<worksheet><sheetData>{empty_row}</sheetData></worksheet>");
             assert!(
-                extract_xlsx_sheet_with_limit(&sheet, &[], &mut 0, &mut String::new(), 4)
+                extract_xlsx_sheet_with_limit(&sheet, &[], NO_DATES, &mut 0, &mut String::new(), 4)
                     .unwrap_err()
                     .to_string()
                     .contains("4-byte working limit"),
@@ -2714,7 +2780,7 @@ mod tests {
             <row><c r="AZ4"><v>1</v></c><c><v>2</v></c><c r="BC4"><v>4</v></c></row>
         </sheetData></worksheet>"#;
         let mut output = String::new();
-        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
         assert_eq!(
             output,
             "    1\t\t3\n    \t2\t3\n    \t2\t\t4\n    1\t2\t\t4\n"
@@ -2735,12 +2801,16 @@ mod tests {
             let mut output = String::new();
             let mut cells = 0;
             let shared = ["Last".to_owned()];
-            assert!(extract_xlsx_sheet(&sheet, &shared, &mut cells, &mut output).unwrap());
+            assert!(
+                extract_xlsx_sheet(&sheet, &shared, NO_DATES, &mut cells, &mut output).unwrap()
+            );
             assert_eq!(output, "    7\t\tLast\n", "{empty}");
             assert_eq!(cells, 3);
 
             let blank = format!("<worksheet><sheetData><row>{empty}</row></sheetData></worksheet>");
-            assert!(!extract_xlsx_sheet(&blank, &shared, &mut 0, &mut String::new()).unwrap());
+            assert!(
+                !extract_xlsx_sheet(&blank, &shared, NO_DATES, &mut 0, &mut String::new()).unwrap()
+            );
         }
     }
 
@@ -2750,8 +2820,14 @@ mod tests {
             let sheet = format!(
                 r#"<worksheet><sheetData><row><c t="s"><v>{index}</v></c></row></sheetData></worksheet>"#
             );
-            let error = extract_xlsx_sheet(&sheet, &["First".into()], &mut 0, &mut String::new())
-                .unwrap_err();
+            let error = extract_xlsx_sheet(
+                &sheet,
+                &["First".into()],
+                NO_DATES,
+                &mut 0,
+                &mut String::new(),
+            )
+            .unwrap_err();
             assert!(error.to_string().contains(reason), "{error}");
         }
     }
@@ -2764,7 +2840,7 @@ mod tests {
             let sheet = r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>2</v></c></row></sheetData></worksheet>"#;
             let mut output = String::new();
             let mut cells = 0;
-            extract_xlsx_sheet(sheet, &shared, &mut cells, &mut output).unwrap();
+            extract_xlsx_sheet(sheet, &shared, NO_DATES, &mut cells, &mut output).unwrap();
             assert_eq!(output, "    \tLabel\tLast\n", "{empty}");
             assert_eq!(cells, 3);
         }
@@ -2784,7 +2860,7 @@ mod tests {
                 r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{content}</t></is></c></row></sheetData></worksheet>"#
             );
             let mut output = xlsx_shared_strings(&shared).unwrap().join("\n");
-            extract_xlsx_sheet(&inline, &[], &mut 0, &mut output).unwrap();
+            extract_xlsx_sheet(&inline, &[], NO_DATES, &mut 0, &mut output).unwrap();
             assert!(!output.contains("Ab3Ab3"), "{output}");
             assert!(!output.contains("sk-123"), "{output}");
         }
@@ -2865,7 +2941,8 @@ mod tests {
         assert!(error.to_string().contains("unsupported entity"), "{error}");
 
         let sheet = r#"<worksheet><sheetData><row><c t="inlineStr"><is><t>大阪</t><rPh sb="0" eb="2"><t>&undeclared;</t></rPh></is></c></row></sheetData></worksheet>"#;
-        let error = extract_xlsx_sheet(sheet, &[], &mut 0, &mut String::new()).unwrap_err();
+        let error =
+            extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut String::new()).unwrap_err();
         assert!(error.to_string().contains("unsupported entity"), "{error}");
     }
 
@@ -2898,9 +2975,15 @@ mod tests {
         let xml = r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c/><c><v>&invalid;</v></c></row></sheetData></worksheet>"#;
         let mut output = String::new();
         let mut cells = 0;
-        let error =
-            extract_xlsx_sheet_with_limit(xml, &["A".to_owned()], &mut cells, &mut output, 5)
-                .unwrap_err();
+        let error = extract_xlsx_sheet_with_limit(
+            xml,
+            &["A".to_owned()],
+            NO_DATES,
+            &mut cells,
+            &mut output,
+            5,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("5-byte working limit"));
         assert_eq!(output, "    A");
         assert_eq!(cells, 2);
@@ -2918,8 +3001,15 @@ mod tests {
         let sheet = format!("<worksheet><sheetData><row>{cells_xml}</row></sheetData></worksheet>");
         let mut output = String::new();
         let mut cells = 0;
-        let error = extract_xlsx_sheet_with_limit(&sheet, &shared, &mut cells, &mut output, 9_000)
-            .unwrap_err();
+        let error = extract_xlsx_sheet_with_limit(
+            &sheet,
+            &shared,
+            NO_DATES,
+            &mut cells,
+            &mut output,
+            9_000,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("9000-byte working limit"));
         assert_eq!(cells, 3);
         assert_eq!(output.len(), 8_198);
