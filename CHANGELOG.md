@@ -13,7 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Web: a page link whose `#anchor` or `?query` contains a colon opens the page. `[[notes/foo#Step 1: build]]` and `[x](foo.md#step:1)` rendered as a dead `#` link, although the link index already counted them.
+- Fixed web page links whose `#anchor` or `?query` contains a colon.
+  `[[notes/foo#Step 1: build]]` and `[x](foo.md#step:1)` rendered as a dead
+  `#` link, although the link index already counted them. A colon before the
+  anchor or query still marks a scheme and stays refused. (#3253)
 
 ## [3.8.2] - 2026-12-24
 
