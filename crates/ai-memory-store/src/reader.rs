@@ -3385,6 +3385,54 @@ pub struct AnswerEvidenceMeta {
     pub supersedes: Option<PageId>,
 }
 
+/// One page of a project's pending mail, oldest first.
+///
+/// The partial index holds pending mail only. Without the hint the planner
+/// prefers the full mailbox index, whose order needs no final sort, and reads
+/// the project's whole history to find the few messages still pending.
+pub(crate) fn message_page_sql(
+    mailbox: MessageBox,
+    limit: usize,
+    claimable: bool,
+    after: bool,
+) -> String {
+    // Scope by the coordinate that owns this side of the mailbox: a
+    // project only ever sees mail TO it (inbox) or FROM it (outbox).
+    let (predicate, index) = match mailbox {
+        MessageBox::Inbox => (
+            "to_workspace_id = :ws AND to_project_id = :proj",
+            "idx_agent_messages_inbox",
+        ),
+        MessageBox::Outbox => (
+            "from_workspace_id = :ws AND from_project_id = :proj",
+            "idx_agent_messages_outbox",
+        ),
+    };
+    // Expired mail is no longer deliverable on either side (#2857). A
+    // claimant's view is the pop predicate itself, which implies
+    // `state = 'pending'` and the expiry check.
+    let unexpired = if claimable {
+        crate::ops::CLAIMABLE_MESSAGE_PREDICATE
+    } else {
+        crate::ops::UNEXPIRED_MESSAGE_PREDICATE
+    };
+    let cursor = if after {
+        format!(
+            " AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
+               WHERE id = :after AND {predicate})"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {cols}, {claimed} FROM agent_messages INDEXED BY {index} \
+         WHERE {predicate} AND state = 'pending' AND {unexpired}{cursor} \
+         ORDER BY created_at ASC, id ASC LIMIT {limit}",
+        cols = crate::ops::MESSAGE_COLUMNS,
+        claimed = crate::ops::CLAIMED_BY_VIEWER_COLUMN,
+    )
+}
+
 impl ReaderPool {
     /// Fetch metadata only for page IDs already admitted by authorized retrieval.
     ///
@@ -11419,35 +11467,7 @@ impl ReaderPool {
     ) -> StoreResult<Vec<AgentMessage>> {
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
-            // Scope by the coordinate that owns this side of the mailbox: a
-            // project only ever sees mail TO it (inbox) or FROM it (outbox).
-            let predicate = match mailbox {
-                MessageBox::Inbox => "to_workspace_id = :ws AND to_project_id = :proj",
-                MessageBox::Outbox => "from_workspace_id = :ws AND from_project_id = :proj",
-            };
-            // Expired mail is no longer deliverable on either side (#2857). A
-            // claimant's view is the pop predicate itself, which implies
-            // `state = 'pending'` and the expiry check.
-            let unexpired = if claimant.is_some() {
-                crate::ops::CLAIMABLE_MESSAGE_PREDICATE
-            } else {
-                crate::ops::UNEXPIRED_MESSAGE_PREDICATE
-            };
-            let cursor = if after.is_some() {
-                format!(
-                    " AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
-                       WHERE id = :after AND {predicate})"
-                )
-            } else {
-                String::new()
-            };
-            let sql = format!(
-                "SELECT {cols}, {claimed} FROM agent_messages \
-                 WHERE {predicate} AND state = 'pending' AND {unexpired}{cursor} \
-                 ORDER BY created_at ASC, id ASC LIMIT {limit}",
-                cols = crate::ops::MESSAGE_COLUMNS,
-                claimed = crate::ops::CLAIMED_BY_VIEWER_COLUMN,
-            );
+            let sql = message_page_sql(mailbox, limit, claimant.is_some(), after.is_some());
             let now = jiff::Timestamp::now().as_microsecond();
             let after = after.map(|id| *id.as_bytes());
             let viewer = viewer.map(|s| *s.as_bytes());

@@ -41,6 +41,10 @@ version in [`docs/changelog/`](docs/changelog/):
   installers still require TOML 1.0 to avoid dropping comments inside
   multiline inline tables when rewriting `mcp_servers`. (#3126, #3211)
 
+- The web mailbox lists a project's message history from an index instead of
+  sorting every message on each page. Migration V131 adds one index for each
+  side of the mailbox. (#3249)
+
 - Updated the MCP SDK to rmcp 3.16. The HTTP transport now rejects requests
   that repeat the `MCP-Protocol-Version` or `Mcp-Session-Id` header, a stateful
   session that no longer exists answers `DELETE` with 404, and

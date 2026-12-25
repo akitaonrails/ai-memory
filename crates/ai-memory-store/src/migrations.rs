@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 130);
+        assert_eq!(version, 131);
         run(&mut conn).unwrap();
     }
 
@@ -524,6 +524,93 @@ mod tests {
                 rusqlite::params![value],
             );
             assert_eq!(result.is_ok(), accepted, "{value}");
+        }
+    }
+
+    /// V131 lists either side of a mailbox newest first straight from an
+    /// index, whatever the state, and keeps the mail already there. Listing
+    /// pending mail must not move to the new indexes.
+    #[test]
+    fn v131_lists_mailbox_history_without_sorting_it() {
+        use ai_memory_core::MessageBox;
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 130).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'w',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'p',1);",
+        )
+        .unwrap();
+        for (id, state) in [(1_u8, "pending"), (2, "claimed"), (3, "cancelled")] {
+            conn.execute(
+                "INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,\
+                     to_workspace_id,to_project_id,body,state,created_at) \
+                 VALUES(?1,zeroblob(16),zeroblob(16),'codex',zeroblob(16),zeroblob(16),'b',?2,7)",
+                rusqlite::params![[id; 16], state],
+            )
+            .unwrap();
+        }
+        let list = |conn: &Connection, prefix: &str, mailbox| -> (Vec<Vec<u8>>, Vec<String>) {
+            let sql = crate::dashboard::message_history_sql(mailbox);
+            let zero = [0_u8; 16];
+            let binds = rusqlite::params![zero, zero, 50, 0, None::<&str>, None::<i64>];
+            let ids = conn
+                .prepare(&sql)
+                .unwrap()
+                .query_map(binds, |r| r.get("id"))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = conn
+                .prepare(&format!("{prefix} {sql}"))
+                .unwrap()
+                .query_map(binds, |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (ids, plan)
+        };
+        let explain = "EXPLAIN QUERY PLAN";
+        let sorts = |plan: &[String]| plan.iter().any(|step| step.contains("TEMP B-TREE"));
+        let before = list(&conn, explain, MessageBox::Inbox);
+        assert!(sorts(&before.1), "{:?}", before.1);
+        run(&mut conn).unwrap();
+        for (mailbox, index) in [
+            (MessageBox::Inbox, "idx_agent_messages_inbox_history"),
+            (MessageBox::Outbox, "idx_agent_messages_outbox_history"),
+        ] {
+            let (ids, plan) = list(&conn, explain, mailbox);
+            assert_eq!(ids, [vec![3; 16], vec![2; 16], vec![1; 16]]);
+            assert!(!sorts(&plan), "{plan:?}");
+            assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+            // Without the state in the index, a view of one state opens every
+            // message of the project to test it.
+            let last: String = conn
+                .query_row(
+                    "SELECT name FROM pragma_index_info(?1) ORDER BY seqno DESC LIMIT 1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(last, "state", "{index}");
+        }
+        assert_eq!(list(&conn, explain, MessageBox::Inbox).0, before.0);
+        // Pending mail keeps the partial index: the new ones span the history.
+        for (mailbox, index) in [
+            (MessageBox::Inbox, "INDEX idx_agent_messages_inbox ("),
+            (MessageBox::Outbox, "INDEX idx_agent_messages_outbox ("),
+        ] {
+            for (claimable, after) in [(false, false), (false, true), (true, false), (true, true)] {
+                let sql = crate::reader::message_page_sql(mailbox, 50, claimable, after);
+                let mut stmt = conn.prepare(&format!("{explain} {sql}")).unwrap();
+                // The plan needs no values, so every parameter stays unbound.
+                let plan: Vec<String> = stmt
+                    .raw_query()
+                    .mapped(|r| r.get(3))
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+            }
         }
     }
 
