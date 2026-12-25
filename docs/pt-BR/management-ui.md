@@ -37,8 +37,8 @@ portões de capacidade e o mesmo banco de dados SQLite. Ele não adiciona nenhum
 formato de credencial, implementação de autenticação ou esquema de banco de dados.
 
 O papel `root` existente é rotulado como Admin e `user` é rotulado como User. Admins
-criam usuários, alteram papéis, redefinem senhas, desativam/ativam contas, emitem e
-revogam chaves, e inspecionam ou expurgam qualquer sessão. Usuários inspecionam sessões próprias
+criam usuários, alteram papéis, redefinem senhas, desativam/ativam contas, emitem,
+renomeiam e revogam chaves, e inspecionam ou expurgam qualquer sessão. Usuários inspecionam sessões próprias
 e compartilhadas legadas, expurgam sessões próprias com acesso de escrita no projeto atual,
 alteram senhas e gerenciam suas chaves. A salvaguarda do último root ativo
 permanece em vigor. Novos usuários devem trocar a senha temporária antes de usar

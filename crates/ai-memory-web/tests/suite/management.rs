@@ -4,7 +4,7 @@ use ai_memory_web::management;
 use axum::{
     Json, Router,
     body::Body,
-    extract::State,
+    extract::{Path, State},
     http::{Request, StatusCode, header},
     routing::{get, post},
 };
@@ -301,4 +301,66 @@ async fn inspect_opens_a_session_at_its_first_observation() {
         *seen.lock().unwrap(),
         ["workspace=default&project=scratch&offset=0"]
     );
+}
+
+/// Both key lists offer a rename form for active keys only, and each form
+/// reaches its own engine route with the submitted label.
+#[tokio::test]
+async fn rename_forms_cover_active_keys_and_patch_their_own_route() {
+    const REVOKED: &str = "0198f2c1-4a6e-7c31-9f2b-8d7e6a5b4c3e";
+    let keys = || async {
+        Json(json!({"credentials": [
+            {"id": SESSION, "user_id": "u1", "label": "a\"><b>", "revoked_at": null},
+            {"id": REVOKED, "user_id": "u1", "label": "old", "revoked_at": 5},
+        ]}))
+    };
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let record = |route: &'static str| {
+        let seen = Arc::clone(&seen);
+        axum::routing::patch(
+            move |Path(id): Path<String>, Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(json!([route, id, body]));
+                Json(json!({}))
+            },
+        )
+    };
+    let backend = Router::new()
+        .route("/auth/me", get(engine_me))
+        .route(
+            "/admin/users",
+            get(|| async { Json(json!({"users": [{"id": "u1", "username": "alice"}]})) }),
+        )
+        .route("/admin/api-credentials", get(keys))
+        .route("/management/v1/credentials", get(keys))
+        .route("/admin/api-credentials/{id}", record("admin"))
+        .route("/management/v1/credentials/{id}", record("own"));
+    let app = Router::new().nest("/memory", management::router("/memory", backend));
+
+    for (screen, action, route) in [
+        ("users", "rename-admin-key", "admin"),
+        ("keys", "rename-key", "own"),
+    ] {
+        let page = Request::builder()
+            .uri(format!("/memory/manage/{screen}"))
+            .body(Body::empty())
+            .unwrap();
+        let html = body_text(app.clone().oneshot(page).await.unwrap()).await;
+        let form = format!("value=\"{action}\"><input type=\"hidden\" name=\"credential\"");
+        assert_eq!(html.matches(&form).count(), 1, "{screen}: {html}");
+        assert!(html.contains(&format!("{form} value=\"{SESSION}\"")));
+        assert!(!html.contains("a\"><b>"), "{screen}: the label is escaped");
+
+        let body = format!("action={action}&credential={SESSION}&label=new+name");
+        let post = form_post(Some("https://memory.example"), Some("same-origin"), &body);
+        let response = app.clone().oneshot(post).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/memory/manage/{screen}")
+        );
+        assert_eq!(
+            seen.lock().unwrap().pop(),
+            Some(json!([route, SESSION, {"label": "new name"}]))
+        );
+    }
 }

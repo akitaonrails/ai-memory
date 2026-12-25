@@ -3557,7 +3557,7 @@ The `serve` subcommand also accepts:
 | `--web-ui-dir <path>` | `AI_MEMORY_WEB_UI_DIR` | Serve a custom SPA from `<path>` instead of the built-in browser. ai-memory injects `<base href>` and `<meta name="ai-memory-base-path">` so the SPA can build relative URLs and API calls under the configured prefix. |
 | `--cors-allow-origin <origin>` | `AI_MEMORY_CORS_ALLOW_ORIGINS` (CSV) | Allow listed origins to call `/api/v1`. The layer is scoped only to that route; `/mcp`, `/hook`, `/admin`, and `/web` remain origin-locked. |
 | `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Serve the `/management/v1` session-inspection and owned-purge routes to signed-in browser users. Off by default; requires `--transport http`. See [`docs/session-management.md`](session-management.md). |
-| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Let signed-in browser users issue and revoke their own `aim_` API keys under `/management/v1/credentials`. Off by default; requires `--transport http`. See [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Let signed-in browser users issue, rename and revoke their own `aim_` API keys under `/management/v1/credentials`. Off by default; requires `--transport http`. See [`docs/self-service-keys.md`](self-service-keys.md). |
 | `--enable-oauth` | `AI_MEMORY_ENABLE_OAUTH=true` | Let hosted MCP clients such as claude.ai sign in to `/mcp` with OAuth, each member as their own user. Needs `[auth] oauth.issuer` and `oauth.client_origins`. Off by default; requires `--transport http`. See [`docs/oauth.md`](oauth.md). |
 | `--enable-management-ui` | `AI_MEMORY_ENABLE_MANAGEMENT_UI=true` | Serve the server-rendered management console at `/manage`. Needs a build with the `management-ui` feature, so the flag does not exist in a default build. See [`docs/management-ui.md`](management-ui.md). |
 | `--allow-insecure-no-auth` | _(flag only)_ | DANGEROUS: allow unauthenticated plain HTTP on a non-loopback bind. Prefer `AI_MEMORY_AUTH_TOKEN` or a loopback bind. See [Operating without auth](#operating-without-auth). |
@@ -4047,7 +4047,7 @@ docker run --rm akitaonrails/ai-memory:latest --help     # full subcommand tree
 | `reset --confirm` | `docker exec` | Wipe data (refuses while siblings alive) |
 | `generate-auth-token` | `docker run --rm` | Print a random hex bearer token |
 | `user add-human` / `list` / `reset-password` / `disable` / `enable` / `patch` | `docker exec` or native binary | Human identities and temporary passwords; never issues an API key |
-| `api-key add` / `list` / `rotate` / `revoke` | `docker exec` or native binary | Native `aim_` machine credentials, plus the `legacy-user-token` keys left by the 1.x `user add` (removed in 3.0) |
+| `api-key add` / `list` / `rename` / `rotate` / `revoke` | `docker exec` or native binary | Native `aim_` machine credentials, plus the `legacy-user-token` keys left by the 1.x `user add` (removed in 3.0) |
 | `auth login openai-oauth` | same data volume as the server | Store a ChatGPT/Codex OAuth refresh token for the optional `openai-oauth` LLM provider |
 | `auth login copilot` | same data volume as the server | Store a GitHub token for the optional `copilot` LLM provider |
 | `auth login oidc-device` | same developer data dir as native hooks and thin-client CLI commands | Store a per-developer OIDC device token for native hook authentication and HTTP CLI fallback auth |

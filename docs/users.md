@@ -519,7 +519,7 @@ Pass `--yes` to skip the prompt (CI / scripts). Re-enable with
 `ai-memory user enable alice`. The last enabled root with a password
 cannot be disabled or demoted.
 
-### 5. Issue, rotate, or revoke a native API key
+### 5. Issue, rename, rotate, or revoke a native API key
 
 Machine clients use `aim_` credentials, not passwords:
 
@@ -533,6 +533,7 @@ aim_mYi3pq...<secret>
 ```
 
 ```console
+$ ai-memory api-key rename <id> --label codex-desktop
 $ ai-memory api-key rotate <id>
 $ ai-memory api-key revoke <id>
 ```
@@ -542,6 +543,12 @@ not come back; issue a new key instead. Native keys authenticate as
 `AuthLevel::User` even when attached to a `role=root` identity;
 root automation still uses `[auth].bearer_token`. External `amk_` keys
 stay in `mcp-auth`; they are not listed here.
+
+`api-key rename` changes a key's label. Over HTTP, send
+`PATCH /admin/api-credentials/{id}` with a `{"label": "..."}` body and the root
+bearer. The label is trimmed and must be 1
+to 128 characters (400 otherwise). The secret does not change. An unknown id
+answers 404 and a revoked key 409.
 
 #### Where the token is stored
 
@@ -723,7 +730,7 @@ hashes whatever bearer it gets, so it authenticates like any other key.
 |---|---|
 | Auth middleware injects `Extension<ActorContext>` on every request | ✓ P1.3 |
 | All `/admin/*` routes gate on `Extension<AuthLevel>::Root` in multi-user mode | ✓ P1.4 |
-| `ai-memory user add-human/list/reset-password/disable/enable/patch` and `ai-memory api-key add/list/rotate/revoke` | ✓ |
+| `ai-memory user add-human/list/reset-password/disable/enable/patch` and `ai-memory api-key add/list/rename/rotate/revoke` | ✓ |
 | `pages.author_id` populated, frontmatter `last_modified_by` block | ✓ P1.6 |
 | `/api/v1` page responses include `author: { username, name?, email? }` | ✓ P1.7 |
 | ETag invalidation on author change (so caches refresh attribution) | ✓ P1.7 |
@@ -906,5 +913,5 @@ OAuth, sets no session cookie and is covered in [oauth.md](oauth.md).
 | Flag | Environment variable | What it serves |
 |---|---|---|
 | `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Session inspection and purging of sessions the user owns. See [session-management.md](session-management.md). |
-| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Each user issues, lists and revokes their own `aim_` keys, up to 20 active keys, labels of 1 to 128 characters. See [self-service-keys.md](self-service-keys.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Each user issues, lists, renames and revokes their own `aim_` keys, up to 20 active keys, labels of 1 to 128 characters. See [self-service-keys.md](self-service-keys.md). |
 | `--enable-oauth` | `AI_MEMORY_ENABLE_OAUTH=true` | OAuth sign-in on `/mcp`, so hosted clients such as claude.ai connect each member as their own user. Needs `[auth] oauth.issuer` and `oauth.client_origins`. See [oauth.md](oauth.md). |

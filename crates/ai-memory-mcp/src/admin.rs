@@ -867,6 +867,10 @@ pub fn admin_router_with_token_tool_retention(
             get(handle_list_api_credentials).post(handle_create_api_credential),
         )
         .route(
+            "/admin/api-credentials/{id}",
+            patch(handle_rename_api_credential),
+        )
+        .route(
             "/admin/api-credentials/{id}/rotate",
             post(handle_rotate_api_credential),
         )
@@ -10120,6 +10124,11 @@ struct CreateApiCredentialRequest {
     label: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct RenameApiCredentialRequest {
+    label: String,
+}
+
 #[derive(Debug, Serialize)]
 struct UserWithPasswordResponse {
     user: ai_memory_core::User,
@@ -10480,6 +10489,46 @@ async fn handle_rotate_api_credential(
             serde_json::to_value(ApiCredentialWithTokenResponse { credential, token })
                 .unwrap_or_default(),
         ),
+    ))
+}
+
+async fn handle_rename_api_credential(
+    State(state): State<Arc<AdminState>>,
+    axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<RenameApiCredentialRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    require_root(level)?;
+    let id: ai_memory_core::ApiCredentialId = id
+        .parse()
+        .map_err(|e: ai_memory_core::MemoryError| validation_error(e.to_string()))?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
+    let renamed = state
+        .writer
+        .rename_api_credential(id, None, label.to_owned())
+        .await
+        .map_err(map_user_store_err)?;
+    let credential = state
+        .reader
+        .find_api_credential(id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no such credential" })),
+            )
+        })?;
+    // The credential exists, so an update that matched nothing means revoked.
+    if !renamed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "credential is revoked" })),
+        ));
+    }
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "credential": credential })),
     ))
 }
 
@@ -18520,6 +18569,11 @@ mod tests {
             ),
             ("POST", "/admin/users/alice/enable", serde_json::Value::Null),
             ("GET", "/admin/api-credentials", serde_json::Value::Null),
+            (
+                "PATCH",
+                "/admin/api-credentials/some-id",
+                serde_json::json!({"label": "renamed"}),
+            ),
         ]
     }
 
@@ -20216,6 +20270,92 @@ mod tests {
         let new_token = json["token"].as_str().unwrap();
         assert!(new_token.starts_with("aim_"));
         assert_ne!(new_token, original_token, "rotate must change the secret");
+    }
+
+    /// Before any user exists the multi-user gate lets every tier through, so
+    /// the handler's own root check is what refuses anonymous and User-level
+    /// callers. Control: root reaches the lookup and gets 404.
+    #[tokio::test]
+    async fn rename_api_credential_requires_root_before_any_user_exists() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let uri = format!(
+            "/admin/api-credentials/{}",
+            ai_memory_core::ApiCredentialId::new()
+        );
+        let body = serde_json::json!({"label": "renamed"});
+        let anonymous = Request::builder()
+            .method("PATCH")
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let anonymous = router.clone().oneshot(anonymous).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        for (token, status) in [
+            ("user-token", StatusCode::FORBIDDEN),
+            ("root-token", StatusCode::NOT_FOUND),
+        ] {
+            let (got, _) = admin_call(&router, "PATCH", &uri, token, Some(body.clone())).await;
+            assert_eq!(got, status, "{token}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_api_credential_renames_any_active_key_for_root_only() {
+        let (_tmp, _store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        post_create_human_user(&router, "root-token", user).await;
+        let body = serde_json::json!({"username": "alice", "label": "before"});
+        let uri = "/admin/api-credentials";
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = created["token"].as_str().unwrap();
+        let uri = format!("{uri}/{}", created["credential"]["id"].as_str().unwrap());
+        let rename = async |uri: &str, bearer: &str, label: &str| {
+            let body = serde_json::json!({ "label": label });
+            admin_call(&router, "PATCH", uri, bearer, Some(body)).await
+        };
+
+        for label in ["", " \t ", &"x".repeat(129)] {
+            let (status, body) = rename(&uri, "root-token", label).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                body["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+        }
+
+        let (status, renamed) = rename(&uri, "root-token", " after ").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut expected = created["credential"].clone();
+        expected["label"] = "after".into();
+        // Exact body: only the label changed, and no token comes back.
+        assert_eq!(renamed, serde_json::json!({ "credential": expected }));
+        assert_eq!(
+            user_token_admin_status(&router, token).await,
+            StatusCode::FORBIDDEN,
+            "the key still authenticates"
+        );
+        // Its bearer is User-level, so it cannot rename any key here.
+        assert_eq!(rename(&uri, token, "self").await.0, StatusCode::FORBIDDEN);
+
+        let unknown = format!(
+            "/admin/api-credentials/{}",
+            ai_memory_core::ApiCredentialId::new()
+        );
+        let (status, body) = rename(&unknown, "root-token", "x").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, serde_json::json!({"error": "no such credential"}));
+
+        let revoke = format!("{uri}/revoke");
+        let (status, _) = admin_call(&router, "POST", &revoke, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = rename(&uri, "root-token", "x").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, serde_json::json!({"error": "credential is revoked"}));
+        let (_, listed) =
+            admin_call(&router, "GET", "/admin/api-credentials", "root-token", None).await;
+        assert_eq!(listed["credentials"][0]["label"], "after");
     }
 
     #[tokio::test]

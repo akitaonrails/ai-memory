@@ -29,8 +29,10 @@ enum Action {
     Disable,
     Enable,
     IssueKey,
+    RenameAdminKey,
     RevokeAdminKey,
     CreateKey,
+    RenameKey,
     RevokeKey,
     PreviewPurge,
     Purge,
@@ -231,6 +233,12 @@ impl Command {
                 json!({"username":self.username,"label":self.label}),
                 "users".into(),
             ),
+            Action::RenameAdminKey => (
+                "PATCH",
+                format!("/admin/api-credentials/{}", key()?),
+                json!({"label":self.label}),
+                "users".into(),
+            ),
             Action::RevokeAdminKey => (
                 "POST",
                 format!("/admin/api-credentials/{}/revoke", key()?),
@@ -240,6 +248,12 @@ impl Command {
             Action::CreateKey => (
                 "POST",
                 "/management/v1/credentials".into(),
+                json!({"label":self.label}),
+                "keys".into(),
+            ),
+            Action::RenameKey => (
+                "PATCH",
+                format!("/management/v1/credentials/{}", key()?),
                 json!({"label":self.label}),
                 "keys".into(),
             ),

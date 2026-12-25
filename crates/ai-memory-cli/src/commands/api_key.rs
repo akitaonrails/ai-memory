@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use super::show::terminal_text;
 use crate::cli::{
-    ApiKeyAddArgs, ApiKeyArgs, ApiKeyCommand, ApiKeyListArgs, ApiKeyRevokeArgs, ApiKeyRotateArgs,
+    ApiKeyAddArgs, ApiKeyArgs, ApiKeyCommand, ApiKeyListArgs, ApiKeyRenameArgs, ApiKeyRevokeArgs,
+    ApiKeyRotateArgs,
 };
 use crate::config::Config;
-use crate::http_client::{ServerEndpoint, get_json, post_json};
+use crate::http_client::{ServerEndpoint, get_json, patch_json, post_json};
 use crate::terminal::{out, outln};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -48,6 +49,11 @@ struct CredentialWithToken {
 }
 
 #[derive(Debug, Deserialize)]
+struct RenamedCredential {
+    credential: CredentialRow,
+}
+
+#[derive(Debug, Deserialize)]
 struct CredentialList {
     credentials: Vec<CredentialRow>,
 }
@@ -61,6 +67,7 @@ pub async fn run(config: &Config, args: ApiKeyArgs) -> Result<()> {
     match args.command {
         ApiKeyCommand::Add(args) => add(&ep, args).await,
         ApiKeyCommand::List(args) => list(&ep, args).await,
+        ApiKeyCommand::Rename(args) => rename(&ep, args).await,
         ApiKeyCommand::Rotate(args) => rotate(&ep, args).await,
         ApiKeyCommand::Revoke(args) => revoke(&ep, args).await,
     }
@@ -152,6 +159,31 @@ fn write_credentials(
 fn pad_cell(value: &str, width: usize) -> String {
     let padding = width.saturating_sub(unicode_width::UnicodeWidthStr::width(value));
     format!("{value}{}", " ".repeat(padding))
+}
+
+async fn rename(ep: &ServerEndpoint, args: ApiKeyRenameArgs) -> Result<()> {
+    let i18n = &ep.i18n;
+    let path = format!("/admin/api-credentials/{}", args.id.trim());
+    let body = serde_json::json!({ "label": args.label.trim() });
+    let resp: RenamedCredential = patch_json(ep, &path, &body)
+        .await
+        .context(i18n.text("cli-api-key-renaming-api-credential"))?;
+    if args.json {
+        outln!("{}", serde_json::to_string_pretty(&resp.credential)?)?;
+        return Ok(());
+    }
+    outln!(
+        "{}",
+        crate::localization::format(
+            i18n,
+            "cli-api-key-renamed-api-key",
+            &[
+                ("value0", resp.credential.id),
+                ("value1", resp.credential.label)
+            ]
+        )
+    )?;
+    Ok(())
 }
 
 async fn rotate(ep: &ServerEndpoint, args: ApiKeyRotateArgs) -> Result<()> {

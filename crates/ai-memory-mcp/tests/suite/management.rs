@@ -1058,6 +1058,20 @@ async fn management_html_plain_forms_preserve_csrf_owner_and_machine_boundaries(
         .unwrap()
         .pop()
         .unwrap();
+    for (who, status, label) in [
+        (&h.bob, StatusCode::NOT_FOUND, "<script>attack</script>"),
+        (&h.alice, StatusCode::SEE_OTHER, "renamed"),
+    ] {
+        let form = format!(
+            "action=rename-key&credential={}&label=renamed&csrf={}",
+            key.id, who.csrf
+        );
+        let uri = "/manage/action";
+        let reply = html_request(&h, Some(who), "POST", uri, &form, origin, None).await;
+        assert_eq!(reply.0, status);
+        let stored = h.store.reader.find_api_credential(key.id).await.unwrap();
+        assert_eq!(stored.unwrap().label, label);
+    }
     assert_eq!(
         html_request(
             &h,
