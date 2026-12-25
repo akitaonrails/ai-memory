@@ -299,6 +299,8 @@ the pronunciation in `<rt>` so words remain searchable.
 WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
+SRT position and style blocks that start with `{\`, such as `{\an8}` and
+`{\i1}`, are dropped; other text in braces stays in the transcript.
 
 ## Safety contract
 

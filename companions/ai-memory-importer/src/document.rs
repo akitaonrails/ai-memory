@@ -1384,7 +1384,16 @@ fn append_transcript_markup(
         if webvtt {
             output.push_str(&htmlize::unescape(text));
         } else {
-            output.push_str(text);
+            // Subtitle tools store position and style in `{\an8}` blocks that
+            // players apply instead of showing. Other braces are cue text.
+            let mut rest = text;
+            while let Some((before, block)) = rest.split_once("{\\")
+                && let Some((_, after)) = block.split_once('}')
+            {
+                output.push_str(before);
+                rest = after;
+            }
+            output.push_str(rest);
         }
     };
     let mut rest = line;
@@ -3265,6 +3274,25 @@ mod tests {
         assert_eq!(
             extract_transcript(b"<B>Text</B>", true).unwrap().trim(),
             "<B>Text</B>"
+        );
+    }
+
+    #[test]
+    fn srt_drops_position_override_blocks() {
+        let input = concat!(
+            "1\n00:00:01,000 --> 00:00:02,000\n",
+            "{\\an8}Above <i>{\\i1}the{\\i0}</i> speaker\n\n",
+            "2\n00:00:03,000 --> 00:00:04,000\n",
+            "Set {name} in {\\unclosed\n",
+        );
+        assert_eq!(
+            extract_transcript(input.as_bytes(), false).unwrap().trim(),
+            "Above the speaker\n\nSet {name} in {\\unclosed"
+        );
+        let vtt = b"WEBVTT\n\n00:01.000 --> 00:02.000\n{\\an8}Literal\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "{\\an8}Literal"
         );
     }
 
