@@ -17,7 +17,9 @@ version in [`docs/changelog/`](docs/changelog/):
   compacted. `Vec<String>` was kept as `Vec<String`, `load_pages()` as
   `load_pages`, `.env` as `env`, and `.github/workflows/ci.yml` or
   `/etc/caddy/site.conf` without the leading dot or slash. Code spans are now
-  kept as written and paths keep their start.
+  kept as written and paths keep their start. The verbatim diagnostics an LLM
+  consolidation prompt keeps from long observations are mined the same way.
+  (#3250)
 
 ## [3.8.2] - 2026-12-24
 
