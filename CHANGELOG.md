@@ -20,7 +20,8 @@ version in [`docs/changelog/`](docs/changelog/):
   the spool drained. Usage and prompts now go out with a later event that fits;
   a reply does so only if its turn stops again before the next prompt. A
   dropped lifecycle event, unless it carries such a reply, also gets one direct
-  delivery attempt of up to 200 ms, as an oversized one already did. (#3256)
+  delivery attempt of up to 200 ms, as an oversized one already did. (#3256,
+  #3259)
 
 ## [3.8.2] - 2026-12-24
 
