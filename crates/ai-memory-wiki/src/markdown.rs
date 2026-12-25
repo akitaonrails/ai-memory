@@ -135,7 +135,15 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
         }
     }
     let mut fence = None;
+    let mut in_comment = false;
     for line in body.lines() {
+        if fence.is_none() {
+            let (next, is_comment) = html_comment_step(in_comment, line);
+            in_comment = next;
+            if is_comment {
+                continue;
+            }
+        }
         // A `# ` line inside a fenced block is a shell or Python comment,
         // not a heading.
         let (next, in_code) = CodeFence::step(fence, line);
@@ -150,6 +158,18 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
     let s = path.as_str();
     let stem = s.rsplit_once('/').map_or(s, |(_, name)| name);
     stem.strip_suffix(".md").unwrap_or(stem).to_string()
+}
+
+/// Track an HTML comment block (CommonMark §4.6, type 2) across lines: it opens
+/// on a line that starts with `<!--` after at most three spaces and runs
+/// through the line that holds `-->`. Call it only outside a code fence.
+///
+/// Returns `(still_in_comment, line_is_comment)`.
+#[must_use]
+pub fn html_comment_step(in_comment: bool, line: &str) -> (bool, bool) {
+    let trimmed = line.trim_start_matches(' ');
+    let is_comment = in_comment || (line.len() - trimmed.len() <= 3 && trimmed.starts_with("<!--"));
+    (is_comment && !line.contains("-->"), is_comment)
 }
 
 /// Extract the text of a CommonMark §4.2 ATX H1 heading line.
@@ -2282,6 +2302,24 @@ mod tests {
             derive_title(&null, "```inline``` text\n# Heading\n", &path),
             "Heading"
         );
+    }
+
+    /// A template note left in a comment is not on the rendered page, so a
+    /// heading inside it must not name the page.
+    #[test]
+    fn title_skips_headings_inside_html_comments() {
+        let path = PagePath::new("notes/setup.md").unwrap();
+        let null = serde_json::Value::Null;
+        for (body, expected) in [
+            ("<!--\n# Template\n-->\n# Real Title\n", "Real Title"),
+            ("<!-- note\r\n# Template\r\n-->\r\ntext\r\n", "setup"),
+            ("<!-- one line -->\n# Real Title\n", "Real Title"),
+            ("<!--\n```\n-->\n# Real Title\n", "Real Title"),
+            ("```html\n<!--\n```\n# Real Title\n", "Real Title"),
+            ("text <!--\n# Real Title\n", "Real Title"),
+        ] {
+            assert_eq!(derive_title(&null, body, &path), expected, "{body:?}");
+        }
     }
 
     #[test]
