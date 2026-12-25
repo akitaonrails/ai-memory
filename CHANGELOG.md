@@ -11,57 +11,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed retained facts losing their edges when a cold episodic page is
-  compacted. `Vec<String>` was kept as `Vec<String`, `load_pages()` as
-  `load_pages`, `.env` as `env`, and `.github/workflows/ci.yml` or
-  `/etc/caddy/site.conf` without the leading dot or slash. Code spans are now
-  kept as written and paths keep their start. The verbatim diagnostics an LLM
-  consolidation prompt keeps from long observations are mined the same way.
-  (#3250)
-
-### Fixed
-
-- Fixed `ai-memory-importer document` importing XLSX checkbox and formula
-  booleans as `1` and `0`, which read as numbers. They now import as `TRUE`
-  and `FALSE`, as the sheet shows them. (#3251)
-
-### Fixed
-
-- Fixed `ai-memory-importer document` leaving SRT position and style blocks
-  such as `{\an8}` in the imported transcript. Other text in braces is kept.
-  (#3252)
-
-### Fixed
-
-- Fixed web page links whose `#anchor` or `?query` contains a colon.
-  `[[notes/foo#Step 1: build]]` and `[x](foo.md#step:1)` rendered as a dead
-  `#` link, although the link index already counted them. A colon before the
-  anchor or query still marks a scheme and stays refused. (#3253)
-
-### Fixed
-
-- Fixed page titles taken from an HTML comment. A page without a `title:` whose
-  body opened with a commented template (`<!--`, `# Template`, `-->`) was
-  indexed as "Template" instead of its own heading, and the duplicate-page
-  check compared new pages by that text. An existing page keeps its stored title
-  until it is next written. (#3255)
-
-### Fixed
-
-- Fixed native hooks losing transcript data when the hook spool was full. The
-  spool refused the event at its 10,000-file cap but reported it as queued, so
-  the hook marked the transcript as read and its token usage (Claude Code,
-  Codex) or prompts and captured reply (Antigravity) never reached the server,
-  even after the spool drained. A refused event now leaves the transcript
-  unread and gets one direct delivery attempt of up to 200 ms, as an oversized
-  event already did. Usage and prompts then go out with a later event that
-  fits; an Antigravity reply only with a later `Stop` of the same turn. A `Stop`
-  whose prompts were refused too skips the direct attempt, so its reply is not
-  sent twice or ahead of its prompt. (#3256, #3259)
-
-## [3.8.2] - 2026-12-24
+## [3.8.2] - 2026-12-25
 
 ### Fixed
 
@@ -231,6 +181,44 @@ version in [`docs/changelog/`](docs/changelog/):
   session. On a 1.7-million-observation store, delivering queued hooks read
   about 50 MB per event and the hook spool grew faster than it drained. The
   statements now name the session index. (#3248)
+
+- Fixed retained facts losing their edges when a cold episodic page is
+  compacted. `Vec<String>` was kept as `Vec<String`, `load_pages()` as
+  `load_pages`, `.env` as `env`, and `.github/workflows/ci.yml` or
+  `/etc/caddy/site.conf` without the leading dot or slash. Code spans are now
+  kept as written and paths keep their start. The verbatim diagnostics an LLM
+  consolidation prompt keeps from long observations are mined the same way.
+  (#3250)
+
+- Fixed `ai-memory-importer document` importing XLSX checkbox and formula
+  booleans as `1` and `0`, which read as numbers. They now import as `TRUE`
+  and `FALSE`, as the sheet shows them. (#3251)
+
+- Fixed `ai-memory-importer document` leaving SRT position and style blocks
+  such as `{\an8}` in the imported transcript. Other text in braces is kept.
+  (#3252)
+
+- Fixed web page links whose `#anchor` or `?query` contains a colon.
+  `[[notes/foo#Step 1: build]]` and `[x](foo.md#step:1)` rendered as a dead
+  `#` link, although the link index already counted them. A colon before the
+  anchor or query still marks a scheme and stays refused. (#3253)
+
+- Fixed page titles taken from an HTML comment. A page without a `title:` whose
+  body opened with a commented template (`<!--`, `# Template`, `-->`) was
+  indexed as "Template" instead of its own heading, and the duplicate-page
+  check compared new pages by that text. An existing page keeps its stored title
+  until it is next written. (#3255)
+
+- Fixed native hooks losing transcript data when the hook spool was full. The
+  spool refused the event at its 10,000-file cap but reported it as queued, so
+  the hook marked the transcript as read and its token usage (Claude Code,
+  Codex) or prompts and captured reply (Antigravity) never reached the server,
+  even after the spool drained. A refused event now leaves the transcript
+  unread and gets one direct delivery attempt of up to 200 ms, as an oversized
+  event already did. Usage and prompts then go out with a later event that
+  fits; an Antigravity reply only with a later `Stop` of the same turn. A `Stop`
+  whose prompts were refused too skips the direct attempt, so its reply is not
+  sent twice or ahead of its prompt. (#3256, #3259)
 
 ## [3.8.1] - 2026-12-23
 
