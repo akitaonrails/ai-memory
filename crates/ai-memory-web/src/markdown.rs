@@ -1322,6 +1322,58 @@ mod tests {
     }
 
     #[test]
+    fn a_colon_in_the_suffix_unlocks_no_scheme_or_foreign_scope() {
+        // Every probe answers yes, so only the confinement checks refuse.
+        let page = PagePath::new("concepts/a.md").unwrap();
+        let refused = [
+            "[up](../../guide#a:b)",
+            "[enc](%2e%2e/%2e%2e/guide?at=10:30)",
+            "[abs](/guide#a:b)",
+            "[net](//host/guide#a:b)",
+            "[colon](<other%3Aguide#a:b>)",
+            "[sep](<notes%5Cguide#a:b>)",
+            "[js](javascript:alert(1)#a:b)",
+            "[vb](VBScript:x?y:z)",
+            "[tab](java&#9;script:alert(1)#x)",
+            "[ref](javascript&#58;alert(1)#x)",
+            "[data](data:text/html,x#a:b)",
+            "![img](javascript:x#a:b)",
+        ];
+        for body in refused {
+            let html =
+                render_document(body, None, "default", "scratch", &page, &|_| true, None).html;
+            assert!(!html.contains("w/default/scratch/p/"), "{body}: {html}");
+            assert!(!html.contains("guide.md"), "{body}: {html}");
+            assert!(
+                !html.to_ascii_lowercase().contains("script:"),
+                "{body}: {html}"
+            );
+            assert!(!html.contains("data:"), "{body}: {html}");
+        }
+
+        // Control: a `#` or `?` before the first colon means no scheme, so
+        // the target is a page in this project, never a raw URL.
+        let html = render_document(
+            "[a](java#script:alert) [b](guide?x=javascript:alert)",
+            None,
+            "default",
+            "scratch",
+            &page,
+            &|_| true,
+            None,
+        )
+        .html;
+        assert!(
+            html.contains(r##"href="w/default/scratch/p/java.md#script:alert""##),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"href="w/default/scratch/p/guide.md?x=javascript:alert""#),
+            "{html}"
+        );
+    }
+
+    #[test]
     fn wikilink_cross_project_and_cross_workspace_scope() {
         let html = render(
             "[[otherproj:notes/x]] [[ws2/proj2:y]]",
