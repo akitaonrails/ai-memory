@@ -3207,15 +3207,17 @@ where
                     .routed_to(profile_name);
             // A spool that is full, or that the hook may not write (a
             // sandboxed harness, #2952), still gets the event delivered once,
-            // directly. A `Stop` carrying an Antigravity reply past a full
-            // spool is the exception: the cursor brings its reply back on the
-            // next `Stop` of the same turn, and the server could not tell the
-            // two apart.
+            // directly. The exception is a `Stop` carrying an Antigravity reply
+            // whose prompts the full spool also refused: no cursor is stored
+            // then, so a later `Stop` sends the prompts and this reply again,
+            // and a reply sent now would arrive twice and ahead of its prompt.
             let queued = match hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
             {
                 Ok(()) => true,
                 Err(error)
-                    if pending_stop_cursor.is_some() && hook_spool::is_at_capacity(&error) =>
+                    if !stop_prompts_spooled
+                        && pending_stop_cursor.is_some()
+                        && hook_spool::is_at_capacity(&error) =>
                 {
                     false
                 }
@@ -10466,6 +10468,63 @@ mod tests {
         event_names(&read_spooled_entries(&hook_spool::spool_dir(data_dir)))
     }
 
+    /// A prompt the spool refused at capacity stays unread, so the next turn
+    /// start, with room in the spool, still sends it (#3256).
+    #[tokio::test]
+    async fn antigravity_prompt_refused_at_spool_capacity_is_sent_by_the_next_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, home, workspace) = (
+            tmp.path().join("data"),
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+        );
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conversation = "6f0e1d2c-3b4a-4596-8a7b-1c2d3e4f5a6b";
+        let transcript = agy_transcript(&home, conversation);
+        let payload = |extra: serde_json::Value| {
+            agy_event_payload(conversation, &workspace, &transcript, extra)
+        };
+        run_agy_hook(
+            &data_dir,
+            &home,
+            "session-start",
+            payload(serde_json::json!({})),
+        )
+        .await;
+        take_spooled_entries(&data_dir);
+        append_user_input(&transcript, 1, "Prompt the full spool refused");
+
+        // The test build caps the spool at three entries.
+        let spool = hook_spool::spool_dir(&data_dir);
+        let placeholders: Vec<_> = (0..3)
+            .map(|n| spool.join(format!("placeholder-{n}.json")))
+            .collect();
+        for path in &placeholders {
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let turn = payload(serde_json::json!({"invocationNum": 0}));
+        run_agy_hook(
+            &data_dir,
+            &home,
+            ANTIGRAVITY_PRE_INVOCATION_EVENT,
+            turn.clone(),
+        )
+        .await;
+        assert_eq!(hook_spool::spool_len(&spool), 3, "nothing was queued");
+
+        for path in &placeholders {
+            std::fs::remove_file(path).unwrap();
+        }
+        run_agy_hook(&data_dir, &home, ANTIGRAVITY_PRE_INVOCATION_EVENT, turn).await;
+        assert_eq!(
+            spooled_events(&data_dir),
+            [(
+                "user-prompt".to_owned(),
+                Some("Prompt the full spool refused".to_owned())
+            )]
+        );
+    }
+
     /// No Antigravity event carries the prompt; the transcript does. Each is
     /// spooled once as a `user-prompt`: after the start, at the start of its
     /// turn, and ahead of a Stop that found it unread, so the turn
@@ -15680,8 +15739,10 @@ mod tests {
     }
 
     /// Two queued events leave one slot, so the prompt fits and `Stop` does
-    /// not; three fill the test build's spool. Either way the next `Stop` must
-    /// bring whatever the full spool turned away, and nothing twice.
+    /// not; three fill the test build's spool. A refused `Stop` whose prompt
+    /// was queued goes out directly, like any refused event; one whose prompt
+    /// was refused too waits for the next `Stop`, which sends both. Either way
+    /// each arrives exactly once.
     #[tokio::test]
     async fn antigravity_full_spool_keeps_prompt_and_reply_for_the_next_stop() {
         for (queued, server_up) in [(2, false), (3, false), (2, true), (3, true)] {
@@ -15730,17 +15791,26 @@ mod tests {
                     spooled.push_str(&entry.body);
                 }
             }
-            assert!(
-                requests.try_recv().is_err(),
-                "a reply the cursor will retry must not also go out directly"
-            );
-            for text in ["kept prompt", "kept reply"] {
-                assert_eq!(
-                    spooled.matches(text).count(),
-                    1,
-                    "{queued} queued, server up {server_up}: {text} must be spooled exactly once: {spooled}"
-                );
+            let mut direct_stops = 0;
+            while let Ok(request) = requests.try_recv() {
+                assert!(request.contains("event=stop"), "{request}");
+                direct_stops += 1;
             }
+            let case = format!("{queued} queued, server up {server_up}");
+            // Only the `Stop` that found room for its prompt is sent directly,
+            // and only a live server acknowledges it.
+            let delivered_directly = usize::from(queued == 2 && server_up);
+            assert_eq!(direct_stops, delivered_directly, "{case}");
+            assert_eq!(
+                spooled.matches("kept prompt").count(),
+                1,
+                "{case}: {spooled}"
+            );
+            assert_eq!(
+                spooled.matches("kept reply").count() + delivered_directly,
+                1,
+                "{case}: the reply must arrive exactly once: {spooled}"
+            );
         }
     }
 
