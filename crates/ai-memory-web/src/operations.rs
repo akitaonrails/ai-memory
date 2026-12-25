@@ -374,6 +374,7 @@ pub(crate) fn usage_panel(
         },
         observation_offset: 0,
         observation_limit: 50,
+        observation_body_max_chars: None,
         count: report.call_count,
         input: fmt_tokens(report.input),
         output: fmt_tokens(report.output),

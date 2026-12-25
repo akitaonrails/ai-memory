@@ -5,6 +5,7 @@
   </div>
   <form class="usage-controls" id="call-query" method="get">
     <input type="hidden" name="tab" value="tokens"><input type="hidden" name="offset" value="{{ token_usage.observation_offset }}"><input type="hidden" name="limit" value="{{ token_usage.observation_limit }}">
+    {% if let Some(body_max_chars) = token_usage.observation_body_max_chars %}<input type="hidden" name="body_max_chars" value="{{ body_max_chars }}">{% endif %}
     <label for="call-filter" class="sr-only">{{ i18n.text("web-filter-calls-by-model-agent-or-response") }}</label><input id="call-filter" name="calls_q" maxlength="256" type="search" placeholder="{{ i18n.text("web-find-a-model-agent-or-response") }}" value="{{ token_usage.search }}" data-filter-calls>
     <label for="call-signal" class="sr-only">{{ i18n.text("web-filter-investigation-signals") }}</label><select id="call-signal" name="calls_signal" data-filter-calls><option value="all">{{ i18n.text("web-all-responses") }}</option><option value="signals" {% if token_usage.signals_only %}selected{% endif %}>{{ i18n.text("web-investigation-signals") }}</option></select>
     <label for="call-sort" class="sr-only">{{ i18n.text("web-sort-calls") }}</label><select id="call-sort" name="calls_sort" data-filter-calls><option value="tokens">{{ i18n.text("web-largest-usage-first") }}</option><option value="recent" {% if token_usage.recent %}selected{% endif %}>{{ i18n.text("web-recent-response-time-first") }}</option></select>

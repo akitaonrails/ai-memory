@@ -183,11 +183,13 @@ pub(crate) async fn handler(
     });
     // A non-default body cap rides along with the response controls so the
     // pager, the jump form and the per-observation links keep it.
-    let body_suffix = if body_max_chars == SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS {
-        String::new()
-    } else {
+    let body_cap =
+        (body_max_chars != SESSION_OBSERVATIONS_DEFAULT_BODY_CHARS).then_some(body_max_chars);
+    let body_suffix = if let Some(body_max_chars) = body_cap {
         response_fields.push(("body_max_chars", body_max_chars.to_string()));
         format!("&body_max_chars={body_max_chars}")
+    } else {
+        String::new()
     };
     let response_suffix = crate::operations::response_suffix(&response_fields);
     // Offered only when this page cut a body short and a larger cap exists.
@@ -240,6 +242,7 @@ pub(crate) async fn handler(
     );
     token_usage.observation_offset = offset;
     token_usage.observation_limit = limit;
+    token_usage.observation_body_max_chars = body_cap;
     let view = SessionView {
         i18n: i18n.clone(),
         token_usage,
