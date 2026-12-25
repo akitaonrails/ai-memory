@@ -278,8 +278,8 @@ fn now_ms() -> u64 {
 /// same millisecond without clobbering an earlier event.
 ///
 /// # Errors
-/// Returns an error when the entry exceeds the spool's byte limit or the
-/// spool file cannot be written.
+/// Returns an error when the entry exceeds the spool's byte limit, the spool is
+/// at capacity, or the spool file cannot be written.
 #[cfg(test)]
 pub fn enqueue(spool: &Path, entry: &SpoolEntry) -> std::io::Result<()> {
     enqueue_with_config(spool, entry, None)
@@ -352,7 +352,12 @@ pub fn enqueue_with_config(
                 "ai-memory: hook-spool at capacity ({MAX_SPOOL_FILES}); dropping one new UNDELIVERED event"
             ))
         );
-        return Ok(());
+        // As for an oversized event: success would let the caller advance a
+        // transcript cursor past usage, prompts and replies no queue holds.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "hook spool is at capacity",
+        ));
     }
     std::fs::rename(&tmp, &final_path)?;
     #[cfg(test)]
@@ -562,16 +567,23 @@ impl SpoolEntry {
     }
 }
 
-/// Deliver one event straight to its endpoint, for a hook whose spool cannot
-/// be written: a harness sandbox that confines a hook's writes to the
+/// Whether [`enqueue_with_config`] refused an event because the spool holds
+/// [`MAX_SPOOL_FILES`] entries. A full disk has the same kind but an OS code.
+pub fn is_at_capacity(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull && error.raw_os_error().is_none()
+}
+
+/// Deliver one event straight to its endpoint, for a hook whose spool is full
+/// or cannot be written: a harness sandbox that confines a hook's writes to the
 /// workspace denies the data directory, and the event would otherwise be lost
 /// on the spot (#2952). One attempt with the entry's own credential, bounded
 /// as a whole by `timeout`; nothing is retried, because the spool is where a
 /// retry would wait. Returns whether the server acknowledged the event.
 ///
 /// An OIDC entry uses the stored access token only while it is valid and is
-/// not sent otherwise. It is never refreshed here: the data directory that
-/// refused the spool would refuse the rotated token too.
+/// not sent otherwise. It is never refreshed here: that would not fit the time
+/// budget, and a data directory that refused the spool would refuse the rotated
+/// token too.
 pub async fn deliver_unspooled(entry: &SpoolEntry, data_dir: &Path, timeout: Duration) -> bool {
     let bearer = match entry.auth_mode {
         AuthMode::Static => entry.token.clone(),
@@ -3537,7 +3549,13 @@ mod tests {
                 false,
             );
             entry.created_ms = i as u64;
-            enqueue(&spool, &entry).unwrap();
+            let queued = enqueue(&spool, &entry);
+            if i < MAX_SPOOL_FILES {
+                queued.unwrap();
+            } else {
+                // A caller must not take a dropped event for a queued one.
+                assert_eq!(queued.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+            }
         }
 
         let (mut files, _) = list_entries(&spool).unwrap();
@@ -3584,7 +3602,12 @@ mod tests {
         for index in 0..MAX_SPOOL_FILES {
             std::fs::write(quarantine.join(format!("{index}.json")), b"{}").unwrap();
         }
-        enqueue(&spool, &accepted).unwrap();
+        let error = enqueue(&spool, &accepted).unwrap_err();
+        assert!(is_at_capacity(&error));
+        // A full disk (ENOSPC, ERROR_DISK_FULL) is not the entry cap.
+        let disk_full = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert_eq!(disk_full.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!is_at_capacity(&disk_full));
         assert_eq!(
             spool_len(&spool),
             0,

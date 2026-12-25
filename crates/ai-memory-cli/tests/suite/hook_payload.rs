@@ -266,6 +266,87 @@ fn oversized_native_tool_result_keeps_usage_for_the_next_event() {
 }
 
 #[test]
+fn full_spool_keeps_usage_for_the_next_event() {
+    // The cap counts file names, so empty files stand in for the backlog. They
+    // sit in a recovery quarantine, which counts toward the cap but which the
+    // drainer a hook may start does not deliver. Creating 10,000 files is the
+    // slow part, so both agents share them.
+    let shared = tempfile::tempdir().unwrap();
+    let backlog = shared.path().join("backlog");
+    std::fs::create_dir(&backlog).unwrap();
+    for index in 0..10_000 {
+        std::fs::write(backlog.join(format!("{index}.json")), b"").unwrap();
+    }
+    for agent in ["claude-code", "codex"] {
+        let tmp = tempfile::tempdir_in(shared.path()).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        let row = if agent == "claude-code" {
+            serde_json::json!({"type":"assistant","message":{
+                "id":"response-1","usage":{"input_tokens":100,"output_tokens":20}
+            }})
+        } else {
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":100,"output_tokens":20}
+            }}})
+        };
+        std::fs::write(&transcript, format!("{row}\n")).unwrap();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "session_id": "full-spool", "cwd": tmp.path(),
+            "transcript_path": transcript, "tool_name": "Bash",
+            "tool_input": {"command": "echo test"}, "tool_response": "test",
+        }))
+        .unwrap();
+        let endpoint = ai_memory_test_support::dead_http_endpoint();
+        let hook = || {
+            run_hook_at(
+                tmp.path(),
+                agent,
+                "post-tool-use",
+                &payload,
+                false,
+                &endpoint,
+            )
+        };
+
+        let recovery = tmp.path().join("hook-spool").join(".recovery");
+        std::fs::create_dir_all(&recovery).unwrap();
+        std::fs::rename(&backlog, recovery.join("full")).unwrap();
+        let dropped = hook();
+        assert!(dropped.status.success());
+        assert!(
+            String::from_utf8_lossy(&dropped.stderr).contains("hook-spool at capacity"),
+            "{}",
+            String::from_utf8_lossy(&dropped.stderr)
+        );
+
+        assert!(spool_entries(tmp.path()).is_empty());
+        std::fs::rename(recovery.join("full"), &backlog).unwrap();
+
+        for (expected, reason) in [
+            (
+                1,
+                "the next queued event must carry the dropped event's usage",
+            ),
+            (0, "usage that was queued once must not repeat"),
+        ] {
+            let output = hook();
+            assert!(output.status.success());
+            let body: serde_json::Value = serde_json::from_str(&spooled_body(tmp.path())).unwrap();
+            assert_eq!(
+                body["_ai_memory_usage_calls"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+                expected,
+                "{agent}: {reason}"
+            );
+            for entry in spool_entries(tmp.path()) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn native_hook_reports_live_usage_for_every_supported_event_and_harness() {
     for agent in ["claude-code", "codex"] {
         for event in [

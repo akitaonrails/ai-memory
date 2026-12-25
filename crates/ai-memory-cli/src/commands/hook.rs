@@ -1660,6 +1660,7 @@ struct AntigravityPromptEvents {
 struct PendingStopCursor {
     cursor_path: PathBuf,
     full_cursor: ai_memory_hooks::TranscriptCursor,
+    reply_step: Option<u64>,
     prior_reply_step: Option<u64>,
     prior_reply_offset: Option<u64>,
     reply_line_offset: u64,
@@ -3109,7 +3110,7 @@ where
             && let Some(prompts) = antigravity_prompts.as_mut()
             && let Some(reply) = prompts.reply.take()
         {
-            let reply_line_offset = reply.line_offset;
+            let (reply_step, reply_line_offset) = (reply.step_index, reply.line_offset);
             if let Some(object) = json.as_object_mut() {
                 object.insert("last_assistant_message".into(), reply.text.into());
             }
@@ -3123,6 +3124,7 @@ where
                 pending_stop_cursor = Some(PendingStopCursor {
                     cursor_path: prompts.cursor_path.clone(),
                     full_cursor: prompts.cursor.clone(),
+                    reply_step,
                     prior_reply_step: prompts.prior_last_reply_step,
                     prior_reply_offset: prompts.prior_reply_offset,
                     reply_line_offset,
@@ -3141,8 +3143,15 @@ where
                 );
                 let entry = hook_spool::entry_for(url, body, effective_token, oidc_present)
                     .routed_to(profile_name);
-                spooled &=
-                    hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_ok();
+                if let Err(error) =
+                    hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
+                {
+                    spooled = false;
+                    // The rest would be refused too, each after a synced write.
+                    if hook_spool::is_at_capacity(&error) {
+                        break;
+                    }
+                }
             }
             if !spooled {
                 eprintln!(
@@ -3196,11 +3205,26 @@ where
             let entry =
                 hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
                     .routed_to(profile_name);
-            // A spool the hook may not write (a sandboxed harness, #2952)
-            // still gets the event delivered once, directly.
-            let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
-                .is_ok()
-                || hook_spool::deliver_unspooled(&entry, &dd, UNSPOOLED_DELIVERY_TIMEOUT).await;
+            // A spool that is full, or that the hook may not write (a
+            // sandboxed harness, #2952), still gets the event delivered once,
+            // directly. The exception is a `Stop` carrying an Antigravity reply
+            // whose prompts the full spool also refused: no cursor is stored
+            // then, so a later `Stop` sends the prompts and this reply again,
+            // and a reply sent now would arrive twice and ahead of its prompt.
+            let queued = match hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
+            {
+                Ok(()) => true,
+                Err(error)
+                    if !stop_prompts_spooled
+                        && pending_stop_cursor.is_some()
+                        && hook_spool::is_at_capacity(&error) =>
+                {
+                    false
+                }
+                Err(_) => {
+                    hook_spool::deliver_unspooled(&entry, &dd, UNSPOOLED_DELIVERY_TIMEOUT).await
+                }
+            };
             if !queued {
                 eprintln!(
                     "{}",
@@ -3210,7 +3234,13 @@ where
                 );
                 if stop_prompts_spooled && let Some(pending) = pending_stop_cursor.take() {
                     let mut rollback_cursor = pending.full_cursor;
-                    rollback_cursor.last_reply_step = pending.prior_reply_step;
+                    // The reader returns only replies past the last step, so one
+                    // at or below it means the transcript was rewritten or
+                    // switched, and the old step could hide this reply and the
+                    // next ones.
+                    rollback_cursor.last_reply_step = pending
+                        .prior_reply_step
+                        .filter(|last| pending.reply_step.is_none_or(|step| step > *last));
                     rollback_cursor.reply_offset = Some(
                         pending
                             .prior_reply_offset
@@ -6445,6 +6475,45 @@ mod tests {
                 assert!(request.contains("cargo test"), "{request}");
             }
         }
+    }
+
+    /// A full spool is writable but takes nothing more, so the event gets the
+    /// same single direct attempt as with an unwritable one.
+    #[tokio::test]
+    async fn a_full_spool_delivers_the_event_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let spool = hook_spool::spool_dir(&data_dir);
+        std::fs::create_dir_all(&spool).unwrap();
+        for index in 0..3 {
+            std::fs::write(spool.join(format!("{index}.json")), b"{}").unwrap();
+        }
+        let (base, mut requests) = serve_requests("202 Accepted", "").await;
+        let mut args = devin_hook_args("pre-tool-use");
+        args.agent = "dsh".into();
+        args.server_url = base;
+        run_with_payload(
+            Some(data_dir),
+            args,
+            serde_json::json!({
+                "session_id": "dsh-1",
+                "cwd": tmp.path(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let request = first_request(&mut requests).await.unwrap();
+        assert!(
+            request.starts_with("POST /hook?event=pre-tool-use&agent=dsh"),
+            "{request}"
+        );
+        assert!(requests.try_recv().is_err(), "one attempt only");
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 3);
     }
 
     /// Direct delivery with an OIDC login never refreshes: the data directory
@@ -10397,6 +10466,63 @@ mod tests {
 
     fn spooled_events(data_dir: &Path) -> Vec<(String, Option<String>)> {
         event_names(&read_spooled_entries(&hook_spool::spool_dir(data_dir)))
+    }
+
+    /// A prompt the spool refused at capacity stays unread, so the next turn
+    /// start, with room in the spool, still sends it (#3256).
+    #[tokio::test]
+    async fn antigravity_prompt_refused_at_spool_capacity_is_sent_by_the_next_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, home, workspace) = (
+            tmp.path().join("data"),
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+        );
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conversation = "6f0e1d2c-3b4a-4596-8a7b-1c2d3e4f5a6b";
+        let transcript = agy_transcript(&home, conversation);
+        let payload = |extra: serde_json::Value| {
+            agy_event_payload(conversation, &workspace, &transcript, extra)
+        };
+        run_agy_hook(
+            &data_dir,
+            &home,
+            "session-start",
+            payload(serde_json::json!({})),
+        )
+        .await;
+        take_spooled_entries(&data_dir);
+        append_user_input(&transcript, 1, "Prompt the full spool refused");
+
+        // The test build caps the spool at three entries.
+        let spool = hook_spool::spool_dir(&data_dir);
+        let placeholders: Vec<_> = (0..3)
+            .map(|n| spool.join(format!("placeholder-{n}.json")))
+            .collect();
+        for path in &placeholders {
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let turn = payload(serde_json::json!({"invocationNum": 0}));
+        run_agy_hook(
+            &data_dir,
+            &home,
+            ANTIGRAVITY_PRE_INVOCATION_EVENT,
+            turn.clone(),
+        )
+        .await;
+        assert_eq!(hook_spool::spool_len(&spool), 3, "nothing was queued");
+
+        for path in &placeholders {
+            std::fs::remove_file(path).unwrap();
+        }
+        run_agy_hook(&data_dir, &home, ANTIGRAVITY_PRE_INVOCATION_EVENT, turn).await;
+        assert_eq!(
+            spooled_events(&data_dir),
+            [(
+                "user-prompt".to_owned(),
+                Some("Prompt the full spool refused".to_owned())
+            )]
+        );
     }
 
     /// No Antigravity event carries the prompt; the transcript does. Each is
@@ -15610,6 +15736,138 @@ mod tests {
             captured_stop.trust_class,
             ai_memory_core::TrustClass::ModelGenerated
         );
+    }
+
+    /// Two queued events leave one slot, so the prompt fits and `Stop` does
+    /// not; three fill the test build's spool. A refused `Stop` whose prompt
+    /// was queued goes out directly, like any refused event; one whose prompt
+    /// was refused too waits for the next `Stop`, which sends both. Either way
+    /// each arrives exactly once.
+    #[tokio::test]
+    async fn antigravity_full_spool_keeps_prompt_and_reply_for_the_next_stop() {
+        for (queued, server_up) in [(2, false), (3, false), (2, true), (3, true)] {
+            let (live, mut requests) = serve_requests("202 Accepted", "").await;
+            let server = if server_up { live } else { dead_server_url() };
+            let tmp = tempfile::tempdir().unwrap();
+            let (home, workspace) = (tmp.path().join("home"), tmp.path().join("repo"));
+            std::fs::create_dir_all(&workspace).unwrap();
+            let transcript = agy_transcript(&home, "agy-full");
+            append_user_input(&transcript, 0, "kept prompt");
+            let reply = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"kept reply"}"#;
+            let prompt_row = std::fs::read_to_string(&transcript).unwrap();
+            std::fs::write(&transcript, format!("{prompt_row}{reply}\n")).unwrap();
+
+            let data_dir = tmp.path().join("data");
+            let spool = hook_spool::spool_dir(&data_dir);
+            std::fs::create_dir_all(&spool).unwrap();
+            let backlog: Vec<_> = (0..queued)
+                .map(|index| spool.join(format!("{index}.json")))
+                .collect();
+            for path in &backlog {
+                std::fs::write(path, b"{}").unwrap();
+            }
+
+            let mut spooled = String::new();
+            for _ in 0..3 {
+                let mut args = antigravity_hook_args("stop", &server);
+                args.capture_assistant = true;
+                let stop =
+                    serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+                run_with_payload_in_home(
+                    Some(data_dir.clone()),
+                    args,
+                    agy_event_payload("agy-full", &workspace, &transcript, stop),
+                    &mut Vec::new(),
+                    |_, _| Ok(()),
+                    Some(home.clone()),
+                    RuntimeEnv::from_process(),
+                )
+                .await
+                .unwrap();
+                for path in &backlog {
+                    let _ = std::fs::remove_file(path);
+                }
+                for entry in take_spooled_entries(&data_dir) {
+                    spooled.push_str(&entry.body);
+                }
+            }
+            let mut direct_stops = 0;
+            while let Ok(request) = requests.try_recv() {
+                assert!(request.contains("event=stop"), "{request}");
+                direct_stops += 1;
+            }
+            let case = format!("{queued} queued, server up {server_up}");
+            // Only the `Stop` that found room for its prompt is sent directly,
+            // and only a live server acknowledges it.
+            let delivered_directly = usize::from(queued == 2 && server_up);
+            assert_eq!(direct_stops, delivered_directly, "{case}");
+            assert_eq!(
+                spooled.matches("kept prompt").count(),
+                1,
+                "{case}: {spooled}"
+            );
+            assert_eq!(
+                spooled.matches("kept reply").count() + delivered_directly,
+                1,
+                "{case}: the reply must arrive exactly once: {spooled}"
+            );
+        }
+    }
+
+    /// A `Stop` refused right after a rewind must not bring back the reply step
+    /// of the old transcript, which would hide every reply below it.
+    #[tokio::test]
+    async fn antigravity_full_spool_after_a_rewind_keeps_the_new_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, workspace) = (tmp.path().join("home"), tmp.path().join("repo"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let transcript = agy_transcript(&home, "agy-rewind");
+        let data_dir = tmp.path().join("data");
+        let spool = hook_spool::spool_dir(&data_dir);
+        std::fs::create_dir_all(&spool).unwrap();
+        let backlog = [spool.join("0.json"), spool.join("1.json")];
+
+        let mut bodies = Vec::new();
+        for (prompt, step, reply, full) in [
+            ("old prompt", 9, "old reply", false),
+            ("new prompt", 1, "new reply", true),
+            ("new prompt", 1, "new reply", false),
+        ] {
+            std::fs::write(&transcript, "").unwrap();
+            append_user_input(&transcript, 0, prompt);
+            let row = serde_json::json!({"step_index": step, "source": "MODEL",
+                "type": "PLANNER_RESPONSE", "status": "DONE", "content": reply});
+            let prompt_row = std::fs::read_to_string(&transcript).unwrap();
+            std::fs::write(&transcript, format!("{prompt_row}{row}\n")).unwrap();
+            if full {
+                // One slot left: the prompt takes it and `Stop` is refused.
+                for path in &backlog {
+                    std::fs::write(path, b"{}").unwrap();
+                }
+            }
+            let mut args = antigravity_hook_args("stop", &dead_server_url());
+            args.capture_assistant = true;
+            let stop = serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                args,
+                agy_event_payload("agy-rewind", &workspace, &transcript, stop),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                Some(home.clone()),
+                RuntimeEnv::from_process(),
+            )
+            .await
+            .unwrap();
+            for path in &backlog {
+                let _ = std::fs::remove_file(path);
+            }
+            let spooled = take_spooled_entries(&data_dir);
+            bodies.push(spooled.into_iter().map(|e| e.body).collect::<String>());
+        }
+        assert!(bodies[0].contains("old reply"), "{bodies:?}");
+        assert!(!bodies[1].contains("new reply"), "{bodies:?}");
+        assert!(bodies[2].contains("new reply"), "{bodies:?}");
     }
 
     #[tokio::test]
