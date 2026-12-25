@@ -12,8 +12,14 @@ answerable LongMemEval-S questions in the default zero-LLM FTS mode and with
 the in-process local embedder. Both modes ran with the observation stream on
 and the reranker off, which are the shipped defaults.
 
-- commit: `036405e0cea670296f2143d0cbf8f93e4d692cbc`, the 3.8.2 release
-  candidate
+- commit: `036405e0cea670296f2143d0cbf8f93e4d692cbc`, the first 3.8.2 release
+  candidate. The fixes merged after it (#3250 to #3259) change no code this
+  run exercises. Cold-page compaction (#3250) is off by default and the eval
+  server never enables it. The harness posts to `/hook/batch` directly, so the
+  CLI hook spool (#3256, #3259) is not in its path. #3253 is web-only, the
+  importer fixes are a companion, and session pages carry a frontmatter title,
+  so #3255's title change does not reach them. These numbers stand for the
+  tagged commit.
 - dataset: `longmemeval_s` (sha256 `08d8dad4be43ee20…`), the same as 3.8.1
 - hardware: AMD Ryzen 9 7950X3D 16-Core Processor (32 threads), with no other
   local builds running. The full CI matrix ran on GitHub's runners.
