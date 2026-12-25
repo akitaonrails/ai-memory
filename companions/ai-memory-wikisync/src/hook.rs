@@ -259,21 +259,30 @@ fn read_hook(hook: &Path) -> Result<Option<String>> {
 
 /// Byte range of the marked block, through the end marker's line.
 fn block_range(text: &str) -> Result<Option<(usize, usize)>> {
-    let Some(begin) = text.find(BEGIN_MARKER) else {
-        if text.contains(END_MARKER) {
-            bail!("the hook has an end marker without a begin marker; fix it by hand");
+    let mut begin = None;
+    let mut end = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let line_end = offset + line.len();
+        match line.trim() {
+            BEGIN_MARKER if begin.is_some() => {
+                bail!("the hook has more than one ai-memory-wikisync block; fix it by hand");
+            }
+            BEGIN_MARKER => begin = Some(offset),
+            END_MARKER if begin.is_none() || end.is_some() => {
+                bail!("the hook has an end marker without a begin marker; fix it by hand");
+            }
+            END_MARKER => end = Some(line_end),
+            _ => {}
         }
+        offset = line_end;
+    }
+
+    let Some(begin) = begin else {
         return Ok(None);
     };
-    let Some(end) = text[begin..].find(END_MARKER).map(|end| begin + end) else {
-        bail!("the hook's ai-memory-wikisync block has no end marker; fix it by hand");
-    };
-    let end = text[end..]
-        .find('\n')
-        .map_or(text.len(), |newline| end + newline + 1);
-    if text[end..].contains(BEGIN_MARKER) {
-        bail!("the hook has more than one ai-memory-wikisync block; fix it by hand");
-    }
+    let end =
+        end.context("the hook's ai-memory-wikisync block has no end marker; fix it by hand")?;
     Ok(Some((begin, end)))
 }
 
@@ -511,8 +520,10 @@ mod tests {
     #[test]
     fn a_foreign_hook_is_kept_unless_appended_to_with_a_shell_shebang() {
         let (_tmp, root) = repo();
-        let foreign = "#!/usr/bin/env bash\necho other hook\n";
-        fs::write(hook_of(&root), foreign).unwrap();
+        let foreign = format!(
+            "#!/usr/bin/env bash\r\necho '{BEGIN_MARKER}'\r\necho other hook\r\necho '{END_MARKER}'\r\n"
+        );
+        fs::write(hook_of(&root), &foreign).unwrap();
         let mut args = install_args(&root.join("docs/wiki"));
         let err = install(&args).unwrap_err().to_string();
         assert!(err.contains("--append"), "{err}");
@@ -521,14 +532,48 @@ mod tests {
         args.append = true;
         install(&args).unwrap();
         let text = fs::read_to_string(hook_of(&root)).unwrap();
-        assert!(text.starts_with(foreign), "{text}");
-        assert!(text.contains(BEGIN_MARKER), "{text}");
+        assert!(text.starts_with(&foreign), "{text}");
+        for marker in [BEGIN_MARKER, END_MARKER] {
+            assert_eq!(text.lines().filter(|line| line.trim() == marker).count(), 1);
+        }
         // Appending again replaces the block instead of adding a second.
         install(&args).unwrap();
         assert_eq!(fs::read_to_string(hook_of(&root)).unwrap(), text);
 
         uninstall(&root.join("docs/wiki"), None).unwrap();
         assert_eq!(fs::read_to_string(hook_of(&root)).unwrap(), foreign);
+    }
+
+    #[test]
+    fn managed_marker_lines_accept_lf_or_crlf_and_a_final_line_without_newline() {
+        for newline in ["\n", "\r\n"] {
+            let prefix = format!("#!/bin/sh{newline}echo '{END_MARKER}'{newline}");
+            let block = format!("{BEGIN_MARKER}{newline}echo old{newline}{END_MARKER}");
+            let text = format!("{prefix}{block}");
+            assert_eq!(
+                block_range(&text).unwrap(),
+                Some((prefix.len(), text.len()))
+            );
+            let replacement = format!("{BEGIN_MARKER}\necho new\n{END_MARKER}\n");
+            assert_eq!(
+                merge_hook(Some(&text), &replacement, false).unwrap(),
+                format!("{prefix}{replacement}")
+            );
+        }
+    }
+
+    #[test]
+    fn managed_marker_lines_refuse_unpaired_or_duplicate_markers() {
+        let block = format!("{BEGIN_MARKER}\n{END_MARKER}\n");
+        for malformed in [
+            format!("{BEGIN_MARKER}\n"),
+            format!("{END_MARKER}\n{block}"),
+            format!("{BEGIN_MARKER}\n{block}"),
+            format!("{block}{block}"),
+            format!("{block}{END_MARKER}\n"),
+        ] {
+            assert!(block_range(&malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]
