@@ -287,6 +287,59 @@ async fn human_server_fields_are_inert(
 }
 
 #[tokio::test]
+async fn show_uses_the_same_workspace_filter_for_the_server_and_checkouts() {
+    let root = tempfile::tempdir().unwrap();
+    for workspace in ["team", "other"] {
+        let path = root.path().join(workspace);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(
+            path.join(".ai-memory.toml"),
+            format!("workspace = \"{workspace}\"\nproject = \"fixture\"\n"),
+        )
+        .unwrap();
+    }
+
+    let fixture = Fixture::start(|_| {
+        Router::new().route(
+            "/api/v1/projects",
+            any(|axum::extract::Query(query): axum::extract::Query<Value>| async move {
+                assert_eq!(query["workspace"], "team");
+                Json(json!([{"workspace_name": "team", "project_name": "fixture", "page_count": 2}]))
+            }),
+        )
+    })
+    .await;
+    for workspace in ["team", " \tteam "] {
+        let output = cli(
+            root.path(),
+            &fixture.url,
+            &["show", "--json", "--workspace", workspace],
+        )
+        .await;
+        assert!(output.status.success(), "{output:?}");
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let projects = document["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1, "{document}");
+        assert_eq!(projects[0]["workspace"], "team");
+        assert_eq!(projects[0]["project"], "fixture");
+        assert_eq!(projects[0]["page_count"], 2);
+    }
+
+    let output = cli(
+        root.path(),
+        &fixture.url,
+        &["show", "--json", "--workspace", " \t "],
+    )
+    .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--workspace was passed empty"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
 async fn workstreams_labels_an_explicit_project_id_instead_of_the_checkout_project() {
     let root = tempfile::tempdir().unwrap();
     git2::Repository::init(root.path()).unwrap();

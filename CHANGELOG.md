@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Made `ai-memory show --workspace` match local checkouts when the workspace
+  name has surrounding whitespace. Blank filters now report an error.
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
