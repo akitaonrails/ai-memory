@@ -330,6 +330,13 @@ pub enum Command {
     AutoImprove(AutoImproveArgs),
     /// Manually finalize the latest open session for one agent in this project.
     FinalizeSession(FinalizeSessionArgs),
+    /// Emit an archive/restore lifecycle event for one native session.
+    ///
+    /// `archive` posts a synthetic `session-end`; `restore` posts a
+    /// `session-start` with `source=resume` and `reopen_only=1`, which reopens
+    /// an existing ended session without creating an unknown one.
+    #[command(name = "session-event")]
+    SessionEvent(SessionEventArgs),
     /// Recover history a server outage missed: drain the local hook spool,
     /// replay degraded-run transcripts through the hook backfill path, and
     /// finish managed runs whose transcript import failed. Safe to re-run.
@@ -3086,6 +3093,26 @@ pub struct FinalizeSessionArgs {
     #[arg(long, requires = "session_id")]
     pub reopen: bool,
     /// Emit a JSON summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `session-event`.
+#[derive(Debug, Args)]
+pub struct SessionEventArgs {
+    /// Lifecycle transition: `archive` sends session-end, `restore` reopens.
+    #[arg(long, value_parser = ["archive", "restore"])]
+    pub action: String,
+    /// Agent wire name (codex, grok, pi, omp, kimi-code, mcode, …).
+    #[arg(long)]
+    pub agent: String,
+    /// Native harness session identifier.
+    #[arg(long)]
+    pub session_id: String,
+    /// Working directory the session ran in, used for scope resolution.
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// Emit a JSON result.
     #[arg(long)]
     pub json: bool,
 }

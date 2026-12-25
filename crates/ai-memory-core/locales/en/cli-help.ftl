@@ -304,6 +304,13 @@ cli-help-root-hook-capture-assistant-help = { "Opt in to assistant/Stop capture:
 cli-help-root-hook-expected-profile-help = { "Fail closed unless this repository resolves to exactly this server profile. A generated plugin that forwards a server-profile repository to the native hook (rather than dropping it) passes the profile name it read from the marker here; the native hook re-resolves the route from the cwd and, if it is not exactly this profile, emits nothing rather than delivering to the install default or a different profile (#2122, #992). A value is a validated profile name, never a token" }
 cli-help-root-hook-chain-command-b64-help = { "Base64-encoded user `statusLine` command to chain after observing an Antigravity CLI `statusline` payload. Receives the exact stdin bytes and its stdout, stderr and exit code are forwarded untouched (#2486)" }
 cli-help-root-hook-drain-about = { "Hidden hook spool drainer used by native session-end hooks" }
+cli-help-root-session-event-about = { "Emit an archive/restore lifecycle event for one native session" }
+cli-help-root-session-event-long-about = { "Emit an archive/restore lifecycle event for one native session.\u000A\u000A`archive` posts a synthetic `session-end`; `restore` posts a `session-start` with `source=resume` and `reopen_only=1`, which reopens an existing ended session without creating an unknown one." }
+cli-help-root-session-event-action-help = { "Lifecycle transition: `archive` sends session-end, `restore` reopens" }
+cli-help-root-session-event-agent-help = { "Agent wire name (codex, grok, pi, omp, kimi-code, mcode, …)" }
+cli-help-root-session-event-session-id-help = { "Native harness session identifier" }
+cli-help-root-session-event-cwd-help = { "Working directory the session ran in, used for scope resolution" }
+cli-help-root-session-event-json-help = { "Emit a JSON result" }
 cli-help-root-service-host-about = { "Hidden Windows background host the logon entry `setup` installs starts: it runs `serve` with no console window and restarts it after a failure" }
 cli-help-root-service-host-supervise-help = { "Run the supervisor in this process instead of starting it detached" }
 cli-help-root-render-plugins-about = { "Generate the marketplace plugins under `plugins/` and their catalogs (maintainer tool: `bin/release` and the drift test call it)" }

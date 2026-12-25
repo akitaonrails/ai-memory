@@ -61,6 +61,15 @@ pub struct HookIngestOptions {
     pub retain_ingest_key: bool,
     /// An opted-in live assistant excerpt may refresh an existing end job.
     pub refresh_late_reply: bool,
+    /// Explicitly resume an ended session: clear the persisted end stamp,
+    /// summary-page pointer and end watermark before admitting the observation.
+    /// Only the router sets this for `SessionStart` with `source=resume` or an
+    /// integration's reopen-only lifecycle event.
+    pub reopen_session: bool,
+    /// Never create a session for this event when the id is unknown. Used by
+    /// integration restore calls so restoring a session ai-memory never saw
+    /// cannot create an empty session row.
+    pub ignore_unknown_session: bool,
 }
 
 /// Commands accepted by the writer thread.

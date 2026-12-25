@@ -105,6 +105,10 @@ pub enum HookSessionAdmission {
     },
     /// A terminal event named no persisted session and created nothing.
     InvalidMissingEnd,
+    /// A reopen-only event named no persisted session and created nothing.
+    /// Integration restore calls use this so restoring a session ai-memory
+    /// never captured cannot create an empty session row.
+    IgnoredUnknown,
     /// A terminal event named a persisted session in a different scope and
     /// from a different or missing cwd, so it is not that session's end. A
     /// same-cwd end is admitted in the session's own scope instead. Mirrors
@@ -4665,7 +4669,7 @@ pub fn admit_hook_session_event_with_options(
         params![session.id.as_bytes()],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
     ).optional()?;
-    let (owner, ended_at, ended_count, stored_cwd, scope) = match existing {
+    let (owner, mut ended_at, ended_count, stored_cwd, scope) = match existing {
         Some((ws, project, agent, owner, ended_at, ended_count, cwd, stored_origin)) => {
             // Corrupt owners fail closed, including for Any recovery. Owner
             // and agent identify WHO the session belongs to, so a mismatch
@@ -4741,6 +4745,10 @@ pub fn admit_hook_session_event_with_options(
             tx.commit()?;
             return Ok(HookSessionAdmission::InvalidMissingEnd);
         }
+        None if options.ignore_unknown_session => {
+            tx.commit()?;
+            return Ok(HookSessionAdmission::IgnoredUnknown);
+        }
         None => {
             validate_identity_storage_key(session.actor_user.as_deref(), "session owner")?;
             if !owner_filter.admits(session.actor_user.as_deref()) {
@@ -4789,6 +4797,20 @@ pub fn admit_hook_session_event_with_options(
         agent_kind: session.agent_kind,
         owner,
     };
+    if options.reopen_session && !session_end && ended_at.is_some() {
+        // An explicit resume turns the persisted lifecycle back to open. Clear
+        // the summary pointer too: while the session is live, the raw capture
+        // must not look like a completed, prunable summary (the prune guard
+        // keys on `summary_page_id` and the end watermark).
+        tx.execute(
+            "UPDATE sessions \
+             SET ended_at = NULL, summary_page_id = NULL, ended_observation_count = 0 \
+             WHERE id = ?1 AND ended_at IS NOT NULL",
+            params![session.id.as_bytes()],
+        )?;
+        clear_abandoned_sweep_claim(&tx, &session.id)?;
+        ended_at = None;
+    }
     if session_end
         && ended_at.is_some()
         && !crate::reader::session_has_substantive_work_after_watermark(
@@ -5262,6 +5284,20 @@ fn idle_end_sessions_inner(
                     results.push(IdleEndResult::Lost);
                     continue;
                 }
+                // The idle end is a real session end: record the same terminal
+                // observation a harness SessionEnd would have appended, then
+                // move the end watermark over it. The summary page was built
+                // from the pre-end digest; the terminal row is still available
+                // to consolidation and any later page regeneration.
+                insert_idle_session_end_observation(&tx, candidate, *now_us)?;
+                tx.execute(
+                    "UPDATE sessions \
+                     SET ended_observation_count = ( \
+                         SELECT COUNT(*) FROM observations WHERE session_id = ?1 \
+                     ) \
+                     WHERE id = ?1",
+                    params![candidate.session_id.as_bytes()],
+                )?;
                 audit_with_detail(
                     &tx,
                     "idle_session_end",
@@ -5325,6 +5361,18 @@ fn idle_end_sessions_inner(
                     end_lifecycle_only_session_in_tx(&tx, &candidate.session_id, Some(*now_us))?;
                 match outcome {
                     LifecycleOnlyEndOutcome::Ended { .. } => {
+                        // Boundary-only sessions still emit a terminal
+                        // observation, matching the real SessionEnd path; the
+                        // watermark covers the row we just appended.
+                        insert_idle_session_end_observation(&tx, candidate, *now_us)?;
+                        tx.execute(
+                            "UPDATE sessions \
+                             SET ended_observation_count = ( \
+                                 SELECT COUNT(*) FROM observations WHERE session_id = ?1 \
+                             ) \
+                             WHERE id = ?1",
+                            params![candidate.session_id.as_bytes()],
+                        )?;
                         // The auto-end audit is its own row in the stamp's
                         // transaction, distinct from the
                         // `release_lifecycle_only_handoff` row the handoff
@@ -5360,6 +5408,34 @@ fn idle_end_sessions_inner(
         results.push(result);
     }
     Ok(results)
+}
+
+/// Append the terminal observation an idle auto-end stands in for. The
+/// summary page has already been built from the pre-end digest, so the body
+/// stays compact and names the trigger; `ended_observation_count` is moved
+/// over the new row by the caller in the same transaction.
+fn insert_idle_session_end_observation(
+    conn: &Connection,
+    candidate: &IdleEndCandidate,
+    now_us: i64,
+) -> StoreResult<ObservationId> {
+    insert_observation_row(
+        conn,
+        &NewObservation {
+            session_id: candidate.session_id,
+            workspace_id: candidate.workspace_id,
+            project_id: candidate.project_id,
+            kind: ObservationKind::SessionEnd,
+            extension: None,
+            source_event: None,
+            title: ObservationKind::SessionEnd.as_str().to_string(),
+            body: "reason: idle".to_string(),
+            importance: 7,
+            occurred_at: Some(now_us),
+            file_path: None,
+            trust_class: None,
+        },
+    )
 }
 
 fn active_managed_run_sessions(conn: &Connection) -> StoreResult<HashSet<SessionId>> {
@@ -16237,9 +16313,9 @@ pub(crate) mod tests {
             | HookSessionAdmission::EndOpen { session, .. }
             | HookSessionAdmission::ReEnd { session, .. }
             | HookSessionAdmission::AlreadyEnded { session } => session,
-            HookSessionAdmission::InvalidMissingEnd | HookSessionAdmission::InvalidScopedEnd => {
-                panic!("expected admitted session")
-            }
+            HookSessionAdmission::InvalidMissingEnd
+            | HookSessionAdmission::InvalidScopedEnd
+            | HookSessionAdmission::IgnoredUnknown => panic!("expected admitted session"),
         }
     }
 

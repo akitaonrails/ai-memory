@@ -304,6 +304,13 @@ cli-help-root-hook-capture-assistant-help = { "Habilitar captura do assistente/S
 cli-help-root-hook-expected-profile-help = { "Falhar de forma segura a menos que este repositório resolva exatamente para este perfil de servidor. Um plugin gerado que encaminha um repositório de perfil de servidor para o hook nativo (em vez de descartá-lo) passa aqui o nome do perfil que leu do marcador; o hook nativo resolve a rota novamente a partir do cwd e, se não for exatamente este perfil, não emite nada em vez de entregar ao servidor padrão da instalação ou a um perfil diferente (#2122, #992). Um valor é um nome de perfil validado, nunca um token" }
 cli-help-root-hook-chain-command-b64-help = { "Comando `statusLine` do usuário, codificado em Base64, para executar após observar um payload `statusline` do Antigravity CLI. Recebe os mesmos bytes de stdin e tem stdout, stderr e código de saída encaminhados sem alterações (#2486)" }
 cli-help-root-hook-drain-about = { "Processo interno de envio do spool usado pelos hooks nativos de fim de sessão" }
+cli-help-root-session-event-about = { "Emitir um evento de ciclo de vida de arquivamento/restauração para uma sessão nativa" }
+cli-help-root-session-event-long-about = { "Emitir um evento de ciclo de vida de arquivamento/restauração para uma sessão nativa.\u000A\u000A`archive` envia um `session-end` sintético; `restore` envia um `session-start` com `source=resume` e `reopen_only=1`, que reabre uma sessão encerrada existente sem criar uma desconhecida." }
+cli-help-root-session-event-action-help = { "Transição de ciclo de vida: `archive` envia session-end, `restore` reabre" }
+cli-help-root-session-event-agent-help = { "Nome de fio do agente (codex, grok, pi, omp, kimi-code, mcode, …)" }
+cli-help-root-session-event-session-id-help = { "Identificador de sessão do harness nativo" }
+cli-help-root-session-event-cwd-help = { "Diretório de trabalho em que a sessão rodou, usado para resolver o escopo" }
+cli-help-root-session-event-json-help = { "Emitir um resultado JSON" }
 cli-help-root-service-host-about = { "Host de segundo plano oculto do Windows iniciado pela entrada de logon instalada por `setup`: executa `serve` sem janela de console e reinicia após falha" }
 cli-help-root-service-host-supervise-help = { "Executar o supervisor neste processo em vez de iniciá-lo em segundo plano" }
 cli-help-root-render-plugins-about = { "Gerar plugins de marketplace em `plugins/` e seus catálogos (ferramenta de manutenção chamada por `bin/release` e pelo teste de divergência)" }

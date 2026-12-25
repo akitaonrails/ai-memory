@@ -170,6 +170,11 @@ pub struct HookQuery {
     /// clients; older servers ignore it — both directions keep today's
     /// behavior.
     pub ingest_key: Option<String>,
+    /// Integration-only restore signal: reopen an existing ended session and
+    /// ignore the event when no session with that id exists. Never creates a
+    /// session. Set by `ai-memory session-event --action restore`; ordinary
+    /// harness hooks leave it absent and rely on `SessionStart source=resume`.
+    pub reopen_only: Option<String>,
     /// Opt-in for durable ingest keys (`ingest_retain=1`), set by the importer
     /// when replaying an external corpus. A truthy value tells the server to
     /// retain this event's ingest key for the imported session's lifetime
@@ -293,6 +298,11 @@ pub struct HookEnvelope {
     /// command). The server still gates on its own `capture_assistant` config
     /// before honoring it (#196).
     pub capture_assistant_requested: bool,
+    /// Explicitly reopen an existing ended session while admitting this event.
+    /// True for `SessionStart source=resume` and integration `reopen_only=1`.
+    pub reopen_ended_session: bool,
+    /// Integration restore that must not create a missing session.
+    pub reopen_only: bool,
     /// Durable-body cap for an assistant excerpt the server accepted onto this
     /// Stop (`assistant_excerpt_max_bytes`, clamped), set only by
     /// `apply_assistant_backstop`. `None` keeps the per-event default cap
@@ -366,6 +376,8 @@ impl std::fmt::Debug for HookEnvelope {
                 "capture_assistant_requested",
                 &self.capture_assistant_requested,
             )
+            .field("reopen_ended_session", &self.reopen_ended_session)
+            .field("reopen_only", &self.reopen_only)
             .field("extension", &self.extension)
             .field("source_event", &self.source_event)
             // Client-controlled and only loosely shaped at this point (parsed
@@ -1074,6 +1086,13 @@ impl HookEnvelope {
         let auto_handoff_off = query_flag_falsy(query.auto_handoff.as_deref());
         let consolidate_off = query_flag_falsy(query.consolidate.as_deref());
         let capture_assistant_requested = query_flag_truthy(query.capture_assistant.as_deref());
+        let reopen_only = query_flag_truthy(query.reopen_only.as_deref());
+        let session_start_resume = event == HookEvent::SessionStart
+            && raw
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|source| source.trim().eq_ignore_ascii_case("resume"));
+        let reopen_ended_session = reopen_only || session_start_resume;
         let extension = normalize_extension_name(query.extension.as_deref());
         let source_event = extension.as_ref().and_then(|_| {
             let raw_source = query
@@ -1175,6 +1194,8 @@ impl HookEnvelope {
             auto_handoff_off,
             consolidate_off,
             capture_assistant_requested,
+            reopen_ended_session,
+            reopen_only,
             assistant_excerpt_cap: None,
             ingest_key,
             ingest_retain,

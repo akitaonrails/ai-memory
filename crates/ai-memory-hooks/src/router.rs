@@ -7618,6 +7618,8 @@ async fn process_authorized(
                 display_name.clone(),
                 ai_memory_store::HookIngestOptions {
                     retain_ingest_key: env.ingest_retain,
+                    reopen_session: env.reopen_ended_session,
+                    ignore_unknown_session: env.reopen_only,
                     // Only the double opt-in backstop sets this cap. Other
                     // Stops can carry error details rather than a reply.
                     refresh_late_reply: env.assistant_excerpt_cap.is_some()
@@ -7645,7 +7647,8 @@ async fn process_authorized(
                         );
                     }
                     HookSessionAdmission::InvalidMissingEnd
-                    | HookSessionAdmission::InvalidScopedEnd => {}
+                    | HookSessionAdmission::InvalidScopedEnd
+                    | HookSessionAdmission::IgnoredUnknown => {}
                 }
                 break (admission, log_title, ingest_guard);
             }
@@ -7723,6 +7726,14 @@ async fn process_authorized(
                 session = %session_id,
                 agent = %env.agent.as_str(),
                 "ignoring SessionEnd naming a different scope than its session"
+            );
+            return Ok(HookProcessingOutcome::IgnoredEnd);
+        }
+        HookSessionAdmission::IgnoredUnknown => {
+            info!(
+                session = %session_id,
+                agent = %env.agent.as_str(),
+                "ignoring reopen-only event for an unknown session"
             );
             return Ok(HookProcessingOutcome::IgnoredEnd);
         }
@@ -28553,6 +28564,112 @@ pub(crate) mod tests {
                 .is_none(),
             "recovery must commit the summary file left by the interrupted request"
         );
+    }
+
+    #[tokio::test]
+    async fn session_start_with_resume_source_reopens_an_ended_session() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sid = "44444444-4444-4444-4444-444444444444";
+        let session_id: SessionId = sid.parse().unwrap();
+        let fire = |event: &str, source: Option<&str>| {
+            let mut body = serde_json::json!({ "session_id": sid });
+            if let Some(source) = source {
+                body["source"] = serde_json::Value::String(source.into());
+            }
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: event.into(),
+                    agent: Some("codex".into()),
+                    ..Default::default()
+                },
+                body,
+            )
+        };
+
+        process(&state, fire("user-prompt-submit", None), None, Vec::new())
+            .await
+            .unwrap();
+        process(&state, fire("session-end", None), None, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .reader
+                .session_end_disposition(
+                    session_id,
+                    state.workspace_id,
+                    state.project_id,
+                    AgentKind::Codex,
+                )
+                .await
+                .unwrap(),
+            ai_memory_store::SessionEndDisposition::AlreadyEnded
+        );
+
+        process(
+            &state,
+            fire("session-start", Some("resume")),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        let (ended_at, summary_page_id): (Option<i64>, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT ended_at, summary_page_id FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            ended_at.is_none(),
+            "SessionStart source=resume must clear persisted ended_at"
+        );
+        assert!(
+            summary_page_id.is_none(),
+            "reopen must clear the old summary-page pointer"
+        );
+        assert_eq!(
+            state
+                .reader
+                .session_end_disposition(
+                    session_id,
+                    state.workspace_id,
+                    state.project_id,
+                    AgentKind::Codex,
+                )
+                .await
+                .unwrap(),
+            ai_memory_store::SessionEndDisposition::Open
+        );
+    }
+
+    #[tokio::test]
+    async fn reopen_only_start_ignores_an_unknown_session_without_creating_it() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sid = "unknown-reopen-only-session";
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-start".into(),
+                agent: Some("codex".into()),
+                reopen_only: Some("1".into()),
+                ..Default::default()
+            },
+            serde_json::json!({ "session_id": sid, "source": "resume" }),
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                rusqlite::params![SessionId::from_native(sid).as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "reopen-only must never create a missing session");
     }
 
     // Issue #152: an agent that resumes an ended session under the same id

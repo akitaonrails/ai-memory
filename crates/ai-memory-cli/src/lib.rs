@@ -251,6 +251,7 @@ async fn dispatch(
         Command::AutoImproveReport(args) => commands::auto_improve_report::run(&config, args).await,
         Command::AutoImprove(args) => commands::auto_improve::run(&config, args).await,
         Command::FinalizeSession(args) => commands::finalize_session::run(&config, args).await,
+        Command::SessionEvent(args) => commands::session_event::run(&config, args).await,
         Command::Recover(args) => {
             let exit_code = commands::recovery::run(&config, args).await?;
             if exit_code != 0 {

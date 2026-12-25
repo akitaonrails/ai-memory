@@ -527,6 +527,15 @@ async fn idle_end_reopens_the_handoff_a_lifecycle_only_session_claimed() {
             .unwrap()
             .is_none()
     );
+    let observations = store.reader.observations_for_session(sid).await.unwrap();
+    assert_eq!(
+        observations
+            .iter()
+            .filter(|o| o.kind == ObservationKind::SessionEnd)
+            .count(),
+        1,
+        "idle auto-end must append the same terminal observation a SessionEnd hook records"
+    );
     // The auto-end audit is its OWN row, distinct from the handoff release's
     // `release_lifecycle_only_handoff` row: an operator looking for the
     // automatic end sees exactly one idle_session_end row, with the tick's
@@ -1646,18 +1655,26 @@ async fn idle_end_counts_the_same_observation_population_as_the_digest() {
         vec![IdleEndResult::EndedSubstantive],
         "digest/counter and CAS count the same population; nothing raced"
     );
-    // The watermark covers BOTH observations, not only the in-scope row.
+    // The watermark covers the two work observations plus the synthetic
+    // SessionEnd the idle end appended, not only the in-scope row.
     let conn = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
-    let ended_count: i64 = conn
+    let (ended_count, session_end_rows): (i64, i64) = conn
         .query_row(
-            "SELECT COALESCE(ended_observation_count, -1) FROM sessions WHERE id = ?1",
+            "SELECT COALESCE(ended_observation_count, -1), \
+                    (SELECT COUNT(*) FROM observations \
+                     WHERE session_id = ?1 AND kind = 'session-end') \
+             FROM sessions WHERE id = ?1",
             rusqlite::params![sid.as_bytes()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     assert_eq!(
-        ended_count, 2,
-        "the watermark counts the whole session population"
+        session_end_rows, 1,
+        "the idle end must record one terminal SessionEnd observation"
+    );
+    assert_eq!(
+        ended_count, 3,
+        "the watermark counts the whole session population including the terminal observation"
     );
 }
 
