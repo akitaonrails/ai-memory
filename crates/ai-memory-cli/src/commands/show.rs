@@ -20,7 +20,7 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use crate::cli::{
     InstallInstructionsArgs, InstallSkillsAgent, RunArgs, RunHarnessChoice, ShowArgs,
 };
-use crate::commands::{install_instructions, project_registry};
+use crate::commands::{install_instructions, list_projects, project_registry};
 use crate::config::{Config, DEFAULT_WORKSPACE};
 use crate::http_client::ServerEndpoint;
 
@@ -146,19 +146,14 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
             )
         );
     }
+    let workspace_filter = list_projects::normalize_workspace_filter(args.workspace.as_deref())?;
     let root = std::env::current_dir()
         .context(i18n.text("cli-profile-reading-the-current-directory"))?
         .canonicalize()
         .context(i18n.text("cli-show-canonicalizing-the-current-directory"))?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
-    let candidates = collect_candidates(
-        config,
-        &endpoint,
-        &root,
-        args.workspace.as_deref(),
-        !args.no_scan,
-    )
-    .await;
+    let candidates =
+        collect_candidates(config, &endpoint, &root, workspace_filter, !args.no_scan).await;
     let harnesses = available_harnesses(config);
 
     if args.json {
@@ -230,7 +225,7 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
     let harness = harnesses[harness_index];
 
     let (target, workspace, project, renamed) = if let Some(name) = new_project {
-        let workspace = args.workspace.as_deref().unwrap_or(DEFAULT_WORKSPACE);
+        let workspace = workspace_filter.unwrap_or(DEFAULT_WORKSPACE);
         let target = create_project(i18n, &root, &name, workspace, harness, &config.runtime_env)?;
         (target, workspace.to_owned(), name, None)
     } else {
@@ -316,7 +311,7 @@ async fn collect_candidates(
     scan: bool,
 ) -> Vec<Candidate> {
     let i18n = &config.i18n;
-    let rows: Option<Vec<ProjectRow>> = match crate::commands::list_projects::fetch_project_rows(
+    let rows: Option<Vec<ProjectRow>> = match list_projects::fetch_project_rows(
         endpoint,
         workspace_filter,
     )

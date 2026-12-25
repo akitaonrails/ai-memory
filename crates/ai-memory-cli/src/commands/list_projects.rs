@@ -47,16 +47,22 @@ async fn fetch_sorted(
     endpoint: &ServerEndpoint,
     workspace: Option<&str>,
 ) -> Result<Vec<ProjectRow>> {
-    // An unset shell variable must not turn a filtered report into a list
-    // of every workspace. Only omitting the flag requests that listing.
-    if workspace.is_some_and(|name| name.trim().is_empty()) {
+    let workspace = normalize_workspace_filter(workspace)?;
+    let mut rows = fetch_project_rows(endpoint, workspace).await?;
+    sort_rows(&mut rows);
+    Ok(rows)
+}
+
+/// Normalize the workspace filter before using it for server or checkout rows.
+pub(super) fn normalize_workspace_filter(workspace: Option<&str>) -> Result<Option<&str>> {
+    let workspace = workspace.map(str::trim);
+    // Only omitting the flag requests a listing of every workspace.
+    if workspace.is_some_and(str::is_empty) {
         anyhow::bail!(
             "--workspace was passed empty. Provide a workspace name or omit --workspace to list all workspaces."
         );
     }
-    let mut rows = fetch_project_rows(endpoint, workspace).await?;
-    sort_rows(&mut rows);
-    Ok(rows)
+    Ok(workspace)
 }
 
 /// The server's project listing, from `/api/v1/projects` or, when that route
@@ -65,7 +71,6 @@ pub(crate) async fn fetch_project_rows(
     endpoint: &ServerEndpoint,
     workspace: Option<&str>,
 ) -> Result<Vec<ProjectRow>> {
-    let workspace = workspace.map(str::trim).filter(|value| !value.is_empty());
     let query = workspace.map_or_else(Vec::new, |workspace| vec![("workspace", workspace)]);
     match get_json::<Vec<ProjectRow>>(endpoint, WEB_PROJECTS_PATH, &query).await {
         Ok(rows) => Ok(rows),
