@@ -1299,6 +1299,7 @@ pub(crate) struct TokenUsagePanel {
     pub next_href: String,
     pub observation_offset: usize,
     pub observation_limit: usize,
+    pub observation_body_max_chars: Option<usize>,
     pub count: u64,
     pub input: String,
     pub output: String,

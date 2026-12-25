@@ -973,6 +973,29 @@ async fn session_timeline_body_cap_is_adjustable_and_carried() {
     assert!(scrubber.contains("name=\"body_max_chars\" value=\"16384\""));
     assert!(html.contains("?at=1&amp;limit=1&amp;body_max_chars=16384#obs-1\""));
 
+    // A plain GET submit replaces the query string with the form's fields.
+    let call_form = html
+        .split_once("id=\"call-query\"")
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0;
+    let fields = ["tab", "offset", "limit", "body_max_chars"].map(|name| {
+        let (_, rest) = call_form
+            .split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap_or_else(|| panic!("missing {name} in token-usage form: {call_form}"));
+        let (value, _) = rest.split_once('"').unwrap();
+        format!("{name}={value}")
+    });
+    let (status, submitted) = get(
+        &web,
+        &format!("{base}?{}&calls_sort=recent", fields.join("&")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(submitted.contains("TAIL-MARKER") && !submitted.contains("body truncated"));
+
     // Out-of-range caps clamp to the API's bounds; a blank one is the default.
     let (_, html) = get(&web, &format!("{base}?limit=1&body_max_chars=5")).await;
     assert!(

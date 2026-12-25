@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept the session timeline's observation body length when submitting the
+  token-usage search form without JavaScript.
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
