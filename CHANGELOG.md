@@ -35,6 +35,18 @@ version in [`docs/changelog/`](docs/changelog/):
   `api.search` and `api.searchExplain` for one or more projects. The server
   applies the filters before ranking and limiting results. (#2492, #3209)
 
+- Added a pause of queued session consolidation when no LLM provider can
+  answer and at least one is out of service: the connection cannot be opened,
+  or a gateway answers `503` with `Retry-After` and the error type
+  `llm_unavailable`. A fallback chain that was down for a moment used to end
+  the session's consolidation at the first failure. The queue now waits, tries
+  again by itself, and spends one attempt per outage, except when a model may
+  have received the request: then every try is spent. A single provider that
+  refuses connections uses this pause too, instead of the per-session backoff.
+  `[consolidation] outage_pause_initial_secs` (default `60`) sets the first
+  pause, which doubles up to `outage_pause_max_secs` (default `600`); `0` in
+  either key turns it off. (#3254)
+
 ### Changed
 
 - Updated the CLI's TOML editor to `toml_edit` 0.25. The Codex and Grok

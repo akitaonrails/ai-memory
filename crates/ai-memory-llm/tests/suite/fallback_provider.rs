@@ -437,3 +437,139 @@ mod quota {
         assert!(!format!("{:?}", chain.candidate_health()).contains("credit balance"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// A provider that is out of service: a gateway with no backend, or a refused
+// connection.
+// ---------------------------------------------------------------------------
+
+mod outage {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use ai_memory_llm::types::ChatRequest;
+    use ai_memory_llm::{Candidate, FallbackLlmProvider, LlmError, LlmProvider};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{closed_port_url, compat_provider, ok_response_body};
+
+    const NO_BACKEND: &str =
+        r#"{"error":{"type":"llm_unavailable","message":"SENTINEL_PRIVATE_BODY"}}"#;
+    const QUOTA: &str = r#"{"error":{"code":"insufficient_quota"}}"#;
+
+    async fn answering(response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn failing(status: u16, body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status)
+            .insert_header("retry-after", "120")
+            .set_body_raw(body.as_bytes(), "application/json")
+    }
+
+    fn chain(urls: &[String]) -> FallbackLlmProvider {
+        FallbackLlmProvider::new(
+            urls.iter()
+                .map(|url| {
+                    let provider = Arc::new(compat_provider(url, "model", 1));
+                    Candidate::new("openai-compat", "model", provider)
+                })
+                .collect(),
+        )
+    }
+
+    async fn ask(chain: &FallbackLlmProvider) -> Result<String, LlmError> {
+        chain
+            .complete(ChatRequest::user_prompt("hi"))
+            .await
+            .map(|response| response.text)
+    }
+
+    /// The retry hint keeps the primary out of the chain; it never delays the
+    /// fallback.
+    #[tokio::test]
+    async fn a_gateway_without_a_backend_hands_the_request_over_at_once() {
+        let primary = answering(failing(503, NO_BACKEND)).await;
+        let working =
+            answering(ResponseTemplate::new(200).set_body_json(ok_response_body("fallback"))).await;
+        let chain = chain(&[primary.uri(), working.uri()]);
+        let started = Instant::now();
+        for _ in 0..2 {
+            assert_eq!(ask(&chain).await.unwrap(), "fallback");
+        }
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let primary = primary.received_requests().await.unwrap();
+        let working = working.received_requests().await.unwrap();
+        assert_eq!(primary.len(), 1, "the open circuit skips the primary");
+        assert_eq!(working.len(), 2);
+        assert_eq!(primary[0].method, working[0].method);
+    }
+
+    /// Control: a rejected request is not an outage and stays with the primary.
+    #[tokio::test]
+    async fn a_rejected_request_never_reaches_the_fallback() {
+        let primary = answering(failing(400, NO_BACKEND)).await;
+        let working =
+            answering(ResponseTemplate::new(200).set_body_json(ok_response_body("fallback"))).await;
+        let error = ask(&chain(&[primary.uri(), working.uri()]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.http_status(), Some(400));
+        assert_eq!(error.provider_outage(), None);
+        assert!(working.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Each row is a fallback behind a primary with no backend, and whether
+    /// that fallback's model may have received the request.
+    #[tokio::test]
+    async fn a_chain_with_every_candidate_out_reports_the_outage() {
+        let primary = answering(failing(503, NO_BACKEND)).await;
+        let slow = answering(
+            ResponseTemplate::new(200)
+                .set_body_json(ok_response_body("late"))
+                .set_delay(Duration::from_secs(3)),
+        )
+        .await;
+        let quota = answering(failing(429, QUOTA)).await;
+        let limited = answering(failing(429, r#"{"error":{"type":"rate_limit_error"}}"#)).await;
+        let overloaded = answering(failing(503, "")).await;
+        for (fallback, refused) in [
+            (primary.uri(), true),
+            (closed_port_url().await, true),
+            (quota.uri(), true),
+            (limited.uri(), true),
+            (slow.uri(), false),
+            (overloaded.uri(), false),
+        ] {
+            let chain = chain(&[primary.uri(), fallback]);
+            let error = ask(&chain).await.unwrap_err();
+            let outage = error.provider_outage().expect("the chain is out");
+            assert_eq!((outage.attempted, outage.refused), (2, refused), "{error}");
+            assert!(outage.retry_after.unwrap() <= Duration::from_secs(120));
+            assert!(outage.retry_after.unwrap() > Duration::from_secs(20));
+            assert!(!error.is_transient(), "no in-place retry of a whole chain");
+            assert!(!format!("{error:?}").contains("SENTINEL"), "{error:?}");
+
+            // With both circuits open the outage is known without a request.
+            let skipped = ask(&chain).await.unwrap_err().provider_outage().unwrap();
+            assert_eq!((skipped.attempted, skipped.refused), (0, true));
+        }
+    }
+
+    /// Control: overloads without the error type are not an outage.
+    #[tokio::test]
+    async fn untyped_overloads_are_not_an_outage() {
+        let overloaded = answering(failing(503, "")).await;
+        let error = ask(&chain(&[overloaded.uri(), overloaded.uri()]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.class(), "all-candidates-failed");
+        assert_eq!(error.provider_outage(), None);
+    }
+}

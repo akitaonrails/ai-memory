@@ -277,6 +277,7 @@ where
     T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
 {
     let mut attempt = 1;
+    let mut maybe_received = None;
     loop {
         match complete_structured_with_operation_id::<T>(llm, request.clone(), operation_id.clone())
             .await
@@ -297,8 +298,19 @@ where
                 );
                 tokio::time::sleep(wait).await;
                 attempt += 1;
+                if maybe_received.is_none() && !e.refused_before_model() {
+                    maybe_received = Some(e);
+                }
             }
-            Err(e) => return Err(e),
+            // An outage tells the queue that repeating the request is free.
+            // That is not so when an earlier try may have reached the model,
+            // and even brought it down: report that failure instead.
+            Err(e) => {
+                return Err(match maybe_received {
+                    Some(first) if e.provider_outage().is_some() => first,
+                    _ => e,
+                });
+            }
         }
     }
 }
@@ -7849,6 +7861,147 @@ mod tests {
             CONSOLIDATION_LLM_MAX_ATTEMPTS as usize,
             "must stop at the attempt budget, not retry forever"
         );
+    }
+
+    /// Fails with each scripted error in turn.
+    struct FailingLlm(std::sync::Mutex<std::collections::VecDeque<LlmError>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingLlm {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+        fn model(&self) -> &str {
+            "test"
+        }
+        async fn complete(
+            &self,
+            _request: ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            unreachable!("consolidation uses structured output")
+        }
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            Err(self.0.lock().unwrap().pop_front().expect("at most 3 calls"))
+        }
+    }
+
+    /// The retries must not hide a try that may have reached the model behind
+    /// the outage that followed it.
+    #[tokio::test]
+    async fn an_outage_does_not_hide_a_try_that_may_have_been_received() {
+        #[derive(Clone, Copy, Debug)]
+        enum Try {
+            Status(u16),
+            NoBackend,
+            Refused,
+            Timeout,
+        }
+        use Try::{NoBackend, Refused, Status, Timeout};
+
+        // Accepts connections in its backlog and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        let fail = async |step: Try| match step {
+            Status(status) => LlmError::Provider {
+                status,
+                body: String::new(),
+                retry_after: None,
+            },
+            NoBackend => LlmError::Provider {
+                status: 503,
+                body: r#"{"error":{"type":"llm_unavailable"}}"#.into(),
+                retry_after: Some(Duration::ZERO),
+            },
+            Refused | Timeout => {
+                let url = match step {
+                    // Nothing can listen on port 0, so the connect itself fails.
+                    Refused => "http://127.0.0.1:0".to_owned(),
+                    _ => silent_url.clone(),
+                };
+                ai_memory_llm::OpenAiCompatProvider::new(url, None, "test")
+                    .unwrap()
+                    .with_timeout_secs(1)
+                    .complete(ChatRequest::user_prompt("hi"))
+                    .await
+                    .unwrap_err()
+            }
+        };
+        for (tries, status, class, outage) in [
+            (
+                [Status(502), NoBackend, NoBackend],
+                Some(502),
+                "provider",
+                false,
+            ),
+            (
+                [Status(502), Refused, Refused],
+                Some(502),
+                "provider",
+                false,
+            ),
+            ([Timeout, Refused, Refused], None, "http", false),
+            (
+                [Status(502), Status(500), NoBackend],
+                Some(502),
+                "provider",
+                false,
+            ),
+            // The other way round, and with the outage in between.
+            (
+                [NoBackend, Status(502), NoBackend],
+                Some(502),
+                "provider",
+                false,
+            ),
+            (
+                [NoBackend, Refused, Status(502)],
+                Some(502),
+                "provider",
+                false,
+            ),
+            // Without a final outage the last failure is reported, as before.
+            (
+                [Status(502), NoBackend, Status(500)],
+                Some(500),
+                "provider",
+                false,
+            ),
+            // Nothing reached a model: the outage itself is reported.
+            ([NoBackend, Refused, Refused], None, "http", true),
+            ([Refused, NoBackend, NoBackend], Some(503), "provider", true),
+            (
+                [Status(429), NoBackend, NoBackend],
+                Some(503),
+                "provider",
+                true,
+            ),
+        ] {
+            let mut errors = std::collections::VecDeque::new();
+            for step in tries {
+                errors.push_back(fail(step).await);
+            }
+            let error = complete_structured_with_retry::<ConsolidatedPage>(
+                &FailingLlm(std::sync::Mutex::new(errors)),
+                ChatRequest::user_prompt("consolidate"),
+                ai_memory_llm::LlmOperationId::default(),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (
+                    error.http_status(),
+                    error.class(),
+                    error.provider_outage().is_some()
+                ),
+                (status, class, outage),
+                "{tries:?}"
+            );
+        }
     }
 
     /// A provider hint replaces the fixed delay, clamped to the same ceiling

@@ -261,6 +261,8 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | `chunk_input_tokens` | `0` (off) | `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS` | Per-stage map-reduce packing target in the same approximate token unit as `max_input_tokens`; every call stays under the `max_input_tokens` ceiling, and the pipeline runs only when the projection would lose evidence. |
 | `input_token_safety_margin` | `0.8` (`DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN`) | `AI_MEMORY_CONSOLIDATION__INPUT_TOKEN_SAFETY_MARGIN` | Multiplier on the input budget, above 0 and at most 1. |
 | `output_language` | unset (follows the input's dominant language) | `AI_MEMORY_CONSOLIDATION__OUTPUT_LANGUAGE` | Force the natural language of generated memory prose (for example `English`); evidence, code and paths stay verbatim. At most 40 characters, single line. |
+| `outage_pause_initial_secs` | `60` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_INITIAL_SECS` | First pause of the session consolidation queue when no provider can answer and at least one is out of service; it doubles with each further outage in a row. `0` turns the pause off. |
+| `outage_pause_max_secs` | `600` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_MAX_SECS` | Longest such pause, provider retry hints included. `0` turns the pause off. |
 
 ## `[auto_improve]`
 

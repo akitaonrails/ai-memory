@@ -28,7 +28,7 @@ use jiff::Timestamp;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::error::{FailoverClass, LlmError, LlmResult};
+use crate::error::{FailoverClass, LlmError, LlmResult, ProviderOutage};
 use crate::health::CandidateHealth;
 use crate::provider::LlmProvider;
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
@@ -83,6 +83,8 @@ struct CandidateState {
     /// Why the circuit was last opened, for health reporting.
     circuit_reason: Option<FailoverClass>,
     circuit_transport_unreachable: bool,
+    /// The circuit was opened by a provider that was out of service.
+    circuit_outage: bool,
 }
 
 struct CandidateEntry {
@@ -93,6 +95,12 @@ struct CandidateEntry {
 struct CandidateFailure {
     description: String,
     quota_until: Option<Instant>,
+    /// When the candidate is eligible again.
+    until: Option<Instant>,
+    /// The candidate is out of service ([`LlmError::provider_outage`]).
+    outage: bool,
+    /// This call cannot have reached the candidate's model.
+    refused: bool,
 }
 
 /// Ordered LLM provider fallback chain.
@@ -172,6 +180,7 @@ impl FallbackLlmProvider {
             state.circuit_open_until = None;
             state.circuit_reason = None;
             state.circuit_transport_unreachable = false;
+            state.circuit_outage = false;
         }
         let previous = self
             .last_selected
@@ -220,6 +229,7 @@ impl FallbackLlmProvider {
                     state.circuit_open_until = Some(deadline);
                     state.circuit_reason = Some(class);
                     state.circuit_transport_unreachable = err.is_transport_unreachable();
+                    state.circuit_outage = err.provider_outage().is_some();
                 }
             }
             cooldown.is_some() && !circuit_was_open
@@ -278,24 +288,24 @@ impl FallbackLlmProvider {
                 err.class()
             ),
         };
-        let quota_until = match self.cooldown_for(err) {
-            Some((FailoverClass::QuotaExhausted, delay)) => {
-                let state = entry
-                    .state
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let deadline = Instant::now() + delay;
-                Some(
-                    state
-                        .circuit_open_until
-                        .map_or(deadline, |open| open.max(deadline)),
-                )
-            }
-            _ => None,
-        };
+        let until = self.cooldown_for(err).map(|(_, delay)| {
+            let state = entry
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let deadline = Instant::now() + delay;
+            state
+                .circuit_open_until
+                .map_or(deadline, |open| open.max(deadline))
+        });
+        let quota_exhausted = err.is_quota_exhausted();
+        let outage = err.provider_outage().is_some();
         CandidateFailure {
             description,
-            quota_until,
+            quota_until: until.filter(|_| quota_exhausted),
+            until,
+            outage,
+            refused: err.refused_before_model(),
         }
     }
 
@@ -321,6 +331,9 @@ impl FallbackLlmProvider {
                 ),
                 quota_until: (state.circuit_reason == Some(FailoverClass::QuotaExhausted))
                     .then_some(until),
+                until: Some(until),
+                outage: state.circuit_outage,
+                refused: true,
             },
             state.circuit_transport_unreachable,
         ))
@@ -337,13 +350,29 @@ impl FallbackLlmProvider {
         } else {
             None
         };
+        let outage = failures
+            .iter()
+            .any(|failure| failure.outage)
+            .then(|| ProviderOutage {
+                attempted,
+                refused: failures.iter().all(|failure| failure.refused),
+                retry_after: failures
+                    .iter()
+                    .filter_map(|failure| failure.until)
+                    .min()
+                    .map(|until| until.saturating_duration_since(Instant::now())),
+            });
         let summary = failures
             .into_iter()
             .map(|failure| failure.description)
             .collect::<Vec<_>>()
             .join("; ");
         if transport_unreachable {
-            LlmError::FallbackTransportUnreachable { attempted, summary }
+            LlmError::FallbackTransportUnreachable {
+                attempted,
+                summary,
+                outage,
+            }
         } else if let Some((first, last)) = quota_until {
             let now = Instant::now();
             LlmError::FallbackQuotaExhausted {
@@ -353,7 +382,11 @@ impl FallbackLlmProvider {
                 restart_retry_after: last.saturating_duration_since(now),
             }
         } else {
-            LlmError::AllCandidatesFailed { attempted, summary }
+            LlmError::AllCandidatesFailed {
+                attempted,
+                summary,
+                outage,
+            }
         }
     }
 }
@@ -855,7 +888,9 @@ mod tests {
             .await
             .expect_err("every candidate failed");
         match &err {
-            LlmError::AllCandidatesFailed { attempted, summary } => {
+            LlmError::AllCandidatesFailed {
+                attempted, summary, ..
+            } => {
                 assert_eq!(*attempted, 2);
                 assert!(summary.contains("primary/m1"));
                 assert!(summary.contains("secondary/m2"));

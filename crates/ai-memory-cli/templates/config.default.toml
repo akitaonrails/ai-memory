@@ -709,6 +709,14 @@ max_output_tokens = 32000
 # dominant language of the input. Evidence quotes, code, identifiers and paths
 # always stay verbatim. A short single-line language name, at most 40 characters.
 # output_language = "English"
+#
+# When no provider can answer and at least one is out of service (refused
+# connection, or a gateway's 503 with Retry-After and the error type
+# llm_unavailable), queued session consolidation pauses for this long. The pause doubles with each
+# further outage in a row, up to the maximum, which also caps the provider's
+# retry hint. 0 in either key turns the pause off.
+# outage_pause_initial_secs = 60
+# outage_pause_max_secs = 600
 
 # Auto-improvement reviewer.
 #

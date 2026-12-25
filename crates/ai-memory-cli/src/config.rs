@@ -2194,6 +2194,13 @@ pub struct ConsolidationSettings {
     /// identifiers, file paths, and raw session history always stay verbatim in
     /// their original language. (#2185)
     pub output_language: Option<String>,
+    /// First pause of the session consolidation queue when no provider can
+    /// answer and at least one is out of service; it doubles with each further
+    /// outage in a row. `0` turns the pause off.
+    pub outage_pause_initial_secs: u64,
+    /// Longest such pause, provider retry hints included. `0` turns the pause
+    /// off.
+    pub outage_pause_max_secs: u64,
 }
 
 impl Default for ConsolidationSettings {
@@ -2206,6 +2213,8 @@ impl Default for ConsolidationSettings {
             input_token_safety_margin:
                 ai_memory_consolidate::DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN,
             output_language: None,
+            outage_pause_initial_secs: 60,
+            outage_pause_max_secs: 600,
         }
     }
 }
@@ -7922,6 +7931,31 @@ max_input_tokens = {tokens}
                 "unexpected error: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn outage_pause_defaults_load_and_round_trip() {
+        let load = |keys: &str| {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("config.toml");
+            std::fs::write(&path, format!("[consolidation]\n{keys}")).unwrap();
+            let settings = Config::load(Some(&path), Some(tmp.path().to_path_buf()))
+                .unwrap()
+                .consolidation;
+            let written = serde_json::to_value(&settings).unwrap();
+            let settings: ConsolidationSettings = serde_json::from_value(written).unwrap();
+            (
+                settings.outage_pause_initial_secs,
+                settings.outage_pause_max_secs,
+            )
+        };
+        assert_eq!(load(""), (60, 600));
+        assert_eq!(
+            load("outage_pause_initial_secs = 5\noutage_pause_max_secs = 1800\n"),
+            (5, 1_800)
+        );
+        assert_eq!(load("outage_pause_initial_secs = 0\n"), (0, 600));
+        assert_eq!(load("outage_pause_max_secs = 0\n"), (60, 0));
     }
 
     #[test]

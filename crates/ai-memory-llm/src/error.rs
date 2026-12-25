@@ -7,6 +7,23 @@ use thiserror::Error;
 /// Result alias used throughout the LLM crate.
 pub type LlmResult<T> = Result<T, LlmError>;
 
+/// Error type a gateway puts in a `503` when no backend can take the request.
+const NO_BACKEND_ERROR_TYPE: &str = "llm_unavailable";
+
+/// The provider, or every candidate of a fallback chain, is out of service.
+/// See [`LlmError::provider_outage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderOutage {
+    /// Providers actually contacted; `0` when every circuit was already open.
+    pub attempted: usize,
+    /// No model can have received the request, so repeating it is free. False
+    /// when a candidate of the chain timed out or failed in some other way
+    /// that the request itself may have caused.
+    pub refused: bool,
+    /// How long until a provider is worth contacting again, when known.
+    pub retry_after: Option<Duration>,
+}
+
 /// Errors raised by LLM providers.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -91,6 +108,8 @@ pub enum LlmError {
         /// Bounded `provider/model: class[ status]` summary, one entry per
         /// attempt, joined with `"; "`.
         summary: String,
+        /// Set when at least one candidate was out of service.
+        outage: Option<ProviderOutage>,
     },
 
     /// The chain was exhausted solely by transient HTTP transport errors
@@ -101,6 +120,8 @@ pub enum LlmError {
         attempted: usize,
         /// Redacted candidate labels and error categories.
         summary: String,
+        /// Set when at least one candidate was out of service.
+        outage: Option<ProviderOutage>,
     },
 
     /// Every candidate reported exhausted quota or still has a quota circuit open.
@@ -209,6 +230,43 @@ impl LlmError {
             || matches!(self, Self::Http(error) if self.is_transient() && error.status().is_none())
     }
 
+    /// Whether this failure says that the provider is out of service, rather
+    /// than something about the request: the connection could not be opened, or
+    /// a gateway answered `503` with a retry hint and the error type
+    /// `llm_unavailable`. A fallback chain is out when all its candidates
+    /// failed and at least one of them did so in that way.
+    ///
+    /// Any other `503` is not an outage: it may be a passing overload.
+    #[must_use]
+    pub fn provider_outage(&self) -> Option<ProviderOutage> {
+        let retry_after = match self {
+            Self::AllCandidatesFailed { outage, .. }
+            | Self::FallbackTransportUnreachable { outage, .. } => return *outage,
+            Self::Http(error) if error.is_connect() => None,
+            Self::Provider {
+                status: 503,
+                body,
+                retry_after: Some(delay),
+            } if self.is_transient() && reports_no_backend(body) => Some(*delay),
+            _ => return None,
+        };
+        Some(ProviderOutage {
+            attempted: 1,
+            refused: true,
+            retry_after,
+        })
+    }
+
+    /// Whether the provider turned the request down before any model could
+    /// receive it: an outage, a rate limit, or exhausted credit or quota.
+    /// Anything else, such as a timeout or a `502`, leaves that open.
+    #[must_use]
+    pub fn refused_before_model(&self) -> bool {
+        self.provider_outage().is_some_and(|outage| outage.refused)
+            || self.http_status() == Some(429)
+            || self.is_quota_exhausted()
+    }
+
     /// Whether the provider reported exhausted credit, quota or billing, or
     /// a disabled account. See [`FailoverClass::QuotaExhausted`].
     #[must_use]
@@ -278,6 +336,12 @@ impl LlmError {
             Self::FallbackQuotaExhausted { .. } => "fallback-quota-exhausted",
         }
     }
+}
+
+/// Reads only `error.type`; no part of the body leaves this function.
+fn reports_no_backend(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|body| body["error"]["type"] == NO_BACKEND_ERROR_TYPE)
 }
 
 impl From<serde_json::Error> for LlmError {
@@ -379,6 +443,7 @@ mod tests {
             !LlmError::AllCandidatesFailed {
                 attempted: 2,
                 summary: String::new(),
+                outage: None,
             }
             .is_transient()
         );
@@ -433,6 +498,7 @@ mod tests {
                 LlmError::AllCandidatesFailed {
                     attempted: 1,
                     summary: String::new(),
+                    outage: None,
                 },
                 "all-candidates-failed",
             ),
@@ -495,6 +561,46 @@ mod tests {
         assert!(!LlmError::Auth("expired".into()).should_fail_over());
         assert!(!LlmError::Schema("bad".into()).should_fail_over());
         assert_eq!(FailoverClass::QuotaExhausted.as_str(), "quota-exhausted");
+    }
+
+    #[test]
+    fn only_a_typed_503_with_a_retry_hint_is_an_outage() {
+        const NO_BACKEND: &str = r#"{"error":{"type":"llm_unavailable","message":"no node"}}"#;
+        let hint = Some(Duration::from_secs(5));
+        let outage = |status, body: &str, retry_after| {
+            LlmError::Provider {
+                status,
+                body: body.into(),
+                retry_after,
+            }
+            .provider_outage()
+        };
+        assert_eq!(
+            outage(503, NO_BACKEND, hint),
+            Some(ProviderOutage {
+                attempted: 1,
+                refused: true,
+                retry_after: hint,
+            })
+        );
+        for (status, body, retry_after) in [
+            (503, NO_BACKEND, None),
+            (502, NO_BACKEND, hint),
+            (429, NO_BACKEND, hint),
+            (503, "", hint),
+            (503, "llm_unavailable", hint),
+            (503, r#"{"error":{"message":"llm_unavailable"}}"#, hint),
+            (503, r#"{"error":{"type":"overloaded_error"}}"#, hint),
+            // Exhausted quota keeps its own, longer pause.
+            (
+                503,
+                r#"{"error":{"type":"llm_unavailable","code":"insufficient_quota"}}"#,
+                hint,
+            ),
+        ] {
+            assert_eq!(outage(status, body, retry_after), None, "{status} {body}");
+        }
+        assert_eq!(LlmError::Auth("expired".into()).provider_outage(), None);
     }
 
     #[test]
