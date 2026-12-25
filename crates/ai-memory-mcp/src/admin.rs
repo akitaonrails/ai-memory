@@ -20257,6 +20257,34 @@ mod tests {
         assert_ne!(new_token, original_token, "rotate must change the secret");
     }
 
+    /// Before any user exists the multi-user gate lets every tier through, so
+    /// the handler's own root check is what refuses anonymous and User-level
+    /// callers. Control: root reaches the lookup and gets 404.
+    #[tokio::test]
+    async fn rename_api_credential_requires_root_before_any_user_exists() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let uri = format!(
+            "/admin/api-credentials/{}",
+            ai_memory_core::ApiCredentialId::new()
+        );
+        let body = serde_json::json!({"label": "renamed"});
+        let anonymous = Request::builder()
+            .method("PATCH")
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let anonymous = router.clone().oneshot(anonymous).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        for (token, status) in [
+            ("user-token", StatusCode::FORBIDDEN),
+            ("root-token", StatusCode::NOT_FOUND),
+        ] {
+            let (got, _) = admin_call(&router, "PATCH", &uri, token, Some(body.clone())).await;
+            assert_eq!(got, status, "{token}");
+        }
+    }
+
     #[tokio::test]
     async fn rename_api_credential_renames_any_active_key_for_root_only() {
         let (_tmp, _store, router) = user_admin_dual_auth_router_with_store("root-token");
