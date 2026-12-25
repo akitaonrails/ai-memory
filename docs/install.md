@@ -1314,6 +1314,13 @@ On Unix, the helper uses a trusted `setsid` launcher when available and falls
 back to a separate process group otherwise; Windows uses detached/breakaway
 process flags. The spool is capped, so a permanently undrained backlog is
 eventually pruned rather than unbounded, but old undelivered events can be lost.
+At the 10,000-file cap the native hook queues no new event. It makes one direct
+delivery attempt, bounded at 200 ms, and when that fails it leaves the
+transcript data the event carried (token usage, Antigravity prompts and
+replies) unread, so a later event sends it once the spool has room. An
+Antigravity reply comes back only with a later `Stop` of the same turn, and a
+`Stop` whose prompts the full spool also refused skips the direct attempt, so
+that reply is neither sent twice nor ahead of its prompt.
 
 Native hook drains drop an event after 8 failed passes by default, including
 passes when the server is unreachable. Set `max_attempts = 0` under

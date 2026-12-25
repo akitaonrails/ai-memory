@@ -277,6 +277,7 @@ Cells without an explicit address occupy the next column, starting at A in
 each row.
 An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
+A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
 A shared-string cell with no value stays blank in its column. A nonempty
 index must still point to an entry in the shared-string table.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
@@ -298,6 +299,8 @@ the pronunciation in `<rt>` so words remain searchable.
 WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
+SRT position and style blocks that start with `{\`, such as `{\an8}` and
+`{\i1}`, are dropped; other text in braces stays in the transcript.
 
 ## Safety contract
 

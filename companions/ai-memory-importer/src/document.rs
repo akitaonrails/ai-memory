@@ -1193,6 +1193,13 @@ fn extract_xlsx_sheet_with_limit(
                             })?
                             .as_str(),
                     )
+                } else if kind.as_deref() == Some("b") {
+                    // Stored as 1 or 0, shown as TRUE or FALSE in the sheet.
+                    Cow::Owned(match raw.as_str() {
+                        "1" => "TRUE".to_owned(),
+                        "0" => "FALSE".to_owned(),
+                        other => xlsx_cell_text(other),
+                    })
                 } else {
                     Cow::Owned(xlsx_cell_text(&raw))
                 };
@@ -1377,7 +1384,16 @@ fn append_transcript_markup(
         if webvtt {
             output.push_str(&htmlize::unescape(text));
         } else {
-            output.push_str(text);
+            // Subtitle tools store position and style in `{\an8}` blocks that
+            // players apply instead of showing. Other braces are cue text.
+            let mut rest = text;
+            while let Some((before, block)) = rest.split_once("{\\")
+                && let Some((_, after)) = block.split_once('}')
+            {
+                output.push_str(before);
+                rest = after;
+            }
+            output.push_str(rest);
         }
     };
     let mut rest = line;
@@ -2621,6 +2637,24 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_boolean_cells_read_as_true_and_false() {
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="b"><v>1</v></c>
+              <c r="B1" t="b"><f>A1=2</f><v>0</v></c>
+              <c r="C1"><v>1</v></c>
+              <c r="D1" t="b"/>
+              <c r="E1"><v>0</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        assert_eq!(output, "    TRUE\tFALSE\t1\t\t0\n");
+    }
+
+    #[test]
     fn xlsx_explicit_empty_row_preserves_spacing() {
         for empty_row in [r#"<row r="2"></row>"#, r#"<row r="2"/>"#] {
             let sheet = format!(
@@ -3240,6 +3274,25 @@ mod tests {
         assert_eq!(
             extract_transcript(b"<B>Text</B>", true).unwrap().trim(),
             "<B>Text</B>"
+        );
+    }
+
+    #[test]
+    fn srt_drops_position_override_blocks() {
+        let input = concat!(
+            "1\n00:00:01,000 --> 00:00:02,000\n",
+            "{\\an8}Above <i>{\\i1}the{\\i0}</i> speaker\n\n",
+            "2\n00:00:03,000 --> 00:00:04,000\n",
+            "Set {name} in {\\unclosed\n",
+        );
+        assert_eq!(
+            extract_transcript(input.as_bytes(), false).unwrap().trim(),
+            "Above the speaker\n\nSet {name} in {\\unclosed"
+        );
+        let vtt = b"WEBVTT\n\n00:01.000 --> 00:02.000\n{\\an8}Literal\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "{\\an8}Literal"
         );
     }
 
