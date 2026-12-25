@@ -16,7 +16,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed page titles taken from an HTML comment. A page without a `title:` whose
   body opened with a commented template (`<!--`, `# Template`, `-->`) was
   indexed as "Template" instead of its own heading, and the duplicate-page
-  check compared new pages by that text.
+  check compared new pages by that text. An existing page keeps its stored title
+  until it is next written. (#3255)
 
 ## [3.8.2] - 2026-12-24
 
