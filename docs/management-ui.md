@@ -37,8 +37,8 @@ hashing, capability gates, and the same SQLite database. It adds no identity
 provider, credential format, authentication implementation, or database schema.
 
 The existing `root` role is labeled Admin and `user` is labeled User. Admins
-create users, change roles, reset passwords, disable/enable accounts, issue and
-revoke keys, and inspect or purge any session. Users inspect their own and shared
+create users, change roles, reset passwords, disable/enable accounts, issue,
+rename and revoke keys, and inspect or purge any session. Users inspect their own and shared
 legacy sessions, purge exactly owned sessions with current project write access,
 change passwords, and manage their own keys. The last-enabled-root safeguard
 remains in force. New users must replace the temporary password before using

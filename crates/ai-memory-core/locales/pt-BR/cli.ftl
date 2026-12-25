@@ -310,6 +310,8 @@ cli-install-hooks-warning-this-install-uses-script-hooks-which-post-directly-and
 cli-api-key-creating-api-credential = criando credencial de API
 cli-api-key-listing-api-credentials = listando credenciais de API
 cli-api-key-no-api-credentials = (nenhuma credencial de API)
+cli-api-key-renaming-api-credential = renomeando credencial de API
+cli-api-key-renamed-api-key = ✓ chave de API '{ $value0 }' renomeada para '{ $value1 }'
 cli-api-key-rotating-api-credential = renovando credencial de API
 cli-api-key-revoking-api-credential = revogando credencial de API
 cli-api-key-revoked-api-key = ✓ chave de API '{ $value0 }' revogada

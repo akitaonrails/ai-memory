@@ -27,6 +27,14 @@ version in [`docs/changelog/`](docs/changelog/):
   scope no capture has opened yet, and `403` without naming the project when
   the caller cannot read it. (#3144)
 
+- Added a way to rename an API key without changing its secret. With
+  `serve --enable-self-service-keys`, a signed-in user renames their own active
+  keys with `PATCH /management/v1/credentials/{id}`; the root bearer renames
+  any active key with `ai-memory api-key rename <id> --label <label>` or
+  `PATCH /admin/api-credentials/{id}`. The `/manage` console has a rename form
+  on both key lists. The label is trimmed and must be 1 to 128 characters.
+  (#3257)
+
 ### Changed
 
 - Updated the MCP SDK to rmcp 3.16. The HTTP transport now rejects requests

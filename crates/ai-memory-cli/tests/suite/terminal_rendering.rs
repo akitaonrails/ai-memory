@@ -5,7 +5,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use axum::routing::any;
+use axum::routing::{any, patch};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
@@ -145,6 +145,10 @@ fn assert_human(output: &Output, success: bool, replacements: usize) {
     &["api-key", "add", "--username", "user", "--label", "label"],
     "/admin/api-credentials", json!({"credential": {"id": TEXT, "user_id": "user",
         "label": TEXT, "created_at": 0}, "token": TEXT}), 3)]
+#[case::api_key_rename(
+    &["api-key", "rename", "key", "--label", "label"], "/admin/api-credentials/key",
+    json!({"credential": {"id": TEXT, "user_id": "user", "label": TEXT,
+        "created_at": 0}}), 2)]
 #[case::api_key_rotate(
     &["api-key", "rotate", "key", "--yes"], "/admin/api-credentials/key/rotate",
     json!({"credential": {"id": TEXT, "user_id": "user", "label": TEXT,
@@ -284,6 +288,29 @@ async fn human_server_fields_are_inert(
         true,
         replacements,
     );
+}
+
+#[tokio::test]
+async fn api_key_rename_patches_only_the_trimmed_label() {
+    let fixture = Fixture::start(|_| {
+        Router::new().route(
+            "/admin/api-credentials/key",
+            patch(|Json(request): Json<Value>| async move {
+                assert_eq!(request, json!({ "label": "laptop" }));
+                Json(json!({"credential": {"id": "key", "user_id": "user",
+                    "label": "laptop", "created_at": 0}}))
+            }),
+        )
+    })
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let output = cli(
+        root.path(),
+        &fixture.url,
+        &["api-key", "rename", "key", "--label", " laptop "],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[tokio::test]

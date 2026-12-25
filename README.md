@@ -712,8 +712,8 @@ Two opt-in HTTP surfaces build on the same browser sign-in, and both are off
 by default. `serve --enable-session-management` lets signed-in users inspect
 sessions and purge the ones they own
 ([`docs/session-management.md`](docs/session-management.md)).
-`serve --enable-self-service-keys` lets them issue and revoke their own `aim_`
-API keys ([`docs/self-service-keys.md`](docs/self-service-keys.md)).
+`serve --enable-self-service-keys` lets them issue, rename and revoke their
+own `aim_` API keys ([`docs/self-service-keys.md`](docs/self-service-keys.md)).
 
 ## Security
 

@@ -125,6 +125,26 @@ pub fn rotate_api_credential(
     Ok(rows > 0)
 }
 
+/// Change the label of an unrevoked credential, leaving its secret and every
+/// other field alone. With `owner` set, only that user's credential matches.
+/// Returns whether a row changed.
+///
+/// # Errors
+/// SQL failures.
+pub fn rename_api_credential(
+    conn: &Connection,
+    id: ApiCredentialId,
+    owner: Option<UserId>,
+    label: &str,
+) -> StoreResult<bool> {
+    let rows = conn.execute(
+        "UPDATE api_credentials SET label = ?1 \
+         WHERE id = ?2 AND revoked_at IS NULL AND (?3 IS NULL OR user_id = ?3)",
+        params![label, id.as_bytes(), owner.as_ref().map(UserId::as_bytes)],
+    )?;
+    Ok(rows > 0)
+}
+
 /// Revoke, ending the OAuth connections signed in with the key (and dropping
 /// its unused codes). Idempotent.
 ///
@@ -812,6 +832,61 @@ mod tests {
                 .is_none()
         );
         assert!(token_hash_exists(&conn, &hash).unwrap());
+    }
+
+    #[test]
+    fn rename_changes_only_the_label_of_an_active_key_of_the_given_owner() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        let [owner, other] = ["owner", "other"].map(|username| {
+            let mut user = NewUser {
+                username: username.into(),
+                name: None,
+                email: None,
+            };
+            user.validate().unwrap();
+            users::insert_human_user(&conn, &user, UserRole::User, Some("phc"), false).unwrap()
+        });
+        let [target, sibling, foreign, revoked] =
+            [(owner, 1u8), (owner, 2), (other, 3), (owner, 4)].map(|(user, byte)| {
+                let id = ApiCredentialId::new();
+                insert_api_credential(&conn, id, user, "before", &[byte; 32], Some("aim_x"))
+                    .unwrap();
+                id
+            });
+        conn.execute(
+            "UPDATE api_credentials SET last_used_at = 123, expires_at = ?1",
+            [i64::MAX],
+        )
+        .unwrap();
+        assert!(revoke_api_credential(&mut conn, revoked).unwrap());
+        let rows = || {
+            [target, sibling, foreign, revoked]
+                .map(|id| find_api_credential(&conn, id).unwrap().unwrap())
+        };
+        let mut expected = rows();
+
+        // Another owner, a revoked key and an unknown id match nothing.
+        for (id, user) in [
+            (foreign, Some(owner)),
+            (revoked, Some(owner)),
+            (revoked, None),
+            (ApiCredentialId::new(), Some(owner)),
+            (ApiCredentialId::new(), None),
+        ] {
+            assert!(!rename_api_credential(&conn, id, user, "refused").unwrap());
+        }
+        assert_eq!(rows(), expected);
+
+        // Controls: the owner renames their key, and no owner means any key.
+        assert!(rename_api_credential(&conn, target, Some(owner), "mine").unwrap());
+        assert!(rename_api_credential(&conn, foreign, None, "by admin").unwrap());
+        expected[0].label = "mine".into();
+        expected[2].label = "by admin".into();
+        assert_eq!(rows(), expected);
+        let auth = find_active_user_by_token_hash(&conn, &[1u8; 32], 0).unwrap();
+        assert!(auth.is_some(), "the secret still authenticates");
     }
 
     #[test]

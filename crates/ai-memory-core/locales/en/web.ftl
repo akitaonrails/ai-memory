@@ -594,6 +594,7 @@ web-key-label = Key label
 web-issue-mcp-key = Issue MCP key
 web-active = Active
 web-revoked = Revoked
+web-rename = Rename
 web-revoke = Revoke
 web-connect-your-coding-agent-with-a-personal-api-key-browser-passwords-and-session-cooki = Connect your coding agent with a personal API key. Browser passwords and session cookies cannot authenticate MCP.
 web-remote-mcp-endpoint = Remote MCP endpoint:

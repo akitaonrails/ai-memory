@@ -939,6 +939,12 @@ pub(crate) enum WriteCmd {
         preview: Option<String>,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    RenameApiCredential {
+        id: ApiCredentialId,
+        owner: Option<UserId>,
+        label: String,
+        reply: oneshot::Sender<StoreResult<bool>>,
+    },
     RevokeApiCredential {
         id: ApiCredentialId,
         reply: oneshot::Sender<StoreResult<bool>>,
@@ -4453,6 +4459,29 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Change the label of an unrevoked native API credential. With `owner`
+    /// set, only that user's credential matches; the check and the write are
+    /// one statement. Returns whether a credential was renamed.
+    ///
+    /// # Errors
+    /// Writer closed / SQL.
+    pub async fn rename_api_credential(
+        &self,
+        id: ApiCredentialId,
+        owner: Option<UserId>,
+        label: String,
+    ) -> StoreResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RenameApiCredential {
+            id,
+            owner,
+            label,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Revoke a native API credential and end the OAuth connections signed in
     /// with it. Idempotent.
     ///
@@ -6787,6 +6816,15 @@ fn worker_loop(
             WriteCmd::TouchOAuthGrant { grant_id, reply } => {
                 let result = crate::oauth::touch_grant(&conn, crate::reader::now_us(), grant_id);
                 send_or_warn(reply, result, "touch_oauth_grant");
+            }
+            WriteCmd::RenameApiCredential {
+                id,
+                owner,
+                label,
+                reply,
+            } => {
+                let result = api_credentials::rename_api_credential(&conn, id, owner, &label);
+                send_or_warn(reply, result, "rename_api_credential");
             }
             WriteCmd::RevokeApiCredential { id, reply } => {
                 let result = api_credentials::revoke_api_credential(&mut conn, id);

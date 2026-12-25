@@ -594,6 +594,7 @@ web-key-label = Rótulo da chave
 web-issue-mcp-key = Emitir chave MCP
 web-active = Ativa
 web-revoked = Revogada
+web-rename = Renomear
 web-revoke = Revogar
 web-connect-your-coding-agent-with-a-personal-api-key-browser-passwords-and-session-cooki = Conecte seu agente de programação com uma chave de API pessoal. Senhas do navegador e cookies de sessão não autenticam MCP.
 web-remote-mcp-endpoint = Endpoint MCP remoto:
