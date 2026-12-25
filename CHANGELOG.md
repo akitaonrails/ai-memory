@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved existing post-merge hook commands that mention wikisync's markers.
+  Installing or removing the managed block now matches markers on their own lines.
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed

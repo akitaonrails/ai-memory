@@ -308,9 +308,9 @@ ai-memory-wikisync uninstall-hook --dest docs/wiki [--hooks-dir DIR]
   `--apply`. It never passes `--prefer`, and passes `--propagate-deletes`
   only if it was given at install.
 - It lives between `# >>> ai-memory-wikisync >>>` and
-  `# <<< ai-memory-wikisync <<<`. Re-running `install-hook` replaces that
-  block; `uninstall-hook` removes only the block (and the file, if nothing
-  but a shebang is left).
+  `# <<< ai-memory-wikisync <<<` on their own lines. Re-running `install-hook`
+  replaces that block. `uninstall-hook` removes only the block and also removes
+  the file if only the shebang would remain.
 - The hooks directory is found by walking up from `--dest` to `.git`,
   following a worktree's `gitdir:` file and `commondir`, so one hook serves
   every worktree; `--dest` is written relative to the repository root. If
