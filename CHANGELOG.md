@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed token usage missing from the per-response breakdown when a capture
+  exclusion reduced a tool call to its metadata. The server dropped the token
+  counts that came with the event, and the client had already moved past them,
+  so only the session total was right. It now keeps the counts; the command,
+  arguments and output are still left out. (#3261)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
