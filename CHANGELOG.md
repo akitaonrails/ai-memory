@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Preserved `--project-strategy repo-root` when reapplying Cline hooks.
   Each generated event script keeps its own setting until an explicit
-  `--project-strategy` changes it.
+  `--project-strategy` changes it. (#3285)
 
 ## [3.8.2] - 2026-12-25
 
