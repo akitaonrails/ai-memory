@@ -2911,9 +2911,7 @@ fn merge_existing_toml_server(
     }
     if let Item::Table(table) = existing_item {
         *server.decor_mut() = table.decor().clone();
-        if let Some(position) = table.position() {
-            server.set_position(position);
-        }
+        server.set_position(table.position());
     }
 }
 
@@ -7409,6 +7407,9 @@ mod tests {
         let args = args_with_token(McpClient::Codex);
         let original = "model = \"o4\"\n\
                         \n\
+                        [mcp_servers.docs]\n\
+                        command  = 'docs' # offline\n\
+                        \n\
                         # my memory server\n\
                         [mcp_servers.ai-memory]\n\
                         command = \"/usr/local/bin/ai-memory\"\n\
@@ -7432,7 +7433,7 @@ mod tests {
         codex_upsert_mcp_server(&mut doc, &args).unwrap();
         let first = doc.to_string();
         assert!(
-            first.contains("startup_timeout_sec = 30 # slow laptop"),
+            first.contains("startup_timeout_sec = 30 # slow laptop\ntool_timeout_sec = 120\n"),
             "{first}"
         );
         assert_eq!(
@@ -7451,7 +7452,16 @@ mod tests {
         );
         assert!(toml_entry_value(&first, "headers").is_none(), "{first}");
         assert!(first.contains("[mcp_servers.ai-memory.oauth]"), "{first}");
-        assert!(first.contains("[mcp_servers.other]"), "{first}");
+        let docs = first
+            .find("[mcp_servers.docs]\ncommand  = 'docs' # offline\n")
+            .unwrap();
+        let own = first
+            .find("# my memory server\n[mcp_servers.ai-memory]\n")
+            .unwrap();
+        let other = first
+            .find("[mcp_servers.other]\nurl = \"http://other\"\n")
+            .unwrap();
+        assert!(docs < own && own < other, "{first}");
         assert!(toml_entry_disabled(&first, "ai-memory"));
 
         let mut doc2: toml_edit::DocumentMut = first.parse().unwrap();

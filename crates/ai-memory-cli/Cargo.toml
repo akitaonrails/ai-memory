@@ -96,6 +96,8 @@ serde_json.workspace = true
 subtle.workspace = true
 parking_lot.workspace = true
 toml_edit.workspace = true
+# Keep marker validation on TOML 1.0 for capture-policy parity with the plugins.
+marker-toml = { package = "toml_edit", version = "0.22" }
 sysinfo.workspace = true
 tar.workspace = true
 zip.workspace = true

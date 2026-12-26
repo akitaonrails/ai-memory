@@ -663,7 +663,7 @@ pub(crate) fn inspect_scope_for(
         Ok(None) => {
             if let Some(path) = find_marker_with_home(lookup_cwd, env.home_dir().map(Path::new))
                 && std::fs::read_to_string(path)
-                    .is_ok_and(|text| text.parse::<toml_edit::DocumentMut>().is_err())
+                    .is_ok_and(|text| text.parse::<marker_toml::DocumentMut>().is_err())
             {
                 return empty("invalid");
             }
@@ -684,7 +684,7 @@ pub(crate) fn inspect_scope_for(
     let Some(text) = text else {
         return empty("unreadable");
     };
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+    let Ok(document) = text.parse::<marker_toml::DocumentMut>() else {
         return empty("invalid");
     };
     let route_identity = selection.remote_identity;
@@ -700,7 +700,7 @@ pub(crate) fn inspect_scope_for(
             ("identity", &fields.identity),
             ("identity_style", &fields.identity_style),
         ] {
-            let strict = document.get(key).and_then(toml_edit::Item::as_str);
+            let strict = document.get(key).and_then(marker_toml::Item::as_str);
             if strict != parsed.as_deref()
                 || document
                     .get(key)

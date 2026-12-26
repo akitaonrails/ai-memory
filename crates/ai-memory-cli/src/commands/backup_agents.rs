@@ -1554,10 +1554,10 @@ fn scrub_toml_value(key: Option<&str>, val: &mut toml_edit::Value, sanitizer: &S
             }
         }
         toml_edit::Value::InlineTable(inline) => {
-            if let Some(raw) = inline.preamble().as_str()
+            if let Some(raw) = inline.trailing().as_str()
                 && let Some(scrubbed) = scrub_toml_comments(raw, sanitizer)
             {
-                inline.set_preamble(scrubbed);
+                inline.set_trailing(scrubbed);
                 changed = true;
             }
             for (mut k, v) in inline.iter_mut() {
@@ -1959,6 +1959,18 @@ mod tests {
             scrub_mcp_config(Path::new("config.toml"), &scrubbed, &sc).unwrap();
         assert!(!changed_again);
         assert_eq!(second, scrubbed);
+    }
+
+    #[test]
+    fn scrub_toml_preserves_multiline_inline_table_layout() {
+        let sc = test_sanitizer();
+        let secret = "ghp_FAKEfakeFAKEfakeFAKEfake012345678";
+        let input = format!(
+            "[mcp_servers.demo]\noptions = {{\n  retries  = 3,\n  # old token: {secret}\n}} # keep\n"
+        );
+        let (scrubbed, changed) = scrub_mcp_config(Path::new("config.toml"), &input, &sc).unwrap();
+        assert!(changed);
+        assert_eq!(scrubbed, input.replace(secret, &sc.scrub(secret)));
     }
 
     #[test]

@@ -79,7 +79,7 @@ fn read_capture_config_verbose(marker: &Path) -> Result<CaptureConfig, String> {
     let text =
         String::from_utf8(bytes).map_err(|e| format!("marker file is not valid UTF-8: {e}"))?;
     let document = text
-        .parse::<toml_edit::DocumentMut>()
+        .parse::<marker_toml::DocumentMut>()
         .map_err(|e| format!("invalid TOML: {e}"))?;
     let Some(capture) = document.get("capture") else {
         return Ok(CaptureConfig::default());
@@ -2192,7 +2192,7 @@ mod tests {
     /// Every TOML spelling of `[capture]` the native parser honours, and the
     /// ones it rejects, from the shared fixture the generated TypeScript
     /// reader's Node runtime evidence runs too: a dotted top-level key or a
-    /// quoted table name must not escape either reader, and a shape toml_edit
+    /// quoted table name must not escape either reader, and a shape TOML 1.0
     /// rejects (an inline table, `[[capture]]`) fails closed in both.
     #[test]
     fn capture_section_spellings_match_toml_semantics() {
