@@ -1106,7 +1106,18 @@ fn parse_link_destination(rest: &str) -> Option<(&str, usize)> {
     let trimmed = rest.trim_start();
     let leading = rest.len() - trimmed.len();
     if let Some(after_lt) = trimmed.strip_prefix('<') {
-        let rel_gt = after_lt.find('>')?;
+        // An escaped '>' in a fragment or query is part of the destination.
+        let mut chars = after_lt.char_indices();
+        let rel_gt = loop {
+            let (i, c) = chars.next()?;
+            match c {
+                '>' => break i,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        };
         let after_gt = &after_lt[rel_gt + 1..];
         let rel_paren = closing_paren_after_destination(after_gt)?;
         Some((&after_lt[..rel_gt], leading + 1 + rel_gt + 1 + rel_paren))
@@ -3125,6 +3136,15 @@ mod tests {
             ),
             (r"[doc](notes/plan\)draft.md)", "notes/plan)draft.md"),
             (r"[doc](<notes/plan \(v2\).md>)", "notes/plan (v2).md"),
+            (
+                r"[doc](<notes/with spaces.md#x\>y>)",
+                "notes/with spaces.md",
+            ),
+            (
+                r#"[doc](<notes/query.md?x=a\>b> "title")"#,
+                "notes/query.md",
+            ),
+            (r"[doc](<notes/plan.md#x\\>)", "notes/plan.md"),
             (r"[doc](notes/our\_plan.md)", "notes/our_plan.md"),
             (r"[doc](notes/p\|lan.md)", "notes/p|lan.md"),
             (
