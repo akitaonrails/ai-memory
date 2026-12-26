@@ -158,7 +158,7 @@ fn fingerprints_for_repo_seed(
 }
 
 fn checkpoint(cwd: &Path) -> WorkstreamCheckpoint {
-    let status = git_bytes(cwd, &["status", "--porcelain=v1", "-z"]);
+    let status = status_bytes(cwd);
     let changed_paths = status
         .as_deref()
         .map(parse_status_paths)
@@ -193,10 +193,115 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
+/// The checkout's changes in `git status --porcelain=v1 -z` form, read with
+/// libgit2.
+///
+/// The checkout belongs to whoever writes its `.git` directory, which under
+/// `ai-memory run` includes the confined agent, and this runs on the host
+/// outside the jail. `git status` would run programs that the repository's
+/// own config names: the `core.fsmonitor` command, and the clean filter of
+/// any `filter.<name>` driver an attributes file selects. A `-c` override
+/// can switch off the first but not a filter driver git has no list of, so
+/// the status comes from libgit2, which starts no process: it supports
+/// neither a filesystem monitor nor external filter drivers.
+///
+/// Untracked files are left out under `status.showUntrackedFiles=no` or any
+/// boolean false spelling of it, as `git status` does: git reads a boolean
+/// value first, false as `no` and true as `normal`
+/// (<https://git-scm.com/docs/git-config#Documentation/git-config.txt-statusshowUntrackedFiles>). A repository libgit2 opens but cannot read the status
+/// of is logged, since the empty checkpoint would otherwise read as clean.
+fn status_bytes(cwd: &Path) -> Option<Vec<u8>> {
+    let repo = git2::Repository::discover(cwd).ok()?;
+    let hide_untracked = repo
+        .config()
+        .and_then(|config| config.get_string("status.showUntrackedFiles"))
+        .is_ok_and(|value| value == "no" || git2::Config::parse_bool(value).is_ok_and(|on| !on));
+    let mut options = git2::StatusOptions::new();
+    options
+        .include_untracked(!hide_untracked)
+        .recurse_untracked_dirs(false)
+        .include_ignored(false)
+        .renames_head_to_index(true);
+    let statuses = repo
+        .statuses(Some(&mut options))
+        .inspect_err(|error| {
+            tracing::warn!(
+                cwd = %cwd.display(),
+                %error,
+                "cannot read git status; the checkpoint records no changes"
+            );
+        })
+        .ok()?;
+    let mut out = Vec::new();
+    for entry in statuses.iter() {
+        let status = entry.status();
+        let (index, worktree) = status_codes(status);
+        let renamed = entry
+            .head_to_index()
+            .filter(|_| status.contains(git2::Status::INDEX_RENAMED));
+        let path = renamed
+            .as_ref()
+            .and_then(|delta| delta.new_file().path_bytes())
+            .unwrap_or_else(|| entry.path_bytes());
+        out.extend_from_slice(&[index, worktree, b' ']);
+        out.extend_from_slice(path);
+        out.push(0);
+        if let Some(old_path) = renamed.and_then(|delta| delta.old_file().path_bytes()) {
+            out.extend_from_slice(old_path);
+            out.push(0);
+        }
+    }
+    Some(out)
+}
+
+/// The porcelain v1 `XY` pair for one libgit2 status entry.
+fn status_codes(status: git2::Status) -> (u8, u8) {
+    use git2::Status as S;
+    if status.contains(S::CONFLICTED) {
+        return (b'U', b'U');
+    }
+    if status.contains(S::WT_NEW) && !status.intersects(S::INDEX_NEW | S::INDEX_RENAMED) {
+        return (b'?', b'?');
+    }
+    let index = if status.contains(S::INDEX_NEW) {
+        b'A'
+    } else if status.contains(S::INDEX_RENAMED) {
+        b'R'
+    } else if status.contains(S::INDEX_DELETED) {
+        b'D'
+    } else if status.contains(S::INDEX_TYPECHANGE) {
+        b'T'
+    } else if status.contains(S::INDEX_MODIFIED) {
+        b'M'
+    } else {
+        b' '
+    };
+    let worktree = if status.contains(S::WT_DELETED) {
+        b'D'
+    } else if status.contains(S::WT_TYPECHANGE) {
+        b'T'
+    } else if status.intersects(S::WT_MODIFIED | S::WT_RENAMED) {
+        b'M'
+    } else {
+        b' '
+    };
+    (index, worktree)
+}
+
 fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut command = Command::new("git");
     hide_console(&mut command);
-    let output = command.arg("-C").arg(cwd).args(args).output().ok()?;
+    // None of the commands run here reads the index or creates a commit, so
+    // the checkout's config names no program for them today. Pin the two
+    // settings that would anyway, so a later command added here cannot run
+    // a `core.fsmonitor` command or a hook from a checkout the agent wrote.
+    let output = command
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath="])
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -389,6 +494,43 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_honours_hidden_untracked_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git_fixture(repo, &["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git_fixture(repo, &["add", "tracked.txt"]);
+        git_fixture(repo, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+        git_fixture(repo, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+        assert!(checkpoint(repo).changed_paths.is_empty());
+
+        std::fs::write(repo.join("tracked.txt"), "two\n").unwrap();
+        assert_eq!(checkpoint(repo).changed_paths, ["tracked.txt"]);
+    }
+
+    /// Git reads a boolean first: a false spelling hides untracked files
+    /// like `no`, a true one shows them like `normal`.
+    #[test]
+    fn checkpoint_reads_boolean_show_untracked_files_like_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git_fixture(repo, &["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git_fixture(repo, &["add", "tracked.txt"]);
+        git_fixture(repo, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+        std::fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+        for hidden in ["false", "off", "0", "FALSE"] {
+            git_fixture(repo, &["config", "status.showUntrackedFiles", hidden]);
+            assert!(checkpoint(repo).changed_paths.is_empty(), "{hidden}");
+        }
+        for shown in ["true", "yes", "1", "normal", "all"] {
+            git_fixture(repo, &["config", "status.showUntrackedFiles", shown]);
+            assert_eq!(checkpoint(repo).changed_paths, ["untracked.txt"], "{shown}");
+        }
+    }
+
+    #[test]
     fn status_parser_handles_spaces_without_shell_splitting() {
         let paths = parse_status_paths(b" M path with spaces.rs\0?? new.txt\0");
         assert_eq!(paths, ["path with spaces.rs", "new.txt"]);
@@ -507,5 +649,94 @@ mod tests {
             linked_without_origin.worktree_fingerprint,
             linked_id.worktree_fingerprint
         );
+    }
+
+    /// The checkpoint runs on the host while the agent can write `.git`, so a
+    /// program the checkout's config names must not run. The control `git
+    /// status` at the end proves the fixture really arms both programs.
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_runs_no_program_the_checkout_config_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_fixture(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git_fixture(&repo, &["add", "tracked.txt"]);
+        git_fixture(&repo, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+
+        let canary = temp.path().join("ran");
+        let program = temp.path().join("probe.sh");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$0\" >> '{}'\ncat\n", canary.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = program.display().to_string();
+        git_fixture(&repo, &["config", "core.fsmonitor", &program]);
+        git_fixture(&repo, &["config", "filter.probe.clean", &program]);
+        std::fs::write(repo.join(".git/info/attributes"), "*.txt filter=probe\n").unwrap();
+        std::fs::write(repo.join("tracked.txt"), "one\ntwo\n").unwrap();
+
+        let identity = inspect_repository(&repo).unwrap();
+        assert_eq!(identity.checkpoint.changed_paths, ["tracked.txt"]);
+        assert!(identity.checkpoint.dirty_hash.is_some());
+        assert!(
+            !canary.exists(),
+            "the checkpoint ran a program from the checkout's config"
+        );
+
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain=v1", "-z"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(canary.exists(), "the fixture no longer arms git status");
+    }
+
+    /// libgit2 replaced `git status --porcelain=v1 -z`; the paths a checkpoint
+    /// records must stay the ones git reports, renames included.
+    #[test]
+    fn checkpoint_paths_match_git_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git_fixture(repo, &["init", "-q"]);
+        for name in ["kept.txt", "moved.txt", "gone.txt", "staged.txt"] {
+            std::fs::write(
+                repo.join(name),
+                format!("{name} body that is long enough\n"),
+            )
+            .unwrap();
+        }
+        git_fixture(repo, &["add", "."]);
+        git_fixture(repo, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+        git_fixture(repo, &["mv", "moved.txt", "renamed file.txt"]);
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        std::fs::write(repo.join("kept.txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("staged.txt"), "staged change\n").unwrap();
+        git_fixture(repo, &["add", "staged.txt"]);
+        std::fs::create_dir(repo.join("new dir")).unwrap();
+        std::fs::write(repo.join("new dir/a.txt"), "a\n").unwrap();
+        std::fs::write(repo.join("untracked.txt"), "u\n").unwrap();
+
+        let git_status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["status", "--porcelain=v1", "-z"])
+            .output()
+            .unwrap();
+        assert!(git_status.status.success());
+        let mut expected = parse_status_paths(&git_status.stdout);
+        let mut actual = checkpoint(repo).changed_paths;
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert!(actual.contains(&"moved.txt".to_string()));
+        assert!(actual.contains(&"new dir/".to_string()));
     }
 }
