@@ -11,6 +11,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Security
+
+- On a server with restricted projects, write requests now re-check the
+  caller's project access inside the write, not only before it, so access
+  removed while a request is in flight applies to that request too. This
+  covers page, handoff and message writes (MCP, `/messages/*` and the browser
+  mailbox), consolidation, lint, auto-improvement and feedback. Open projects
+  and single-user installs behave as before. (GHSA-4574-3j4v-5v5f)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed

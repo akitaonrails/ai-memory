@@ -306,6 +306,7 @@ where
 /// Karpathy-style single-page consolidator. Holds handles to the
 /// store, wiki, and LLM provider so it can be reused across many
 /// `consolidate_session` calls.
+#[derive(Clone)]
 pub struct Consolidator {
     reader: ReaderPool,
     writer: WriterHandle,
@@ -327,6 +328,24 @@ pub struct Consolidator {
 }
 
 impl Consolidator {
+    /// This consolidator with every store write it makes re-checked against
+    /// `caller`'s project access as the write runs, and with
+    /// [`ai_memory_store::WriterHandle::recheck_access`] gating the work
+    /// before it reads observations (GHSA-4574-3j4v-5v5f). Cheap: every
+    /// handle it holds is shared.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: ai_memory_store::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> Self {
+        Self {
+            writer: self.writer.for_caller(caller, checks),
+            wiki: self.wiki.for_caller(caller, checks),
+            ..self.clone()
+        }
+    }
+
     /// Construct a consolidator. Caller is responsible for selecting
     /// the LLM provider via the `ai-memory-llm` factory.
     #[must_use]
@@ -668,6 +687,10 @@ impl Consolidator {
         self.wiki
             .preflight_admission(ws, proj, &path, AdmissionOp::Consolidate, actor.clone())
             .await?;
+        // The admission chain may have kept us waiting: stop here, before
+        // the observations are read or a model is asked, if the caller's
+        // grant went meanwhile (GHSA-4574-3j4v-5v5f).
+        self.writer.recheck_access().await?;
 
         // A dry run is a cheap plan: the preflight above already confirmed
         // admission (a rejected scope errored out), and reporting where the
@@ -1358,6 +1381,8 @@ impl Consolidator {
         self.wiki
             .preflight_admission(ws, proj, &anchor, AdmissionOp::Consolidate, actor.clone())
             .await?;
+        // As in `prepare_session_page` (GHSA-4574-3j4v-5v5f).
+        self.writer.recheck_access().await?;
 
         // A dry run is a cheap plan (see `consolidate_session`): admission is
         // already confirmed and the concrete page set is only knowable after a

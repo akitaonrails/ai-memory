@@ -2739,6 +2739,19 @@ impl AiMemoryServer {
         }
     }
 
+    /// The writer for this request's writes: each command it sends is
+    /// re-checked against the caller's access to every `(workspace, project,
+    /// need)` in `checks` as it runs, not only up front, so a grant revoked
+    /// mid-request stops the write (GHSA-4574-3j4v-5v5f).
+    fn writer_for(
+        &self,
+        parts: &axum::http::request::Parts,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> WriterHandle {
+        self.writer
+            .for_caller(Self::caller_from_parts(Some(parts)), checks)
+    }
+
     /// Derive the scope authorization caller from HTTP request parts.
     fn caller_from_parts(
         parts: Option<&axum::http::request::Parts>,
@@ -5145,7 +5158,7 @@ impl AiMemoryServer {
         let reason = sanitize_feedback_reason(&self.sanitizer, args.reason.as_deref());
         let author_id = crate::actor::author_id_from_parts(&parts);
         let recorded = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .record_page_feedback(
                 ws,
                 proj,
@@ -5637,7 +5650,10 @@ impl AiMemoryServer {
             .await?;
         let report = run_lint(
             &self.reader,
-            wiki,
+            &wiki.for_caller(
+                Self::caller_from_parts(Some(&parts)),
+                &[(ws, proj, ai_memory_store::ProjectAccess::Write)],
+            ),
             self.llm_providers.get(LlmWorkload::Lint),
             ws,
             proj,
@@ -5788,6 +5804,20 @@ impl AiMemoryServer {
             .await
             .map_err(Self::scope_error)?;
         }
+        // The grant checked above is checked again as the consolidation runs:
+        // after admission, before the observations are read, and at every
+        // write (GHSA-4574-3j4v-5v5f).
+        let consolidator = &match target {
+            Some((workspace_id, project_id)) => consolidator.for_caller(
+                caller,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            ),
+            None => Consolidator::clone(consolidator),
+        };
         // Carry the request's authenticated identity into the write so the
         // consolidated page is attributed to the real operator and any
         // admission webhook authorizes by that actor (rather than the previous
@@ -6038,6 +6068,11 @@ impl AiMemoryServer {
                 None,
             ));
         };
+        // Every store write below, after the review's model call, is
+        // re-checked against the caller's grant as it runs
+        // (GHSA-4574-3j4v-5v5f).
+        let write_checks = [(ws, proj, ai_memory_store::ProjectAccess::Write)];
+        let wiki = &wiki.for_caller(Self::caller_from_parts(Some(&parts)), &write_checks);
         // Blank means omitted, as in `memory_consolidate`.
         let session_id = match args
             .session_id
@@ -6167,7 +6202,7 @@ impl AiMemoryServer {
             });
         }
         let staged = self
-            .writer
+            .writer_for(&parts, &write_checks)
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
                     workspace_id: ws,
@@ -6849,6 +6884,9 @@ impl AiMemoryServer {
                     .then_some(ai_memory_core::TrustClass::OperatorAuthored)
             }),
         };
+        // Re-check the caller's grant as the write runs, not only up front
+        // (GHSA-4574-3j4v-5v5f).
+        let wiki = &wiki.for_caller(viewer, &[(ws, proj, ai_memory_store::ProjectAccess::Write)]);
         let written = match (
             session_id.is_none() && trust_override.is_none(),
             precondition,
@@ -7172,6 +7210,14 @@ impl AiMemoryServer {
         }
 
         let written = wiki
+            .for_caller(
+                viewer,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            )
             .apply_batch_if_non_escalating(requests)
             .await
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
@@ -7397,6 +7443,14 @@ impl AiMemoryServer {
             None
         };
         let result = wiki
+            .for_caller(
+                viewer,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            )
             .write_page_if(
                 WritePageRequest {
                     workspace_id,
@@ -8404,16 +8458,21 @@ impl AiMemoryServer {
             checkpoint_or_mcp(wiki, format!("pre-memory_delete_page: {}", path.as_str())).await?;
 
         let author_id = crate::actor::author_id_from_parts(&parts);
+        let gated = wiki.for_caller(
+            Self::caller_from_parts(Some(&parts)),
+            &[(ws, proj, ai_memory_store::ProjectAccess::Write)],
+        );
         match expected {
             None => {
-                wiki.delete_page(ws, proj, &path, admission_ctx, author_id)
+                gated
+                    .delete_page(ws, proj, &path, admission_ctx, author_id)
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             }
             Some(expected) => {
                 // The authority: re-checked under the exclusive mutation lock
                 // and in the delete transaction.
-                let deleted = wiki
+                let deleted = gated
                     .delete_page_if_latest(ws, proj, &path, expected, admission_ctx, author_id)
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -8637,7 +8696,7 @@ impl AiMemoryServer {
             .await
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
         let id = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .insert_manual_handoff(handoff, scope_inferred)
             .await
             .map_err(|e| {
@@ -8993,7 +9052,7 @@ impl AiMemoryServer {
                     .await?
                     .unwrap_or(AgentKind::Other);
                 let claimed = self
-                    .writer
+                    .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
                     .accept_handoff(ai_memory_core::HandoffAcceptance {
                         handoff_id: h.scope.id,
                         workspace_id: ws,
@@ -9156,7 +9215,7 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::HandoffCancel, &parts)
             .await?;
         let cancelled = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_handoff(handoff_id, ws, proj, cancel_owner_filter)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -9422,7 +9481,13 @@ impl AiMemoryServer {
             .await?;
         let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
         let id = self
-            .writer
+            .writer_for(
+                &parts,
+                &[
+                    (from_ws, from_proj, ai_memory_store::ProjectAccess::Read),
+                    (to_ws, to_proj, ai_memory_store::ProjectAccess::Write),
+                ],
+            )
             .insert_message(message)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -9711,7 +9776,7 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::MessagePop, &parts)
             .await?;
         let popped = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .pop_message(
                 ai_memory_core::MessageClaim {
                     workspace_id: ws,
@@ -9796,7 +9861,7 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::MessageCancel, &parts)
             .await?;
         let cancelled = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_messages(ws, proj, specific_id)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -11385,7 +11450,14 @@ impl AiMemoryServer {
         if authorized.is_err() {
             return;
         }
-        let writer = self.writer.clone();
+        let writer = self.writer.for_caller(
+            caller,
+            &[(
+                workspace_id,
+                project_id,
+                ai_memory_store::ProjectAccess::Write,
+            )],
+        );
         tokio::spawn(async move {
             let result = if positive {
                 writer
