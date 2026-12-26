@@ -14,7 +14,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `ai-memory run` reporting the wrong URL when the server does not
-  answer its initial `/healthz` probe. (#3335)
+  answer its initial `/healthz` probe. The launch log now records the probe’s
+  result and elapsed time in milliseconds. (#3335, #3336)
 
 ## [3.8.4] - 2026-12-27
 

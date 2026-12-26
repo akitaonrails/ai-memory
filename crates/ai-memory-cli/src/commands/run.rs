@@ -49,7 +49,7 @@ use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
     ServerEndpoint, ServerProbe, ServerResponseError, get_json, post_empty, post_json,
-    post_json_no_content, probe_server,
+    post_json_no_content, probe_launch_server,
 };
 use crate::localization::diagnostic;
 
@@ -947,7 +947,7 @@ async fn run_once_with_wiring(
     // TCP-level timeout on the prepare POST. Any HTTP answer counts as
     // reachable — including 404/405 from a server older than /healthz.
     let require_server = args.require_server || config.run.require_server || project_id.is_some();
-    if let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await {
+    if let ServerProbe::Unreachable(probe_error) = probe_launch_server(&endpoint).await {
         if require_server {
             return Err(
                 probe_error.context("opening managed workstream; the agent was not started")
@@ -12398,7 +12398,8 @@ mod tests {
             ..Config::load(None, None).unwrap()
         })
         .await;
-        let ServerProbe::Unreachable(error) = probe_server(&endpoint).await else {
+        let ServerProbe::Unreachable(error) = crate::http_client::probe_server(&endpoint).await
+        else {
             panic!("the no-answer endpoint is unreachable");
         };
         let warning = offline_launch_warning(&endpoint, ManagedHarness::Claude, 8, &error);

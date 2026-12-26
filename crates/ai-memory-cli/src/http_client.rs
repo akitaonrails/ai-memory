@@ -13,7 +13,7 @@
 use std::fmt;
 use std::io::{BufWriter, Read as _, Seek as _, Write as _};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -792,6 +792,31 @@ pub(crate) enum ServerProbe {
 /// for maintenance) must be classified in ~2s rather than the OS-level TCP
 /// timeout a plain request would pay.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_PATH: &str = "/healthz";
+
+/// Check reachability before a launch and record how long the check took.
+pub(crate) async fn probe_launch_server(endpoint: &ServerEndpoint) -> ServerProbe {
+    let started = Instant::now();
+    let probe = probe_server(endpoint).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The route is static because configured URLs and transport errors can
+    // contain credentials, including in the mount path.
+    match &probe {
+        ServerProbe::Reachable => tracing::debug!(
+            path = PROBE_PATH,
+            result = "reachable",
+            elapsed_ms,
+            "launch server probe completed"
+        ),
+        ServerProbe::Unreachable(_) => tracing::warn!(
+            path = PROBE_PATH,
+            result = "unreachable",
+            elapsed_ms,
+            "launch server probe completed"
+        ),
+    }
+    probe
+}
 
 /// GET `{origin}{base}/healthz` with a short timeout to decide whether a
 /// managed launch may proceed without the server.
@@ -806,7 +831,7 @@ pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
 
 async fn probe_server_with_timeout(endpoint: &ServerEndpoint, timeout: Duration) -> ServerProbe {
     let client = http_client();
-    let url = endpoint.build_url("/healthz");
+    let url = endpoint.build_url(PROBE_PATH);
     match client.get(&url).timeout(timeout).send().await {
         Ok(_) => ServerProbe::Reachable,
         Err(error) => ServerProbe::Unreachable(augment_connect_error(error, endpoint, &url)),
@@ -1908,6 +1933,104 @@ mod tests {
     /// tests cannot reuse an allegedly closed ephemeral port.
     fn no_answer_endpoint() -> ServerEndpoint {
         ServerEndpoint::from_pair(Some(ai_memory_test_support::dead_http_endpoint()), None)
+    }
+
+    #[tokio::test]
+    async fn launch_probe_logs_elapsed_ms_without_endpoint_credentials() {
+        use tracing::instrument::WithSubscriber as _;
+
+        // Other launch tests hit the same process-wide tracing callsites.
+        // Give the log assertions their own process and subscriber.
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_LAUNCH_PROBE_LOG_CHILD";
+        const CHILD_SUCCESS: &str = "launch probe log verified";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "http_client::tests::launch_probe_logs_elapsed_ms_without_endpoint_credentials",
+                    "--nocapture",
+                ])
+                .env(CHILD_MARKER, "1")
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(CHILD_SUCCESS),
+                "child test failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let delay = Duration::from_millis(25);
+        let app = axum::Router::new().fallback(axum::routing::get(move || async move {
+            tokio::time::sleep(delay).await;
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reachable = ServerEndpoint::from_pair(
+            Some(format!(
+                "http://user-secret:pass-secret@{address}/mount-secret"
+            )),
+            Some("bearer-secret".into()),
+        );
+        let unreachable = ServerEndpoint::from_pair(
+            Some("invalid://user-secret:pass-secret@localhost/mount-secret?query-secret#fragment-secret".into()),
+            Some("bearer-secret".into()),
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("probe.jsonl");
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_env_filter("ai_memory_cli::http_client=debug")
+            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+        async {
+            assert!(matches!(
+                probe_launch_server(&reachable).await,
+                ServerProbe::Reachable
+            ));
+            assert!(matches!(
+                probe_launch_server(&unreachable).await,
+                ServerProbe::Unreachable(_)
+            ));
+        }
+        .with_subscriber(subscriber)
+        .await;
+        server.abort();
+
+        let log = std::fs::read_to_string(log).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2, "{log}");
+        for (event, level, result, minimum_ms) in [
+            (&events[0], "DEBUG", "reachable", 25),
+            (&events[1], "WARN", "unreachable", 0),
+        ] {
+            assert_eq!(event["level"], level);
+            assert_eq!(event["fields"]["result"], result);
+            assert_eq!(event["fields"]["path"], "/healthz");
+            let elapsed_ms = event["fields"]["elapsed_ms"].as_u64().unwrap();
+            assert!(elapsed_ms >= minimum_ms, "{event}");
+        }
+        for credential in [
+            "user-secret",
+            "pass-secret",
+            "mount-secret",
+            "bearer-secret",
+            "query-secret",
+            "fragment-secret",
+        ] {
+            assert!(!log.contains(credential), "{log}");
+        }
+        println!("{CHILD_SUCCESS}");
     }
 
     #[tokio::test]

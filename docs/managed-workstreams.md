@@ -1080,6 +1080,10 @@ To fail on an unreachable server, pass `--require-server`, set
 `AI_MEMORY_RUN_REQUIRE_SERVER=true`. The error gives the probe URL and the
 agent never starts.
 
+The launch log records the probe's `result` and `elapsed_ms` at warning level
+when the server is unreachable and at debug level when it answers. The
+`path` field is the fixed `/healthz` route.
+
 ## Native identity privacy
 
 New managed bindings accept the exact original native identity only when it is
