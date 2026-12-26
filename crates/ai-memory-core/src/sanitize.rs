@@ -1338,8 +1338,9 @@ impl Sanitizer {
     /// Several patterns recognise a secret only from its key and value
     /// together (`"password": "…"`), which a value scrubbed on its own never
     /// shows them. So each object entry with a string value is also scrubbed
-    /// as its one-pair serialisation; when that redacts something the value
-    /// alone did not, the value is replaced by the marker the pair produced.
+    /// as its one-pair serialisation; when that redacts something more, the
+    /// value is taken from the redacted pair. Keys that scrub to the same
+    /// string are suffixed `#2`, `#3`, … so no value is dropped.
     #[must_use]
     pub fn scrub_json(&self, value: serde_json::Value) -> serde_json::Value {
         use serde_json::Value;
@@ -1351,34 +1352,41 @@ impl Sanitizer {
                     .map(|item| self.scrub_json(item))
                     .collect(),
             ),
-            Value::Object(map) => Value::Object(
-                map.into_iter()
-                    .map(|(key, item)| {
-                        let key = self.scrub(&key);
-                        let item = match item {
-                            Value::String(text) => {
-                                Value::String(self.scrub_json_entry_value(&key, &text))
-                            }
-                            other => self.scrub_json(other),
-                        };
-                        (key, item)
-                    })
-                    .collect(),
-            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, item) in map {
+                    let key = self.scrub(&key);
+                    let item = match item {
+                        Value::String(text) => {
+                            Value::String(self.scrub_json_entry_value(&key, &text))
+                        }
+                        other => self.scrub_json(other),
+                    };
+                    let mut unique = key.clone();
+                    let mut n = 1;
+                    while out.contains_key(&unique) {
+                        n += 1;
+                        unique = format!("{key}#{n}");
+                    }
+                    out.insert(unique, item);
+                }
+                Value::Object(out)
+            }
             other => other,
         }
     }
 
     /// The stored form of one object entry's string value: scrubbed alone,
-    /// or replaced by a marker when only the `{key: value}` pair reveals it
-    /// as a secret. `key` is already scrubbed, so a secret in the key itself
-    /// cannot count against the value.
+    /// then redacted further when the `{key: value}` pair reveals more. `key`
+    /// is already scrubbed, so a secret in the key itself cannot count against
+    /// the value.
     fn scrub_json_entry_value(&self, key: &str, text: &str) -> String {
         let scrubbed = self.scrub(text);
-        if scrubbed != text {
+        // An empty value holds no secret, but its pair can still match.
+        if scrubbed.is_empty() {
             return scrubbed;
         }
-        let pair = serde_json::json!({ key: text }).to_string();
+        let pair = serde_json::json!({ key: &scrubbed }).to_string();
         let scrubbed_pair = self.scrub(&pair);
         if scrubbed_pair == pair {
             return scrubbed;
@@ -1386,13 +1394,14 @@ impl Sanitizer {
         if let Ok(serde_json::Value::Object(map)) =
             serde_json::from_str::<serde_json::Value>(&scrubbed_pair)
             && let Some(serde_json::Value::String(value)) = map.get(key)
-            && value != text
         {
             return value.clone();
         }
+        // Markers already in the key come first and do not describe the value.
         scrubbed_pair
-            .find("[REDACTED:")
-            .and_then(|start| {
+            .match_indices("[REDACTED:")
+            .nth(key.matches("[REDACTED:").count())
+            .and_then(|(start, _)| {
                 let rest = &scrubbed_pair[start..];
                 rest.find(']').map(|end| rest[..=end].to_owned())
             })
@@ -4421,6 +4430,40 @@ mod tests {
         assert_eq!(out["flag"], true);
         assert_eq!(out["short"]["token"], "abc");
         assert!(out["nested"][0].get("db_password").is_some());
+    }
+
+    #[test]
+    fn scrub_json_redacts_the_rest_of_a_partly_redacted_value() {
+        let s = Sanitizer::builtin();
+        let mixed = concat!("hunter2-", "sk-FAKEfake0123456789abcdef");
+        for key in ["password", "db_password"] {
+            let out = s.scrub_json(serde_json::json!({ key: mixed }));
+            let value = out[key].as_str().unwrap();
+            assert!(!value.contains("hunter2"), "{key}: {value}");
+            assert!(value.starts_with("[REDACTED:"), "{key}: {value}");
+        }
+    }
+
+    #[test]
+    fn scrub_json_leaves_empty_values_empty() {
+        let s = Sanitizer::builtin();
+        let input = serde_json::json!({ "password": "", "db_password": "" });
+        assert_eq!(s.scrub_json(input.clone()), input);
+    }
+
+    #[test]
+    fn scrub_json_keeps_every_value_when_scrubbed_keys_collide() {
+        let s = Sanitizer::builtin();
+        let first = concat!("ghp_", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let second = concat!("ghp_", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let out = s.scrub_json(serde_json::json!({ first: "one", second: "two" }));
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "[REDACTED:github_token]": "one",
+                "[REDACTED:github_token]#2": "two",
+            })
+        );
     }
 
     #[test]
