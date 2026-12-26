@@ -378,6 +378,7 @@ version = "3.8.2"
 dependencies = [
  "ai-memory-core",
  "anyhow",
+ "git2",
  "jiff",
  "libc",
  "rusqlite",

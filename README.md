@@ -535,7 +535,7 @@ cap the matching results. Workstreams from other repositories or worktrees
 are left out unless you pass `--all`, which lists every linked checkout (the
 current one first); `continue` still resumes the newest linked checkout from
 anywhere. Listing reads Git identity only; it does not scan the working tree
-with `git status` before showing the picker. Full checkpoints are still captured
+before showing the picker. Full checkpoints are still captured
 when launching the selected workstream.
 
 Auto-wiring is on by default; opt out with `ai-memory run --no-autowire` or

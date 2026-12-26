@@ -1224,12 +1224,31 @@ fn git_command() -> std::process::Command {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new("git");
     command.creation_flags(CREATE_NO_WINDOW);
+    pin_repository_programs_off(&mut command);
     command
 }
 
 #[cfg(all(test, not(windows)))]
 fn git_command() -> std::process::Command {
-    std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    pin_repository_programs_off(&mut command);
+    command
+}
+
+/// The fallback reads a repository the operator pointed bootstrap at, whose
+/// own config may name programs: `log.showSignature` runs `gpg.program` on
+/// `git log`, and the monitor and hooks are pinned off with them so a later
+/// command cannot pick one up either.
+#[cfg(any(windows, test))]
+fn pin_repository_programs_off(command: &mut std::process::Command) {
+    command.args([
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=",
+    ]);
 }
 
 /// Parse a `git log --since=<x>` value into a unix epoch. Supports
@@ -2225,6 +2244,76 @@ mod tests {
         let populated = TempDir::new().unwrap();
         make_repo(populated.path()).expect("git setup");
         assert_eq!(collect(populated.path()).unwrap().len(), 2);
+    }
+
+    /// A repository that asks `git log` to verify signatures must not get its
+    /// `gpg.program` run by the fallback. The control `git log` at the end
+    /// proves the fixture arms the program.
+    #[cfg(unix)]
+    #[test]
+    fn git_cli_fallback_runs_no_program_the_repository_config_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        make_repo(&repo).expect("git setup");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+        let tree = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"]).stdout).unwrap();
+        let signed = format!(
+            "tree {}\nparent {}\nauthor A <a@example.invalid> 1700000000 +0000\n\
+             committer A <a@example.invalid> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\n\
+             feat: a signed commit with a body long enough to be collected\n",
+            tree.trim(),
+            head.trim()
+        );
+        let object = repo.join("signed-commit");
+        fs::write(&object, signed).unwrap();
+        let written = git(&["hash-object", "-t", "commit", "-w", "signed-commit"]);
+        assert!(written.status.success());
+        let id = String::from_utf8(written.stdout).unwrap();
+        fs::remove_file(&object).unwrap();
+        assert!(git(&["update-ref", "HEAD", id.trim()]).status.success());
+
+        let canary = tmp.path().join("ran");
+        let program = tmp.path().join("gpg.sh");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", canary.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            git(&["config", "gpg.program", &program.display().to_string()])
+                .status
+                .success()
+        );
+        assert!(
+            git(&["config", "log.showSignature", "true"])
+                .status
+                .success()
+        );
+
+        let sources =
+            collect_git_commits_fallback(&repo, None, git2::Error::from_str("forced fallback"))
+                .unwrap();
+        assert_eq!(sources.len(), 3);
+        assert!(
+            !canary.exists(),
+            "the fallback ran the repository's gpg.program"
+        );
+
+        assert!(git(&["log", "-1"]).status.success());
+        assert!(canary.exists(), "the fixture no longer arms git log");
     }
 
     #[test]
