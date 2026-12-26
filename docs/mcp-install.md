@@ -266,7 +266,7 @@ metadata.
 > **One-shot tip:** every snippet below is also reachable from the
 > CLI (add `--tool-profile core` to register the compact 12-tool `/mcp?profile=core` surface):
 > ```bash
-> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / mcode / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
+> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / mcode / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / atomcode / hermes
 > ```
 
 ---
@@ -927,6 +927,45 @@ Verified against Prime Agent 0.10.0. Sources:
 <https://github.com/PrimeIntellect-ai/prime-agent> (`crates/pa-core/src/mcp/mod.rs`,
 `crates/pa-cli/src/mcp_command.rs`, `prime-agent-runtime/src/rlm/mcp.py`,
 `skills/mcp/SKILL.md`).
+
+---
+
+## AtomCode
+
+**Status:** MCP supported. No lifecycle hooks or managed workstream claimed.
+
+[AtomCode](https://github.com/atomgit-atomcode/atomcode) reads user MCP servers
+from `$ATOMCODE_HOME/mcp.json`, default `~/.atomcode/mcp.json`. A project's
+`.mcp.json` is separate and needs `/mcp trust` in AtomCode; pass that path with
+`--config-file` to use it.
+
+```json
+{
+  "mcpServers": {
+    "ai-memory": {
+      "url": "http://127.0.0.1:49374/mcp"
+    }
+  }
+}
+```
+
+```bash
+ai-memory install-mcp --client atomcode --apply
+```
+
+With `--auth-token`, the entry also gets a `headers.Authorization` value. On an
+install whose token lives in `[auth].bearer_token_file`, the entry runs
+`ai-memory mcp-bridge --no-session-id` instead and the token stays out of
+`mcp.json`. AtomCode also accepts the older top-level key `servers` but rejects
+a file that has both keys, so the installer adds its entry to whichever one is
+there.
+
+Start a new AtomCode session, or run `/mcp reload`, to load the server. The
+tools are named `mcp__ai-memory__<tool>`. Nothing is captured automatically:
+ask the agent to call `memory_handoff_begin` before leaving and
+`memory_handoff_accept` when resuming.
+
+Verified against AtomCode 5.3.1 on Linux.
 
 ---
 

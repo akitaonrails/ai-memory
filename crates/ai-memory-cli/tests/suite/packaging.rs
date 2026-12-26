@@ -1081,6 +1081,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "ATOMCODE_HOME",
         "QWEN_HOME",
         "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
@@ -1113,6 +1114,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "ATOMCODE_HOME",
         "QWEN_HOME",
         "QWEN_RUNTIME_DIR",
         "PI_CODING_AGENT_DIR",
@@ -1141,6 +1143,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "ATOMCODE_HOME",
         "QWEN_HOME",
         "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
@@ -3199,6 +3202,7 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
         .env_remove("MINIMAX_DATA_DIR")
+        .env_remove("ATOMCODE_HOME")
         .env_remove("QWEN_HOME")
         .env_remove("QWEN_RUNTIME_DIR")
         .env_remove("OMP_PROFILE")
@@ -5465,6 +5469,7 @@ mod slow {
             ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
             ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
             ("MINIMAX_DATA_DIR", "/home/alice/.minimax-work"),
+            ("ATOMCODE_HOME", "/home/alice/.atomcode-work"),
             ("OMP_PROFILE", "work"),
             ("PI_PROFILE", "work"),
             ("PI_CODING_AGENT_DIR", "/home/alice/.pi-agent"),
@@ -6177,6 +6182,10 @@ mod slow {
             .join(".minimax-work")
             .display()
             .to_string();
+        let atomcode_dir = resolved_home_path
+            .join(".atomcode-work")
+            .display()
+            .to_string();
         let qwen_dir = resolved_home_path.join(".qwen-work").display().to_string();
         let qwen_runtime = resolved_home_path
             .join(".qwen-runtime")
@@ -6219,6 +6228,7 @@ mod slow {
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
                 .env_remove("MINIMAX_DATA_DIR")
+                .env_remove("ATOMCODE_HOME")
                 .env_remove("QWEN_HOME")
                 .env_remove("QWEN_RUNTIME_DIR")
                 .env_remove("OMP_PROFILE")
@@ -6244,6 +6254,7 @@ mod slow {
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
             ("MINIMAX_DATA_DIR", &minimax_dir),
+            ("ATOMCODE_HOME", &atomcode_dir),
             ("QWEN_HOME", &qwen_dir),
             ("QWEN_RUNTIME_DIR", &qwen_runtime),
             ("PI_CODING_AGENT_DIR", &resolved_home),
@@ -6259,6 +6270,10 @@ mod slow {
         assert!(
             mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
             "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("ATOMCODE_HOME=/host-home/.atomcode-work"),
+            "expected $HOME subpath mapped to /host-home/.atomcode-work; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("QWEN_HOME=/host-home/.qwen-work"),
@@ -6302,6 +6317,7 @@ mod slow {
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
             "MINIMAX_DATA_DIR",
+            "ATOMCODE_HOME",
             "QWEN_HOME",
             "QWEN_RUNTIME_DIR",
             "OMP_PROFILE",

@@ -3365,6 +3365,12 @@ pub enum McpClient {
     /// counts as connected and names to the model. MCP-only: Prime Agent 0.10
     /// has no lifecycle hooks (its earlier TypeScript extensions were removed).
     PrimeAgent,
+    /// AtomCode CLI - `$ATOMCODE_HOME/mcp.json` (default
+    /// `~/.atomcode/mcp.json`), servers under the root `mcpServers` map with
+    /// `url` + optional `headers` (no `type` field needed). MCP-only: this
+    /// integration installs no lifecycle hooks.
+    #[value(name = "atomcode", alias = "atom-code")]
+    AtomCode,
 }
 
 /// Arguments for `commit`.
@@ -6021,6 +6027,18 @@ mod tests {
             panic!("expected install-mcp for prime-agent");
         };
         assert_eq!(args.client, McpClient::PrimeAgent);
+    }
+
+    #[test]
+    fn atomcode_mcp_client_parses() {
+        for name in ["atomcode", "atom-code"] {
+            let cli = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", name])
+                .unwrap_or_else(|error| panic!("failed to parse MCP client {name}: {error}"));
+            let Command::InstallMcp(args) = cli.command else {
+                panic!("expected install-mcp for {name}");
+            };
+            assert_eq!(args.client, McpClient::AtomCode);
+        }
     }
 
     #[test]

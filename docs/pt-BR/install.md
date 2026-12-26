@@ -20,7 +20,7 @@ Fedora RPM, app de barra de menus do macOS). Esta página cobre todo o resto:
 - [Aplicativo da barra de menus do macOS](#aplicativo-da-barra-de-menus-do-macos)
   (`.app` independente + LaunchAgent)
 - [Configurando outras CLIs de agentes](#configurando-outras-clis-de-agentes)
-  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed e receitas apenas com MCP para Warp, Kilo Code, Goose e OpenHuman)
+  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, AtomCode, VS Code Copilot, Zed e receitas apenas com MCP para Warp, Kilo Code, Goose e OpenHuman)
 - [Instalando hooks sem o Docker](#instalação-de-hooks-sem-o-docker)
   (instalador baseado em curl)
 - [Executando o ai-memory sem o Docker](#execução-do-ai-memory-sem-o-docker)
@@ -3108,6 +3108,10 @@ docker run --rm akitaonrails/ai-memory:latest \
 docker run --rm akitaonrails/ai-memory:latest \
     install-mcp --client prime-agent     --auth-token "$TOKEN" \
     --server-url "http://homelab:49374/mcp"
+
+docker run --rm akitaonrails/ai-memory:latest \
+    install-mcp --client atomcode        --auth-token "$TOKEN" \
+    --server-url "http://homelab:49374/mcp"
 ```
 
 Cursor, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code e OpenClaw oferecem suporte a ambos
@@ -3127,8 +3131,8 @@ primeiro `PostToolUse` imprime
 `hookSpecificOutput.additionalContext` (handoff pendente, mais um
 `[briefing]` ativado). O modelo o vê após o resultado dessa ferramenta. Uma sessão sem
 chamada de ferramenta e sem essa regra deixa o handoff para
-`memory_handoff_accept`. Claude Desktop, VS Code Copilot, Zed, ZCode e
-Prime Agent são somente MCP aqui, portanto você precisará
+`memory_handoff_accept`. Claude Desktop, VS Code Copilot, Zed, ZCode,
+Prime Agent e AtomCode são somente MCP aqui, portanto você precisará
 induzir o modelo a chamar `memory_query` / `memory_handoff_accept` manualmente.
 O DeepSeek Harness (DSH) também não possui stdout de hook para transportar o bastão: sua
 ponte `@deepseek-ai/dsh-hooks-claude-code` executa `SessionStart` desanexado, de modo que

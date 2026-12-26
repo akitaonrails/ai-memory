@@ -58,6 +58,7 @@
 #   PRIME_AGENT_CODING_AGENT_DIR  Prime Agent agent dir (same)
 #   CLINE_MCP_SETTINGS_PATH Cline MCP settings file (same)
 #   MINIMAX_DATA_DIR        MiniMax Code data dir (same)
+#   ATOMCODE_HOME           AtomCode config root (same)
 #   QWEN_HOME               Qwen Code config root (same)
 #   QWEN_RUNTIME_DIR        Qwen Code session store root (same)
 #   OMP_PROFILE             OMP profile name (same)
@@ -960,6 +961,7 @@ for var in \
   PRIME_AGENT_CODING_AGENT_DIR \
   CLINE_MCP_SETTINGS_PATH \
   MINIMAX_DATA_DIR \
+  ATOMCODE_HOME \
   QWEN_HOME \
   QWEN_RUNTIME_DIR \
   OMP_PROFILE \

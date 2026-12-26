@@ -595,6 +595,7 @@ fn build_plan(
             PrimeAgent,
             Cline,
             Freebuff,
+            AtomCode,
         ] {
             let paths = if matches!(client, ClaudeCode) {
                 claude_config_paths(
@@ -2090,6 +2091,9 @@ fn mcp_servers_path(client: McpClient) -> Option<&'static [&'static str]> {
         // Muse reads `mcpServers` or the legacy `mcp_servers`;
         // `strip_mcp_json` sweeps both.
         McpClient::Muse => Some(&["mcpServers"]),
+        // AtomCode reads `mcpServers` or the legacy `servers`; swept the same
+        // way.
+        McpClient::AtomCode => Some(&["mcpServers"]),
         McpClient::Codex | McpClient::Grok | McpClient::Pi | McpClient::Dsh | McpClient::Hermes => {
             None
         }
@@ -2266,12 +2270,12 @@ fn strip_mcp_json(
     let Some(path) = mcp_servers_path(client) else {
         return Ok((content.to_string(), Vec::new()));
     };
-    let legacy: &[&str] = &["mcp_servers"];
-    let paths: Vec<&[&str]> = if client == McpClient::Muse {
-        vec![path, legacy]
-    } else {
-        vec![path]
-    };
+    let mut paths = vec![path];
+    match client {
+        McpClient::Muse => paths.push(&["mcp_servers"]),
+        McpClient::AtomCode => paths.push(&["servers"]),
+        _ => {}
+    }
     let mut removed = Vec::new();
     let new_content = mutate_json(content, |root| {
         for path in &paths {
@@ -4132,6 +4136,28 @@ mod tests {
         assert!(v["mcpServers"].get("ai-memory").is_none());
         assert!(v["mcpServers"].get("search").is_some());
         assert_eq!(v["defaultModel"], "glm");
+    }
+
+    /// AtomCode takes its servers under `mcpServers` or the legacy `servers`;
+    /// the strip finds ai-memory's entry under either and keeps the rest.
+    #[test]
+    fn strip_mcp_atomcode_current_and_legacy_server_maps() {
+        for key in ["mcpServers", "servers"] {
+            let content = format!(
+                r#"{{"{key}":{{"ai-memory":{{"url":"http://127.0.0.1:49374/mcp"}},"other":{{"url":"http://x"}}}}}}"#
+            );
+            let (out, removed) = strip_mcp_json(
+                &content,
+                McpClient::AtomCode,
+                Some("ai-memory"),
+                "http://127.0.0.1:49374/mcp",
+            )
+            .unwrap();
+            assert_eq!(removed, vec!["ai-memory".to_string()], "{key}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert!(v[key].get("ai-memory").is_none(), "{key}");
+            assert!(v[key].get("other").is_some(), "{key}");
+        }
     }
 
     #[test]
