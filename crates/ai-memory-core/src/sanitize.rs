@@ -4959,6 +4959,31 @@ mod tests {
         assert!(out["nested"][0].get("db_password").is_some());
     }
 
+    /// The #3279 key-dependent rules reach a JSON value through its pair, and
+    /// every other entry keeps its value.
+    #[test]
+    fn scrub_json_applies_the_password_and_assignment_rules() {
+        let s = Sanitizer::builtin();
+        let out = s.scrub_json(serde_json::json!({
+            "password": "hunt3r",
+            "passphrase": "open sesame",
+            "DB_PASS": "FAKEfake0123",
+            "SECRET": "FAKEfake4567",
+            "pwd": "/home/u",
+            "note": "keep this text",
+        }));
+        for key in ["password", "passphrase", "DB_PASS", "SECRET"] {
+            assert!(
+                out[key]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("[REDACTED:")),
+                "{key}: {out}"
+            );
+        }
+        assert_eq!(out["pwd"], "/home/u");
+        assert_eq!(out["note"], "keep this text");
+    }
+
     #[test]
     fn scrub_json_redacts_the_rest_of_a_partly_redacted_value() {
         let s = Sanitizer::builtin();
