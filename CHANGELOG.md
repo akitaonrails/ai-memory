@@ -51,9 +51,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed long search prompts returning excerpts about 1.7 times longer than
   short ones. An excerpt for a query over 12 words now keeps the token budget
   of a short query's excerpt, 24 tokens for a page and 16 for an observation,
-  so the context an agent receives no longer grows with question length. The
-  release benchmark's context for long questions grew about 10% in 3.8.2 with
-  no accuracy change. (#3258)
+  so the context an agent receives no longer grows with question length. In
+  the 3.8.2 release benchmark, context for long questions grew about 10% with
+  no change in accuracy. (#3258)
 
 - Preserved `--project-strategy repo-root` when reinstalling or refreshing
   DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
