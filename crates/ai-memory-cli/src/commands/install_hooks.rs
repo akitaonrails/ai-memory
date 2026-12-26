@@ -13194,7 +13194,7 @@ mod tests {
                 &ai_memory_core::i18n::Localizer::default(),
                 "https://memory.example",
                 None,
-                tmp.path(),
+                &tmp.path().join("repo-root"),
                 &args,
                 "denylist",
             )
@@ -13204,7 +13204,7 @@ mod tests {
         let has_strategy = |name| {
             fs::read_to_string(path(name))
                 .unwrap()
-                .contains("repo-root")
+                .contains("'--project-strategy' 'repo-root'")
         };
 
         install(Some(ProjectStrategyArg::RepoRoot));
