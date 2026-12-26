@@ -81,7 +81,13 @@ version in [`docs/changelog/`](docs/changelog/):
   and `docker exec` can no longer run `sh`, `ls` or `cat` in the
   container (see `docs/deploy.md`, "The runtime image"). The Docker wrapper now
   reads the volume's bearer token with `docker cp` instead of a shell in the
-  image, so update it together with the image. (#3124)
+  image. An older wrapper shows no error but cannot refresh that token: it
+  keeps the host copy it already has, and on a machine without one its hooks
+  are rejected with 401. Update the wrapper with the image: `ai-memory
+  upgrade` on Linux and macOS (it replaces the wrapper first); on Windows,
+  re-run the wrapper install block in `docs/windows.md` (Scenario B), then
+  `ai-memory upgrade` and `ai-memory install-hooks --agent <agent> --apply`.
+  (#3124)
 
 ### Fixed
 

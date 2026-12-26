@@ -273,10 +273,27 @@ programa que a imagem não tem:
 
 Os dados existentes não precisam de migração. Volumes e bind mounts que
 pertencem ao UID 1000 continuam funcionando, e `user: "1000:1000"` nos templates
-do Compose ainda aponta para a mesma conta. O wrapper Docker (`bin/ai-memory`)
-lia o bearer token do volume com `/bin/sh` em um contêiner auxiliar; agora ele o
-copia de um auxiliar criado e nunca iniciado com `docker cp`, então atualize o
-wrapper junto com a imagem (`ai-memory upgrade` faz as duas coisas).
+do Compose ainda aponta para a mesma conta.
+
+**Atualize o wrapper Docker junto com a imagem.** Com um volume nomeado, o
+`install-hooks` do wrapper copia o bearer token do servidor para o host.
+Wrappers anteriores a esta mudança o liam executando `/bin/sh` em um contêiner
+auxiliar, que a nova imagem não tem. Um wrapper antigo não mostra erro: a falha
+é silenciada e o `install-hooks` continua usando a cópia feita antes
+(`~/.local/share/ai-memory/native-runner/server-token`, ou
+`%LOCALAPPDATA%\ai-memory\server-token` no Windows), que continua válida
+enquanto o token do servidor não mudar. Sem cópia anterior (o primeiro
+`install-hooks` numa máquina) ou depois de uma rotação do token do servidor, os
+hooks ficam sem token ou com um token velho, o servidor recusa as capturas com
+401 e o `ai-memory status` as mostra como entregas com falha. O wrapper atual
+copia o token com `docker cp` de um contêiner auxiliar criado e nunca iniciado.
+Para atualizar:
+
+- Linux e macOS: `ai-memory upgrade`. Ele substitui o wrapper antes de baixar a
+  imagem e depois executa de novo o `install-hooks` dos agentes configurados.
+- Windows: execute de novo o bloco de instalação do wrapper do
+  [Cenário B](../windows.md#scenario-b-native-windows-with-docker-desktop), e
+  depois `ai-memory upgrade` e `ai-memory install-hooks --agent <agente> --apply`.
 
 ## Atualizando chaves de API
 

@@ -264,10 +264,26 @@ the image does not have:
 
 Existing data needs no migration. Volumes and bind mounts owned by UID 1000
 keep working, and `user: "1000:1000"` in the Compose templates still names the
-same account. The Docker wrapper (`bin/ai-memory`) used to read the volume's
-bearer token with `/bin/sh` in a helper container; it now copies it out of a
-created, never-started helper with `docker cp`, so update the wrapper together
-with the image (`ai-memory upgrade` does both).
+same account.
+
+**Update the Docker wrapper with the image.** On a named volume, the wrapper's
+`install-hooks` copies the server's bearer token to the host. Wrappers older
+than this change read it by running `/bin/sh` in a helper container, which the
+new image does not have. An old wrapper prints no error: the failure is
+silenced and `install-hooks` keeps using the copy it made earlier
+(`~/.local/share/ai-memory/native-runner/server-token`, or
+`%LOCALAPPDATA%\ai-memory\server-token` on Windows), which stays valid while
+the server's token does. With no earlier copy (the first `install-hooks` on a
+machine) or after the server's token was rotated, the hooks get no token or a
+stale one, the server rejects their captures with 401, and `ai-memory status`
+reports them as failed deliveries. The current wrapper copies the token with
+`docker cp` from a created, never-started helper container instead. To update:
+
+- Linux and macOS: `ai-memory upgrade`. It replaces the wrapper before it
+  pulls the image, then re-runs `install-hooks` for the agents you set up.
+- Windows: re-run the wrapper install block of
+  [Scenario B](windows.md#scenario-b-native-windows-with-docker-desktop), then
+  `ai-memory upgrade` and `ai-memory install-hooks --agent <agent> --apply`.
 
 ## Updating API keys
 
