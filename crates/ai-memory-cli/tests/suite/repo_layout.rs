@@ -345,6 +345,27 @@ fn agents_md_chains_fit_the_codex_project_doc_budget() {
     );
 }
 
+/// `.codex/config.toml` only applies in a checkout Codex trusts; anywhere else
+/// Codex keeps its default 32 KiB `project_doc_max_bytes`
+/// (`DEFAULT_PROJECT_DOC_MAX_BYTES` in openai/codex `codex-rs/config/src/config_toml.rs`)
+/// and loads only the head of a longer `AGENTS.md`, losing the rules at its end
+/// (#3298).
+#[test]
+fn agents_md_fits_the_codex_default_budget() {
+    const CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES: u64 = 32 * 1024;
+    let agents_md = crates_dir()
+        .parent()
+        .expect("crates/ lives in the repository root")
+        .join("AGENTS.md");
+    let size = fs::metadata(&agents_md).expect("stat AGENTS.md").len();
+    assert!(
+        size <= CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES,
+        "AGENTS.md is {size} bytes, over Codex's default \
+         {CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES}-byte project_doc_max_bytes. Move reference \
+         detail into docs/ with a row in \"Read before you touch\"; keep every rule inline."
+    );
+}
+
 #[test]
 fn codex_chain_walk_follows_the_agents_md_rules() {
     let root = tempfile::tempdir().unwrap();

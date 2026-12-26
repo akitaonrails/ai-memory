@@ -416,7 +416,7 @@ jobs:
   # `tests/hooks/test_lib.sh` covers `hooks/_lib.sh`, the POSIX shell bundle —
   # the one shipped surface no Rust job reaches. Its own header says "POSIX
   # shell + sed/awk only, so no extra CI setup needed", and nothing was running
-  # it: the suite appears only in AGENTS.md, as a manual shell-level check.
+  # it: the suite appears only in docs/development.md, as a manual shell-level check.
   #
   # The matrix is the substance here, not decoration. The bundle runs on
   # whatever awk the host provides, and the implementations disagree on exactly
