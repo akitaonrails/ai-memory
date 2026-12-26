@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed missing backlinks and graph edges for Markdown links with escaped
   punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
-  start repairs existing pages' link rows once in the background.
+  start repairs existing pages' link rows once in the background. (#3284)
 
 ## [3.8.2] - 2026-12-25
 
