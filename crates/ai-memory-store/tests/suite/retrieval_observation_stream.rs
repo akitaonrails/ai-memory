@@ -1113,3 +1113,43 @@ async fn long_queries_bound_observation_excerpts() {
     assert!(html.contains("<mark>needle</mark>"), "{html}");
     assert!(hit.snippet.chars().count() <= 16 * 10 + 3, "{html}");
 }
+
+/// On prose, long-query observation excerpts keep FTS5's token windows: 24
+/// tokens for a raw hit, 16 for the excerpt a session page shows (#3258).
+#[tokio::test]
+async fn long_query_observation_excerpts_keep_their_token_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    store.reader.set_retrieval_tuning(stream_on());
+    let (ws, proj) = scope(&store, "default", "app").await;
+    let sid = session(&store, ws, proj).await;
+    session_page(&store, ws, proj, sid, "User asked about weekend plans.").await;
+    let mut words: Vec<String> = (0..80).map(|i| format!("w{i:02}")).collect();
+    words[40] = "needle".into();
+    observe(&store, ws, proj, sid, &words.join(" ")).await;
+    let query = "aa bb cc dd ee ff gg hh ii jj kk ll needle";
+    let tokens = |snippet: &str| {
+        ai_memory_store::plain_snippet(snippet)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .count()
+    };
+
+    let raw = store
+        .reader
+        .search_observations_for_project(ws, proj, query.into(), 10)
+        .await
+        .unwrap();
+    let html = ai_memory_store::highlighted_snippet_html(&raw[0].snippet);
+    assert!(html.contains("<mark>needle</mark>"), "{html}");
+    assert_eq!(tokens(&raw[0].snippet), 24, "{html}");
+
+    let hits = search(&store, ws, proj, query).await;
+    let (hit, _) = hits
+        .iter()
+        .find(|(hit, _)| hit.path.as_str() == format!("sessions/{sid}.md"))
+        .expect("the observation votes for its session page");
+    let html = ai_memory_store::highlighted_snippet_html(&hit.snippet);
+    assert!(html.contains("<mark>needle</mark>"), "{html}");
+    assert_eq!(tokens(&hit.snippet), 16, "{html}");
+}

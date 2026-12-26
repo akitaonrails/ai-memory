@@ -39,6 +39,13 @@ version in [`docs/changelog/`](docs/changelog/):
   one session filled the first results window. Search now checks up to 96
   more matching observations for distinct sessions when it has too few. (#3274)
 
+- Fixed long search prompts returning excerpts about 1.7 times longer than
+  short ones. An excerpt for a query over 12 words now keeps the token budget
+  of a short query's excerpt, 24 tokens for a page and 16 for an observation,
+  so the context an agent receives no longer grows with question length. The
+  release benchmark's context for long questions grew about 10% in 3.8.2 with
+  no accuracy change. (#3258)
+
 - Preserved `--project-strategy repo-root` when reinstalling or refreshing
   DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
   upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)

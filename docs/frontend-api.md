@@ -353,7 +353,8 @@ Rules:
 - `snippet` contains FTS5 HTML markers (`<mark>…</mark>`) around the
   matched terms. For long prompts (more than 12 words in the normalized
   query, excluding Boolean operators), the excerpt starts near the first
-  body match or at the beginning of the body for a title-only hit.
+  body match or at the beginning of the body for a title-only hit, and
+  keeps the same number of tokens as a short query's excerpt.
   FTS5 still matches and ranks the full query. An optional reranker that
   reads snippets may see a different passage.
 - A **global** search (no scope) is FTS5 over every project the caller may

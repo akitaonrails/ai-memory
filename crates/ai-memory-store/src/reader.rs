@@ -555,21 +555,18 @@ impl FtsSnippet {
         if !self.first_match {
             return row.get(column);
         }
-        // Borrow SQLite's highlighted body. Allow ten characters per token,
-        // including delimiters, with a quarter of the window for context.
+        // Borrow SQLite's highlighted body and keep as many tokens as
+        // snippet() would, a quarter of them before the first match. A
+        // window counted in characters returned excerpts about 1.7 times
+        // longer than snippet() on English text (#3258). Ten characters per
+        // token, delimiters included, still caps unspaced scripts and
+        // oversized tokens.
         let body = row.get_ref(column)?.as_str()?;
         let budget = self.tokens * 10;
         let first = body.find(FTS_HIGHLIGHT_START).unwrap_or(0);
-        let start = body[..first]
-            .char_indices()
-            .rev()
-            .nth(budget / 4 - 1)
-            .map_or(0, |(i, _)| i);
+        let start = token_window_start(&body[..first], self.tokens / 4, budget / 4);
         let tail = &body[start..];
-        let end = tail
-            .char_indices()
-            .nth(budget)
-            .map_or(tail.len(), |(i, _)| i);
+        let end = token_window_end(tail, self.tokens, budget);
         let mut snippet = String::new();
         if start > 0 {
             snippet.push('…');
@@ -584,6 +581,58 @@ impl FtsSnippet {
         }
         Ok(snippet)
     }
+}
+
+/// Characters the FTS tables' `unicode61` tokenizer keeps inside a token:
+/// letters, digits and the `tokenchars '_-'` both tables declare (V97).
+/// Highlight delimiters are separators.
+fn is_fts_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Byte offset of the start of the last `tokens` tokens of `text`, taking
+/// at most `max_chars` characters.
+fn token_window_start(text: &str, tokens: usize, max_chars: usize) -> usize {
+    if tokens == 0 {
+        return text.len();
+    }
+    let mut seen = 0;
+    let mut in_token = false;
+    for (taken, (i, c)) in text.char_indices().rev().enumerate() {
+        let token = is_fts_token_char(c);
+        if in_token && !token {
+            seen += 1;
+            if seen == tokens {
+                return i + c.len_utf8();
+            }
+        }
+        if taken == max_chars {
+            return i + c.len_utf8();
+        }
+        in_token = token;
+    }
+    0
+}
+
+/// Byte length of the prefix of `text` that ends with its `tokens`-th token,
+/// taking at most `max_chars` characters.
+fn token_window_end(text: &str, tokens: usize, max_chars: usize) -> usize {
+    let mut seen = 0;
+    let mut in_token = false;
+    for (taken, (i, c)) in text.char_indices().enumerate() {
+        let token = is_fts_token_char(c);
+        if in_token && !token {
+            seen += 1;
+            if seen == tokens {
+                return i;
+            }
+        }
+        if taken == max_chars {
+            return i;
+        }
+        in_token = token;
+    }
+    text.len()
 }
 
 /// Remove internal FTS highlight delimiters without altering page text.

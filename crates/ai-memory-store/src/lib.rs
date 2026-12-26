@@ -3001,6 +3001,64 @@ mod tests {
         assert_eq!(scoped[0].snippet, *snippet);
     }
 
+    /// A long query's excerpt keeps snippet()'s 24-token budget instead of
+    /// a character window about 1.7 times longer on prose (#3258).
+    #[tokio::test]
+    async fn long_fts_query_excerpts_keep_the_snippet_token_budget() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let mut words: Vec<String> = (0..80).map(|i| format!("w{i:02}")).collect();
+        words[40] = "needle".into();
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "prose.md", &words.join(" ")))
+            .await
+            .unwrap();
+        let tokens = |snippet: &str| {
+            plain_snippet(snippet)
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .count()
+        };
+        let search = |query: &str| store.reader.search_pages(query.into(), 5, None);
+
+        let short = search("needle").await.unwrap();
+        let long = search("aa bb cc dd ee ff gg hh ii jj kk ll needle")
+            .await
+            .unwrap();
+        assert_eq!(long[0].id, short[0].id);
+        let html = highlighted_snippet_html(&long[0].snippet);
+        assert!(html.contains("<mark>needle</mark>"), "{html}");
+        // Six tokens of lead-in, as in a window that starts a quarter early.
+        assert!(html.starts_with("…w34 w35"), "{html}");
+        assert_eq!(tokens(&long[0].snippet), 24, "{html}");
+        assert!(tokens(&short[0].snippet) <= 24);
+        assert!(
+            long[0].snippet.chars().count() <= short[0].snippet.chars().count() + 2,
+            "long {html:?} vs short {:?}",
+            short[0].snippet
+        );
+
+        // A title-only hit gets the first 24 tokens of the body.
+        let title_only = search("aa bb cc dd ee ff gg hh ii jj kk ll test")
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_snippet(&title_only[0].snippet),
+            format!("{}…", words[..24].join(" "))
+        );
+    }
+
     /// The global `memory_query` path and the `as_of` path bound long-query
     /// excerpts like `search_pages` does (#3225).
     #[tokio::test]
