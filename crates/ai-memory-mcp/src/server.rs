@@ -6619,7 +6619,9 @@ impl AiMemoryServer {
             && ai_memory_core::page::parse_expires_at_input(expires_at).is_none()
         {
             return Err(McpError::invalid_params(
-                format!("invalid expires_at (want RFC3339 or YYYY-MM-DD): {expires_at}"),
+                format!(
+                    "invalid expires_at (want RFC3339 with Z or an offset, or YYYY-MM-DD): {expires_at}"
+                ),
                 None,
             ));
         }
@@ -7177,7 +7179,7 @@ impl AiMemoryServer {
                 if ai_memory_core::page::parse_expires_at_input(expires_at).is_none() {
                     return Err(McpError::invalid_params(
                         format!(
-                            "invalid pages[{index}].expires_at (want RFC3339 or YYYY-MM-DD): {expires_at}"
+                            "invalid pages[{index}].expires_at (want RFC3339 with Z or an offset, or YYYY-MM-DD): {expires_at}"
                         ),
                         None,
                     ));
@@ -24543,6 +24545,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("pages[1].expires_at"), "{err:?}");
+        assert!(err.message.contains("offset"), "{err:?}");
         assert!(
             store
                 .reader
