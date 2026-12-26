@@ -804,12 +804,13 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         "url_credentials",
     ),
     // `curl -u user:password`, up to the end of that command: `|`, `;` and `&&`
-    // start another one, whose `-u` (`sudo -u`, `docker run -u`) is not a login.
+    // start another one, whose `-u` (`sudo -u`, `docker run -u`) is not a login,
+    // and so does a line end, also the `\n` escape of a JSON-encoded command.
     // A password that starts with `$`, `<`, `{` or `[` is a variable, a placeholder
     // or an earlier marker, as in the next rule.
     (
         concat!(
-            r"\bcurl(?:\.exe)?\b(?:&?[^\r\n|;&]|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
+            r"\bcurl(?:\.exe)?\b(?:&?(?:[^\r\n|;&\\]|\\[^nr\r\n])|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
             r#""[^":\\<\[\r\n]*:(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*""#,
             r"|'[^':<\[\r\n]*:[^'\r\n$<{\[][^'\r\n]*'",
             r#"|[^\s"'\\:<\[|;&]*:(?:"(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'|(?:[^\s"'\\|;&<>()`${\[/]|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*))"#,
@@ -998,12 +999,13 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // A bare `SECRET`, which the generic rule's `*_` prefix misses. Uppercase
     // only, and `:` only after a quoted key: `SECRET: …` also labels prose. The
     // value floor is the client scrub's, and a value that starts with `$`, `<`,
-    // `{` or `[` is a variable or a placeholder.
+    // `{` or `[` is a variable or a placeholder. A closing quote stays, as it
+    // does after the rules above.
     (
         concat!(
             r#"\bSECRET(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?:"#,
-            r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}?\\*""#,
-            r"|'[^'\r\n$<{\[][^'\r\n]{5,}'",
+            r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
+            r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
             r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,}|(?:\[REDACTED:[a-z_]+\])+[^\s"'\\,;}\])]+)"#,
         ),
         "env_secret",
@@ -2134,6 +2136,9 @@ mod tests {
             "tool --password <password>",
             "tool --password --verbose",
             "the --password flag, or --password-file, sets it",
+            // A JSON-encoded command: the `\n` escape ends the `curl` command
+            // as a real line end does.
+            r#"{"command":"curl -s https://x.test\ndocker run -u 1000:1000 img"}"#,
         ] {
             assert_eq!(s().scrub(keep), keep);
         }
@@ -2156,6 +2161,24 @@ mod tests {
             assert!(!out.contains(value), "{input} -> {out}");
             assert!(out.contains("[REDACTED:env_secret]"), "{input} -> {out}");
             assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        // A quoted value keeps its closing quote, as the `*_SECRET` rule's
+        // does, so the JSON around it stays balanced.
+        for (input, expected) in [
+            (
+                format!(r#"{{"SECRET":"{value}","n":1}}"#),
+                r#"{"[REDACTED:env_secret]","n":1}"#,
+            ),
+            (
+                format!(r#"{{"stdout":"{{\"SECRET\":\"{value}\",\"n\":\"keep me\"}}"}}"#),
+                r#"{"stdout":"{\"[REDACTED:env_secret]\",\"n\":\"keep me\"}"}"#,
+            ),
+            (
+                format!("SECRET='{value}' next"),
+                "[REDACTED:env_secret]' next",
+            ),
+        ] {
+            assert_eq!(s().scrub(&input), expected, "{input}");
         }
         for keep in [
             "SECRET=$(openssl rand -hex 32)",

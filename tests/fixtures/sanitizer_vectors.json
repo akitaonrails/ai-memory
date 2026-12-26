@@ -190,6 +190,7 @@
     "DB_PASS=$DB_PASS",
     "passphrase: self.passphrase",
     "pwd: command not found",
-    "a;password=$PASS;b"
+    "a;password=$PASS;b",
+    "{\"command\":\"curl -s https://example.test\\ndocker run -u 1000:1000 img\"}"
   ]
 }
