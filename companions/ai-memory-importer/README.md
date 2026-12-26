@@ -278,6 +278,10 @@ each row.
 An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
 A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
+A date or time cell reads as `2026-12-25`, `2026-12-25 14:30:00` or `14:30:00`,
+whatever date format the sheet uses. Durations count past 24 hours. Dates before
+March 1900 stay the numbers the file stores, because spreadsheet applications
+disagree about them.
 A shared-string cell with no value stays blank in its column. A nonempty
 index must still point to an entry in the shared-string table.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`

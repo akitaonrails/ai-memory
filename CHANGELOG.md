@@ -23,6 +23,12 @@ version in [`docs/changelog/`](docs/changelog/):
   so only the session total was right. It now keeps the counts; the command,
   arguments and output are still left out. (#3261)
 
+### Fixed
+
+- Fixed `ai-memory-importer document` importing XLSX dates and times as bare
+  numbers such as `46381`. They now import as ISO dates such as `2026-12-25`,
+  so they can be read and searched. (#3262)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
