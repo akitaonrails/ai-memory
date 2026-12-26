@@ -135,8 +135,10 @@ fn admission_refused(operation: &str, error: impl std::fmt::Display) -> Reply {
 }
 
 /// An `InvalidState` is the full-inbox rejection: a caller error, not a fault.
+/// A `Forbidden` is a grant revoked mid-request: the refusal, not a fault.
 fn store_err(error: StoreError) -> Reply {
     match error {
+        StoreError::Forbidden(reason) => (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))),
         StoreError::InvalidState(msg) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
         other => internal_err(other.to_string()),
     }
@@ -691,11 +693,25 @@ pub(crate) async fn cancel(
         .for_caller(caller, &[(ws, proj, ProjectAccess::Write)])
         .cancel_messages(ws, proj, specific_id)
         .await
-        .map_err(|e| internal_err(e.to_string()))?;
+        .map_err(store_err)?;
     if cancelled > 0
         && let Some(ctx) = admission.as_ref()
     {
         state.wiki.notify_operation_observers(ctx);
     }
     Ok((StatusCode::OK, Json(json!({ "cancelled": cancelled }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grant_revoked_mid_request_answers_forbidden() {
+        let (status, Json(body)) = store_err(StoreError::Forbidden("grant revoked"));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "grant revoked" }));
+        let (status, _) = store_err(StoreError::MalformedRecord("row".into()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }
