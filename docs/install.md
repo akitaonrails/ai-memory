@@ -420,6 +420,95 @@ configure ai-memory@ai-memory`:
 - Remove it with `claude plugin uninstall ai-memory@ai-memory`;
   `ai-memory uninstall` does it too.
 
+#### Cloud threads in Claude Projects
+
+A [Project cloud thread](https://code.claude.com/docs/en/claude-projects#what-threads-pick-up-from-your-repositories)
+reads `CLAUDE.md` and can load repository skills. It skips hooks and
+`env` in the repository's `.claude/settings.json` and servers in
+`.mcp.json`. Enable plugins and MCP connectors on the claude.ai account
+that runs the Project. A plugin installed only on your computer stays there.
+
+**Check the worker.** The release ZIP needs a separate `ai-memory`
+executable where the hooks run. Install it in the cloud environment's
+setup script and check `ai-memory --version` inside a new thread. Review
+capture exclusions before enabling the plugin. Use [a remote server](#server-on-a-different-machine)
+with durable storage and check authenticated access over HTTPS from the
+running thread. Give the worker access only to the test project. Keep
+credentials out of the archive, repository, prompts and logs. If the worker
+must never see a server key, have a trusted proxy supply it and restrict
+both operations and project.
+
+**Test hook loading in isolation.** Leave capture disabled. In an empty
+directory, create `.claude-plugin/plugin.json` and `hooks/hooks.json` as
+shown below, in that order. The probe ignores stdin, prints nothing and
+makes no network requests. It creates an empty directory when both flags
+match.
+
+```json
+{
+  "name": "memory-stop-probe",
+  "version": "1.0.0",
+  "description": "Check whether a Stop hook ran.",
+  "author": {"name": "Example"}
+}
+```
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "if [ \"$CLAUDE_CODE_REMOTE\" = true ] && [ \"$MEMORY_PROBE\" = 1 ] && [ -n \"$HOME\" ]; then umask 077; mkdir \"$HOME/.ai-memory-stop-seen\" 2>/dev/null || :; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Run `zip -r probe.zip .claude-plugin hooks` and [upload the plugin](https://claude.com/docs/plugins/overview#upload-a-plugin-file)
+to your test account. Plugins can sync to other clients. Set `MEMORY_PROBE=1` only
+in a disposable cloud environment. Let Claude set `CLAUDE_CODE_REMOTE`.
+In a new thread, run `test ! -e "$HOME/.ai-memory-stop-seen"` before the
+first reply, then `test -d "$HOME/.ai-memory-stop-seen"` on the next turn
+in the same worker. If both pass, the hook ran. If the marker is missing,
+check plugin loading, both flags, worker changes and write access to
+`$HOME`. Remove the plugin and flag, then discard the worker.
+
+**Capture only the outcome (custom adapter).** The release ZIP does
+not implement this policy. If you build a private plugin instead, require
+explicit opt-in and check the environment and checkout before capture.
+Count [hook events](https://code.claude.com/docs/en/hooks) before filtering.
+For `PostToolUse`, keep only allowed tool names and deduplicate callbacks
+by a thread-scoped hash of `tool_use_id`. Two calls to the same tool with
+different IDs must both count.
+
+At the main `Stop`, extract only the decision, owner and next check from
+`last_assistant_message`. Skip missing, sensitive or opted-out outcomes.
+Never forward raw hook input, prompts, transcripts, tool arguments or
+results. Send the outcome at `Stop` in case `SessionEnd` never arrives.
+Give each distinct outcome a stable key within the thread. Check the
+server receipt before retrying and close the capture session once.
+Keep its page path private.
+
+**Verify the adapter without a manual save.** Enable only the adapter in
+a new test thread. Give it a fictional decision, owner and next check.
+Call one tool twice and put a harmless marker only in a tool
+result. Replay one callback in an isolated fixture and check that it
+counts only once. Repeat the outcome in the thread. Check the server
+independently for two calls, one consolidation, all three facts in the
+summary and no marker in either the events or the summary.
+
+Give a fresh thread only the workspace, project and exact session page
+path. Have it call `memory_read_page` with `include_related: false`.
+Verify all three facts and confirm the read on the server. A successful
+read alone cannot tell you whether the hook delivered the outcome.
+
 ### Codex
 
 ```sh
