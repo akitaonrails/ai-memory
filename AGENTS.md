@@ -773,8 +773,9 @@ Additional boundary rules:
   job pushes `bucket/ai-memory.json` to `akitaonrails/scoop-bucket`, but it
   only warns and skips when `SCOOP_BUCKET_TOKEN` is missing or cannot push.
   After the release, confirm the job ran green and that the bucket's manifest
-  names the new version and the hash from
-  `ai-memory-windows-x86_64.zip.sha256`.
+  names the new version and the hashes from
+  `ai-memory-windows-x86_64.zip.sha256` (`64bit`) and
+  `ai-memory-windows-aarch64.zip.sha256` (`arm64`).
 - **Check the latest ai-jail release before every release.** `ai-memory run`
   re-execs harnesses under ai-jail and passes its flags, so a new ai-jail can
   add, rename or change what a flag does. Before tagging, compare the newest

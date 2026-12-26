@@ -120,7 +120,8 @@ irm https://github.com/akitaonrails/ai-memory/releases/latest/download/install.p
 ai-memory setup
 ```
 
-Ele baixa `ai-memory-windows-x86_64.zip` e seu `.sha256`, interrompe antes de
+Ele baixa `ai-memory-windows-x86_64.zip` (`ai-memory-windows-aarch64.zip` no
+Windows on Arm) e seu `.sha256`, interrompe antes de
 descompactar quando o arquivo de checksum estiver ausente, nomear outro ativo ou não
 coincidir, e recusa uma entrada do arquivo compactado que seja absoluta ou contenha `..`. O
 release vai para `%LOCALAPPDATA%\Programs\ai-memory` (`AI_MEMORY_INSTALL_DIR`
@@ -134,8 +135,9 @@ preparação (staging) e publicado apenas se o destino continuar ausente. Em cas
 falha na cópia ou publicação, o destino nunca é excluído; o erro identifica o
 diretório de preparação restante para inspeção e limpeza posterior, sem contar como
 instalação concluída. `AI_MEMORY_VERSION` e `AI_MEMORY_RELEASE_BASE_URL`
-funcionam como no `install.sh`. No Windows on Arm, ele instala a compilação x86_64, que o
-Windows 11 executa sob emulação. Os erros são disparados em vez de encerrar o shell, portanto, uma
+funcionam como no `install.sh`. No Windows on Arm, um `AI_MEMORY_VERSION` anterior a
+3.9.0 instala a compilação x86_64 desse release, que o Windows 11 executa sob emulação,
+porque os zips ARM64 começam na 3.9.0. Os erros são disparados em vez de encerrar o shell, portanto, uma
 falha sob `iex` mantém sua janela do PowerShell aberta. Os detalhes estão em
 [`docs/windows.md`](windows.md).
 
@@ -4515,7 +4517,7 @@ ai-memory upgrade --force
 ```
 
 O caminho nativo baixa o arquivo compactado de release correspondente
-(`ai-memory-<os>-<arch>.tar.gz` no Unix, `ai-memory-windows-x86_64.zip` no
+(`ai-memory-<os>-<arch>.tar.gz` no Unix, `ai-memory-windows-<arch>.zip` no
 Windows) e seu arquivo auxiliar `.sha256` dos GitHub Releases, verifica o
 checksum, substitui o binário em disco (e um diretório `hooks/` irmão quando
 presente) e, em seguida, prepara novamente os hooks para os agentes que já estão sob a árvore
@@ -4527,7 +4529,9 @@ além do limite de corpo de resposta de 128 MiB. O Windows usa renomeação para
 uma imagem em execução não pode ser sobrescrita no local. Ele recusa instalações do Homebrew/AUR/Scoop/`/usr`
 (use o gerenciador de pacotes), prefixos não graváveis (por exemplo Arquivos de
 Programas; baixe o zip manualmente) e binários dentro de contêineres (atualize o
-wrapper/imagem do host em vez disso). O Windows aarch64 ainda não possui um asset de release. Para
+wrapper/imagem do host em vez disso). Uma compilação x86_64 rodando sob emulação no
+Windows on Arm continua atualizando para o zip x86_64; veja
+[`docs/windows.md`](windows.md) para movê-la para a compilação ARM64 nativa. Para
 espelhos ou testes herméticos, defina `AI_MEMORY_RELEASE_BASE_URL` (ou
 `release_base_url` em config.toml) para uma base compatível com Releases que sirva
 `{base}/latest/tag` e `{base}/download/<tag>/<asset>` (+ `.sha256`). Uma base
