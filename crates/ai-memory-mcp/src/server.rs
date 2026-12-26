@@ -11,7 +11,7 @@ use ai_memory_consolidate::{
 };
 use ai_memory_core::{
     ActiveProject, AgentKind, FeedbackKind, HandoffId, HandoffState, NewHandoff, PageId, PagePath,
-    ProjectId, Sanitizer, SessionId, Tier, WorkspaceId,
+    ProjectId, Sanitized, Sanitizer, SessionId, Tier, WorkspaceId,
 };
 #[cfg(test)]
 use ai_memory_llm::LlmProvider;
@@ -2790,6 +2790,9 @@ impl AiMemoryServer {
     fn write_error(error: impl std::error::Error + 'static) -> McpError {
         match forbidden_reason(&error) {
             Some(reason) => McpError::invalid_params(reason, None),
+            None if is_invalid_page_path(&error) => {
+                McpError::invalid_params(error.to_string(), None)
+            }
             None => McpError::internal_error(error.to_string(), None),
         }
     }
@@ -8713,7 +8716,7 @@ impl AiMemoryServer {
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
         let id = self
             .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
-            .insert_manual_handoff(handoff, scope_inferred)
+            .insert_manual_handoff(Sanitized::new(handoff, s), scope_inferred)
             .await
             .map_err(|e| {
                 Self::with_manifest_warning(Self::write_error(e), manifest_warning.as_ref())
@@ -9501,7 +9504,7 @@ impl AiMemoryServer {
                     (to_ws, to_proj, ai_memory_store::ProjectAccess::Write),
                 ],
             )
-            .insert_message(message)
+            .insert_message(Sanitized::new(message, s))
             .await
             .map_err(Self::write_error)?;
         if let (Some(wiki), Some(ctx)) = (self.wiki.as_ref(), admission.as_mut()) {
@@ -11501,6 +11504,15 @@ impl AiMemoryServer {
 /// `#[error(transparent)]` forwards `source()` past the error it wraps.
 ///
 /// [`StoreError::Forbidden`]: ai_memory_store::StoreError::Forbidden
+fn is_invalid_page_path(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(WikiError::Memory(
+            ai_memory_core::MemoryError::InvalidPagePath(_)
+        ))
+    )
+}
+
 fn forbidden_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     use ai_memory_consolidate::{ConsolidatorError, LintError};
     use ai_memory_store::StoreError;
@@ -12479,6 +12491,11 @@ fn test_parts_with_session(session: &str) -> OptionalParts {
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
 
     /// An issue reference or hashtag opening the first prose line is prose,
@@ -14499,7 +14516,7 @@ mod tests {
         let (_tmp, store, server, ws, project) = setup_server().await;
         store
             .writer
-            .insert_message(ai_memory_core::NewAgentMessage {
+            .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                 from_workspace_id: ws,
                 from_project_id: project,
                 from_agent: AgentKind::Other,
@@ -14517,7 +14534,7 @@ mod tests {
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
-            })
+            }))
             .await
             .unwrap();
         for (agent, delivered) in [
@@ -15261,7 +15278,7 @@ mod tests {
         }
         store
             .writer
-            .insert_message(ai_memory_core::NewAgentMessage {
+            .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                 from_workspace_id: ws,
                 from_project_id: recipient,
                 from_agent: AgentKind::Other,
@@ -15279,7 +15296,7 @@ mod tests {
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
-            })
+            }))
             .await
             .unwrap();
         let pop = |session: SessionId| {
@@ -21796,7 +21813,7 @@ mod tests {
         async fn baton(store: &Store, ws: WorkspaceId, proj: ProjectId) {
             store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id: ws,
                     project_id: proj,
                     from_session_id: None,
@@ -21808,7 +21825,7 @@ mod tests {
                     next_steps: vec![],
                     files_touched: vec![],
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
         }
@@ -24774,6 +24791,82 @@ mod tests {
             "subsequent memory_patch_page must re-sanitize previously exempted spans: {}",
             patched.body
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_writes_keep_a_credential_out_of_the_data_dir() {
+        let (tmp, store, server, _ws, _proj) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        server
+            .memory_handoff_begin(
+                Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "summary": token, "open_questions": [token],
+                        "next_steps": [token], "files_touched": [token]
+                    }))
+                    .unwrap(),
+                ),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        server
+            .memory_message_send(
+                Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "to_workspace": "default", "to_project": "scratch",
+                        "from_workspace": "default", "from_project": "scratch",
+                        "body": token, "subject": token, "evidence": token,
+                        "nature": "measured"
+                    }))
+                    .unwrap(),
+                ),
+                test_optional_parts(),
+            )
+            .await
+            .unwrap();
+        let error = server
+            .memory_write_page(
+                Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "path": format!("notes/{token}.md"), "body": "# Title\n\nbody"
+                    }))
+                    .unwrap(),
+                ),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{error}"
+        );
+        assert!(!error.message.contains(&token), "{error}");
+        assert_eq!(files_containing(tmp.path(), &token), Vec::<String>::new());
+        assert!(
+            !files_containing(tmp.path(), "[REDACTED:").is_empty(),
+            "control: the scan reads what was stored"
+        );
+    }
+
+    fn files_containing(root: &std::path::Path, needle: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(files_containing(&path, needle));
+            } else if path.to_string_lossy().contains(needle)
+                || std::fs::read(&path)
+                    .unwrap()
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+            {
+                found.push(path.display().to_string());
+            }
+        }
+        found
     }
 
     #[tokio::test]
@@ -31065,7 +31158,7 @@ mod tests {
             .unwrap();
         store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: Some(session_id),
@@ -31077,7 +31170,7 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
 
@@ -31911,7 +32004,7 @@ mod tests {
         let bob_owner = ai_memory_core::IdentityKey::User("bob".into()).storage_key();
         let bob_handoff = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -31923,7 +32016,7 @@ mod tests {
                 next_steps: vec!["private next step".into()],
                 files_touched: vec![],
                 owner_user: Some(bob_owner),
-            })
+            }))
             .await
             .unwrap();
         let bob_user_id = store
@@ -32058,7 +32151,7 @@ mod tests {
         };
         let accepted_id = store
             .writer
-            .insert_handoff(mk_handoff("accepted baton"))
+            .insert_handoff(sanitized(mk_handoff("accepted baton")))
             .await
             .unwrap();
         assert!(
@@ -32079,7 +32172,7 @@ mod tests {
         );
         let expired_id = store
             .writer
-            .insert_handoff(mk_handoff("expired baton"))
+            .insert_handoff(sanitized(mk_handoff("expired baton")))
             .await
             .unwrap();
         assert!(
@@ -32096,7 +32189,7 @@ mod tests {
         );
         let open_id = store
             .writer
-            .insert_handoff(mk_handoff("open baton"))
+            .insert_handoff(sanitized(mk_handoff("open baton")))
             .await
             .unwrap();
 
@@ -32236,7 +32329,7 @@ mod tests {
         ] {
             let hid = store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id: ws,
                     project_id: proj,
                     from_session_id: None,
@@ -32248,7 +32341,7 @@ mod tests {
                     next_steps: vec![],
                     files_touched: vec![],
                     owner_user: Some(alice_key.clone()),
-                })
+                }))
                 .await
                 .unwrap();
             assert!(
@@ -32358,7 +32451,7 @@ mod tests {
             .unwrap();
         let hid = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -32370,7 +32463,7 @@ mod tests {
                 next_steps: vec!["SENTINEL_NEXT_STEP_TEXT".into()],
                 files_touched: vec!["SENTINEL_TOUCHED_FILE.rs".into()],
                 owner_user: Some(alice_key.clone()),
-            })
+            }))
             .await
             .unwrap();
         assert!(
@@ -32525,12 +32618,15 @@ mod tests {
         };
         let _bob_open = store
             .writer
-            .insert_handoff(seed("BOB_PRIVATE_OPEN", Some(bob_key.clone())))
+            .insert_handoff(sanitized(seed("BOB_PRIVATE_OPEN", Some(bob_key.clone()))))
             .await
             .unwrap();
         let bob_accepted = store
             .writer
-            .insert_handoff(seed("BOB_PRIVATE_ACCEPTED", Some(bob_key.clone())))
+            .insert_handoff(sanitized(seed(
+                "BOB_PRIVATE_ACCEPTED",
+                Some(bob_key.clone()),
+            )))
             .await
             .unwrap();
         assert!(
@@ -32551,7 +32647,10 @@ mod tests {
         );
         let bob_expired = store
             .writer
-            .insert_handoff(seed("BOB_PRIVATE_EXPIRED", Some(bob_key.clone())))
+            .insert_handoff(sanitized(seed(
+                "BOB_PRIVATE_EXPIRED",
+                Some(bob_key.clone()),
+            )))
             .await
             .unwrap();
         assert!(
@@ -32568,7 +32667,10 @@ mod tests {
         );
         let alice_accepted = store
             .writer
-            .insert_handoff(seed("ALICE_OWN_ACCEPTED", Some(alice_key.clone())))
+            .insert_handoff(sanitized(seed(
+                "ALICE_OWN_ACCEPTED",
+                Some(alice_key.clone()),
+            )))
             .await
             .unwrap();
         assert!(
@@ -32589,7 +32691,7 @@ mod tests {
         );
         let shared_accepted = store
             .writer
-            .insert_handoff(seed("SHARED_ACCEPTED", None))
+            .insert_handoff(sanitized(seed("SHARED_ACCEPTED", None)))
             .await
             .unwrap();
         assert!(
@@ -32771,7 +32873,7 @@ mod tests {
                 .unwrap();
             let hid = store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id: ws,
                     project_id: proj,
                     from_session_id: None,
@@ -32783,7 +32885,7 @@ mod tests {
                     next_steps: vec![],
                     files_touched: vec![],
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
             assert!(
@@ -32807,7 +32909,7 @@ mod tests {
         // One open row must never appear in the accepted history.
         let open_id = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -32819,7 +32921,7 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         // Force an exact created_at tie across the 200-row page boundary so the
@@ -33265,7 +33367,7 @@ mod tests {
         let (_tmp, store, server, ws, proj) = setup_server().await;
         let bob_id = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -33277,7 +33379,7 @@ mod tests {
                 next_steps: vec!["private next step".into()],
                 files_touched: vec![],
                 owner_user: Some(ai_memory_core::IdentityKey::User("bob".into()).storage_key()),
-            })
+            }))
             .await
             .unwrap();
 
@@ -33372,7 +33474,7 @@ mod tests {
         let (_tmp, store, server, ws, proj) = setup_server().await;
         let bob_id = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -33384,7 +33486,7 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: Some(ai_memory_core::IdentityKey::User("bob".into()).storage_key()),
-            })
+            }))
             .await
             .unwrap();
 
@@ -35056,12 +35158,12 @@ mod tests {
         };
         let by_hook = store
             .writer
-            .insert_handoff(insert("taken at session start"))
+            .insert_handoff(sanitized(insert("taken at session start")))
             .await
             .unwrap();
         let by_other = store
             .writer
-            .insert_handoff(insert("taken by another caller"))
+            .insert_handoff(sanitized(insert("taken by another caller")))
             .await
             .unwrap();
 

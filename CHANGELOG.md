@@ -11,6 +11,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed three gaps where credentials could be stored. `POST /messages/send`
+  scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
+  and `allowlist`; it now uses the configured sanitizer. The store writer now
+  accepts handoffs and messages only after they have been scrubbed, so a caller
+  that forgets does not compile. Writing a new page whose path contains a
+  credential is now refused with a client error that does not repeat the path.
+  A page already stored at such a path can still be updated, but moving or
+  merging it into another project is refused. (#3279)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

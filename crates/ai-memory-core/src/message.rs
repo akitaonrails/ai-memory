@@ -300,6 +300,15 @@ pub enum MessageBox {
     Outbox,
 }
 
+/// Replacement text for a queued message that is being edited.
+#[derive(Debug, Clone)]
+pub struct MessageEdit {
+    /// Optional one-line subject.
+    pub subject: Option<String>,
+    /// The message body.
+    pub body: String,
+}
+
 /// Input for sending a new cross-project message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAgentMessage {
