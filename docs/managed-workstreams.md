@@ -585,9 +585,13 @@ this server in the client-local registry (one per project), current checkout
 first, with each checkout's own fingerprint-scoped, fully paginated query;
 `--workspace` filters the registry before any request, and a checkout that can
 no longer be resolved or queried is skipped with a note.
-Listing reads the stable repository/worktree fingerprints without running
-`git status`, so a working-tree scan or filesystem-monitor hook cannot hold up
-the picker. The selected launch still captures its normal Git checkpoint.
+Listing reads the stable repository/worktree fingerprints without scanning the
+working tree, so a large checkout cannot hold up the picker. The selected
+launch still captures its normal Git checkpoint. A checkpoint reads the
+working tree with libgit2 rather than `git status`, so it never runs a
+program the checkout's own Git config names (a `core.fsmonitor` command or a
+`filter` driver): under `--jail` the agent can write that config, and the
+checkpoint runs on the host.
 
 Use Up/Down to move between workstreams and Left/Right to cycle the
 launch harness for the highlighted row. Each row remembers its choice while you

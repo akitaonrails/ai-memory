@@ -780,6 +780,7 @@ async fn auto_approved_auto_improve_pages_are_never_candidates() {
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: fx.ws,
                 project_id: alpha,
                 session_id: None,
