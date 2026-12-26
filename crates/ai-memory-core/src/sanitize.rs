@@ -489,7 +489,7 @@ fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static st
 const PRIVATE_KEY_TIER_END: usize = 2;
 
 /// Exclusive end index of Tier 2 (credential/token rules: `bearer_token`
-/// through `url_credentials`, stopping before `auth_header`) in
+/// through `url_credentials`, stopping before the first `password` rule) in
 /// [`BUILTIN_PATTERNS`].
 const CREDENTIAL_TIER_END: usize = 42;
 
@@ -1437,9 +1437,9 @@ impl Sanitizer {
         }
 
         // Tier 2 — Credential/token rules (`bearer_token` through
-        // `url_credentials`, stopping before `auth_header`): collect all spans
-        // across the tier against the same snapshot and merge overlapping
-        // matches before rewriting once. Rewriting sequentially would inject
+        // `url_credentials`, stopping before the first `password` rule):
+        // collect all spans across the tier against the same snapshot and
+        // merge overlapping matches before rewriting once. Rewriting sequentially would inject
         // `[` into a surrounding credential when an inner rule matches first
         // (e.g. `sk-…` inside `aim_…`, or `aim_…` inside `Bearer aim_…<tail>`),
         // breaking the outer rule and leaving prefix/suffix fragments in clear.
@@ -1466,9 +1466,10 @@ impl Sanitizer {
             shadows = Shadows::of(&out);
         }
 
-        // Tier 3 — Structured key/header/env/path rules (`auth_header` onward)
-        // and Tier 4 — Operator `extra_patterns`: run sequentially on the
-        // Tier-2 output so `auth_header` does not re-eat `[REDACTED:…]`.
+        // Tier 3 — Structured password/key/header/env/path rules (the first
+        // `password` rule onward) and Tier 4 — Operator `extra_patterns`: run
+        // sequentially on the Tier-2 output so a key rule such as
+        // `auth_header` does not re-eat `[REDACTED:…]`.
         for pattern in &self.inner.patterns[CREDENTIAL_TIER_END..] {
             self.apply_sequential_pattern(&mut out, &mut shadows, pattern);
         }
