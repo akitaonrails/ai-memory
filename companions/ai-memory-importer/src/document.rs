@@ -2039,6 +2039,39 @@ mod tests {
     }
 
     #[test]
+    fn destination_path_redacts_file_name_credentials_before_cutting() {
+        let temp = TempDir::new().unwrap();
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let short = format!("notes-{token}.md");
+        let cut = format!("{}-{token}.md", "x".repeat(54));
+        for (filename, leak) in [
+            (short.as_str(), "sk-123"),
+            (cut.as_str(), "sk-123"),
+            ("token=abcdefghijklmnop.txt", "abcdefghijklmnop"),
+        ] {
+            let file = temp.path().join(filename);
+            fs::write(&file, "Ordinary body.\n").unwrap();
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(
+                !plan.destination_path.contains(leak),
+                "{filename}: {}",
+                plan.destination_path
+            );
+            assert!(!plan.body.contains(leak), "{filename}: {}", plan.body);
+        }
+
+        // Control: an ordinary file name keeps the exact same slug.
+        let file = temp.path().join("Release Notes.md");
+        fs::write(&file, "Ordinary body.\n").unwrap();
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        let sha = &plan.source_sha256;
+        assert_eq!(
+            plan.destination_path,
+            format!("imported/documents/release-notes-{sha}.md")
+        );
+    }
+
+    #[test]
     fn markdown_plan_preserves_code_blocks_and_hard_line_breaks() {
         let temp = TempDir::new().unwrap();
         let content = "    # Indented code\n\nfirst line  \nsecond line\n\n```text\nA\n\n\nB\n```";
