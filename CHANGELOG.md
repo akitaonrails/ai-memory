@@ -44,6 +44,15 @@ version in [`docs/changelog/`](docs/changelog/):
   sanitized before the 64-character slug cut, matching `title` and
   `source_filename`, while ordinary file names keep the same path. (#3269)
 
+### Fixed
+
+- Fixed `POST /admin/api-credentials` accepting empty, whitespace-only,
+  untrimmed, and unbounded key labels (including `ai-memory api-key add
+  --label "   "` and the management console's admin key form). The endpoint
+  now trims `label` and enforces the same 1-to-128 character rule as
+  `POST /management/v1/credentials`, answering `400 Bad Request` when invalid.
+  (#3271)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed

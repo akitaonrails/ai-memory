@@ -10425,6 +10425,7 @@ async fn handle_create_api_credential(
     Json(req): Json<CreateApiCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
     let pepper = require_pepper(&state)?;
     let user = lookup_user_by_username(&state, &req.username).await?;
     let token = ai_memory_store::generate_api_key().map_err(|e| internal_err(e.to_string()))?;
@@ -10435,7 +10436,7 @@ async fn handle_create_api_credential(
         .create_api_credential(
             ai_memory_core::ApiCredentialId::new(),
             user.id,
-            req.label,
+            label.to_owned(),
             token_hash,
             Some(preview),
         )
@@ -20190,6 +20191,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn create_api_credential_validates_and_trims_label() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        let resp = post_create_human_user(&router, "root-token", user).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let uri = "/admin/api-credentials";
+        for label in ["", " \t ", &"x".repeat(129), &"é".repeat(129)] {
+            let req = serde_json::json!({"username": "alice", "label": label});
+            let (status, res) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                res["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+            assert!(res.get("token").is_none());
+        }
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["credentials"].as_array().unwrap().is_empty());
+
+        let req = serde_json::json!({"username": "alice", "label": "  laptop  "});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], "laptop");
+        assert!(created["token"].as_str().unwrap().starts_with("aim_"));
+
+        let max_label = "é".repeat(128);
+        let req = serde_json::json!({"username": "alice", "label": max_label.as_str()});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], max_label);
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let labels: Vec<&str> = listed["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"laptop"));
+        assert!(labels.contains(&max_label.as_str()));
     }
 
     #[tokio::test]
