@@ -5121,9 +5121,9 @@ dependencies = [
 
 [[package]]
 name = "win-custody"
-version = "0.1.2"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "399f5ddc7e473b74abf5633e31c84917491aa6cf0418ab310dd936645024dbfc"
+checksum = "cfa7047ab48b00da23546f909c4572feb8224775afba7ed14570b0c5503f1b9d"
 dependencies = [
  "windows-sys 0.61.2",
 ]
