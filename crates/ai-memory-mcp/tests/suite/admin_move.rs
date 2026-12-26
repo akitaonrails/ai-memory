@@ -2480,7 +2480,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: Some(sid),
@@ -2492,7 +2492,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
     store
@@ -2849,7 +2849,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
     // Collateral handoff: lives in `other`, authored by the `doomed` session.
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: other_ws,
             project_id: other_proj,
             from_session_id: Some(sid),
@@ -2861,7 +2861,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2979,7 +2979,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws_a,
             project_id: proj_a,
             from_session_id: Some(sid_a),
@@ -2991,7 +2991,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -3071,7 +3071,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws_b,
             project_id: proj_b1,
             from_session_id: Some(sid_b),
@@ -3083,7 +3083,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -4132,4 +4132,9 @@ async fn concurrent_project_merges_have_one_winner_without_losing_the_page() {
             .total,
         1
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

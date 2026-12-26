@@ -786,6 +786,11 @@ fn clip(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{ObservationId, SessionId};
     use ai_memory_store::ObservationRecord;
@@ -1556,7 +1561,7 @@ mod tests {
         async fn handoff_in(state: &HookState, summary: &str) {
             state
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(super::sanitized(NewHandoff {
                     workspace_id: state.workspace_id,
                     project_id: state.project_id,
                     from_session_id: None,
@@ -1568,7 +1573,7 @@ mod tests {
                     next_steps: Vec::new(),
                     files_touched: Vec::new(),
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
         }

@@ -40,14 +40,18 @@ async fn measured_messages_require_evidence_at_the_store_boundary() {
     measured.evidence = Some("   ".into());
     let error = store
         .writer
-        .insert_message(measured)
+        .insert_message(sanitized(measured))
         .await
         .expect_err("blank evidence must not support a measured claim");
     assert!(error.to_string().contains("evidence_required"), "{error}");
 
     let mut inferred = message(a, b, "the lock probably expired");
     inferred.nature = MessageNature::Inferred;
-    let id = store.writer.insert_message(inferred).await.unwrap();
+    let id = store
+        .writer
+        .insert_message(sanitized(inferred))
+        .await
+        .unwrap();
     let listed = store
         .reader
         .list_messages(b.0, b.1, MessageBox::Inbox, 50)
@@ -68,7 +72,11 @@ async fn message_evidence_is_bounded_at_the_store_boundary() {
     let mut measured = message(a, b, "the benchmark improved");
     measured.nature = MessageNature::Measured;
     measured.evidence = Some("x".repeat(8_000));
-    store.writer.insert_message(measured).await.unwrap();
+    store
+        .writer
+        .insert_message(sanitized(measured))
+        .await
+        .unwrap();
 
     let listed = store
         .reader
@@ -124,13 +132,17 @@ async fn sender_declared_intent_round_trips_and_absent_stays_unclassified() {
 
     let mut ask = message(a, b, "please rerun the tests");
     ask.intent = Some(MessageIntent::ActionRequested);
-    let ask_id = store.writer.insert_message(ask).await.unwrap();
+    let ask_id = store.writer.insert_message(sanitized(ask)).await.unwrap();
     let mut report = message(a, b, "tests passed");
     report.intent = Some(MessageIntent::Information);
-    let report_id = store.writer.insert_message(report).await.unwrap();
+    let report_id = store
+        .writer
+        .insert_message(sanitized(report))
+        .await
+        .unwrap();
     let silent_id = store
         .writer
-        .insert_message(message(a, b, "no intent given"))
+        .insert_message(sanitized(message(a, b, "no intent given")))
         .await
         .unwrap();
 
@@ -204,7 +216,11 @@ async fn addressed_messages_are_claimed_once_only_by_the_selected_harness() {
     let b = project(&store, "team", "receiver").await;
     let mut directed = message(a, b, "for codex");
     directed.to_agent = Some(AgentKind::Codex);
-    let id = store.writer.insert_message(directed).await.unwrap();
+    let id = store
+        .writer
+        .insert_message(sanitized(directed))
+        .await
+        .unwrap();
     let mut wrong = claim(b);
     wrong.claiming_agent = AgentKind::ClaudeCode;
     assert!(
@@ -225,7 +241,7 @@ async fn addressed_messages_are_claimed_once_only_by_the_selected_harness() {
     );
     let shared = store
         .writer
-        .insert_message(message(a, b, "shared"))
+        .insert_message(sanitized(message(a, b, "shared")))
         .await
         .unwrap();
     assert_eq!(
@@ -291,7 +307,11 @@ async fn session_addressed_mail_is_claimed_only_by_that_session() {
     let mut directed = message(a, b, "for session a");
     directed.to_agent = Some(AgentKind::Codex);
     directed.to_session = Some(session_a);
-    let id = store.writer.insert_message(directed).await.unwrap();
+    let id = store
+        .writer
+        .insert_message(sanitized(directed))
+        .await
+        .unwrap();
 
     let as_session = |sid: Option<SessionId>| {
         let mut c = claim(b);
@@ -331,7 +351,7 @@ async fn session_addressed_mail_is_claimed_only_by_that_session() {
     // Control: shared mail is still claimable by session B.
     let shared = store
         .writer
-        .insert_message(message(a, b, "shared"))
+        .insert_message(sanitized(message(a, b, "shared")))
         .await
         .unwrap();
     assert_eq!(count(Some(session_b)).await.unwrap(), 1);
@@ -405,7 +425,7 @@ async fn send_then_pop_delivers_exactly_once() {
 
     store
         .writer
-        .insert_message(message(a, b, "please add the export endpoint"))
+        .insert_message(sanitized(message(a, b, "please add the export endpoint")))
         .await
         .unwrap();
 
@@ -447,7 +467,7 @@ async fn a_message_is_only_visible_to_its_recipient() {
 
     store
         .writer
-        .insert_message(message(a, b, "for B only"))
+        .insert_message(sanitized(message(a, b, "for B only")))
         .await
         .unwrap();
 
@@ -495,7 +515,7 @@ async fn sender_can_cancel_a_pending_message_before_it_is_popped() {
 
     store
         .writer
-        .insert_message(message(a, b, "never mind soon"))
+        .insert_message(sanitized(message(a, b, "never mind soon")))
         .await
         .unwrap();
 
@@ -535,7 +555,7 @@ async fn recipient_cannot_cancel_the_senders_outbox() {
 
     store
         .writer
-        .insert_message(message(a, b, "do the work"))
+        .insert_message(sanitized(message(a, b, "do the work")))
         .await
         .unwrap();
 
@@ -575,7 +595,7 @@ async fn recipient_cannot_cancel_a_specific_message_by_id() {
 
     let a_msg_id = store
         .writer
-        .insert_message(message(a, b, "A's own message"))
+        .insert_message(sanitized(message(a, b, "A's own message")))
         .await
         .unwrap();
 
@@ -606,7 +626,7 @@ async fn recipient_cannot_cancel_a_specific_message_by_id() {
     // Control: A cancelling its OWN message by the same exact id succeeds.
     let a_msg_id_2 = store
         .writer
-        .insert_message(message(a, b, "A's second message"))
+        .insert_message(sanitized(message(a, b, "A's second message")))
         .await
         .unwrap();
     let cancelled_by_owner = store
@@ -639,12 +659,12 @@ async fn pop_can_target_a_specific_message_id() {
 
     let _first = store
         .writer
-        .insert_message(message(a, b, "first"))
+        .insert_message(sanitized(message(a, b, "first")))
         .await
         .unwrap();
     let second = store
         .writer
-        .insert_message(message(a, b, "second"))
+        .insert_message(sanitized(message(a, b, "second")))
         .await
         .unwrap();
 
@@ -682,7 +702,7 @@ async fn concurrent_pops_of_one_message_deliver_it_exactly_once() {
 
     let id = store
         .writer
-        .insert_message(message(a, b, "only one winner"))
+        .insert_message(sanitized(message(a, b, "only one winner")))
         .await
         .unwrap();
 
@@ -718,13 +738,13 @@ async fn a_full_inbox_rejects_further_sends() {
     for i in 0..MAX_PENDING_INBOX_MESSAGES {
         store
             .writer
-            .insert_message(message(a, b, &format!("msg {i}")))
+            .insert_message(sanitized(message(a, b, &format!("msg {i}"))))
             .await
             .unwrap();
     }
     let err = store
         .writer
-        .insert_message(message(a, b, "one too many"))
+        .insert_message(sanitized(message(a, b, "one too many")))
         .await
         .expect_err("a full inbox must reject the next send");
     assert!(
@@ -741,7 +761,7 @@ async fn a_full_inbox_rejects_further_sends() {
         .unwrap();
     store
         .writer
-        .insert_message(message(a, b, "now there is room"))
+        .insert_message(sanitized(message(a, b, "now there is room")))
         .await
         .expect("a send succeeds once the inbox drops below the cap");
 }
@@ -770,14 +790,14 @@ async fn a_configured_inbox_capacity_bounds_sends_and_lowering_it_keeps_mail() {
         ids.push(
             store
                 .writer
-                .insert_message(message(a, b, &format!("msg {i}")))
+                .insert_message(sanitized(message(a, b, &format!("msg {i}"))))
                 .await
                 .unwrap(),
         );
     }
     let err = store
         .writer
-        .insert_message(message(a, b, "one too many"))
+        .insert_message(sanitized(message(a, b, "one too many")))
         .await
         .expect_err("the fifth send exceeds a capacity of four");
     assert!(
@@ -798,7 +818,7 @@ async fn a_configured_inbox_capacity_bounds_sends_and_lowering_it_keeps_mail() {
     // Control: the bound is per recipient, so another inbox still receives.
     store
         .writer
-        .insert_message(message(a, c, "other inbox"))
+        .insert_message(sanitized(message(a, c, "other inbox")))
         .await
         .expect("a full inbox does not block other recipients");
 
@@ -807,7 +827,7 @@ async fn a_configured_inbox_capacity_bounds_sends_and_lowering_it_keeps_mail() {
     store.writer.set_inbox_capacity(2);
     store
         .writer
-        .insert_message(message(a, b, "over the lowered bound"))
+        .insert_message(sanitized(message(a, b, "over the lowered bound")))
         .await
         .expect_err("an inbox over a lowered capacity refuses new mail");
     assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 4);
@@ -822,7 +842,7 @@ async fn a_configured_inbox_capacity_bounds_sends_and_lowering_it_keeps_mail() {
     assert_eq!(store.reader.inbox_capacity_used(b.0, b.1).await.unwrap(), 1);
     store
         .writer
-        .insert_message(message(a, b, "room again"))
+        .insert_message(sanitized(message(a, b, "room again")))
         .await
         .expect("below the lowered capacity a send succeeds");
 }
@@ -839,7 +859,7 @@ async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
         ids.push(
             store
                 .writer
-                .insert_message(message(a, b, &format!("msg {i}")))
+                .insert_message(sanitized(message(a, b, &format!("msg {i}"))))
                 .await
                 .unwrap(),
         );
@@ -852,7 +872,7 @@ async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
         .expect("the first message can be held");
     store
         .writer
-        .insert_message(message(a, b, "sent while one is held"))
+        .insert_message(sanitized(message(a, b, "sent while one is held")))
         .await
         .expect_err("holding a message must not free a slot in a full inbox");
 
@@ -876,7 +896,7 @@ async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
         .unwrap();
     store
         .writer
-        .insert_message(message(a, b, "now there is room"))
+        .insert_message(sanitized(message(a, b, "now there is room")))
         .await
         .expect("a pop still frees a slot");
 }
@@ -896,14 +916,14 @@ async fn editing_message_count_counts_only_the_recipients_held_mail() {
         to_b.push(
             store
                 .writer
-                .insert_message(message(a, b, &format!("to b {i}")))
+                .insert_message(sanitized(message(a, b, &format!("to b {i}"))))
                 .await
                 .unwrap(),
         );
     }
     let to_a = store
         .writer
-        .insert_message(message(b, a, "to a"))
+        .insert_message(sanitized(message(b, a, "to a")))
         .await
         .unwrap();
     for (recipient, id) in [(b, to_b[0]), (b, to_b[1]), (a, to_a)] {
@@ -945,7 +965,7 @@ async fn hold_send_release_cycles_cannot_grow_a_full_inbox() {
         ids.push(
             store
                 .writer
-                .insert_message(message(a, b, &format!("msg {i}")))
+                .insert_message(sanitized(message(a, b, &format!("msg {i}"))))
                 .await
                 .unwrap(),
         );
@@ -973,7 +993,7 @@ async fn hold_send_release_cycles_cannot_grow_a_full_inbox() {
         );
         let err = store
             .writer
-            .insert_message(message(a, b, &format!("flood {round}")))
+            .insert_message(sanitized(message(a, b, &format!("flood {round}"))))
             .await
             .expect_err("a held message must not free a slot");
         assert!(err.to_string().contains("full"), "{err}");
@@ -1001,7 +1021,7 @@ async fn hold_send_release_cycles_cannot_grow_a_full_inbox() {
         .expect("a pending message can be held");
     store
         .writer
-        .insert_message(message(a, other, "elsewhere"))
+        .insert_message(sanitized(message(a, other, "elsewhere")))
         .await
         .expect("another recipient's inbox is unaffected");
 }
@@ -1018,7 +1038,7 @@ async fn a_message_being_edited_leaves_the_queue_until_it_is_saved() {
     let other_workspace = project(&store, "other-team", "receiver").await;
     let id = store
         .writer
-        .insert_message(message(a, b, "first draft"))
+        .insert_message(sanitized(message(a, b, "first draft")))
         .await
         .unwrap();
 
@@ -1033,11 +1053,11 @@ async fn a_message_being_edited_leaves_the_queue_until_it_is_saved() {
             "another project or workspace cannot hold the message"
         );
     }
-    for replacement in [None, Some((Some("unheld".into()), "unheld".into()))] {
+    for replacement in [None, Some(("unheld", "unheld"))] {
         assert!(
             !store
                 .writer
-                .finish_message_edit(b.0, b.1, id, replacement)
+                .finish_message_edit(b.0, b.1, id, replacement.map(|(s, b)| edit(s, b)))
                 .await
                 .unwrap(),
             "save and release require a held message"
@@ -1087,11 +1107,16 @@ async fn a_message_being_edited_leaves_the_queue_until_it_is_saved() {
         "a held message cannot be held again"
     );
     for foreign in [other, other_workspace] {
-        for replacement in [None, Some((Some("foreign".into()), "foreign".into()))] {
+        for replacement in [None, Some(("foreign", "foreign"))] {
             assert!(
                 !store
                     .writer
-                    .finish_message_edit(foreign.0, foreign.1, id, replacement)
+                    .finish_message_edit(
+                        foreign.0,
+                        foreign.1,
+                        id,
+                        replacement.map(|(s, b)| edit(s, b)),
+                    )
                     .await
                     .unwrap(),
                 "another project or workspace cannot save or release the held message"
@@ -1102,12 +1127,7 @@ async fn a_message_being_edited_leaves_the_queue_until_it_is_saved() {
     assert!(
         store
             .writer
-            .finish_message_edit(
-                b.0,
-                b.1,
-                id,
-                Some((Some("new subject".into()), "second draft".into())),
-            )
+            .finish_message_edit(b.0, b.1, id, Some(edit("new subject", "second draft")),)
             .await
             .unwrap()
     );
@@ -1143,12 +1163,12 @@ async fn releasing_an_edit_keeps_the_text_and_the_queue_order() {
     let b = project(&store, "team", "receiver").await;
     let first = store
         .writer
-        .insert_message(message(a, b, "one"))
+        .insert_message(sanitized(message(a, b, "one")))
         .await
         .unwrap();
     store
         .writer
-        .insert_message(message(a, b, "two"))
+        .insert_message(sanitized(message(a, b, "two")))
         .await
         .unwrap();
     let before = store
@@ -1199,7 +1219,7 @@ async fn collected_or_cancelled_mail_cannot_be_taken_for_editing() {
     let b = project(&store, "team", "receiver").await;
     let collected = store
         .writer
-        .insert_message(message(a, b, "collected"))
+        .insert_message(sanitized(message(a, b, "collected")))
         .await
         .unwrap();
     store
@@ -1210,7 +1230,7 @@ async fn collected_or_cancelled_mail_cannot_be_taken_for_editing() {
         .unwrap();
     let cancelled = store
         .writer
-        .insert_message(message(a, b, "cancelled"))
+        .insert_message(sanitized(message(a, b, "cancelled")))
         .await
         .unwrap();
     store
@@ -1253,7 +1273,7 @@ async fn a_message_within_the_character_budget_is_not_truncated() {
     // insert_message path.
     let id = store
         .writer
-        .insert_message(message(a, b, &three_byte))
+        .insert_message(sanitized(message(a, b, &three_byte)))
         .await
         .unwrap();
     let popped = store
@@ -1276,7 +1296,7 @@ async fn a_message_within_the_character_budget_is_not_truncated() {
 
     let edit_id = store
         .writer
-        .insert_message(message(a, b, "placeholder"))
+        .insert_message(sanitized(message(a, b, "placeholder")))
         .await
         .unwrap();
     store
@@ -1288,7 +1308,15 @@ async fn a_message_within_the_character_budget_is_not_truncated() {
     assert!(
         store
             .writer
-            .finish_message_edit(b.0, b.1, edit_id, Some((None, four_byte.clone())))
+            .finish_message_edit(
+                b.0,
+                b.1,
+                edit_id,
+                Some(sanitized(ai_memory_core::MessageEdit {
+                    subject: None,
+                    body: four_byte.clone(),
+                })),
+            )
             .await
             .unwrap()
     );
@@ -1323,7 +1351,7 @@ async fn message_evidence_within_character_budget_is_not_truncated() {
     let mut first = message(a, b, "multibyte evidence");
     first.nature = MessageNature::Measured;
     first.evidence = Some(three_byte.clone());
-    let first_id = store.writer.insert_message(first).await.unwrap();
+    let first_id = store.writer.insert_message(sanitized(first)).await.unwrap();
     let first_popped = store
         .writer
         .pop_message(claim(b), Some(first_id))
@@ -1343,7 +1371,11 @@ async fn message_evidence_within_character_budget_is_not_truncated() {
     let mut second = message(a, b, "four-byte evidence");
     second.nature = MessageNature::Measured;
     second.evidence = Some(four_byte_capped.clone());
-    let second_id = store.writer.insert_message(second).await.unwrap();
+    let second_id = store
+        .writer
+        .insert_message(sanitized(second))
+        .await
+        .unwrap();
     let second_popped = store
         .writer
         .pop_message(claim(b), Some(second_id))
@@ -1365,7 +1397,7 @@ async fn list_messages_after_pages_without_gaps_or_overlap() {
     for i in 0..5 {
         store
             .writer
-            .insert_message(message(a, b, &format!("message {i}")))
+            .insert_message(sanitized(message(a, b, &format!("message {i}"))))
             .await
             .unwrap();
     }
@@ -1423,13 +1455,13 @@ async fn list_messages_after_keeps_its_place_once_the_cursor_is_consumed() {
     // Sent first, so a cursor resolved outside B's mailbox would page all of it.
     let foreign = store
         .writer
-        .insert_message(message(a, c, "for project c"))
+        .insert_message(sanitized(message(a, c, "for project c")))
         .await
         .unwrap();
     for i in 0..5 {
         store
             .writer
-            .insert_message(message(a, b, &format!("message {i}")))
+            .insert_message(sanitized(message(a, b, &format!("message {i}"))))
             .await
             .unwrap();
     }
@@ -1552,7 +1584,7 @@ async fn purge_removes_only_claimed_and_cancelled_messages() {
     let store = Store::open(tmp.path()).unwrap();
     let a = project(&store, "team", "sender").await;
     let b = project(&store, "team", "receiver").await;
-    let insert = |body: &'static str| store.writer.insert_message(message(a, b, body));
+    let insert = |body: &'static str| store.writer.insert_message(sanitized(message(a, b, body)));
 
     let claimed = insert("claimed").await.unwrap();
     store
@@ -1604,7 +1636,7 @@ async fn purge_ages_a_cancelled_message_from_its_cancellation() {
     let b = project(&store, "team", "receiver").await;
     let id = store
         .writer
-        .insert_message(message(a, b, "sent early, cancelled late"))
+        .insert_message(sanitized(message(a, b, "sent early, cancelled late")))
         .await
         .unwrap();
     let cutoff = now_us();
@@ -1637,7 +1669,7 @@ async fn purge_preview_reports_each_project_and_deletes_nothing() {
     let c = project(&store, "team", "other").await;
     let finished = store
         .writer
-        .insert_message(message(a, b, "done"))
+        .insert_message(sanitized(message(a, b, "done")))
         .await
         .unwrap();
     store
@@ -1648,7 +1680,7 @@ async fn purge_preview_reports_each_project_and_deletes_nothing() {
         .unwrap();
     store
         .writer
-        .insert_message(message(a, c, "still waiting"))
+        .insert_message(sanitized(message(a, c, "still waiting")))
         .await
         .unwrap();
     let cutoff = now_us();
@@ -1688,7 +1720,7 @@ async fn purge_scoped_to_a_project_leaves_other_projects_mail() {
     for (from, to) in [(a, b), (c, a), (c, d)] {
         let id = store
             .writer
-            .insert_message(message(from, to, "done"))
+            .insert_message(sanitized(message(from, to, "done")))
             .await
             .unwrap();
         store
@@ -1762,13 +1794,13 @@ async fn expired_mail_is_hidden_counted_out_and_refused() {
     let b = project(&store, "team", "receiver").await;
     let mut stale = message(a, b, "main moved to abc123");
     stale.expires_at = in_an_hour();
-    let stale = store.writer.insert_message(stale).await.unwrap();
+    let stale = store.writer.insert_message(sanitized(stale)).await.unwrap();
     let mut fresh = message(a, b, "server upgraded");
     fresh.expires_at = in_an_hour();
-    let fresh = store.writer.insert_message(fresh).await.unwrap();
+    let fresh = store.writer.insert_message(sanitized(fresh)).await.unwrap();
     let forever = store
         .writer
-        .insert_message(message(a, b, "no expiry"))
+        .insert_message(sanitized(message(a, b, "no expiry")))
         .await
         .unwrap();
 
@@ -1838,7 +1870,11 @@ async fn expired_mail_for_another_harness_pops_as_nothing() {
     let mut directed = message(a, b, "codex only");
     directed.to_agent = Some(AgentKind::Codex);
     directed.expires_at = in_an_hour();
-    let id = store.writer.insert_message(directed).await.unwrap();
+    let id = store
+        .writer
+        .insert_message(sanitized(directed))
+        .await
+        .unwrap();
     expire_now(&store, id);
 
     let mut other = claim(b);
@@ -1873,7 +1909,7 @@ async fn a_past_expiry_is_refused_at_the_store_boundary() {
     late.expires_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
     let error = store
         .writer
-        .insert_message(late)
+        .insert_message(sanitized(late))
         .await
         .expect_err("a past expiry is refused");
     assert!(error.to_string().contains("expires_at"), "{error}");
@@ -1894,12 +1930,12 @@ async fn expired_mail_does_not_fill_the_inbox() {
     for i in 0..MAX_PENDING_INBOX_MESSAGES {
         let mut m = message(a, b, &format!("notice {i}"));
         m.expires_at = in_an_hour();
-        store.writer.insert_message(m).await.unwrap();
+        store.writer.insert_message(sanitized(m)).await.unwrap();
     }
     assert!(
         store
             .writer
-            .insert_message(message(a, b, "one too many"))
+            .insert_message(sanitized(message(a, b, "one too many")))
             .await
             .is_err(),
         "control: a full inbox refuses"
@@ -1913,7 +1949,7 @@ async fn expired_mail_does_not_fill_the_inbox() {
         .unwrap();
     store
         .writer
-        .insert_message(message(a, b, "fits again"))
+        .insert_message(sanitized(message(a, b, "fits again")))
         .await
         .expect("expired mail frees its slot");
 }
@@ -1928,7 +1964,7 @@ async fn cancel_skips_expired_mail_before_the_forget_sweep() {
     let b = project(&store, "team", "receiver").await;
     let send = |mut m: NewAgentMessage| {
         m.expires_at = in_an_hour();
-        store.writer.insert_message(m)
+        store.writer.insert_message(sanitized(m))
     };
     let stale = send(message(a, b, "stale")).await.unwrap();
     let notice = send(broadcast(a, b, "old notice")).await.unwrap();
@@ -1961,7 +1997,7 @@ async fn expired_mail_cannot_be_taken_for_editing_before_the_forget_sweep() {
     let send = |body| {
         let mut m = message(a, b, body);
         m.expires_at = in_an_hour();
-        store.writer.insert_message(m)
+        store.writer.insert_message(sanitized(m))
     };
     let stale = send("stale").await.unwrap();
     let held = send("already held").await.unwrap();
@@ -2002,7 +2038,7 @@ async fn purge_expired_messages_deletes_only_this_inboxs_expired_pending_mail() 
     let send = |to, body: &'static str| {
         let mut m = message(a, to, body);
         m.expires_at = in_an_hour();
-        store.writer.insert_message(m)
+        store.writer.insert_message(sanitized(m))
     };
     let expired = send(b, "stale").await.unwrap();
     let live = send(b, "live").await.unwrap();
@@ -2078,7 +2114,7 @@ async fn addressed_inbox() -> (
         m.to_agent = to_agent;
         m.to_session = to_session;
         m.expires_at = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
-        let id = store.writer.insert_message(m).await.unwrap();
+        let id = store.writer.insert_message(sanitized(m)).await.unwrap();
         if expired {
             expire_now(&store, id);
         }
@@ -2237,7 +2273,7 @@ async fn broadcast_mail_reaches_every_session_once() {
     ];
     let id = store
         .writer
-        .insert_message(broadcast(a, b, "the API moved to v2"))
+        .insert_message(sanitized(broadcast(a, b, "the API moved to v2")))
         .await
         .unwrap();
 
@@ -2324,7 +2360,7 @@ async fn broadcast_mail_reaches_every_session_once() {
     // Claim-once mail in the same inbox keeps its single delivery.
     let once = store
         .writer
-        .insert_message(message(a, b, "claim once"))
+        .insert_message(sanitized(message(a, b, "claim once")))
         .await
         .unwrap();
     let first = as_session(b, sessions[0].0, sessions[0].1);
@@ -2371,7 +2407,7 @@ async fn concurrent_pops_by_one_session_claim_a_broadcast_once() {
     for by_id in [true, false] {
         let id = store
             .writer
-            .insert_message(broadcast(a, b, "race"))
+            .insert_message(sanitized(broadcast(a, b, "race")))
             .await
             .unwrap();
         let target = by_id.then_some(id);
@@ -2414,14 +2450,18 @@ async fn a_broadcast_can_name_a_harness_but_not_a_session() {
     one_session.to_session = Some(codex);
     let error = store
         .writer
-        .insert_message(one_session)
+        .insert_message(sanitized(one_session))
         .await
         .expect_err("a broadcast for one session is a contradiction");
     assert!(error.to_string().contains("broadcast"), "{error}");
 
     let mut codex_only = broadcast(a, b, "codex sessions only");
     codex_only.to_agent = Some(AgentKind::Codex);
-    let id = store.writer.insert_message(codex_only).await.unwrap();
+    let id = store
+        .writer
+        .insert_message(sanitized(codex_only))
+        .await
+        .unwrap();
     assert!(
         store
             .writer
@@ -2463,12 +2503,16 @@ async fn cancel_and_expiry_end_a_broadcast_for_everyone_and_purges_drop_receipts
 
     let cancelled = store
         .writer
-        .insert_message(broadcast(a, b, "retracted"))
+        .insert_message(sanitized(broadcast(a, b, "retracted")))
         .await
         .unwrap();
     let mut expiring = broadcast(a, b, "stale soon");
     expiring.expires_at = in_an_hour();
-    let expiring = store.writer.insert_message(expiring).await.unwrap();
+    let expiring = store
+        .writer
+        .insert_message(sanitized(expiring))
+        .await
+        .unwrap();
     for id in [cancelled, expiring] {
         store
             .writer
@@ -2564,7 +2608,7 @@ async fn broadcast_receipts_survive_a_merge_and_leave_with_a_purge() {
     let purged = session(&store, src, AgentKind::Codex).await;
     let id = store
         .writer
-        .insert_message(broadcast(a, src, "for everyone"))
+        .insert_message(sanitized(broadcast(a, src, "for everyone")))
         .await
         .unwrap();
     for session in [claimed, purged] {
@@ -2659,7 +2703,7 @@ async fn another_projects_session_cannot_list_or_claim_a_broadcast() {
     let outsider = session(&store, c, AgentKind::Codex).await;
     let id = store
         .writer
-        .insert_message(broadcast(a, b, "for b only"))
+        .insert_message(sanitized(broadcast(a, b, "for b only")))
         .await
         .unwrap();
     let theirs = as_session(c, AgentKind::Codex, outsider);
@@ -2712,11 +2756,15 @@ async fn an_expired_held_message_frees_its_inbox_slot() {
 
     let mut expiring = message(a, b, "held, then expired");
     expiring.expires_at = in_an_hour();
-    let held = store.writer.insert_message(expiring).await.unwrap();
+    let held = store
+        .writer
+        .insert_message(sanitized(expiring))
+        .await
+        .unwrap();
     for i in 1..MAX_PENDING_INBOX_MESSAGES {
         store
             .writer
-            .insert_message(message(a, b, &format!("msg {i}")))
+            .insert_message(sanitized(message(a, b, &format!("msg {i}"))))
             .await
             .unwrap();
     }
@@ -2728,7 +2776,7 @@ async fn an_expired_held_message_frees_its_inbox_slot() {
         .expect("a pending message can be held");
     let err = store
         .writer
-        .insert_message(message(a, b, "too early"))
+        .insert_message(sanitized(message(a, b, "too early")))
         .await
         .expect_err("an unexpired held message keeps its slot");
     assert!(err.to_string().contains("full"), "{err}");
@@ -2736,12 +2784,12 @@ async fn an_expired_held_message_frees_its_inbox_slot() {
     expire_now(&store, held);
     store
         .writer
-        .insert_message(message(a, b, "into the freed slot"))
+        .insert_message(sanitized(message(a, b, "into the freed slot")))
         .await
         .expect("an expired held message no longer counts toward the cap");
     let err = store
         .writer
-        .insert_message(message(a, b, "one more"))
+        .insert_message(sanitized(message(a, b, "one more")))
         .await
         .expect_err("the freed slot is taken again");
     assert!(err.to_string().contains("full"), "{err}");
@@ -2763,12 +2811,12 @@ async fn only_the_claiming_session_and_operator_read_a_claim_receipt() {
     let session_b = session(&store, b, AgentKind::Codex).await;
     let m = store
         .writer
-        .insert_message(message(a, b, "M"))
+        .insert_message(sanitized(message(a, b, "M")))
         .await
         .unwrap();
     let n = store
         .writer
-        .insert_message(message(a, b, "N"))
+        .insert_message(sanitized(message(a, b, "N")))
         .await
         .unwrap();
     let alice = |session| MessageClaim {
@@ -2822,7 +2870,7 @@ async fn only_the_claiming_session_and_operator_read_a_claim_receipt() {
     // Broadcast mail: the receipt is the claiming session's own.
     let all = store
         .writer
-        .insert_message(broadcast(a, b, "everyone"))
+        .insert_message(sanitized(broadcast(a, b, "everyone")))
         .await
         .unwrap();
     store
@@ -2873,7 +2921,11 @@ async fn environment_addressed_mail_is_claimed_only_by_a_caller_declaring_that_l
     let b = project(&store, "team", "receiver").await;
     let mut addressed = message(a, b, "for the laptop");
     addressed.to_environment = Some(label("laptop"));
-    let id = store.writer.insert_message(addressed).await.unwrap();
+    let id = store
+        .writer
+        .insert_message(sanitized(addressed))
+        .await
+        .unwrap();
 
     for wrong in [None, Some("desk"), Some("laptop2")] {
         let c = in_environment(b, wrong);
@@ -2928,7 +2980,7 @@ async fn environment_addressed_mail_is_claimed_only_by_a_caller_declaring_that_l
     // Control: shared mail reaches a caller that declares nothing.
     let shared = store
         .writer
-        .insert_message(message(a, b, "for anyone"))
+        .insert_message(sanitized(message(a, b, "for anyone")))
         .await
         .unwrap();
     let popped = store
@@ -2978,7 +3030,11 @@ async fn another_projects_caller_cannot_claim_environment_mail_even_with_the_lab
     let other_ws = project(&store, "elsewhere", "receiver").await;
     let mut addressed = message(a, b, "for the laptop");
     addressed.to_environment = Some(label("laptop"));
-    let id = store.writer.insert_message(addressed).await.unwrap();
+    let id = store
+        .writer
+        .insert_message(sanitized(addressed))
+        .await
+        .unwrap();
 
     for foreign in [a, other_ws] {
         let c = in_environment(foreign, Some("laptop"));
@@ -3040,7 +3096,11 @@ async fn two_callers_declaring_the_same_environment_claim_once() {
     for by_id in [true, false] {
         let mut addressed = message(a, b, "for the laptop");
         addressed.to_environment = Some(label("laptop"));
-        let id = store.writer.insert_message(addressed).await.unwrap();
+        let id = store
+            .writer
+            .insert_message(sanitized(addressed))
+            .await
+            .unwrap();
         let target = by_id.then_some(id);
         let (left, right) = tokio::join!(
             store.writer.pop_message(laptop.clone(), target),
@@ -3061,4 +3121,16 @@ async fn two_callers_declaring_the_same_environment_claim_once() {
                 .is_none()
         );
     }
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+}
+
+fn edit(subject: &str, body: &str) -> ai_memory_core::Sanitized<ai_memory_core::MessageEdit> {
+    sanitized(ai_memory_core::MessageEdit {
+        subject: Some(subject.into()),
+        body: body.into(),
+    })
 }

@@ -9932,7 +9932,14 @@ async fn handle_write_page(
         })
         .await
         .map_err(|e| {
-            with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
+            let response = match &e {
+                WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_)) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                ),
+                _ => internal_err(e.to_string()),
+            };
+            with_manifest_warning(response, manifest_warning.as_ref())
         })?;
     let kept_redactions = exemption.map(|(_, kept)| {
         kept.into_iter()
@@ -10930,6 +10937,11 @@ fn map_user_store_err(e: ai_memory_store::StoreError) -> (StatusCode, Json<serde
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{
         ActorContext, AgentKind, IdentityKey, NewObservation, NewSession, ObservationKind,
@@ -11251,6 +11263,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_write_page_refuses_a_credential_path_as_a_client_error() {
+        let harness = MessageTextHarness::new().await;
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        let response = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/write-page")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "workspace": "default", "project": "sender",
+                            "path": format!("notes/{token}.md"), "body": "body"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(&token));
+    }
+
+    #[tokio::test]
     async fn admin_message_character_caps_scrub_before_truncating() {
         let h = MessageTextHarness::new().await;
         let fake_key = format!("sk-{}", "A".repeat(48));
@@ -11417,7 +11459,7 @@ mod tests {
         for _ in 0..256 {
             store
                 .writer
-                .insert_message(ai_memory_core::NewAgentMessage {
+                .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                     from_workspace_id: ws,
                     from_project_id: sender,
                     from_agent: AgentKind::Other,
@@ -11435,7 +11477,7 @@ mod tests {
                     evidence: None,
                     expires_at: None,
                     broadcast: false,
-                })
+                }))
                 .await
                 .unwrap();
         }
