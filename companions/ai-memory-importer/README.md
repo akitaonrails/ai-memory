@@ -260,6 +260,10 @@ DOCX carriage returns and formatted PPTX breaks. Both ordinary and
 positional DOCX tabs become tab characters. Paired XML start/end tags and
 self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
+In DOCX and PPTX tables, a blank cell keeps its tab separator before
+the next value, including when the cell itself is self-closing or the
+cell contains an empty paragraph. Paragraphs and line breaks within
+cells containing text are preserved.
 PPTX speaker notes omit automatically generated slide numbers.
 When a DOCX or PPTX file stores several versions of a text box in
 `mc:AlternateContent`, the importer keeps the first version with text.

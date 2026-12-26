@@ -52,6 +52,12 @@ version in [`docs/changelog/`](docs/changelog/):
   exceeded one page of 4,096 events. The command now checks up to 16 pages
   and submits a time range only when it reaches the end. (#3275)
 
+### Fixed
+
+- Fixed `ai-memory-importer document` losing a column separator in DOCX
+  and PPTX tables when a blank cell was self-closing or contained an
+  empty paragraph. Values after the blank cell now keep their position. (#3276)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed

@@ -1584,6 +1584,7 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
     // picture or paragraph separators alone must not hide a readable fallback.
     let mut alternatives = Vec::new();
     let mut last_text_end = 0;
+    let mut cell_start = None;
     loop {
         let before = output.len();
         let event = reader.read_event().context("parse Office XML")?;
@@ -1672,8 +1673,10 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             // line break, like `w:br`, rather than a new paragraph.
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.break
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.carriagereturn
-            Event::Start(tag) | Event::Empty(tag) if skipped_depth == 0 => {
+            Event::Start(ref tag) | Event::Empty(ref tag) if skipped_depth == 0 => {
                 match tag.local_name().as_ref() {
+                    "tc" if matches!(event, Event::Empty(_)) => push_bounded(&mut output, "\t")?,
+                    "tc" => cell_start = Some(output.len()),
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
                     // A Word positional tab advances the text even without a tab stop.
                     // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.positionaltab
@@ -1686,7 +1689,19 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             }
             Event::End(tag) if skipped_depth == 0 => match tag.local_name().as_ref() {
                 "p" | "tr" => push_bounded(&mut output, "\n")?,
-                "tc" => push_bounded(&mut output, "\t")?,
+                "tc" => {
+                    // An empty <p></p> emits a newline that <p/> does not.
+                    // Left in a blank cell, it makes normalize_text trim the
+                    // preceding tab and shifts the next value one column left.
+                    if let Some(start) = cell_start.take()
+                        && output
+                            .get(start..)
+                            .is_some_and(|cell| cell.trim().is_empty())
+                    {
+                        output.truncate(start);
+                    }
+                    push_bounded(&mut output, "\t")?;
+                }
                 _ => {}
             },
             Event::Eof => break,
@@ -2366,6 +2381,58 @@ mod tests {
     fn docx_nonbreaking_hyphens_keep_literal_text_and_skipped_runs_unchanged() {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Profit‑loss</w:t></w:r></w:p><w:p><w:r><w:t>Kept</w:t></w:r><w:del><w:r><w:delText>deleted</w:delText><w:noBreakHyphen/></w:r></w:del><w:instrText>field instruction</w:instrText><w:r><w:t> together</w:t></w:r></w:p></w:body></w:document>"#;
         assert_eq!(xml_text(xml).unwrap(), "Profit\u{2011}loss\nKept together");
+    }
+
+    #[test]
+    fn docx_table_keeps_empty_cells_in_their_columns() {
+        for empty in ["<w:p/>", "<w:p></w:p>", "<w:p><w:pPr/></w:p>"] {
+            let document = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body><w:p><w:r><w:t>Price list</w:t></w:r></w:p>
+                    <w:tbl>
+                      <w:tr>
+                        <w:tc>{empty}</w:tc><w:tc>{empty}</w:tc>
+                        <w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                      <w:tr>
+                        <w:tc><w:p><w:r><w:t>Widget</w:t></w:r></w:p></w:tc>
+                        <w:tc>{empty}</w:tc>
+                        <w:tc><w:p><w:r><w:t>Pat</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                    </w:tbl></w:body>
+                </w:document>"#
+            );
+            assert_eq!(
+                xml_text(&document).unwrap(),
+                "Price list\n\t\tOwner\n\nWidget\n\t\tPat",
+                "{empty}"
+            );
+        }
+    }
+
+    #[test]
+    fn pptx_table_keeps_breaks_and_paragraphs_inside_a_cell() {
+        for empty in [
+            "<a:tc/>",
+            "<a:tc></a:tc>",
+            "<a:tc><a:txBody><a:p/></a:txBody><a:tcPr/></a:tc>",
+            "<a:tc><a:txBody><a:p></a:p></a:txBody><a:tcPr/></a:tc>",
+        ] {
+            let table = format!(
+                r#"<a:tbl xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                    <a:tr h="1000">
+                      <a:tc><a:txBody><a:p><a:r><a:t>First</a:t></a:r><a:br/><a:r><a:t>line</a:t></a:r></a:p>
+                        <a:p><a:r><a:t>Second</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>
+                      {empty}
+                      <a:tc><a:txBody><a:p><a:r><a:t>Pat</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>
+                    </a:tr></a:tbl>"#
+            );
+            assert_eq!(
+                xml_text(&table).unwrap(),
+                "First\nline\nSecond\n\t\tPat",
+                "{empty}"
+            );
+        }
     }
 
     #[test]
