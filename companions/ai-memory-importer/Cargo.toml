@@ -23,7 +23,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rusqlite = { version = "0.43", features = ["backup", "bundled", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde-saphyr = { version = "1.3", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tempfile = "3"

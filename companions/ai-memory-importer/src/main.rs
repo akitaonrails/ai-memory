@@ -1654,7 +1654,7 @@ fn frontmatter_parse_options() -> serde_saphyr::Options {
         strict_booleans: true,
         merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
         ignore_binary_tag_for_string: true,
-        reject_non_finite_typeless_float: false,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString,
         with_snippet: false,
         budget: serde_saphyr::budget! { max_depth: 128 },
     }
@@ -2332,6 +2332,27 @@ mod tests {
         assert_eq!(parsed.tags, vec!["on"]);
 
         assert!(parse_markdown("---\ntitle: a\ntitle: b\n---\nbody").is_err());
+    }
+
+    /// `.inf`/`.nan` stay text instead of failing the page or turning into
+    /// `null`, and `<<` is an ordinary key, across serde-saphyr upgrades.
+    #[test]
+    fn omc_frontmatter_keeps_non_finite_floats_and_merge_keys_as_written() {
+        let (map, _) =
+            split_frontmatter("---\ntitle: .inf\nscore: -.inf\nratio: .nan\n<<: x\n---\nbody")
+                .unwrap();
+        let map = map.unwrap();
+        assert_eq!(yaml_string(&map, "title").as_deref(), Some(".inf"));
+        assert_eq!(map["score"], serde_json::json!("-.inf"));
+        assert_eq!(map["ratio"], serde_json::json!(".nan"));
+        assert_eq!(map["<<"], serde_json::json!("x"));
+        assert_eq!(
+            parse_markdown("---\ntitle: .inf\n---\nbody")
+                .unwrap()
+                .title
+                .as_deref(),
+            Some(".inf")
+        );
     }
 
     /// A `# ` line inside fenced code is a shell or Python comment, not the
