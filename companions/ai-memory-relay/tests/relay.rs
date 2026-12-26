@@ -159,10 +159,18 @@ fn stub(replies: Vec<Reply>) -> Stub {
     let (b, h) = (Arc::clone(&bodies), Arc::clone(&heads));
     thread::spawn(move || {
         for reply in replies {
-            let Ok((mut socket, _)) = listener.accept() else {
-                return;
+            // Anything on the host may connect to a loopback port, and some
+            // local services probe them with `GET /` (#3260). Only the relay's
+            // POSTs take a scripted reply; a stray connection is just closed.
+            let (mut socket, head, body) = loop {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let (head, body) = read_request(&mut socket);
+                if head.starts_with("POST ") {
+                    break (socket, head, body);
+                }
             };
-            let (head, body) = read_request(&mut socket);
             h.lock().unwrap().push(head);
             let mut items = 0usize;
             if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
