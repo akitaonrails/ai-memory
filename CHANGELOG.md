@@ -65,12 +65,16 @@ version in [`docs/changelog/`](docs/changelog/):
   mailbox), consolidation, lint, auto-improvement and feedback. Open projects
   and single-user installs behave as before. (GHSA-4574-3j4v-5v5f)
 
-- Auto-improvement proposals and the saved progress of `ai-memory bootstrap`
-  now pass the configured privacy filter before they are stored, like page
-  and handoff writes. A credential in a proposal's title, rationale, body or
-  patch, or in a bootstrap chunk's pages or rationale, is redacted in the
-  pending review, its diff and the approved page. Proposals staged before
-  the upgrade keep the text they were stored with (GHSA-6fpm-xh8x-r46x).
+- Auto-improvement proposals and review runs, and the saved progress of
+  `ai-memory bootstrap`, now pass the configured privacy filter before they
+  are stored, like page and handoff writes. A credential in a proposal's
+  title, rationale, body, evidence or patch, in a run's summary, warnings or
+  rejected suggestions, or in a bootstrap chunk's pages or rationale, is
+  redacted in the pending review, its diff, the approved page and later
+  review prompts. Structured fields are checked key by key, so a
+  `"password": "…"` entry is caught too, in page frontmatter as well.
+  Proposals, runs and bootstrap progress stored before the upgrade keep the
+  text they were stored with (GHSA-6fpm-xh8x-r46x).
 
 ## [3.8.2] - 2026-12-25
 
