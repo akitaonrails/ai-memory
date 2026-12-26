@@ -62,7 +62,8 @@ fn command_with_home(home: &Path) -> Command {
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CONFIG_DIR")
-        .env_remove("MINIMAX_DATA_DIR");
+        .env_remove("MINIMAX_DATA_DIR")
+        .env_remove("ATOMCODE_HOME");
     // uninstall also cleans its working directory: the CLAUDE.md / AGENTS.md
     // routing block, project hooks and skills. Start in an empty directory in
     // the sandbox so a run from the workspace root cannot strip the checkout's

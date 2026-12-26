@@ -2487,6 +2487,12 @@ fn infer_installed_mcp_config(
             "url",
         )),
         McpClient::Freebuff => Ok(None),
+        // MCP-only client: no AgentChoice counterpart routes here.
+        McpClient::AtomCode => Ok(infer_json_mcp_config(
+            &content,
+            &["mcpServers", "ai-memory"],
+            "url",
+        )),
     }
 }
 

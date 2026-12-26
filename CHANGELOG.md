@@ -55,6 +55,10 @@ version in [`docs/changelog/`](docs/changelog/):
   on both key lists. The label is trimmed and must be 1 to 128 characters.
   (#3257)
 
+- Added AtomCode as an MCP-only client: `install-mcp --client atomcode` merges
+  the server into `$ATOMCODE_HOME/mcp.json` (default `~/.atomcode/mcp.json`),
+  and `uninstall` removes it. The Docker wrappers forward `ATOMCODE_HOME`.
+
 ### Changed
 
 - Updated the CLI's TOML editor to `toml_edit` 0.25. The Codex and Grok

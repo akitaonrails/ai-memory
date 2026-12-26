@@ -170,6 +170,7 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | Cline CLI | Hooks + MCP |
 | FreeBuff | MCP-only |
 | Prime Agent | MCP-only |
+| AtomCode | MCP-only |
 | Hermes Agent | Supported |
 | GrizzyBot | Supported |
 | LLM/auth providers | Supported |

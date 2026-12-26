@@ -56,6 +56,11 @@ enum JsonMcpLocation {
     /// drops the whole MCP block when both are present, so exactly one is
     /// ever written (see [`muse_servers_key`]).
     MuseServers,
+    /// AtomCode's mcp.json: the top-level `mcpServers` map, or the legacy
+    /// `servers` when that is the only one in the file. AtomCode reads
+    /// either name but fails to parse a file that has both (see
+    /// [`atomcode_servers_key`]).
+    AtomCodeServers,
 }
 
 /// Run the `install-mcp` subcommand.
@@ -262,6 +267,7 @@ fn preview_snippet(mut args: InstallMcpArgs) -> Result<String> {
         McpClient::Dsh => render_dsh(&args)?,
         McpClient::Hermes => render_hermes(&args),
         McpClient::PrimeAgent => render_prime_agent(&args)?,
+        McpClient::AtomCode => render_atomcode(&args)?,
         McpClient::Cline => render_json_mcp_fragment(&args)?,
         McpClient::Freebuff => render_json_mcp_fragment(&args)?,
     })
@@ -530,6 +536,7 @@ pub(crate) fn existing_entry_tool_profile(
         JsonMcpLocation::RootServers => &["/servers"],
         JsonMcpLocation::RootContextServers => &["/context_servers"],
         JsonMcpLocation::MuseServers => &["/mcpServers", "/mcp_servers"],
+        JsonMcpLocation::AtomCodeServers => &["/mcpServers", "/servers"],
     };
     let entry = pointers
         .iter()
@@ -610,6 +617,7 @@ fn existing_entry_value(
         JsonMcpLocation::RootServers => &["/servers"],
         JsonMcpLocation::RootContextServers => &["/context_servers"],
         JsonMcpLocation::MuseServers => &["/mcpServers", "/mcp_servers"],
+        JsonMcpLocation::AtomCodeServers => &["/mcpServers", "/servers"],
     };
     Ok(pointers
         .iter()
@@ -682,6 +690,7 @@ fn stdio_bridge_entry(args: &InstallMcpArgs) -> Option<serde_json::Value> {
         | McpClient::Openclaw
         | McpClient::IbmBob
         | McpClient::Cline
+        | McpClient::AtomCode
         | McpClient::Junie => plain(),
         McpClient::Qoder => {
             let env = args
@@ -873,7 +882,7 @@ pub(crate) fn mcp_config_path(client: crate::cli::McpClient) -> Result<PathBuf> 
 /// [`mcp_config_path`] with the relocation variables (`CLAUDE_CONFIG_DIR`,
 /// `CODEX_HOME`, `COPILOT_HOME`, `GROK_HOME`, `KIMI_CODE_HOME`, `KIRO_HOME`,
 /// `PRIME_AGENT_CODING_AGENT_DIR`, `CLINE_MCP_SETTINGS_PATH`,
-/// `MINIMAX_DATA_DIR`, and OMP's
+/// `MINIMAX_DATA_DIR`, `ATOMCODE_HOME`, and OMP's
 /// `OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR` and `PI_CONFIG_DIR`) read
 /// through `env`,
 /// so `ai-memory run --env` can point auto-wire at the same config home
@@ -1057,6 +1066,15 @@ pub(crate) fn mcp_config_path_with(
             .map(PathBuf::from)
             .unwrap_or(home()?.join(".cline/data/settings/cline_mcp_settings.json")),
         McpClient::Freebuff => home()?.join(".agents").join("mcp.json"),
+        // AtomCode's user MCP file; a project's `.mcp.json` is left to
+        // --config-file.
+        McpClient::AtomCode => {
+            match crate::commands::path_util::agent_config_home(env("ATOMCODE_HOME")) {
+                Some(dir) => dir,
+                None => home()?.join(".atomcode"),
+            }
+            .join("mcp.json")
+        }
     })
 }
 
@@ -1646,6 +1664,9 @@ fn installed_entry_disabled(args: &InstallMcpArgs, content: &str) -> bool {
         Some(JsonMcpLocation::MuseServers) => {
             root.get("mcpServers").or_else(|| root.get("mcp_servers"))
         }
+        Some(JsonMcpLocation::AtomCodeServers) => {
+            root.get("mcpServers").or_else(|| root.get("servers"))
+        }
         None => None,
     };
     let Some(entry) = servers.and_then(|servers| servers.get(&args.name)) else {
@@ -1690,6 +1711,7 @@ fn json_mcp_location(client: McpClient) -> Option<JsonMcpLocation> {
         McpClient::VsCodeCopilot => Some(JsonMcpLocation::RootServers),
         McpClient::Zed => Some(JsonMcpLocation::RootContextServers),
         McpClient::Muse => Some(JsonMcpLocation::MuseServers),
+        McpClient::AtomCode => Some(JsonMcpLocation::AtomCodeServers),
         McpClient::Codex | McpClient::Grok | McpClient::Pi | McpClient::Dsh | McpClient::Hermes => {
             None
         }
@@ -2057,6 +2079,15 @@ fn upsert_json_mcp_entry(
                 .with_context(|| format!("`{key}` is present but not an object"))?;
             insert_merged_json_entry(servers, &args.name, entry);
         }
+        JsonMcpLocation::AtomCodeServers => {
+            let key = atomcode_servers_key(root);
+            let servers = root
+                .entry(key)
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .with_context(|| format!("`{key}` is present but not an object"))?;
+            insert_merged_json_entry(servers, &args.name, entry);
+        }
     }
     // Muse Code fails *every* command at startup when settings.json omits
     // `schema_version`, so creating the file without it would break the
@@ -2147,7 +2178,7 @@ fn render_json_mcp_fragment(args: &InstallMcpArgs) -> Result<String> {
     let entry = build_json_mcp_entry(args)?;
     let fragment =
         match json_mcp_location(args.client).context("internal: unsupported JSON MCP client")? {
-            JsonMcpLocation::RootMcpServers => json!({
+            JsonMcpLocation::RootMcpServers | JsonMcpLocation::AtomCodeServers => json!({
                 "mcpServers": { args.name.as_str(): entry }
             }),
             JsonMcpLocation::RootMcp => json!({
@@ -2348,9 +2379,10 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
                 entry.insert("headers".into(), json!({"Authorization": b}));
             }
         }
-        McpClient::KiroCli | McpClient::Junie => {
+        McpClient::KiroCli | McpClient::Junie | McpClient::AtomCode => {
             // Junie CLI remote HTTP MCP entries use `url` + optional `headers`
             // and explicitly omit `type` (junie-cli-mcp-configuration.html).
+            // AtomCode picks the transport from `url` and ignores `type`.
             entry.insert("url".into(), json!(server_url));
             if let Some(b) = &bearer {
                 entry.insert("headers".into(), json!({"Authorization": b}));
@@ -2611,6 +2643,18 @@ fn muse_servers_key(root: &serde_json::Map<String, serde_json::Value>) -> Result
         ),
         (false, true) => Ok("mcp_servers"),
         _ => Ok("mcpServers"),
+    }
+}
+
+/// The server map an AtomCode mcp.json takes ai-memory's entry under: the
+/// legacy `servers` when it is the only one in the file, else `mcpServers`.
+/// AtomCode reads both names as one field, so adding the second would make
+/// the whole file fail to parse and disconnect every server the user has.
+fn atomcode_servers_key(root: &serde_json::Map<String, serde_json::Value>) -> &'static str {
+    if root.contains_key("servers") && !root.contains_key("mcpServers") {
+        "servers"
+    } else {
+        "mcpServers"
     }
 }
 
@@ -3522,6 +3566,17 @@ fn render_kimi_code(args: &InstallMcpArgs) -> Result<String> {
          # server; `transport` is only needed for legacy SSE endpoints.\n\
          # `?flavor=moonshot`: Moonshot's API rejects root-level schema\n\
          # combinators; ai-memory serves flat schemas to flavored requests.\n\
+         {snippet}\n",
+        snippet = render_json_mcp_fragment(args)?,
+    ))
+}
+
+fn render_atomcode(args: &InstallMcpArgs) -> Result<String> {
+    Ok(format!(
+        "# AtomCode - merge into ~/.atomcode/mcp.json\n\
+         # ($ATOMCODE_HOME/mcp.json when ATOMCODE_HOME is set):\n\
+         #\n\
+         # This is an MCP-only integration; it installs no lifecycle hooks.\n\
          {snippet}\n",
         snippet = render_json_mcp_fragment(args)?,
     ))
@@ -4848,6 +4903,7 @@ mod tests {
             (McpClient::KimiCode, "KIMI_CODE_HOME", "mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", "settings/mcp.json"),
             (McpClient::Mcode, "MINIMAX_DATA_DIR", "mcp.json"),
+            (McpClient::AtomCode, "ATOMCODE_HOME", "mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", "mcp.json"),
             (
                 McpClient::PrimeAgent,
@@ -4966,6 +5022,7 @@ mod tests {
             (McpClient::KimiCode, "KIMI_CODE_HOME", ".kimi-code/mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", ".kiro/settings/mcp.json"),
             (McpClient::Mcode, "MINIMAX_DATA_DIR", ".minimax/mcp.json"),
+            (McpClient::AtomCode, "ATOMCODE_HOME", ".atomcode/mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", ".omp/agent/mcp.json"),
             (McpClient::Omp, "OMP_PROFILE", ".omp/agent/mcp.json"),
             (McpClient::Omp, "PI_CONFIG_DIR", ".omp/agent/mcp.json"),
@@ -5448,6 +5505,7 @@ mod tests {
             McpClient::Dsh => render_dsh(&args).unwrap(),
             McpClient::Hermes => render_hermes(&args),
             McpClient::PrimeAgent => render_prime_agent(&args).unwrap(),
+            McpClient::AtomCode => render_atomcode(&args).unwrap(),
             McpClient::Cline => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Freebuff => {
                 let mut args = args;
@@ -5549,6 +5607,7 @@ mod tests {
             McpClient::PrimeAgent,
             McpClient::Cline,
             McpClient::Freebuff,
+            McpClient::AtomCode,
         ] {
             let out = render_for_test(client);
             assert!(
@@ -5724,6 +5783,7 @@ mod tests {
             McpClient::Dsh => render_dsh(&args).unwrap(),
             McpClient::Hermes => render_hermes(&args),
             McpClient::PrimeAgent => render_prime_agent(&args).unwrap(),
+            McpClient::AtomCode => render_atomcode(&args).unwrap(),
             McpClient::Cline => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Freebuff => {
                 let mut args = args;
@@ -6815,6 +6875,68 @@ mod tests {
         assert!(rendered.contains("export it where you launch prime-agent"));
         assert!(rendered.contains("~/.prime/agent/settings.json"));
         assert!(rendered.contains(r#"await mcp.call_tool("ai-memory", "memory_query""#));
+    }
+
+    #[test]
+    fn atomcode_entry_is_url_plus_optional_bearer_header() {
+        assert_eq!(
+            build_json_mcp_entry(&args_for(McpClient::AtomCode)).unwrap(),
+            json!({"url": "http://127.0.0.1:49374/mcp"})
+        );
+        assert_eq!(
+            build_json_mcp_entry(&args_with_token(McpClient::AtomCode)).unwrap(),
+            json!({
+                "url": "http://127.0.0.1:49374/mcp",
+                "headers": {"Authorization": "Bearer test-token-deadbeef"}
+            })
+        );
+        let rendered = render_atomcode(&args_for(McpClient::AtomCode)).unwrap();
+        assert!(rendered.contains("~/.atomcode/mcp.json"), "{rendered}");
+        assert!(rendered.contains("MCP-only"), "{rendered}");
+    }
+
+    /// AtomCode reads `mcpServers` and the legacy `servers` as one field and
+    /// rejects a file with both, so the entry joins whichever map is there.
+    #[test]
+    fn atomcode_apply_never_adds_a_second_server_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (label, before, key) in [
+            ("missing", None, "mcpServers"),
+            (
+                "current",
+                Some(r#"{"mcpServers":{"other":{"command":"x"}},"keep":1}"#),
+                "mcpServers",
+            ),
+            (
+                "legacy",
+                Some(r#"{"servers":{"other":{"command":"x"}},"keep":1}"#),
+                "servers",
+            ),
+        ] {
+            let file = tmp.path().join(format!("{label}.json"));
+            if let Some(before) = before {
+                std::fs::write(&file, before).unwrap();
+            }
+            apply_with(&Config::default(), McpClient::AtomCode, &file).unwrap();
+            let root: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let maps: Vec<&str> = ["mcpServers", "servers"]
+                .into_iter()
+                .filter(|map| root.get(map).is_some())
+                .collect();
+            assert_eq!(maps, [key], "{label}: {root}");
+            assert_eq!(
+                existing_entry_endpoint(McpClient::AtomCode, &file, "ai-memory")
+                    .unwrap()
+                    .as_deref(),
+                Some(DEFAULT_MCP_URL),
+                "{label}: {root}"
+            );
+            if before.is_some() {
+                assert_eq!(root[key]["other"]["command"], "x", "{label}: {root}");
+                assert_eq!(root["keep"], 1, "{label}: {root}");
+            }
+        }
     }
 
     #[test]
