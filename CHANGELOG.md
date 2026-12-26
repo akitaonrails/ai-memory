@@ -17,6 +17,10 @@ version in [`docs/changelog/`](docs/changelog/):
   Each generated event script keeps its own setting until an explicit
   `--project-strategy` changes it. (#3285)
 
+## [3.8.3] - 2026-12-26
+
+### Fixed
+
 - Fixed token usage missing from the per-response breakdown when a capture
   exclusion reduced a tool call to its metadata. The server dropped the token
   counts that came with the event, and the client had already moved past them,
@@ -9705,7 +9709,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...HEAD
+[3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
 [3.8.2]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...v3.8.2
 [3.8.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.1
 [3.8.0]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.0
