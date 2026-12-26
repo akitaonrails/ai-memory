@@ -51,6 +51,13 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `backup-agents --agents junie --scope project` skipping the project's
   root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
 
+### Fixed
+
+- Fixed `install-hooks --agent cline --scope project` exiting with an error
+  before previewing or writing anything. It now writes the nine Cline hook
+  files to `.cline/hooks` in the current checkout, as `--help` and the install
+  guide describe, and leaves `~/.cline/hooks` untouched. (#3280)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

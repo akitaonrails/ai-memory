@@ -17,6 +17,7 @@ mod backup_agents;
 mod backup_download;
 mod call_e2e;
 mod check_diff_e2e;
+mod cline_scope;
 mod completions;
 mod credential_masking_e2e;
 mod cross_origin_e2e;
