@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` losing a column separator in DOCX
+  and PPTX tables when a blank cell was self-closing or contained an
+  empty paragraph. Values after the blank cell now keep their position.
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
