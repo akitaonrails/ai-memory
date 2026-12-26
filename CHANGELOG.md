@@ -29,6 +29,9 @@ version in [`docs/changelog/`](docs/changelog/):
   rejecting valid ranges when timestamps included fractions of a microsecond.
   Dashboard links now keep that precision when you change the sort order. (#3294)
 
+- Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
+  and distance constraints when spaces surrounded the colon. (#3295)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

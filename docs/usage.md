@@ -382,6 +382,10 @@ ai-memory search "wal mode" --global                  # every project
 ai-memory search "wal mode" --global --json -n 20
 ```
 
+Use `title:NEAR(alpha beta, 0)` to match adjacent words in either order in
+page titles. Spaces around the colon are optional. For example,
+`body : NEAR(alpha beta, 0)` applies the same test to page bodies.
+
 Without a flag the scope comes from the current directory, the same way as
 every other client command (see [marker-file.md](marker-file.md)).
 `--global` sends no scope and searches the wiki pages of every project; each
