@@ -756,7 +756,7 @@ fn credential_patterns() -> &'static [CredentialRule] {
             },
             // Password and assignment rules, mirroring the server's.
             CredentialRule {
-                rule: SpanRule::new(r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\.)*?[ \t](?:[^"\\\r\n]|\\.)*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#),
+                rule: SpanRule::new(r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\[^"\r\n])*?[ \t](?:[^"\\\r\n]|\\[^"\r\n])*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#),
                 is_credential: true,
                 added_after_3_7_5: true,
             },
@@ -772,8 +772,10 @@ fn credential_patterns() -> &'static [CredentialRule] {
             },
             CredentialRule {
                 rule: SpanRule::new(concat!(
-                    r#"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<secret>(?P<value>"#,
-                    r#"\\*"(?:[^"\\\r\n]|\\.)+"|'(?:[^'\\\r\n]|\\.)+'|[^\s"']\S*))"#,
+                    r#"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?P<secret>(?P<value>"#,
+                    r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
+                    r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
+                    r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,}))"#,
                 )),
                 is_credential: true,
                 added_after_3_7_5: true,

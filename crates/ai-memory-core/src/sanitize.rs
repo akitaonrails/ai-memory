@@ -913,9 +913,11 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // quotes.
     // Passwords the rule below misses: under its 8-character floor, or with a
     // space. It runs first, so a phrase is not left half redacted by the
-    // unquoted branch there. Only the value goes.
+    // unquoted branch there. Only the value goes. A phrase never runs past an
+    // escaped quote: inside an encoded JSON string that is where the value
+    // ends, and the fields after it are not the password.
     (
-        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\.)*?[ \t](?:[^"\\\r\n]|\\.)*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
+        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\[^"\r\n])*?[ \t](?:[^"\\\r\n]|\\[^"\r\n])*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
         "password",
     ),
     (
@@ -996,27 +998,21 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         ),
         "env_secret",
     ),
-    // A bare `SECRET`, which the generic rule's `*_` prefix misses. Uppercase
-    // only, and `:` only after a quoted key: `SECRET: …` also labels prose. The
-    // value floor is the client scrub's, and a value that starts with `$`, `<`,
-    // `{` or `[` is a variable or a placeholder. A closing quote stays, as it
-    // does after the rules above.
+    // A bare `SECRET`, which the generic rule's `*_` prefix misses, and
+    // `*_PASS`/`*_PWD`, whose required prefix keeps the shell's `PWD` and a
+    // test runner's `PASS:`. Uppercase only, and `:` only after a quoted key:
+    // `SECRET: …` also labels prose, and `RENDER_PASS: u32` a constant's type.
+    // The value floor is the client scrub's, which keeps `NETKIT_PASS = 0,`;
+    // a value that starts with `$`, `<`, `{` or `[` is a variable or a
+    // placeholder, and a value other than an earlier marker is checked by
+    // [`is_placeholder_value`].
+    // A closing quote stays, as it does after the rules above.
     (
         concat!(
-            r#"\bSECRET(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?:"#,
+            r#"\b(?:SECRET|[A-Z][A-Z0-9_]*_(?:PASS|PWD))(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?:(?P<value>"#,
             r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
             r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
-            r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,}|(?:\[REDACTED:[a-z_]+\])+[^\s"'\\,;}\])]+)"#,
-        ),
-        "env_secret",
-    ),
-    // `*_PASS` and `*_PWD`. A prefix is required, so the shell's `PWD` and a
-    // test runner's `PASS:` stay.
-    (
-        concat!(
-            r#"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<value>"#,
-            env_secret_value!(),
-            ")"
+            r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,})|(?:\[REDACTED:[a-z_]+\])+[^\s"'\\,;}\])]+)"#,
         ),
         "env_secret",
     ),
@@ -2275,6 +2271,13 @@ mod tests {
             assert_eq!(out, expected, "{input}");
             assert_eq!(s().scrub(&out), out, "second scrub of {input}");
         }
+        // Inside an encoded JSON string a longer password is left to
+        // `auth_header`: the phrase branch must not read past the escaped
+        // closing quote into the next fields.
+        let nested = r#"{"stdout":"{\"password\":\"FAKEfake0123\",\"note\":\"keep this text\"}"}"#;
+        let out = s().scrub(nested);
+        assert!(!out.contains("FAKEfake0123"), "{out}");
+        assert!(out.contains(r#"\"note\":\"keep this text\""#), "{out}");
     }
 
     /// `*_PASS`/`*_PWD`, unquoted `passphrase`/`pwd`, and connection strings.
@@ -2284,7 +2287,7 @@ mod tests {
         for input in [
             format!("DB_PASS={value}"),
             format!("export SMTP_PWD='{value} x'"),
-            format!("DB_PASS: {value}"),
+            format!("DB_PASS => '{value}'"),
             format!(r#"{{"DB_PASS":"{value}"}}"#),
             format!("passphrase: {value}"),
             format!("pwd={value}"),
@@ -2323,6 +2326,13 @@ mod tests {
             "OLDPWD=/tmp/x1",
             "SAVED_PWD=/srv/app",
             "PASS: 12 tests",
+            // Constants and enum variants named `*_PASS`: a type after `:`, or
+            // a value under the floor.
+            "TEST_PASS: 12 tests",
+            "const FIRST_PASS: usize = 3;",
+            "pub const RENDER_PASS: Self = Self(18);",
+            "NETKIT_PASS = 0,",
+            "D3D12_MESSAGE_ID_DESTROY_PASS = 1011,",
             "DB_PASS=$DB_PASS",
             "DB_PASS=\"${DB_PASS}\"",
             "DB_PASS=true",

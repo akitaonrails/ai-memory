@@ -90,7 +90,8 @@
     {"input": "{'passphrase': 'fake words here', 'n': 1}", "secret": "words here", "kept": ["'n': 1"]},
     {"input": "Server=db;Pwd=FAKEfake!0123;Encrypt=yes", "secret": "FAKEfake!0123", "kept": [";Encrypt=yes"]},
     {"input": "SMTP_PWD=FAKEfake0123\nPORT=3000", "secret": "FAKEfake0123", "kept": ["PORT=3000"]},
-    {"input": "passphrase: FAKEfake0123\nPORT=3000", "secret": "FAKEfake0123", "kept": ["PORT=3000"]}
+    {"input": "passphrase: FAKEfake0123\nPORT=3000", "secret": "FAKEfake0123", "kept": ["PORT=3000"]},
+    {"input": "{\"stdout\":\"{\\\"password\\\":\\\"FAKEfake0123\\\",\\\"note\\\":\\\"keep this text\\\"}\"}", "secret": "FAKEfake0123", "kept": ["\\\"note\\\":\\\"keep this text\\\""]}
   ],
   "invisibles": [
     "\u200b",
@@ -191,6 +192,8 @@
     "passphrase: self.passphrase",
     "pwd: command not found",
     "a;password=$PASS;b",
+    "const FIRST_PASS: usize = 3;",
+    "NETKIT_PASS = 0,",
     "{\"command\":\"curl -s https://example.test\\ndocker run -u 1000:1000 img\"}"
   ]
 }
