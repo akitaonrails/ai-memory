@@ -35,7 +35,7 @@ services:
   ai-memory:
     # Pin a release tag (docs/deploy.md); the release publishes
     # `akitaonrails/ai-memory:<version>`.
-    image: akitaonrails/ai-memory:3.8.2
+    image: akitaonrails/ai-memory:3.8.3
     container_name: ai-memory
     restart: unless-stopped
     # No host port. The tunnel reaches ai-memory over the internal

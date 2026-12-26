@@ -4,7 +4,7 @@
 will carry an `ai-memory.exe` signed through SignPath Foundation, which gives
 open source projects a certificate at no cost. The project applied on
 2026-12-20 and the Foundation accepted it; signed releases start once it issues
-the certificate. Releases up to and including 3.8.2 are unsigned, so
+the certificate. Releases up to and including 3.8.3 are unsigned, so
 [check their checksum](#checking-a-download-today). Progress
 is tracked in [#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
 
