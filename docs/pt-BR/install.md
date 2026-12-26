@@ -412,6 +412,101 @@ configure ai-memory@ai-memory`:
 - Remova-o com `claude plugin uninstall ai-memory@ai-memory`;
   o `ai-memory uninstall` também faz isso.
 
+#### Threads do Claude Projects na nuvem
+
+Uma [thread do Claude Projects na nuvem](https://code.claude.com/docs/en/claude-projects#what-threads-pick-up-from-your-repositories)
+lê o `CLAUDE.md` e pode carregar as skills do repositório. Ela ignora os
+hooks e o `env` do `.claude/settings.json` do repositório e os servidores
+do `.mcp.json`. Ative os plugins e conectores MCP na conta do claude.ai
+usada no projeto. Instalar o plugin só no seu computador não basta.
+
+**Confira o ambiente de execução.** Os hooks do ZIP da release precisam
+do executável `ai-memory` no ambiente em que rodam. Instale-o pelo script
+de configuração do ambiente na nuvem e execute `ai-memory --version` em
+uma nova thread. Revise as exclusões de captura antes de ativar o plugin.
+Use [um servidor remoto](#servidor-em-uma-máquina-diferente) com armazenamento
+persistente e teste o acesso autenticado via HTTPS na própria thread.
+Restrinja o acesso do ambiente ao projeto de teste. Mantenha as credenciais
+fora do ZIP, do repositório, dos prompts e dos logs. Se o ambiente não
+puder ter acesso à chave do servidor, use um proxy de confiança que a
+inclua nas requisições e limite as operações e o projeto.
+
+**Teste o carregamento do hook isoladamente.** Deixe a captura desativada.
+Em um diretório vazio, crie `.claude-plugin/plugin.json` e `hooks/hooks.json`
+com os conteúdos abaixo, nessa ordem. O teste ignora a entrada padrão, não
+imprime nada e não faz requisições de rede. Ele cria um diretório vazio
+quando as duas variáveis têm os valores esperados.
+
+```json
+{
+  "name": "memory-stop-probe",
+  "version": "1.0.0",
+  "description": "Check whether a Stop hook ran.",
+  "author": {"name": "Example"}
+}
+```
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "if [ \"$CLAUDE_CODE_REMOTE\" = true ] && [ \"$MEMORY_PROBE\" = 1 ] && [ -n \"$HOME\" ]; then umask 077; mkdir \"$HOME/.ai-memory-stop-seen\" 2>/dev/null || :; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Execute `zip -r probe.zip .claude-plugin hooks` e [envie o plugin](https://claude.com/docs/plugins/overview#upload-a-plugin-file)
+para a sua conta de teste. O plugin pode ser sincronizado com outros clientes.
+Defina `MEMORY_PROBE=1` apenas em um ambiente descartável na nuvem.
+Deixe o Claude definir `CLAUDE_CODE_REMOTE`. Em uma nova thread, execute
+`test ! -e "$HOME/.ai-memory-stop-seen"` antes da primeira resposta.
+Na interação seguinte, na mesma máquina, execute
+`test -d "$HOME/.ai-memory-stop-seen"`. Se ambos passarem, o hook rodou.
+Se o diretório não aparecer, confira se o plugin foi carregado, se as duas
+variáveis estão corretas, se a máquina mudou e se há permissão de escrita
+em `$HOME`. Remova o plugin e a variável de teste e descarte o ambiente.
+
+**Capture apenas o resultado da tarefa (adaptador próprio).** O ZIP da
+release não implementa essa política. Se optar por um plugin privado,
+exija autorização explícita e confira o ambiente e a cópia do repositório
+antes de capturar dados. Conte os [eventos dos hooks](https://code.claude.com/docs/en/hooks)
+antes de filtrá-los. Em `PostToolUse`, guarde apenas os nomes de ferramentas
+permitidos e elimine callbacks duplicados com um hash de `tool_use_id`
+específico da thread. Duas chamadas à mesma ferramenta com IDs distintos
+devem contar separadamente.
+
+No `Stop` da thread principal, extraia de `last_assistant_message` apenas a
+decisão, o responsável e a próxima verificação. Ignore resultados ausentes,
+sensíveis ou sem autorização. Nunca envie a entrada bruta do hook, prompts,
+transcrições, argumentos ou retornos de ferramentas. Envie o resultado
+no `Stop`, pois o `SessionEnd` pode não chegar. Use uma chave estável para
+cada resultado distinto na thread. Antes de reenviar, confira se o servidor
+já confirmou o recebimento. Encerre a sessão de captura uma única vez e
+mantenha o caminho da página em sigilo.
+
+**Verifique o adaptador sem salvar manualmente.** Em uma nova thread de
+teste, ative apenas o adaptador. Invente uma decisão, um responsável e
+uma próxima verificação. Chame a mesma ferramenta duas vezes e inclua
+um marcador inofensivo só no retorno de uma chamada. Em um teste isolado,
+repita um callback e confira se ele conta só uma vez. Repita o resultado
+da tarefa na thread. Confira diretamente no servidor se houve duas chamadas
+e uma única consolidação, se o resumo contém os três dados e se o marcador
+ficou de fora dos eventos e do resumo.
+
+Em uma nova thread, informe apenas o workspace, o projeto e o caminho
+exato da página da sessão. Peça que ela use `memory_read_page` com
+`include_related: false`. Confira os três dados e confirme a leitura no
+servidor. Só a leitura não comprova que o hook entregou o resultado.
+
 ### Codex
 
 ```sh

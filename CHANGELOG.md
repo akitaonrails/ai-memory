@@ -80,6 +80,12 @@ version in [`docs/changelog/`](docs/changelog/):
   message, is now redacted too. Text that is already stored is not changed
   (#3290, part of #3279).
 
+### Fixed
+
+- Clarified how Claude Projects loads plugins in cloud threads, where the
+  release plugin needs the ai-memory executable and how to check hook
+  delivery and recall separately with a custom adapter. (#3273)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed
