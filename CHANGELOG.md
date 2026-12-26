@@ -19,7 +19,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed page writes and message sends silently extending a time without a
   UTC offset to the end of the day. New deadlines that include a time now
-  require an offset. Bare dates still expire at the end of the UTC day. (#3282)
+  require an offset. Bare dates still expire at the end of the UTC day. Only
+  the `expires_at` argument of page writes and message sends is checked: an
+  `expires_at` in page frontmatter, including pages written before the
+  upgrade, keeps its end-of-day reading. (#3282)
 
 - Fixed missing backlinks and graph edges for Markdown links with escaped
   punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
