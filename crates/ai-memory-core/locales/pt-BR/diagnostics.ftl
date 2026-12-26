@@ -167,7 +167,7 @@ diag-could-not-locate-for-omp = não foi possível localizar $HOME para ~/.omp
 diag-could-not-locate-for-pi-agent-extensions = não foi possível localizar $HOME para ~/.pi/agent/extensions
 diag-could-not-locate-for-kimi-code-config = não foi possível localizar $HOME para ~/.kimi-code/config.toml
 diag-could-not-locate-for-kiro = não foi possível localizar $HOME para ~/.kiro
-diag-could-not-persist-the-hook-auth-token = não foi possível persistir o token de autenticação do hook em { $value0 }; recusando incorporá-lo ao .claude/settings.local.json do projeto. Instale com um diretório de dados gravável no host (por exemplo, `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` no wrapper do Docker) ou com o binário nativo do `ai-memory`, ou use `--scope global`
+diag-could-not-persist-the-hook-auth-token = não foi possível persistir o token de autenticação do hook em { $value0 }; recusando incorporá-lo ao { $value1 } do projeto. Instale com um diretório de dados gravável no host (por exemplo, `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` no wrapper do Docker) ou com o binário nativo do `ai-memory`, ou use `--scope global`
 diag-creating-data-dir = criando o diretório de dados { $value0 }
 diag-as-user-requires-auth-token-issue-one = --as-user '{ $user }' exige --auth-token (emita um com `ai-memory api-key add --username { $user } --label <rótulo>`)
 diag-is-not-auto-wired-by-ai-memory = { $value0 } não é configurado automaticamente por `ai-memory run`

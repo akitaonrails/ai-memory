@@ -928,6 +928,30 @@ async fn history_reports_accept_a_closed_stdout(
 #[case::handoffs_expire_all(
     &["handoffs", "--workspace", "ws", "--project", "proj", "--expire-all", "--confirm"],
     vec![("/admin/handoffs/expire", json!({"expired": 2}))])]
+#[case::message_send(
+    &["message", "send", "--to-workspace", "ws", "--to-project", "proj", "body"],
+    vec![("/admin/messages/send", json!({"message_id": ID}))])]
+#[case::message_send_json(
+    &["message", "send", "--to-workspace", "ws", "--to-project", "proj", "--json", "body"],
+    vec![("/admin/messages/send", json!({"message_id": ID}))])]
+#[case::message_pop_empty(
+    &["message", "pop", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/messages/pop", json!({"message": null}))])]
+#[case::message_pop_empty_json(
+    &["message", "pop", "--workspace", "ws", "--project", "proj", "--json"],
+    vec![("/admin/messages/pop", json!({"message": null}))])]
+#[case::message_cancel(
+    &["message", "cancel", "--workspace", "ws", "--project", "proj", "--all"],
+    vec![("/admin/messages/cancel", json!({"cancelled": 1}))])]
+#[case::message_cancel_json(
+    &["message", "cancel", "--workspace", "ws", "--project", "proj", "--all", "--json"],
+    vec![("/admin/messages/cancel", json!({"cancelled": 1}))])]
+#[case::message_purge(
+    &["message", "purge", "--older-than-days", "30"],
+    vec![("/admin/messages/purge", json!({"dry_run": true, "removed": 0, "projects": []}))])]
+#[case::message_purge_json(
+    &["message", "purge", "--older-than-days", "30", "--json"],
+    vec![("/admin/messages/purge", json!({"dry_run": true, "removed": 0, "projects": []}))])]
 #[tokio::test]
 async fn read_only_reports_accept_a_closed_stdout(
     #[case] args: &[&str],
@@ -968,6 +992,70 @@ async fn check_diff_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
     let output = run_with_closed_stdout(&fixture.url, &args).await;
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+/// A popped message is already claimed and there is no unclaim, so a closed
+/// stdout must neither panic (exit 101) nor pass for success: the output goes
+/// to stderr and the command fails naming the claimed id (#3292).
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn message_pop_keeps_the_claimed_message_when_stdout_is_closed(
+    #[case] output_flags: &[&str],
+) {
+    let mut message = message();
+    message["id"] = json!(ID);
+    message["body"] = json!("the only copy of this body");
+    let fixture = Fixture::json("/admin/messages/pop", json!({"message": message})).await;
+    let mut args = vec!["message", "pop", "--workspace", "ws", "--project", "proj"];
+    args.extend_from_slice(output_flags);
+
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the only copy of this body"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Message {ID} was claimed from ws/proj's inbox")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// A token or temporary password is shown once. When stdout is closed the
+/// command fails with the command that issues a new one, and never moves the
+/// secret to stderr (#3292).
+#[rstest::rstest]
+#[case::api_key_add(
+    &["api-key", "add", "--username", "user", "--label", "label"], "/admin/api-credentials",
+    json!({"credential": {"id": "key-1", "user_id": "user", "label": "label", "created_at": 0},
+        "token": "aim_fixture_secret"}),
+    "aim_fixture_secret", "ai-memory api-key rotate key-1")]
+#[case::user_add(
+    &["user", "add-human", "--username", "user"], "/admin/human-users",
+    json!({"user": {"id": "user", "username": "user", "created_at": 0},
+        "temporary_password": "fixture-temporary-secret"}),
+    "fixture-temporary-secret", "ai-memory user reset-password user")]
+#[tokio::test]
+async fn one_time_secrets_fail_when_stdout_is_closed(
+    #[case] args: &[&str],
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] secret: &str,
+    #[case] remedy: &str,
+    #[values(false, true)] json: bool,
+) {
+    let fixture = Fixture::json(path, body).await;
+    let mut args = args.to_vec();
+    if json {
+        args.push("--json");
+    }
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(remedy), "{stderr}");
+    assert!(!stderr.contains(secret), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
 async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {

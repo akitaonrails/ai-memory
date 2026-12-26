@@ -557,11 +557,23 @@ pub fn frontmatter_entity_names(frontmatter: &serde_json::Value) -> Vec<String> 
     normalize_entities(merged)
 }
 
-/// The instant a frontmatter `expires_at` value names: an RFC 3339
-/// timestamp, or a bare `YYYY-MM-DD` meaning the end of that day in UTC.
-/// `None` when the value is neither. The wiki's TTL validation and the
-/// OKF `stale_after` derivation both read it, so the two cannot disagree
-/// on when a page expires.
+/// Parse a new page or message deadline. Only a bare `YYYY-MM-DD` may
+/// omit the offset. Jiff's civil date parser also accepts local date-times
+/// and discards their time, which would extend a deadline to the end of the day.
+#[must_use]
+pub fn parse_expires_at_input(raw: &str) -> Option<Timestamp> {
+    let raw = raw.trim();
+    if raw.len() == 10 {
+        parse_expires_at_instant(raw)
+    } else {
+        raw.parse().ok()
+    }
+}
+
+/// Read an existing frontmatter `expires_at` for wiki indexing and OKF
+/// `stale_after` derivation. Keep the historical end-of-day interpretation
+/// for local date-times already written by older builds. New submissions
+/// use [`parse_expires_at_input`].
 #[must_use]
 pub fn parse_expires_at_instant(raw: &str) -> Option<Timestamp> {
     let raw = raw.trim();
@@ -801,6 +813,19 @@ impl FromStr for Tier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_input_requires_an_offset_but_existing_pages_keep_their_deadline() {
+        let end: Timestamp = "2030-06-30T23:59:59.999999Z".parse().unwrap();
+        let local = "2030-06-30T09:00:00";
+        assert_eq!(parse_expires_at_input(local), None);
+        assert_eq!(parse_expires_at_instant(local), Some(end));
+        assert_eq!(parse_expires_at_input(" 2030-06-30 "), Some(end));
+        assert_eq!(
+            parse_expires_at_input("2030-06-30T09:00:00-03:00"),
+            Some("2030-06-30T12:00:00Z".parse().unwrap())
+        );
+    }
 
     /// A relation target's scope must be one `ai_memory_wiki::split_scope`
     /// recognises. It accepts only alphanumerics and `-_/.`, and on anything

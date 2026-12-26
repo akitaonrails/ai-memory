@@ -14,13 +14,17 @@
 //! ## What we redact
 //!
 //! Built-in patterns cover bearer tokens, vendor-prefixed API keys
-//! (Anthropic / OpenAI / OpenRouter sk-…, Stripe sk_live_/rk_live_…,
+//! (Anthropic / OpenAI / OpenRouter sk-…, Stripe sk_/rk_ live and test keys,
 //! all GitHub token prefixes ghp_/gho_/ghu_/ghs_/ghr_ and fine-grained
 //! github_pat_…, GitLab glpat-/gldt-/glrt-… tokens, npm npm_… and PyPI
 //! pypi-… tokens, Google AIza… and AQ.Ab… plus OAuth refresh tokens 1//…, Meta /
 //! Facebook Graph EAA…, Telegram bot tokens, GoHighLevel pit-…, Slack
 //! xoxb/xoxp…, AWS AKIA/ASIA…), PEM-bracketed private
-//! keys, URL-embedded credentials (`postgres://user:pass@host`),
+//! keys, URL-embedded credentials (`postgres://user:pass@host`,
+//! `redis://:pass@host`), Hugging Face, SendGrid, Vault, DigitalOcean,
+//! Databricks, Shopify and Atlassian tokens, Google ya29.…/GOCSPX-…,
+//! webhook signing secrets and Slack/Discord webhook URLs, age identities,
+//! presigned-URL signatures, `curl -u user:pass`, `--password VALUE`,
 //! dotless base64 JSON tokens (Cloudflare tunnel tokens), Rails' and
 //! Phoenix's `secret_key_base`, and anything
 //! matching the generic `*_(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|CREDENTIAL|
@@ -59,6 +63,10 @@
 //! add a custom pattern via `extra_patterns`. ai-memory's own root bearer
 //! is such a string: it is caught under a `token` key (a hook spool entry)
 //! or behind `Bearer`, not printed alone (`cat` of its token file).
+//!
+//! Passwords are caught under a password-like key. A password in prose
+//! ("the db password is …") has no shape to match, and an unquoted,
+//! all-letter `passphrase` or value after `--password` reads like prose too.
 //!
 //! Look-alike characters (full-width `ｓｋ－…`, other confusables) are not
 //! folded: matching does not apply NFKC normalization.
@@ -481,9 +489,9 @@ fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static st
 const PRIVATE_KEY_TIER_END: usize = 2;
 
 /// Exclusive end index of Tier 2 (credential/token rules: `bearer_token`
-/// through `url_credentials`, stopping before `auth_header`) in
+/// through `url_credentials`, stopping before the first `password` rule) in
 /// [`BUILTIN_PATTERNS`].
-const CREDENTIAL_TIER_END: usize = 24;
+const CREDENTIAL_TIER_END: usize = 42;
 
 /// The value half of the `env_secret` rules.
 ///
@@ -508,6 +516,59 @@ macro_rules! env_secret_value {
             r#"|\S+)"#
         )
     };
+}
+
+/// Whether the `value` group of a password rule holds no password: a boolean or
+/// null, a variable or placeholder, a type, an environment lookup, or the
+/// directory under a `pwd` key. `key` is the match up to the value.
+///
+/// The `regex` crate has no lookahead, so the rules match and this rejects.
+fn is_placeholder_value(key: &str, raw: &str) -> bool {
+    let value = raw
+        .trim_start_matches(['\\', '"', '\''])
+        .trim_end_matches(['\\', '"', '\'', ',', ';']);
+    const WORDS: [&str; 11] = [
+        "true",
+        "false",
+        "yes",
+        "no",
+        "null",
+        "none",
+        "nil",
+        "str",
+        "string",
+        "secretstring",
+        "securestring",
+    ];
+    const PREFIXES: [&str; 5] = ["Option<", "&str", "process.env", "os.environ", "os.getenv"];
+    if value.is_empty()
+        || value.starts_with(['$', '<', '{', '[', '%'])
+        || value.chars().all(|c| matches!(c, '*' | '.' | '…'))
+        || WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+        || PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+    {
+        return true;
+    }
+    let is_path = value.starts_with(['/', '~', '.'])
+        || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    (is_path && key.to_ascii_lowercase().contains("pwd")) || is_pass_call(key, raw)
+}
+
+/// Whether an unquoted `*_PASS`/`*_PWD` value is a function call
+/// (`SHADOW_PASS = createPass(gl)`, `FIRST_PASS = auto()`): code, not a
+/// credential. Scoped to that rule's key, so a password rule elsewhere still
+/// redacts a value with parentheses.
+fn is_pass_call(key: &str, raw: &str) -> bool {
+    let key = key.trim_end_matches([' ', '\t', '=', '>', ':', '"', '\'', '\\']);
+    let value = raw.trim_end_matches([',', ';']);
+    (key.ends_with("_PASS") || key.ends_with("_PWD"))
+        && value.ends_with(')')
+        && value.split_once('(').is_some_and(|(callee, _)| {
+            callee.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && callee
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+        })
 }
 
 /// Compile-time list of redaction patterns. Order is intentional:
@@ -688,6 +749,107 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // credential from a short encoded fragment; config that long is pasted as
     // JSON, not base64.
     (r"eyJ[A-Za-z0-9_\-+/]{40,}={0,2}", "base64_json_token"),
+    // Hugging Face user access tokens.
+    // <https://huggingface.co/docs/hub/security-tokens>
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hf_[A-Za-z0-9]{30,})",
+        "huggingface_token",
+    ),
+    // Webhook signing secrets, `whsec_` and base64: Stripe's, and the Standard
+    // Webhooks form other vendors use.
+    // <https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md>
+    (r"whsec_[A-Za-z0-9+/=]{24,}", "webhook_secret"),
+    // Stripe test-mode keys. The tail takes no `_`, unlike the live rule's:
+    // `sk_test_…` is also how a test helper is named.
+    // <https://docs.stripe.com/keys>
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>(?:sk|rk)_test_[A-Za-z0-9]{16,})",
+        "stripe_key",
+    ),
+    // SendGrid API keys: `SG.`, a 22-character id and a 43-character secret.
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{32,})",
+        "sendgrid_key",
+    ),
+    // HashiCorp Vault service, batch and recovery tokens.
+    // <https://developer.hashicorp.com/vault/docs/concepts/tokens#token-prefixes>
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hv[sbr]\.[A-Za-z0-9_\-]{24,})",
+        "vault_token",
+    ),
+    // DigitalOcean personal, OAuth and refresh tokens.
+    (r"do[opr]_v1_[a-f0-9]{64}", "digitalocean_token"),
+    // Databricks personal access tokens.
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>dapi[a-f0-9]{32}(?:-[0-9]+)?)",
+        "databricks_token",
+    ),
+    // Google OAuth access tokens (service accounts get the dotted `ya29.c.…`
+    // form) and OAuth client secrets.
+    (
+        r"ya29\.(?:[A-Za-z0-9]{1,4}\.)*[A-Za-z0-9_\-]{20,}(?:\.+[A-Za-z0-9_\-]+)*",
+        "google_oauth",
+    ),
+    (r"GOCSPX-[A-Za-z0-9_\-]{20,}", "google_oauth"),
+    // Shopify admin, custom-app, private-app, shared-secret and user tokens.
+    (r"shp(?:at|ca|pa|ss|ua)_[0-9a-fA-F]{32}", "shopify_token"),
+    // Atlassian account API tokens.
+    (r"ATATT3[A-Za-z0-9_=\-]{20,}", "atlassian_token"),
+    // age identities, a Bech32 private key.
+    // <https://github.com/C2SP/C2SP/blob/main/age.md>
+    (r"AGE-SECRET-KEY-1[0-9A-Z]{40,}", "age_key"),
+    // Webhook URLs, where whoever has the URL can post.
+    // <https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks>
+    // <https://docs.discord.com/developers/resources/webhook>
+    (
+        r"(?:https?://)?hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/_\-]{20,}",
+        "webhook_url",
+    ),
+    (
+        r"(?:https?://)?(?:[a-z]+\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{40,}",
+        "webhook_url",
+    ),
+    // The signature of a presigned URL: Azure SAS, S3, Google Cloud Storage and
+    // CloudFront. Only the value goes, so the resource and expiry stay readable.
+    // <https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas>
+    (
+        r"(?i)[?&;](?:sig|signature|x-(?:amz|goog)-signature)=(?P<secret>[A-Za-z0-9%+/=_~\-]{24,})",
+        "url_signature",
+    ),
+    // A password with no user name (`redis://:pass@host`): the rule at the end
+    // of this tier needs a user. The password takes no `/`, so
+    // `http://:3000/@vite/…` survives, and a leading `$`, `<`, `{` or `[` is a
+    // variable, a placeholder or a marker.
+    (
+        r#"[a-zA-Z][a-zA-Z0-9+\-.]*://:[^@\s/"'\\<>`${\[][^@\s/"'\\<>`]*@[^\s"'\\<>`]+"#,
+        "url_credentials",
+    ),
+    // `curl -u user:password`, up to the end of that command: `|`, `;`, `&&`
+    // and a lone `&` before whitespace (the background operator) start another
+    // one, whose `-u` (`sudo -u`, `docker run -u`) is not a login,
+    // and so does a line end, also the `\n` escape of a JSON-encoded command.
+    // A password that starts with `$`, `<`, `{` or `[` is a variable, a placeholder
+    // or an earlier marker, as in the next rule.
+    (
+        concat!(
+            r"\bcurl(?:\.exe)?\b(?:&[^\s|;&\\]|[^\r\n|;&\\]|\\[^nr\r\n]|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
+            r#""[^":\\<\[\r\n]*:(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*""#,
+            r"|'[^':<\[\r\n]*:[^'\r\n$<{\[][^'\r\n]*'",
+            r#"|[^\s"'\\:<\[|;&]*:(?:"(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'|(?:[^\s"'\\|;&<>()`${\[/]|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*))"#,
+        ),
+        "cli_password",
+    ),
+    // `--password VALUE` and `--db-password VALUE`. An unquoted value needs a
+    // digit or a symbol, which separates it from prose that names the flag
+    // ("pass --password instead"); an all-letter one is therefore missed.
+    (
+        concat!(
+            r#"(?:^|[\s"'`(\[])--(?:[a-z0-9]+-)*password(?:=|[ \t]+)(?P<secret>"#,
+            r#""(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'"#,
+            r#"|(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*(?:[0-9!@#%^*+=~]|\\[^\sA-Za-z0-9"'\\])|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*)"#,
+        ),
+        "cli_password",
+    ),
     // URL-embedded credentials: scheme://user:pass@host.
     (
         r"[a-zA-Z][a-zA-Z0-9+\-.]*://[^:/\s]+:[^@\s]+@[^\s]+",
@@ -771,6 +933,24 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // keeps its form; unquoted values stay on token68 so `(optional)` or
     // `<token>` prose survives, and serve as the fallback for truncated
     // quotes.
+    // Passwords the rule below misses: under its 8-character floor, or with a
+    // space. It runs first, so a phrase is not left half redacted by the
+    // unquoted branch there. Only the value goes. A phrase never runs past an
+    // escaped quote: inside an encoded JSON string that is where the value
+    // ends, and the fields after it are not the password.
+    (
+        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\[^"\r\n])*?[ \t](?:[^"\\\r\n]|\\[^"\r\n])*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
+        "password",
+    ),
+    (
+        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*'(?P<secret>(?P<value>[^\s'\\\[\]{}$<%][^\s'\\]{0,6}|[^\s'\\\[\]{}$<%][^'\\\r\n]*?[ \t][^'\\\r\n]*?))'(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
+        "password",
+    ),
+    // The password of a connection string, `…;Pwd=…;`, up to the next `;`.
+    (
+        r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#,
+        "password",
+    ),
     (
         r#"(?i)\b(?P<secret>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*\\*"(?:(?:basic|bearer|digest|token|apikey)\s+)?(?:[^\s"\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s"\\\[\]{}](?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s"\\\[\]{}]{8,}))\\*""#,
         "auth_header",
@@ -840,6 +1020,31 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         ),
         "env_secret",
     ),
+    // A bare `SECRET`, which the generic rule's `*_` prefix misses, and
+    // `*_PASS`/`*_PWD`, whose required prefix keeps the shell's `PWD` and a
+    // test runner's `PASS:`. Uppercase only, and `:` only after a quoted key:
+    // `SECRET: …` also labels prose, and `RENDER_PASS: u32` a constant's type.
+    // The value floor is the client scrub's, which keeps `NETKIT_PASS = 0,`;
+    // a value that starts with `$`, `<`, `{` or `[` is a variable or a
+    // placeholder, and a value other than an earlier marker is checked by
+    // [`is_placeholder_value`], which also keeps an unquoted function call
+    // (`SHADOW_PASS = createPass(gl)`) for this rule's keys.
+    // A closing quote stays, as it does after the rules above.
+    (
+        concat!(
+            r#"\b(?:SECRET|[A-Z][A-Z0-9_]*_(?:PASS|PWD))(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?:(?P<value>"#,
+            r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
+            r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
+            r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,})|(?:\[REDACTED:[a-z_]+\])+[^\s"'\\,;}\])]+)"#,
+        ),
+        "env_secret",
+    ),
+    // An unquoted `passphrase` or `pwd`. The value needs a digit or a symbol,
+    // which separates it from prose, code references and type names.
+    (
+        r#"(?i)(?:passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<secret>(?P<value>(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*[0-9!@#%^*+=~])[^\s"'\\|;&<>()`]*))"#,
+        "password",
+    ),
     // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
     // and encrypted cookies derive from. `_BASE` is outside every suffix
     // above, and besides the `SECRET_KEY_BASE` environment variable the name
@@ -901,8 +1106,9 @@ struct Pattern {
     re: Regex,
     label: &'static str,
     /// A built-in rule whose match must include context that is not itself
-    /// secret (a line end) redacts only its `secret` capture group.
-    secret_group: bool,
+    /// secret (a line end) redacts only its `secret` capture group. A `value`
+    /// group is checked by [`is_placeholder_value`].
+    captures: bool,
 }
 
 /// The one label the allowlist never exempts: no project codename belongs
@@ -1064,18 +1270,20 @@ impl Sanitizer {
         let mut patterns = Vec::with_capacity(BUILTIN_PATTERNS.len() + cfg.extra_patterns.len());
         for (p, label) in BUILTIN_PATTERNS {
             let re = Regex::new(p)?;
-            let secret_group = re.capture_names().any(|name| name == Some("secret"));
+            let captures = re
+                .capture_names()
+                .any(|name| matches!(name, Some("secret" | "value")));
             patterns.push(Pattern {
                 re,
                 label,
-                secret_group,
+                captures,
             });
         }
         for p in &cfg.extra_patterns {
             patterns.push(Pattern {
                 re: Regex::new(p)?,
                 label: "custom",
-                secret_group: false,
+                captures: false,
             });
         }
         Ok(Self {
@@ -1233,9 +1441,9 @@ impl Sanitizer {
         }
 
         // Tier 2 — Credential/token rules (`bearer_token` through
-        // `url_credentials`, stopping before `auth_header`): collect all spans
-        // across the tier against the same snapshot and merge overlapping
-        // matches before rewriting once. Rewriting sequentially would inject
+        // `url_credentials`, stopping before the first `password` rule):
+        // collect all spans across the tier against the same snapshot and
+        // merge overlapping matches before rewriting once. Rewriting sequentially would inject
         // `[` into a surrounding credential when an inner rule matches first
         // (e.g. `sk-…` inside `aim_…`, or `aim_…` inside `Bearer aim_…<tail>`),
         // breaking the outer rule and leaving prefix/suffix fragments in clear.
@@ -1262,9 +1470,10 @@ impl Sanitizer {
             shadows = Shadows::of(&out);
         }
 
-        // Tier 3 — Structured key/header/env/path rules (`auth_header` onward)
-        // and Tier 4 — Operator `extra_patterns`: run sequentially on the
-        // Tier-2 output so `auth_header` does not re-eat `[REDACTED:…]`.
+        // Tier 3 — Structured password/key/header/env/path rules (the first
+        // `password` rule onward) and Tier 4 — Operator `extra_patterns`: run
+        // sequentially on the Tier-2 output so a key rule such as
+        // `auth_header` does not re-eat `[REDACTED:…]`.
         for pattern in &self.inner.patterns[CREDENTIAL_TIER_END..] {
             self.apply_sequential_pattern(&mut out, &mut shadows, pattern);
         }
@@ -1428,11 +1637,19 @@ impl Sanitizer {
     /// `text` it covers, else over `text` itself.
     fn spans(&self, text: &str, shadow: Option<&Shadow>, pattern: &Pattern) -> Vec<(usize, usize)> {
         let view = shadow.map_or(text, |shadow| shadow.text.as_str());
-        let matches: Vec<regex::Match<'_>> = if pattern.secret_group {
+        let matches: Vec<regex::Match<'_>> = if pattern.captures {
             pattern
                 .re
                 .captures_iter(view)
-                .filter_map(|caps| caps.name("secret").or_else(|| caps.get(0)))
+                .filter_map(|caps| {
+                    let whole = caps.get(0)?;
+                    if let Some(value) = caps.name("value")
+                        && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
+                    {
+                        return None;
+                    }
+                    Some(caps.name("secret").unwrap_or(whole))
+                })
                 .collect()
         } else {
             pattern.re.find_iter(view).collect()
@@ -1849,6 +2066,323 @@ mod tests {
         // The control: the prefix named in prose stays readable.
         let keep = "short-term keys start with bedrock-api-key- and last 12 hours";
         assert_eq!(s().scrub(keep), keep);
+    }
+
+    /// A password handed to a command, in every spelling a shell accepts, with
+    /// the rest of the command kept.
+    #[test]
+    fn scrubs_passwords_on_a_command_line() {
+        for (input, expected) in [
+            (
+                "CURL -u admin:hunter2 https://x.test",
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL -uadmin:hunter2 https://x.test",
+                "CURL -u[REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL -sSu :hunter2 https://x.test",
+                "CURL -sSu [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL --user='a b:hunter 2' https://x.test",
+                "CURL --user=[REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL --user='admin:hunter 2' https://x.test",
+                "CURL --user=[REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL -u admin:'hunter 2' https://x.test",
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                r#"CURL -u "$USER:hunter2" https://x.test"#,
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                r"CURL -u admin:p\$x\!word https://x.test",
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL 'https://x.test?a=1&b=2' \\\n  -u admin:hunter2",
+                "CURL 'https://x.test?a=1&b=2' \\\n  -u [REDACTED:cli_password]",
+            ),
+            (
+                "tool --db-password hunter2 --verbose",
+                "tool --db-password [REDACTED:cli_password] --verbose",
+            ),
+            (
+                "tool --password=hunter2; ls",
+                "tool --password=[REDACTED:cli_password]; ls",
+            ),
+            (
+                r#"tool --password "correct horse" x"#,
+                "tool --password [REDACTED:cli_password] x",
+            ),
+            (
+                r#"{"command":"tool --password hunter2\nls"}"#,
+                r#"{"command":"tool --password [REDACTED:cli_password]\nls"}"#,
+            ),
+        ] {
+            // Spelled `CURL` above, so the secret scanner does not read these
+            // fakes as logins.
+            let (input, expected) = (
+                input.replace("CURL", "curl"),
+                expected.replace("CURL", "curl"),
+            );
+            let out = s().scrub(&input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+    }
+
+    /// The controls: variables, templates, other commands' flags and prose
+    /// that only names a flag.
+    #[test]
+    fn command_line_text_without_a_password_survives() {
+        for keep in [
+            "curl -u $USER:$PASS https://x.test",
+            "curl -u admin:${PASS} https://x.test",
+            "curl -u '{{user}}:{{pass}}' https://x.test",
+            "curl -u admin https://x.test:8443/a",
+            "curl --user-agent=probe:1 https://x.test",
+            "curl https://x.test/f && sudo -u app:staff ls",
+            "curl https://x.test/f; docker run -u 1000:1000 img",
+            "docker run -u 1000:1000 img",
+            "tool --password $PASS --verbose",
+            "tool --password \"$(pass show db)\" --verbose",
+            "tool --password <password>",
+            "tool --password --verbose",
+            "the --password flag, or --password-file, sets it",
+            // A JSON-encoded command: the `\n` escape ends the `curl` command
+            // as a real line end does.
+            r#"{"command":"curl -s https://x.test\ndocker run -u 1000:1000 img"}"#,
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// Bare `SECRET`, the name with no prefix that the `*_SECRET` rule needs.
+    #[test]
+    fn scrubs_a_bare_secret_variable() {
+        let value = "FAKEfake0123456789";
+        for input in [
+            format!("SECRET={value}"),
+            format!("export SECRET='{value} x'"),
+            format!("SECRET = \"{value}\""),
+            format!(r#"{{"SECRET":"{value}"}}"#),
+            format!(r#"{{"SECRET" => "{value}"}}"#),
+            format!(r#"{{"stdout":"{{\"SECRET\":\"{value}\"}}"}}"#),
+            format!("SECRET=ghp_FAKE0123456789ABCDEFGHIJ0123.{value}"),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(value), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:env_secret]"), "{input} -> {out}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        // A quoted value keeps its closing quote, as the `*_SECRET` rule's
+        // does, so the JSON around it stays balanced.
+        for (input, expected) in [
+            (
+                format!(r#"{{"SECRET":"{value}","n":1}}"#),
+                r#"{"[REDACTED:env_secret]","n":1}"#,
+            ),
+            (
+                format!(r#"{{"stdout":"{{\"SECRET\":\"{value}\",\"n\":\"keep me\"}}"}}"#),
+                r#"{"stdout":"{\"[REDACTED:env_secret]\",\"n\":\"keep me\"}"}"#,
+            ),
+            (
+                format!("SECRET='{value}' next"),
+                "[REDACTED:env_secret]' next",
+            ),
+        ] {
+            assert_eq!(s().scrub(&input), expected, "{input}");
+        }
+        for keep in [
+            "SECRET=$(openssl rand -hex 32)",
+            "SECRET=${APP_VALUE}",
+            "SECRET=<your value>",
+            "SECRET=\nPORT=300000",
+            "if SECRET == other_value {",
+            "SECRET: this document is classified",
+            "SECRET=1",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// URLs that carry a credential keep the part that carries none, also when
+    /// a Go encoder wrote the `&` as `\u0026`.
+    #[test]
+    fn scrubs_signatures_and_userless_passwords_in_urls() {
+        let sig = "FAKEfake0123456789abcdefFAKE";
+        for (input, expected) in [
+            (
+                format!("https://x.test/f?X-Amz-Expires=60&X-Amz-Signature={sig}"),
+                "https://x.test/f?X-Amz-Expires=60&X-Amz-Signature=[REDACTED:url_signature]",
+            ),
+            (
+                format!("https://x.test/f?x-goog-signature={sig}&a=1"),
+                "https://x.test/f?x-goog-signature=[REDACTED:url_signature]&a=1",
+            ),
+            (
+                format!(r#"{{"url":"https://x.test/f?a=1\u0026sig={sig}"}}"#),
+                r#"{"url":"https://x.test/f?a=1\u0026sig=[REDACTED:url_signature]"}"#,
+            ),
+            (
+                r#"{"url":"redis://:hunter2@cache:6379","db":1}"#.to_string(),
+                r#"{"url":"[REDACTED:url_credentials]","db":1}"#,
+            ),
+        ] {
+            let out = s().scrub(&input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        for keep in [
+            "redis://:$REDIS_PASS@cache:6379",
+            r#"{"listen":"http://:8080","mail":"ops@x.test"}"#,
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// A prefix guarded by the left anchor stays readable inside a word, and
+    /// the token is still redacted after a digit, `_` or a percent escape.
+    #[test]
+    fn new_vendor_prefixes_respect_word_boundaries() {
+        let tail = "0123456789abcdef".repeat(4);
+        for prefix in ["hf_", "sk_test_", "rk_test_", "hvs.", "dapi"] {
+            let token = match prefix {
+                "dapi" => format!("dapi{}", &tail[..32]),
+                _ => format!("{prefix}{tail}"),
+            };
+            for before in ["", "1", "x_", "key%3D"] {
+                let out = s().scrub(&format!("{before}{token} end"));
+                assert!(
+                    out.starts_with(&format!("{before}[REDACTED:")) && out.ends_with("] end"),
+                    "{before}{prefix} -> {out}"
+                );
+            }
+            let word = format!("word{token}");
+            assert_eq!(s().scrub(&word), word);
+        }
+    }
+
+    /// Passwords the `auth_header` floor misses: short ones and phrases.
+    #[test]
+    fn scrubs_short_and_spaced_quoted_passwords() {
+        for (input, expected) in [
+            (
+                r#"{"password":"hunter2","port":1}"#,
+                r#"{"password":"[REDACTED:password]","port":1}"#,
+            ),
+            (
+                r#"{"passwd": "correct horse battery staple"}"#,
+                r#"{"passwd": "[REDACTED:password]"}"#,
+            ),
+            (
+                "{'passphrase': 'open sesame', 'n': 1}",
+                "{'passphrase': '[REDACTED:password]', 'n': 1}",
+            ),
+            (
+                r#"{"stdout":"{\"pwd\":\"ab1\"}\n"}"#,
+                r#"{"stdout":"{\"pwd\":\"[REDACTED:password]\"}\n"}"#,
+            ),
+        ] {
+            let out = s().scrub(input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        // Inside an encoded JSON string a longer password is left to
+        // `auth_header`: the phrase branch must not read past the escaped
+        // closing quote into the next fields.
+        let nested = r#"{"stdout":"{\"password\":\"FAKEfake0123\",\"note\":\"keep this text\"}"}"#;
+        let out = s().scrub(nested);
+        assert!(!out.contains("FAKEfake0123"), "{out}");
+        assert!(out.contains(r#"\"note\":\"keep this text\""#), "{out}");
+    }
+
+    /// `*_PASS`/`*_PWD`, unquoted `passphrase`/`pwd`, and connection strings.
+    #[test]
+    fn scrubs_password_assignments() {
+        let value = "FAKEfake0123";
+        for input in [
+            format!("DB_PASS={value}"),
+            format!("export SMTP_PWD='{value} x'"),
+            format!("DB_PASS => '{value}'"),
+            format!(r#"{{"DB_PASS":"{value}"}}"#),
+            format!("passphrase: {value}"),
+            format!("pwd={value}"),
+            format!("Server=db;Uid=app;Pwd={value};Encrypt=yes"),
+            format!("Server=db;Password={value}!x y;Encrypt=yes"),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(value), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:"), "{input} -> {out}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        assert_eq!(
+            s().scrub("Server=db;Pwd=ab1!;Encrypt=yes"),
+            "Server=db;Pwd=[REDACTED:password];Encrypt=yes"
+        );
+    }
+
+    /// The controls: booleans, templates, code types and references, paths.
+    #[test]
+    fn password_rules_keep_placeholders_types_and_paths() {
+        for keep in [
+            r#"{"password":""}"#,
+            r#"{"password":"true"}"#,
+            r#"{"password":"null"}"#,
+            r#"{"password":"***"}"#,
+            r#"{"password":"…"}"#,
+            r#"{'password': '...'}"#,
+            r#"{"password":"$PASS"}"#,
+            r#"{"password":"${DB}"}"#,
+            r#"{"password":"<yours>"}"#,
+            r#"{"password":"String"}"#,
+            r#"{"pwd":"/home/u"}"#,
+            r#"{"pwd":"~/a b"}"#,
+            r#"{"pwd":"C:\\a b"}"#,
+            "PWD=/home/u/project1",
+            "OLDPWD=/tmp/x1",
+            "SAVED_PWD=/srv/app",
+            "PASS: 12 tests",
+            // Constants and enum variants named `*_PASS`: a type after `:`, or
+            // a value under the floor.
+            "TEST_PASS: 12 tests",
+            "const FIRST_PASS: usize = 3;",
+            "pub const RENDER_PASS: Self = Self(18);",
+            "NETKIT_PASS = 0,",
+            "D3D12_MESSAGE_ID_DESTROY_PASS = 1011,",
+            "DB_PASS=$DB_PASS",
+            "DB_PASS=\"${DB_PASS}\"",
+            "DB_PASS=true",
+            "DB_PASS=\nPORT=3000",
+            "DB_PASS = os.environ[\"X\"]",
+            "DB_PASS: Option<String>",
+            "passphrase: String,",
+            "passphrase: self.passphrase",
+            "enter the passphrase: the one you chose",
+            "pwd: command not found",
+            "a;password=$PASS;b",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// The operator allowlist still wins over the new rules.
+    #[test]
+    fn allowlist_exempts_a_password_rule() {
+        let sanitizer = Sanitizer::new(&SanitizeConfig {
+            allowlist: vec!["demo1".into()],
+            ..SanitizeConfig::default()
+        })
+        .unwrap();
+        let keep = r#"{"password":"demo1"}"#;
+        assert_eq!(sanitizer.scrub(keep), keep);
     }
 
     /// The control: the name with no value assigned stays readable, and so
@@ -4035,8 +4569,6 @@ mod tests {
             r#"{"password": "[redacted]"}"#,
             r#"{"apiKey": "[REDACTED:api_key]"}"#,
             r#"{"token": "[REDACTED:gitlab_token]"}"#,
-            r#"{"password": "Use 8 or more characters"}"#,
-            r#"{"password": "a!b@c#d"}"#,
             r#"{"token": "short!12"}"#,
             "credentials: (optional)",
             "Authorization: <token>",
@@ -4055,7 +4587,11 @@ mod tests {
     fn quoted_value_rules_stay_linear_on_hostile_input() {
         let sanitizer = s();
         type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 9] = [
+        let shapes: [(&str, Shape); 16] = [
+            ("unclosed spaced password", |n| {
+                format!("{{\"password\":\"a {}", "b ".repeat(n / 2))
+            }),
+            ("connection keys without a value", |n| ";pwd=".repeat(n / 5)),
             ("unclosed double quote", |n| {
                 format!("{{\"password\":\"{}", "a!".repeat(n / 2))
             }),
@@ -4076,6 +4612,17 @@ mod tests {
                 format!("DB_PASSWORD='a{}", "'x".repeat(n / 2))
             }),
             ("env unclosed keys", |n| "DB_PASSWORD='a!\n".repeat(n / 16)),
+            ("curl without a password", |n| "curl -u a ".repeat(n / 10)),
+            ("curl unclosed quote", |n| {
+                format!("curl -u \"a:b{}", "c ".repeat(n / 2))
+            }),
+            ("password flags without a value", |n| {
+                "--password a ".repeat(n / 13)
+            }),
+            ("password flag before a long word", |n| {
+                format!("--password {}", "a".repeat(n))
+            }),
+            ("userless URL without a host", |n| "a://:b".repeat(n / 6)),
             ("many secrets", |n| {
                 "{\"password\":\"p@ss0000w0rd!\"}".repeat(n / 28)
             }),
@@ -4277,7 +4824,7 @@ mod tests {
             BUILTIN_PATTERNS[CREDENTIAL_TIER_END - 1].1,
             "url_credentials"
         );
-        assert_eq!(BUILTIN_PATTERNS[CREDENTIAL_TIER_END].1, "auth_header");
+        assert_eq!(BUILTIN_PATTERNS[CREDENTIAL_TIER_END].1, "password");
 
         let s = s();
         let z19 = "Z".repeat(19);
@@ -4441,6 +4988,31 @@ mod tests {
         assert_eq!(out["flag"], true);
         assert_eq!(out["short"]["token"], "abc");
         assert!(out["nested"][0].get("db_password").is_some());
+    }
+
+    /// The #3279 key-dependent rules reach a JSON value through its pair, and
+    /// every other entry keeps its value.
+    #[test]
+    fn scrub_json_applies_the_password_and_assignment_rules() {
+        let s = Sanitizer::builtin();
+        let out = s.scrub_json(serde_json::json!({
+            "password": "hunt3r",
+            "passphrase": "open sesame",
+            "DB_PASS": "FAKEfake0123",
+            "SECRET": "FAKEfake4567",
+            "pwd": "/home/u",
+            "note": "keep this text",
+        }));
+        for key in ["password", "passphrase", "DB_PASS", "SECRET"] {
+            assert!(
+                out[key]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("[REDACTED:")),
+                "{key}: {out}"
+            );
+        }
+        assert_eq!(out["pwd"], "/home/u");
+        assert_eq!(out["note"], "keep this text");
     }
 
     #[test]

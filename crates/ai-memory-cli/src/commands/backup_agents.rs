@@ -734,6 +734,23 @@ pub fn discover_assets(
             )?;
         }
         if want_project {
+            // Leave the shared file with its existing owner in mixed backups.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+                && !filter_agent(AgentKind::OpenCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::Junie,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/AGENTS.md",
+                );
+            }
             push_if_file(
                 &mut assets,
                 AgentKind::Junie,

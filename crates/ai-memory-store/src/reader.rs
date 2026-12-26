@@ -495,7 +495,10 @@ const AUTHORITY_MAX_EXTRA_CANDIDATES: usize = 300;
 /// page-candidate window it feeds; deduplication by session brings it back
 /// down to at most `candidate_limit` pages.
 const OBSERVATION_STREAM_ROWS_PER_CANDIDATE: usize = 4;
-/// Hard cap on observation rows read per query, whatever the limit.
+/// Extra eligible rows shared by the two indexes when a busy session
+/// crowded other sessions out. Never repeat the FTS rank scan.
+const OBSERVATION_STREAM_REFILL_ROWS: usize = 96;
+/// Hard cap on eligible rows per index, including any refill.
 const OBSERVATION_STREAM_MAX_ROWS: usize = 1_000;
 /// Matched observation ids reported per page in `explain`.
 const OBSERVATION_STREAM_IDS_PER_PAGE: usize = 3;
@@ -5468,13 +5471,14 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         query: &str,
-        candidate_limit: usize,
+        limit: usize,
         cutoff: i64,
         owner_filter: OwnerFilter,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<ObservationVote>> {
         let fts_query = normalize_fts_query(query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(query);
+        let candidate_limit = authority_candidate_limit(limit);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
         }
@@ -5548,119 +5552,119 @@ impl ReaderPool {
                 // itself the planner drives from the observations scope index
                 // and re-enters FTS once per row, which is far slower.
                 let excerpt = FtsSnippet::new(&fts_query, OBSERVATION_SNIPPET_TOKENS);
+                let prepare = |table: &'static str, source: &str| {
+                    tx.prepare(&format!(
+                        "SELECT observations.id, observations.session_id, \
+                                {source} \
+                         FROM {table} \
+                         CROSS JOIN observations ON observations.rowid = {table}.rowid \
+                         WHERE {table} MATCH ?1 \
+                           AND {table}.rowid >= ?5 \
+                           AND {table}.rowid <= ?6 \
+                           AND observations.workspace_id = ?2 \
+                           AND observations.project_id = ?3 \
+                           AND EXISTS ( \
+                             SELECT 1 FROM pages AS candidate_page \
+                             WHERE candidate_page.workspace_id = observations.workspace_id \
+                               AND candidate_page.project_id = observations.project_id \
+                               AND candidate_page.is_latest = 1 \
+                               AND candidate_page.path = {candidate_path} \
+                               {candidate_not_expired}{candidate_kept} \
+                           ) \
+                         ORDER BY {table}.rank \
+                         LIMIT ?4",
+                        candidate_not_expired = not_expired("candidate_page", "?7"),
+                    ))
+                };
+                let scan_limit =
+                    (row_limit + OBSERVATION_STREAM_REFILL_ROWS).min(OBSERVATION_STREAM_MAX_ROWS);
+                let bind = |query| {
+                    #[allow(clippy::cast_possible_wrap)]
+                    let mut values = vec![
+                        Value::Text(query),
+                        Value::Blob(workspace_id.as_bytes().to_vec()),
+                        Value::Blob(project_id.as_bytes().to_vec()),
+                        Value::Integer(scan_limit as i64),
+                        Value::Integer(first_rowid),
+                        Value::Integer(last_rowid),
+                        Value::Integer(cutoff),
+                    ];
+                    values.extend(candidate_kept_params.iter().cloned());
+                    params_from_iter(values)
+                };
+                // SQLite computes snippet() even for discarded duplicates.
+                // For small windows, seek only each winner by rowid in this
+                // snapshot. Keep wide searches inline so point lookups never
+                // outnumber the extra rows we budgeted for diversity.
                 let snippet_sql = excerpt.sql("observations_fts");
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT observations.id, observations.session_id, \
-                            {snippet_sql} \
-                     FROM observations_fts \
-                     CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
-                     WHERE observations_fts MATCH ?1 \
-                       AND observations_fts.rowid >= ?5 \
-                       AND observations_fts.rowid <= ?6 \
-                       AND observations.workspace_id = ?2 \
-                       AND observations.project_id = ?3 \
-                       AND EXISTS ( \
-                         SELECT 1 FROM pages AS candidate_page \
-                         WHERE candidate_page.workspace_id = observations.workspace_id \
-                           AND candidate_page.project_id = observations.project_id \
-                           AND candidate_page.is_latest = 1 \
-                           AND candidate_page.path = {candidate_path} \
-                           {candidate_not_expired}{candidate_kept} \
-                       ) \
-                     ORDER BY observations_fts.rank \
-                     LIMIT ?4",
-                    candidate_not_expired = not_expired("candidate_page", "?7"),
-                ))?;
-                #[allow(clippy::cast_possible_wrap)]
-                let mut candidate_params = vec![
-                    Value::Text(fts_query),
-                    Value::Blob(workspace_id.as_bytes().to_vec()),
-                    Value::Blob(project_id.as_bytes().to_vec()),
-                    Value::Integer(row_limit as i64),
-                    Value::Integer(first_rowid),
-                    Value::Integer(last_rowid),
-                    Value::Integer(cutoff),
-                ];
-                candidate_params.extend(candidate_kept_params.iter().cloned());
-                let rows = stmt.query_map(params_from_iter(candidate_params.iter()), |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        excerpt.read(row, 2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (id_bytes, session_bytes, snippet) = row?;
-                    let id = ObservationId::from_slice(&id_bytes)?;
-                    let session_id = SessionId::from_slice(&session_bytes)?;
-                    match index.get(&session_id) {
-                        Some(&at) => {
-                            let ids = &mut sessions[at].2;
-                            if ids.len() < OBSERVATION_STREAM_IDS_PER_PAGE {
-                                ids.push(id);
-                            }
-                        }
-                        None => {
-                            index.insert(session_id, sessions.len());
-                            sessions.push((session_id, snippet, vec![id]));
-                        }
-                    }
+                let mut lookup = (candidate_limit <= OBSERVATION_STREAM_REFILL_ROWS)
+                    .then(|| {
+                        tx.prepare_cached(&format!(
+                            "SELECT {snippet_sql} FROM observations_fts \
+                         WHERE rowid = ?1 AND observations_fts MATCH ?2"
+                        ))
+                    })
+                    .transpose()?;
+                let source = if lookup.is_some() {
+                    "observations.rowid"
+                } else {
+                    &snippet_sql
+                };
+                let mut primary = prepare("observations_fts", source)?;
+                let mut cjk = cjk_query
+                    .as_ref()
+                    .map(|_| prepare("observations_cjk_fts", "substr(observations.body, 1, 240)"))
+                    .transpose()?;
+                let mut streams = vec![(primary.query(bind(fts_query.clone()))?, true)];
+                if let (Some(stmt), Some(query)) = (&mut cjk, cjk_query) {
+                    streams.push((stmt.query(bind(query))?, false));
                 }
-            }
-            if let Some(cjk_query) = cjk_query {
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT observations.id, observations.session_id, \
-                            substr(observations.body, 1, 240) \
-                     FROM observations_cjk_fts \
-                     CROSS JOIN observations ON observations.rowid = observations_cjk_fts.rowid \
-                     WHERE observations_cjk_fts MATCH ?1 \
-                       AND observations_cjk_fts.rowid >= ?5 \
-                       AND observations_cjk_fts.rowid <= ?6 \
-                       AND observations.workspace_id = ?2 \
-                       AND observations.project_id = ?3 \
-                       AND EXISTS ( \
-                         SELECT 1 FROM pages AS candidate_page \
-                         WHERE candidate_page.workspace_id = observations.workspace_id \
-                           AND candidate_page.project_id = observations.project_id \
-                           AND candidate_page.is_latest = 1 \
-                           AND candidate_page.path = {candidate_path} \
-                           {candidate_not_expired}{candidate_kept} \
-                       ) \
-                     ORDER BY observations_cjk_fts.rank LIMIT ?4",
-                    candidate_not_expired = not_expired("candidate_page", "?7"),
-                ))?;
-                #[allow(clippy::cast_possible_wrap)]
-                let mut candidate_params = vec![
-                    Value::Text(cjk_query),
-                    Value::Blob(workspace_id.as_bytes().to_vec()),
-                    Value::Blob(project_id.as_bytes().to_vec()),
-                    Value::Integer(row_limit as i64),
-                    Value::Integer(first_rowid),
-                    Value::Integer(last_rowid),
-                    Value::Integer(cutoff),
-                ];
-                candidate_params.extend(candidate_kept_params);
-                let rows = stmt.query_map(params_from_iter(candidate_params.iter()), |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (id_bytes, session_bytes, snippet) = row?;
-                    let id = ObservationId::from_slice(&id_bytes)?;
-                    let session_id = SessionId::from_slice(&session_bytes)?;
-                    match index.get(&session_id) {
-                        Some(&at) => {
-                            let ids = &mut sessions[at].2;
-                            if ids.len() < OBSERVATION_STREAM_IDS_PER_PAGE && !ids.contains(&id) {
-                                ids.push(id);
+
+                // Finish both ordinary windows first: a later primary match
+                // must not displace a CJK vote or change its evidence. Resume
+                // the same cursors only to fill missing result slots.
+                let mut remaining = scan_limit - row_limit;
+                for refill in [false, true] {
+                    for (rows, primary_stream) in &mut streams {
+                        let budget = if refill { remaining } else { row_limit };
+                        for _ in 0..budget {
+                            if refill && sessions.len() >= limit {
+                                break;
                             }
-                        }
-                        None => {
-                            index.insert(session_id, sessions.len());
-                            sessions.push((session_id, snippet, vec![id]));
+                            let Some(row) = rows.next()? else { break };
+                            if refill {
+                                remaining -= 1;
+                            }
+                            let session = SessionId::from_slice(&row.get::<_, [u8; 16]>(1)?)?;
+                            if let Some(&at) = index.get(&session) {
+                                let ids = &mut sessions[at].2;
+                                if !refill && ids.len() < OBSERVATION_STREAM_IDS_PER_PAGE {
+                                    let id =
+                                        ObservationId::from_slice(&row.get::<_, [u8; 16]>(0)?)?;
+                                    if !ids.contains(&id) {
+                                        ids.push(id);
+                                    }
+                                }
+                                continue;
+                            }
+                            // Keep collecting ordinary ids for the admitted
+                            // sessions, even once no new page can get a vote.
+                            if sessions.len() == candidate_limit {
+                                continue;
+                            }
+                            let id = ObservationId::from_slice(&row.get::<_, [u8; 16]>(0)?)?;
+                            let text = match (*primary_stream, &mut lookup) {
+                                (false, _) => row.get(2)?,
+                                (true, None) => excerpt.read(row, 2)?,
+                                (true, Some(stmt)) => {
+                                    let rowid: i64 = row.get(2)?;
+                                    stmt.query_row(params![rowid, fts_query], |r| {
+                                        excerpt.read(r, 0)
+                                    })?
+                                }
+                            };
+                            index.insert(session, sessions.len());
+                            sessions.push((session, text, vec![id]));
                         }
                     }
                 }
@@ -10556,7 +10560,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     &observation_query,
-                    candidate_limit,
+                    limit,
                     cutoff,
                     owner_filter.clone(),
                     filter,
