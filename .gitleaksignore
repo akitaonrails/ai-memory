@@ -68,3 +68,8 @@ e2553cf4dad8321e8d8d271ac1eeddbc0b99b979:crates/ai-memory-hooks/src/payload.rs:g
 # under another name. Never a credential.
 d764abb1cc646492e4a3159406c217373ad85596:crates/ai-memory-core/src/sanitize.rs:generic-api-key:1915
 a0e00d8cd971bb5089b69cd159a2ff3b68c698ea:crates/ai-memory-core/src/sanitize.rs:generic-api-key:1912
+# GHSA-6fpm-xh8x-r46x key-dependent scrub tests: synthetic api_key / password / ghp_ canaries that assert redaction; no credential material.
+547b0b821c6cd7c615ecf44e3a7b7518c15f9bd2:crates/ai-memory-store/tests/suite/auto_improve_staging.rs:generic-api-key:609
+547b0b821c6cd7c615ecf44e3a7b7518c15f9bd2:crates/ai-memory-wiki/src/wiki.rs:generic-api-key:7266
+547b0b821c6cd7c615ecf44e3a7b7518c15f9bd2:crates/ai-memory-core/src/sanitize.rs:generic-api-key:4392
+547b0b821c6cd7c615ecf44e3a7b7518c15f9bd2:crates/ai-memory-core/src/sanitize.rs:github-pat:4429
