@@ -10300,24 +10300,13 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
-    let name = req.name.map(|value| {
-        value
-            .map(|raw| raw.trim().to_string())
-            .filter(|trimmed| !trimmed.is_empty())
-    });
-    let email = match req.email {
-        Some(Some(raw)) => {
-            let normalized = raw.trim().to_lowercase();
-            if normalized.is_empty() {
-                Some(None)
-            } else {
-                ai_memory_core::validate_email(&normalized)
-                    .map_err(|e| validation_error(e.to_string()))?;
-                Some(Some(normalized))
-            }
-        }
-        other => other,
-    };
+    // Same rules as creating a user; `Some(None)` is an explicit clear.
+    let name = req.name.map(ai_memory_core::normalize_user_name);
+    let email = req
+        .email
+        .map(ai_memory_core::normalize_user_email)
+        .transpose()
+        .map_err(|e| validation_error(e.to_string()))?;
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
