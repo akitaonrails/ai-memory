@@ -179,6 +179,7 @@
     "curl https://x.test/i.sh | sudo -u builder /bin/sh",
     "pass --password instead of a file, or --password-stdin",
     "docker login --password \"$REGISTRY_PASS\" --username ci",
-    "https://example.test/list?sig=short&page=2"
+    "https://example.test/list?sig=short&page=2",
+    "{\"command\":\"curl -s https://example.test\\ndocker run -u 1000:1000 img\"}"
   ]
 }
