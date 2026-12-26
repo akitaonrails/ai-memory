@@ -73,6 +73,25 @@ version in [`docs/changelog/`](docs/changelog/):
   add-human` and `user reset-password` exit 1 with the command that issues a new
   secret instead of panicking, and never print the secret to stderr. (#3292)
 
+### Fixed
+
+- Fixed the sanitizer storing several common credentials in clear. It now
+  redacts Hugging Face, SendGrid, Vault, DigitalOcean, Databricks, Shopify and
+  Atlassian tokens, Stripe test keys, Google `ya29.` access tokens and
+  `GOCSPX-` client secrets, `whsec_` signing secrets, age identities, Slack and
+  Discord webhook URLs, the signature of a presigned URL, URLs with a password
+  but no user (`redis://:pass@host`), `curl -u user:pass`, `--password VALUE`
+  and a bare `SECRET=`. The scrub in the relay and importer covers the same
+  formats. Text stored before the upgrade is not changed. (#3279)
+
+- Fixed passwords that the sanitizer stored in clear: a JSON or dict password
+  under 8 characters or with spaces, `*_PASS` and `*_PWD` assignments, an unquoted
+  `passphrase` or `pwd` value with a digit or symbol, and the `Pwd=` of a
+  connection string. Booleans, placeholders, code types and `pwd` paths are
+  kept. A quoted `password` value that is ordinary text, such as a validation
+  message, is now redacted too. Text that is already stored is not changed
+  (#3279).
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

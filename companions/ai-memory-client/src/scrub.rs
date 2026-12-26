@@ -251,10 +251,18 @@ fn spans_on_view(text: &str, shadow: Option<&Shadow>, rule: &SpanRule) -> Vec<(u
         Some(shadow) => shadow.original_span(text, start, end),
         None => (start, end),
     };
-    if rule.secret_group {
+    if rule.captures {
         rule.regex
             .captures_iter(view)
-            .filter_map(|caps| caps.name("secret").or_else(|| caps.get(0)))
+            .filter_map(|caps| {
+                let whole = caps.get(0)?;
+                if let Some(value) = caps.name("value")
+                    && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
+                {
+                    return None;
+                }
+                Some(caps.name("secret").unwrap_or(whole))
+            })
             .map(|m| map_span(m.start(), m.end()))
             .collect()
     } else {
@@ -423,19 +431,54 @@ fn emoji_tag_run_len(rest: &str) -> usize {
     0
 }
 
+/// Mirrors the server: whether the `value` group of a password rule holds no password: a boolean or
+/// null, a variable or placeholder, a type, an environment lookup, or the
+/// directory under a `pwd` key. `key` is the match up to the value.
+///
+/// The `regex` crate has no lookahead, so the rules match and this rejects.
+fn is_placeholder_value(key: &str, value: &str) -> bool {
+    let value = value
+        .trim_start_matches(['\\', '"', '\''])
+        .trim_end_matches(['\\', '"', '\'', ',', ';']);
+    const WORDS: [&str; 11] = [
+        "true",
+        "false",
+        "yes",
+        "no",
+        "null",
+        "none",
+        "nil",
+        "str",
+        "string",
+        "secretstring",
+        "securestring",
+    ];
+    const PREFIXES: [&str; 5] = ["Option<", "&str", "process.env", "os.environ", "os.getenv"];
+    if value.is_empty()
+        || value.starts_with(['$', '<', '{', '[', '%'])
+        || value.chars().all(|c| matches!(c, '*' | '.' | '…'))
+        || WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+        || PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+    {
+        return true;
+    }
+    let is_path = value.starts_with(['/', '~', '.'])
+        || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    is_path && key.to_ascii_lowercase().contains("pwd")
+}
+
 struct SpanRule {
     regex: Regex,
-    secret_group: bool,
+    captures: bool,
 }
 
 impl SpanRule {
     fn new(pattern: &str) -> Self {
         let regex = Regex::new(pattern).unwrap();
-        let secret_group = regex.capture_names().any(|name| name == Some("secret"));
-        Self {
-            regex,
-            secret_group,
-        }
+        let captures = regex
+            .capture_names()
+            .any(|name| matches!(name, Some("secret" | "value")));
+        Self { regex, captures }
     }
 }
 
@@ -607,6 +650,138 @@ fn credential_patterns() -> &'static [CredentialRule] {
             },
             CredentialRule {
                 rule: SpanRule::new(r"eyJ[A-Za-z0-9_\-+/]{40,}={0,2}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // The next rules mirror the server's one for one; the reasons for
+            // each shape are documented there.
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hf_[A-Za-z0-9]{30,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"whsec_[A-Za-z0-9+/=]{24,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>(?:sk|rk)_test_[A-Za-z0-9]{16,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{32,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hv[sbr]\.[A-Za-z0-9_\-]{24,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"do[opr]_v1_[a-f0-9]{64}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>dapi[a-f0-9]{32}(?:-[0-9]+)?)"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"ya29\.(?:[A-Za-z0-9]{1,4}\.)*[A-Za-z0-9_\-]{20,}(?:\.+[A-Za-z0-9_\-]+)*"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"GOCSPX-[A-Za-z0-9_\-]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"shp(?:at|ca|pa|ss|ua)_[0-9a-fA-F]{32}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"ATATT3[A-Za-z0-9_=\-]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"AGE-SECRET-KEY-1[0-9A-Z]{40,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:https?://)?hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/_\-]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:https?://)?(?:[a-z]+\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{40,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?i)[?&;](?:sig|signature|x-(?:amz|goog)-signature)=(?P<secret>[A-Za-z0-9%+/=_~\-]{24,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"[a-zA-Z][a-zA-Z0-9+\-.]*://:[^@\s/"'\\<>`${\[][^@\s/"'\\<>`]*@[^\s"'\\<>`]+"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r"\bcurl(?:\.exe)?\b(?:&?(?:[^\r\n|;&\\]|\\[^nr\r\n])|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
+                    r#""[^":\\<\[\r\n]*:(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*""#,
+                    r"|'[^':<\[\r\n]*:[^'\r\n$<{\[][^'\r\n]*'",
+                    r#"|[^\s"'\\:<\[|;&]*:(?:"(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'|(?:[^\s"'\\|;&<>()`${\[/]|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*))"#,
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r#"(?:^|[\s"'`(\[])--(?:[a-z0-9]+-)*password(?:=|[ \t]+)(?P<secret>"#,
+                    r#""(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'"#,
+                    r#"|(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*(?:[0-9!@#%^*+=~]|\\[^\sA-Za-z0-9"'\\])|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*)"#,
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // Password and assignment rules, mirroring the server's.
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\[^"\r\n])*?[ \t](?:[^"\\\r\n]|\\[^"\r\n])*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*'(?P<secret>(?P<value>[^\s'\\\[\]{}$<%][^\s'\\]{0,6}|[^\s'\\\[\]{}$<%][^'\\\r\n]*?[ \t][^'\\\r\n]*?))'(?:[ \t\r\n,;:)}\]&|\\.]|$)"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r#"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?P<secret>(?P<value>"#,
+                    r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
+                    r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
+                    r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,}))"#,
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i)(?:passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<secret>(?P<value>(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*[0-9!@#%^*+=~])[^\s"'\\|;&<>()`]*))"#),
                 is_credential: true,
                 added_after_3_7_5: true,
             },
