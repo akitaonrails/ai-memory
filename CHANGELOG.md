@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `backup-agents --agents junie --scope project` skipping the project's
-  root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`.
+  root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
 
 ## [3.8.3] - 2026-12-26
 
