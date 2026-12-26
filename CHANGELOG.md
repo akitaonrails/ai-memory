@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `repair-backfill-timestamps` skipping a session when its transcript
+  exceeded one page of 4,096 events. The command now checks up to 16 pages
+  and submits a time range only when it reaches the end.
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
