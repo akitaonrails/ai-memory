@@ -414,9 +414,11 @@ fn plan_document(
         title
     };
     let prefix = validate_dest_prefix(dest_prefix)?;
+    // Redact before the 64-character cut so a credential in the file name
+    // never leaks into the wiki path, git history, or manifest.
     let destination_path = format!(
         "{prefix}/{}-{source_sha256}.md",
-        slugify(&one_line(stem, 64))
+        slugify(&one_line(&sanitize_external_text(stem), 64))
     );
     validate_planned_path(&destination_path, &prefix)?;
 
