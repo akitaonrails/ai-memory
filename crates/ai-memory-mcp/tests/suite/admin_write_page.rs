@@ -14,7 +14,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-async fn make_state(tmp: &TempDir) -> AdminState {
+pub(super) async fn make_state(tmp: &TempDir) -> AdminState {
     let store = Store::open(tmp.path()).unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
         .unwrap()
@@ -51,7 +51,7 @@ async fn make_state(tmp: &TempDir) -> AdminState {
     }
 }
 
-async fn post_json(
+pub(super) async fn post_json(
     state: AdminState,
     uri: &str,
     body: serde_json::Value,
@@ -66,7 +66,7 @@ async fn post_json(
     router.oneshot(req).await.unwrap()
 }
 
-async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+pub(super) async fn body_json(resp: axum::response::Response) -> serde_json::Value {
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
@@ -818,7 +818,7 @@ async fn page_body(state: &AdminState, path: &str) -> String {
     state.wiki.read_page(ws, proj, &path).unwrap().body
 }
 
-async fn post_json_as(
+pub(super) async fn post_json_as(
     state: AdminState,
     level: ai_memory_core::AuthLevel,
     uri: &str,

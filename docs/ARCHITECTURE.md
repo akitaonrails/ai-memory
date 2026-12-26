@@ -1140,6 +1140,14 @@ series, and scope is never a label. The route sits behind the same
 `require_root_for_multiuser_admin` gate as every `/admin/*` route: root-only once
 the deployment distinguishes operators. Counters reset on restart.
 
+### `POST /admin/redact/preview`
+
+Behind `ai-memory redact`. The body is `{"rescrub": true}` or
+`{"value": "..."}`, a POST so the value stays out of URLs. It reads every
+ordinary table on a read-only connection and returns matching row counts,
+session ids and page locations, never matched text. Root-only like every
+`/admin/*` route.
+
 ### `POST /admin/compact` and `GET /admin/compact`
 
 The synchronous form (`{"confirm": true}`) waits for the FTS rebuild and
@@ -1241,6 +1249,7 @@ run                         show                 continue
 resume                      workstreams          rename-workstream
 workstream-search           audit-contamination  search recent
 read-page                   write-page           delete-page call
+redact
 serve                       reset                backup
 restore                     reindex              install-hooks
 hook                        install-mcp          commit

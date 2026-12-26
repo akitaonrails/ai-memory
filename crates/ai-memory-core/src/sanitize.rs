@@ -244,7 +244,7 @@ fn source_len_at(text: &str, index: usize) -> usize {
 /// The character the JSON string escape at `bytes[index..]` stands for and
 /// the escape's byte length. Anything else, a lone surrogate included, is
 /// text.
-fn json_escape_at(bytes: &[u8], index: usize) -> Option<(char, usize)> {
+pub(crate) fn json_escape_at(bytes: &[u8], index: usize) -> Option<(char, usize)> {
     if bytes.get(index) != Some(&b'\\') {
         return None;
     }
@@ -1422,6 +1422,13 @@ impl Sanitizer {
             })
             .collect();
         ExemptionReport { unmatched, kept }
+    }
+
+    /// Whether [`Self::scrub`] would redact anything in `input`. Removing
+    /// terminal escapes or invisible characters alone does not count.
+    #[must_use]
+    pub fn detects(&self, input: &str) -> bool {
+        self.scrub(input) != self.strip_control(input)
     }
 
     /// Scrub a single string. Each match is replaced with
@@ -3504,6 +3511,41 @@ mod tests {
         for text in strings("unchanged") {
             assert_eq!(s().scrub(&text), text);
         }
+    }
+
+    /// `detects` is what `ai-memory redact --rescrub` lists rows by.
+    #[test]
+    fn detects_agrees_with_the_shared_vectors_and_ignores_scrubbed_text() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sanitizer_vectors.json"
+        ))
+        .unwrap();
+        let mut secrets = shared_vector_strings(&vectors, "credentials");
+        for key in ["credential_fields", "key_blocks"] {
+            for vector in vectors[key].as_array().unwrap() {
+                secrets.push(vector["input"].as_str().unwrap().to_string());
+            }
+        }
+        for input in secrets {
+            assert!(s().detects(&input), "{input:?}");
+            let scrubbed = s().scrub(&input);
+            assert!(!s().detects(&scrubbed), "{scrubbed:?}");
+        }
+        for text in shared_vector_strings(&vectors, "unchanged") {
+            assert!(!s().detects(&text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn detects_ignores_removed_control_characters_and_allowlisted_text() {
+        assert!(!s().detects("\u{1b}[31mred\u{1b}[0m and zero\u{200b}width"));
+        let allowing = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"CANARY-[0-9]{6}".to_string()],
+            allowlist: vec!["CANARY-000000".to_string()],
+        })
+        .unwrap();
+        assert!(allowing.detects("found CANARY-123456"));
+        assert!(!allowing.detects("found CANARY-000000"));
     }
 
     #[test]

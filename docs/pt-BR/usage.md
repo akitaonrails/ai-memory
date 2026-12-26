@@ -683,6 +683,37 @@ o lote inteiro. O frontmatter existente é preservado; o corpo final ainda passa
 pelo sanitizador normal, admissão, atribuição, versionamento, índice e
 caminho de ponto de verificação git.
 
+## Encontrar uma credencial armazenada
+
+As regras do sanitizador valem no momento da captura, então uma regra nova não
+altera o que já está armazenado. O `redact` mostra onde há credenciais. Ele só
+lê:
+
+```bash
+ai-memory redact --rescrub       # o que as regras atuais reconhecem
+ai-memory redact --value-stdin   # um valor que você sabe que vazou
+```
+
+Com `--value-stdin`, digite ou cole o valor e encerre a entrada com Ctrl-D, ou
+envie-o por pipe a partir de um gerenciador de senhas. Não o escreva na linha de
+comando: ele ficaria no histórico do shell, e no comando capturado do agente se
+um agente o executar. O valor também é encontrado com escape JSON ou codificado
+em URL.
+
+O relatório cobre todos os workspaces e projetos: linhas correspondentes por
+tabela, ids de sessão e caminhos de páginas, incluindo versões substituídas. Ele
+nunca mostra o valor nem o texto encontrado. `--json` produz o mesmo relatório
+para scripts. Em um servidor com usuários no banco, o comando exige autenticação
+root.
+
+`--rescrub` respeita `[sanitize].allowlist` e ignora uma versão de página mantida
+com `write-page --allow-text`, informando quantas ignorou. Essa informação vem do
+histórico git do wiki.
+
+A busca não examina os arquivos do wiki nem o histórico git, os logs de eventos,
+`raw/workstreams/`, backups, spools dos clientes ou dados apagados que ainda
+estão no arquivo do banco. Se uma credencial vazou, troque-a.
+
 ## Instalar o trecho de roteamento e as Agent Skills
 
 A partir de um agente, diga:

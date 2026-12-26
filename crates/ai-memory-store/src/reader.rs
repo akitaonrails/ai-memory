@@ -3634,6 +3634,20 @@ impl ReaderPool {
             .await
     }
 
+    /// Where `target` is stored, for `ai-memory redact`. Rows of the pages in
+    /// `reviewed` are not matched by the rules on their content.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn find_redaction_targets(
+        &self,
+        target: ai_memory_core::RedactionTarget,
+        reviewed: std::collections::HashSet<crate::ReviewedPage>,
+    ) -> StoreResult<crate::RedactionFindings> {
+        self.with_conn(move |conn| crate::redaction::find(conn, &target, &reviewed))
+            .await
+    }
+
     /// Run a synchronous closure against a pooled read-only connection.
     ///
     /// The closure runs on the tokio blocking pool so it never starves the

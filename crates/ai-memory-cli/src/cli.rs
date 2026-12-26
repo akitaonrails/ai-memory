@@ -213,6 +213,12 @@ pub enum Command {
     /// SQL-only). Flags sessions whose cwd resolves to a different project and
     /// observations whose project disagrees with their session.
     AuditContamination(AuditContaminationArgs),
+    /// Show where a credential is stored. Read-only.
+    ///
+    /// Searches everything the server keeps in its database, for what the
+    /// current rules match or for one known value. It reports row counts,
+    /// session ids and page paths, never the matched text.
+    Redact(RedactArgs),
     /// Full-text search the wiki via FTS5.
     Search(SearchArgs),
     /// List the most recently updated wiki pages.
@@ -2456,6 +2462,24 @@ pub struct DoctorArgs {
     /// this many days. Set to 0 to consider every on-disk session recent.
     #[arg(long, default_value_t = 30)]
     pub since_days: u32,
+    /// Emit the report as JSON instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `redact`.
+#[derive(Debug, Args)]
+pub struct RedactArgs {
+    /// Look for everything the current sanitizer rules match.
+    #[arg(
+        long,
+        conflicts_with = "value_stdin",
+        required_unless_present = "value_stdin"
+    )]
+    pub rescrub: bool,
+    /// Look for one known value, read from standard input.
+    #[arg(long)]
+    pub value_stdin: bool,
     /// Emit the report as JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,

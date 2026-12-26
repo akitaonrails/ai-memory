@@ -899,6 +899,16 @@ cli-repair-split-done = Joined: { $workspace }/{ $project } now owns { $identity
 cli-reclaim-ledger-versions-breakdown = { $value0 } superseded version(s); { $value1 } live head(s).
 cli-reclaim-ledger-versions-would-delete-total = Would delete { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
 cli-reclaim-ledger-versions-deleted-total = Deleted { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
+cli-redact-paste-the-value-then-end-input = Paste the value, then end input (Ctrl-D, or Ctrl-Z and Enter on Windows). It is shown as you paste it.
+cli-redact-reading-the-value-from-stdin = reading the value from stdin
+cli-redact-preview-nothing-was-changed = Redaction preview (read-only). Nothing was changed.
+cli-redact-no-stored-row-matches = No stored row matches.
+cli-redact-matching-rows = Matching rows:
+cli-redact-sessions = Sessions:
+cli-redact-pages = Pages:
+cli-redact-skipped-reviewed-pages = Skipped { $value0 } page(s) reviewed with `write-page --allow-text`.
+cli-redact-not-checked = Not checked: wiki files and git history, event logs, raw/workstreams/, backups, client spools, and deleted data still in the database file.
+cli-redact-rotate-the-credential = If a credential leaked, rotate it.
 
 cli-http-launch-endpoint-hint = The configured endpoint { $value0 } did not return ai-memory's expected health response. Another service may be using this address, or the server URL or proxy routing may be incorrect. Check which process owns the port and verify the configured server URL (including its base path). Use a free port for ai-memory and update its clients consistently, or move the conflicting service; then run `ai-memory setup` for a local installation. The HTTP error below is the original launch failure.
 cli-http-launch-route-hint = The endpoint { $value0 } returned the expected health JSON, but rejected the managed-workstream request. Check that the server supports managed workstreams and that the proxy forwards this route and HTTP method. The HTTP error below is the original launch failure.

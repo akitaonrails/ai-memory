@@ -899,6 +899,16 @@ cli-repair-split-done = Unidos: { $workspace }/{ $project } agora é dono de { $
 cli-reclaim-ledger-versions-breakdown = { $value0 } versão(ões) substituída(s); { $value1 } linha(s) atual(is).
 cli-reclaim-ledger-versions-would-delete-total = Excluiria { $value0 } linha(s) do registro em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
 cli-reclaim-ledger-versions-deleted-total = { $value0 } linha(s) do registro excluída(s) em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
+cli-redact-paste-the-value-then-end-input = Cole o valor e encerre a entrada (Ctrl-D, ou Ctrl-Z e Enter no Windows). Ele aparece na tela ao ser colado.
+cli-redact-reading-the-value-from-stdin = lendo o valor da entrada padrão
+cli-redact-preview-nothing-was-changed = Prévia de redação (somente leitura). Nada foi alterado.
+cli-redact-no-stored-row-matches = Nenhuma linha armazenada corresponde.
+cli-redact-matching-rows = Linhas correspondentes:
+cli-redact-sessions = Sessões:
+cli-redact-pages = Páginas:
+cli-redact-skipped-reviewed-pages = { $value0 } página(s) revisada(s) com `write-page --allow-text` foram ignoradas.
+cli-redact-not-checked = Não verificados: arquivos do wiki e histórico do git, logs de eventos, raw/workstreams/, backups, spools dos clientes e dados apagados que ainda estão no arquivo do banco.
+cli-redact-rotate-the-credential = Se uma credencial vazou, troque-a.
 
 cli-http-launch-endpoint-hint = O endereço configurado { $value0 } não retornou a resposta de saúde esperada do ai-memory. Outro serviço pode estar usando esse endereço, ou a URL do servidor ou o roteamento do proxy pode estar incorreto. Verifique qual processo usa a porta e confira a URL configurada (incluindo o caminho base). Use uma porta livre para o ai-memory e atualize seus clientes, ou mova o serviço conflitante; depois execute `ai-memory setup` para uma instalação local. O erro HTTP abaixo é a falha original da inicialização.
 cli-http-launch-route-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas recusou a solicitação de workstream gerenciado. Verifique se o servidor oferece suporte a workstreams gerenciados e se o proxy encaminha essa rota e método HTTP. O erro HTTP abaixo é a falha original da inicialização.

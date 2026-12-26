@@ -33,6 +33,8 @@ tar.workspace = true
 tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Holds the value of `POST /admin/redact/preview` so it cannot be logged.
+secrecy.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
@@ -64,7 +66,6 @@ ai-memory-web = { workspace = true, features = ["management-ui"] }
 ai-memory-wiki.workspace = true
 async-trait.workspace = true
 flate2.workspace = true
-secrecy.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tower.workspace = true

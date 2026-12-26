@@ -685,6 +685,34 @@ rejects the whole batch. Existing frontmatter is preserved. The final body
 still passes through the normal sanitizer, admission, attribution, versioning,
 index and git-checkpoint path.
 
+## Find a stored credential
+
+Sanitizer rules apply when text is captured, so a newer rule does not change
+what is already stored. `redact` shows where credentials are. It only reads:
+
+```bash
+ai-memory redact --rescrub       # what the current rules match
+ai-memory redact --value-stdin   # one value you know leaked
+```
+
+With `--value-stdin`, type or paste the value and end the input with Ctrl-D, or
+pipe it in from a password manager. Don't write it on the command line: it would
+land in your shell history, and in the agent's captured command if an agent runs
+it. The value is also found JSON-escaped or URL-encoded.
+
+The report covers every workspace and project: matching rows per table, session
+ids, and page paths including superseded versions. It never prints the value or
+the matched text. `--json` gives the same report for scripts. On a server with
+database users the command needs root authentication.
+
+`--rescrub` respects `[sanitize].allowlist`, and it skips a page version kept
+with `write-page --allow-text`, reporting how many it skipped. It learns this
+from the wiki's git history.
+
+The search does not look at wiki files or git history, event logs,
+`raw/workstreams/`, backups, client spools, or deleted data still in the
+database file. If a credential leaked, rotate it.
+
 ## Install the routing snippet and Agent Skills
 
 From an agent, say:

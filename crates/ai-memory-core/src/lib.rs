@@ -28,6 +28,7 @@ pub mod observation;
 pub mod okf;
 pub mod page;
 pub mod profile;
+pub mod redaction;
 pub mod repository_identity;
 pub use repository_identity::{MARKER_FILENAME, MARKER_FILENAMES};
 pub mod routing_skills;
@@ -104,6 +105,7 @@ pub use page::{
     NewPage, Page, PageEvidence, PageEvidenceKind, PageSource, Relation, SourceObservations, Tier,
     frontmatter_entity_names, normalize_entities, normalize_entity, parse_expires_at_instant,
 };
+pub use redaction::{RedactionTarget, SecretNeedle, SecretNeedleError};
 pub use routing_snippet::{
     COMPACT_SNIPPET_BODY, MARKER_END, MARKER_START, SNIPPET_BODY, compact_block,
     find_managed_block, find_marker_line, full_block,

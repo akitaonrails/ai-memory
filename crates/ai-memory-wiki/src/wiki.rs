@@ -1530,6 +1530,22 @@ impl Wiki {
         }
     }
 
+    /// Page versions committed by a `write-page --allow-text`, which
+    /// `ai-memory redact --rescrub` leaves alone.
+    ///
+    /// # Errors
+    /// Returns [`WikiError`] when the wiki's git history cannot be read.
+    pub async fn allow_text_reviews(
+        &self,
+    ) -> WikiResult<std::collections::HashSet<ai_memory_store::ReviewedPage>> {
+        let wiki = self.clone();
+        Self::spawn_blocking_traced(move || {
+            let blobs = wiki.git().allow_text_blobs()?;
+            Ok(blobs.iter().filter_map(reviewed_page).collect())
+        })
+        .await
+    }
+
     /// Absolute on-disk path for a page within a specific project.
     #[must_use]
     pub fn abs_path(
@@ -5314,6 +5330,22 @@ fn stamp_last_modified_by(
 
 fn is_slot_path(path: &PagePath) -> bool {
     path.as_str().starts_with("_slots/")
+}
+
+/// A committed `<workspace>/<project>/<page>` file as a reviewed page. Anything
+/// that does not parse is left out, so the rules still check it.
+fn reviewed_page((path, bytes): &(PathBuf, Vec<u8>)) -> Option<ai_memory_store::ReviewedPage> {
+    let mut components = path.components().map(|c| c.as_os_str().to_str());
+    let workspace_id = components.next()??.parse().ok()?;
+    let project_id = components.next()??.parse().ok()?;
+    let page = components.collect::<Option<Vec<_>>>()?.join("/");
+    let body = parse(std::str::from_utf8(bytes).ok()?).ok()?.body;
+    Some(ai_memory_store::ReviewedPage {
+        workspace_id,
+        project_id,
+        path: page,
+        body,
+    })
 }
 
 #[cfg(test)]

@@ -954,6 +954,67 @@ impl GitAdapter {
         Ok(out)
     }
 
+    /// Page files as committed by a `write-page --allow-text` checkpoint, with
+    /// their repo-relative paths. The checkpoint message is the only record of
+    /// that review.
+    ///
+    /// # Errors
+    /// Propagates any underlying libgit2 error.
+    pub(crate) fn allow_text_blobs(&self) -> WikiResult<Vec<(PathBuf, Vec<u8>)>> {
+        let repo = open_validated_repository(&self.root).map_err(|error| match error {
+            OpenRepositoryError::Git(error) => map_git_err(error),
+            OpenRepositoryError::Wiki(error) => error,
+        })?;
+        let mut walk = repo.revwalk().map_err(map_git_err)?;
+        if walk.push_head().is_err() {
+            return Ok(Vec::new());
+        }
+        let mut blobs = Vec::new();
+        for oid in walk {
+            let commit = repo
+                .find_commit(oid.map_err(map_git_err)?)
+                .map_err(map_git_err)?;
+            // `write-page <workspace>/<project>: <path> (--allow-text...)`
+            let Ok(Some(summary)) = commit.summary() else {
+                continue;
+            };
+            let Some((written, _)) = summary
+                .strip_prefix("write-page ")
+                .and_then(|rest| rest.rsplit_once(" (--allow-text"))
+            else {
+                continue;
+            };
+            let tree = commit.tree().map_err(map_git_err)?;
+            let parent = commit
+                .parent(0)
+                .ok()
+                .map(|parent| parent.tree())
+                .transpose()
+                .map_err(map_git_err)?;
+            let diff = repo
+                .diff_tree_to_tree(parent.as_ref(), Some(&tree), None)
+                .map_err(map_git_err)?;
+            for delta in diff.deltas() {
+                let file = delta.new_file();
+                let Some(path) = file.path() else { continue };
+                // The checkpoint may carry other pending files; only the page
+                // named in the message was reviewed.
+                let page: PathBuf = path.components().skip(2).collect();
+                let Some(page) = page.to_str().filter(|page| !page.is_empty()) else {
+                    continue;
+                };
+                if !written.ends_with(&format!(": {}", page.replace('\\', "/")))
+                    || file.id().is_zero()
+                {
+                    continue;
+                }
+                let blob = repo.find_blob(file.id()).map_err(map_git_err)?;
+                blobs.push((path.to_path_buf(), blob.content().to_vec()));
+            }
+        }
+        Ok(blobs)
+    }
+
     /// Resolve a revision once so later checkpoints cannot retarget it.
     pub(crate) fn resolve_commit(&self, rev: &str) -> WikiResult<String> {
         let repo = match open_validated_repository(&self.root) {

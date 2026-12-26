@@ -1059,6 +1059,14 @@ pode aparecer em uma série, e escopo nunca é um rótulo. A rota fica protegida
 portão `require_root_for_multiuser_admin` que toda rota `/admin/*`: exclusiva de root assim que
 a implantação distingue operadores. Os contadores são zerados na reinicialização.
 
+### `POST /admin/redact/preview`
+
+É o que o `ai-memory redact` usa. O corpo é `{"rescrub": true}` ou
+`{"value": "..."}`, em um POST para que o valor não apareça em URLs. A rota lê
+todas as tabelas comuns em uma conexão somente leitura e devolve contagens de
+linhas, ids de sessão e localizações de páginas, nunca o texto encontrado. Só
+root, como toda rota `/admin/*`.
+
 ### `POST /admin/compact` e `GET /admin/compact`
 
 A forma síncrona (`{"confirm": true}`) espera a reconstrução do FTS e o

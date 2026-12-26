@@ -201,6 +201,7 @@ async fn dispatch(
         Command::AuditContamination(args) => {
             commands::audit_contamination::run(&config, args).await
         }
+        Command::Redact(args) => commands::redact::run(&config, args).await,
         Command::Search(args) => commands::search::run(&config, args).await,
         Command::Recent(args) => commands::recent::run(&config, args).await,
         Command::ReadPage(args) => commands::read_page::run(&config, args).await,

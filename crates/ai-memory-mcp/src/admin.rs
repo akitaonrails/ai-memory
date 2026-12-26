@@ -79,7 +79,8 @@ use ai_memory_consolidate::{
 };
 use ai_memory_core::{
     ActiveProject, AgentKind, AutoImproveProposalId, Capability, DEFAULT_PROJECT_NAME,
-    DEFAULT_WORKSPACE_NAME, PageId, PagePath, ProjectId, SessionId, Tier, WorkspaceId,
+    DEFAULT_WORKSPACE_NAME, PageId, PagePath, ProjectId, RedactionTarget, SecretNeedle, SessionId,
+    Tier, WorkspaceId,
 };
 use ai_memory_llm::{
     ChatRequest, Embedder, LlmProviders, LlmWorkload, ProviderHealth, ProviderHealthSnapshot,
@@ -88,8 +89,9 @@ use ai_memory_llm::{
 use ai_memory_store::{
     ApproveAutoImproveProposalResult, AuditLogFilter, AutoImproveProposalOperation,
     AutoImproveProposalStatus, DecayParams, NewAutoImproveProposal, PagesMode, ReaderPool,
-    RejectAutoImproveProposal, ScopeResolutionError, SkippedProposal, StageAutoImproveRun,
-    StoreError, WriterHandle, f32_vec_to_bytes, lookup_existing_scope, lookup_existing_workspace,
+    RedactionFindings, RejectAutoImproveProposal, ScopeResolutionError, SkippedProposal,
+    StageAutoImproveRun, StoreError, WriterHandle, f32_vec_to_bytes, lookup_existing_scope,
+    lookup_existing_workspace,
 };
 use ai_memory_wiki::{
     AdmissionContext, AdmissionOp, Markdown, MergeProjectFile, SessionPageFile, Wiki, WikiError,
@@ -106,6 +108,7 @@ use axum::routing::{get, patch, post};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
@@ -699,6 +702,7 @@ fn hex_to_sha256(hex: &str) -> Result<[u8; 32], String> {
 /// - `GET  /admin/sessions/by-agent`
 /// - `GET  /admin/activity/by-client`
 /// - `GET  /admin/audit-contamination`
+/// - `POST /admin/redact/preview`
 /// - `GET  /admin/search`
 /// - `GET  /admin/recent`
 /// - `GET  /admin/read-page`
@@ -811,6 +815,7 @@ pub fn admin_router_with_token_tool_retention(
             get(handle_audit_contamination),
         )
         .route("/admin/audit-log", get(handle_audit_log))
+        .route("/admin/redact/preview", post(handle_redact_preview))
         .route("/admin/search", get(handle_search))
         .route("/admin/recent", get(handle_recent))
         .route("/admin/read-page", get(handle_read_page))
@@ -1519,6 +1524,60 @@ async fn handle_audit_contamination(
             Json(serde_json::json!({ "error": e.to_string() })),
         ),
     }
+}
+
+/// JSON request body for `POST /admin/redact/preview`: exactly one of the two.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedactPreviewRequest {
+    /// Look for everything the current rules match.
+    #[serde(default)]
+    rescrub: bool,
+    /// One known value. Never logged, and never part of a response.
+    #[serde(default)]
+    value: Option<SecretString>,
+}
+
+/// `POST /admin/redact/preview` — where a credential is stored. Writes nothing.
+/// A POST because the value must stay out of URLs and access logs.
+async fn handle_redact_preview(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<RedactPreviewRequest>,
+) -> Result<Json<RedactionFindings>, (StatusCode, Json<serde_json::Value>)> {
+    let unprocessable = |message: String| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": message })),
+        )
+    };
+    let (target, reviewed) = match (req.rescrub, req.value) {
+        (true, None) => {
+            // Unreadable history exempts nothing: listing a reviewed page is
+            // harmless in a preview, hiding a leaked one is not.
+            let reviewed = state
+                .wiki
+                .allow_text_reviews()
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(%error, "could not read --allow-text reviews; no page is exempt");
+                    Default::default()
+                });
+            let rules = state.wiki.sanitizer().clone();
+            (RedactionTarget::Rules(rules), reviewed)
+        }
+        (false, Some(value)) => {
+            let needle = SecretNeedle::new(value.expose_secret())
+                .map_err(|error| unprocessable(error.to_string()))?;
+            (RedactionTarget::Value(needle), Default::default())
+        }
+        _ => return Err(unprocessable("set exactly one of rescrub or value".into())),
+    };
+    state
+        .reader
+        .find_redaction_targets(target, reviewed)
+        .await
+        .map(Json)
+        .map_err(|e| internal_err(e.to_string()))
 }
 
 /// Query string for `GET /admin/audit-log`. Names are optional independent
@@ -18437,6 +18496,11 @@ mod tests {
             ),
             ("GET", "/admin/audit-contamination", serde_json::Value::Null),
             ("GET", "/admin/audit-log", serde_json::Value::Null),
+            (
+                "POST",
+                "/admin/redact/preview",
+                serde_json::json!({"rescrub": true}),
+            ),
             ("GET", "/admin/search?q=test", serde_json::Value::Null),
             ("GET", "/admin/recent", serde_json::Value::Null),
             (

@@ -101,6 +101,7 @@ pub mod read_page;
 pub mod recent;
 pub mod reclaim_ledger_versions;
 pub mod recovery;
+pub mod redact;
 pub mod reindex;
 pub mod rename_project;
 pub mod rename_workstream;

@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `ai-memory redact`, a read-only preview of where a credential is
+  stored. `--rescrub` lists what the current sanitizer rules match, and
+  `--value-stdin` searches for one known value, also JSON-escaped or
+  URL-encoded. It reports row counts, session ids and page paths, never the
+  value. Removing what it finds is not part of this release. (#3279)
+
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)

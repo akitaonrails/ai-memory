@@ -39,6 +39,7 @@ mod project_authz;
 mod project_coordinates;
 pub mod query_signals;
 mod reader;
+mod redaction;
 mod relink;
 mod retrieval_tuning;
 mod scope;
@@ -137,6 +138,7 @@ pub use reader::{
     UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
     f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
 };
+pub use redaction::{PageLocation, RedactionFindings, ReviewedPage};
 pub use retrieval_criteria::{
     MAX_QUERY_SCOPES, MAX_RESULT_LIMIT, ParsedExtraScopes, RetrievalCriteria, parse_extra_scopes,
 };
