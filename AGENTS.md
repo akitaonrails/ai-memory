@@ -160,8 +160,8 @@ start/end HTML-comment markers, without disturbing the rest of the file.
 # AGENTS.md — ai-memory contributor guide
 
 This file is the single canonical instruction file for every AI coding agent
-working in this repository. `CLAUDE.md` only imports it; do not duplicate
-rules into it.
+working in this repository. Keep `CLAUDE.md` as a bare `@AGENTS.md` import
+so every Claude Code version loads it; do not duplicate rules into it.
 
 ## Project overview
 
@@ -197,32 +197,14 @@ long-term, cross-session memory over MCP and lifecycle hooks.
 
 ## Repository layout
 
-```
-crates/
-├── ai-memory-core/        domain types, errors, ids. NO IO.
-├── ai-memory-store/       SQLite + writer actor + reader pool + decay math.
-├── ai-memory-wiki/        atomic markdown writes, file watcher, git.
-├── ai-memory-mcp/         rmcp transport + tool router + admin routes.
-├── ai-memory-hooks/       payload schemas, sanitizer, /hook ingress.
-├── ai-memory-llm/         provider auth boundary + LlmProvider / Embedder traits.
-├── ai-memory-consolidate/ Karpathy ingest / lint / sweep / auto-improve pipeline.
-├── ai-memory-web/         read-only /web UI and /api/v1 JSON routes.
-├── ai-memory-workstream/  read-only native transcript + launch adapters (`ai-memory run`).
-├── ai-memory-test-support/ shared test helpers (dev-dependency only, no test binary).
-└── ai-memory-cli/         `ai-memory` binary entry point + thin HTTP subcommands.
-evals/                     live A/B harness; workspace member, not shipped.
-companions/                optional clients, each its own workspace or toolchain; never part of
-                           root `--workspace` commands.
-hooks/                     per-agent lifecycle hook bundles (shell/native).
-plugins/                   generated Claude Code + Codex marketplace plugins (catalogs in
-                           `.claude-plugin/`, `.agents/plugins/`); edit the templates in
-                           `crates/ai-memory-cli/templates/plugin/` and re-run
-                           `ai-memory render-plugins --out .` — a test fails on drift.
-```
-
-Each crate has a single responsibility and exposes a typed API; no
-circular dependencies. Inter-crate boundaries enforce the invariants
-below. The full tree is in [`docs/development.md`](docs/development.md#repository-layout).
+Each `crates/ai-memory-*` crate has a single responsibility and a typed API,
+with no circular dependencies; `ai-memory-core` does no IO. `evals/` is a workspace
+member that is not shipped. `companions/` holds optional clients, each with its
+own workspace or toolchain, never covered by root `--workspace` commands.
+`plugins/` is generated: edit the templates in
+`crates/ai-memory-cli/templates/plugin/` and re-run
+`ai-memory render-plugins --out .`; a test fails on drift. The annotated tree
+is in [`docs/development.md`](docs/development.md#repository-layout).
 
 ## Build and test commands
 
@@ -249,7 +231,8 @@ cargo deny check               # dependency policy (if installed)
 for the `default` and `full` profiles; run them from the repo root. `cargo t`
 skips the evals harness and the slow tier; `cargo tf`, the pre-push hook and CI
 run both. Without nextest, `cargo test --workspace --all-targets` covers the
-same tests.
+same tests. Neither runs doctests: CI runs `cargo test --workspace --doc`, so
+run it too when you touch doc-comment code blocks.
 
 - **Slow tier.** A test whose module path has a segment starting with `slow`
   or `stress` (`packaging::slow::*`, `stress_autoscope::*`) runs only under
@@ -266,12 +249,9 @@ same tests.
   `tests/*.rs`, or a `mod.rs` that `lib.rs` never includes.
 - **Shared test helpers** live in `crates/ai-memory-test-support`
   (dev-dependency only, no workspace dependencies, no test binary of its own).
-- **Pre-push hook.** `scripts/install-git-hooks.sh` (from Git Bash on Windows)
-  installs a hook that runs the full tier before every push and only touches
-  its own marked block in `.git/hooks/pre-push`. Bypass a work-in-progress
-  push with `git push --no-verify`.
 - **Companions** need their own checks, listed in
-  [`docs/development.md`](docs/development.md#companions).
+  [`docs/development.md`](docs/development.md#companions); the pre-push hook
+  is in [Test tiers](docs/development.md#test-tiers).
 
 ## Code style guidelines
 
@@ -295,9 +275,11 @@ same tests.
   build step outside Cargo (the vendored Tailwind CLI is the one pinned
   exception, run only to regenerate `static/tailwind.css`). The web UI is
   server-rendered from askama templates; a page may carry a small inline
-  vanilla script for progressive enhancement, never a framework. Anything
-  that needs a JavaScript toolchain or another language lives under
-  `companions/` or is generated output.
+  vanilla script for progressive enhancement, never a framework. A UI or
+  console that needs a JavaScript toolchain belongs in a companion, and
+  another language appears only where its target ecosystem requires it
+  (a TypeScript client SDK, the Swift macOS app, the TS plugins generated for
+  JS-based harnesses), always under `companions/` or as generated output.
 - Keep CLI commands thin: parse args, resolve config once, call typed
   library functions, render output. Provider-specific behavior belongs in
   `ai-memory-llm`, not in CLI/admin handlers.
@@ -325,9 +307,10 @@ prior-art bug (see `docs/ARCHITECTURE.md` and `docs/issues-*.md`):
    (and 409 for a session it already knows is bound to another agent,
    decided in memory without a database round trip, #2023).
    Exception: `hooks/lib/ai-memory-hook.ps1` keeps 3 s for the capture POST
-   and the spool drain and 2 s for the briefing and handoff fetches, because
-   PowerShell cold start alone can exceed 200 ms. Do not lower them (row 11c
-   of `docs/security-boundaries.md`).
+   and the spool drain and 2 s for the briefing and handoff fetches, spooling
+   whatever it cannot deliver, because PowerShell cold start alone can exceed
+   200 ms (`docs/design-windows-ci.md`). Lower deadlines would drop every
+   capture, so do not lower them (row 11c of `docs/security-boundaries.md`).
    No unbounded `tokio::spawn` fan-out or queues on hook paths.
 6. **Privacy strip is a typed boundary.** `Sanitized<NewObservation>` has
    no constructor other than `sanitize()`; the hook router's sanitizer is
@@ -416,7 +399,12 @@ Additional boundary rules:
   global gitconfig, so the breakage only ever shows up on a developer's box.
 - **Security-boundary tests are adversarial and mandatory.**
   [`docs/security-boundaries.md`](docs/security-boundaries.md) is the inventory
-  of every isolation/security guard, each mapped to the test that would fail if the guard were removed.
+  of every isolation/security guard (per-project and workspace isolation, the
+  multi-user auth ladder, handoff single-claim + `any_owner` gate, pages-shared/
+  `author_id`-never-a-read-filter and supersession per invariant #16, the
+  active-project pointer, the sanitizer boundary, messaging scope, scope-
+  resolution fail-closed, destructive-op guards, hook backpressure, network
+  posture), each mapped to the test that would fail if the guard were removed.
   Whenever you touch code in a boundary's "Enforcing code" column — or add a
   new read/write/admin/hook/cross-scope entry point past one of these guards —
   you MUST add or extend an **adversarial** test (attempt the violation, assert
@@ -503,11 +491,13 @@ Additional boundary rules:
   test-only churn are exempt. CI rejects a duplicated heading
   (`scripts/check-changelog-sections.sh`) and any edit to an already
   released section (`scripts/check-changelog-frozen.sh`).
-- **Run the `humanizer` skill on new or heavily edited prose** (docs, long
-  CHANGELOG entries, design notes) before committing. Prose only: code blocks,
-  commands, paths, link targets and headings stay unchanged, and a rewrite
-  that adds or drops a fact is a defect. Without the skill, leave the pass to
-  review. Never rewrite released CHANGELOG sections.
+- **Run the `humanizer` skill on new or heavily edited prose.** New
+  documentation and any large rewrite (a new doc section, a rewritten guide, a
+  long CHANGELOG entry, an RFC or design note) goes through it before it is
+  committed; it strips AI-writing patterns while keeping every fact. Prose
+  only: code blocks, commands, paths, link targets and headings (anchors) stay
+  unchanged, and a rewrite that adds or drops a fact is a defect. Without the
+  skill, leave the pass to review. Never rewrite released CHANGELOG sections.
 - **No version bumps or release tags without explicit user approval.**
   Do not bump crate/package versions automatically.
 - **Non-negotiable quality bar.** No malicious or obfuscated code, no
@@ -522,17 +512,28 @@ Additional boundary rules:
   same change: `docs/development.md#mcp-tool-surface`.
 - **Branches and semver.** `main` takes fixes and docs only; additive work
   targets the standing `release/X.Y` branch (currently `release/3.9`), and a
-  fix to code that exists only there targets it too. Patch = fixes, minor =
-  additive, major = breaking.
+  fix to code that exists only there targets it too. A fix lands on `main`
+  first; forward-merge `main` into `release/X.Y` after every fix, never the
+  reverse. Ship fixes promptly as patches; never let one wait on feature work.
+  Patch = fixes, minor = additive, major = breaking.
 - **Releases.** Never tag a SHA without a green full CI matrix. Every release
   has mandatory pre- and post-release steps (ai-jail check, retrieval
   benchmark, Homebrew tap, Scoop bucket, `cargo clean`): follow
   [`docs/releasing.md`](docs/releasing.md).
-- **Keep this file under 32 KiB, and trim it toward 200 lines.** 32 KiB is the
-  default Codex instruction budget; under 200 lines is the
-  [Claude Code target](https://code.claude.com/docs/en/memory). The file is
-  still well above that target, so prefer edits that shorten it: move detail to
-  `docs/` and add a row to "Read before you touch".
+- **PR evaluation:** audit each PR (pros, cons, recommended fix) and carry
+  approved tickets through yourself, resolving soft blockers as maintainer
+  commits; ask the author only about a hard blocker
+  ([details](docs/releasing.md#pull-request-evaluation)).
+- **Competitor research keeps the comparison docs in sync.** New or corrected
+  research lands, in the same change, in `docs/comparison.md`,
+  `docs/research-2026-landscape.md` (§3, §6) and `docs/competitive-parity.md`,
+  fixing every per-tool claim that repeats it; a stale claim in
+  `comparison.md` is a defect ([details](docs/releasing.md#competitor-research)).
+- **Keep this file under 32 KiB**, Codex's default `project_doc_max_bytes`:
+  past it Codex keeps only the head and drops the rules at the end
+  (`agents_md_fits_the_codex_default_budget` enforces it). Make room by moving
+  reference detail to `docs/` with a row in "Read before you touch"; never by
+  dropping a rule.
 - **A new config key is documented in the same change, in two places**: a
   commented entry in `crates/ai-memory-cli/templates/config.default.toml` and a
   row in `docs/config-properties.md`. Grammar and exceptions (env-only and

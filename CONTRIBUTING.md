@@ -23,7 +23,9 @@ project configuration only for trusted projects; see
 [Codex configuration](https://developers.openai.com/codex/config-basic/).
 This setting applies to this checkout and keeps `AGENTS.md` as the canonical
 instruction file. The `agents_md_chains_fit_the_codex_project_doc_budget` test
-fails when the instructions Codex loads in any directory outgrow that budget.
+fails when the instructions Codex loads in any directory outgrow that budget,
+and `agents_md_fits_the_codex_default_budget` fails when `AGENTS.md` alone
+passes the 32 KiB default.
 
 ## Commit attribution
 

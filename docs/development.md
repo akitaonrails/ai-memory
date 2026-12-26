@@ -5,6 +5,43 @@ companion builds, platform setup, CI workflows and the documentation map.
 `AGENTS.md` keeps the rules that apply to every change and says when to read
 each section here.
 
+## Project overview
+
+ai-memory is a self-contained Rust binary that gives AI coding agents
+long-term, cross-session memory over MCP and lifecycle hooks. Quit Claude
+Code mid-task, open Codex in the same directory, and continue without
+re-explaining context.
+
+Core design:
+
+- **Markdown-in-git is the source of truth.** The wiki lives at
+  `<data_dir>/wiki/`, is editable by hand, and every consolidation pass
+  produces a git commit (via `git2`).
+- **SQLite is the derived index** (`<data_dir>/db/memory.sqlite`, WAL
+  mode): FTS5 search, sessions, observations, handoffs, users, audit log,
+  entity/page links, embeddings, and the optional managed-workstream ledger.
+  One writer actor owns the writer connection; reads go through a read-only
+  pool.
+- **Capture is automatic** through agent lifecycle hooks that POST
+  sanitized, bounded observations to the server (`/hook`). The server
+  compiles session observations into durable wiki pages (Karpathy-style
+  "compile, not retrieve").
+- **Retrieval** is FTS5 + lexical entity-match + link-neighbor RRF, with
+  optional vector RRF when an embedding provider is configured, an
+  observation-evidence stream over `observations_fts` that votes for session
+  pages (on by default, `[retrieval] observation_stream`), default
+  `[retrieval] tool_result_weight = 0.85` provenance demotion, optional
+  post-fusion `reranker` (`local` `hs-rerank-1`, `llm`, or `decisions-choice`),
+  plus bounded raw-observation fallback.
+- **LLM is opt-in.** Zero-LLM mode still captures, searches (FTS5), and
+  writes rule-based summaries. Providers (Anthropic, Anthropic OAuth,
+  OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, Vertex AI, Amazon
+  Bedrock, OpenCode, OpenAI-compatible endpoints, Cursor Agent CLI) enable
+  consolidation, lint, and the auto-improvement loop.
+- **Per-project isolation by construction**: every row and page is keyed
+  by `(workspace_id, project_id, path)`, resolved from the caller's cwd,
+  a `.ai-memory.toml` marker file, or explicit scope arguments.
+
 ## Technology stack
 
 - **Rust edition 2024, toolchain 1.95** (pinned in `rust-toolchain.toml`),
@@ -98,9 +135,26 @@ scan, so each crate gets at most one (the CLI two: its lib and `tests/suite`,
 whose tests run the built executable). Other crates' integration tests compile
 into the lib's own harness and cost no extra binary.
 
-Windows CI runs `cargo test --workspace --all-targets`, plus
-`cargo test --workspace --doc`, since neither runs doctests, for doc-comment
-code blocks.
+Windows CI runs `cargo test --workspace --all-targets`. Neither that nor
+nextest runs doctests, so CI also runs `cargo test --workspace --doc` for
+doc-comment code blocks.
+
+**Pre-push hook.** `scripts/install-git-hooks.sh` (from Git Bash on Windows)
+installs a hook that runs the full tier before every push and only touches
+its own marked block in `.git/hooks/pre-push`. Bypass a work-in-progress
+push with `git push --no-verify`.
+
+## Why the testing rules exist
+
+The incidents behind three rules in `AGENTS.md`:
+
+- *Design the upgrade path.* The switch from folder-name to git-remote project
+  names split five projects on one server, and the only symptom was
+  `409 managed run is not active` (#1993).
+- *A changed default reaches every consumer.* 3.0.0's token-file default broke
+  three of them that no test exercised with it (#1283, #1284, #1288).
+- *Third-party behavior is modeled from its docs.* A one-case model of the
+  import rules shipped in #1297 and had to be redone in #1298.
 
 ## Config keys
 
