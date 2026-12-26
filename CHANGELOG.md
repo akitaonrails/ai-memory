@@ -73,6 +73,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the TypeScript SDK's `api.search` and `api.searchExplain` treating
+  `null` filters and limits as the string `"null"` on GET requests. JavaScript
+  callers can now omit these values with `null` on every search path. (#3278)
+
 - The Hermes plugin now recalls and briefs from the project the server stored
   the session in. A second checkout declaring the same `identity`, or one using
   `identity_style = "host_path"`, read a project named after its own folder,

@@ -225,6 +225,23 @@ describe("api listings and search", () => {
     assert.deepEqual(server.requests[1]?.body, { scopes: [scope], ...expected });
   });
 
+  it("omits null filters and limits from JavaScript callers on every HTTP search path", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const scope = { workspace: "demo", project: "app" };
+    const args = { query: "retry", kind: null, tier: null, pathPrefix: null, tag: null, limit: null };
+    // @ts-expect-error JavaScript callers can supply null for optional filters.
+    await memory.api.search(args);
+    assert.deepEqual(Object.fromEntries(server.requests[0]?.query ?? []), { ...scope, q: "retry" });
+    // @ts-expect-error A real filter must survive alongside null fields.
+    await memory.api.searchExplain({ ...args, scopes: [scope], tag: "null" });
+    assert.deepEqual(server.requests[1]?.body, { scopes: [scope], q: "retry", tag: "null" });
+    // @ts-expect-error No active filter remains to conflict with global search.
+    await memory.api.search({ ...args, global: true });
+    assert.deepEqual(Object.fromEntries(server.requests[2]?.query ?? []), { q: "retry" });
+  });
+
   it("rejects global page filters before fetch, even through a variable", async () => {
     const { server, memory } = setup();
     const args = { query: "retry", global: true, tag: "adr" } as const;
