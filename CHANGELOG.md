@@ -32,6 +32,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
   and distance constraints when spaces surrounded the colon. (#3295)
 
+- Fixed searches that missed a matching session when many observations from
+  one session filled the first results window. Search now checks up to 96
+  more matching observations for distinct sessions when it has too few. (#3274)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed
