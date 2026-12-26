@@ -631,7 +631,9 @@ async fn build_plan(
                     Some(page) => page,
                     None => full_page(api, run_args, &path).await?,
                 };
-                if page.pinned && args.prefer != Some(Prefer::Repo) {
+                if (page.pinned || file_pin(&page) == Some(true))
+                    && args.prefer != Some(Prefer::Repo)
+                {
                     plan.refused.push(Refusal {
                         path,
                         reason: "deleted in the repository, but the server page is pinned; \
@@ -685,6 +687,12 @@ async fn full_page(api: &ApiClient, args: &RunArgs, path: &str) -> Result<ApiPag
         .with_context(|| format!("server returned 304 for {path} without an ETag"))
 }
 
+// The API reads frontmatter from the wiki file. Its top-level pinned flag
+// comes from the index, which can lag behind a file edit.
+fn file_pin(page: &ApiPage) -> Option<bool> {
+    page.frontmatter.get("pinned").and_then(Value::as_bool)
+}
+
 fn plan_import(
     plan: &mut Plan,
     path: String,
@@ -714,16 +722,18 @@ fn plan_import(
             return;
         }
         let mut lost = keys_an_import_would_clear(&page.frontmatter);
-        // The API reads frontmatter from disk but exports the indexed tier.
-        // A failed reindex can leave those values out of sync. Compare the
-        // server's two values so an intentional tier edit in Git still works.
+        // Compare the server's own values. A pin or tier edited in Git
+        // can still differ from a consistent server export.
+        if file_pin(page).is_some_and(|pinned| pinned != page.pinned) {
+            lost.push("pinned".to_owned());
+        }
         if let Some(tier) = page.frontmatter.get("tier")
             && tier.as_str() != Some(page.tier.as_str())
         {
             lost.push("tier".to_owned());
-            lost.sort();
         }
         if !lost.is_empty() {
+            lost.sort();
             plan.refused.push(Refusal {
                 path,
                 reason: format!(
