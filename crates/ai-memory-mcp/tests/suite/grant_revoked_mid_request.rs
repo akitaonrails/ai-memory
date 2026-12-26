@@ -361,6 +361,21 @@ async fn a_page_write_is_refused_when_the_grant_is_revoked_mid_request() {
         None,
         "the refused write must leave no page"
     );
+    let mut dirs = vec![h._tmp.path().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            assert_ne!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("late.md"),
+                "the refused write left its file on disk: {}",
+                path.display()
+            );
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
 }
 
 #[tokio::test]
