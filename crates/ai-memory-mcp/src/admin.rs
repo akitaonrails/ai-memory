@@ -9118,7 +9118,7 @@ async fn copy_purge_merge(
     // are loaded (load_embeddings filters on them), so the "one model per
     // index" invariant holds; any page lacking a current-model embedding is
     // simply copied without one (backfill later via `ai-memory embed`).
-    let copy_wiki = state.wiki.clone().without_embedder();
+    let copy_wiki = state.wiki.clone().without_embedder().for_stored_page_copy();
     let mut src_embeddings: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
     let embed_meta: Option<(String, String, u32)> = if let Some(embedder) = &state.embedder {

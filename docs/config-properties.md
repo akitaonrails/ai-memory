@@ -370,7 +370,7 @@ Defined by `ProfileSettings` in `ai-memory-core`.
 
 ## `[sanitize]`
 
-Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run. They match known credential formats, so a bare hex string, a password mentioned in prose and an unquoted all-letter `passphrase`, `pwd` or `--password` value are stored as written; add an `extra_patterns` entry for a format of your own.
+Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run. They match known credential formats, so a bare hex string, a password mentioned in prose and an unquoted all-letter `passphrase`, `pwd` or `--password` value are stored as written; add an `extra_patterns` entry for a format of your own. The same patterns, `extra_patterns` and `allowlist` included, run over the path of a new page: a write that creates a page at a path they match is refused, and a page already stored at such a path can still be updated, restored, deleted and moved.
 
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |

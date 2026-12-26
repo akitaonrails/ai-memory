@@ -19,8 +19,8 @@ version in [`docs/changelog/`](docs/changelog/):
   accepts handoffs and messages only after they have been scrubbed, so a caller
   that forgets does not compile. Writing a new page whose path contains a
   credential is now refused with a client error that does not repeat the path.
-  A page already stored at such a path can still be updated, but moving or
-  merging it into another project is refused. (#3279)
+  A page already stored at such a path can still be updated, deleted, restored
+  and moved into another project. (#3279, #3299)
 
 - Stopped `ai-memory-wikisync sync` from importing over a page when the
   server's wiki file and index disagree about its pin. Deleting a page

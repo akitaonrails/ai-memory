@@ -335,6 +335,10 @@ pub struct Wiki {
     /// tombstones a page whose file vanished — deletions still require
     /// `ai-memory delete-page`, unchanged from before this feature existed.
     reconcile_tombstones_deleted_pages: bool,
+    /// Set only on the handle that copies stored pages into another project
+    /// (`move-project` merge): their paths are already stored, so the
+    /// credential-path refusal for new pages would only strand the source.
+    copies_stored_paths: bool,
 }
 
 /// Key uniquely identifying a page for per-path write serialization.
@@ -368,6 +372,7 @@ impl Wiki {
             reindex_read_barrier: None,
             manifested_scopes: Arc::new(Mutex::new(HashSet::new())),
             reconcile_tombstones_deleted_pages: false,
+            copies_stored_paths: false,
         })
     }
 
@@ -646,6 +651,16 @@ impl Wiki {
     #[must_use]
     pub fn without_embedder(mut self) -> Self {
         self.embedder = None;
+        self
+    }
+
+    /// Return a handle for copying pages that are already stored to another
+    /// project. A new page path that carries a credential is refused on every
+    /// other handle; here the path comes from an existing row, so refusing it
+    /// would only leave the source project impossible to merge.
+    #[must_use]
+    pub fn for_stored_page_copy(mut self) -> Self {
+        self.copies_stored_paths = true;
         self
     }
 
@@ -1800,7 +1815,8 @@ impl Wiki {
     ) -> WikiResult<()> {
         let markers = |text: &str| text.matches("[REDACTED:").count();
         let raw = path.as_str();
-        if markers(&self.sanitizer.scrub(raw)) <= markers(raw)
+        if self.copies_stored_paths
+            || markers(&self.sanitizer.scrub(raw)) <= markers(raw)
             || self.abs_path(workspace_id, project_id, path).is_file()
         {
             return Ok(());
@@ -13941,10 +13957,35 @@ mod tests {
             assert!(!wiki.abs_path(ws, proj, &path).exists(), "nothing written");
         }
 
-        // A path stored before the rule existed stays writable.
+        // A path that names a credential without carrying one is admitted.
+        for path in [
+            "notes/password-reset-flow.md",
+            "docs/token-bucket.md",
+            "notes/api_key-rotation.md",
+            "gotchas/AWS_SECRET_ACCESS_KEY.md",
+            "procedures/rotate-the-SECRET_KEY_BASE.md",
+            "notes/ghp_tokens-explained.md",
+        ] {
+            wiki.write_page(page(path)).await.unwrap();
+        }
+
+        // A path stored before the rule existed stays writable, and a
+        // deleted one can be restored from its checkpoint.
         let stored = wiki.abs_path(ws, proj, &PagePath::new(leaky.clone()).unwrap());
         std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
         std::fs::write(&stored, "old").unwrap();
         wiki.write_page(page(&leaky)).await.unwrap();
+        let leaky_path = PagePath::new(leaky.clone()).unwrap();
+        let rev = wiki.commit_all("stored").unwrap().unwrap().to_string();
+        assert!(
+            wiki.delete_page(ws, proj, &leaky_path, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(!stored.exists());
+        wiki.restore_page_from_checkpoint(ws, proj, leaky_path, &rev)
+            .await
+            .unwrap();
+        assert!(stored.is_file());
     }
 }
