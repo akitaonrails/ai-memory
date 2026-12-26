@@ -46,6 +46,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - `ai-memory run`, `ai-memory workstream rename` and the lifecycle hook no longer run a program that a checkout's own git configuration names when they record the checkout's state: they read it with libgit2 instead of `git status`. The Windows git fallback of `ai-memory bootstrap` no longer runs one on `git log` either (GHSA-22ff-5c5j-57wj).
 
+### Fixed
+
+- Fixed `repair-backfill-timestamps` skipping a session when its transcript
+  exceeded one page of 4,096 events. The command now checks up to 16 pages
+  and submits a time range only when it reaches the end. (#3275)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
