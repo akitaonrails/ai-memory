@@ -1801,30 +1801,33 @@ impl Wiki {
         crate::confinement::inspect_tree_if_present(&root)
     }
 
-    /// Refuse to create a page whose path carries a credential. A path cannot
-    /// be redacted the way a body can, and it reaches rows, file names and git.
+    /// Refuse to create a page whose path carries a credential
+    /// ([`Sanitizer::path_carries_credential`]). A path cannot be redacted the
+    /// way a body can, and it reaches rows, file names and git.
     ///
     /// A page already on disk stays writable, so a path stored before a rule
     /// existed (or a false positive) does not freeze it. The error never
-    /// repeats the path.
+    /// repeats the path; a batch names the refused entry by its index.
     fn refuse_credential_path(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: &PagePath,
+        batch_entry: Option<usize>,
     ) -> WikiResult<()> {
-        let markers = |text: &str| text.matches("[REDACTED:").count();
-        let raw = path.as_str();
         if self.copies_stored_paths
-            || markers(&self.sanitizer.scrub(raw)) <= markers(raw)
+            || !self.sanitizer.path_carries_credential(path.as_str())
             || self.abs_path(workspace_id, project_id, path).is_file()
         {
             return Ok(());
         }
-        Err(ai_memory_core::MemoryError::InvalidPagePath(
-            "the path contains a credential; choose another path".into(),
-        )
-        .into())
+        let message = match batch_entry {
+            Some(index) => {
+                format!("batch entry {index}: the path contains a credential; choose another path")
+            }
+            None => "the path contains a credential; choose another path".into(),
+        };
+        Err(ai_memory_core::MemoryError::InvalidPagePath(message).into())
     }
 
     fn confined_page_path(
@@ -3084,7 +3087,7 @@ impl Wiki {
             .ok_or_else(|| ai_memory_wiki_error("auto-improve proposal not found in scope"))?;
 
         let path = detail.summary.target_path.clone();
-        self.refuse_credential_path(workspace_id, project_id, &path)?;
+        self.refuse_credential_path(workspace_id, project_id, &path, None)?;
         path.ensure_portable()?;
         refuse_scope_manifest(&path)?;
         self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
@@ -4016,8 +4019,8 @@ impl Wiki {
         }
         // Reject any path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
-        for req in &requests {
-            self.refuse_credential_path(req.workspace_id, req.project_id, &req.path)?;
+        for (index, req) in requests.iter().enumerate() {
+            self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, Some(index))?;
             req.path.ensure_portable()?;
             refuse_scope_manifest(&req.path)?;
             self.confined_page_path(
@@ -4425,7 +4428,7 @@ impl Wiki {
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
         cap_to_prior_lineage: bool,
     ) -> WikiResult<ConditionalWrite> {
-        self.refuse_credential_path(req.workspace_id, req.project_id, &req.path)?;
+        self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, None)?;
         self.confined_page_path(
             req.workspace_id,
             req.project_id,
@@ -13952,6 +13955,28 @@ mod tests {
             );
             assert!(!error.to_string().contains(&token), "{error}");
         }
+        let batch_error = wiki
+            .apply_batch(vec![page("notes/fine.md"), page(&leaky)])
+            .await
+            .unwrap_err();
+        assert!(
+            batch_error.to_string().contains("batch entry 1"),
+            "{batch_error}"
+        );
+        for leaky in [
+            format!(
+                "notes/{}.md",
+                concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf")
+            ),
+            format!("notes/ghp_{}.md", "FAKEfake0123456789FAKEfake01234567890"),
+            format!("notes/key-{}.md", concat!("AKIA", "FAKEFAKE01234567")),
+            format!("x/MY_TOKEN={}.md", "abcdef123456"),
+        ] {
+            let error = wiki.write_page(page(&leaky)).await.unwrap_err();
+            assert!(!error.to_string().contains(&leaky), "{error}");
+            let path = PagePath::new(leaky.as_str()).unwrap();
+            assert!(!wiki.abs_path(ws, proj, &path).exists(), "{leaky} written");
+        }
         for path in ["notes/fine.md", leaky.as_str()] {
             let path = PagePath::new(path).unwrap();
             assert!(!wiki.abs_path(ws, proj, &path).exists(), "nothing written");
@@ -13965,6 +13990,14 @@ mod tests {
             "gotchas/AWS_SECRET_ACCESS_KEY.md",
             "procedures/rotate-the-SECRET_KEY_BASE.md",
             "notes/ghp_tokens-explained.md",
+            // A credential rule matching mid-word, a word slug after a token
+            // prefix, and a dotted directory named like a credential store.
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+            "dotfiles/.ssh/config.md",
         ] {
             wiki.write_page(page(path)).await.unwrap();
         }

@@ -1623,6 +1623,22 @@ impl Consolidator {
                 );
                 continue;
             }
+            // `apply_batch` refuses a new page whose path carries a
+            // credential, which would abort the whole batch on every retry:
+            // rename the carrying segment instead. The path stays out of the
+            // log, since it is the credential.
+            let Some(path) = crate::path_sanitize::redact_credential_segments(
+                req.path.clone(),
+                self.wiki.sanitizer(),
+            ) else {
+                warn!("skipped consolidation page update: path carries a credential");
+                continue;
+            };
+            if path != req.path {
+                warn!("renamed a consolidation page whose path carried a credential");
+                req.path = path.clone();
+                outcome.path = path;
+            }
             requests.push(req);
             outcomes_preview.push(outcome);
             // The path the model proposed for this page, kept beside the

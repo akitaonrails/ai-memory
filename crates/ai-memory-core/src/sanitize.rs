@@ -493,6 +493,28 @@ const PRIVATE_KEY_TIER_END: usize = 2;
 /// [`BUILTIN_PATTERNS`].
 const CREDENTIAL_TIER_END: usize = 42;
 
+/// The label of the rules that match a credential's filesystem location
+/// rather than a secret; [`Sanitizer::path_carries_credential`] skips them.
+const CREDENTIAL_PATH_LABEL: &str = "credential_path";
+
+/// Tier 2 rules whose match is a value someone chose (a password, a URL that
+/// embeds one) rather than an issued token, so lowercase words are no sign of
+/// a name there.
+const CHOSEN_SECRET_LABELS: &[&str] = &[
+    "cli_password",
+    "url_credentials",
+    "url_signature",
+    "webhook_url",
+];
+
+/// Whether `matched` is only lowercase ASCII letters, `-`, `_` and `.`: a word
+/// slug, not an issued token, which carries digits or capitals.
+fn is_word_slug(matched: &str) -> bool {
+    matched
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_' | '.'))
+}
+
 /// The value half of the `env_secret` rules.
 ///
 /// A quoted value ends at its closing quote, escapes inside it included:
@@ -1626,6 +1648,50 @@ impl Sanitizer {
     pub fn admits_file_path(&self, path: &str) -> bool {
         let rooted = format!("/{path}");
         crate::valid_file_path_key(path) && self.scrub(&rooted) == rooted
+    }
+
+    /// Whether a wiki page path carries a credential, so a new page must not
+    /// be created at it: a path cannot be redacted the way a body can, and it
+    /// reaches rows, file names and git (#3279).
+    ///
+    /// The rules are the ones [`Self::scrub`] runs, `extra_patterns` and the
+    /// allowlist included, but a page path is a name rather than text, so a
+    /// match counts less often:
+    /// - It must start at a token boundary: the start of the path or after a
+    ///   character that is not an ASCII letter or digit. The own-key rule is
+    ///   left-unanchored for text, which in a snake_case name matches
+    ///   `claim_handoff_…`, `teams_should_…` or `streams_merge_…` mid-word; a
+    ///   real key written into a file name follows `/`, `-`, `_` or `.`.
+    /// - A token-prefix match (`sk-`, `ghp_`, `aim_`, …) made only of
+    ///   lowercase letters, `-`, `_` and `.` is a word slug such as
+    ///   `sk-learn-pipeline-tuning`. Issued keys mix in digits or capitals; the
+    ///   rules that match a chosen password or a URL are not exempted.
+    /// - The `credential_path` rules are skipped. They mark where credentials
+    ///   live on a filesystem (`/.ssh`, `/.aws`), which a page path such as
+    ///   `ops/.aws-setup.md` names without carrying any secret.
+    #[must_use]
+    pub fn path_carries_credential(&self, path: &str) -> bool {
+        let text = self.strip_control(path);
+        let shadows = Shadows::of(&text);
+        let mut json_lines = JsonLines::new(&text);
+        self.inner
+            .patterns
+            .iter()
+            .enumerate()
+            .filter(|(_, pattern)| pattern.label != CREDENTIAL_PATH_LABEL)
+            .any(|(index, pattern)| {
+                let slug_exempt = (PRIVATE_KEY_TIER_END..CREDENTIAL_TIER_END).contains(&index)
+                    && !CHOSEN_SECRET_LABELS.contains(&pattern.label);
+                self.pattern_spans(&text, shadows.as_ref(), &mut json_lines, pattern)
+                    .into_iter()
+                    .any(|(start, end)| {
+                        let at_boundary = !text[..start]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                        at_boundary && !(slug_exempt && is_word_slug(&text[start..end]))
+                    })
+            })
     }
 
     /// The spans of `text` one pattern matches, allowlisted matches left out:
@@ -5164,5 +5230,52 @@ mod tests {
         assert!(!text.contains(key), "{text}");
         // The key's own secret must not mark an innocent value.
         assert!(text.contains("plain value"), "{text}");
+    }
+
+    /// Page paths (#3279): a credential in a name is refused, a name that
+    /// only resembles one is not. Each control was refused while the check
+    /// diffed `scrub` output.
+    #[test]
+    fn a_page_path_carries_a_credential_only_at_a_token_boundary() {
+        let s = Sanitizer::builtin();
+        let own_key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let github = format!("ghp_{}", "c4n4ry".repeat(6));
+        let aws = concat!("AKIA", "FAKEFAKE01234567");
+        for leaky in [
+            format!("notes/{own_key}.md"),
+            format!("notes/{github}.md"),
+            format!("notes/key-{aws}.md"),
+            format!("notes/x.{own_key}.md"),
+            format!("x/MY_TOKEN={}.md", "abcdef123456"),
+            format!("{own_key}/notes.md"),
+        ] {
+            assert!(s.path_carries_credential(&leaky), "{leaky}");
+        }
+        for name in [
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/Claim_Handoff_Before_Starting_Work_In_Parallel_Sessions_Now.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+            "dotfiles/.ssh/config.md",
+            "notes/.kube/contexts.md",
+        ] {
+            assert!(!s.path_carries_credential(name), "{name}");
+        }
+        // Text keeps every rule as it was: the same names still redact there.
+        assert_ne!(
+            s.scrub("claim_handoff_before_starting_work_in_parallel_sessions"),
+            "claim_handoff_before_starting_work_in_parallel_sessions"
+        );
+        assert_ne!(s.scrub("/.ssh/config"), "/.ssh/config");
+        // The configured allowlist and extra patterns apply to paths too.
+        let custom = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"PROJ-[0-9]{6}".into()],
+            allowlist: vec!["c4n4ry".into()],
+        })
+        .unwrap();
+        assert!(custom.path_carries_credential("notes/PROJ-123456.md"));
+        assert!(!custom.path_carries_credential(&format!("notes/{github}.md")));
     }
 }

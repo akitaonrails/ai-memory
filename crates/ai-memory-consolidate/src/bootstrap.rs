@@ -647,6 +647,15 @@ impl Bootstrap {
                 warn!(path = %page.path, error = %e, "skipping bootstrap page with invalid path");
                 continue;
             }
+            // `apply_batch` refuses a new page whose path carries a
+            // credential and would lose every page of the run with it: rename
+            // the carrying segment. The path stays out of the log.
+            let Some(path) =
+                crate::path_sanitize::redact_credential_segments(path, self.wiki.sanitizer())
+            else {
+                warn!("skipping bootstrap page whose path carries a credential");
+                continue;
+            };
             written_paths.push(path.as_str().to_string());
             requests.push(WritePageRequest {
                 workspace_id: cfg.workspace_id,
@@ -3330,6 +3339,71 @@ mod tests {
         let path = PagePath::new(sanitized.as_str()).unwrap();
         path.ensure_portable()
             .expect("the sanitized path must pass the portability guard");
+    }
+
+    /// A model path carrying a credential would be refused by `apply_batch`
+    /// and take every other page of the run with it, on every retry. The
+    /// carrying segment is renamed instead; the sibling page survives and no
+    /// written path or file name holds the key.
+    #[tokio::test]
+    async fn credential_path_is_renamed_not_aborted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let sources = vec![BootstrapSource {
+            kind: SourceKind::Readme,
+            label: "readme".into(),
+            text: "hello".into(),
+        }];
+        let response = serde_json::json!({
+            "pages": [
+                {
+                    "path": format!("concepts/{key}.md"),
+                    "title": "leaky",
+                    "body_markdown": "body for leaky",
+                    "tags": [],
+                },
+                {
+                    "path": "concepts/good.md",
+                    "title": "good",
+                    "body_markdown": "body for good",
+                    "tags": [],
+                },
+            ],
+            "rationale": "one credential path, one good",
+        });
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![response],
+            fail_at: None,
+        });
+        let (_store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+
+        let cfg = resume_test_config(ws, proj, false);
+        let outcome = bootstrap
+            .process_sources(&cfg, sources)
+            .await
+            .expect("a credential path must not abort the run");
+
+        assert!(
+            outcome
+                .pages_written
+                .contains(&"concepts/good.md".to_string()),
+            "{:?}",
+            outcome.pages_written
+        );
+        let renamed = outcome
+            .pages_written
+            .iter()
+            .find(|p| p.starts_with("concepts/redacted-"))
+            .expect("the leaky page is written under a renamed path");
+        let renamed = PagePath::new(renamed.as_str()).unwrap();
+        let stored = bootstrap.wiki.read_page(ws, proj, &renamed).unwrap();
+        assert!(stored.body.contains("body for leaky"));
+        assert!(
+            outcome.pages_written.iter().all(|p| !p.contains(key)),
+            "{:?}",
+            outcome.pages_written
+        );
     }
 
     /// #1218 on the bootstrap apply path: model output that invents a

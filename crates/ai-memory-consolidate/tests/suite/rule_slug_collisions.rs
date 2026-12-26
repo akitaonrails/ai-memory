@@ -1,5 +1,6 @@
 //! Rule pages whose titles collide inside one batch keep separate pages
-//! (#1943).
+//! (#1943), and a page whose path carries a credential is renamed rather
+//! than aborting its batch (#3279).
 
 use std::sync::Arc;
 
@@ -612,4 +613,74 @@ async fn restating_a_pre_digest_rule_keeps_its_legacy_path() {
         "Restated rule body.",
         "the existing rule is not overwritten by a different title"
     );
+}
+
+/// A model path carrying a credential would be refused by `apply_batch`,
+/// aborting every page of the batch on every retry (#3279). The carrying
+/// segment is renamed: the sibling page and the leaky page's content are both
+/// written, and no stored path holds the key.
+#[tokio::test]
+async fn a_credential_path_in_a_batch_is_renamed_not_aborted() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+    let note = |path: String, body: &str| {
+        json!({
+            "path": path,
+            "tier": "semantic",
+            "kind": "fact",
+            "title": body,
+            "body_markdown": body,
+            "tags": [],
+            "entities": [],
+        })
+    };
+    let response = json!({
+        "rationale": "one credential path, one good",
+        "updates": [
+            note(format!("notes/{key}.md"), "leaky note"),
+            note("notes/good.md".to_owned(), "good note"),
+        ],
+    });
+    let outcomes = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        Arc::new(ScriptedLlm(response)),
+        ws,
+        proj,
+    )
+    .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+    .await
+    .expect("a credential path must not abort the batch");
+
+    let paths: Vec<&str> = outcomes.iter().map(|o| o.path.as_str()).collect();
+    assert!(paths.contains(&"notes/good.md"), "{paths:?}");
+    let renamed = paths
+        .iter()
+        .find(|p| p.starts_with("notes/redacted-"))
+        .expect("the leaky page is written under a renamed path");
+    let stored = wiki
+        .read_page(ws, proj, &PagePath::new(*renamed).unwrap())
+        .unwrap();
+    assert!(stored.body.contains("leaky note"));
+    let listed: Vec<String> = store
+        .reader
+        .list_pages("default", "scratch")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.path)
+        .collect();
+    assert!(listed.iter().all(|p| !p.contains(key)), "{listed:?}");
 }
