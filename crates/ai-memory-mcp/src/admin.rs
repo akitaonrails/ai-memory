@@ -44,6 +44,8 @@
 //! - `GET  /admin/compact`        — status of the latest compaction job.
 //! - `POST /admin/reclaim-ledger-versions` — drop the superseded ledger
 //!   versions the pre-#660 indexer left behind, and nothing else.
+//! - `POST /admin/redact` — re-apply the current sanitizer to stored text
+//!   (preview by default; `confirm` rewrites it, #3279).
 //! - `POST /admin/delete-workspace` — delete a workspace and its projects
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/merge-workspace` — fold every project of one workspace into
@@ -848,6 +850,7 @@ pub fn admin_router_with_token_tool_retention(
             "/admin/reclaim-ledger-versions",
             post(handle_reclaim_ledger_versions),
         )
+        .route("/admin/redact", post(crate::redact::handle_redact))
         .route("/admin/rename-workspace", post(handle_rename_workspace))
         .route("/admin/merge-workspace", post(handle_merge_workspace))
         .route("/admin/write-page", post(handle_write_page))
@@ -959,7 +962,7 @@ async fn require_root_for_multiuser_admin(
     }
 }
 
-fn authz_status(err: ai_memory_core::AuthzError) -> StatusCode {
+pub(crate) fn authz_status(err: ai_memory_core::AuthzError) -> StatusCode {
     if err.is_authentication_required() {
         StatusCode::UNAUTHORIZED
     } else {
@@ -2609,7 +2612,7 @@ pub(crate) fn internal_err(msg: impl Into<String>) -> (StatusCode, Json<serde_js
     )
 }
 
-fn is_missing_wiki_file(err: &WikiError) -> bool {
+pub(crate) fn is_missing_wiki_file(err: &WikiError) -> bool {
     matches!(err, WikiError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
@@ -2685,7 +2688,7 @@ async fn refresh_promoted_scope(
 /// Returns `(WorkspaceId, ProjectId)` on success, or a ready-to-return
 /// 404/500 error response. Used by read, maintenance, and destructive
 /// handlers where auto-creation would silently succeed on a typo.
-async fn lookup_ws_proj_no_create(
+pub(crate) async fn lookup_ws_proj_no_create(
     state: &AdminState,
     workspace: &str,
     project: &str,
@@ -4813,7 +4816,7 @@ async fn checkpoint_or_500(
         .map_err(|e| internal_err(e.to_string()))
 }
 
-async fn checkpoint_or_warn(wiki: &Wiki, message: impl Into<String>) -> Option<String> {
+pub(crate) async fn checkpoint_or_warn(wiki: &Wiki, message: impl Into<String>) -> Option<String> {
     match wiki.commit_all_async(message).await {
         Ok(Some(oid)) => Some(oid.to_string()),
         Ok(None) => None,
@@ -18916,6 +18919,45 @@ mod tests {
             "a dry-run preview must require authentication in multi-user mode"
         );
     }
+    /// `POST /admin/redact` rewrites stored text in every project when no
+    /// scope is named, so even its preview stays root-only on a multi-user
+    /// server (#3279). Root reaching the handler (200 on an empty store) is
+    /// the control that proves the gate, not the route, refuses the others.
+    #[tokio::test]
+    async fn multiuser_redact_rejects_db_user_and_anonymous() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        post_create_human_user(
+            &router,
+            "root-token",
+            serde_json::json!({"username": "alice"}),
+        )
+        .await;
+        let body = serde_json::json!({ "mode": "rescrub", "dry_run": true });
+        for (bearer, expected) in [
+            (Some("root-token"), StatusCode::OK),
+            (Some("db-user-token"), StatusCode::FORBIDDEN),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/admin/redact")
+                .header("content-type", "application/json");
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            let resp = router
+                .clone()
+                .oneshot(
+                    request
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{bearer:?}");
+        }
+    }
+
     #[tokio::test]
     async fn multiuser_operational_admin_routes_allow_root() {
         let (_tmp, router) = user_admin_test_router("root-token");

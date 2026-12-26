@@ -1,0 +1,533 @@
+//! `redact_stored_batch` re-applies the current sanitizer to stored text
+//! (#3279). The value under test was captured *before* the rule that matches
+//! it existed: it goes in through the built-in sanitizer, which does not know
+//! it, and is then redacted by a sanitizer carrying a new `extra_patterns`
+//! rule — the exact upgrade an operator makes after a leak.
+//!
+//! Each test states what must change and what must not: a preview writes
+//! nothing, an apply leaves no searchable copy, a rerun is a no-op, another
+//! project is never touched, and a run cut short finishes on the next one.
+
+use ai_memory_core::{NewPage, PagePath, ProjectId, SanitizeConfig, Sanitizer, Tier, WorkspaceId};
+use ai_memory_store::{RedactBatch, RedactBatchOutcome, RedactTable, Store};
+use rusqlite::params;
+
+use super::{observe, scope, session};
+
+/// Shaped like nothing the built-in rules know, so capture keeps it.
+const CANARY: &str = "CANARY-legacy-0123456789";
+
+fn new_rule() -> Sanitizer {
+    Sanitizer::new(&SanitizeConfig {
+        extra_patterns: vec!["CANARY-[a-z]+-[0-9]+".into()],
+        allowlist: Vec::new(),
+    })
+    .unwrap()
+}
+
+fn raw(store: &Store) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn
+}
+
+fn uuid() -> Vec<u8> {
+    uuid::Uuid::now_v7().as_bytes().to_vec()
+}
+
+async fn put_page(store: &Store, ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) {
+    store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(path).unwrap(),
+            title: "notes".into(),
+            body: body.into(),
+            tier: Tier::Semantic,
+            frontmatter_json: serde_json::json!({ "source": format!("pasted {CANARY}") }),
+            pinned: false,
+            links: Vec::new(),
+            author_id: None,
+            expires_at: None,
+            entities: Vec::new(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Plant the canary in every covered store of `(ws, proj)`. `peer` receives
+/// one message from this project, so the outbox side of the scope is
+/// exercised. Returns nothing: callers read back through SQL.
+async fn plant(store: &Store, ws: WorkspaceId, proj: ProjectId, peer: (WorkspaceId, ProjectId)) {
+    let sid = session(store, ws, proj).await;
+    observe(store, ws, proj, sid, &format!("export DB={CANARY} now")).await;
+    observe(store, ws, proj, sid, "nothing secret here").await;
+    // Two versions: the first becomes history, the second stays live.
+    put_page(
+        store,
+        ws,
+        proj,
+        "notes/deploy.md",
+        &format!("v1 uses {CANARY}"),
+    )
+    .await;
+    put_page(
+        store,
+        ws,
+        proj,
+        "notes/deploy.md",
+        &format!("v2 still {CANARY}"),
+    )
+    .await;
+
+    let conn = raw(store);
+    let now = 1_700_000_000_000_000_i64;
+    conn.execute(
+        "INSERT INTO handoffs (id, workspace_id, project_id, from_agent, summary, \
+           open_questions, next_steps, files_touched, created_at) \
+         VALUES (?1, ?2, ?3, 'claude-code', ?4, ?5, '[]', '[]', ?6)",
+        params![
+            uuid(),
+            ws.as_bytes(),
+            proj.as_bytes(),
+            format!("rotated {CANARY}"),
+            serde_json::json!([format!("is {CANARY} still valid?")]).to_string(),
+            now
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_messages (id, from_workspace_id, from_project_id, from_agent, \
+           to_workspace_id, to_project_id, subject, body, created_at) \
+         VALUES (?1, ?2, ?3, 'claude-code', ?4, ?5, 'creds', ?6, ?7)",
+        params![
+            uuid(),
+            ws.as_bytes(),
+            proj.as_bytes(),
+            peer.0.as_bytes(),
+            peer.1.as_bytes(),
+            format!("use {CANARY}"),
+            now
+        ],
+    )
+    .unwrap();
+    let wsid = uuid();
+    conn.execute(
+        "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
+           worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'r', 'w', ?4, '/repo', ?5, ?5, ?5)",
+        params![
+            wsid,
+            ws.as_bytes(),
+            proj.as_bytes(),
+            format!("ws-{}", uuid::Uuid::now_v7()),
+            now
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO workstream_events (workstream_id, sequence, event_id, agent_kind, \
+           native_session_id, kind, role, content, metadata_json, created_at) \
+         VALUES (?1, 1, 'e1', 'codex', 'n1', 'message', 'user', ?2, ?3, ?4)",
+        params![
+            wsid,
+            format!("my key is {CANARY}"),
+            serde_json::json!({ "argv": format!("--token {CANARY}") }).to_string(),
+            now
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO retrieval_history (id, workspace_id, project_id, session_id, created_at, \
+           query, scope_kind, source, duration_us, result_count) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'project', 'fts', 1, 0)",
+        params![
+            uuid(),
+            ws.as_bytes(),
+            proj.as_bytes(),
+            sid.as_bytes(),
+            now,
+            format!("where is {CANARY}")
+        ],
+    )
+    .unwrap();
+}
+
+/// Run one table's walk to the end, through the writer when `apply`.
+async fn walk(
+    store: &Store,
+    table: RedactTable,
+    scope: Option<(WorkspaceId, ProjectId)>,
+    apply: bool,
+    limit: u32,
+) -> RedactBatchOutcome {
+    let mut total = RedactBatchOutcome::default();
+    let mut after = None;
+    loop {
+        let batch = RedactBatch {
+            table,
+            scope,
+            after,
+            limit,
+        };
+        let out = if apply {
+            store
+                .writer
+                .redact_stored_batch(batch, new_rule())
+                .await
+                .unwrap()
+        } else {
+            store
+                .reader
+                .redact_stored_preview(batch, new_rule())
+                .await
+                .unwrap()
+        };
+        total.rows_scanned += out.rows_scanned;
+        total.rows_redacted += out.rows_redacted;
+        for (k, v) in out.kinds {
+            *total.kinds.entry(k).or_insert(0) += v;
+        }
+        total.hits.extend(out.hits);
+        match out.next_after {
+            Some(next) => after = Some(next),
+            None => return total,
+        }
+    }
+}
+
+const IN_PLACE: [RedactTable; 6] = [
+    RedactTable::Observations,
+    RedactTable::Handoffs,
+    RedactTable::AgentMessages,
+    RedactTable::WorkstreamEvents,
+    RedactTable::RetrievalHistory,
+    RedactTable::PageHistory,
+];
+
+async fn apply_all(store: &Store, scope: Option<(WorkspaceId, ProjectId)>) -> u64 {
+    let mut rows = 0;
+    for table in IN_PLACE {
+        rows += walk(store, table, scope, true, 2).await.rows_redacted;
+    }
+    rows
+}
+
+/// Rows in every covered column that still carry the canary, per table, for
+/// one project (`None` = all).
+fn canary_rows(store: &Store, proj: Option<ProjectId>) -> Vec<(&'static str, i64)> {
+    let conn = raw(store);
+    let like = format!("%{CANARY}%");
+    let p = proj.map(|p| p.as_bytes().to_vec());
+    let q = |sql: &str| -> i64 { conn.query_row(sql, params![like, p], |r| r.get(0)).unwrap() };
+    vec![
+        (
+            "observations",
+            q(
+                "SELECT count(*) FROM observations WHERE (title LIKE ?1 OR body LIKE ?1) \
+               AND (?2 IS NULL OR project_id = ?2)",
+            ),
+        ),
+        (
+            "handoffs",
+            q(
+                "SELECT count(*) FROM handoffs WHERE (summary LIKE ?1 OR open_questions LIKE ?1) \
+               AND (?2 IS NULL OR project_id = ?2)",
+            ),
+        ),
+        (
+            "agent_messages",
+            q("SELECT count(*) FROM agent_messages WHERE body LIKE ?1 \
+               AND (?2 IS NULL OR from_project_id = ?2)"),
+        ),
+        (
+            "workstream_events",
+            q(
+                "SELECT count(*) FROM workstream_events e JOIN workstreams w ON w.id = e.workstream_id \
+               WHERE (e.content LIKE ?1 OR e.metadata_json LIKE ?1) \
+               AND (?2 IS NULL OR w.project_id = ?2)",
+            ),
+        ),
+        (
+            "retrieval_history",
+            q(
+                "SELECT count(*) FROM retrieval_history WHERE query LIKE ?1 \
+               AND (?2 IS NULL OR project_id = ?2)",
+            ),
+        ),
+        (
+            "page_history",
+            q("SELECT count(*) FROM pages WHERE is_latest = 0 \
+               AND (body LIKE ?1 OR frontmatter_json LIKE ?1) \
+               AND (?2 IS NULL OR project_id = ?2)"),
+        ),
+    ]
+}
+
+fn fts_hits(store: &Store) -> (i64, i64, i64) {
+    let conn = raw(store);
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    (
+        count("SELECT count(*) FROM observations_fts WHERE observations_fts MATCH 'canary'"),
+        count(
+            "SELECT count(*) FROM workstream_events_fts WHERE workstream_events_fts MATCH 'canary'",
+        ),
+        count(
+            "SELECT count(*) FROM pages_fts f JOIN pages p ON p.rowid = f.rowid \
+             WHERE pages_fts MATCH 'canary' AND p.is_latest = 0",
+        ),
+    )
+}
+
+async fn two_projects(store: &Store) -> ((WorkspaceId, ProjectId), (WorkspaceId, ProjectId)) {
+    let a = scope(store, "default", "alpha").await;
+    let b = scope(store, "default", "beta").await;
+    plant(store, a.0, a.1, b).await;
+    plant(store, b.0, b.1, b).await;
+    (a, b)
+}
+
+#[tokio::test]
+async fn a_preview_reports_every_store_and_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (a, _b) = two_projects(&store).await;
+    let before = canary_rows(&store, None);
+
+    let mut redacted = Vec::new();
+    for table in IN_PLACE {
+        let out = walk(&store, table, Some(a), false, 2).await;
+        redacted.push((table.as_str(), out.rows_redacted));
+        assert!(
+            out.hits
+                .iter()
+                .all(|h| h.project_id == a.1 || table == RedactTable::AgentMessages),
+            "{table:?}: a hit outside the scope"
+        );
+    }
+    assert_eq!(
+        redacted,
+        vec![
+            ("observations", 1),
+            ("handoffs", 1),
+            ("agent_messages", 1),
+            ("workstream_events", 1),
+            ("retrieval_history", 1),
+            ("page_history", 1),
+        ],
+        "one planted row per store; the clean observation is not counted"
+    );
+    let live = walk(&store, RedactTable::LivePages, Some(a), false, 2).await;
+    assert_eq!(live.rows_redacted, 1);
+    assert_eq!(live.hits[0].record, "notes/deploy.md");
+    assert!(
+        live.hits[0].page_id.is_some(),
+        "the caller needs the version to rewrite"
+    );
+
+    assert_eq!(
+        canary_rows(&store, None),
+        before,
+        "a preview must not write"
+    );
+    assert_ne!(
+        fts_hits(&store),
+        (0, 0, 0),
+        "control: the canary is searchable"
+    );
+}
+
+#[tokio::test]
+async fn apply_redacts_every_store_and_search_no_longer_finds_the_value() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = scope(&store, "default", "alpha").await;
+    plant(&store, ws.0, ws.1, ws).await;
+    // A vector computed from the unredacted history version.
+    let conn = raw(&store);
+    let history_id: Vec<u8> = conn
+        .query_row(
+            "SELECT id FROM pages WHERE is_latest = 0 AND path = 'notes/deploy.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO page_embeddings (page_id, vector, provider, model, dim, created_at) \
+         VALUES (?1, x'00000000', 'p', 'm', 1, 0)",
+        params![history_id],
+    )
+    .unwrap();
+
+    let rows = apply_all(&store, None).await;
+    assert_eq!(rows, 6);
+    assert!(
+        canary_rows(&store, None).iter().all(|(_, n)| *n == 0),
+        "{:?}",
+        canary_rows(&store, None)
+    );
+    assert_eq!(fts_hits(&store), (0, 0, 0), "an FTS index still matches");
+    // The CJK indexes were rebuilt for the rewritten rows in the same
+    // transaction, not left for a later backfill.
+    let missing_cjk: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM observations o WHERE NOT EXISTS \
+               (SELECT 1 FROM observations_cjk_fts f WHERE f.rowid = o.rowid)) \
+             + (SELECT count(*) FROM pages p WHERE NOT EXISTS \
+               (SELECT 1 FROM pages_cjk_fts f WHERE f.rowid = p.rowid))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(missing_cjk, 0);
+
+    let (body, sha, embeddings): (String, Vec<u8>, i64) = conn
+        .query_row(
+            "SELECT body, body_sha256, \
+               (SELECT count(*) FROM page_embeddings WHERE page_id = pages.id) \
+             FROM pages WHERE id = ?1",
+            params![history_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(body, "v1 uses [REDACTED:custom]");
+    use sha2::Digest;
+    assert_eq!(sha, sha2::Sha256::digest(body.as_bytes()).to_vec());
+    assert_eq!(embeddings, 0, "the stale vector must go");
+    let json: String = conn
+        .query_row("SELECT metadata_json FROM workstream_events", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&json).is_ok(),
+        "a JSON column stays JSON: {json}"
+    );
+    // The live page is the wiki's to rewrite; the store left it alone.
+    let live: String = conn
+        .query_row(
+            "SELECT body FROM pages WHERE is_latest = 1 AND path = 'notes/deploy.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(live.contains(CANARY));
+    // The clean observation was not rewritten.
+    let clean: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM observations WHERE body = 'nothing secret here'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(clean, 1);
+}
+
+#[tokio::test]
+async fn a_second_run_finds_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = scope(&store, "default", "alpha").await;
+    plant(&store, ws.0, ws.1, ws).await;
+    assert_eq!(apply_all(&store, None).await, 6);
+    assert_eq!(apply_all(&store, None).await, 0, "a rerun must be a no-op");
+    for table in IN_PLACE {
+        assert_eq!(walk(&store, table, None, false, 50).await.rows_redacted, 0);
+    }
+}
+
+/// Redacting project alpha leaves project beta's copies exactly as they
+/// were. Alpha's message to beta is alpha's outbox, so it is in alpha's
+/// scope; beta's message to itself is not.
+#[tokio::test]
+async fn a_scoped_run_never_touches_another_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (a, b) = two_projects(&store).await;
+    let beta_before = canary_rows(&store, Some(b.1));
+    assert!(beta_before.iter().all(|(_, n)| *n > 0), "{beta_before:?}");
+
+    assert_eq!(apply_all(&store, Some(a)).await, 6);
+
+    assert!(
+        canary_rows(&store, Some(a.1)).iter().all(|(_, n)| *n == 0),
+        "{:?}",
+        canary_rows(&store, Some(a.1))
+    );
+    assert_eq!(canary_rows(&store, Some(b.1)), beta_before);
+}
+
+/// A run stopped after its first batch leaves that batch redacted and the
+/// rest as it was; the next run finishes the job and ends in the same state
+/// as an uninterrupted run.
+#[tokio::test]
+async fn a_run_cut_short_is_finished_by_the_next_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = scope(&store, "default", "alpha").await;
+    plant(&store, ws.0, ws.1, ws).await;
+    let sid = session(&store, ws.0, ws.1).await;
+    observe(&store, ws.0, ws.1, sid, &format!("second {CANARY}")).await;
+
+    let first = store
+        .writer
+        .redact_stored_batch(
+            RedactBatch {
+                table: RedactTable::Observations,
+                scope: None,
+                after: None,
+                limit: 1,
+            },
+            new_rule(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.rows_redacted, 1);
+    assert!(first.next_after.is_some(), "the walk was not finished");
+    // The "crash": the walk is abandoned here.
+    assert_eq!(canary_rows(&store, None)[0], ("observations", 1));
+
+    assert_eq!(
+        apply_all(&store, None).await,
+        6,
+        "the rest, and only the rest"
+    );
+    assert!(canary_rows(&store, None).iter().all(|(_, n)| *n == 0));
+    assert_eq!(fts_hits(&store), (0, 0, 0));
+}
+
+/// A prose page that merely wears the ledger filename is a live page the
+/// wiki must rewrite, not a detached ledger row the store may edit in place.
+#[tokio::test]
+async fn only_a_real_ledger_live_row_is_redacted_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store, "default", "alpha").await;
+    put_page(
+        &store,
+        ws,
+        proj,
+        "log-2026-09.md",
+        &format!("## [2026-09-05T00:00:00Z] tool Bash: echo {CANARY}\n"),
+    )
+    .await;
+    put_page(
+        &store,
+        ws,
+        proj,
+        "log-2026-10.md",
+        &format!("# October\n\nprose {CANARY}\n"),
+    )
+    .await;
+
+    let history = walk(&store, RedactTable::PageHistory, None, true, 10).await;
+    assert_eq!(history.hits.len(), 1);
+    assert_eq!(history.hits[0].record, "log-2026-09.md");
+    let live = walk(&store, RedactTable::LivePages, None, false, 10).await;
+    assert_eq!(live.hits.len(), 1);
+    assert_eq!(live.hits[0].record, "log-2026-10.md");
+}

@@ -706,6 +706,14 @@ pub(crate) enum WriteCmd {
         compaction: crate::ops::Compaction,
         reply: oneshot::Sender<StoreResult<crate::ops::ReclaimLedgerVersionsSummary>>,
     },
+    /// Re-apply the current sanitizer to one batch of stored text and
+    /// rewrite the rows it now redacts (#3279). See
+    /// [`crate::redact::redact_stored_batch`].
+    RedactStoredBatch {
+        batch: crate::redact::RedactBatch,
+        sanitizer: ai_memory_core::Sanitizer,
+        reply: oneshot::Sender<StoreResult<crate::redact::RedactBatchOutcome>>,
+    },
     /// Delete a workspace row (its `workspace_id` FKs cascade projects/pages/
     /// sessions/…). Refused when non-empty unless `force`.
     DeleteWorkspace {
@@ -3561,6 +3569,28 @@ impl WriterHandle {
             dry_run,
             drop_latest,
             compaction,
+            reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
+    }
+
+    /// Redact one batch of stored text in place with `sanitizer`, in one
+    /// writer transaction (#3279). A batch that fails rolls back whole, so
+    /// rerunning the walk is the recovery. See
+    /// [`crate::redact::redact_stored_batch`].
+    ///
+    /// # Errors
+    /// Propagates SQL errors or [`StoreError::WriterClosed`].
+    pub async fn redact_stored_batch(
+        &self,
+        batch: crate::redact::RedactBatch,
+        sanitizer: ai_memory_core::Sanitizer,
+    ) -> StoreResult<crate::redact::RedactBatchOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RedactStoredBatch {
+            batch,
+            sanitizer,
             reply: tx,
         })
         .await?;
@@ -6503,6 +6533,20 @@ fn worker_loop(
             WriteCmd::Compact { reply } => {
                 let result = ops::compact(&mut conn);
                 send_or_warn(reply, result, "compact");
+            }
+            WriteCmd::RedactStoredBatch {
+                batch,
+                sanitizer,
+                reply,
+            } => {
+                let result = (|| {
+                    let tx = conn.transaction()?;
+                    let outcome =
+                        crate::redact::redact_stored_batch(&tx, &batch, &sanitizer, true)?;
+                    tx.commit()?;
+                    Ok(outcome)
+                })();
+                send_or_warn(reply, result, "redact_stored_batch");
             }
             WriteCmd::ReclaimLedgerVersions {
                 dry_run,
