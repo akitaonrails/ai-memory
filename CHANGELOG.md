@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` copying credentials from local file
+  names into the planned wiki `destination_path`. The file stem is now
+  sanitized before the 64-character slug cut, matching `title` and
+  `source_filename`, while ordinary file names keep the same path. (#3269)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
