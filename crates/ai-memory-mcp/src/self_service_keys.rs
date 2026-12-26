@@ -98,18 +98,23 @@ struct KeyBody {
     label: String,
 }
 
+/// Trim a key label and check its length; the error is safe to return.
+pub(crate) fn validate_label(label: &str) -> Result<&str, String> {
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+        return Err(format!(
+            "label must be 1 to {MAX_LABEL_CHARS} characters after trimming"
+        ));
+    }
+    Ok(label)
+}
+
 async fn create_credential(
     State(state): State<Arc<SelfServiceKeysState>>,
     Extension(user): Extension<UserId>,
     Json(body): Json<KeyBody>,
 ) -> Result<Json<Value>, Response> {
-    let label = body.label.trim();
-    if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            &format!("label must be 1 to {MAX_LABEL_CHARS} characters after trimming"),
-        ));
-    }
+    let label = validate_label(&body.label).map_err(|e| error(StatusCode::BAD_REQUEST, &e))?;
     let pepper = state
         .pepper
         .as_ref()

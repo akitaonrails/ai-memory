@@ -7,7 +7,7 @@
 //! Scripted HTTP responses cover partial acknowledgements and delivery errors.
 //! The real-server test in tests/e2e/external_relay_smoke.py checks persistence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -159,10 +159,18 @@ fn stub(replies: Vec<Reply>) -> Stub {
     let (b, h) = (Arc::clone(&bodies), Arc::clone(&heads));
     thread::spawn(move || {
         for reply in replies {
-            let Ok((mut socket, _)) = listener.accept() else {
-                return;
+            // Anything on the host may connect to a loopback port, and some
+            // local services probe them with `GET /` (#3260). Only the relay's
+            // POSTs take a scripted reply; a stray connection is just closed.
+            let (mut socket, head, body) = loop {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let (head, body) = read_request(&mut socket);
+                if head.starts_with("POST ") {
+                    break (socket, head, body);
+                }
             };
-            let (head, body) = read_request(&mut socket);
             h.lock().unwrap().push(head);
             let mut items = 0usize;
             if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
@@ -1697,7 +1705,12 @@ fn a_batch_stays_under_the_wire_budget_when_bodies_are_large() {
 
     // 40 sessions, one head each: the item count would allow a single batch of
     // 40, but 10 MB of bodies must not go out as one request.
-    flush(&dir);
+    let report = flush(&dir);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    // Retries can put multiple copies of just the first batch on the wire.
+    let sent: HashSet<_> = server.sent_event_ids().into_iter().flatten().collect();
+    assert_eq!(sent.len(), events.len(), "{report:?}");
+    assert!(events.iter().all(|event| sent.contains(&event.ingest_key)));
     let sizes: Vec<usize> = server
         .bodies()
         .iter()
