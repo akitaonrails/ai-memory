@@ -577,6 +577,63 @@ jobs:
             test -n "$(/busybox ls -A /data)"
             test -z "$(/busybox find /data ! -user 1000)"
           '
+      # The Docker wrapper's real token path against a real engine: the server
+      # mints its root bearer on a named volume, then `bin/ai-memory
+      # install-hooks` must copy it to the host with create + cp (the image has
+      # no shell, #3124), hand it to the native client as a token file, and
+      # leave no staging dir or helper container. Only hashes are compared; the
+      # token is never printed.
+      - name: wrapper copies the volume's bearer token without a shell
+        run: |
+          volume=ai-memory-ci-token
+          work="$(mktemp -d)"
+          trap 'docker volume rm -f "$volume" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          docker volume rm -f "$volume" >/dev/null 2>&1 || true
+          docker run --rm -v "$volume:/data" ai-memory:ci init >/dev/null
+          server=$(docker run -d --rm -v "$volume:/data" -e AI_MEMORY_EMBEDDING_PROVIDER=none ai-memory:ci)
+          for _ in $(seq 1 30); do
+            docker exec "$server" /usr/local/bin/ai-memory healthcheck --timeout-ms 3000 >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec "$server" /usr/local/bin/ai-memory healthcheck --timeout-ms 3000
+          docker stop "$server" >/dev/null
+          want=$(docker run --rm -v "$volume:/data:ro" -v "$BUSYBOX:/busybox:ro" --entrypoint /busybox ai-memory:ci \
+            sh -ec '/busybox tr -d "\r\n" </data/auth-tokens/default | /busybox sha256sum' | cut -d' ' -f1)
+          test "${#want}" -eq 64
+
+          mkdir -p "$work/home"
+          cat >"$work/native" <<'NATIVE'
+          #!/usr/bin/env bash
+          printf 'file=%s\n' "${AI_MEMORY_AUTH__BEARER_TOKEN_FILE:-}" >>"$NATIVE_LOG"
+          NATIVE
+          chmod 0755 "$work/native"
+          before=$(docker ps -aq --no-trunc | sort)
+          env -u AI_MEMORY_AUTH_TOKEN -u AI_MEMORY_AUTH__BEARER_TOKEN_FILE -u AI_MEMORY_DATA_DIR \
+            -u AI_MEMORY_SERVER_URL -u AI_MEMORY_HOOK_PLATFORM -u XDG_DATA_HOME \
+            HOME="$work/home" XDG_CACHE_HOME="$work/cache" \
+            AI_MEMORY_DOCKER=docker AI_MEMORY_IMAGE=ai-memory:ci AI_MEMORY_DATA_VOLUME="$volume" \
+            AI_MEMORY_NATIVE_BIN="$work/native" NATIVE_LOG="$work/native.log" \
+            AI_MEMORY_NO_VERSION_CHECK=1 AI_MEMORY_NO_TTY=1 AI_MEMORY_SKIP_SELF_UPGRADE=1 \
+            bin/ai-memory install-hooks --agent claude-code --apply </dev/null
+          after=$(docker ps -aq --no-trunc | sort)
+          # Only containers that appeared during the refresh count: the stopped
+          # server may still be finishing its own --rm removal.
+          if [ -n "$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))" ]; then
+            echo "the token refresh left a helper container behind" >&2
+            exit 1
+          fi
+
+          copy="$work/home/.local/share/ai-memory/native-runner/server-token"
+          test -s "$copy" || { echo "the wrapper did not copy the volume's token" >&2; exit 1; }
+          test "$(stat -c %a "$copy")" = 600
+          grep -qx "file=$copy" "$work/native.log" \
+            || { echo "the native client was not handed the copied token file" >&2; exit 1; }
+          got=$(tr -d '\r\n' <"$copy" | sha256sum | cut -d' ' -f1)
+          test "$got" = "$want" || { echo "the copied token does not match the volume's" >&2; exit 1; }
+          if find "$work/home" -name '.server-token.*' | grep -q .; then
+            echo "the token refresh left its staging directory behind" >&2
+            exit 1
+          fi
       - name: --help lists the v0.3 subcommands
         run: |
           out=$(docker run --rm ai-memory:ci --help)
