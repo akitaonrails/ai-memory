@@ -555,21 +555,18 @@ impl FtsSnippet {
         if !self.first_match {
             return row.get(column);
         }
-        // Borrow SQLite's highlighted body. Allow ten characters per token,
-        // including delimiters, with a quarter of the window for context.
+        // Borrow SQLite's highlighted body and keep as many tokens as
+        // snippet() would, a quarter of them before the first match. A
+        // window counted in characters returned excerpts about 1.7 times
+        // longer than snippet() on English text (#3258). Ten characters per
+        // token, delimiters included, still caps unspaced scripts and
+        // oversized tokens.
         let body = row.get_ref(column)?.as_str()?;
         let budget = self.tokens * 10;
         let first = body.find(FTS_HIGHLIGHT_START).unwrap_or(0);
-        let start = body[..first]
-            .char_indices()
-            .rev()
-            .nth(budget / 4 - 1)
-            .map_or(0, |(i, _)| i);
+        let start = token_window_start(&body[..first], self.tokens / 4, budget / 4);
         let tail = &body[start..];
-        let end = tail
-            .char_indices()
-            .nth(budget)
-            .map_or(tail.len(), |(i, _)| i);
+        let end = token_window_end(tail, self.tokens, budget);
         let mut snippet = String::new();
         if start > 0 {
             snippet.push('…');
@@ -584,6 +581,110 @@ impl FtsSnippet {
         }
         Ok(snippet)
     }
+}
+
+/// Fill the excerpts of the observation-stream winners in one FTS pass.
+///
+/// `pending` pairs a slot in `sessions` with the rowid of the observation
+/// that admitted it. The statement evaluates `query` once over the winners'
+/// rowid range. The unary `+` keeps the IN list out of FTS5's index plan,
+/// which would otherwise re-run the MATCH once per listed rowid, so
+/// snippet() runs only for the rows that pass the filter.
+fn fill_observation_excerpts(
+    tx: &rusqlite::Transaction<'_>,
+    query: &str,
+    excerpt: &FtsSnippet,
+    pending: &[(usize, i64)],
+    sessions: &mut [(SessionId, String, Vec<ObservationId>)],
+) -> rusqlite::Result<()> {
+    let (Some(lo), Some(hi)) = (
+        pending.iter().map(|&(_, rowid)| rowid).min(),
+        pending.iter().map(|&(_, rowid)| rowid).max(),
+    ) else {
+        return Ok(());
+    };
+    let mut placeholders = numbered_placeholders(4);
+    let list = pending
+        .iter()
+        .map(|_| placeholders())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = tx.prepare(&format!(
+        "SELECT observations_fts.rowid, {} FROM observations_fts \
+         WHERE observations_fts MATCH ?1 \
+           AND observations_fts.rowid >= ?2 AND observations_fts.rowid <= ?3 \
+           AND +observations_fts.rowid IN ({list})",
+        excerpt.sql("observations_fts"),
+    ))?;
+    let mut values = vec![
+        Value::Text(query.to_owned()),
+        Value::Integer(lo),
+        Value::Integer(hi),
+    ];
+    values.extend(pending.iter().map(|&(_, rowid)| Value::Integer(rowid)));
+    let mut texts = std::collections::HashMap::with_capacity(pending.len());
+    let mut rows = stmt.query(params_from_iter(values))?;
+    while let Some(row) = rows.next()? {
+        texts.insert(row.get::<_, i64>(0)?, excerpt.read(row, 1)?);
+    }
+    for &(slot, rowid) in pending {
+        if let Some(text) = texts.remove(&rowid) {
+            sessions[slot].1 = text;
+        }
+    }
+    Ok(())
+}
+
+/// Characters the FTS tables' `unicode61` tokenizer keeps inside a token:
+/// letters, digits and the `tokenchars '_-'` both tables declare (V97).
+/// Highlight delimiters are separators.
+fn is_fts_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Byte offset of the start of the last `tokens` tokens of `text`, taking
+/// at most `max_chars` characters.
+fn token_window_start(text: &str, tokens: usize, max_chars: usize) -> usize {
+    if tokens == 0 {
+        return text.len();
+    }
+    let mut seen = 0;
+    let mut in_token = false;
+    for (taken, (i, c)) in text.char_indices().rev().enumerate() {
+        let token = is_fts_token_char(c);
+        if in_token && !token {
+            seen += 1;
+            if seen == tokens {
+                return i + c.len_utf8();
+            }
+        }
+        if taken == max_chars {
+            return i + c.len_utf8();
+        }
+        in_token = token;
+    }
+    0
+}
+
+/// Byte length of the prefix of `text` that ends with its `tokens`-th token,
+/// taking at most `max_chars` characters.
+fn token_window_end(text: &str, tokens: usize, max_chars: usize) -> usize {
+    let mut seen = 0;
+    let mut in_token = false;
+    for (taken, (i, c)) in text.char_indices().enumerate() {
+        let token = is_fts_token_char(c);
+        if in_token && !token {
+            seen += 1;
+            if seen == tokens {
+                return i;
+            }
+        }
+        if taken == max_chars {
+            return i;
+        }
+        in_token = token;
+    }
+    text.len()
 }
 
 /// Remove internal FTS highlight delimiters without altering page text.
@@ -5544,25 +5645,13 @@ impl ReaderPool {
                     values.extend(candidate_kept_params.iter().cloned());
                     params_from_iter(values)
                 };
-                // SQLite computes snippet() even for discarded duplicates.
-                // For small windows, seek only each winner by rowid in this
-                // snapshot. Keep wide searches inline so point lookups never
-                // outnumber the extra rows we budgeted for diversity.
-                let snippet_sql = excerpt.sql("observations_fts");
-                let mut lookup = (candidate_limit <= OBSERVATION_STREAM_REFILL_ROWS)
-                    .then(|| {
-                        tx.prepare_cached(&format!(
-                            "SELECT {snippet_sql} FROM observations_fts \
-                         WHERE rowid = ?1 AND observations_fts MATCH ?2"
-                        ))
-                    })
-                    .transpose()?;
-                let source = if lookup.is_some() {
-                    "observations.rowid"
-                } else {
-                    &snippet_sql
-                };
-                let mut primary = prepare("observations_fts", source)?;
+                // SQLite computes snippet() for every scanned row, duplicates
+                // included, so the scan reads only rowids. The winners'
+                // excerpts come afterwards from one statement in this
+                // snapshot: a per-winner `rowid = ? AND MATCH` lookup
+                // re-evaluated the whole query once per session and doubled
+                // the search's CPU on long prompts.
+                let mut primary = prepare("observations_fts", "observations.rowid")?;
                 let mut cjk = cjk_query
                     .as_ref()
                     .map(|_| prepare("observations_cjk_fts", "substr(observations.body, 1, 240)"))
@@ -5576,6 +5665,8 @@ impl ReaderPool {
                 // must not displace a CJK vote or change its evidence. Resume
                 // the same cursors only to fill missing result slots.
                 let mut remaining = scan_limit - row_limit;
+                // (session slot, observation rowid) of each primary winner.
+                let mut pending: Vec<(usize, i64)> = Vec::new();
                 for refill in [false, true] {
                     for (rows, primary_stream) in &mut streams {
                         let budget = if refill { remaining } else { row_limit };
@@ -5605,21 +5696,19 @@ impl ReaderPool {
                                 continue;
                             }
                             let id = ObservationId::from_slice(&row.get::<_, [u8; 16]>(0)?)?;
-                            let text = match (*primary_stream, &mut lookup) {
-                                (false, _) => row.get(2)?,
-                                (true, None) => excerpt.read(row, 2)?,
-                                (true, Some(stmt)) => {
-                                    let rowid: i64 = row.get(2)?;
-                                    stmt.query_row(params![rowid, fts_query], |r| {
-                                        excerpt.read(r, 0)
-                                    })?
-                                }
+                            let text = if *primary_stream {
+                                pending.push((sessions.len(), row.get::<_, i64>(2)?));
+                                String::new()
+                            } else {
+                                row.get(2)?
                             };
                             index.insert(session, sessions.len());
                             sessions.push((session, text, vec![id]));
                         }
                     }
                 }
+                drop(streams);
+                fill_observation_excerpts(&tx, &fts_query, &excerpt, &pending, &mut sessions)?;
             }
             if sessions.is_empty() {
                 return Ok(Vec::new());
