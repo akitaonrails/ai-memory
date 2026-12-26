@@ -26,7 +26,7 @@ use std::str::FromStr;
 
 use ai_memory_core::{
     ActorContext, AutoImproveProposalId, AutoImproveRunId, IdentityKey, NewPage, PageId, PagePath,
-    ProjectId, SessionId, UserId, WorkspaceId,
+    ProjectId, Sanitizer, SessionId, UserId, WorkspaceId,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -120,6 +120,10 @@ impl FromStr for AutoImproveProposalOperation {
 /// One review pass to persist: run metadata plus its staged proposals.
 #[derive(Debug, Clone)]
 pub struct StageAutoImproveRun {
+    /// Configured privacy strip applied to every proposal's model-written
+    /// text (title, rationale, evidence, body, patch) before it is stored, so
+    /// pending detail, diff and approval only ever see scrubbed text.
+    pub sanitizer: Sanitizer,
     /// Owning workspace.
     pub workspace_id: WorkspaceId,
     /// Owning project.
@@ -963,13 +967,23 @@ fn stage_run_impl(
         }
         let id = AutoImproveProposalId::new();
         let artifact_path = artifact_path_for(id);
-        let evidence_json = serde_json::to_string(&proposal.evidence_json)?;
-        let body_sha256 = sha256(proposal.body_markdown.as_bytes());
+        // Proposal text is model output read back by pending detail, the diff
+        // and approval, so it passes the privacy strip before it is stored
+        // (GHSA-6fpm-xh8x-r46x). The body is scrubbed before hashing so the
+        // stored hash still matches the stored body approval writes.
+        let title = input.sanitizer.scrub(&proposal.title);
+        let rationale = input.sanitizer.scrub(&proposal.rationale);
+        let body_markdown = input.sanitizer.scrub(&proposal.body_markdown);
+        let evidence_json = serde_json::to_string(&scrub_json_strings(
+            proposal.evidence_json.clone(),
+            &input.sanitizer,
+        ))?;
+        let body_sha256 = sha256(body_markdown.as_bytes());
         let edit_mode = proposal.edit_mode.as_deref().unwrap_or("full_page");
         let patch_json = proposal
             .patch_json
-            .as_ref()
-            .map(serde_json::to_string)
+            .clone()
+            .map(|patch| serde_json::to_string(&scrub_json_strings(patch, &input.sanitizer)))
             .transpose()?;
         let target_snapshot = latest_target_snapshot(
             &tx,
@@ -1064,11 +1078,11 @@ fn stage_run_impl(
                 proposal.operation.as_str(),
                 proposal.target_path.as_str(),
                 proposal.kind.as_str(),
-                proposal.title.as_str(),
+                title.as_str(),
                 proposal.confidence,
-                proposal.rationale.as_str(),
+                rationale.as_str(),
                 evidence_json,
-                proposal.body_markdown.as_str(),
+                body_markdown.as_str(),
                 body_sha256.as_slice(),
                 artifact_path,
                 proposal.artifact_sha256.map(|h| h.to_vec()),
@@ -1126,6 +1140,27 @@ fn stage_run_impl(
         proposal_ids,
         skipped,
     })
+}
+
+/// Scrub every string inside a JSON value, leaving its shape and non-string
+/// values alone so the stored document still parses as the same structure.
+fn scrub_json_strings(value: serde_json::Value, sanitizer: &Sanitizer) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => Value::String(sanitizer.scrub(&text)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| scrub_json_strings(item, sanitizer))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (key, scrub_json_strings(item, sanitizer)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// Mark a pending proposal `failed`, record the rejection fingerprint when

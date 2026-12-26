@@ -6796,6 +6796,7 @@ mod tests {
         store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -7245,6 +7246,83 @@ mod tests {
         assert!(!content.contains("sk-ant-leak"));
         assert!(!content.contains("hunter2"));
         assert!(!content.contains("ghp_"));
+
+        // The stored row every other reader (pending detail, diff, approval)
+        // serves must be scrubbed too, not just this sidecar
+        // (GHSA-6fpm-xh8x-r46x).
+        let detail = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = format!(
+            "{}\n{}\n{}",
+            detail.body_markdown, detail.rationale, detail.evidence_json
+        );
+        assert!(stored.contains("[REDACTED:"));
+        assert!(!stored.contains("sk-ant-leak"));
+        assert!(!stored.contains("hunter2"));
+        assert!(!stored.contains("ghp_"));
+    }
+
+    /// Approval writes the stored (already scrubbed) body, so a proposal whose
+    /// body and patch carried a credential still applies cleanly: the page
+    /// gets the redacted text and the stage-time hash check still passes.
+    #[tokio::test]
+    async fn auto_improve_approval_applies_a_proposal_scrubbed_at_staging() {
+        let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        wiki.write_page(req(
+            ws,
+            proj,
+            "notes/scrubbed-update.md",
+            "old body",
+            serde_json::json!({ "title": "Old" }),
+        ))
+        .await
+        .unwrap();
+        let id = stage_one_op(
+            &store,
+            ws,
+            proj,
+            NewAutoImproveProposal {
+                patch_json: Some(serde_json::json!([{ "content": format!("set {secret}") }])),
+                ..proposal(
+                    "notes/scrubbed-update.md",
+                    AutoImproveProposalOperation::Update,
+                    &format!("new body with {secret}\nkeep this line"),
+                )
+            },
+        )
+        .await;
+        let staged = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!staged.patch_json.unwrap().to_string().contains(secret));
+        let result = wiki
+            .approve_auto_improve_proposal(ws, proj, id, ActorContext::default(), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            ApproveAutoImproveProposalResult::Approved { .. }
+        ));
+        let body = store
+            .reader
+            .page_body_by_ids(ws, proj, "notes/scrubbed-update.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(body, staged.body_markdown);
+        assert!(body.contains("[REDACTED:"));
+        assert!(body.contains("keep this line"));
+        assert!(!body.contains(secret));
     }
 
     #[tokio::test]
