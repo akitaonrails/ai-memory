@@ -537,7 +537,16 @@ pub(crate) async fn send(
         expires_at: None,
         broadcast: false,
     };
-    match state.wiki.send_agent_message(message, actor).await {
+    // Both grants checked above are checked again as the message is queued
+    // (GHSA-4574-3j4v-5v5f).
+    let wiki = state.wiki.for_caller(
+        caller,
+        &[
+            (source.workspace_id, source.project_id, ProjectAccess::Write),
+            (target.workspace_id, target.project_id, ProjectAccess::Write),
+        ],
+    );
+    match wiki.send_agent_message(message, actor).await {
         Ok(id) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"message_id":id.to_string(),"state":"pending"})),
@@ -573,6 +582,10 @@ pub(crate) struct EditMessage {
 /// could have sent it: write access to the recipient mailbox it sits in and to
 /// the project it came from. Without the second check, anyone who can write to
 /// a project could rewrite what another project's agent asked it to do.
+///
+/// Also returns the wiki the edit must go through: it re-checks both grants as
+/// the edit runs, so one revoked after this check still stops it
+/// (GHSA-4574-3j4v-5v5f).
 async fn editable_message(
     state: &WebState,
     writer: &BrowserWriter,
@@ -583,6 +596,7 @@ async fn editable_message(
         ai_memory_core::WorkspaceId,
         ai_memory_core::ProjectId,
         ai_memory_core::MessageId,
+        ai_memory_wiki::Wiki,
     ),
     Response,
 > {
@@ -632,7 +646,32 @@ async fn editable_message(
     )
     .await
     .map_err(|e| super::page::refusal_response(&e))?;
-    Ok((target.workspace_id, target.project_id, id))
+    let wiki = state.wiki.for_caller(
+        writer.caller,
+        &[
+            (target.workspace_id, target.project_id, ProjectAccess::Write),
+            (
+                message.origin.from_workspace_id,
+                message.origin.from_project_id,
+                ProjectAccess::Write,
+            ),
+        ],
+    );
+    Ok((target.workspace_id, target.project_id, id, wiki))
+}
+
+/// A failed hold or release: a grant revoked mid-request is a refusal.
+fn edit_hold_error(e: &ai_memory_wiki::WikiError) -> Response {
+    if matches!(
+        e,
+        ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::Forbidden(_))
+    ) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "The message could not be changed. Check project access.",
+        );
+    }
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
 /// Take a queued message out of the queue so it can be edited.
@@ -648,13 +687,12 @@ pub(crate) async fn begin_edit(
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let (workspace_id, project_id, id) =
+    let (workspace_id, project_id, id, wiki) =
         match editable_message(&state, &writer, &raw_id, &input).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-    match state
-        .wiki
+    match wiki
         .begin_agent_message_edit(workspace_id, project_id, id)
         .await
     {
@@ -669,7 +707,7 @@ pub(crate) async fn begin_edit(
             StatusCode::CONFLICT,
             "An agent already collected this message, or it is no longer queued.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => edit_hold_error(&e),
     }
 }
 
@@ -687,7 +725,7 @@ pub(crate) async fn save_edit(
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let (workspace_id, project_id, id) =
+    let (workspace_id, project_id, id, wiki) =
         match editable_message(&state, &writer, &raw_id, &input).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
@@ -701,8 +739,7 @@ pub(crate) async fn save_edit(
         );
     }
     let actor = actor.map_or_else(ActorContext::anonymous, |a| a.0);
-    match state
-        .wiki
+    match wiki
         .save_agent_message_edit(
             workspace_id,
             project_id,
@@ -742,13 +779,12 @@ pub(crate) async fn release_edit(
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let (workspace_id, project_id, id) =
+    let (workspace_id, project_id, id, wiki) =
         match editable_message(&state, &writer, &raw_id, &input).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-    match state
-        .wiki
+    match wiki
         .release_agent_message_edit(workspace_id, project_id, id)
         .await
     {
@@ -758,6 +794,6 @@ pub(crate) async fn release_edit(
             StatusCode::CONFLICT,
             "This message is no longer being edited.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => edit_hold_error(&e),
     }
 }

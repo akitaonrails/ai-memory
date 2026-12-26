@@ -62,7 +62,7 @@ use crate::http_client::{ServerEndpoint, get_json, http_client, post_json};
 const MAX_EVENTS_TOTAL: usize = 50_000;
 
 /// Upper bound on pages read while backfilling one native session.
-const MAX_BACKFILL_PAGES_PER_SESSION: usize = 16;
+pub(super) const MAX_BACKFILL_PAGES_PER_SESSION: usize = 16;
 
 /// Upper bound on serialized hook payload bytes buffered for one backfilled
 /// session.
@@ -1084,6 +1084,20 @@ enum BackfillLimit {
     Bytes(usize),
 }
 
+pub(super) fn next_transcript_cursor(
+    next: Option<String>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<String> {
+    let cursor = next.context("native transcript pagination did not advance its cursor")?;
+    if cursor.is_empty()
+        || (seen.is_empty() && cursor_is_at_zero_offset(&cursor))
+        || !seen.insert(cursor.clone())
+    {
+        bail!("native transcript pagination did not advance its cursor");
+    }
+    Ok(cursor)
+}
+
 fn cursor_is_at_zero_offset(cursor: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(cursor)
         .ok()
@@ -1238,16 +1252,10 @@ where
             truncated = Some(BackfillLimit::Pages(budget.max_pages));
             break;
         }
-        let Some(next_cursor) = page.transcript.source_cursor else {
-            bail!("native transcript pagination did not advance its cursor");
-        };
-        if next_cursor.is_empty()
-            || (cursor.is_none() && cursor_is_at_zero_offset(&next_cursor))
-            || !seen_cursors.insert(next_cursor.clone())
-        {
-            bail!("native transcript pagination did not advance its cursor");
-        }
-        cursor = Some(next_cursor);
+        cursor = Some(next_transcript_cursor(
+            page.transcript.source_cursor,
+            &mut seen_cursors,
+        )?);
     }
 
     for (idx, source) in leading_items {
