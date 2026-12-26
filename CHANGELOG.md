@@ -29,6 +29,14 @@ version in [`docs/changelog/`](docs/changelog/):
   numbers such as `46381`. They now import as ISO dates such as `2026-12-25`,
   so they can be read and searched. (#3262)
 
+### Fixed
+
+- Fixed `PATCH /admin/users/{username}` and `ai-memory user patch` silently
+  ignoring `--name ""` and `--email ""` clears. Explicit JSON `null` values now
+  clear the stored column while omitted fields stay untouched, and non-null
+  `name` and `email` updates now apply the same trimming, lowercasing,
+  blank-to-null normalization, and email validation as user creation. (#3267)
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed

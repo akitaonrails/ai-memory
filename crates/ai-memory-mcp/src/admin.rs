@@ -10104,11 +10104,21 @@ struct CreateUserRequest {
     role: Option<ai_memory_core::UserRole>,
 }
 
+/// Distinguish an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) so PATCH requests can clear optional user fields.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchUserRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     email: Option<Option<String>>,
     #[serde(default)]
     role: Option<ai_memory_core::UserRole>,
@@ -10290,10 +10300,28 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let name = req.name.map(|value| {
+        value
+            .map(|raw| raw.trim().to_string())
+            .filter(|trimmed| !trimmed.is_empty())
+    });
+    let email = match req.email {
+        Some(Some(raw)) => {
+            let normalized = raw.trim().to_lowercase();
+            if normalized.is_empty() {
+                Some(None)
+            } else {
+                ai_memory_core::validate_email(&normalized)
+                    .map_err(|e| validation_error(e.to_string()))?;
+                Some(Some(normalized))
+            }
+        }
+        other => other,
+    };
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
-        .patch_user(user.id, req.name, req.email, req.role)
+        .patch_user(user.id, name, email, req.role)
         .await
         .map_err(map_user_store_err)?;
     let user = state
@@ -20330,6 +20358,97 @@ mod tests {
                 .contains("last recoverable root"),
             "409 body must surface the store InvalidState mapping; got {json:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_user_clears_null_fields_and_validates_name_and_email() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let send_patch = async |user: &str, body: serde_json::Value| {
+            let resp = patch_user(&router, "root-token", user, body).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        };
+        for user in [
+            serde_json::json!({
+                "username": "alice",
+                "name": "Alice Smith",
+                "email": "alice@example.com"
+            }),
+            serde_json::json!({
+                "username": "bob",
+                "email": "bob@example.com"
+            }),
+        ] {
+            let created = post_create_human_user(&router, "root-token", user).await;
+            assert_eq!(created.status(), StatusCode::OK);
+        }
+
+        // Omitting name and email keeps the stored values intact.
+        let body = serde_json::json!({"role": "root"});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice Smith");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+        assert_eq!(json["user"]["role"], "root");
+
+        // Explicit JSON nulls clear the fields as `user patch --name ""` expects.
+        let body = serde_json::json!({"name": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        let body = serde_json::json!({"email": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Non-empty strings are trimmed, and emails are lowercased.
+        let body = serde_json::json!({
+            "name": "  Alice  ",
+            "email": "  Alice@Example.COM  "
+        });
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        // Blank strings normalize to NULL so multiple users do not collide on "".
+        let body = serde_json::json!({"name": "   ", "email": "   "});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert!(json["user"]["email"].is_null());
+
+        let body = serde_json::json!({"email": ""});
+        let (status, json) = send_patch("bob", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Invalid emails are rejected with 400 and leave the stored value intact.
+        let body = serde_json::json!({"email": "alice@example.com"});
+        let (status, _) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in [
+            "not-an-email",
+            "a@b@c",
+            "a b@example.com",
+            "alice\n@example.com",
+            too_long.as_str(),
+        ] {
+            let body = serde_json::json!({"email": bad});
+            let (status, _) = send_patch("alice", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        let body = serde_json::json!({});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["email"], "alice@example.com");
     }
 
     #[tokio::test]
