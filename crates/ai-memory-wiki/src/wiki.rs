@@ -7264,10 +7264,15 @@ mod tests {
             "title": "Rotation notes",
             "password": "hunter2hunter2",
             "nested": { "api_key": "abcdefgh12345678", "count": 2 },
+            "tier": "semantic",
+            "pinned": true,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "tags": ["ops", "rotation"],
+            "generated": { "by": "human:operator", "at": "2026-01-02T03:04:05Z" },
         });
-        wiki.write_page(req(ws, proj, "notes/fm-secret.md", "body", fm))
-            .await
-            .unwrap();
+        let mut request = req(ws, proj, "notes/fm-secret.md", "body", fm.clone());
+        request.pinned = true;
+        wiki.write_page(request).await.unwrap();
         let on_disk = std::fs::read_to_string(wiki.abs_path(
             ws,
             proj,
@@ -7277,8 +7282,17 @@ mod tests {
         assert!(!on_disk.contains("hunter2hunter2"), "{on_disk}");
         assert!(!on_disk.contains("abcdefgh12345678"), "{on_disk}");
         assert!(on_disk.contains("[REDACTED:"), "{on_disk}");
-        assert!(on_disk.contains("Rotation notes"), "{on_disk}");
-        assert!(on_disk.contains("count: 2"), "{on_disk}");
+        let parsed = crate::markdown::parse(&on_disk).unwrap().frontmatter;
+        for key in ["title", "tier", "pinned", "expires_at", "tags"] {
+            assert_eq!(parsed[key], fm[key], "{key}: {on_disk}");
+        }
+        // `generated.at` is re-stamped by the write itself.
+        assert_eq!(
+            parsed["generated"]["by"], fm["generated"]["by"],
+            "{on_disk}"
+        );
+        assert!(parsed["generated"]["at"].is_string(), "{on_disk}");
+        assert_eq!(parsed["nested"]["count"], 2, "{on_disk}");
     }
 
     /// Approval writes the stored (already scrubbed) body, so a proposal whose
