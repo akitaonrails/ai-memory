@@ -11,10 +11,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
-### Security
-
-- `ai-memory run`, `ai-memory workstream rename` and the lifecycle hook no longer run a program that a checkout's own git configuration names when they record the checkout's state: they read it with libgit2 instead of `git status`. The Windows git fallback of `ai-memory bootstrap` no longer runs one on `git log` either (GHSA-22ff-5c5j-57wj).
-
 ### Fixed
 
 - Fixed token usage missing from the per-response breakdown when a capture
@@ -23,13 +19,9 @@ version in [`docs/changelog/`](docs/changelog/):
   so only the session total was right. It now keeps the counts; the command,
   arguments and output are still left out. (#3261)
 
-### Fixed
-
 - Fixed `ai-memory-importer document` importing XLSX dates and times as bare
   numbers such as `46381`. They now import as ISO dates such as `2026-12-25`,
   so they can be read and searched. (#3262)
-
-### Fixed
 
 - Fixed `PATCH /admin/users/{username}` and `ai-memory user patch` silently
   ignoring `--name ""` and `--email ""` clears. Explicit JSON `null` values now
@@ -37,14 +29,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `name` and `email` updates now apply the same trimming, lowercasing,
   blank-to-null normalization, and email validation as user creation. (#3267)
 
-### Fixed
-
 - Fixed `ai-memory-importer document` copying credentials from local file
   names into the planned wiki `destination_path`. The file stem is now
   sanitized before the 64-character slug cut, matching `title` and
-  `source_filename`, while ordinary file names keep the same path. (#3269)
-
-### Fixed
+  `source_filename`, while ordinary file names keep the same path. `ai-memory-importer
+  omc` now redacts its page paths the same way. (#3269)
 
 - Fixed `POST /admin/api-credentials` accepting empty, whitespace-only,
   untrimmed, and unbounded key labels (including `ai-memory api-key add
@@ -52,6 +41,10 @@ version in [`docs/changelog/`](docs/changelog/):
   now trims `label` and enforces the same 1-to-128 character rule as
   `POST /management/v1/credentials`, answering `400 Bad Request` when invalid.
   (#3271)
+
+### Security
+
+- `ai-memory run`, `ai-memory workstream rename` and the lifecycle hook no longer run a program that a checkout's own git configuration names when they record the checkout's state: they read it with libgit2 instead of `git status`. The Windows git fallback of `ai-memory bootstrap` no longer runs one on `git log` either (GHSA-22ff-5c5j-57wj).
 
 ## [3.8.2] - 2026-12-25
 

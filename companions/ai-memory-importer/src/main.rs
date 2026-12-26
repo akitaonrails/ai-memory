@@ -1516,7 +1516,9 @@ fn plan_omc_wiki(
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow!("invalid filename"))?;
-        let dest = format!("omc/{}.md", slugify(stem));
+        // Redact before slugging, as document import does, so a credential
+        // in a note's file name never reaches the wiki path or git history.
+        let dest = format!("omc/{}.md", slugify(&sanitize_external_text(stem)));
         validate_destination_path(&dest)?;
         planned.push(PlannedPage {
             source_path: rel,
@@ -2472,6 +2474,22 @@ mod tests {
         let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].destination_path, "omc/note.md");
+    }
+
+    /// A credential in a note's file name stays out of the wiki path, as it
+    /// does for document import (#3269); an ordinary name keeps its slug.
+    #[test]
+    fn omc_destination_paths_redact_file_name_credentials() {
+        let td = tempdir().unwrap();
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        write(td.path(), &format!("notes-{token}.md"), "# Leaky");
+        write(td.path(), "plain note.md", "# Plain");
+        let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
+        let mut paths: Vec<_> = pages.iter().map(|p| p.destination_path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[1], "omc/plain-note.md");
+        assert!(!paths[0].contains("1234567890"), "{}", paths[0]);
     }
 
     #[test]
