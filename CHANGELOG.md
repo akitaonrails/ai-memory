@@ -20,7 +20,7 @@ version in [`docs/changelog/`](docs/changelog/):
   Discord webhook URLs, the signature of a presigned URL, URLs with a password
   but no user (`redis://:pass@host`), `curl -u user:pass`, `--password VALUE`
   and a bare `SECRET=`. The scrub in the relay and importer covers the same
-  formats. Text stored before the upgrade is not changed.
+  formats. Text stored before the upgrade is not changed. (#3279)
 
 ## [3.8.2] - 2026-12-25
 
