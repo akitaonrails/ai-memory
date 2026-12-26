@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `api.search` and `api.searchExplain` treating
+  `null` filters and limits as the string `"null"` on GET requests. JavaScript
+  callers can now omit these values with `null` on every search path.
+
 - `pages.update` now refuses to drop a supported metadata field whose value
   has an incompatible type. A body edit could erase every tag when a YAML
   list included a number. The caller can replace or clear the field explicitly. (#3228)

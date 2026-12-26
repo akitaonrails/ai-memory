@@ -132,7 +132,9 @@ The read-only HTTP methods `api.search` and `api.searchExplain` accept the
 same four page filters for a single project or `scopes`. For example,
 `api.search({ query: "deploy", tag: "infra", limit: 1 })` returns the best
 match within that tag. A nonblank `pathPrefix` keeps its spaces. A global
-HTTP search with an active filter raises `ScopeError`.
+HTTP search with an active filter raises `ScopeError`. For JavaScript callers,
+a `null` filter or limit is equivalent to omitting it. The string `"null"`
+still selects a literal value, such as a tag named `null`.
 
 These methods send a JSON POST when you pass `scopes` or the encoded URL
 would exceed 8,000 bytes. Otherwise they use GET.

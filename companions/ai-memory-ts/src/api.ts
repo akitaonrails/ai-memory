@@ -258,11 +258,14 @@ export class ApiNamespace {
   ): Promise<unknown> {
     const a = argsObject(args, where) as ApiSearchArgs & Record<string, unknown>;
     requireText(a.query, "query", where);
+    // JavaScript callers can pass null. JSON accepts it as absent, but
+    // URLSearchParams would send the literal string "null".
+    const limit = a.limit ?? undefined;
     const filters = {
-      ...(a.kind === undefined ? {} : { kind: a.kind }),
-      ...(a.tier === undefined ? {} : { tier: a.tier }),
-      ...(a.pathPrefix === undefined ? {} : { path_prefix: a.pathPrefix }),
-      ...(a.tag === undefined ? {} : { tag: a.tag }),
+      ...(a.kind === undefined || a.kind === null ? {} : { kind: a.kind }),
+      ...(a.tier === undefined || a.tier === null ? {} : { tier: a.tier }),
+      ...(a.pathPrefix === undefined || a.pathPrefix === null ? {} : { path_prefix: a.pathPrefix }),
+      ...(a.tag === undefined || a.tag === null ? {} : { tag: a.tag }),
     };
     let scope: Scope | undefined;
     let scopes: Scope[] | undefined;
@@ -286,7 +289,7 @@ export class ApiNamespace {
         q: a.query,
         ...scope,
         ...filters,
-        ...(a.limit === undefined ? {} : { limit: String(a.limit) }),
+        ...(limit === undefined ? {} : { limit: String(limit) }),
       };
       const urlLength =
         transport.serverUrl.length + path.length + 1 + new URLSearchParams(query).toString().length;
@@ -295,7 +298,7 @@ export class ApiNamespace {
     return transport.json(
       "POST",
       path,
-      { json: { q: a.query, ...scope, scopes, ...filters, limit: a.limit }, route: "api", mutating: false },
+      { json: { q: a.query, ...scope, scopes, ...filters, limit }, route: "api", mutating: false },
       options,
     );
   }
