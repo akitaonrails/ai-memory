@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory run` reporting the wrong URL when the server does not
+  answer its initial `/healthz` probe. (#3335)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed

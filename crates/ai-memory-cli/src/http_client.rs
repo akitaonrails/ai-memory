@@ -783,10 +783,8 @@ pub(crate) enum ServerProbe {
     /// `/healthz` still answers 404/405, and what the probe needs to know is
     /// that something is listening, not that it is healthy.
     Reachable,
-    /// Nothing answered (connect error or timeout). Carries the underlying
-    /// reqwest error so callers can reuse [`augment_connect_error`]'s
-    /// diagnosis verbatim.
-    Unreachable(reqwest::Error),
+    /// Nothing answered. Carries the probe URL diagnosis and its transport cause.
+    Unreachable(anyhow::Error),
 }
 
 /// How long a reachability probe waits for an answer. Short on purpose: the
@@ -811,7 +809,7 @@ async fn probe_server_with_timeout(endpoint: &ServerEndpoint, timeout: Duration)
     let url = endpoint.build_url("/healthz");
     match client.get(&url).timeout(timeout).send().await {
         Ok(_) => ServerProbe::Reachable,
-        Err(error) => ServerProbe::Unreachable(error),
+        Err(error) => ServerProbe::Unreachable(augment_connect_error(error, endpoint, &url)),
     }
 }
 
@@ -1918,16 +1916,11 @@ mod tests {
         let ServerProbe::Unreachable(error) = probe_server(&endpoint).await else {
             panic!("a peer that closes before responding must be Unreachable");
         };
-        let url = endpoint.build_url("/workstream/runs");
-        let augmented = augment_connect_error(error, &endpoint, &url);
-        let message = format!("{augmented:#}");
+        let url = endpoint.build_url("/healthz");
+        let message = error.to_string();
         assert!(
-            message.contains("could not reach"),
-            "the probe error must feed augment_connect_error: {message}"
-        );
-        assert!(
-            message.contains(&endpoint.url),
-            "the diagnosis names the resolved server URL: {message}"
+            message.contains(&format!("could not reach {url}")),
+            "the diagnosis names the resolved probe URL: {message}"
         );
     }
 
@@ -1956,19 +1949,16 @@ mod tests {
             panic!("an accept-and-hold socket must end Unreachable via the probe timeout");
         };
         assert!(
-            error.is_timeout(),
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
             "accept-and-hold must produce the timeout variant, got: {error}"
         );
-        let url = endpoint.build_url("/workstream/runs");
-        let augmented = augment_connect_error(error, &endpoint, &url);
-        let message = format!("{augmented:#}");
+        let url = endpoint.build_url("/healthz");
+        let message = error.to_string();
         assert!(
-            message.contains("could not reach"),
-            "the timeout variant must keep the reachability diagnosis: {message}"
-        );
-        assert!(
-            message.contains(&endpoint.url),
-            "the diagnosis names the resolved server URL: {message}"
+            message.contains(&format!("could not reach {url}")),
+            "the timeout diagnosis names the resolved probe URL: {message}"
         );
     }
 

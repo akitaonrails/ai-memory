@@ -983,10 +983,10 @@ active run.
 ## Degraded offline launches
 
 When the ai-memory server is unreachable (a remote homelab down for
-maintenance, a VPN that is not up), `ai-memory run` does not abort. It probes
-the server first (any HTTP answer counts as reachable, so an older build
-without `/healthz` still passes), prints one loud warning naming the server
-URL and what the degraded run means, and launches the harness anyway:
+maintenance, a VPN that is not up), `ai-memory run` does not abort. It first
+sends `GET /healthz` (any HTTP answer counts as reachable, including a 404
+from an older server). If the probe fails, it prints the URL it tried and
+what the degraded run means, then launches the harness:
 
 - **Unavailable during the run**: no workstream lease or cross-harness context
   packet, immediate transcript import, or handoff delivery. Nothing that needs
@@ -1075,10 +1075,10 @@ When the server is reachable but the journal is unreadable, `recover` still
 drains the hook spool. It preserves the journal for repair, reports its error
 alongside the spool counts, and exits with status 1.
 
-To restore the strict behavior (fail with the usual "could not reach …"
-diagnosis and never start the agent), pass `--require-server`, set
+To fail on an unreachable server, pass `--require-server`, set
 `run.require_server = true` in `config.toml`, or export
-`AI_MEMORY_RUN_REQUIRE_SERVER=true`.
+`AI_MEMORY_RUN_REQUIRE_SERVER=true`. The error gives the probe URL and the
+agent never starts.
 
 ## Native identity privacy
 

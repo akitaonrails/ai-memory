@@ -48,8 +48,8 @@ use crate::commands::transcript_capture::{
 use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
-    ServerEndpoint, ServerProbe, ServerResponseError, augment_connect_error, get_json, post_empty,
-    post_json, post_json_no_content, probe_server,
+    ServerEndpoint, ServerProbe, ServerResponseError, get_json, post_empty, post_json,
+    post_json_no_content, probe_server,
 };
 use crate::localization::diagnostic;
 
@@ -949,11 +949,9 @@ async fn run_once_with_wiring(
     let require_server = args.require_server || config.run.require_server || project_id.is_some();
     if let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await {
         if require_server {
-            // Fail closed exactly like the prepare below would: same
-            // augmented diagnosis, same "the agent was not started" context.
-            let url = endpoint.build_url("/workstream/runs");
-            return Err(augment_connect_error(probe_error, &endpoint, &url)
-                .context("opening managed workstream; the agent was not started"));
+            return Err(
+                probe_error.context("opening managed workstream; the agent was not started")
+            );
         }
         if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
             eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
@@ -2135,7 +2133,7 @@ struct DegradedLaunch<'a> {
 async fn run_degraded_offline(
     config: &Config,
     launch: DegradedLaunch<'_>,
-    probe_error: reqwest::Error,
+    probe_error: anyhow::Error,
 ) -> Result<RunOutcome> {
     eprintln!(
         "{}",
@@ -2143,7 +2141,7 @@ async fn run_degraded_offline(
             launch.endpoint,
             launch.harness,
             config.hook_spool.max_attempts,
-            probe_error,
+            &probe_error,
         )
     );
     let interrupted = CancellationToken::new();
@@ -2640,16 +2638,14 @@ fn spooled_events_note(spool: &super::hook_spool::SpoolHealth) -> String {
 }
 
 /// The loud one-time warning a degraded launch prints: what is lost, what
-/// still works, and how the local spool is bounded. Reuses
-/// [`augment_connect_error`]'s diagnosis so the operator sees the same
-/// server-URL explanation a hard failure would print.
+/// still works, and how the local spool is bounded. Reuses the probe
+/// diagnosis that a hard failure would print.
 fn offline_launch_warning(
     endpoint: &ServerEndpoint,
     harness: ManagedHarness,
     spool_max_attempts: u32,
-    probe_error: reqwest::Error,
+    diagnosis: &anyhow::Error,
 ) -> String {
-    let diagnosis = augment_connect_error(probe_error, endpoint, &endpoint.build_url(""));
     format!(
         "ai-memory: WARNING: the ai-memory server at {} is unreachable — launching {} \
          WITHOUT server support.\n  {diagnosis:#}\n  Lost this run: no workstream lease or \
@@ -12317,14 +12313,31 @@ mod tests {
         );
     }
 
-    /// `--require-server` restores the fail-closed behavior with the same
-    /// augmented diagnosis — including "the agent was not started" — and the
-    /// harness never runs.
+    /// The fail-closed diagnosis names the request that actually went out.
     #[cfg(unix)]
     #[tokio::test]
-    async fn require_server_restores_the_fail_closed_error() {
-        let (temp, config, mut args) = offline_run_fixture(0).await;
+    async fn require_server_reports_the_failed_probe_url() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (temp, mut config, mut args) = offline_run_fixture(0).await;
+        let captured_args = temp.path().join("captured-args");
+        args.env = vec![
+            (
+                "CAPTURED_ENV".into(),
+                temp.path().join("captured-env").display().to_string(),
+            ),
+            ("CAPTURED_ARGS".into(), captured_args.display().to_string()),
+        ];
         args.require_server = true;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.server_url = format!("http://{}/memory", listener.local_addr().unwrap());
+        let request = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(socket).read_line(&mut line).await.unwrap();
+            line
+        });
 
         let error = run_from_with_wiring(
             &config,
@@ -12334,22 +12347,23 @@ mod tests {
         )
         .await
         .expect_err("require-server must fail closed");
+        let request = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("the probe must contact the test server")
+            .unwrap();
+        assert_eq!(request, "GET /memory/healthz HTTP/1.1\r\n");
         assert!(
             error.to_string().contains("the agent was not started"),
-            "outer context matches the prepare failure: {error}"
+            "{error}"
+        );
+        let diagnosis = error.chain().nth(1).unwrap().to_string();
+        assert!(
+            diagnosis.contains(&format!("could not reach {}/healthz", config.server_url)),
+            "{diagnosis}"
         );
         let full = format!("{error:#}");
-        assert!(
-            full.contains("could not reach")
-                && full.contains("/workstream/runs")
-                && full.contains(&config.server_url),
-            "the augmented connect diagnosis is reused verbatim: {full}"
-        );
-        assert!(
-            !temp.path().join("repo").join("capture-harness").exists()
-                || std::fs::read_to_string(temp.path().join("captured-args")).is_err(),
-            "the harness must not run"
-        );
+        assert!(!full.contains("/workstream/runs"), "{full}");
+        assert!(!captured_args.exists(), "the harness must not run");
     }
 
     /// A `config.toml`-level `run.require_server` behaves like the flag.
@@ -12387,10 +12401,14 @@ mod tests {
         let ServerProbe::Unreachable(error) = probe_server(&endpoint).await else {
             panic!("the no-answer endpoint is unreachable");
         };
-        let warning = offline_launch_warning(&endpoint, ManagedHarness::Claude, 8, error);
+        let warning = offline_launch_warning(&endpoint, ManagedHarness::Claude, 8, &error);
 
         assert!(warning.contains(&endpoint.url), "{warning}");
-        assert!(warning.contains("could not reach"), "{warning}");
+        let url = endpoint.build_url("/healthz");
+        assert!(
+            warning.contains(&format!("could not reach {url}")),
+            "{warning}"
+        );
         assert!(warning.contains("Lost this run"), "{warning}");
         assert!(warning.contains("Still works"), "{warning}");
         assert!(warning.contains("spool"), "{warning}");
