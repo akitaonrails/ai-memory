@@ -475,38 +475,6 @@ Se o diretório não aparecer, confira se o plugin foi carregado, se as duas
 variáveis estão corretas, se a máquina mudou e se há permissão de escrita
 em `$HOME`. Remova o plugin e a variável de teste e descarte o ambiente.
 
-**Capture apenas o resultado da tarefa (adaptador próprio).** O ZIP da
-release não implementa essa política. Se optar por um plugin privado,
-exija autorização explícita e confira o ambiente e a cópia do repositório
-antes de capturar dados. Conte os [eventos dos hooks](https://code.claude.com/docs/en/hooks)
-antes de filtrá-los. Em `PostToolUse`, guarde apenas os nomes de ferramentas
-permitidos e elimine callbacks duplicados com um hash de `tool_use_id`
-específico da thread. Duas chamadas à mesma ferramenta com IDs distintos
-devem contar separadamente.
-
-No `Stop` da thread principal, extraia de `last_assistant_message` apenas a
-decisão, o responsável e a próxima verificação. Ignore resultados ausentes,
-sensíveis ou sem autorização. Nunca envie a entrada bruta do hook, prompts,
-transcrições, argumentos ou retornos de ferramentas. Envie o resultado
-no `Stop`, pois o `SessionEnd` pode não chegar. Use uma chave estável para
-cada resultado distinto na thread. Antes de reenviar, confira se o servidor
-já confirmou o recebimento. Encerre a sessão de captura uma única vez e
-mantenha o caminho da página em sigilo.
-
-**Verifique o adaptador sem salvar manualmente.** Em uma nova thread de
-teste, ative apenas o adaptador. Invente uma decisão, um responsável e
-uma próxima verificação. Chame a mesma ferramenta duas vezes e inclua
-um marcador inofensivo só no retorno de uma chamada. Em um teste isolado,
-repita um callback e confira se ele conta só uma vez. Repita o resultado
-da tarefa na thread. Confira diretamente no servidor se houve duas chamadas
-e uma única consolidação, se o resumo contém os três dados e se o marcador
-ficou de fora dos eventos e do resumo.
-
-Em uma nova thread, informe apenas o workspace, o projeto e o caminho
-exato da página da sessão. Peça que ela use `memory_read_page` com
-`include_related: false`. Confira os três dados e confirme a leitura no
-servidor. Só a leitura não comprova que o hook entregou o resultado.
-
 ### Codex
 
 ```sh

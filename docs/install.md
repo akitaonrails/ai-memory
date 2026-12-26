@@ -480,35 +480,6 @@ in the same worker. If both pass, the hook ran. If the marker is missing,
 check plugin loading, both flags, worker changes and write access to
 `$HOME`. Remove the plugin and flag, then discard the worker.
 
-**Capture only the outcome (custom adapter).** The release ZIP does
-not implement this policy. If you build a private plugin instead, require
-explicit opt-in and check the environment and checkout before capture.
-Count [hook events](https://code.claude.com/docs/en/hooks) before filtering.
-For `PostToolUse`, keep only allowed tool names and deduplicate callbacks
-by a thread-scoped hash of `tool_use_id`. Two calls to the same tool with
-different IDs must both count.
-
-At the main `Stop`, extract only the decision, owner and next check from
-`last_assistant_message`. Skip missing, sensitive or opted-out outcomes.
-Never forward raw hook input, prompts, transcripts, tool arguments or
-results. Send the outcome at `Stop` in case `SessionEnd` never arrives.
-Give each distinct outcome a stable key within the thread. Check the
-server receipt before retrying and close the capture session once.
-Keep its page path private.
-
-**Verify the adapter without a manual save.** Enable only the adapter in
-a new test thread. Give it a fictional decision, owner and next check.
-Call one tool twice and put a harmless marker only in a tool
-result. Replay one callback in an isolated fixture and check that it
-counts only once. Repeat the outcome in the thread. Check the server
-independently for two calls, one consolidation, all three facts in the
-summary and no marker in either the events or the summary.
-
-Give a fresh thread only the workspace, project and exact session page
-path. Have it call `memory_read_page` with `include_related: false`.
-Verify all three facts and confirm the read on the server. A successful
-read alone cannot tell you whether the hook delivered the outcome.
-
 ### Codex
 
 ```sh
