@@ -61,13 +61,15 @@ pub fn append_event(
 /// `when`: `log-YYYY-MM.md` in UTC. Exposed only to the test module
 /// (and the watcher's reserved-name check, which uses a glob).
 pub(crate) fn log_filename_for(when: Timestamp) -> String {
-    when.to_zoned(TimeZone::UTC)
+    when.to_zoned_datetime(TimeZone::UTC)
         .strftime("log-%Y-%m.md")
         .to_string()
 }
 
 fn format_line(when: Timestamp, event: HookEvent, title: &str) -> String {
-    let stamp = when.to_zoned(TimeZone::UTC).strftime("%Y-%m-%dT%H:%M:%SZ");
+    let stamp = when
+        .to_zoned_datetime(TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ");
     let kind = match event {
         HookEvent::SessionStart => "session-start",
         HookEvent::UserPrompt => "user-prompt",
@@ -102,7 +104,7 @@ mod tests {
     fn formats_line_with_expected_prefix() {
         let when: Timestamp = DateTime::new(2026, 5, 21, 12, 34, 56, 0)
             .unwrap()
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
             .timestamp();
         let line = format_line(when, HookEvent::SessionStart, "hello world");
@@ -155,12 +157,12 @@ mod tests {
             .unwrap();
         let may: Timestamp = DateTime::new(2026, 5, 31, 23, 59, 0, 0)
             .unwrap()
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
             .timestamp();
         let june: Timestamp = DateTime::new(2026, 6, 1, 0, 0, 5, 0)
             .unwrap()
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
             .timestamp();
         append_event(&wiki, ws, proj, may, HookEvent::SessionStart, "may-evt").unwrap();
@@ -179,7 +181,7 @@ mod tests {
     fn log_filename_uses_utc_year_month() {
         let when: Timestamp = DateTime::new(2026, 1, 2, 3, 4, 5, 0)
             .unwrap()
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
             .timestamp();
         assert_eq!(log_filename_for(when), "log-2026-01.md");

@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 # Parse the per-event `?event=…` query of each spooled URL in `/hook/batch`,
 # the same crate (and version) axum's `Query` extractor uses for `/hook`.
-serde_urlencoded = "0.7"
+serde_urlencoded.workspace = true
 # Unicode composition (NFC) for comparing paths on a case-folding macOS host;
 # already built into the binary through `url`/`idna`, at this version.
 icu_normalizer = "2.2"

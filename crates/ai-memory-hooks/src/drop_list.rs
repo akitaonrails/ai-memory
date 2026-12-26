@@ -377,6 +377,19 @@ mod tests {
             serde_json::json!({ "session_id": "s", "tool_name": "Read", "tool_use_id": "toolu_5" }),
         );
         assert!(!list.matches(&workbuddy_kept));
+        // JetBrains Junie CLI sends Claude Code's `tool_name` / `tool_use_id`.
+        let junie = agent_event(
+            "junie",
+            "post-tool-use",
+            serde_json::json!({ "session_id": "s", "tool_name": "Write", "tool_input": { "file_path": "a" }, "tool_use_id": "plugin-6" }),
+        );
+        assert!(list.matches(&junie));
+        let junie_kept = agent_event(
+            "junie",
+            "post-tool-use",
+            serde_json::json!({ "session_id": "s", "tool_name": "Write", "tool_use_id": "call_6" }),
+        );
+        assert!(!list.matches(&junie_kept));
         // Qwen Code sends the same Claude-shaped `tool_name` / `tool_use_id`.
         let qwen = agent_event(
             "qwen-code",

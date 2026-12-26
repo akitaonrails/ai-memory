@@ -56,6 +56,13 @@ project I meant" (#1642). An explicitly empty flag is already refused: `--projec
 ""` used to pass the "was it named" check and then resolve as if it had not been
 passed, which is how an unset variable in a script reached a real delete.
 
+After a successful `purge-project --confirm`, the CLI removes this client's
+bindings to the purged project ID and their matching checkout links. A later
+`ai-memory run` in that checkout can resolve the project by name again.
+Previews and failed purges leave the registry unchanged. Older servers omit
+`project_id` from the report, so the CLI only clears bindings with those
+servers if you supplied `--project-id`.
+
 State-touching commands route through the HTTP admin API except `reset`,
 `restore`, and `reindex`, which are direct-disk lifecycle operations that
 fundamentally cannot run while another process holds the SQLite WAL writer. See
@@ -705,10 +712,17 @@ a low-level re-stamp:
    same-project edges and workspace-qualified edges that name another project
    are unaffected.
 
-After a successful CLI true move, or a completed copy-purge move, the client
-rekeys its local `show` checkout link. Existing destination links win during a
-merge. Direct admin API callers leave client-local registries untouched; a
-later successful managed `run` repairs the relevant link.
+After a true move or a completed copy-purge, the CLI updates its local
+`show` checkout link. A true move also returns `moved_scope` with the
+destination workspace and the preserved project ID. The CLI moves its
+saved checkout bindings for that ID along with the link. For example, if
+you renamed the project but kept the directory name, `run` still finds
+the renamed project after you update the workspace in `.ai-memory.toml`.
+An existing destination link or checkout choice takes precedence.
+
+Direct admin API calls leave client registries untouched. Older servers
+omit `moved_scope`, so only the link moves. Use `run --project-id <id>`
+in the destination workspace to restore a missing binding.
 
 Ordering is **rename-FIRST, SQL-commit-LAST**, so the **DB is never ahead of
 disk**: a rename failure touches nothing; a crash between the two steps leaves
@@ -1088,6 +1102,22 @@ in the selected workspace and project, in bounded batches using
 reports matching tool references in `token_call_tools_prunable` without deleting
 anything.
 
+### Expired inbox mail (`forget-sweep`)
+
+An inbox message sent with `expires_at` (#2857) stops being delivered at that
+instant. The forget sweep of the recipient project then deletes it while it is
+still pending, and reports how many in `expired_messages`; a dry run counts them
+without deleting. Claimed, cancelled and held messages are not touched: claimed
+and cancelled mail stays until `ai-memory message purge` removes it. This pass
+is always on, and changes nothing for mail sent without an expiry.
+
+Broadcast mail (#2855) stays pending after sessions claim it, so the sweep
+deletes it once it has expired however many sessions popped it, and its
+per-session receipts (`agent_message_receipts`) go with it. A receipt also
+leaves with its session (`purge-session`) and with its message under
+`message purge` and `purge-project`; `merge-project` carries receipts along
+with their messages.
+
 ### `backfill-session-summaries`
 
 Sessions that ended before `sessions/<id>.md` pages were written automatically can keep raw capture that `[decay] observation_retention_days` never prunes: they have neither a `summary_page_id` nor a watermark. This command writes the same rule-based page the idle auto-end writes, then stamps both fields in one compare-and-set per session. No LLM call, consolidation job or handoff is created.
@@ -1158,6 +1188,10 @@ candidate `(session_id, started_at, ended_at)` list to
 `POST /admin/repair-session-times`, chunked at up to 2,000 candidates per
 request (one transaction each) when the local batch is larger. The server is
 the only part that validates and writes.
+
+The CLI reads up to 16 pages of at most 4,096 events per transcript. If
+the reader cannot reach the end within that limit, the CLI skips the session
+so a partial time range cannot overwrite the stored dates.
 
 **Request.** `POST /admin/repair-session-times` takes `{"workspace",
 "project", "sessions": [{"session_id", "started_at_us", "ended_at_us"?}, ...],
@@ -1694,6 +1728,34 @@ running is rebuildable from that moment on, with no restart required. The startu
 backfill still runs on every boot and repairs manifests for scopes already in
 SQLite, including scopes created by older releases.
 
+#### Staged rebuild: a failed reindex is safe to retry (#2658)
+
+`reindex` writes workspace and project rows before it reads the pages, so a
+single page that fails to parse used to leave those rows committed in the live
+database. The clean-store guard then refused the retry (`refusing to reindex
+into a non-empty SQLite store (workspaces=1, projects=1)`) even after the
+operator fixed the offending file, and the only recovery was a second, clean
+data directory.
+
+The rebuild is now **staged**: it builds into a throwaway database in a
+`.reindex-staging-<pid>` directory beside `db/` (same filesystem), reading the
+markdown from the real `wiki/`, and the finished database is published into
+`db/` with a single rename only after the whole rebuild succeeds. This is the
+"publish the SQLite output only on success" option from the issue, and it
+follows the atomic-write invariant the rest of the wiki already uses.
+
+Two properties make this correct and the simplest safe choice. First, the
+clean-store guard runs first and requires **every** table empty, not just
+pages, so a rebuild only ever starts from an empty store and nothing it writes
+is irreplaceable. Second, because the live `db/` is never written until the
+staged rebuild is complete, a failed run leaves it exactly as the guard found
+it — empty — so a corrected retry starts clean with no manual cleanup. A failed
+run also removes its staging directory; a staging directory left by a hard kill
+is inert clutter that the next run clears, never a block on retry. The
+alternative the issue raised — keeping a named failed-rebuild artifact and an
+explicit discard flag — would add operator surface and a new disk state for no
+gain over a rebuild that simply never dirties the live store.
+
 ### Link index repair at startup
 
 The link index stores the links each page's Markdown yields, and a write
@@ -1704,7 +1766,11 @@ blocks, fences inside blockquotes and inline code spans that cross a line break
 as links, and those rows showed up as extra backlinks and graph edges.
 Before #3070 it kept character references in a Markdown link destination
 verbatim, so `[R&D](notes/r&amp;d.md)` pointed at `notes/r&amp;d.md` while the
-web page opened `notes/r&d.md`.
+web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
+a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
+Version 4 also recovers links with escaped punctuation in a Markdown
+destination, such as `[plan](notes/plan\(draft\).md)`, which the web UI
+already opened as `notes/plan(draft).md`.
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and

@@ -1,0 +1,129 @@
+name: hermes-publish
+
+# Publishes the Hermes memory-provider plugin (companions/ai-memory-hermes) to
+# PyPI with trusted publishing: PyPI exchanges this run's OIDC token for a
+# short-lived upload credential, so no PyPI token is stored in this repository.
+# PyPI trusts exactly this file name and the `pypi` environment; renaming either
+# breaks publishing. Setup and the release steps are in the plugin's README.
+#
+# The only trigger is a manual dispatch. The plugin has its own version, so a
+# server tag must not publish it, and an upload cannot be undone: PyPI never
+# accepts the same version again, even after a deletion. A person starts each
+# release and the environment's reviewer approves it after reading the build.
+#
+# The plugin reaches `main` when its server release ships, so `main` is the only
+# ref that publishes. The environment's branch rule enforces the same thing
+# outside this file, which a branch could edit.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Plugin version to publish; must equal companions/ai-memory-hermes/pyproject.toml"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: hermes-publish
+  cancel-in-progress: false
+
+jobs:
+  # Runs repository code and its dependencies, so it cannot mint an OIDC token.
+  build:
+    name: build and check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: companions/ai-memory-hermes
+    steps:
+      - name: Refuse any ref but main
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::hermes-publish runs only from refs/heads/main, not $GITHUB_REF"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          python-version: '3.11'
+      - name: Refuse a version that is not this one, or is already on PyPI
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          version="$(uv run --no-project python -c \
+            'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [[ "$REQUESTED" != "$version" ]]; then
+            echo "::error::the requested version is not the one in pyproject.toml ($version)"
+            exit 1
+          fi
+          status="$(curl -sS --max-time 30 --retry 3 -o /dev/null -w '%{http_code}' \
+            "https://pypi.org/pypi/ai-memory-hermes/$version/json")"
+          case "$status" in
+            404) ;;
+            200) echo "::error::ai-memory-hermes $version is already on PyPI"; exit 1 ;;
+            *) echo "::error::PyPI answered $status; cannot tell whether $version exists"; exit 1 ;;
+          esac
+      - run: uv sync --locked --extra dev --group release
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync pytest -m 'not integration'
+      # Built with the hatchling that uv.lock pins, not whatever is newest today.
+      - run: uv build --no-build-isolation --python .venv --out-dir dist
+      - run: uv run --no-sync twine check --strict dist/*
+      - name: List the package contents
+        run: |
+          tar -tzf dist/*.tar.gz
+          unzip -l dist/*.whl
+      - name: Install the wheel on its own and load its entry point
+        run: |
+          uv venv --python 3.11 "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean" dist/*.whl
+          cd "$RUNNER_TEMP"
+          clean/bin/python -I - <<'PY'
+          from importlib.metadata import entry_points
+
+          found = entry_points(group="hermes_agent.memory_providers")
+          assert [entry.name for entry in found] == ["ai-memory"], found
+          providers = []
+
+
+          class Context:
+              register_memory_provider = staticmethod(providers.append)
+
+
+          found["ai-memory"].load()(Context)
+          assert [provider.name for provider in providers] == ["ai-memory"], providers
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-memory-hermes-dist
+          path: companions/ai-memory-hermes/dist/
+          if-no-files-found: error
+
+  # Holds the OIDC token, so it only uploads what the build job produced. It never
+  # checks out or runs repository code.
+  publish:
+    name: publish to PyPI
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/ai-memory-hermes/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ai-memory-hermes-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

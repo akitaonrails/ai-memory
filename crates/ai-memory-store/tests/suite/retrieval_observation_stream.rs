@@ -57,6 +57,7 @@ pub(crate) async fn session(store: &Store, ws: WorkspaceId, proj: ProjectId) -> 
             cwd: Some("/repo".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -337,6 +338,56 @@ async fn a_session_counts_once_however_many_observations_match() {
 }
 
 #[tokio::test]
+async fn refill_preserves_both_windows_before_adding_a_new_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store, "default", "app").await;
+    let busy = session(&store, ws, proj).await;
+    let cjk = session(&store, ws, proj).await;
+    let decision = session(&store, ws, proj).await;
+    for id in [busy, cjk, decision] {
+        session_page(&store, ws, proj, id, "Notes").await;
+    }
+    // At limit 10 the first 160 primary matches all belong to one session.
+    // A substring match already in the companion window must keep its rank.
+    for i in 0..160 {
+        observe(
+            &store,
+            ws,
+            proj,
+            busy,
+            &format!("lapis lapis 启用银行转账服务银行转账 {i}"),
+        )
+        .await;
+    }
+    let other = observe(&store, ws, proj, cjk, "启用微信支付服务").await;
+    let evidence = observe(
+        &store,
+        ws,
+        proj,
+        decision,
+        "we deferred lapis until Thursday pending confirmation of the 银行转账计划",
+    )
+    .await;
+
+    let hits = search(&store, ws, proj, "lapis 微信支付").await;
+    assert_eq!(hits.len(), 3, "{:?}", paths(&hits));
+    assert_eq!(hits[0].1.observation_rank, Some(1));
+    assert_eq!(hits[0].1.observation_ids.len(), 3);
+    assert_eq!(hits[1].1.observation_rank, Some(2));
+    assert_eq!(hits[1].1.observation_ids, vec![other]);
+    assert_eq!(hits[2].1.observation_rank, Some(3));
+    assert_eq!(hits[2].1.observation_ids, vec![evidence]);
+    assert!(hits[2].0.snippet.contains("Thursday"));
+
+    // With just a substring query, only the companion cursor can refill.
+    let hits = search(&store, ws, proj, "银行转账").await;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[1].1.observation_ids, vec![evidence]);
+    assert!(hits[1].0.snippet.contains("Thursday"));
+}
+
+#[tokio::test]
 async fn a_session_without_a_page_contributes_nothing_and_the_raw_fallback_still_sees_it() {
     let tmp = tempfile::tempdir().unwrap();
     let mut store = Store::open(tmp.path()).unwrap();
@@ -525,6 +576,7 @@ async fn stream_off_ranks_byte_identically_to_a_store_without_observations() {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1024,4 +1076,40 @@ async fn preflight_skips_observation_votes_when_metadata_filter_excludes_all_ses
         tagged_hits[0].1.as_ref().and_then(|d| d.observation_rank),
         Some(1)
     );
+}
+
+/// A long prompt bounds observation excerpts the same way as page excerpts
+/// (#3225): both observation queries highlight the late match within the
+/// character budget instead of returning FTS5's token window.
+#[tokio::test]
+async fn long_queries_bound_observation_excerpts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    store.reader.set_retrieval_tuning(stream_on());
+    let (ws, proj) = scope(&store, "default", "app").await;
+    let sid = session(&store, ws, proj).await;
+    session_page(&store, ws, proj, sid, "User asked about weekend plans.").await;
+    // One oversized token on each side: a token-counted window keeps it all.
+    let word = "é".repeat(400);
+    observe(&store, ws, proj, sid, &format!("{word} needle {word}")).await;
+    let query = "aa bb cc dd ee ff gg hh ii jj kk ll needle";
+
+    let raw = store
+        .reader
+        .search_observations_for_project(ws, proj, query.into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(raw.len(), 1);
+    let html = ai_memory_store::highlighted_snippet_html(&raw[0].snippet);
+    assert!(html.contains("<mark>needle</mark>"), "{html}");
+    assert!(raw[0].snippet.chars().count() <= 24 * 10 + 3, "{html}");
+
+    let hits = search(&store, ws, proj, query).await;
+    let (hit, _) = hits
+        .iter()
+        .find(|(hit, _)| hit.path.as_str() == format!("sessions/{sid}.md"))
+        .expect("the observation votes for its session page");
+    let html = ai_memory_store::highlighted_snippet_html(&hit.snippet);
+    assert!(html.contains("<mark>needle</mark>"), "{html}");
+    assert!(hit.snippet.chars().count() <= 16 * 10 + 3, "{html}");
 }

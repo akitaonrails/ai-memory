@@ -132,17 +132,22 @@ export class Core {
     return this.#session;
   }
 
-  /** A refresh can replace the handshake while a request is waiting for it. */
-  async #withSession<T>(send: (info: SessionInfo) => Promise<T>, options?: CallOptions): Promise<T> {
+  /** A refresh can replace the handshake or its tool index while a request waits. */
+  async #withCurrent<T, R>(
+    current: () => Promise<T>,
+    send: (info: T) => Promise<R>,
+    options?: CallOptions,
+  ): Promise<R> {
     if (options?.signal?.aborted === true) {
       throw new AbortError("aborted by the caller before initialization", false);
     }
     const deadline = options?.timeoutMs === undefined ? undefined : performance.now() + options.timeoutMs;
     for (;;) {
-      const session = this.#initialize();
-      const info = await waitForShared(session, options);
-      // Invoke send in the same turn as the identity check, before another
-      // refresh can clear the transport's session id.
+      const pending = current();
+      const session = this.#session;
+      const info = await waitForShared(pending, options);
+      // A refresh replaces both the session and its schemas. Check the
+      // feature and send in one turn so they always use the same session.
       if (this.#session === session) return send(info);
       if (deadline !== undefined) {
         const remaining = Math.ceil(deadline - performance.now());
@@ -157,8 +162,15 @@ export class Core {
     if (options?.signal?.aborted === true) {
       return Promise.reject(new AbortError("aborted by the caller before initialization", false));
     }
+    return waitForShared(this.#probe(), options);
+  }
+
+  #probe(): Promise<ToolIndex> {
     if (this.#index === undefined) {
-      const probe = this.#withSession((info) => probeTools(this.transport, info));
+      const probe = this.#withCurrent(
+        () => this.#initialize(),
+        (info) => probeTools(this.transport, info),
+      );
       const session = this.#session;
       this.#index = probe;
       // A failed probe is not cached: the next call probes again.
@@ -171,7 +183,7 @@ export class Core {
         }
       });
     }
-    return waitForShared(this.#index, options);
+    return this.#index;
   }
 
   /** Drop the handshake and tool index so refresh opens a new session. */
@@ -190,9 +202,14 @@ export class Core {
     mutating: boolean,
     options?: CallOptions,
   ): Promise<unknown> {
-    const index = await this.toolIndex(options);
-    requireFeature(index, tool, Object.keys(args));
-    return this.callTool(tool, args, mutating, options);
+    return this.#withCurrent(
+      () => this.#probe(),
+      (index) => {
+        requireFeature(index, tool, Object.keys(args));
+        return this.#sendTool(tool, args, mutating, options);
+      },
+      options,
+    );
   }
 
   /** `tools/call` without feature checks; returns the decoded tool JSON. */
@@ -202,8 +219,23 @@ export class Core {
     mutating: boolean,
     options?: CallOptions,
   ): Promise<unknown> {
-    const result = await this.#withSession(
-      () => this.transport.rpc("tools/call", { name: tool, arguments: args }, mutating, options),
+    return this.#withCurrent(
+      () => this.#initialize(),
+      () => this.#sendTool(tool, args, mutating, options),
+      options,
+    );
+  }
+
+  async #sendTool(
+    tool: string,
+    args: Record<string, unknown>,
+    mutating: boolean,
+    options?: CallOptions,
+  ): Promise<unknown> {
+    const result = await this.transport.rpc(
+      "tools/call",
+      { name: tool, arguments: args },
+      mutating,
       options,
     );
     const text = firstText(result["content"]);

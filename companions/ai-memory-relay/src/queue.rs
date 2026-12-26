@@ -653,6 +653,21 @@ impl Queue {
 
     /// Payload-free counters.
     pub fn stats(&self, now_ms: i64) -> Result<Stats> {
+        self.stats_inner(
+            now_ms,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    pub(crate) fn stats_inner(
+        &self,
+        now_ms: i64,
+        #[cfg(test)] after_pending: impl FnOnce(),
+    ) -> Result<Stats> {
+        // A flush can move an event from pending to receipt between SELECTs.
+        // Keep one read snapshot while WAL writers continue to commit.
+        let _snapshot = self.conn.unchecked_transaction()?;
         let cutoff = now_ms.saturating_sub(RETRY_WINDOW_MS);
         let (pending_items, pending_bytes, oldest, max_attempts, attempted_items) =
             self.conn.query_row(
@@ -670,6 +685,8 @@ impl Queue {
                     ))
                 },
             )?;
+        #[cfg(test)]
+        after_pending();
         let pending_sessions: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM (SELECT DISTINCT agent, session_id FROM pending)",
             [],

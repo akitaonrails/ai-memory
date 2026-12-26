@@ -409,6 +409,22 @@ mod tests {
         assert!(shown.contains("exceeds"), "expected size refusal: {shown}");
     }
 
+    /// `GOOGLE_APPLICATION_CREDENTIALS` can name a file saved by Notepad or
+    /// Windows PowerShell 5.1, which write UTF-8 with a byte-order mark.
+    #[test]
+    fn a_credentials_file_saved_with_a_bom_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(
+            br#"{"type":"authorized_user","client_id":"id","client_secret":"secret",
+                "refresh_token":"refresh","quota_project_id":"my-project"}"#,
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let credentials = read_credentials(&path).expect("a BOM is not part of the JSON");
+        assert_eq!(credentials.project(), Some("my-project"));
+    }
+
     #[test]
     fn unsupported_credential_types_name_the_type() {
         let error = parse_credentials(br#"{"type":"external_account"}"#)

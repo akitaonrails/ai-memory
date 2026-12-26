@@ -75,6 +75,7 @@ async fn session(
             cwd: None,
             actor_user: owner.map(str::to_owned),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -470,6 +471,37 @@ async fn a_write_cannot_name_an_observation_outside_its_project_or_session() {
         .await
         .unwrap();
     assert_eq!(total_rows(&f.store), 2);
+}
+
+/// Citing a whole session reads that session, never the rest of its project:
+/// the statement names the session index, so it cannot run without it.
+#[tokio::test]
+async fn whole_session_citation_names_the_session_index() {
+    let f = fixture().await;
+    let sid = session(&f.store, f.ws, f.app, None).await;
+    observe(&f.store, f.ws, f.app, sid, ObservationKind::UserPrompt, 10).await;
+    Connection::open(f.store.db_path())
+        .unwrap()
+        .execute_batch("DROP INDEX idx_observations_session;")
+        .unwrap();
+
+    let error = f
+        .store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.app,
+            "sessions/whole.md",
+            "whole",
+            cites(sid, SourceObservations::WholeSession),
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no such index: idx_observations_session"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

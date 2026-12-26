@@ -408,8 +408,11 @@ pub async fn create_explicit_scope(
 /// Run a resolved scope through the per-project choke point (#708).
 ///
 /// A read is decided on the read pool; a write on the writer actor's own
-/// connection when a writer is given, so the check cannot race a concurrent
-/// grant change against the write it guards.
+/// connection when a writer is given. Either way this is the up-front check
+/// only: the write it guards is a later writer command, so a grant change can
+/// land in between. Write paths send the write through
+/// [`WriterHandle::for_caller`], which re-checks as the write runs
+/// (GHSA-4574-3j4v-5v5f).
 async fn decide_scope(
     reader: &ReaderPool,
     writer: Option<&WriterHandle>,
@@ -499,10 +502,8 @@ pub async fn authorize_scope_for_caller(
     caller: ScopeCaller,
     need: ProjectAccess,
 ) -> Result<ResolvedScope, ScopeResolutionError> {
-    let principal = match caller {
-        ScopeCaller::Unrestricted => return Ok(scope),
-        ScopeCaller::User(viewer) => ProjectPrincipal::user(viewer),
-        ScopeCaller::ProxyUser => ProjectPrincipal::proxy_user(),
+    let Some(principal) = caller.project_principal() else {
+        return Ok(scope);
     };
     decide_scope(reader, writer, scope, &principal, true, need).await?;
     Ok(scope)
@@ -964,6 +965,65 @@ pub async fn resolve_many_existing_scopes_guarded(
     .await
 }
 
+/// Resolve a project's `[recall] extra_scopes` list against `caller`'s
+/// [`ProjectAccess::Read`] grants (#2696).
+///
+/// Unlike [`resolve_many_existing_scopes_guarded_for_caller`], `extra_scopes`
+/// are configured on a repository marker rather than requested explicitly on
+/// one call: entries equal to `primary`, missing (`NotFound`), ambiguous, or
+/// unauthorized (`Forbidden`) for `caller` are **silently skipped** so a stale
+/// marker never breaks `memory_query` or `SessionStart` AND an ungranted caller
+/// cannot distinguish an absent project from a restricted one (zero cross-tenant
+/// existence oracle). Only genuine underlying store failures propagate.
+///
+/// The returned list contains only the authorized extra scopes (excluding
+/// `primary`), deduplicated in declaration order and capped so
+/// `1 + returned.len() <= max_total`.
+///
+/// # Errors
+/// Propagates [`ScopeResolutionError::Store`] on underlying database errors.
+pub async fn resolve_extra_read_scopes_for_caller(
+    reader: &ReaderPool,
+    primary: ResolvedScope,
+    extra: &[ScopeName],
+    max_total: usize,
+    caller: ScopeCaller,
+) -> Result<Vec<ResolvedScope>, ScopeResolutionError> {
+    if max_total <= 1 || extra.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::from([primary]);
+    let mut resolved = Vec::new();
+    for scope in extra {
+        if 1 + resolved.len() >= max_total {
+            break;
+        }
+        let (Some(workspace), Some(project)) = (
+            trimmed_opt(Some(&scope.workspace)),
+            trimmed_opt(Some(&scope.project)),
+        ) else {
+            continue;
+        };
+        let ids = match lookup_existing_scope(reader, workspace, project).await {
+            Ok(ids) => ids,
+            Err(ScopeResolutionError::Store(e)) => return Err(ScopeResolutionError::Store(e)),
+            Err(_) => continue,
+        };
+        if seen.contains(&ids) {
+            continue;
+        }
+        match authorize_scope_for_caller(reader, None, ids, caller, ProjectAccess::Read).await {
+            Ok(_) => {
+                seen.insert(ids);
+                resolved.push(ids);
+            }
+            Err(ScopeResolutionError::Store(e)) => return Err(ScopeResolutionError::Store(e)),
+            Err(_) => continue,
+        }
+    }
+    Ok(resolved)
+}
+
 /// Look up the reserved global preferences scope
 /// ([`ai_memory_core::GLOBAL_SCOPE_PROJECT`] in the default workspace)
 /// without creating it. Returns `Ok(None)` when it doesn't exist yet — the
@@ -1089,8 +1149,8 @@ impl<'a> ScopeResolver<'a> {
     ///
     /// Once attached, every scope this resolver returns is run through
     /// `authorize_project`: reads through the read pool, writes through the
-    /// writer actor (defense in depth) when a writer is attached. In slice 2
-    /// every project is `open`, so this is a behaviour-preserving pass-through.
+    /// writer actor when a writer is attached. That is the up-front check; the
+    /// write itself is re-checked through [`WriterHandle::for_caller`].
     #[must_use]
     pub fn with_project_authz(
         mut self,
@@ -1117,9 +1177,8 @@ impl<'a> ScopeResolver<'a> {
     /// Run the resolved scope through the authorization choke point (#708).
     ///
     /// A no-op when no principal is attached. A read is decided on the read
-    /// pool; a write is decided on the writer actor's own connection when a
-    /// writer is attached, so the check cannot race a concurrent grant change
-    /// against the write it guards.
+    /// pool; a write on the writer actor's own connection when a writer is
+    /// attached. This is the up-front check only; see [`decide_scope`].
     async fn authorize_scope(
         &self,
         scope: ResolvedScope,
@@ -1409,6 +1468,31 @@ impl<'a> ScopeResolver<'a> {
             }
         }
         Ok(found)
+    }
+
+    /// Resolve `cwd` to the one existing project whose `repo_path` contains it
+    /// and authorize a write there, with no active-project fallback (#2705).
+    /// For bulk writes, where a stale pointer could land a whole import in the
+    /// wrong project: `None` when nothing matches,
+    /// [`ScopeResolutionError::AmbiguousUnscopedWrite`] when the cwd names two
+    /// distinct scopes, and the usual authorization error when the caller
+    /// cannot write the match.
+    ///
+    /// # Errors
+    /// Ambiguous match, authorization refusal, or a store read failure.
+    pub async fn resolve_write_scope_from_cwd_only(
+        &self,
+        cwd: &str,
+        actor: &ActorKey,
+    ) -> Result<Option<ResolvedScope>, ScopeResolutionError> {
+        let Some(cwd) = trimmed_opt(Some(cwd)) else {
+            return Ok(None);
+        };
+        let Some(scope) = self.resolve_existing_scope_from_cwd(cwd, actor).await? else {
+            return Ok(None);
+        };
+        self.authorize_scope(scope, ProjectAccess::Write).await?;
+        Ok(Some(scope))
     }
 
     /// Like [`Self::resolve_write_args`], but for a fully unscoped write it

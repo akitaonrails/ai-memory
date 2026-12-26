@@ -53,6 +53,7 @@ async fn session(
             cwd: None,
             actor_user: owner,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

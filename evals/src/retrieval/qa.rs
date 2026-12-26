@@ -522,6 +522,7 @@ fn build_llm_provider(
         compat_stream: None,
         request_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ai_memory_llm::ExtraHeaders::default(),
         request_metadata_headers: false,
     };

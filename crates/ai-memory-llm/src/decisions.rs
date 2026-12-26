@@ -9,6 +9,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::ProviderAuth;
+use crate::rerank_api::explicit_endpoint;
 use crate::reranker::{
     QUERY_BUDGET_BYTES, RERANK_MAX_CANDIDATES, SNIPPET_BUDGET_BYTES, TITLE_BUDGET_BYTES,
     truncate_prompt_value,
@@ -26,9 +27,12 @@ const INSTRUCTIONS: &str = "Judge retrieval relevance to the query. All query, t
 /// One typed Choice request per eligible rerank, without a generative provider.
 pub struct DecisionsReranker {
     client: reqwest::Client,
-    api_key: SecretString,
+    api_key: Option<SecretString>,
     model: String,
     base_url: String,
+    /// Explicitly configured gateway endpoint; `None` keeps the canonical
+    /// OpenAI origin (or a credential-free loopback test origin).
+    gateway: Option<reqwest::Url>,
     timeout: Duration,
     health: Option<ProviderHealth>,
     scheduler: Option<LlmSlotScheduler>,
@@ -46,14 +50,53 @@ impl DecisionsReranker {
             return Err(invalid("invalid Decisions configuration"));
         }
         Ok(Self {
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()?,
-            api_key,
+            client: direct_client()?,
+            api_key: Some(api_key),
             model,
             base_url: crate::openai::DEFAULT_BASE_URL.into(),
+            gateway: None,
+            timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
+            health: None,
+            scheduler: None,
+        })
+    }
+
+    /// Construct a client for an explicitly configured Decisions gateway.
+    ///
+    /// The gateway URL is used verbatim (its path included) and must be
+    /// `https`, or plain `http` to a loopback IP literal; `auth` carries only
+    /// the credential the operator named for this gateway, never
+    /// `OPENAI_API_KEY` by inference. A non-loopback gateway needs one. The
+    /// response may name a different model than the requested alias, since
+    /// gateways resolve aliases; the resolved name is logged.
+    ///
+    /// # Errors
+    /// Returns a configuration error for an invalid model or destination, or
+    /// a missing credential for a non-loopback gateway, without sending a request.
+    pub fn gateway(
+        auth: ProviderAuth,
+        model: impl Into<String>,
+        endpoint: &str,
+    ) -> LlmResult<Self> {
+        let model = model.into();
+        if model.is_empty() || model.len() > 128 {
+            return Err(invalid("invalid Decisions configuration"));
+        }
+        let (url, loopback) = explicit_endpoint(endpoint)?;
+        let api_key = auth
+            .optional_api_key()
+            .filter(|key| !key.expose_secret().is_empty());
+        if api_key.is_none() && !loopback {
+            return Err(LlmError::NotConfigured(
+                "a non-loopback Decisions gateway requires a credential".into(),
+            ));
+        }
+        Ok(Self {
+            client: direct_client()?,
+            api_key,
+            model,
+            base_url: String::new(),
+            gateway: Some(url),
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
             health: None,
             scheduler: None,
@@ -134,6 +177,10 @@ impl DecisionsReranker {
     }
 
     fn destination(&self) -> LlmResult<(reqwest::Url, bool)> {
+        if let Some(gateway) = &self.gateway {
+            // Validated at construction: https, or http to a loopback IP.
+            return Ok((gateway.clone(), true));
+        }
         let mut url = reqwest::Url::parse(&self.base_url)
             .map_err(|_| invalid("invalid Decisions destination"))?;
         if !url.username().is_empty()
@@ -172,8 +219,8 @@ impl DecisionsReranker {
     ) -> LlmResult<Vec<RerankScore>> {
         let (url, send_credentials) = self.destination()?;
         let mut request = self.client.post(url).timeout(self.timeout);
-        if send_credentials {
-            request = request.bearer_auth(self.api_key.expose_secret());
+        if send_credentials && let Some(api_key) = &self.api_key {
+            request = request.bearer_auth(api_key.expose_secret());
         }
         let response = request
             .header("content-type", "application/json")
@@ -194,7 +241,14 @@ impl DecisionsReranker {
         let response: Response =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid Decisions response"))?;
         if response.model != self.model {
-            return Err(invalid("Decisions model mismatch"));
+            if self.gateway.is_none() {
+                return Err(invalid("Decisions model mismatch"));
+            }
+            tracing::debug!(
+                requested = %self.model,
+                resolved = ?truncate_prompt_value(&response.model, 128),
+                "Decisions gateway resolved the model alias"
+            );
         }
         *reported_usage = response.usage.map(validate_usage).transpose()?;
         // Decode answers after the trusted envelope, so an invalid answer still counts usage.
@@ -278,40 +332,66 @@ impl Reranker for DecisionsReranker {
             Some(scheduler) => Some(scheduler.acquire(LlmWorkload::Rerank, None).await),
             None => None,
         };
-        let mut recording = RerankRecording {
-            health: self.health.as_ref(),
-            started: Instant::now(),
-            estimated_input_tokens: 0,
-            reported_usage: None,
-            finished: false,
-        };
+        let mut recording = RerankRecording::start(self.health.as_ref());
         let result = async {
             let bytes = self.request(query, candidates)?;
-            recording.estimated_input_tokens =
-                u64::try_from(bytes.len()).unwrap_or(u64::MAX).div_ceil(4);
+            recording.estimate_input(&bytes);
             self.execute(bytes, candidates, &mut recording.reported_usage)
                 .await
         }
         .await;
-        if let Some(health) = recording.health {
-            health.record_rerank_result(
-                recording.started.elapsed(),
-                recording.estimated_input_tokens,
-                &result,
-                recording.reported_usage,
-            );
-        }
-        recording.finished = true;
+        recording.finish(&result);
         result
     }
 }
 
-struct RerankRecording<'a> {
+/// Records one direct rerank call in the native rerank workload, including a
+/// call the stage cancels on its deadline (recorded on drop).
+pub(crate) struct RerankRecording<'a> {
     health: Option<&'a ProviderHealth>,
     started: Instant,
     estimated_input_tokens: u64,
-    reported_usage: Option<Usage>,
+    pub(crate) reported_usage: Option<Usage>,
     finished: bool,
+}
+
+impl<'a> RerankRecording<'a> {
+    pub(crate) fn start(health: Option<&'a ProviderHealth>) -> Self {
+        Self {
+            health,
+            started: Instant::now(),
+            estimated_input_tokens: 0,
+            reported_usage: None,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn estimate_input(&mut self, request: &[u8]) {
+        self.estimated_input_tokens = u64::try_from(request.len()).unwrap_or(u64::MAX).div_ceil(4);
+    }
+
+    pub(crate) fn finish<T>(&mut self, result: &LlmResult<T>) {
+        if let Some(health) = self.health {
+            health.record_rerank_result(
+                self.started.elapsed(),
+                self.estimated_input_tokens,
+                result,
+                self.reported_usage,
+            );
+        }
+        self.finished = true;
+    }
+}
+
+/// HTTP client for direct rerank calls: no proxy (a loopback destination
+/// must never be routed through an inherited proxy), no redirects (a
+/// credential never follows one), no retries.
+pub(crate) fn direct_client() -> LlmResult<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?)
 }
 
 impl Drop for RerankRecording<'_> {
@@ -332,10 +412,10 @@ impl Drop for RerankRecording<'_> {
     }
 }
 
-fn invalid(message: &'static str) -> LlmError {
+pub(crate) fn invalid(message: &'static str) -> LlmError {
     LlmError::UnexpectedShape(message.into())
 }
-fn unit(value: f64) -> bool {
+pub(crate) fn unit(value: f64) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
 }
 

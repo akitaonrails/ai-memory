@@ -18,7 +18,9 @@ import {
   array,
   bool,
   briefing,
+  flag,
   handoff,
+  handoffMetadata,
   list,
   message,
   nullableStr,
@@ -58,10 +60,14 @@ import type {
   ExploreResult,
   FeedbackArgs,
   FeedbackResult,
+  HandoffHistoryArgs,
+  HandoffHistoryResult,
   ListHandoffsArgs,
   ListHandoffsResult,
   ListMessagesArgs,
   ListMessagesResult,
+  MessageReceipt,
+  MessageReceiptArgs,
   ObservationsArgs,
   ObservationsResult,
   Page,
@@ -142,38 +148,53 @@ function existingTargetWire(
 }
 
 /** The metadata a page's frontmatter carries, in write-argument form. */
-function metadataFromFrontmatter(frontmatter: Raw): PageMetadata {
+function metadataFromFrontmatter(frontmatter: Raw, change: PageChange): PageMetadata {
   const meta: PageMetadata = {};
-  const text = (key: string): string | undefined => {
-    const value = frontmatter[key];
-    return typeof value === "string" ? value : undefined;
+  // A whole-page write clears omitted fields. Only an explicit replacement
+  // or removal lets us skip a value we cannot send back to the server.
+  const checkOmission = (field: keyof PageMetadata, value: unknown): void => {
+    if (value !== undefined && value !== null && change[field] === undefined) {
+      throw new ProtocolError(
+        `pages.update cannot preserve ${field}. Replace it or clear it explicitly with null.`,
+      );
+    }
   };
-  const texts = (key: string): string[] | undefined => {
+  const text = (field: keyof PageMetadata, key: string = field): string | undefined => {
     const value = frontmatter[key];
-    return Array.isArray(value) && value.every((item) => typeof item === "string")
-      ? (value as string[])
-      : undefined;
+    if (typeof value === "string") return value;
+    checkOmission(field, value);
+    return undefined;
+  };
+  const texts = (field: keyof PageMetadata, key: string = field): string[] | undefined => {
+    const value = frontmatter[key];
+    if (field === "appliesTo" && typeof value === "string") return [value];
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value;
+    checkOmission(field, value);
+    return undefined;
   };
   const title = text("title");
   if (title !== undefined) meta.title = title;
   const tier = text("tier");
-  if (tier !== undefined && TIERS.includes(tier)) meta.tier = tier as Tier;
+  if (tier !== undefined) {
+    if (TIERS.includes(tier)) meta.tier = tier as Tier;
+    else checkOmission("tier", tier);
+  }
   const tags = texts("tags");
   if (tags !== undefined) meta.tags = tags;
-  if (frontmatter["pinned"] === true) meta.pinned = true;
+  const pinned = frontmatter["pinned"];
+  if (pinned === true) meta.pinned = true;
+  else if (pinned !== false) checkOmission("pinned", pinned);
   const kind = text("kind");
   if (kind !== undefined) meta.kind = kind;
   const entities = texts("entities");
   if (entities !== undefined) meta.entities = entities;
   const abstractText = text("abstract");
   if (abstractText !== undefined) meta.abstract = abstractText;
-  const expiresAt = text("expires_at");
+  const expiresAt = text("expiresAt", "expires_at");
   if (expiresAt !== undefined) meta.expiresAt = expiresAt;
-  const appliesTo = texts("applies_to");
-  const singleStack = text("applies_to");
+  const appliesTo = texts("appliesTo", "applies_to");
   if (appliesTo !== undefined) meta.appliesTo = appliesTo;
-  else if (singleStack !== undefined) meta.appliesTo = [singleStack];
-  const enforcedBy = text("enforced_by");
+  const enforcedBy = text("enforcedBy", "enforced_by");
   if (enforcedBy !== undefined) meta.enforcedBy = enforcedBy;
   const relations = frontmatter["relations"];
   if (relations !== null && typeof relations === "object" && !Array.isArray(relations)) {
@@ -182,9 +203,13 @@ function metadataFromFrontmatter(frontmatter: Raw): PageMetadata {
       const targets = (relations as Record<string, unknown>)[name];
       if (Array.isArray(targets) && targets.every((item) => typeof item === "string")) {
         kept[name] = targets as string[];
+      } else {
+        checkOmission("relations", targets);
       }
     }
     if (Object.keys(kept).length > 0) meta.relations = kept;
+  } else {
+    checkOmission("relations", relations);
   }
   const sourceFiles = frontmatter["source_files"];
   if (
@@ -201,6 +226,8 @@ function metadataFromFrontmatter(frontmatter: Raw): PageMetadata {
       path: item["path"] as string,
       commit: item["commit"] as string,
     }));
+  } else {
+    checkOmission("sourceFiles", sourceFiles);
   }
   return meta;
 }
@@ -370,6 +397,7 @@ export class PagesNamespace {
   /**
    * Atomically patch an existing page by Markdown heading while preserving
    * all frontmatter. Every edit is resolved against the same base version.
+   * `pinned` pins or unpins the page, with or without edits.
    */
   async patch(args: PatchPageArgs, options?: CallOptions): Promise<PatchPageResult> {
     const where = "pages.patch";
@@ -380,10 +408,14 @@ export class PagesNamespace {
     const scope = a.global === true ? undefined : this.#core.scope(a.scope, where);
     requireText(a.path, "path", where);
     requireText(a.expectedPageId, "expectedPageId", where);
-    if (!Array.isArray(a.edits) || a.edits.length === 0) {
-      throw new ArgumentError(`${where}: edits must be a non-empty array`);
+    if (a.pinned !== undefined && typeof a.pinned !== "boolean") {
+      throw new ArgumentError(`${where}: pinned must be a boolean`);
     }
-    const edits = a.edits.map((edit: PagePatchEdit, index: number) => {
+    const rawEdits = a.edits ?? [];
+    if (!Array.isArray(rawEdits) || (rawEdits.length === 0 && a.pinned === undefined)) {
+      throw new ArgumentError(`${where}: edits must be a non-empty array unless pinned is set`);
+    }
+    const edits = rawEdits.map((edit: PagePatchEdit, index: number) => {
       const item = argsObject(edit, `${where}.edits[${index}]`);
       requireText(item.op, "op", `${where}.edits[${index}]`);
       if (typeof item.content !== "string") {
@@ -417,6 +449,7 @@ export class PagesNamespace {
         path: a.path,
         expected_page_id: a.expectedPageId,
         edits,
+        pinned: a.pinned,
       }),
       true,
       options,
@@ -533,7 +566,9 @@ export class PagesNamespace {
    * Read a page, apply `change`, and write it back only if nobody changed it
    * in between (`expectedPageId`). The page's current metadata (title, tier,
    * tags, pinned, kind, entities, abstract, relations, TTL, source files) is carried over
-   * unless `change` sets it; `null` clears a field.
+   * unless `change` sets it. Use `null` to clear a field. If a supported field
+   * has an incompatible type, the update throws {@link ProtocolError} before
+   * writing unless `change` replaces or clears that field.
    *
    * One attempt, no retry: on a concurrent change it throws
    * {@link PreconditionFailedError} and writes nothing, so the caller can
@@ -574,13 +609,15 @@ export class PagesNamespace {
     if (delta === null || typeof delta !== "object" || Array.isArray(delta)) {
       throw new ArgumentError(`${where}: change must return an object`);
     }
-    const merged: Record<string, unknown> = { ...metadataFromFrontmatter(current.frontmatter) };
-    for (const [key, value] of Object.entries(delta)) {
-      if (key === "body") continue;
+    const { body: newBody, ...fields } = delta;
+    const merged: Record<string, unknown> = {
+      ...metadataFromFrontmatter(current.frontmatter, fields),
+    };
+    for (const [key, value] of Object.entries(fields)) {
       if (value === null) delete merged[key];
       else if (value !== undefined) merged[key] = value;
     }
-    const body = delta.body ?? current.body;
+    const body = newBody ?? current.body;
     return this.write(
       { ...(merged as PageMetadata), path: current.path, body, expectedPageId: current.pageId, scope },
       callOptions,
@@ -631,9 +668,46 @@ export class HandoffsNamespace {
     };
   }
 
-  /** List open handoffs without claiming any. Calls `memory_handoff_list`. */
+  /**
+   * List handoffs without claiming any: open ones by default, or another
+   * `state` with paging. Calls `memory_handoff_list`.
+   */
   async list(args?: ListHandoffsArgs, options?: CallOptions): Promise<ListHandoffsResult> {
-    const where = "handoffs.list";
+    const o = await this.#listWire("handoffs.list", args, false, options);
+    const newer = o["newer_unended_session"];
+    return {
+      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoff),
+      newerUnendedSession:
+        newer === undefined || newer === null
+          ? undefined
+          : sessionActivity(newer, "memory_handoff_list.newer_unended_session"),
+      hasMore: o["has_more"] === true,
+      nextAfter: optStr(o, "next_after", "memory_handoff_list"),
+      raw: o,
+    };
+  }
+
+  /**
+   * Read handoff lifecycle metadata (who wrote and who claimed each one)
+   * without any summary, path or owner text, and without claiming anything.
+   * Calls `memory_handoff_list` with `metadata_only=true`.
+   */
+  async history(args?: HandoffHistoryArgs, options?: CallOptions): Promise<HandoffHistoryResult> {
+    const o = await this.#listWire("handoffs.history", args, true, options);
+    return {
+      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoffMetadata),
+      hasMore: o["has_more"] === true,
+      nextAfter: optStr(o, "next_after", "memory_handoff_list"),
+      raw: o,
+    };
+  }
+
+  async #listWire(
+    where: string,
+    args: ListHandoffsArgs | undefined,
+    metadataOnly: boolean,
+    options: CallOptions | undefined,
+  ): Promise<Raw> {
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
     const decoded = await this.#core.invoke(
@@ -642,20 +716,15 @@ export class HandoffsNamespace {
         ...scopeWire(scope),
         any_owner: a.anyOwner === true ? true : undefined,
         limit: a.limit,
+        state: a.state,
+        accepted_by_session: a.acceptedBySession,
+        after: a.after,
+        metadata_only: metadataOnly ? true : undefined,
       }),
       false,
       options,
     );
-    const o = record(decoded, "memory_handoff_list");
-    const newer = o["newer_unended_session"];
-    return {
-      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoff),
-      newerUnendedSession:
-        newer === undefined || newer === null
-          ? undefined
-          : sessionActivity(newer, "memory_handoff_list.newer_unended_session"),
-      raw: o,
-    };
+    return record(decoded, "memory_handoff_list");
   }
 
   /**
@@ -752,12 +821,21 @@ export class MessagesNamespace {
     const to = validateScope(a.to, `${where} to`);
     const from = this.#core.scope(a.from, `${where} from`);
     requireText(a.body, "body", where);
+    if (a.expiresAt !== undefined) requireText(a.expiresAt, "expiresAt", where);
+    if (a.toEnvironment !== undefined) requireText(a.toEnvironment, "toEnvironment", where);
+    if (a.broadcast === true && a.toSession !== undefined) {
+      throw new ArgumentError(`${where}: broadcast cannot be combined with toSession`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_send",
       wire({
         to_workspace: to.workspace,
         to_project: to.project,
         to_agent: a.toAgent,
+        to_session: a.toSession,
+        to_environment: a.toEnvironment,
+        expires_at: a.expiresAt,
+        broadcast: a.broadcast === true ? true : undefined,
         from_workspace: from.workspace,
         from_project: from.project,
         from_agent: a.fromAgent,
@@ -765,6 +843,7 @@ export class MessagesNamespace {
         subject: a.subject,
         nature: a.nature,
         evidence: a.evidence,
+        intent: a.intent,
       }),
       true,
       options,
@@ -772,6 +851,9 @@ export class MessagesNamespace {
     const o = record(decoded, "memory_message_send");
     return {
       messageId: str(o, "message_id", "memory_message_send"),
+      expiresAt: nullableStr(o, "expires_at", "memory_message_send"),
+      broadcast: flag(o, "broadcast"),
+      toEnvironment: nullableStr(o, "to_environment", "memory_message_send"),
       ...truncation(o),
       raw: o,
     };
@@ -786,14 +868,72 @@ export class MessagesNamespace {
       throw new ArgumentError(`${where}: box must be "inbox" or "outbox"`);
     }
     if (a.afterId !== undefined) requireText(a.afterId, "afterId", where);
+    if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    if (a.environment !== undefined) requireText(a.environment, "environment", where);
+    if (
+      a.claimableOnly !== true &&
+      (a.agent !== undefined || a.sessionId !== undefined || a.environment !== undefined)
+    ) {
+      throw new ArgumentError(`${where}: agent, sessionId and environment need claimableOnly`);
+    }
+    if (a.claimableOnly === true && a.box === "outbox") {
+      throw new ArgumentError(`${where}: claimableOnly applies to the inbox only`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_list",
-      wire({ ...scopeWire(scope), box: a.box, limit: a.limit, after_id: a.afterId }),
+      wire({
+        ...scopeWire(scope),
+        box: a.box,
+        limit: a.limit,
+        after_id: a.afterId,
+        claimable_only: a.claimableOnly === true ? true : undefined,
+        agent: a.agent,
+        session_id: a.sessionId,
+        environment: a.environment,
+      }),
       false,
       options,
     );
     const o = record(decoded, "memory_message_list");
     return { messages: requiredList(o, "messages", "memory_message_list", message), raw: o };
+  }
+
+  /**
+   * Whether this session claimed `messageId`, for a pop whose response was
+   * lost. Read-only: it claims nothing and returns no body. Calls
+   * `memory_message_list` with `receipt_for`.
+   */
+  async receipt(args: MessageReceiptArgs, options?: CallOptions): Promise<MessageReceipt> {
+    const where = "messages.receipt";
+    const a = argsObject(args, where);
+    const scope = this.#core.scope(a.scope, where);
+    requireText(a.messageId, "messageId", where);
+    if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    const decoded = await this.#core.invoke(
+      "memory_message_list",
+      wire({
+        ...scopeWire(scope),
+        receipt_for: a.messageId,
+        agent: a.agent,
+        session_id: a.sessionId,
+      }),
+      false,
+      options,
+    );
+    const o = record(decoded, "memory_message_list");
+    const r = record(o["receipt"], "memory_message_list.receipt");
+    const result = str(r, "result", "memory_message_list.receipt");
+    if (result !== "claimed_by_caller" && result !== "unknown") {
+      throw new ProtocolError(`memory_message_list.receipt: unexpected result ${result}`);
+    }
+    return {
+      messageId: str(r, "message_id", "memory_message_list.receipt"),
+      result,
+      claimedAt: optStr(r, "claimed_at", "memory_message_list.receipt"),
+      raw: o,
+    };
   }
 
   /**
@@ -806,9 +946,17 @@ export class MessagesNamespace {
     const scope = this.#core.scope(a.scope, where);
     if (a.messageId !== undefined) requireText(a.messageId, "messageId", where);
     if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    if (a.environment !== undefined) requireText(a.environment, "environment", where);
     const decoded = await this.#core.invoke(
       "memory_message_pop",
-      wire({ ...scopeWire(scope), message_id: a.messageId, agent: a.agent }),
+      wire({
+        ...scopeWire(scope),
+        message_id: a.messageId,
+        agent: a.agent,
+        session_id: a.sessionId,
+        environment: a.environment,
+      }),
       true,
       options,
     );
@@ -1078,6 +1226,7 @@ export class AiMemoryClient {
         recent_pages_limit: a.recentPagesLimit,
         recent_sessions_limit: a.recentSessionsLimit,
         settled_first: a.settledFirst === true ? true : undefined,
+        include_lease_state: a.includeLeaseState === true ? true : undefined,
       }),
       false,
       options,

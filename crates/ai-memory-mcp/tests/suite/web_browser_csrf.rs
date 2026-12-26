@@ -53,6 +53,7 @@ async fn fixture() -> (TempDir, Router, Browser) {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

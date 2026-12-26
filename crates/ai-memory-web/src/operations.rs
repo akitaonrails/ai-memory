@@ -5,7 +5,7 @@ use crate::templates::{
     project_href, session_href, short_id,
 };
 use ai_memory_core::AgentKind;
-use ai_memory_store::{AgentUsage, SessionSummary, TokenUsageReport};
+use ai_memory_store::{AgentUsage, SessionSummary, TokenCallView, TokenUsageReport};
 
 pub(crate) struct AgentCard {
     pub kind: String,
@@ -122,7 +122,7 @@ fn query_offset<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usi
     value.parse().map_err(serde::de::Error::custom)
 }
 
-fn usage_time(value: &str) -> Result<Option<i64>, axum::http::StatusCode> {
+fn usage_time(value: &str) -> Result<Option<jiff::Timestamp>, axum::http::StatusCode> {
     if value.is_empty() {
         return Ok(None);
     }
@@ -137,15 +137,20 @@ fn usage_time(value: &str) -> Result<Option<i64>, axum::http::StatusCode> {
     };
     normalized
         .parse::<jiff::Timestamp>()
-        .map(|t| Some(t.as_microsecond()))
+        .map(Some)
         .map_err(|_| axum::http::StatusCode::BAD_REQUEST)
+}
+
+// Stored calls have whole microseconds. Both >= from and < until need the
+// ceiling. Jiff truncates toward zero, already the ceiling before the epoch.
+fn usage_boundary_us(t: jiff::Timestamp) -> i64 {
+    t.as_microsecond() + i64::from(t.subsec_nanosecond() % 1_000 > 0)
 }
 
 fn usage_time_input(value: &str) -> String {
     usage_time(value)
         .ok()
         .flatten()
-        .and_then(|us| jiff::Timestamp::from_microsecond(us).ok())
         .map(|t| t.to_string().trim_end_matches('Z').to_owned())
         .unwrap_or_default()
 }
@@ -186,11 +191,9 @@ impl UsageQuery {
                     .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?,
             )
         };
-        let from_us = usage_time(&self.calls_from)?;
-        let until_us = usage_time(&self.calls_until)?;
-        if from_us
-            .zip(until_us)
-            .is_some_and(|(from, until)| from >= until)
+        let from = usage_time(&self.calls_from)?;
+        let until = usage_time(&self.calls_until)?;
+        if from.zip(until).is_some_and(|(from, until)| from >= until)
             || self.calls_model.chars().count() > 128
             || self.calls_turn.len() > 128
             || self.calls_tool.chars().count() > 128
@@ -205,8 +208,8 @@ impl UsageQuery {
             model,
             agent,
             session_id,
-            from_us,
-            until_us,
+            from_us: from.map(usage_boundary_us),
+            until_us: until.map(usage_boundary_us),
             turn_id: (!self.calls_turn.is_empty()).then(|| self.calls_turn.clone()),
             tool: (!self.calls_tool.is_empty()).then(|| self.calls_tool.clone()),
         })
@@ -259,6 +262,68 @@ pub(crate) fn response_suffix(fields: &[(&str, String)]) -> String {
     suffix
 }
 
+/// Why a measured response stands out, as the usage panel's Signal column and
+/// the `/api/v1` usage routes both report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageSignal {
+    /// More than three times the mean response, once five or more are measured.
+    AboveAverage,
+    /// 100,000 or more context tokens (input plus cache).
+    LargeContext,
+    /// 20,000 or more output tokens.
+    LongOutput,
+}
+
+impl UsageSignal {
+    /// Stable wire name.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::AboveAverage => "above_3x_average",
+            Self::LargeContext => "large_context",
+            Self::LongOutput => "long_output",
+        }
+    }
+
+    /// The dashboard's label.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AboveAverage => "Above 3× average",
+            Self::LargeContext => "Large context",
+            Self::LongOutput => "Long output",
+        }
+    }
+}
+
+/// Mean tokens per measured response across the whole report, cache included.
+pub(crate) fn usage_mean(report: &TokenUsageReport) -> u64 {
+    (report.input + report.cache_read + report.cache_write + report.output)
+        .checked_div(report.call_count)
+        .unwrap_or(0)
+}
+
+/// Every token one response used, cache included.
+pub(crate) fn usage_call_total(call: &TokenCallView) -> u64 {
+    call.input + call.cache_read + call.cache_write + call.output
+}
+
+/// The strongest signal for one response, if any.
+pub(crate) fn usage_signal(
+    call_count: u64,
+    mean: u64,
+    call: &TokenCallView,
+) -> Option<UsageSignal> {
+    let context = call.input + call.cache_read + call.cache_write;
+    if call_count >= 5 && usage_call_total(call) > mean.saturating_mul(3) {
+        Some(UsageSignal::AboveAverage)
+    } else if context >= 100_000 {
+        Some(UsageSignal::LargeContext)
+    } else if call.output >= 20_000 {
+        Some(UsageSignal::LongOutput)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn usage_panel(
     i18n: &ai_memory_core::i18n::Localizer,
     report: TokenUsageReport,
@@ -268,9 +333,7 @@ pub(crate) fn usage_panel(
     base: &str,
 ) -> TokenUsagePanel {
     let input_total = report.input + report.cache_read + report.cache_write;
-    let mean = (input_total + report.output)
-        .checked_div(report.call_count)
-        .unwrap_or(0);
+    let mean = usage_mean(&report);
     let shown = report.calls.len() as u64;
     TokenUsagePanel {
         model: query.calls_model.clone(),
@@ -331,17 +394,9 @@ pub(crate) fn usage_panel(
             .calls
             .into_iter()
             .map(|c| {
-                let context = c.input + c.cache_read + c.cache_write;
-                let total = context + c.output;
-                let signal = if report.call_count >= 5 && total > mean.saturating_mul(3) {
-                    "Above 3× average"
-                } else if context >= 100_000 {
-                    "Large context"
-                } else if c.output >= 20_000 {
-                    "Long output"
-                } else {
-                    "—"
-                };
+                let total = usage_call_total(&c);
+                let signal =
+                    usage_signal(report.call_count, mean, &c).map_or("—", UsageSignal::label);
                 let mut drilldown = query.clone();
                 drilldown.calls_session = c.session_id.clone();
                 drilldown.calls_turn = c.turn_id.clone().unwrap_or_default();
@@ -406,5 +461,37 @@ pub(crate) fn usage_panel(
                 }
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UsageQuery;
+
+    #[test]
+    fn usage_filters_preserve_submicrosecond_boundaries() {
+        let query = |from: &str, until: &str| {
+            UsageQuery {
+                calls_from: from.into(),
+                calls_until: until.into(),
+                ..Default::default()
+            }
+            .store_query()
+        };
+        let start = "1970-01-01T00:00:00.000000001Z";
+        let end = "1970-01-01T00:00:00.000000999Z";
+        let empty = query(start, end).unwrap();
+        assert_eq!((empty.from_us, empty.until_us), (Some(1), Some(1)));
+        assert!(query(end, start).is_err());
+        assert!(query(start, start).is_err());
+
+        let before = query(
+            "1969-12-31T23:59:59.999998999Z",
+            "1969-12-31T23:59:59.999999999Z",
+        )
+        .unwrap();
+        assert_eq!((before.from_us, before.until_us), (Some(-1), Some(0)));
+        let exact = query("1969-12-31T23:59:59.999999Z", "1970-01-01T00:00:00.000001Z").unwrap();
+        assert_eq!((exact.from_us, exact.until_us), (Some(-1), Some(1)));
     }
 }

@@ -1,15 +1,16 @@
 # Interface languages
 
-The built-in web interface and human CLI output support English (`en`) and
-Brazilian Portuguese (`pt-BR`). English remains the CLI default.
-A regional tag selects its language's one catalog, wherever a language is
-read: `en-AU` or `en_CA.UTF-8` gives English, and `pt-PT` gives Brazilian
-Portuguese.
+The built-in web interface and human CLI output support English (`en`),
+Brazilian Portuguese (`pt-BR`) and Argentine Spanish (`es-AR`). English remains
+the CLI default. A regional tag selects its language's one catalog, wherever a
+language is read: `en-AU` or `en_CA.UTF-8` gives English, `pt-PT` gives
+Brazilian Portuguese, and every Spanish locale (`es`, `es-MX`, `es_ES.UTF-8` and
+so on) gets the `es-AR` catalog.
 
 ```sh
 ai-memory --language pt-BR status
-ai-memory --language pt-BR --help
-AI_MEMORY_LANGUAGE=pt-BR ai-memory doctor
+ai-memory --language es-AR --help
+AI_MEMORY_LANGUAGE=es-AR ai-memory doctor
 ```
 
 For a persistent terminal preference, set the top-level `language = "pt-BR"`
@@ -18,6 +19,12 @@ the config file, then English. Help and argument-validation errors work before
 configuration is loaded, so they use the flag or environment preference.
 A `--language` after the harness in `ai-memory run` belongs to that harness,
 just like its other native arguments.
+
+The Docker and Podman wrappers pass `AI_MEMORY_LANGUAGE` to the helper
+container. You can also put `--language` before a command. For example,
+`ai-memory --language pt-BR show` still discovers projects on the host,
+and `ai-memory --language es-AR backup --to /tmp/snapshot.tar.gz` writes
+the archive to the host path.
 
 The web interface negotiates `Accept-Language` on each request. The language
 selector saves an `ai_memory_language` preference cookie scoped to the
@@ -32,9 +39,10 @@ it to its setup child.
 Localize application-owned interface text, accessible labels, human reports,
 confirmation questions, help, and explanatory error messages. Keep command
 names, flags, identifiers, paths and copied commands intact. Confirmation
-prompts in Portuguese accept `s`/`sim` and `y`/`yes`. A prompt that must
-recognize a refusal, such as the `--yolo` warning, also declines `não`/`nao`
-next to `n`/`no`.
+prompts accept the same answers in every language: `y`/`yes`, Portuguese
+`s`/`sim` and Spanish `s`/`si`/`sí`, in any case. A prompt that must recognize
+a refusal, such as the `--yolo` warning, also declines `não`/`nao` next to
+`n`/`no`, which already covers Spanish.
 
 Do not translate JSON keys or values, MCP payloads, stored pages, conversation
 content, generated agent instructions, generated configuration files, log event
@@ -55,13 +63,15 @@ session history always stay verbatim.
 
 ### Known gaps
 
-These strings still appear in English under `pt-BR`:
+These strings still appear in English under `pt-BR` and `es-AR`:
 
 - Text assembled at runtime and passed along by value, so it never reaches the
   catalog as a known template. The `--jail` summary and the web's invalid-URL
   errors, such as `invalid session id`, are examples. The drift test only sees
   format-string literals, so it does not catch this kind of message.
 - Log output (`tracing`), by design.
+- The bundled guides in the web documentation pages. They have a Portuguese
+  version but no Spanish one, so `es-AR` shows the English text.
 
 ## Catalogs and ownership
 
@@ -142,7 +152,8 @@ selectors.
 
 Copy all five English resources into a new BCP 47 language directory, translate
 them, then register the tag, accepted aliases and embedded resources in
-`ai-memory-core::i18n`. Add the language to the browser selector. Preserve the
+`ai-memory-core::i18n`. Add the language to the browser selector and the
+`upgrade` locale checks in `bin/ai-memory` and `bin/ai-memory.ps1`. Preserve the
 parameters in each message; use Fluent selectors for the language's plural
 forms. Keep technical tokens inside translated prose unchanged.
 
@@ -167,5 +178,5 @@ Tests validate Fluent syntax, duplicate IDs, language parity, parameter parity,
 CLI help drift, CLI diagnostic coverage, language negotiation and isolation,
 script escaping, selectors that do not depend on translated text, unchanged
 API responses, and the administrative gate with Portuguese HTML. When changing
-browser messages, inspect rendered pages in both languages and check keyboard
+browser messages, inspect rendered pages in every language and check keyboard
 navigation, labels, long text and the small-screen layout.

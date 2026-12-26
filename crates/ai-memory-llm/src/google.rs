@@ -30,6 +30,7 @@ pub struct GoogleEmbedder {
     dim: u32,
     /// True when the model id contains `embedding-2` (task prefixes in text).
     embedding_v2: bool,
+    timeout: Duration,
 }
 
 impl GoogleEmbedder {
@@ -40,7 +41,6 @@ impl GoogleEmbedder {
     pub fn new(api_key: SecretString, model: impl Into<String>, dim: u32) -> LlmResult<Self> {
         let client = reqwest::Client::builder()
             .redirect(crate::redirect::same_origin_redirects())
-            .timeout(Duration::from_secs(120))
             .build()?;
         let model = normalize_model_id(model.into());
         let embedding_v2 = model.contains("embedding-2");
@@ -51,7 +51,16 @@ impl GoogleEmbedder {
             model,
             dim,
             embedding_v2,
+            timeout: crate::embedding::DEFAULT_EMBEDDER_TIMEOUT,
         })
+    }
+
+    /// Override the per-request timeout (default
+    /// [`crate::embedding::DEFAULT_EMBEDDER_TIMEOUT`], 120s).
+    #[must_use]
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout = Duration::from_secs(secs);
+        self
     }
 
     /// Override API host (tests).
@@ -99,6 +108,7 @@ impl GoogleEmbedder {
             let resp = self
                 .client
                 .post(&url)
+                .timeout(self.timeout)
                 .header("x-goog-api-key", self.api_key.expose_secret())
                 .json(&body)
                 .send()
@@ -229,6 +239,14 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[test]
+    fn google_embedder_defaults_to_120s_and_honors_with_timeout_secs() {
+        let embedder = GoogleEmbedder::new(SecretString::from("k"), "m", 8).unwrap();
+        assert_eq!(embedder.timeout, Duration::from_secs(120));
+        let embedder = embedder.with_timeout_secs(13);
+        assert_eq!(embedder.timeout, Duration::from_secs(13));
+    }
 
     #[derive(Clone)]
     struct AssertApiKeyHeader;

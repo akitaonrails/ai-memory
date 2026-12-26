@@ -573,6 +573,10 @@ ai-memory run --yolo claude
   flags on purpose: they would collide with the harness's own flags (Claude
   Code has a `--worktree`). The credential mounts need ai-jail 2.5.0; toggles
   your installed ai-jail lacks are hidden, and naming one is an error.
+  `--jail=protect-git-metadata` (ai-jail 3.8.0) stops the agent writing
+  `.git/hooks`, `.git/config` and `.gitmodules` while it can still commit.
+  It only goes on: `no-protect-git-metadata` is refused, so ai-memory never
+  turns off a protection your own ai-jail config enables.
 - **Connecting back to ai-memory.** The jailed process automatically receives
   the resolved server URL and URL base path, including a remote server from
   `config.toml`. A root bearer read from `config.toml` or
@@ -706,7 +710,8 @@ which has three consequences on a solo server:
   `AI_MEMORY_RUN_AUTOWIRE=false`, so it never rewrites host harness configs
   mounted via `--agent-state`, and auto-wiring preserves existing `mcp-bridge`
   entries instead of downgrading them to static HTTP entries with an inline
-  token. Wire each harness once outside `--jail` (or with
+  token. When a kept bridge points at another server than the configured
+  `server_url`, the launch prints its URL and the file to edit. Wire each harness once outside `--jail` (or with
   `ai-memory install-mcp --client <harness> --apply`) so unjailed runs use
   `bearer_token_file` and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
 

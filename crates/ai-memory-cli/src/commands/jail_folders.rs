@@ -17,6 +17,7 @@ use anyhow::{Context as _, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::Stylize as _;
 use crossterm::{cursor, execute, terminal};
+use unicode_width::UnicodeWidthChar as _;
 
 use super::show::terminal_text;
 
@@ -835,13 +836,10 @@ impl Line {
     }
 }
 
-/// Close enough for the glyphs this picker prints: emoji are double width.
+/// Terminal columns of one character. Folder names can hold wide East Asian
+/// characters, which take two columns like the picker's emoji.
 fn char_columns(character: char) -> usize {
-    if u32::from(character) >= 0x1F300 {
-        2
-    } else {
-        1
-    }
+    character.width().unwrap_or(0)
 }
 
 fn paint_text(text: &str, paint: Paint, color: bool) -> String {
@@ -940,6 +938,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::time::Duration;
+    use unicode_width::UnicodeWidthStr;
 
     struct Fixture {
         _root: tempfile::TempDir,
@@ -1442,6 +1441,30 @@ mod tests {
             let columns: usize = plain.chars().map(char_columns).sum();
             assert!(columns < 20, "{plain:?}");
         }
+    }
+
+    /// A folder name in Chinese or Japanese is two columns per character. A
+    /// line counted by characters wraps, and the redraw leaves old rows behind.
+    #[test]
+    fn jail_folders_render_cuts_wide_folder_names_to_the_terminal_width() {
+        let fs = FakeDirs::default().dir(
+            "/home/u/Projects",
+            &[("日本語のプロジェクトフォルダ", false, 10)],
+        );
+        let state = picker(&fs, &[]);
+        let view = View {
+            width: 20,
+            list_rows: 10,
+            color: false,
+            home: Some(Path::new(HOME)),
+            now: now(),
+        };
+        let lines = state.render(&Localizer::default(), &view);
+        let row = lines
+            .iter()
+            .find(|line| line.contains('日'))
+            .expect("the folder row");
+        assert!(UnicodeWidthStr::width(row.as_str()) < 20, "{row:?}");
     }
 
     fn strip_ansi(text: &str) -> String {

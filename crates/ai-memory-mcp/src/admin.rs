@@ -28,6 +28,8 @@
 //! - `POST /admin/purge-project`  — delete a project's rows and wiki files
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
+//! - `POST /admin/messages/purge` — delete finished (claimed or cancelled)
+//!   agent messages older than a cutoff; a preview unless `confirm` is set.
 //! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
@@ -778,6 +780,7 @@ pub fn admin_router_with_token_tool_retention(
         .route("/admin/messages/send", post(crate::messages::send))
         .route("/admin/messages/pop", post(crate::messages::pop))
         .route("/admin/messages/cancel", post(crate::messages::cancel))
+        .route("/admin/messages/purge", post(handle_purge_messages))
         .route("/admin/pending-writes", get(handle_pending_writes_list))
         .route(
             "/admin/pending-writes/{id}",
@@ -862,6 +865,10 @@ pub fn admin_router_with_token_tool_retention(
         .route(
             "/admin/api-credentials",
             get(handle_list_api_credentials).post(handle_create_api_credential),
+        )
+        .route(
+            "/admin/api-credentials/{id}",
+            patch(handle_rename_api_credential),
         )
         .route(
             "/admin/api-credentials/{id}/rotate",
@@ -3049,6 +3056,7 @@ async fn handle_auto_improve(
         min_session_duration_secs: req.min_session_duration_secs,
         min_confidence: req.min_confidence,
         max_input_tokens: req.max_input_tokens,
+        max_output_tokens: state.auto_improve_review_config.max_output_tokens,
         max_proposals_per_run: req.max_proposals_per_run,
         include_raw_fallback: req.include_raw_fallback,
         // Server-owned like the eval policy: the admin body cannot widen what
@@ -3415,6 +3423,7 @@ async fn stage_auto_improve_report(
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(session_id),
@@ -3557,6 +3566,7 @@ async fn handle_auto_improve_report(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -3683,6 +3693,7 @@ async fn handle_curator(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: state.wiki.sanitizer().clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -3853,6 +3864,93 @@ async fn handle_expire_handoffs(
                 "expired": expired,
                 "workspace": req.workspace,
                 "project": req.project,
+            })),
+        ),
+        Err(e) => internal_err(e.to_string()),
+    }
+}
+
+/// `POST /admin/messages/purge` request body.
+#[derive(Deserialize)]
+struct PurgeMessagesRequest {
+    /// Purge messages that finished (were claimed or cancelled) at least this
+    /// many days ago. Required, at least 1.
+    older_than_days: u32,
+    /// Limit the purge to messages sent from or to this workspace.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// With `workspace`, limit it to messages sent from or to this project.
+    #[serde(default)]
+    project: Option<String>,
+    /// Without `confirm: true` the server only reports what would go.
+    #[serde(default)]
+    confirm: bool,
+    /// Explicit preview override: `dry_run: true` always wins over `confirm: true`.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/messages/purge` — delete claimed and cancelled agent messages
+/// that finished at least `older_than_days` ago (#2694).
+///
+/// Pending and editing messages are never touched. Without `confirm` (or when
+/// `dry_run` is `true`, which always wins over `confirm`) this is a preview
+/// that deletes nothing. Either way the reply names every project the messages
+/// were sent from or to, with how many each would keep: a project left with
+/// none no longer has mail holding it back from the scheduled empty-project
+/// cleanup.
+async fn handle_purge_messages(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<PurgeMessagesRequest>,
+) -> impl IntoResponse {
+    if req.older_than_days == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "older_than_days must be at least 1" })),
+        );
+    }
+    let scope = match (req.workspace.as_deref(), req.project.as_deref()) {
+        (None, None) => ai_memory_store::MessagePurgeScope::All,
+        (Some(workspace), None) => match lookup_ws_no_create(&state, workspace).await {
+            Ok(ws) => ai_memory_store::MessagePurgeScope::Workspace(ws),
+            Err(e) => return e,
+        },
+        (Some(workspace), Some(project)) => {
+            match lookup_ws_proj_no_create(&state, workspace, project).await {
+                Ok((ws, proj)) => ai_memory_store::MessagePurgeScope::Project(ws, proj),
+                Err(e) => return e,
+            }
+        }
+        (None, Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "project requires workspace" })),
+            );
+        }
+    };
+    // Saturating like the other `*_days` windows here: a span past the
+    // timestamp range is "older than anything", not a wrapped future cutoff.
+    let cutoff_us = jiff::Timestamp::now()
+        .as_microsecond()
+        .saturating_sub(i64::from(req.older_than_days).saturating_mul(US_PER_DAY));
+    let dry_run = req.dry_run || !req.confirm;
+    let mode = if dry_run {
+        ai_memory_store::PurgeMode::Preview
+    } else {
+        ai_memory_store::PurgeMode::Commit
+    };
+    match state
+        .writer
+        .purge_finished_messages(scope, cutoff_us, mode)
+        .await
+    {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "dry_run": dry_run,
+                "older_than_days": req.older_than_days,
+                "removed": summary.removed,
+                "projects": summary.projects,
             })),
         ),
         Err(e) => internal_err(e.to_string()),
@@ -4522,8 +4620,12 @@ struct EmbedRequest {
 /// Summary response from `POST /admin/embed`.
 #[derive(Debug, Serialize)]
 pub struct EmbedReport {
-    /// Pages that were actually embedded (zero in dry-run).
+    /// Pages whose body vector was written (zero in dry-run).
     pub embedded: usize,
+    /// Frontmatter `abstract:` vectors written into the L0 abstract stream
+    /// (zero in dry-run). Counted apart from `embedded`, so a page that only
+    /// needed its abstract vector still shows the work done (#3042).
+    pub abstracts_embedded: usize,
     /// Pages skipped because a matching embedding already existed.
     pub skipped: usize,
     /// Pages that failed to embed (read error or provider error).
@@ -4649,6 +4751,7 @@ async fn handle_embed(
 
     let report = EmbedReport {
         embedded: totals.embedded,
+        abstracts_embedded: totals.abstracts_embedded,
         skipped: totals.skipped,
         failed: totals.failed,
         would_embed: totals.would_embed,
@@ -5699,6 +5802,8 @@ struct PurgeProjectRequest {
 pub struct PurgeProjectReport {
     /// Human-readable `workspace/project` label.
     pub label: String,
+    /// Stable id resolved for the purge, so the client can forget its binding.
+    pub project_id: String,
     /// Number of `pages` rows deleted (all versions).
     pub pages_deleted: u64,
     /// Number of `sessions` rows deleted.
@@ -5958,6 +6063,7 @@ async fn handle_purge_project(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -6059,6 +6165,7 @@ async fn purge_project_preview(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -7366,6 +7473,9 @@ pub struct MoveProjectReport {
     pub from: String,
     /// `to_workspace/project` label.
     pub to: String,
+    /// Only a true move keeps the managed project's identity and history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_scope: Option<ai_memory_core::ManagedProjectScope>,
     /// `true` when the destination workspace already held a same-named
     /// project — the copy MERGED into it rather than creating a fresh one.
     pub merged_into_existing: bool,
@@ -7552,6 +7662,12 @@ async fn true_move_project(
     let report = MoveProjectReport {
         from: format!("{}/{}", req.from_workspace, project_name),
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: Some(ai_memory_core::ManagedProjectScope {
+            workspace_id: dst_ws,
+            project_id: src_proj,
+            workspace: req.to_workspace.clone(),
+            project: project_name.to_owned(),
+        }),
         merged_into_existing: false,
         moved_via: "true-move",
         pages_copied: summary.pages_moved,
@@ -9184,6 +9300,7 @@ async fn copy_purge_merge(
         let report = MoveProjectReport {
             from: format!("{}/{}", req.from_workspace, project_name),
             to: format!("{}/{}", req.to_workspace, project_name),
+            moved_scope: None,
             // copy_purge_merge is only reached from the merge branch
             // of handle_move_project; the destination project pre-existed.
             merged_into_existing: true,
@@ -9317,6 +9434,7 @@ async fn copy_purge_merge(
     let report = MoveProjectReport {
         from: label,
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: None,
         // copy_purge_merge is only reached from the merge branch.
         merged_into_existing: true,
         moved_via: "copy-purge",
@@ -9577,6 +9695,13 @@ struct WritePageAdminRequest {
     /// Pin the page so the decay sweep skips it.
     #[serde(default)]
     pinned: bool,
+    /// Reviewed text to keep from redaction in this write only (#2704). Each
+    /// entry works like a `[sanitize].allowlist` entry. Always requires root
+    /// authentication; an invalid entry, or one that reduces no redactions in
+    /// the page, refuses the write. Only this operator route takes it:
+    /// `memory_write_page` and the hook ingress have no such field.
+    #[serde(default)]
+    allow_text: Vec<String>,
 }
 
 fn default_write_tier() -> String {
@@ -9596,6 +9721,45 @@ struct WritePageResponse {
     /// Non-fatal committed promotion manifest/checkpoint failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest_warning: Option<ai_memory_core::repository_identity::ManifestWarning>,
+    /// Redactions `allow_text` kept, by kind. Present whenever the request
+    /// carried `allow_text`, so a client can tell an older server that
+    /// ignored the field from one that applied it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_redactions: Option<Vec<KeptRedaction>>,
+}
+
+/// One redaction kind a `write-page` exemption kept, with how many.
+#[derive(Serialize)]
+struct KeptRedaction {
+    kind: &'static str,
+    count: usize,
+}
+
+/// Every string a write-page request has the wiki sanitize, for the
+/// exemption report: body, title, kind, tags and metadata values.
+fn write_page_texts<'a>(
+    body: &'a str,
+    title: Option<&'a str>,
+    kind: Option<&'a str>,
+    tags: &'a [String],
+    metadata: &'a serde_json::Map<String, serde_json::Value>,
+) -> Vec<&'a str> {
+    fn strings<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+            _ => {}
+        }
+    }
+    let mut texts = vec![body];
+    texts.extend(title);
+    texts.extend(kind);
+    texts.extend(tags.iter().map(String::as_str));
+    metadata
+        .values()
+        .for_each(|value| strings(value, &mut texts));
+    texts
 }
 
 async fn handle_write_page(
@@ -9606,6 +9770,21 @@ async fn handle_write_page(
     headers: HeaderMap,
     Json(req): Json<WritePageAdminRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !req.allow_text.is_empty() {
+        let level = level_ext
+            .as_ref()
+            .map(|axum::Extension(level)| *level)
+            .unwrap_or(ai_memory_core::AuthLevel::Anonymous);
+        level
+            .authorize(ai_memory_core::Capability::RedactionExemption, true)
+            .map_err(|e| {
+                (
+                    authz_status(e),
+                    Json(serde_json::json!({ "error": e.message() })),
+                )
+            })?;
+    }
+
     let metadata = req.metadata.into_frontmatter().map_err(|e| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -9644,6 +9823,41 @@ async fn handle_write_page(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+
+    // A reviewed exemption from redaction, for this write only (#2704).
+    // Checked before the scope exists, so a refused value creates nothing.
+    // Raw `allow_text` entries are never written to tracing logs.
+    let exemption = if req.allow_text.is_empty() {
+        None
+    } else {
+        let allow_text = ai_memory_core::validate_allow_text(&req.allow_text).map_err(|err| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": err.message() })),
+            )
+        })?;
+        let texts = write_page_texts(
+            &req.body,
+            req.title.as_deref(),
+            req.kind.as_deref(),
+            &req.tags,
+            &metadata,
+        );
+        let sanitizer = state.wiki.sanitizer();
+        let report = sanitizer.exemption_report(&allow_text, &texts);
+        if !report.unmatched.is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "allow_text keeps no redaction in this page: {}",
+                        report.unmatched.join(", ")
+                    )
+                })),
+            ));
+        }
+        Some((sanitizer.with_extra_allowlist(&allow_text), report.kept))
+    };
 
     let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
     let (ws, proj) = target.scope.as_tuple();
@@ -9694,8 +9908,17 @@ async fn handle_write_page(
         None
     };
 
-    let page_id = state
-        .wiki
+    // The exemption rides on a copy of the wiki that shares its locks, writer
+    // and git checkout; `state.wiki` keeps sanitizing every other write.
+    let exempt_wiki;
+    let wiki = match &exemption {
+        Some((sanitizer, _)) => {
+            exempt_wiki = state.wiki.clone().with_sanitizer(sanitizer.clone());
+            &exempt_wiki
+        }
+        None => &state.wiki,
+    };
+    let page_id = wiki
         .write_page(WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -9715,16 +9938,31 @@ async fn handle_write_page(
         .map_err(|e| {
             with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
         })?;
-    let checkpoint = checkpoint_or_warn(
-        &state.wiki,
-        format!(
-            "write-page {}/{}: {}",
-            req.workspace,
-            req.project,
-            path.as_str()
-        ),
-    )
-    .await;
+    let kept_redactions = exemption.map(|(_, kept)| {
+        kept.into_iter()
+            .map(|(kind, count)| KeptRedaction { kind, count })
+            .collect::<Vec<_>>()
+    });
+    let mut message = format!(
+        "write-page {}/{}: {}",
+        req.workspace,
+        req.project,
+        path.as_str()
+    );
+    // Page history records that reviewed text skipped redaction, so a later
+    // reader knows it was kept on purpose rather than missed.
+    if let Some(kept) = &kept_redactions {
+        let kinds: Vec<String> = kept
+            .iter()
+            .map(|k| format!("{} x{}", k.kind, k.count))
+            .collect();
+        if kinds.is_empty() {
+            message.push_str(" (--allow-text)");
+        } else {
+            message.push_str(&format!(" (--allow-text kept: {})", kinds.join(", ")));
+        }
+    }
+    let checkpoint = checkpoint_or_warn(&state.wiki, message).await;
 
     Ok((
         StatusCode::OK,
@@ -9734,6 +9972,7 @@ async fn handle_write_page(
                 path: path.to_string(),
                 checkpoint,
                 manifest_warning,
+                kept_redactions,
             })
             .unwrap_or_else(|_| serde_json::json!({})),
         ),
@@ -9872,11 +10111,21 @@ struct CreateUserRequest {
     role: Option<ai_memory_core::UserRole>,
 }
 
+/// Distinguish an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) so PATCH requests can clear optional user fields.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchUserRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     email: Option<Option<String>>,
     #[serde(default)]
     role: Option<ai_memory_core::UserRole>,
@@ -9885,6 +10134,11 @@ struct PatchUserRequest {
 #[derive(Debug, Deserialize)]
 struct CreateApiCredentialRequest {
     username: String,
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameApiCredentialRequest {
     label: String,
 }
 
@@ -10058,10 +10312,17 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    // Same rules as creating a user; `Some(None)` is an explicit clear.
+    let name = req.name.map(ai_memory_core::normalize_user_name);
+    let email = req
+        .email
+        .map(ai_memory_core::normalize_user_email)
+        .transpose()
+        .map_err(|e| validation_error(e.to_string()))?;
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
-        .patch_user(user.id, req.name, req.email, req.role)
+        .patch_user(user.id, name, email, req.role)
         .await
         .map_err(map_user_store_err)?;
     let user = state
@@ -10165,6 +10426,7 @@ async fn handle_create_api_credential(
     Json(req): Json<CreateApiCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
     let pepper = require_pepper(&state)?;
     let user = lookup_user_by_username(&state, &req.username).await?;
     let token = ai_memory_store::generate_api_key().map_err(|e| internal_err(e.to_string()))?;
@@ -10175,7 +10437,7 @@ async fn handle_create_api_credential(
         .create_api_credential(
             ai_memory_core::ApiCredentialId::new(),
             user.id,
-            req.label,
+            label.to_owned(),
             token_hash,
             Some(preview),
         )
@@ -10248,6 +10510,46 @@ async fn handle_rotate_api_credential(
             serde_json::to_value(ApiCredentialWithTokenResponse { credential, token })
                 .unwrap_or_default(),
         ),
+    ))
+}
+
+async fn handle_rename_api_credential(
+    State(state): State<Arc<AdminState>>,
+    axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<RenameApiCredentialRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    require_root(level)?;
+    let id: ai_memory_core::ApiCredentialId = id
+        .parse()
+        .map_err(|e: ai_memory_core::MemoryError| validation_error(e.to_string()))?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
+    let renamed = state
+        .writer
+        .rename_api_credential(id, None, label.to_owned())
+        .await
+        .map_err(map_user_store_err)?;
+    let credential = state
+        .reader
+        .find_api_credential(id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no such credential" })),
+            )
+        })?;
+    // The credential exists, so an update that matched nothing means revoked.
+    if !renamed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "credential is revoked" })),
+        ));
+    }
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "credential": credential })),
     ))
 }
 
@@ -11129,6 +11431,7 @@ mod tests {
             ("POST", "/admin/messages/send"),
             ("POST", "/admin/messages/pop"),
             ("POST", "/admin/messages/cancel"),
+            ("POST", "/admin/messages/purge"),
         ] {
             let request = Request::builder()
                 .method(method)
@@ -11172,10 +11475,15 @@ mod tests {
                     to_workspace_id: ws,
                     to_project_id: recipient,
                     to_agent: None,
+                    to_session: None,
                     subject: None,
                     body: "fixture".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
+                    to_environment: None,
                     evidence: None,
+                    expires_at: None,
+                    broadcast: false,
                 })
                 .await
                 .unwrap();
@@ -11734,6 +12042,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11750,6 +12059,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(IdentityKey::User(owner.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11976,6 +12286,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11993,6 +12304,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: Some(IdentityKey::User(user.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -12193,6 +12505,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -13934,6 +14247,7 @@ mod tests {
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -14227,6 +14541,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14389,6 +14704,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14535,6 +14851,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14659,6 +14976,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14765,6 +15083,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14924,6 +15243,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -15019,6 +15339,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -15327,6 +15648,7 @@ mod tests {
             let staged = store
                 .writer
                 .stage_auto_improve_run(StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -17544,6 +17866,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -17859,6 +18182,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -18268,6 +18592,11 @@ mod tests {
             ),
             ("POST", "/admin/users/alice/enable", serde_json::Value::Null),
             ("GET", "/admin/api-credentials", serde_json::Value::Null),
+            (
+                "PATCH",
+                "/admin/api-credentials/some-id",
+                serde_json::json!({"label": "renamed"}),
+            ),
         ]
     }
 
@@ -19913,6 +20242,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_api_credential_validates_and_trims_label() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        let resp = post_create_human_user(&router, "root-token", user).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let uri = "/admin/api-credentials";
+        for label in ["", " \t ", &"x".repeat(129), &"é".repeat(129)] {
+            let req = serde_json::json!({"username": "alice", "label": label});
+            let (status, res) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                res["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+            assert!(res.get("token").is_none());
+        }
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["credentials"].as_array().unwrap().is_empty());
+
+        let req = serde_json::json!({"username": "alice", "label": "  laptop  "});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], "laptop");
+        assert!(created["token"].as_str().unwrap().starts_with("aim_"));
+
+        let max_label = "é".repeat(128);
+        let req = serde_json::json!({"username": "alice", "label": max_label.as_str()});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], max_label);
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let labels: Vec<&str> = listed["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"laptop"));
+        assert!(labels.contains(&max_label.as_str()));
+    }
+
+    #[tokio::test]
     async fn rotate_api_credential_issues_a_distinct_secret() {
         let (_tmp, router) = user_admin_test_router("root-token");
         let _ = post_create_human_user(
@@ -19964,6 +20341,92 @@ mod tests {
         let new_token = json["token"].as_str().unwrap();
         assert!(new_token.starts_with("aim_"));
         assert_ne!(new_token, original_token, "rotate must change the secret");
+    }
+
+    /// Before any user exists the multi-user gate lets every tier through, so
+    /// the handler's own root check is what refuses anonymous and User-level
+    /// callers. Control: root reaches the lookup and gets 404.
+    #[tokio::test]
+    async fn rename_api_credential_requires_root_before_any_user_exists() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let uri = format!(
+            "/admin/api-credentials/{}",
+            ai_memory_core::ApiCredentialId::new()
+        );
+        let body = serde_json::json!({"label": "renamed"});
+        let anonymous = Request::builder()
+            .method("PATCH")
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let anonymous = router.clone().oneshot(anonymous).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        for (token, status) in [
+            ("user-token", StatusCode::FORBIDDEN),
+            ("root-token", StatusCode::NOT_FOUND),
+        ] {
+            let (got, _) = admin_call(&router, "PATCH", &uri, token, Some(body.clone())).await;
+            assert_eq!(got, status, "{token}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_api_credential_renames_any_active_key_for_root_only() {
+        let (_tmp, _store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        post_create_human_user(&router, "root-token", user).await;
+        let body = serde_json::json!({"username": "alice", "label": "before"});
+        let uri = "/admin/api-credentials";
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = created["token"].as_str().unwrap();
+        let uri = format!("{uri}/{}", created["credential"]["id"].as_str().unwrap());
+        let rename = async |uri: &str, bearer: &str, label: &str| {
+            let body = serde_json::json!({ "label": label });
+            admin_call(&router, "PATCH", uri, bearer, Some(body)).await
+        };
+
+        for label in ["", " \t ", &"x".repeat(129)] {
+            let (status, body) = rename(&uri, "root-token", label).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                body["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+        }
+
+        let (status, renamed) = rename(&uri, "root-token", " after ").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut expected = created["credential"].clone();
+        expected["label"] = "after".into();
+        // Exact body: only the label changed, and no token comes back.
+        assert_eq!(renamed, serde_json::json!({ "credential": expected }));
+        assert_eq!(
+            user_token_admin_status(&router, token).await,
+            StatusCode::FORBIDDEN,
+            "the key still authenticates"
+        );
+        // Its bearer is User-level, so it cannot rename any key here.
+        assert_eq!(rename(&uri, token, "self").await.0, StatusCode::FORBIDDEN);
+
+        let unknown = format!(
+            "/admin/api-credentials/{}",
+            ai_memory_core::ApiCredentialId::new()
+        );
+        let (status, body) = rename(&unknown, "root-token", "x").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, serde_json::json!({"error": "no such credential"}));
+
+        let revoke = format!("{uri}/revoke");
+        let (status, _) = admin_call(&router, "POST", &revoke, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = rename(&uri, "root-token", "x").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, serde_json::json!({"error": "credential is revoked"}));
+        let (_, listed) =
+            admin_call(&router, "GET", "/admin/api-credentials", "root-token", None).await;
+        assert_eq!(listed["credentials"][0]["label"], "after");
     }
 
     #[tokio::test]
@@ -20078,6 +20541,97 @@ mod tests {
                 .contains("last recoverable root"),
             "409 body must surface the store InvalidState mapping; got {json:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_user_clears_null_fields_and_validates_name_and_email() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let send_patch = async |user: &str, body: serde_json::Value| {
+            let resp = patch_user(&router, "root-token", user, body).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        };
+        for user in [
+            serde_json::json!({
+                "username": "alice",
+                "name": "Alice Smith",
+                "email": "alice@example.com"
+            }),
+            serde_json::json!({
+                "username": "bob",
+                "email": "bob@example.com"
+            }),
+        ] {
+            let created = post_create_human_user(&router, "root-token", user).await;
+            assert_eq!(created.status(), StatusCode::OK);
+        }
+
+        // Omitting name and email keeps the stored values intact.
+        let body = serde_json::json!({"role": "root"});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice Smith");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+        assert_eq!(json["user"]["role"], "root");
+
+        // Explicit JSON nulls clear the fields as `user patch --name ""` expects.
+        let body = serde_json::json!({"name": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        let body = serde_json::json!({"email": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Non-empty strings are trimmed, and emails are lowercased.
+        let body = serde_json::json!({
+            "name": "  Alice  ",
+            "email": "  Alice@Example.COM  "
+        });
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        // Blank strings normalize to NULL so multiple users do not collide on "".
+        let body = serde_json::json!({"name": "   ", "email": "   "});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert!(json["user"]["email"].is_null());
+
+        let body = serde_json::json!({"email": ""});
+        let (status, json) = send_patch("bob", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Invalid emails are rejected with 400 and leave the stored value intact.
+        let body = serde_json::json!({"email": "alice@example.com"});
+        let (status, _) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in [
+            "not-an-email",
+            "a@b@c",
+            "a b@example.com",
+            "alice\n@example.com",
+            too_long.as_str(),
+        ] {
+            let body = serde_json::json!({"email": bad});
+            let (status, _) = send_patch("alice", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        let body = serde_json::json!({});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["email"], "alice@example.com");
     }
 
     #[tokio::test]

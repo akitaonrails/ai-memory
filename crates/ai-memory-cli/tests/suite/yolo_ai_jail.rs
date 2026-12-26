@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::Command;
 
 use ai_memory_workstream::{
-    JAIL_TOGGLES, JailToggleChoice, ServerReach, ai_jail_contract, ai_jail_support,
+    JAIL_TOGGLES, JailToggleChoice, JailToggleKind, ServerReach, ai_jail_contract, ai_jail_support,
     build_ai_jail_invocation, contract_flags, contract_invocation, contract_status_invocation,
     parse_jail_toggles, parse_status, status_refusal, usable_ai_jail_here,
 };
@@ -261,8 +261,14 @@ fn real_ai_jail_dry_run_accepts_every_supported_toggle() {
     );
     assert!(combined.contains(&exe), "plan was:\n{combined}");
 
-    // And the forced-off spelling of each is accepted too.
-    let negated: Vec<String> = supported.iter().map(|stem| format!("no-{stem}")).collect();
+    // And the forced-off spelling of each is accepted too, except a
+    // restriction's, which ai-memory refuses to emit (#2761).
+    let negated: Vec<String> = JAIL_TOGGLES
+        .iter()
+        .filter(|toggle| toggle.kind != JailToggleKind::Restriction)
+        .filter(|toggle| support.supports(toggle.stem))
+        .map(|toggle| format!("no-{}", toggle.stem))
+        .collect();
     let toggles = parse_jail_toggles(&negated.join(","), &[], &support).unwrap();
     let Some((output, combined, _)) = real_dry_run(&forwarded(), &toggles) else {
         return;

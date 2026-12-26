@@ -25,7 +25,11 @@ async fn dry_run_preserves_sentinel_for_empty_populated_and_opted_out_projects()
                 use sha2::{Digest, Sha256};
                 let canonical = std::fs::canonicalize(cwd.path()).unwrap();
                 let hash = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
-                std::fs::write(state.join(format!("{hash:x}")), b"keep-existing").unwrap();
+                std::fs::write(
+                    state.join(ai_memory_core::lower_hex(hash)),
+                    b"keep-existing",
+                )
+                .unwrap();
             }
             let mut cmd = crate::e2e_support::hermetic(env!("CARGO_BIN_EXE_ai-memory"));
             cmd.current_dir(cwd.path())

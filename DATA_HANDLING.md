@@ -52,7 +52,7 @@ to turn on.
 | `embedding_provider = openai\|voyage\|google\|openai-compat\|copilot` | the text of every stored page |
 | `llm_provider` (and `llm_fallbacks`), off by default | session observations and page text on consolidation, lint, bootstrap, dream, profile and auto-improve runs |
 | `capture_assistant` (double opt-in) | the assistant's final-turn text |
-| `AI_MEMORY_RERANKER=llm` or `decisions-choice` | each eligible live query + bounded page titles/snippets; Choice sends them to OpenAI with the candidate page-version IDs |
+| `AI_MEMORY_RERANKER=llm`, `decisions-choice`, `gemini-decisions` or `rerank-api` | each eligible live query + bounded page titles/snippets; Choice sends them to OpenAI (or its `[rerank_endpoint]` gateway) with the candidate page-version IDs; `gemini-decisions` sends them (without page IDs) to Google's Gemini Decisions API (or its `[rerank_endpoint]` gateway); `rerank-api` sends them to the `[rerank_endpoint]` URL |
 | `[[admission_webhooks]]` | every write's page path, frontmatter and body, POSTed to the URL you configured |
 
 1. **Embedding provider.** This is the broadest path by far, and the one
@@ -91,11 +91,13 @@ to turn on.
    cloud provider only through path 2. The flag is global to the install;
    there is no per-project exclusion once it's on.
 4. **LLM-based search reranking** (`SECURITY.md`, "Search reranking is an
-   outbound-data opt-in only for `llm` and `decisions-choice`").
+   outbound-data opt-in only for `llm`, `decisions-choice`, `gemini-decisions` and `rerank-api`").
    `AI_MEMORY_RERANKER=llm` sends each eligible live query plus bounded page titles/snippets to the configured generative provider, gated by `llm_max_concurrent` (default `4`).
    `AI_MEMORY_RERANKER=decisions-choice` sends them directly to OpenAI Decisions, together with the candidate page-version IDs (time-ordered UUIDs that reveal each version's creation time).
    Choice sends the key only to the canonical OpenAI HTTPS origin, omits it on HTTP loopback test origins, and rejects redirects.
    The client ignores inherited proxy settings, including for loopback requests.
+   `AI_MEMORY_RERANKER=gemini-decisions` sends each eligible live query and bounded titles/snippets (numbered 1..N, no page IDs) directly to Google's Gemini Decisions API (`https://generativelanguage.googleapis.com/v1beta/decisions`, `gemini-decision-1`) with `GEMINI_API_KEY` or `GOOGLE_API_KEY` in `x-goog-api-key`, using the same no-proxy, no-redirect client.
+   With a `[rerank_endpoint]` table, `decisions-choice` and `gemini-decisions` go to that gateway instead, and `AI_MEMORY_RERANKER=rerank-api` sends the query and bounded titles/snippets (no page IDs) to the `/rerank` URL the table names; all three send only the credential the table names, over `https` or loopback-IP `http`.
    `AI_MEMORY_RERANKER=local` (alias `hs-rerank-1`) runs in-process on CPU with zero query or snippet egress (only the one-time SHA-256-pinned `huggingface.co` model download if `<data_dir>/models/hs-rerank-1/` is not pre-seeded).
    Leave reranking unset, set `AI_MEMORY_RERANKER=local`, or use `llm` with a local provider to keep queries and recalled snippets on-host.
 5. **Admission webhooks.** Every wiki write (create, update, delete, and
@@ -117,7 +119,7 @@ not sanitized the same way, and neither are the LLM provider (2) and
 admission webhook (5) payloads, so they are the paths to leave off when
 stored content must not leave the server.
 
-Three more network behaviors sit outside the table because they carry no
+Four more network behaviors sit outside the table because they carry no
 stored content:
 
 - `ai-memory upgrade`, when you run it, queries `api.github.com` and
@@ -130,6 +132,17 @@ stored content:
 - `install-mcp --client claude-desktop` configures Claude Desktop to reach the
   server through `npx -y mcp-remote`, so `npx` may download that package from the
   npm registry when Claude Desktop starts it. No other client uses it.
+- `serve --enable-oauth` (off by default) fetches OAuth client metadata
+  documents ([`docs/oauth.md`](docs/oauth.md)). When someone opens the sign-in
+  page, or submits it, with a `client_id` the server has not cached, the server
+  sends a plain `GET` to that `client_id` URL. It does so only when the URL's
+  origin is listed in `[auth] oauth.client_origins`, for example
+  `https://claude.ai`. The request carries no credentials, no memory content
+  and nothing about the person signing in, only the `ai-memory/<version>`
+  user agent. The server keeps the document's client name and redirect URIs in
+  memory for 10 minutes, and remembers a failed fetch for 60 seconds; each
+  cache holds at most 64 entries and nothing is written to disk. At most 4
+  documents are fetched at once.
 
 Finally, a topology choice rather than a config key: with a remote
 `server_url`, the lifecycle hooks and the external relay ship every
@@ -184,6 +197,14 @@ operator action, both on by default:
   `token_call_tool_retention_days = 0`, `ledger_retention_months = 0`).
 - **TTL pages.** A page written with `expires_at` is hidden after its expiry
   and hard-deleted by the next forget sweep; a TTL outranks `pinned`.
+
+With `serve --enable-oauth`, expired unused authorization codes and expired
+tokens are deleted whenever the server issues new ones. Each connection's grant
+row (the user, the client's id and name, the sign-in method and its timestamps,
+including the last use) and its used code are kept while the connection lives,
+for replay detection. The same issue deletes revoked grants, grants whose every
+token has expired, and the used codes of grants that are gone
+([`docs/oauth.md`](docs/oauth.md)).
 
 Everything else persists until removed. Deletion is filesystem-level: removing
 the data directory removes everything in it. For scoped deletion, a per-project

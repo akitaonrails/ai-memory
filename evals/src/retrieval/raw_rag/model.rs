@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use ai_memory_core::lower_hex;
 use anyhow::{Context, Result, bail};
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, linear};
@@ -29,7 +30,7 @@ pub(super) const FILES: [(&str, &str); 3] = [
 ];
 
 fn verify(bytes: &[u8], expected: &str) -> Result<()> {
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = lower_hex(Sha256::digest(bytes));
     if digest != expected {
         bail!("cross-encoder checksum mismatch: expected {expected}, got {digest}");
     }
@@ -155,7 +156,7 @@ mod tests {
     #[test]
     fn model_checksum_rejects_a_changed_file() {
         let bytes = b"a model";
-        let sha = format!("{:x}", Sha256::digest(bytes));
+        let sha = lower_hex(Sha256::digest(bytes));
         verify(bytes, &sha).unwrap();
         assert!(verify(b"another model", &sha).is_err());
     }

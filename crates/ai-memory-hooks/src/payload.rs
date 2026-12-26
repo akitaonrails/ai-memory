@@ -138,12 +138,25 @@ pub struct HookQuery {
     /// ordinary interactive session. Stamped on the session row so the profile
     /// harvester can be told to skip automation sessions' prompts.
     pub session_origin: Option<String>,
+    /// Conversation lineage forwarded from `AI_MEMORY_LINEAGE` (#2702). Only a
+    /// value [`ai_memory_core::SessionLineage::parse`] accepts is honored;
+    /// anything else is ignored. Stamped on the session row so its automatic
+    /// handoff is delivered only within the same lineage.
+    pub lineage: Option<String>,
     /// Invocation-scoped opt-out of the automatic handoff, forwarded by the
     /// host hook from `AI_MEMORY_AUTO_HANDOFF` (#1951). An explicit falsy
     /// value keeps this session's end or turn checkpoint from leaving a
     /// baton; absent or anything else keeps `[handoff]
     /// create_on_session_end` in charge.
     pub auto_handoff: Option<String>,
+    /// Invocation-scoped opt-out of LLM consolidation on this event's session
+    /// end (`consolidate=0`), set by the importer's `--no-consolidate` so a
+    /// timer replaying a growing external conversation does not requeue
+    /// consolidation of the whole session on every import (#2672). An explicit
+    /// falsy value suppresses the session-end consolidation enqueue; absent or
+    /// anything else keeps `[consolidation] consolidate_on_session_end` in
+    /// charge.
+    pub consolidate: Option<String>,
     /// Client-side opt-in for assistant/Stop capture, baked onto the native
     /// `stop` hook command by `install-hooks --capture-assistant`. A truthy
     /// value tells the server the client deliberately attached a sanitized
@@ -157,6 +170,12 @@ pub struct HookQuery {
     /// clients; older servers ignore it — both directions keep today's
     /// behavior.
     pub ingest_key: Option<String>,
+    /// Opt-in for durable ingest keys (`ingest_retain=1`), set by the importer
+    /// when replaying an external corpus. A truthy value tells the server to
+    /// retain this event's ingest key for the imported session's lifetime
+    /// instead of sweeping it on the 30-day ordinary-key TTL, so a periodic
+    /// re-import stays idempotent forever (#2626). Absent on live clients.
+    pub ingest_retain: Option<String>,
     /// Explicit root-only recovery propagation from `finalize-session --all-owners`.
     pub all_owners: Option<String>,
     /// Provenance of the `project` override: `marker` when a
@@ -255,9 +274,16 @@ pub struct HookEnvelope {
     /// ordinary interactive session (#2180). Stamped on the session row so the
     /// profile harvester can skip automation sessions' prompts.
     pub session_origin: Option<ai_memory_core::SessionOrigin>,
+    /// Validated conversation lineage (#2702), or `None` when the hook carried
+    /// none or an invalid one.
+    pub lineage: Option<ai_memory_core::SessionLineage>,
     /// Whether this execution opted out of the automatic handoff (the
     /// `auto_handoff=0` query flag, from `AI_MEMORY_AUTO_HANDOFF`, #1951).
     pub auto_handoff_off: bool,
+    /// Whether this execution opted out of session-end LLM consolidation (the
+    /// `consolidate=0` query flag, from the importer's `--no-consolidate`,
+    /// #2672).
+    pub consolidate_off: bool,
     /// Optional third-party extension namespace.
     pub extension: Option<String>,
     /// Optional source event name from the extension vocabulary.
@@ -276,6 +302,10 @@ pub struct HookEnvelope {
     /// ASCII `[A-Za-z0-9_-]` chars, else dropped at parse time. `Some` makes
     /// the ingest path dedup the event against a replayed delivery.
     pub ingest_key: Option<String>,
+    /// `ingest_retain=1` query flag: retain this event's ingest key for the
+    /// session's lifetime rather than sweeping it on the ordinary-key TTL
+    /// (#2626). Set by the importer for deterministic external-corpus replays.
+    pub ingest_retain: bool,
     /// Optional title hint extracted from the body.
     pub title_hint: Option<String>,
     /// Optional body excerpt extracted from the agent's raw payload.
@@ -328,7 +358,10 @@ impl std::fmt::Debug for HookEnvelope {
             .field("managed_cwd", &self.managed_cwd)
             .field("attach", &self.attach)
             .field("session_origin", &self.session_origin)
+            .field("lineage", &self.lineage)
             .field("auto_handoff_off", &self.auto_handoff_off)
+            .field("consolidate_off", &self.consolidate_off)
+            .field("ingest_retain", &self.ingest_retain)
             .field(
                 "capture_assistant_requested",
                 &self.capture_assistant_requested,
@@ -475,6 +508,19 @@ pub(crate) fn query_flag_truthy(value: Option<&str>) -> bool {
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
+}
+
+/// Parse the `lineage` query parameter (#2702). An absent value is `None`; a
+/// present but invalid one is also `None` (the session is treated as having
+/// no lineage) and logged at debug level with its length only, never its text.
+#[must_use]
+pub fn parse_lineage_param(value: Option<&str>) -> Option<ai_memory_core::SessionLineage> {
+    let raw = value?;
+    let parsed = ai_memory_core::SessionLineage::parse(raw);
+    if parsed.is_none() {
+        tracing::debug!(len = raw.len(), "ignoring an invalid lineage parameter");
+    }
+    parsed
 }
 
 /// Whether a forwarded flag was explicitly turned off (`0` / `false` / `no` /
@@ -841,7 +887,11 @@ pub struct HookPayloadContext {
 /// Extract the session and checkout exactly as [`HookEnvelope`] does.
 #[must_use]
 pub fn hook_payload_context(raw: &serde_json::Value) -> HookPayloadContext {
-    hook_payload_context_with_cursor(agent_from_payload(raw) == Some(AgentKind::Cursor), raw)
+    hook_payload_context_with_agent(
+        agent_from_payload(raw) == Some(AgentKind::Cursor),
+        false,
+        raw,
+    )
 }
 
 /// Extract the session and checkout with knowledge of the declared harness.
@@ -852,6 +902,10 @@ pub fn hook_payload_context(raw: &serde_json::Value) -> HookPayloadContext {
 /// or identified by a non-empty `cursor_version` marker — prefer
 /// `workspace_roots[0]` so every tool call stays anchored to the workspace
 /// root instead of spawning projects for transient directories (#2546).
+///
+/// Junie CLI hooks declared in `$JUNIE_HOME/config.json` may carry the config
+/// directory as `cwd` while `project_path` names the actual checkout, so
+/// `AgentKind::Junie` prefers `project_path` over `cwd`.
 #[must_use]
 pub fn hook_payload_context_for_agent(
     agent: AgentKind,
@@ -859,11 +913,12 @@ pub fn hook_payload_context_for_agent(
 ) -> HookPayloadContext {
     let is_cursor =
         agent == AgentKind::Cursor || agent_from_payload(raw) == Some(AgentKind::Cursor);
-    hook_payload_context_with_cursor(is_cursor, raw)
+    hook_payload_context_with_agent(is_cursor, agent == AgentKind::Junie, raw)
 }
 
-fn hook_payload_context_with_cursor(
+fn hook_payload_context_with_agent(
     prefer_cursor_workspace_roots: bool,
+    prefer_junie_project_path: bool,
     raw: &serde_json::Value,
 ) -> HookPayloadContext {
     let session_id = extract_string(
@@ -896,6 +951,20 @@ fn hook_payload_context_with_cursor(
         extract_first_string_array_item(raw, &["workspace_roots", "workspacePaths"])
             .or_else(|| extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"]))
             .or_else(|| extract_first_string_array_item(raw, &["workspaceRoots"]))
+    } else if prefer_junie_project_path {
+        // Junie CLI hooks declared in `$JUNIE_HOME/config.json` may set `cwd`
+        // to the config directory while `project_path` holds the repository
+        // root.
+        extract_string(
+            raw,
+            &[
+                "project_path",
+                "cwd",
+                "current_dir",
+                "working_dir",
+                "directory",
+            ],
+        )
     } else {
         // Antigravity documents `cwd` as "the agent's default working
         // directory for commands" and `workspacePaths` as the mounted
@@ -1001,7 +1070,9 @@ impl HookEnvelope {
             .session_origin
             .as_deref()
             .and_then(ai_memory_core::SessionOrigin::parse_wire);
+        let lineage = parse_lineage_param(query.lineage.as_deref());
         let auto_handoff_off = query_flag_falsy(query.auto_handoff.as_deref());
+        let consolidate_off = query_flag_falsy(query.consolidate.as_deref());
         let capture_assistant_requested = query_flag_truthy(query.capture_assistant.as_deref());
         let extension = normalize_extension_name(query.extension.as_deref());
         let source_event = extension.as_ref().and_then(|_| {
@@ -1060,6 +1131,7 @@ impl HookEnvelope {
             })
         };
         let ingest_key = query.ingest_key.filter(|k| valid_ingest_key(k));
+        let ingest_retain = query_flag_truthy(query.ingest_retain.as_deref());
         // Original event time (RFC 3339), when the client carried one — currently
         // only `ai-memory backfill`, replaying a transcript's own per-event
         // timestamps. This is numeric metadata, not text, so it never goes
@@ -1099,10 +1171,13 @@ impl HookEnvelope {
             managed_cwd: query.managed_cwd,
             attach,
             session_origin,
+            lineage,
             auto_handoff_off,
+            consolidate_off,
             capture_assistant_requested,
             assistant_excerpt_cap: None,
             ingest_key,
+            ingest_retain,
             extension,
             source_event,
             title_hint,
@@ -1316,6 +1391,14 @@ const fn closed_tool_agent(agent: AgentKind) -> bool {
             | AgentKind::GeminiCli
             | AgentKind::QwenCode
             | AgentKind::Qoder
+            // MiniMax Code's Claude-format plugin hooks carry Claude Code's
+            // `tool_name` / `tool_input` / `tool_use_id`, and PostToolUse a
+            // `tool_response` object (mcode 0.8.3).
+            | AgentKind::MinimaxCode
+            // JetBrains Junie CLI's PreToolUse / PostToolUse carry Claude
+            // Code's `tool_name` / `tool_input` / `tool_use_id` /
+            // `tool_response` shape (junie-cli-hooks.html).
+            | AgentKind::Junie
             // Kimi Code's PreToolUse / PostToolUse / PostToolUseFailure carry
             // Claude Code's snake_case `tool_name` / `tool_input` plus
             // `tool_call_id` (MoonshotAI/kimi-code hooks.md).
@@ -3835,6 +3918,48 @@ mod tests {
         assert_eq!(fire(None).ingest_key, None);
     }
 
+    /// `ingest_retain=1` opts the event's ingest key into durable retention
+    /// (#2626); absent or falsy keeps the ordinary-key TTL behavior.
+    #[test]
+    fn ingest_retain_flag_parses_into_the_envelope() {
+        let fire = |retain: Option<&str>| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "user-prompt".into(),
+                    ingest_retain: retain.map(str::to_string),
+                    ..Default::default()
+                },
+                serde_json::json!({ "session_id": "r-1" }),
+            )
+            .ingest_retain
+        };
+        assert!(fire(Some("1")));
+        assert!(fire(Some("true")));
+        assert!(!fire(Some("0")));
+        assert!(!fire(None));
+    }
+
+    /// `consolidate=0` opts this event's session end out of LLM consolidation
+    /// (#2672); absent or truthy keeps the server default in charge.
+    #[test]
+    fn consolidate_flag_parses_into_the_envelope() {
+        let fire = |consolidate: Option<&str>| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "session-end".into(),
+                    consolidate: consolidate.map(str::to_string),
+                    ..Default::default()
+                },
+                serde_json::json!({ "session_id": "c-1" }),
+            )
+            .consolidate_off
+        };
+        assert!(fire(Some("0")));
+        assert!(fire(Some("false")));
+        assert!(!fire(Some("1")));
+        assert!(!fire(None));
+    }
+
     #[test]
     fn extension_event_preserves_source_event_when_opted_in() {
         let env = HookEnvelope::from_query_and_body(
@@ -4669,6 +4794,10 @@ mod tests {
         assert_eq!(parse_agent("qwen"), AgentKind::QwenCode);
         assert_eq!(parse_agent("qwencode"), AgentKind::QwenCode);
         assert_eq!(parse_agent("qoder"), AgentKind::Qoder);
+        assert_eq!(parse_agent("mcode"), AgentKind::MinimaxCode);
+        assert_eq!(parse_agent("minimax-code"), AgentKind::MinimaxCode);
+        assert_eq!(parse_agent("junie"), AgentKind::Junie);
+        assert_eq!(parse_agent("junie-cli"), AgentKind::Junie);
         // Anything else is `Other`. Critical for the hook router:
         // a typo in the query string must not crash, it just gets
         // attributed to the catch-all bucket.
@@ -4817,6 +4946,152 @@ mod tests {
             HookQuery {
                 event: "post-tool-use".into(),
                 agent: Some("workbuddy-2".into()),
+                ..Default::default()
+            },
+            raw,
+        );
+        assert_eq!(unknown.agent, AgentKind::Other);
+        assert!(unknown.title_hint.is_none());
+        assert!(unknown.body_excerpt.is_none());
+    }
+
+    /// MiniMax Code's PostToolUse, as its Claude-format plugin hook received
+    /// it from mcode 0.8.3 in `mcode acp` (paths rewritten): the native
+    /// lowercase `bash` name, `tool_input` with mcode's own `description`, a
+    /// `{stdout, stderr, interrupted, rawOutputPath}` response and the
+    /// provider's `call_…` id. Under `agent=mcode` it is a closed tool
+    /// observation; under an unknown agent the same body stays capture-only.
+    #[test]
+    fn mcode_post_tool_use_uses_the_claude_shaped_parser() {
+        let raw = serde_json::json!({
+            "tool_name": "bash",
+            "tool_input": {"command": "echo hi-acp", "description": "echo"},
+            "tool_response": {
+                "stdout": "hi-acp\n",
+                "stderr": "",
+                "interrupted": false,
+                "rawOutputPath": "/home/u/.minimax/background-tasks/bg_1/output.log"
+            },
+            "tool_use_id": "call_1",
+            "duration_ms": 14,
+            "hook_event_name": "PostToolUse",
+            "session_id": "mvs_2d5be09e19f945b8b27c3e525ede5aa0",
+            "prompt_id": "e50ac718-9092-4b09-89f2-647b4c283a39",
+            "transcript_path": "/tmp/minimax-plugin-hooks/transcripts/d15b.compatible.jsonl",
+            "cwd": "/repo",
+            "permission_mode": "auto",
+            "effort": {"level": "medium"}
+        });
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("mcode".into()),
+                ..Default::default()
+            },
+            raw.clone(),
+        );
+        assert_eq!(env.agent, AgentKind::MinimaxCode);
+        assert_eq!(
+            env.session_id.as_deref(),
+            Some("mvs_2d5be09e19f945b8b27c3e525ede5aa0")
+        );
+        assert_eq!(env.cwd.as_deref(), Some("/repo"));
+        assert_eq!(env.title_hint.as_deref(), Some("tool non-file"));
+        let body = env.body_excerpt.expect("structured tool body");
+        assert!(body.starts_with("tool_family: non-file\n"), "{body}");
+        assert!(body.contains("tool_call_id: call_1"), "{body}");
+        assert!(body.contains("hi-acp"), "{body}");
+
+        let unknown = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("mcode-2".into()),
+                ..Default::default()
+            },
+            raw,
+        );
+        assert_eq!(unknown.agent, AgentKind::Other);
+        assert!(unknown.title_hint.is_none());
+        assert!(unknown.body_excerpt.is_none());
+    }
+
+    /// JetBrains Junie CLI sends Claude Code-shaped tool payloads with
+    /// `tool_use_id` and `tool_response` (`output`, `filePath`, `exit_code`).
+    #[test]
+    fn junie_post_tool_use_and_stop_failure_use_structured_parsers() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-261214-103654-1dby",
+            "cwd": "/Users/alice/.junie",
+            "project_path": "/repo",
+            "tool_name": "Write",
+            "tool_use_id": "call_junie_1",
+            "tool_input": {"file_path": "/repo/src/lib.rs", "content": "fn a() {}"},
+            "tool_response": {"output": "Wrote file", "filePath": "/repo/src/lib.rs"},
+            "duration_ms": 12
+        });
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("junie".into()),
+                ..Default::default()
+            },
+            raw.clone(),
+        );
+        assert_eq!(env.agent, AgentKind::Junie);
+        assert_eq!(
+            env.session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+        assert_eq!(env.cwd.as_deref(), Some("/repo"));
+        // Control: non-Junie harnesses keep `cwd` ahead of `project_path`.
+        assert_eq!(
+            hook_payload_context_for_agent(AgentKind::ClaudeCode, &raw)
+                .cwd
+                .as_deref(),
+            Some("/Users/alice/.junie")
+        );
+        assert_eq!(env.title_hint.as_deref(), Some("tool file"));
+        let body = env.body_excerpt.expect("structured tool body");
+        assert!(body.starts_with("tool_family: file\n"), "{body}");
+        assert!(body.contains("tool_call_id: call_junie_1"), "{body}");
+
+        let bash_err = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("junie".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "session-261214-103654-1dby",
+                "cwd": "/repo",
+                "tool_name": "Bash",
+                "tool_use_id": "call_junie_2",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": {"output": "failed", "stdout": "failed", "stderr": "", "exit_code": 1}
+            }),
+        );
+        let bash_body = bash_err.body_excerpt.expect("bash body");
+        assert!(bash_body.contains("outcome: error"), "{bash_body}");
+
+        let stop_failure = serde_json::json!({
+            "hook_event_name": "StopFailure",
+            "error": "rate_limit",
+            "error_details": "429 Too Many Requests"
+        });
+        assert_eq!(
+            abnormal_turn_end(AgentKind::Junie, &stop_failure),
+            Some(AbnormalTurnEnd::Failed {
+                error: Some("rate_limit".into()),
+                details: Some("429 Too Many Requests".into()),
+            })
+        );
+
+        let unknown = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("junie-2".into()),
                 ..Default::default()
             },
             raw,

@@ -6,7 +6,7 @@
 //! server identity plus `(workspace, project)`, so two machines may map the
 //! same remote scope to different local directories.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -281,6 +281,37 @@ pub(super) fn record_prepared_checkout(
     })
 }
 
+/// Forget the purged id in this server and workspace only. Links have no id,
+/// so remove one only when its checkout and name match a removed binding.
+pub(super) fn forget_purged_project(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    workspace: &str,
+    project_id: ai_memory_core::ProjectId,
+) -> Result<()> {
+    let server = endpoint.identity();
+    update_registry(config, |registry| {
+        let mut removed = HashMap::new();
+        registry.bindings.retain(|binding| {
+            if binding.server == server
+                && binding.workspace == workspace
+                && binding.scope.workspace == workspace
+                && binding.scope.project_id == project_id
+            {
+                removed.insert(binding.path.clone(), binding.scope.project.clone());
+                return false;
+            }
+            true
+        });
+        registry.links.retain(|link| {
+            link.server != server
+                || link.workspace != workspace
+                || removed.get(&link.path) != Some(&link.project)
+        });
+        Ok(!removed.is_empty())
+    })
+}
+
 /// Move a local link after a successful server-side project rename or move.
 ///
 /// If the destination already has a link, it wins. That is the safe behavior
@@ -330,6 +361,51 @@ fn rekey_link(
         registry.links.push(source);
     }
     true
+}
+
+/// A true move keeps the project ID, even when the checkout still derives
+/// the name the project had before an earlier rename. Keep that alias too.
+pub(super) fn move_project(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    from_workspace: &str,
+    moved: &ManagedProjectScope,
+) -> Result<()> {
+    let server = endpoint.identity();
+    update_registry(config, |registry| {
+        let mut changed = rekey_link(
+            registry,
+            &server,
+            from_workspace,
+            &moved.project,
+            &moved.workspace,
+            &moved.project,
+        );
+        // A checkout can already have a deliberate choice in the destination.
+        // Preserve it and retire the now-stale source binding in that case.
+        let occupied: HashSet<_> = registry
+            .bindings
+            .iter()
+            .filter(|b| b.server == server && b.workspace == moved.workspace)
+            .map(|b| b.path.clone())
+            .collect();
+        registry.bindings.retain_mut(|binding| {
+            if binding.server == server
+                && binding.workspace == from_workspace
+                && binding.scope.workspace == from_workspace
+                && binding.scope.project_id == moved.project_id
+            {
+                changed = true;
+                if occupied.contains(&binding.path) {
+                    return false;
+                }
+                binding.workspace.clone_from(&moved.workspace);
+                binding.scope.clone_from(moved);
+            }
+            true
+        });
+        Ok(changed)
+    })
 }
 
 /// Rename the link and its bindings in one registry write. The checkout

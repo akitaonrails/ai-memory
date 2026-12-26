@@ -36,6 +36,7 @@ async fn setup_store() -> (TempDir, Store, WorkspaceId, ProjectId, SessionId) {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

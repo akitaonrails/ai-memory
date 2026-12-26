@@ -1,0 +1,7 @@
+<figure class="wiki-diagram">
+  <div{% if image.wide %} class="wide"{% endif %}><img alt="{{ i18n.text("web-mermaid-diagram") }}" src="data:image/svg+xml;base64,{{ image.data }}"></div>
+  <details>
+    <summary>{{ i18n.text("web-mermaid-source") }}</summary>
+    <pre><code class="language-mermaid">{{ source }}</code></pre>
+  </details>
+</figure>

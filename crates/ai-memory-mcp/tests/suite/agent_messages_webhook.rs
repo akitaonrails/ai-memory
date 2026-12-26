@@ -23,6 +23,9 @@ use tower::ServiceExt;
 
 type Seen = Arc<Mutex<Vec<Value>>>;
 
+/// The bot project's registered Codex session.
+const BOT_SESSION: &str = "grok-bot-codex-session";
+
 async fn recorder() -> (String, Seen) {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
@@ -70,7 +73,7 @@ async fn harness() -> Harness {
     store
         .writer
         .begin_session(NewSession {
-            id: SessionId::new(),
+            id: SessionId::from_native(BOT_SESSION),
             workspace_id: ws,
             project_id: bot,
             agent_kind: AgentKind::Codex,
@@ -78,6 +81,7 @@ async fn harness() -> Harness {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -147,6 +151,16 @@ async fn call(router: &Router, name: &str, arguments: Value) -> Value {
 }
 
 async fn send(router: &Router, subject: &str, body: &str, to_agent: Option<&str>) -> String {
+    send_to(router, subject, body, to_agent, None).await
+}
+
+async fn send_to(
+    router: &Router,
+    subject: &str,
+    body: &str,
+    to_agent: Option<&str>,
+    to_session: Option<&str>,
+) -> String {
     let mut args = json!({
         "from_workspace": "fuad",
         "from_project": "next",
@@ -157,6 +171,9 @@ async fn send(router: &Router, subject: &str, body: &str, to_agent: Option<&str>
     });
     if let Some(agent) = to_agent {
         args["to_agent"] = json!(agent);
+    }
+    if let Some(session) = to_session {
+        args["to_session"] = json!(session);
     }
     let sent = call(router, "memory_message_send", args).await;
     sent["message_id"]
@@ -192,11 +209,43 @@ async fn an_mcp_send_tells_the_observer_which_message_arrived() {
     let ctx = &rec[0]["ctx"];
     assert_eq!(ctx["message_id"], id);
     assert_eq!(ctx["to_agent"], "codex");
+    assert!(
+        ctx.get("to_session").is_none(),
+        "harness mail names no session: {ctx}"
+    );
     assert_eq!(ctx["from_workspace"], "fuad");
     assert_eq!(ctx["from_project"], "next");
     let text = rec[0].to_string();
     assert!(!text.contains("deploy the hotfix"), "no body: {text}");
     assert!(!text.contains("deploy request"), "no subject: {text}");
+}
+
+/// #2760: the observer can tell session-addressed mail from harness mail.
+#[tokio::test]
+async fn a_session_addressed_send_tells_the_observer_its_session() {
+    let h = harness().await;
+
+    let id = send_to(
+        &h.router,
+        "deploy request",
+        "please deploy the hotfix",
+        None,
+        Some(BOT_SESSION),
+    )
+    .await;
+    wait_for(&h.seen, 1).await;
+
+    let rec = h.seen.lock().unwrap();
+    assert_eq!(rec.len(), 1);
+    let ctx = &rec[0]["ctx"];
+    assert_eq!(ctx["message_id"], id);
+    assert_eq!(
+        ctx["to_session"],
+        SessionId::from_native(BOT_SESSION).to_string()
+    );
+    assert!(ctx.get("to_agent").is_none(), "no harness named: {ctx}");
+    let text = rec[0].to_string();
+    assert!(!text.contains("deploy the hotfix"), "no body: {text}");
 }
 
 #[tokio::test]

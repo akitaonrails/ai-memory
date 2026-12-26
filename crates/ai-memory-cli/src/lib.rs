@@ -95,6 +95,9 @@ async fn dispatch(
         Command::Completions(args) => return commands::completions::run(args),
         // Pure rendering of embedded templates: no config, no data dir.
         Command::RenderPlugins(args) => return commands::render_plugins::run(args),
+        // Operates strictly on the supplied `--config-dir` profile without
+        // loading server config, opening a data dir, or initializing tracing.
+        Command::DisconnectProfile(args) => return commands::disconnect_profile::run(args),
         other => other,
     };
 
@@ -273,6 +276,8 @@ async fn dispatch(
         Command::MoveProject(args) => commands::move_project::run(&config, args).await,
         Command::MergeProject(args) => commands::merge_project::run(&config, args).await,
         Command::MoveSession(args) => commands::move_session::run(&config, args).await,
+        // `DisconnectProfile` is handled in the fast-path above (before config/tracing).
+        Command::DisconnectProfile(args) => commands::disconnect_profile::run(args),
         Command::Uninstall(args) => commands::uninstall::run(&config, args),
         Command::Upgrade(args) => {
             commands::upgrade::run(&config, config_path.as_deref(), args).await

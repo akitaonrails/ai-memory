@@ -104,7 +104,7 @@ fn age_label(
     now: jiff::Timestamp,
 ) -> Option<String> {
     let then: jiff::Timestamp = updated_at.parse().ok()?;
-    Some(i18n.age((now - then).get_seconds()))
+    Some(i18n.age((now - then).as_secs()))
 }
 
 #[cfg(test)]

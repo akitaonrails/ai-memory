@@ -156,8 +156,8 @@ impl EvalServer {
         // Eval-only server hook: reuse haystack document vectors across runs.
         // An inherited value would silently warm a run meant to be cold.
         match config.embedding_cache {
-            Some(root) => cmd.env("AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR", root),
-            None => cmd.env_remove("AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR"),
+            Some(root) => cmd.env(super::EMBEDDING_CACHE_ENV, root),
+            None => cmd.env_remove(super::EMBEDDING_CACHE_ENV),
         };
         if config.reranker {
             // `llm` needs a provider, which the config must supply via `env`.

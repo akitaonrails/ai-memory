@@ -496,6 +496,17 @@ impl AnthropicProvider {
     }
 }
 
+/// Whether `model` names a Claude that answers a non-default `temperature`
+/// with a 400. Bedrock ids (`us.anthropic.claude-…-v1:0`) parse the same way.
+pub(crate) fn claude_rejects_temperature(model: &str) -> bool {
+    ClaudeId::parse(model).is_some_and(ClaudeId::rejects_temperature)
+}
+
+/// Whether `model` names a Claude that answers a forced tool choice with a 400.
+pub(crate) fn claude_rejects_forced_tool_choice(model: &str) -> bool {
+    ClaudeId::parse(model).is_some_and(ClaudeId::rejects_forced_tool_choice)
+}
+
 /// Modern `claude-<family>-<major>[-<minor>]` id, or dateless Mythos Preview.
 ///
 /// Legacy family-last ids (`claude-3-5-sonnet-…`) and unversioned aliases

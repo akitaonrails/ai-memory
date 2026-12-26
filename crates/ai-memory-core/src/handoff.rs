@@ -206,3 +206,52 @@ pub struct Handoff {
     #[serde(flatten)]
     pub lifecycle: HandoffLifecycle,
 }
+
+impl Handoff {
+    /// Project only authoritative lifecycle and session-relation metadata,
+    /// omitting prompt-derived text, filesystem paths, and operator storage keys.
+    #[must_use]
+    pub fn to_metadata(&self) -> HandoffMetadata {
+        HandoffMetadata {
+            id: self.scope.id,
+            from_session_id: self.origin.from_session_id,
+            from_agent: self.origin.from_agent,
+            to_agent: self.origin.to_agent,
+            state: self.lifecycle.state,
+            created_at: self.lifecycle.created_at,
+            accepted_by: self.lifecycle.accepted_by,
+            accepted_at: self.lifecycle.accepted_at,
+            accepted_by_session: self.lifecycle.accepted_by_session,
+            manual: self.origin.manual,
+        }
+    }
+}
+
+/// Read-only lifecycle metadata view of a handoff (`metadata_only = true`).
+///
+/// Excludes `summary`, `open_questions`, `next_steps`, `files_touched`, `cwd`,
+/// `owner_user`, and `accepted_by_user`. Null session fields serialize as `null`
+/// and are never synthesized.
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffMetadata {
+    /// Stable handoff identifier.
+    pub id: HandoffId,
+    /// Session that produced this handoff, if any.
+    pub from_session_id: Option<SessionId>,
+    /// Agent CLI that produced this handoff.
+    pub from_agent: AgentKind,
+    /// Optional target hint.
+    pub to_agent: Option<AgentKind>,
+    /// Current lifecycle state (`open`, `accepted`, `expired`).
+    pub state: HandoffState,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Agent CLI that accepted this handoff, if any.
+    pub accepted_by: Option<AgentKind>,
+    /// Acceptance timestamp, if any.
+    pub accepted_at: Option<Timestamp>,
+    /// Session that accepted this handoff, if any (`null` when unrecorded).
+    pub accepted_by_session: Option<SessionId>,
+    /// True when written explicitly via `memory_handoff_begin`.
+    pub manual: bool,
+}

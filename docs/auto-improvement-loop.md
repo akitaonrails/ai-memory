@@ -52,6 +52,14 @@ the audit trail and advances past the session instead of retrying the same
 infeasible configuration. After raising the input budget, rerun with an
 explicit session ID to review that session again.
 
+If the provider ends a review with `finish_reason=length`, check the
+output limit. Some models spend part of it on reasoning before producing
+the proposal JSON. Set `[auto_improve] max_output_tokens` on the server
+and restart it to change the limit for scheduled, CLI and MCP session
+reviews. The default is 16,000 tokens. Choose a positive value that fits
+the model's context window alongside the input. A higher limit can
+increase latency and cost, and a model that loops may still truncate.
+
 The rest of this page is the original design research plus
 implementation notes, kept for depth.
 
@@ -419,6 +427,7 @@ min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
 max_input_tokens = 24000
+max_output_tokens = 16000
 max_proposals_per_run = 5
 max_patchable_pages = 8
 patchable_page_prefixes = ["_rules/", "procedures/"]
@@ -645,8 +654,9 @@ can notice already exists, and therefore what it may redundantly re-propose:
   proposals stay limited to `_rules/` and `procedures/` either way.
 - **The "recent pages" list is recency-ordered, one line per page** (path,
   title, kind, updated_at), drawn from the project briefing. With
-  `include_global_titles` on, a second list of the same shape carries up to 100
-  pages from the reserved `_global` scope. Because it is a flat
+  `include_global_titles` on, a second list of the same shape carries the 100
+  most recently updated pages of the reserved `_global` scope, `sessions/`
+  pages left out before the cut. Because it is a flat
   bounded list, a project with many pages only shows the reviewer the most
   recently updated ones. To keep those slots for durable knowledge, the
   auto-improve reviewer excludes `sessions/` pages from *its* recent-page context

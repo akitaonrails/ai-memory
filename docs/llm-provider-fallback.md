@@ -77,7 +77,8 @@ The following describes the original global fallback chain.
 - Retrying deterministic failures such as authentication, invalid requests,
   unsupported schema, or malformed responses.
 - Changing embeddings, hook latency, wiki/storage behavior, or MCP schemas in
-  the first implementation.
+  the first implementation. Embeddings later got reserve API keys for the same
+  provider; see [Embedding API key fallback](#embedding-api-key-fallback).
 
 ## Configuration shape
 
@@ -218,6 +219,9 @@ the error says why a candidate was not attempted.
 When every candidate fails at the HTTP transport layer or remains in a circuit
 opened by that failure, the durable SessionEnd queue uses the same bounded
 outage backoff and passive recovery as for an unreachable direct provider.
+That applies when every failure was a timeout after connecting, or when the
+queue's outage pause is off; otherwise the queue
+[pauses as a whole](#when-no-provider-can-answer).
 The chain still returns immediately to callers that do not use the durable queue.
 
 ## Credit and quota exhaustion
@@ -306,6 +310,93 @@ api_key_env = "OPENAI_API_KEY"
 
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` must both be in the server's
 environment.
+
+### When no provider can answer
+
+A provider counts as out of service when its connection cannot be opened, or
+when a gateway answers `503` with `Retry-After` and the error type
+`llm_unavailable`:
+
+```json
+{"error": {"type": "llm_unavailable", "message": "no backend is ready"}}
+```
+
+With a fallback configured, the same request moves to the next candidate at
+once, as it does for any transient failure. The retry hint only sets how long
+the candidate's circuit stays open.
+
+When no candidate can answer and at least one of them is out of service, the
+queued consolidation pauses as a whole. The first pause lasts
+`[consolidation] outage_pause_initial_secs` (default 60) and each further
+outage in a row doubles it, up to `outage_pause_max_secs` (default 600). A
+longer provider hint, or an open circuit, stretches the pause up to the same
+maximum. `0` in either key turns the pause off.
+
+After each pause the worker tries one due job. Only the first outage of a
+sequence spends an attempt of its session, so a long outage does not use up the
+queue's attempt limit. A rate limit or exhausted quota on another candidate does
+not change that, because it also refuses the request before any model sees it.
+There is one exception: when a try timed out or failed in another way that
+leaves open whether a model received the request, the attempt is spent every
+time. With a single provider, such a failure followed by an outage does not
+pause the queue: the session waits out its own backoff and the others go on. A
+gateway that answers `llm_unavailable` to the very request that brought its
+model down cannot be told apart from one without a backend, so that session is
+not charged either.
+
+A session that is handed back without a charge comes due about a second after
+the pause ends and goes behind the other due sessions, so a request that is
+always refused does not block the queue. A session that joins later can still
+wait for the ones already handed back, one pause each. A written page or a
+definitive answer, such as a rejected request, ends the sequence. The pause
+lives in memory only, so a restarted server tries at once, except that a session
+handed back this way keeps its due time.
+
+A `503` without that error type is a passing overload and keeps the behavior
+described above for transient failures.
+
+## Embedding API key fallback
+
+Issue: #2746
+
+The embedder has no provider chain: a vector is only comparable with vectors
+from the same provider, model and dimension, so switching models during an
+outage would split the index. It can change keys instead:
+`embedding_fallback_api_key_envs` lists environment variables that hold reserve
+API keys for the configured embedding provider:
+
+```toml
+embedding_provider = "gemini"
+embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+`build_embedder_with_key_fallbacks` builds one embedder per key from the same
+settings, changing only the key, and wraps them in `EmbeddingKeyFallback`. The
+provider's own key (here `GEMINI_API_KEY`) goes first, then the list in order.
+Every key keeps the stored `(provider, model, dim)` identity, so no page is
+re-embedded.
+
+A key is set aside only when the failure is about that key:
+
+| Failure | Next key? |
+| --- | --- |
+| exhausted credit or quota, any status (`LlmError::is_quota_exhausted`, same markers as above) | Yes, for `llm_quota_cooldown_secs`, or the provider's reset hint when that is longer, capped at one hour unless the cooldown itself is longer |
+| `429` rate limit | Yes, for the retry hint or 30 seconds, at most one hour |
+| `400`, plain `401` or `403`, `5xx`, transport errors | No, the error returns at once |
+
+A plain `401` keeps the rule above: the key needs fixing, so the call does not
+move to the next one. Overlapping failures for the same key keep the later
+cooldown deadline. When the cooldown ends, the next real call probes the key
+again, so a topped-up primary takes over without a restart. When every key is
+cooling down, the call probes the primary and returns its error. A restart
+clears the cooldowns.
+
+Each name is read once from the environment snapshot `Config::load` takes. A
+missing or empty variable stops `ai-memory serve` when it builds the embedder,
+naming the variable. A non-empty list is refused for `local` and `copilot`,
+which use no API key, and also when `embedding_provider` is unset, because the
+keyless local default would otherwise run and ignore the keys. The list lives
+in `config.toml`, like the other fallback lists. The server log names a key only by its position, never by its value.
 
 ## Health reporting
 

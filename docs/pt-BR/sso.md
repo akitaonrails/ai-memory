@@ -41,7 +41,10 @@ para a referência completa do comando e notas de configuração de provedores.
 - Se você colocar o servidor atrás de um gateway ou proxy reverso compatível com OIDC, esse
   gateway pode converter a identidade OIDC aceita na autenticação que o ai-memory
   entende (token bearer estático / token de usuário do banco de dados). O ai-memory em si não
-  valida tokens OIDC junto ao seu IdP para acesso à API do servidor.
+  valida tokens OIDC junto ao seu IdP para acesso à API do servidor. O login OAuth que
+  `serve --enable-oauth` acrescenta ao `/mcp` é outro recurso: o servidor emite os próprios
+  tokens para membros que entram com senha ou com uma chave `aim_`, sem consultar um IdP.
+  Veja [oauth.md](../oauth.md).
 - As claims `sid` (sessão) de OIDC/Keycloak descrevem a sessão de login do provedor de
   identidade, não a sessão do agente de código que o ai-memory acompanha para isolamento
   por sessão (`[auto_scope]`). Não confunda as duas ao integrar um gateway.

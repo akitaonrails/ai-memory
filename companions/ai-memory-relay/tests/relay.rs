@@ -7,7 +7,7 @@
 //! Scripted HTTP responses cover partial acknowledgements and delivery errors.
 //! The real-server test in tests/e2e/external_relay_smoke.py checks persistence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use ai_memory_relay::queue::Queue;
 use ai_memory_relay::relay::{self, FlushOptions};
 
 // Compile the same queue source with private test hooks; the shipped library
-// has no hook API. These hooks place a real SQLite holder at the WAL transition.
+// has no hook API. They let a second connection act between SQLite operations.
 use ai_memory_relay::fsguard;
 #[allow(dead_code)]
 #[path = "../src/queue.rs"]
@@ -159,10 +159,18 @@ fn stub(replies: Vec<Reply>) -> Stub {
     let (b, h) = (Arc::clone(&bodies), Arc::clone(&heads));
     thread::spawn(move || {
         for reply in replies {
-            let Ok((mut socket, _)) = listener.accept() else {
-                return;
+            // Anything on the host may connect to a loopback port, and some
+            // local services probe them with `GET /` (#3260). Only the relay's
+            // POSTs take a scripted reply; a stray connection is just closed.
+            let (mut socket, head, body) = loop {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let (head, body) = read_request(&mut socket);
+                if head.starts_with("POST ") {
+                    break (socket, head, body);
+                }
             };
-            let (head, body) = read_request(&mut socket);
             h.lock().unwrap().push(head);
             let mut items = 0usize;
             if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
@@ -1506,6 +1514,39 @@ fn an_empty_sqlite_file_is_treated_as_fresh() {
     assert_eq!(pending_count(&dir), 0);
 }
 
+#[test]
+fn cli_flush_honors_a_zero_batch_limit() {
+    let root = fixture("zero-batch-limit");
+    let server = stub(vec![Reply::AcceptAll]);
+    let dir = bind(&root, &server.url());
+    enqueue(
+        &dir,
+        &root,
+        "in.json",
+        serde_json::json!([event("e-1", "claude-code", "session-start", "s-1")]),
+    )
+    .unwrap();
+    let flush = |limit| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ai-memory-relay"))
+            .args(["flush", "--queue-dir"])
+            .arg(&dir)
+            .args(["--max-batches", limit])
+            .env_remove("AI_MEMORY_AUTH_TOKEN")
+            .output()
+            .unwrap()
+    };
+
+    let zero = flush("0");
+    assert_eq!(zero.status.code(), Some(3), "{zero:?}");
+    assert!(server.bodies().is_empty());
+    assert_eq!(pending_count(&dir), 1);
+
+    let one = flush("1");
+    assert!(one.status.success(), "{one:?}");
+    assert_eq!(server.bodies().len(), 1);
+    assert_eq!(pending_count(&dir), 0);
+}
+
 // ------------------------------------------------------------------ privacy
 
 #[test]
@@ -1570,6 +1611,47 @@ fn the_bearer_token_never_reaches_output_or_disk() {
 }
 
 #[test]
+fn status_reads_one_snapshot_while_another_connection_confirms_delivery() {
+    let root = fixture("status-snapshot");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut writer = Queue::open(&dir).unwrap();
+    let reader = queue_under_test::Queue::open(&dir).unwrap();
+    let event = valid("first", "codex", "session-start", "session");
+    writer.enqueue(std::slice::from_ref(&event), 100).unwrap();
+    writer
+        .stamp_attempt(std::slice::from_ref(&event.ingest_key), 101)
+        .unwrap();
+
+    // Commit after the pending count but before the session and receipt counts.
+    let during = reader
+        .stats_inner(102, || {
+            assert_eq!(
+                writer
+                    .confirm(&[(event.ingest_key, "stored")], 102)
+                    .unwrap(),
+                1
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            during.pending_items,
+            during.pending_sessions,
+            during.receipts
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(during.receipt_outcomes["stored"], 0);
+
+    let after = reader.stats(103).unwrap();
+    assert_eq!(
+        (after.pending_items, after.pending_sessions, after.receipts),
+        (0, 0, 1)
+    );
+    assert_eq!(after.receipt_outcomes["stored"], 1);
+}
+
+#[test]
 fn status_reports_counts_and_limits_without_payload() {
     let root = fixture("status-shape");
     let dir = bind(&root, "http://127.0.0.1:9/");
@@ -1623,7 +1705,12 @@ fn a_batch_stays_under_the_wire_budget_when_bodies_are_large() {
 
     // 40 sessions, one head each: the item count would allow a single batch of
     // 40, but 10 MB of bodies must not go out as one request.
-    flush(&dir);
+    let report = flush(&dir);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    // Retries can put multiple copies of just the first batch on the wire.
+    let sent: HashSet<_> = server.sent_event_ids().into_iter().flatten().collect();
+    assert_eq!(sent.len(), events.len(), "{report:?}");
+    assert!(events.iter().all(|event| sent.contains(&event.ingest_key)));
     let sizes: Vec<usize> = server
         .bodies()
         .iter()

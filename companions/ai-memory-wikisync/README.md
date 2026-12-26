@@ -88,9 +88,14 @@ pinned: true
 ```
 
 Only the fields `memory_write_page` accepts and this tool round-trips appear:
-`title`, `tags` (when there are any), `pinned` (when true), and `tier` (when
-it is not the default `semantic`). The values are JSON strings and lists,
-which are also valid YAML. A title keeps its line breaks inside the quoted
+`title` (when the page sets one in its frontmatter), `tags` (when there are
+any), `pinned` (when true), and `tier` (when it is not the default
+`semantic`). A title the server derives from the body's first `# ` heading
+or the path is left out, so after an import it still follows the heading.
+A `title:` line an earlier version exported for such a title is dropped on
+the next import or, in a clone without sync state, rewritten away; one you
+add in Git is sent as the page's title. The values are JSON strings and
+lists, which are also valid YAML. A title keeps its line breaks inside the quoted
 string as escapes such as `\n`. A sync sends these fields back with every
 import, because the tool clears whatever a write omits. Server-generated keys
 (`type`, `generated`, `last_modified_by`) never reach the repository.
@@ -190,13 +195,19 @@ Safety rules:
   `generated` and `last_modified_by` (a consolidated page's `summary` or
   `sources`, an MCP write's `kind` or `abstract`) is never overwritten by an
   import. The refusal names the keys. The same protection applies to a
-  non-null `tags` value that is not an array of strings, and to a non-null
-  `type` or `title` that is not a string. For example, a write would drop
-  the number in `tags: [db, 2026]`, or replace `type: [Decision, ADR]` and
-  `title: 2026`, even if you only edited the body. Sync also refuses an
-  import that would replace an explicit OKF `type` with the path family's
-  default, such as changing a `Terminology` page under `notes/` to `Note`.
-  These pages still export.
+  non-null `tags` value that is not an array of strings, a non-null
+  `type` or `title` that is not a string, and a non-null `pinned` value
+  that is not a boolean. For example, a write would drop `pinned: yes`
+  or the number in `tags: [db, 2026]`, or replace `type: [Decision, ADR]`
+  and `title: 2026`, even if you only edited the body. Sync also protects
+  an entire YAML block containing a list or a non-null scalar.
+  If the server file declares a `tier` or a boolean `pinned` value that
+  differs from the index, sync refuses the import until they agree.
+  After a failed reindex, a file with `tier: 1` can still have `semantic`
+  in the index. You can still change a valid tier or pin in Git.
+  Sync also refuses an import that would replace an explicit OKF `type`
+  with the path family's default, such as changing a `Terminology` page
+  under `notes/` to `Note`. These pages still export.
 - **Every write is conditional.** Each import carries the page version the
   plan classified (`expected_page_id`), or `create_only` for a new page, and
   each delete carries the version too. An edited repository file triggers a
@@ -208,7 +219,10 @@ Safety rules:
   pages still sync, and the run exits non-zero. Before applying, sync checks
   that the server advertises the tool and precondition for each planned
   mutation. For example, the compact `core` profile permits imports but
-  blocks a batch that would also delete a server page. An export, a file
+  blocks a batch that would also delete a server page. Immediately before
+  sending each import, sync rereads the repository file. If it changed or
+  disappeared, sync skips the import, keeps its previous state, and reports
+  the change so you can run sync again. An export, a file
   delete, or an import's rewrite (below) touches a repository file only
   while it still holds the bytes the plan read, so a file edited during the
   run is kept, reported as "changed in the repository during this run", and
@@ -225,9 +239,10 @@ Safety rules:
   repository delete even if only unexported metadata changed. Pages gone
   from both sides drop out of the state.
 - **Delete safety.** More than `--max-deletes` deletes (default 10) refuses
-  the whole run. A pinned server page is never deleted unless `--prefer repo`
-  is given. A file is deleted only through the same path checks as a write
-  (no symlinked file or directory, nothing outside `--dest`) and only if it
+  the whole run. A pin in the server's wiki file or index blocks deletion
+  unless you pass `--prefer repo`. A file is deleted only through the
+  same path checks as a write (no symlinked file or directory, nothing
+  outside `--dest`) and only if it
   still holds the bytes the plan classified. Before deleting a server page,
   the tool rechecks that its repository file is still absent. A file restored
   during planning keeps the server page and baseline, even with `--prefer repo`;

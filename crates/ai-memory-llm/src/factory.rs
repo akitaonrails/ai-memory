@@ -4,10 +4,12 @@
 //! concrete `Arc<dyn LlmProvider>`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::AnthropicProvider;
+use crate::BedrockProvider;
 use crate::CodexProvider;
 use crate::CopilotEmbedder;
 use crate::CopilotProvider;
@@ -19,6 +21,7 @@ use crate::OpenAiProvider;
 use crate::OpenCodeProvider;
 use crate::auth::{AuthRequirement, CopilotAuth, ProviderAuth};
 use crate::embedding::{Embedder, OpenAiCompatEmbedder, OpenAiEmbedder, VoyageEmbedder};
+use crate::embedding_key_fallback::EmbeddingKeyFallback;
 use crate::error::{LlmError, LlmResult};
 use crate::google::GoogleEmbedder;
 use crate::openai::{REQUEST_ID_HEADER, REQUEST_METADATA_HEADERS};
@@ -51,6 +54,8 @@ pub enum ProviderChoice {
     /// Google Gemini through Vertex AI, billed to a Google Cloud project and
     /// authenticated with Application Default Credentials.
     Vertex,
+    /// Amazon Bedrock Converse API, authenticated with a Bedrock API key.
+    Bedrock,
 }
 
 impl ProviderChoice {
@@ -69,6 +74,7 @@ impl ProviderChoice {
             Self::OpenCode => "opencode",
             Self::Cursor => "cursor",
             Self::Vertex => "vertex",
+            Self::Bedrock => "bedrock",
         }
     }
 
@@ -97,6 +103,9 @@ impl ProviderChoice {
             },
             Self::Cursor => AuthRequirement::CursorCli,
             Self::Vertex => AuthRequirement::GoogleAdc,
+            Self::Bedrock => AuthRequirement::RequiredApiKey {
+                env_var: "AWS_BEARER_TOKEN_BEDROCK",
+            },
         }
     }
 
@@ -153,8 +162,10 @@ pub struct ProviderConfig {
     /// Optional reasoning / thinking effort. Each provider maps this to
     /// its native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`). `None` omits
-    /// the field so the model default applies. Gemini and Copilot ignore it.
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
+    /// `generationConfig.thinkingConfig`). `None` leaves the provider default
+    /// (for Gemini / Vertex: `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
+    /// non-lite, omitted elsewhere). Copilot, Cursor and Bedrock ignore it.
     pub reasoning_effort: Option<crate::ReasoningEffort>,
     /// Operator-supplied HTTP headers sent on every chat request. Gateways
     /// that require a caller-identifying header (OpenCode asks for
@@ -168,6 +179,10 @@ pub struct ProviderConfig {
     /// every other provider. Sourced once from
     /// `AI_MEMORY_LLM_REQUEST_METADATA_HEADERS` by `Config::load`.
     pub request_metadata_headers: bool,
+    /// Optional temperature pinned on every chat request, replacing the
+    /// value each workload picks. `None` keeps the workload's own value.
+    /// Sourced once from `AI_MEMORY_LLM_TEMPERATURE` by `Config::load`.
+    pub temperature: Option<f32>,
 }
 
 /// Embedding providers available to ai-memory.
@@ -254,6 +269,12 @@ pub struct EmbedderConfig {
     /// Nemotron-3-Embed / base E5 — not every model needs one; see
     /// `query_prefix`'s doc comment).
     pub document_prefix: String,
+    /// Per-request HTTP timeout in seconds for the HTTP embedders
+    /// (`openai`, `openai-compat`, `voyage`, `google`, `copilot`).
+    /// `None` keeps each embedder's own default (120s for the hosted HTTP
+    /// embedders; the Copilot default for `copilot`). The `local` embedder
+    /// runs in-process and ignores it.
+    pub timeout_secs: Option<u64>,
 }
 
 impl EmbedderConfig {
@@ -293,12 +314,18 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
             if let Some(url) = config.base_url {
                 e = e.with_base_url(url);
             }
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
+            }
             Arc::new(e)
         }
         EmbedderChoice::Voyage => {
             let mut e = VoyageEmbedder::new(config.api_key, config.model, config.dim)?;
             if let Some(url) = config.base_url {
                 e = e.with_base_url(url);
+            }
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
             }
             Arc::new(e)
         }
@@ -307,6 +334,9 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
             if let Some(url) = config.base_url {
                 e = e.with_base_url(url);
             }
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
+            }
             Arc::new(e)
         }
         EmbedderChoice::OpenAiCompat => {
@@ -314,10 +344,12 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
                 .base_url
                 .ok_or_else(|| LlmError::NotConfigured("AI_MEMORY_EMBEDDING_BASE_URL".into()))?;
             let api_key = (!config.api_key.expose_secret().is_empty()).then_some(config.api_key);
-            Arc::new(
-                OpenAiCompatEmbedder::new(base, api_key, config.model, config.dim)?
-                    .with_prefixes(config.query_prefix, config.document_prefix),
-            )
+            let mut e = OpenAiCompatEmbedder::new(base, api_key, config.model, config.dim)?
+                .with_prefixes(config.query_prefix, config.document_prefix);
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
+            }
+            Arc::new(e)
         }
         #[cfg(feature = "local-embeddings")]
         EmbedderChoice::Local => {
@@ -331,10 +363,49 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
             let auth = config.copilot_auth.ok_or_else(|| {
                 LlmError::NotConfigured("copilot embedding provider requires Copilot auth".into())
             })?;
-            Arc::new(CopilotEmbedder::new(auth, config.model, config.dim)?)
+            let e = CopilotEmbedder::new(auth, config.model, config.dim)?;
+            let e = match config.timeout_secs {
+                Some(secs) => e.with_timeout_secs(secs),
+                None => e,
+            };
+            Arc::new(e)
         }
     };
     Ok(arc)
+}
+
+/// Construct the embedder `config` describes, plus one more per reserve key,
+/// behind an [`EmbeddingKeyFallback`]. Every reserve embedder copies
+/// `config` except for its key, so all of them share the stored
+/// `(provider, model, dim)` identity. With no reserve keys this is exactly
+/// [`build_embedder`].
+///
+/// ```ignore
+/// let embedder = build_embedder_with_key_fallbacks(config, vec![reserve_key], DEFAULT_QUOTA_COOLDOWN)?;
+/// ```
+///
+/// # Errors
+/// Same as [`build_embedder`], for the primary or any reserve key.
+pub fn build_embedder_with_key_fallbacks(
+    config: EmbedderConfig,
+    fallback_api_keys: Vec<SecretString>,
+    quota_cooldown: Duration,
+) -> LlmResult<Arc<dyn Embedder>> {
+    if fallback_api_keys.is_empty() {
+        return build_embedder(config);
+    }
+    let mut embedders = Vec::with_capacity(fallback_api_keys.len() + 1);
+    embedders.push(build_embedder(config.clone())?);
+    for api_key in fallback_api_keys {
+        embedders.push(build_embedder(EmbedderConfig {
+            api_key,
+            ..config.clone()
+        })?);
+    }
+    Ok(Arc::new(EmbeddingKeyFallback::new(
+        embedders,
+        quota_cooldown,
+    )?))
 }
 
 /// Default dim for known embedding models. Used when the operator omits
@@ -418,6 +489,18 @@ fn with_default_openrouter_headers(
 /// Returns [`LlmError::NotConfigured`] if a required env value (API
 /// key, base URL) is missing.
 pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>> {
+    let temperature = config.temperature;
+    let provider = build_provider_inner(config)?;
+    Ok(match temperature {
+        Some(temperature) => Arc::new(crate::temperature::TemperatureOverride::new(
+            provider,
+            temperature,
+        )),
+        None => provider,
+    })
+}
+
+fn build_provider_inner(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>> {
     let timeout = config.request_timeout_secs;
     let extra_headers = with_default_user_agent(config.provider, config.extra_headers);
     match config.provider {
@@ -456,6 +539,7 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
             Ok(Arc::new(
                 provider
                     .with_timeout_secs(timeout)
+                    .with_reasoning_effort(config.reasoning_effort)
                     .with_extra_headers(extra_headers),
             ))
         }
@@ -467,6 +551,22 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
             }
             Ok(Arc::new(
                 provider
+                    .with_timeout_secs(timeout)
+                    .with_reasoning_effort(config.reasoning_effort)
+                    .with_extra_headers(extra_headers),
+            ))
+        }
+        ProviderChoice::Bedrock => {
+            let key = config.auth.require_api_key()?;
+            // The config layer turns AWS_REGION into the runtime host; a bare
+            // ProviderConfig without one has nowhere to send the key.
+            let base = config.base_url.ok_or_else(|| {
+                LlmError::NotConfigured(
+                    "bedrock needs a region: set AWS_REGION (or AWS_DEFAULT_REGION)".into(),
+                )
+            })?;
+            Ok(Arc::new(
+                BedrockProvider::new(key, config.model, base)?
                     .with_timeout_secs(timeout)
                     .with_extra_headers(extra_headers),
             ))
@@ -615,6 +715,7 @@ mod tests {
             ProviderChoice::Codex,
             ProviderChoice::Cursor,
             ProviderChoice::Vertex,
+            ProviderChoice::Bedrock,
         ] {
             assert!(
                 !choice.endpoint_is_operator_chosen(),
@@ -677,6 +778,58 @@ mod tests {
             ProviderChoice::Vertex.auth_requirement(),
             AuthRequirement::GoogleAdc
         );
+        assert_eq!(ProviderChoice::Bedrock.name(), "bedrock");
+        assert_eq!(
+            ProviderChoice::Bedrock.auth_requirement(),
+            AuthRequirement::RequiredApiKey {
+                env_var: "AWS_BEARER_TOKEN_BEDROCK"
+            }
+        );
+    }
+
+    fn bedrock_config(api_key: Option<&str>, base_url: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            provider: ProviderChoice::Bedrock,
+            model: "amazon.nova-lite-v1:0".into(),
+            auth: ProviderAuth::required_api_key_from_env(
+                "AWS_BEARER_TOKEN_BEDROCK",
+                api_key.map(|key| SecretString::from(key.to_string())),
+            ),
+            base_url: base_url.map(str::to_string),
+            compat_strict: false,
+            compat_disable_thinking: false,
+            compat_stream: None,
+            request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
+            reasoning_effort: None,
+            temperature: None,
+            extra_headers: crate::ExtraHeaders::default(),
+            request_metadata_headers: false,
+        }
+    }
+
+    #[test]
+    fn bedrock_without_a_key_or_a_region_fails_before_any_request() {
+        let no_key = build_provider(bedrock_config(
+            None,
+            Some("https://bedrock-runtime.us-east-1.amazonaws.com"),
+        ));
+        assert!(
+            matches!(no_key, Err(LlmError::NotConfigured(ref msg)) if msg.contains("AWS_BEARER_TOKEN_BEDROCK")),
+            "{:?}",
+            no_key.err()
+        );
+        let no_region = build_provider(bedrock_config(Some("k"), None));
+        assert!(
+            matches!(no_region, Err(LlmError::NotConfigured(ref msg)) if msg.contains("AWS_REGION")),
+            "{:?}",
+            no_region.err()
+        );
+        let provider = build_provider(bedrock_config(
+            Some("k"),
+            Some("https://bedrock-runtime.us-east-1.amazonaws.com"),
+        ))
+        .unwrap();
+        assert_eq!(provider.name(), "bedrock");
     }
 
     #[test]
@@ -696,6 +849,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: crate::ExtraHeaders::default(),
             request_metadata_headers: false,
         };
@@ -792,6 +946,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: crate::ExtraHeaders::default(),
             request_metadata_headers: false,
         };
@@ -814,6 +969,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers,
             request_metadata_headers: false,
         }
@@ -912,6 +1068,7 @@ mod tests {
             compat_stream: None,
             request_timeout_secs: crate::DEFAULT_REQUEST_TIMEOUT_SECS,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: headers,
             request_metadata_headers: false,
         };
@@ -1020,6 +1177,7 @@ mod tests {
             defaulted: false,
             query_prefix: String::new(),
             document_prefix: String::new(),
+            timeout_secs: None,
         };
         let err = match build_embedder(cfg) {
             Ok(_) => panic!("unknown local model must be rejected"),
@@ -1027,5 +1185,50 @@ mod tests {
         };
         assert!(matches!(err, LlmError::NotConfigured(_)), "{err}");
         assert!(err.to_string().contains("unknown-local-model"), "{err}");
+    }
+
+    fn google_embedder_config(dim: u32) -> EmbedderConfig {
+        EmbedderConfig {
+            provider: EmbedderChoice::Google,
+            model: "gemini-embedding-2-preview".into(),
+            dim,
+            api_key: SecretString::from("primary-key"),
+            base_url: None,
+            models_dir: None,
+            copilot_auth: None,
+            defaulted: false,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+            timeout_secs: None,
+        }
+    }
+
+    #[test]
+    fn reserve_embedding_keys_keep_the_primary_stored_identity() {
+        let plain = build_embedder(google_embedder_config(768)).unwrap();
+        let with_reserves = build_embedder_with_key_fallbacks(
+            google_embedder_config(768),
+            vec![SecretString::from("reserve-key")],
+            crate::DEFAULT_QUOTA_COOLDOWN,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                with_reserves.provider(),
+                with_reserves.model_identity(),
+                with_reserves.dim()
+            ),
+            (plain.provider(), plain.model_identity(), plain.dim())
+        );
+    }
+
+    #[test]
+    fn reserve_embedding_keys_fail_construction_like_the_primary() {
+        let result = build_embedder_with_key_fallbacks(
+            google_embedder_config(0),
+            vec![SecretString::from("reserve-key")],
+            crate::DEFAULT_QUOTA_COOLDOWN,
+        );
+        assert!(matches!(result, Err(LlmError::NotConfigured(_))));
     }
 }

@@ -50,6 +50,10 @@ getrandom.workspace = true
 # need a clock dep.
 jiff.workspace = true
 sha2.workspace = true
+# Fetches OAuth client metadata documents (CIMD); redirects are never followed.
+reqwest.workspace = true
+# Query strings of the redirects the authorization engine builds.
+serde_urlencoded.workspace = true
 
 [dev-dependencies]
 ai-memory-core.workspace = true

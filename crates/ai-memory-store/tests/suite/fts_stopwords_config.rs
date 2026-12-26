@@ -284,6 +284,7 @@ async fn configured_stopword_list_removes_noise_from_observation_search() {
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

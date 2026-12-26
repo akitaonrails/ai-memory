@@ -137,6 +137,31 @@ describe("api namespace", () => {
     assert.equal(result.page.path, path);
   });
 
+  it("searches a project and all projects with text too long for a URL", async () => {
+    const query = "alpha " + "本".repeat(8_000);
+    const hits = await memory.api.search({ query });
+    assert.equal(hits[0]?.path, "notes/a.md");
+    const trace = await memory.api.searchExplain({ query, global: true });
+    assert.ok(trace.hits.some((h) => h.project === "app" && h.path === "notes/a.md"));
+  });
+
+  it("filters search and explain before the result limit", async () => {
+    const project = { workspace: "it-reads", project: "filters" };
+    const body = "# Topic\nreleaseguide";
+    const target = "reports/weekly summary.md";
+    const other = "reports/weekly-summary.md";
+    await memory.pages.write({ scope: project, path: target, body, tags: ["weekly"] });
+    await memory.pages.write({ scope: project, path: other, body, kind: "decision", pinned: true });
+
+    const query = "releaseguide";
+    const args = { scope: project, query, limit: 1 };
+    assert.equal((await memory.api.search(args))[0]?.path, other);
+    const filtered = { ...args, tag: "weekly" };
+    assert.equal((await memory.api.search(filtered))[0]?.path, target);
+    const multi = { query, scopes: [scope, project], limit: 1, pathPrefix: "reports/weekly " };
+    assert.equal((await memory.api.searchExplain(multi)).hits[0]?.path, target);
+  });
+
   it("listings, search, handoffs and sessions", async () => {
     assert.ok((await memory.api.workspaces()).some((w) => w.name === "it-reads"));
     assert.ok((await memory.api.projects({ workspace: "it-reads" })).some((p) => p.project === "app"));
@@ -155,6 +180,25 @@ describe("api namespace", () => {
     const observed = await memory.api.observations(sessionId, { kinds: ["user-prompt"] });
     assert.equal(observed.total, 1);
     await assert.rejects(memory.api.page("notes/missing.md"), NotFoundError);
+  });
+
+  it("dashboard data: usage, retrievals, search trace, workstreams, inbox counts", async () => {
+    const usage = await memory.api.usage();
+    assert.ok(usage.callCount >= 0);
+    assert.ok(Array.isArray(usage.calls));
+    const sessionUsage = await memory.api.sessionUsage(sessionId);
+    assert.equal(sessionUsage.raw["session_id"], sessionId);
+    const history = await memory.api.retrievals(sessionId);
+    assert.ok(history.total >= 0);
+    const trace = await memory.api.searchExplain({ query: "alpha" });
+    assert.equal(trace.hits[0]?.path, "notes/a.md");
+    assert.ok(trace.streamsActive.includes("fts"));
+    assert.equal(typeof trace.hits[0]?.raw["explain"], "object");
+    const overview = await memory.api.workstreams();
+    assert.equal(overview.page, 1);
+    const counts = await memory.api.pendingCounts();
+    assert.equal(counts.projectCount, counts.projects.length);
+    await assert.rejects(memory.api.sessionUsage("0198f0a2-0000-7000-8000-000000000000"), NotFoundError);
   });
 });
 

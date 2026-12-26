@@ -18,9 +18,13 @@ use ai_memory_hooks::{
 };
 use ai_memory_llm::{
     Embedder, EmbeddingCapacity, LlmProvider, LlmProviders, LlmWorkload, ProviderAuth,
-    ProviderChoice, ProviderHealth, build_embedder, local_capacity,
+    ProviderChoice, ProviderHealth, local_capacity,
 };
 use ai_memory_mcp::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
+use ai_memory_mcp::oauth::{
+    ClientOrigin, Issuer, OAuthSettings, OAuthState, SignInMethods, engine_router, token_router,
+    well_known_router,
+};
 use ai_memory_mcp::{
     AdminState, AiMemoryServer, ScopeInvalidation, expire_legacy_cookie_mw, internal_auth_router,
     public_auth_router, require_dual_auth, session_auth_router,
@@ -53,7 +57,7 @@ use crate::cli::{ServeArgs, TransportKind};
 use crate::config::{
     AuthSettings, AutoImproveSettings, Config, MaintenanceSettings, RerankerBackend,
 };
-use ai_memory_mcp::auth::{AuthState, require_bearer};
+use ai_memory_mcp::auth::{AuthState, require_bearer, require_mcp_bearer};
 
 mod consolidation_cooldown;
 use consolidation_cooldown::{ConsolidationCooldown, route_fingerprint};
@@ -74,6 +78,9 @@ const MAINTENANCE_STARTUP_DELAY_CAP: Duration = Duration::from_secs(60);
 /// How often the durable SessionEnd consolidation worker checks for work when
 /// no hook notification arrives (including jobs recovered after restart).
 const SESSION_CONSOLIDATION_POLL_INTERVAL: Duration = Duration::from_secs(15);
+/// How long after an outage pause a session handed back without a charge is due
+/// again, so that every other due session is claimed first.
+const OUTAGE_DEFER_MARGIN: Duration = Duration::from_secs(1);
 /// A claimed job may be recovered after this long without completion. Provider
 /// requests are expected to finish well inside this lease.
 const SESSION_CONSOLIDATION_LEASE: Duration = Duration::from_secs(10 * 60);
@@ -756,18 +763,170 @@ fn validate_trusted_proxy_auth(auth: &AuthSettings) -> Result<()> {
     Ok(())
 }
 
-fn mount_machine_routes(
+/// The base path as configured, before [`normalize_prefix`]: the flag over
+/// the config file.
+fn raw_base_path<'a>(args: &'a ServeArgs, config: &'a Config) -> &'a str {
+    args.base_path.as_deref().unwrap_or(&config.base_path)
+}
+
+/// `--enable-oauth` serves HTTP routes only.
+fn refuse_oauth_without_http(args: &ServeArgs) -> Result<()> {
+    if args.enable_oauth && !matches!(args.transport, TransportKind::Http) {
+        anyhow::bail!("--enable-oauth requires --transport http");
+    }
+    Ok(())
+}
+
+/// The sign-in methods the OAuth page offers: a password needs human auth, a
+/// key needs the pepper its hash was made with.
+fn oauth_sign_in(auth: &AuthSettings, human_mode: bool) -> SignInMethods {
+    SignInMethods {
+        password: human_mode,
+        api_key: configured(auth.token_pepper.as_ref()),
+    }
+}
+
+/// Validate `[auth] oauth.*` for `serve --enable-oauth`.
+///
+/// `Ok(None)` without the flag, whatever the keys hold. With it, each refusal
+/// names the key or setting to fix. `base_path` is compared after
+/// normalization, so the issuer must name the prefix the server really
+/// serves.
+fn resolve_oauth_settings(
+    args: &ServeArgs,
+    auth: &AuthSettings,
+    base_path: &str,
+    allowed_hosts: &[String],
+    auth_enabled: bool,
+    sign_in: SignInMethods,
+) -> Result<Option<OAuthSettings>> {
+    if !args.enable_oauth {
+        return Ok(None);
+    }
+    refuse_oauth_without_http(args)?;
+    // Without authority `/mcp` admits every request as anonymous: it never
+    // answers the 401 that starts a sign-in, and a token would grant nothing.
+    if !auth_enabled {
+        anyhow::bail!(
+            "--enable-oauth requires authentication: configure a root bearer token or human password login"
+        );
+    }
+    if !sign_in.password && !sign_in.api_key {
+        anyhow::bail!(
+            "--enable-oauth requires a sign-in method: configure human password login or [auth].token_pepper"
+        );
+    }
+    let Some(value) = auth
+        .oauth
+        .issuer
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        anyhow::bail!("--enable-oauth requires [auth] oauth.issuer");
+    };
+    let issuer = Issuer::parse(value)
+        .map_err(|reason| anyhow::anyhow!("invalid [auth] oauth.issuer {value}: {reason}"))?;
+    // The metadata advertises endpoints under the issuer path and the
+    // well-known routes are registered from it, so it must be the prefix the
+    // server serves. Normalization also keeps out what axum cannot route
+    // (`:x`, `*x` and braces panic in `Router::route`): such a base path is
+    // never served, so an issuer naming it fails here, before any router.
+    let base = normalize_prefix(base_path);
+    if issuer.path() != base {
+        let shown = |path: &str| {
+            if path.is_empty() {
+                "/".to_owned()
+            } else {
+                path.to_owned()
+            }
+        };
+        let (path, base) = (shown(issuer.path()), shown(&base));
+        anyhow::bail!("[auth] oauth.issuer path {path} must equal the base path {base}");
+    }
+    // The Host guard sees what a client using the issuer sends: the host and
+    // any non-default port, which is the issuer origin without its scheme.
+    let host = issuer
+        .origin()
+        .split_once("://")
+        .map_or(issuer.host(), |(_, authority)| authority);
+    if !allowed_hosts.is_empty() && !host_allowed(host, allowed_hosts) {
+        anyhow::bail!("[auth] oauth.issuer host {host} is not in allowed_hosts");
+    }
+    if auth.oauth.client_origins.is_empty() {
+        anyhow::bail!("--enable-oauth requires at least one [auth] oauth.client_origins entry");
+    }
+    let client_origins = auth
+        .oauth
+        .client_origins
+        .iter()
+        .map(|value| {
+            ClientOrigin::parse(value).map_err(|reason| {
+                anyhow::anyhow!("invalid [auth] oauth.client_origins entry {value}: {reason}")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(OAuthSettings {
+        issuer,
+        client_origins,
+    }))
+}
+
+/// [`resolve_oauth_settings`] with what `run` knows once human auth is decided.
+fn oauth_settings_for(
+    args: &ServeArgs,
+    config: &Config,
+    human_mode: bool,
+) -> Result<Option<OAuthSettings>> {
+    resolve_oauth_settings(
+        args,
+        &config.auth,
+        raw_base_path(args, config),
+        &config.allowed_hosts,
+        // The rule `AuthState::enabled` applies once serving, with the same
+        // filter on blank and placeholder tokens.
+        AuthState::new(config.auth.bearer_token.clone()).enabled() || human_mode,
+        oauth_sign_in(&config.auth, human_mode),
+    )
+}
+
+/// Mount the bearer-only machine routes.
+///
+/// `/mcp` gets its own guard, `require_mcp_bearer`, the only middleware that
+/// can accept an OAuth access token. Keeping it a separate layer on the `/mcp`
+/// service, rather than a path check inside one shared guard, means no nest or
+/// base path can widen where such a token works. Without OAuth configured the
+/// two guards behave the same.
+fn mount_machine_routes<S>(
+    mcp_service: S,
     machine: axum::Router,
     reader: ai_memory_store::ReaderPool,
     auth: Arc<AuthState>,
-) -> axum::Router {
-    machine
+) -> axum::Router
+where
+    S: tower::Service<Request<Body>, Error = std::convert::Infallible>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Response: IntoResponse,
+    S::Future: Send + 'static,
+{
+    let mcp = axum::Router::new()
+        .nest_service("/mcp", mcp_service)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            require_mcp_bearer,
+        ));
+    let rest = machine
         .merge(ai_memory_mcp::identity::router(
             reader,
             auth.actor_proxy_bearer().is_some(),
         ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(axum::middleware::from_fn_with_state(auth, require_bearer))
+        .layer(axum::middleware::from_fn_with_state(auth, require_bearer));
+    mcp.merge(rest)
 }
 
 /// Can a trusted proxy actually assert identities on this server?
@@ -949,7 +1108,8 @@ fn is_transport_unreachable_session_consolidation_error(
 /// terminal and the heuristic page the SessionEnd hook already wrote remains.
 /// Exhausted credit or quota pauses the queue until the route is eligible
 /// again. A fallback chain exhausted solely by transport failures also
-/// stays on the durable queue's backoff.
+/// stays on the durable queue's backoff. A provider outage pauses the queue
+/// before this classification applies.
 ///
 /// A `ConsolidatorError::Serde` is not an `LlmError`: it is this crate's own
 /// JSON failure on an unchanged input and stays terminal on its own.
@@ -1102,6 +1262,7 @@ async fn run_session_consolidation_worker(
     cancel: CancellationToken,
     #[cfg(test)] completed: Arc<tokio::sync::Notify>,
 ) {
+    let mut deferred_until: Option<tokio::time::Instant> = None;
     loop {
         let now = jiff::Timestamp::now().as_microsecond();
         if let Some(delay) = billing_cooldown.remaining(now) {
@@ -1131,11 +1292,16 @@ async fn run_session_consolidation_worker(
             }
         };
 
-        let Some(job) = job else {
+        let Some(mut job) = job else {
+            let wait = deferred_until
+                .and_then(|due| due.checked_duration_since(tokio::time::Instant::now()))
+                .map_or(SESSION_CONSOLIDATION_POLL_INTERVAL, |due| {
+                    due.min(SESSION_CONSOLIDATION_POLL_INTERVAL)
+                });
             tokio::select! {
                 () = cancel.cancelled() => return,
                 () = notify.notified() => {},
-                () = tokio::time::sleep(SESSION_CONSOLIDATION_POLL_INTERVAL) => {},
+                () = tokio::time::sleep(wait) => {},
             }
             continue;
         };
@@ -1147,8 +1313,6 @@ async fn run_session_consolidation_worker(
         // the session was open or lands during the completion: the write is
         // conditional on the page version read before the check.
         let actor = session_consolidation_actor(&reader, session_id).await;
-        let consolidation = consolidator.consolidate_session_keeping_agent_page(session_id, actor);
-        tokio::pin!(consolidation);
         let result = tokio::select! {
             () = cancel.cancelled() => {
                 if let Err(error) = writer.release_session_consolidation(job).await {
@@ -1156,7 +1320,7 @@ async fn run_session_consolidation_worker(
                 }
                 return;
             }
-            result = &mut consolidation => result,
+            result = consolidator.consolidate_claimed_session(&mut job, actor) => result,
         };
 
         match result {
@@ -1165,6 +1329,7 @@ async fn run_session_consolidation_worker(
                     match consolidated {
                         SessionPageConsolidation::Consolidated(outcome) => {
                             billing_cooldown.clear(jiff::Timestamp::now().as_microsecond());
+                            billing_cooldown.end_outage();
                             info!(
                                 session = %session_id,
                                 generation,
@@ -1240,6 +1405,49 @@ async fn run_session_consolidation_worker(
                         continue;
                     }
                 }
+                let outage = match &error {
+                    ai_memory_consolidate::ConsolidatorError::Llm(llm)
+                        if billing_delays.is_none() =>
+                    {
+                        llm.provider_outage()
+                    }
+                    _ => None,
+                };
+                let outage = outage.and_then(|outage| {
+                    let (delay, streak) = billing_cooldown.pause_for_outage(outage)?;
+                    tracing::warn!(
+                        pause_secs = delay.as_secs(),
+                        streak,
+                        error_summary = %ai_memory_consolidate::redacted_error_summary(&error),
+                        "provider outage paused queued session consolidation",
+                    );
+                    Some((outage, delay, streak))
+                });
+                if let Some((outage, pause, streak)) = outage
+                    && (outage.attempted == 0 || (outage.refused && streak > 1))
+                {
+                    // The outage already cost the queue one attempt, or this
+                    // claim reached no provider. A call that some model may
+                    // have received is always charged, so a session that makes
+                    // the provider fail cannot retry forever. The refusal may
+                    // still be about this session alone, so the others go first.
+                    let defer = pause.saturating_add(OUTAGE_DEFER_MARGIN);
+                    let until = i64::try_from(defer.as_micros()).unwrap_or(i64::MAX);
+                    if let Err(error) = writer
+                        .defer_session_consolidation(job, now.saturating_add(until))
+                        .await
+                    {
+                        tracing::warn!(%error, %session_id, generation, "failed to release session consolidation during a provider outage");
+                    }
+                    deferred_until = tokio::time::Instant::now().checked_add(defer);
+                    continue;
+                }
+                let terminal_error =
+                    outage.is_none() && is_terminal_session_consolidation_error(&error);
+                if terminal_error {
+                    // A definitive failure is an answer: the outage is over.
+                    billing_cooldown.end_outage();
+                }
                 let transport_unreachable =
                     is_transport_unreachable_session_consolidation_error(&error);
                 let max_attempts = if transport_unreachable {
@@ -1247,11 +1455,9 @@ async fn run_session_consolidation_worker(
                 } else {
                     ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS
                 };
-                let retry_at = if is_terminal_session_consolidation_error(&error)
-                    || attempts >= max_attempts
-                {
+                let retry_at = if terminal_error || attempts >= max_attempts {
                     None
-                } else if billing_delays.is_some() {
+                } else if billing_delays.is_some() || outage.is_some() {
                     // Route-level pause controls when this job can run. A
                     // reconfigured route can begin draining it immediately.
                     Some(now)
@@ -1399,6 +1605,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     if args.enable_self_service_keys && !matches!(args.transport, TransportKind::Http) {
         anyhow::bail!("--enable-self-service-keys requires --transport http");
     }
+    refuse_oauth_without_http(&args)?;
     config.require_llm_fallback_credentials()?;
 
     // Merge config + CLI CORS origins (config first, CLI adds new entries).
@@ -1468,6 +1675,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     store
         .reader
         .set_fts_stopwords(config.search.fts.stopwords());
+    // Every writer handle is cloned from this one too (#3011).
+    store
+        .writer
+        .set_inbox_capacity(config.messaging.inbox_capacity);
     let store = store;
 
     // One-shot legacy heal (issue #103): NULL out any project repo_path that
@@ -1509,6 +1720,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     )?;
     validate_trusted_proxy_auth(&config.auth)?;
     let trusted_proxy_cidrs = parse_trusted_proxy_cidrs(&config.auth)?;
+    let oauth = oauth_settings_for(&args, config, human_mode)?;
 
     // Run any outstanding wiki-structure migrations before the watcher starts
     // so file moves and renames are never raced by the reconciler.
@@ -1687,7 +1899,6 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     let server = consolidator_setup.server;
     let consolidator = consolidator_setup.consolidator;
     let llm_providers = consolidator_setup.llm_providers;
-    let llm_configured = llm_providers.is_configured();
     let profile_llm = llm_providers.get(LlmWorkload::Profile).cloned();
     // Share the tool router's last-activity clock with the B3 dream scheduler so
     // it can tell an idle box from a busy one and cancel a run on the operator's
@@ -1794,7 +2005,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         }
         TransportKind::Http => {
             seed_active_project_fallback(&store.reader, &active_project).await;
-            let bind = args.bind.unwrap_or_else(|| config.bind.clone());
+            let bind = args.bind.clone().unwrap_or_else(|| config.bind.clone());
             let watcher_cell = Arc::new(tokio::sync::Mutex::new(watcher));
             let profile_notify = Arc::new(tokio::sync::Notify::new());
             let profile_task = tokio::spawn(run_profile_worker(
@@ -1816,6 +2027,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                         &config.data_dir,
                         route_fingerprint(config)?,
                         Duration::from_secs(config.llm_quota_cooldown_secs),
+                        &config.consolidation,
                     );
                     let task = tokio::spawn(run_session_consolidation_worker(
                         store.writer.clone(),
@@ -1835,462 +2047,33 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 } else {
                     (None, None)
                 };
-            let server_clone = server.clone();
-            // `Host`-header allowlist for the HTTP DNS-rebinding guard.
-            // Sourced from Config (which already handles the
-            // `AI_MEMORY_ALLOWED_HOSTS=a,b,c` env-string vs.
-            // config.toml sequence forms via the string-or-vec
-            // deserializer). Logged so operators can verify the
-            // effective list against what they intended.
-            info!(
-                allowed_hosts = ?config.allowed_hosts,
-                "HTTP Host-header allowlist"
-            );
-            // Default to stateless Streamable HTTP: each POST is serviced
-            // independently and answered as plain `application/json`, so
-            // stateless clients (OpenCode `type: "remote"`, curl) work
-            // without an `mcp-remote` shim (issue #3). ai-memory's tools
-            // are pure request-response and project resolution rides the
-            // in-process `ActiveProject` pointer, not the transport
-            // session — so session mode buys us nothing. `--http-stateful`
-            // restores rmcp's session+SSE behaviour for legacy clients
-            // that want it. rmcp 3 renamed the switch to
-            // `legacy_session_mode` and scoped it: under the 2026-07-28
-            // revision (SEP-2567) sessions no longer exist, so requests
-            // negotiating that version are always served statelessly and
-            // the flag only governs `initialize`-era versions.
-            info!(
-                stateful = args.http_stateful,
-                "MCP Streamable HTTP transport mode"
-            );
-            let mcp_service = StreamableHttpService::new(
-                move || Ok(server_clone.clone()),
-                LocalSessionManager::default().into(),
-                StreamableHttpServerConfig::default()
-                    .with_cancellation_token(cancel.child_token())
-                    .with_allowed_hosts(config.allowed_hosts.clone())
-                    .with_legacy_session_mode(args.http_stateful)
-                    .with_json_response(!args.http_stateful),
-            );
-            // Shared per-cwd project cache: the hook router owns it; the admin
-            // router gets an awaited eviction hook so scope mutations can
-            // proactively drop stale entries before the next hook re-resolves.
-            let project_cache: ai_memory_hooks::ProjectCache =
-                std::sync::Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default()));
-            let scope_invalidator: ai_memory_mcp::ScopeInvalidator = {
-                let cache = project_cache.clone();
-                std::sync::Arc::new(
-                    move |target: ScopeInvalidation| -> std::pin::Pin<
-                        Box<dyn std::future::Future<Output = ()> + Send + 'static>,
-                    > {
-                        let cache = cache.clone();
-                        Box::pin(async move {
-                            cache.lock().await.retain(|_, v| match target {
-                                ScopeInvalidation::Project(proj) => v.1 != proj,
-                                ScopeInvalidation::Workspace(ws) => v.0 != ws,
-                            });
-                        })
-                    },
-                )
-            };
-            // One shared counter set: the hook path writes it, /admin/status
-            // reads it. Two instances would report zeros to the operator
-            // while the real counts accumulated somewhere unreachable.
-            let ingest_metrics = std::sync::Arc::new(ai_memory_core::IngestMetrics::default());
-            let hooks = hook_router(HookState {
-                ingest_metrics: ingest_metrics.clone(),
-                workspace_id: ws,
-                project_id: proj,
-                writer: store.writer.clone(),
-                reader: store.reader.clone(),
-                wiki: wiki.clone(),
+            let HttpApp {
+                router,
+                auth_enabled,
+            } = build_http_app(HttpSurface {
+                config,
+                args: &args,
+                store: &store,
+                wiki: &wiki,
+                server: &server,
+                cancel: &cancel,
+                ws,
+                proj,
+                sanitizer: &sanitizer,
+                active_project: &active_project,
                 consolidator: consolidator.clone(),
-                sanitizer: sanitizer.clone(),
-                project_cache: project_cache.clone(),
-                active_project: active_project.clone(),
-                ingest_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
-                    DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
-                )),
-                ingest_gates: ai_memory_hooks::IngestGates::default(),
-                session_agents: ai_memory_hooks::SessionAgents::default(),
-                project_briefs: ai_memory_hooks::ProjectBriefs::new(
-                    config.routing.brief_on_project_change,
-                ),
-                cwd_probes: ai_memory_hooks::CwdProbes::default()
-                    .with_home_dir(config.home_dir.clone()),
-                consolidate_on_session_end: config.consolidate_on_session_end,
+                llm_providers,
+                embedder: embedder.clone(),
+                provider_health: &provider_health,
                 session_consolidation_notify,
-                profile_notify: Some(profile_notify.clone()),
-                capture_assistant_enabled: config.capture_assistant,
-                assistant_excerpt_max_bytes: config.assistant_excerpt_max_bytes,
-                claim_handoff_on_session_start: config.handoff.claim_on_session_start,
-                deliver_handoff_on_session_start: config.handoff.deliver_on_session_start,
-                deliver_recovery_on_session_start: config.recovery.deliver_on_session_start,
-                create_handoff_on_session_end: config.handoff.create_on_session_end,
-                per_user_slots: config.slots.per_user,
-                subagent_sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
-                    ai_memory_hooks::SubagentSessionSet::default(),
-                )),
-                ingest_rate: std::sync::Arc::new(tokio::sync::Mutex::new(
-                    ai_memory_hooks::IngestRateLimiter::new(
-                        config.hook_rate_per_sec.max(0.0),
-                        if config.hook_rate_burst > 0.0 {
-                            config.hook_rate_burst
-                        } else {
-                            config.hook_rate_per_sec.max(1.0)
-                        },
-                    ),
-                )),
-                home_dir: config.home_dir.clone(),
-                trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                mid_session_routing: config.routing.mid_session,
-                profile: config.profile.clone(),
-                ingest_drop_list: (*config.ingest.drop_list).clone(),
-                record_tool_names: config.ingest.record_tool_names,
-                index_file_paths: config.ingest.index_file_paths,
-                // Benchmark-only escape (docs/benchmarks/README.md), read once
-                // here so the hooks crate keeps making no environment reads.
-                skip_wiki_checkpoints: benchmark_skip_wiki_checkpoints(),
-            });
-            let workstreams = workstream_router(WorkstreamState {
-                writer: store.writer.clone(),
-                reader: store.reader.clone(),
-                sanitizer: sanitizer.clone(),
-                wiki: wiki.clone(),
-                data_dir: config.data_dir.clone(),
-                home_dir: config.home_dir.clone(),
-                trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-            });
-            let admin = ai_memory_mcp::admin::admin_router_with_token_tool_retention(
-                AdminState {
-                    compact_jobs: Default::default(),
-                    ingest_metrics: ingest_metrics.clone(),
-                    // The tool server's own instance, so /admin/metrics reads
-                    // what memory_query records.
-                    mcp_metrics: server.mcp_metrics(),
-                    writer: store.writer.clone(),
-                    reader: store.reader.clone(),
-                    wiki: wiki.clone(),
-                    llm_providers,
-                    auto_improve_require_approval: config.auto_improve.require_approval,
-                    auto_improve_require_approval_prefixes: config
-                        .auto_improve
-                        .require_approval_prefixes
-                        .clone(),
-                    auto_improve_review_config: auto_improve_review_config_from_settings(
-                        &config.auto_improve,
-                        config.consolidation.output_language.clone(),
-                    ),
-                    embedder: embedder.clone(),
-                    provider_health: provider_health.clone(),
-                    decay_params,
-                    contradiction_band_min: config.contradiction_band_min,
-                    contradiction_band_max: config.contradiction_band_max,
-                    data_dir: config.data_dir.clone(),
-                    db_path: store.db_path().to_path_buf(),
-                    bind: bind.clone(),
-                    home_dir: config.home_dir.clone(),
-                    bootstrap_gate: ai_memory_mcp::BootstrapGate::new(
-                        config.bootstrap_max_concurrent,
-                    ),
-                    token_pepper: config
-                        .auth
-                        .token_pepper
-                        .as_ref()
-                        .filter(|p| !p.trim().is_empty())
-                        .map(|p| ai_memory_store::TokenPepper::new(p.clone())),
-                    active_project: active_project.clone(),
-                    scope_invalidator: Some(scope_invalidator),
-                    trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                },
-                config.decay.breadth_weight,
-                config.decay.observation_retention(),
-                config.decay.ledger_retention(),
-                config.decay.token_call_tool_retention_days,
-                config.decay.compact_cold_episodic,
-            );
-            // Multi-rung auth assembly:
-            //   - rung 0 (no bearer_token configured) → AuthState::new
-            //     stays as-is, middleware injects anonymous actor.
-            //   - rung 1 (bearer_token set, no token_pepper) → root_actor
-            //     stamps writes with [auth].root_* identity.
-            //   - token_pepper present → unknown bearers always route through
-            //     the users-table lookup, including before the first user is
-            //     created. Admin mode separately switches on a fresh
-            //     store-backed users-exist read.
-            store
-                .writer
-                .set_new_project_mode(if config.auth.new_projects_restricted {
-                    ai_memory_store::AccessMode::Restricted
-                } else {
-                    ai_memory_store::AccessMode::Open
-                })
-                .await?;
-            let mut auth_state = AuthState::new(config.auth.bearer_token.clone())
-                .with_secure_cookie(config.auth.secure_cookie);
-            let root_user = config
-                .auth
-                .root_username
-                .clone()
-                .filter(|value| !value.trim().is_empty());
-            let root_issuer = config
-                .auth
-                .root_issuer
-                .clone()
-                .filter(|value| !value.trim().is_empty());
-            let root_subject = config
-                .auth
-                .root_subject
-                .clone()
-                .filter(|value| !value.trim().is_empty());
-            if root_user.is_some() || root_issuer.is_some() {
-                auth_state = auth_state.with_root_actor(ai_memory_core::ActorContext {
-                    user: root_user,
-                    issuer: root_issuer,
-                    sub: root_subject,
-                    name: config.auth.root_name.clone(),
-                    email: config.auth.root_email.clone(),
-                    ..ai_memory_core::ActorContext::default()
-                });
-            }
-            if let Some(proxy_token) = config
-                .auth
-                .actor_proxy_bearer_token
-                .as_ref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                auth_state = auth_state.with_trusted_proxy_bearer(proxy_token.clone());
-            }
-            if let Some(pepper) = config
-                .auth
-                .token_pepper
-                .as_ref()
-                .filter(|p| !p.trim().is_empty())
-            {
-                auth_state = auth_state.with_multiuser(
-                    ai_memory_store::TokenPepper::new(pepper.clone()),
-                    store.reader.clone(),
-                    store.writer.clone(),
-                );
-            }
-            let recovery_token_hash = config
-                .auth
-                .recovery_token
-                .as_ref()
-                .map(ExposeSecret::expose_secret)
-                .filter(|s| !s.trim().is_empty())
-                .map(hash_session_secret);
-            let root_username = config
-                .auth
-                .root_username
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "root".to_string());
-            auth_state = auth_state.with_human_runtime(
-                HumanAuthRuntime {
-                    reader: store.reader.clone(),
-                    writer: store.writer.clone(),
-                    recovery_token_hash,
-                    root_username,
-                    root_name: config.auth.root_name.clone(),
-                    root_email: config.auth.root_email.clone(),
-                    reserved_passwords: reserved_human_passwords(&config.auth),
-                    trusted_proxy_cidrs: trusted_proxy_cidrs.clone(),
-                    limiter: Arc::new(LoginLimiter::default()),
-                },
+                profile_notify,
+                bind: &bind,
                 human_mode,
-            );
-            let auth_state = Arc::new(auth_state);
-            let auth_enabled = auth_state.enabled();
-            let machine = mount_machine_routes(
-                axum::Router::new()
-                    .nest_service("/mcp", mcp_service)
-                    .merge(hooks)
-                    .merge(workstreams)
-                    .merge(ai_memory_mcp::messages::router(
-                        ai_memory_mcp::messages::MessageState {
-                            reader: store.reader.clone(),
-                            writer: store.writer.clone(),
-                            wiki: wiki.clone(),
-                            trusted_proxy_identity: auth_state.actor_proxy_bearer().is_some(),
-                        },
-                    )),
-                store.reader.clone(),
-                auth_state.clone(),
-            );
-            let admin = admin
-                .merge(ai_memory_mcp::admin_profile::profile_admin_router(
-                    ai_memory_mcp::admin_profile::ProfileAdminState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        wiki: wiki.clone(),
-                        llm: profile_llm.clone(),
-                        profile: config.profile.clone(),
-                        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                    },
-                ))
-                .layer(DefaultBodyLimit::max(BOOTSTRAP_MAX_BODY_BYTES))
-                .layer(axum::middleware::from_fn_with_state(
-                    auth_state.clone(),
-                    require_dual_auth,
-                ));
-            let configured_base_path = args.base_path.as_deref().unwrap_or(&config.base_path);
-            let base_path = normalize_prefix(configured_base_path);
-            if base_path.is_empty() && !configured_base_path.trim_matches('/').trim().is_empty() {
-                tracing::warn!(
-                    raw = %configured_base_path,
-                    "configured base path is not a safe path prefix; serving at root instead",
-                );
-            }
-            // Symmetric warning for `--web-slug` / `AI_MEMORY_WEB_SLUG`. The
-            // original commit only warned on `base_path` downgrade, so an
-            // operator who set `AI_MEMORY_WEB_SLUG=/web space` would have
-            // their slug silently collapsed to the empty mount with no
-            // signal — same hazard as base-path.
-            let web_slug_normal = normalize_prefix(&args.web_slug);
-            if web_slug_normal.is_empty() && !args.web_slug.trim_matches('/').trim().is_empty() {
-                tracing::warn!(
-                    raw = %args.web_slug,
-                    "AI_MEMORY_WEB_SLUG is not a safe path prefix; serving the web UI at the base-path root instead",
-                );
-            }
-            let base_href = web_base_href(configured_base_path, &args.web_slug);
-            let web = split_web_routers_with_metrics(
-                args.enable_web,
-                store.reader.clone(),
-                wiki.clone(),
-                Some(ingest_metrics.clone()),
-                WebMountSpec {
-                    enable_api: args.enable_api,
-                    web_ui_dir: args.web_ui_dir.as_deref(),
-                    cors_origins: &cors_origins,
-                    web_slug: &args.web_slug,
-                    base_href: &base_href,
-                    base_path: &base_path,
-                    trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                    // The same embedder and rerank stage `memory_query`
-                    // holds (the stage shares its concurrency gate), so web
-                    // project search ranks like the MCP tool.
-                    recall: ai_memory_web::Recall {
-                        embedder: embedder.clone(),
-                        rerank: server.rerank_stage(),
-                    },
-                    runtime: Some(ai_memory_web::features::RuntimeFeatures {
-                        llm_configured,
-                        consolidate_on_session_end: config.consolidate_on_session_end,
-                        capture_assistant_default: config.capture_assistant,
-                        backfill_on_start: config.backfill_on_start,
-                        learning_scheduled: config.auto_improve.scheduler.enabled
-                            && config.auto_improve.scheduler.interval_secs > 0
-                            && config.auto_improve.scheduler.max_sessions_per_tick > 0,
-                        review_requires_approval: config.auto_improve.require_approval,
-                        review_approval_prefixes: config
-                            .auto_improve
-                            .require_approval_prefixes
-                            .clone(),
-                        maintenance_enabled: config.maintenance.enabled,
-                        retention_scheduled: config.maintenance.forget_sweep_interval_secs > 0,
-                        human_login: human_mode,
-                        observation_stream: config.retrieval.observation_stream,
-                    }),
-                    health: Some(Arc::new(ai_memory_web::health::HealthSources {
-                        ingest: ingest_metrics.clone(),
-                        providers: provider_health.clone(),
-                        probe: Arc::new(ServeHealthProbe {
-                            writer: store.writer.clone(),
-                            data_dir: config.data_dir.clone(),
-                        }),
-                    })),
-                },
-            )?;
-            // HTML navigational 401/403 → builtin login / change-password.
-            // Outer layer so it sees dual-auth responses; `/api/v1` stays JSON
-            // (`html_auth_redirect_mw` skips that prefix). Builtin wiki returns
-            // the cfg from split; custom SPA / web-off still builds one so the
-            // layer always has concrete login/change-password targets.
-            let html_auth = web.html_auth.unwrap_or_else(|| {
-                Arc::new(HtmlAuthRedirectConfig::from_mount(
-                    &base_path,
-                    &args.web_slug,
-                ))
-            });
-            let router = refuse_cross_origin_browser_requests(machine.merge(admin), auth_enabled)
-                .merge(healthz_router())
-                .merge(public_auth_router(auth_state.clone()))
-                .merge(session_auth_router(auth_state.clone()))
-                .merge(internal_auth_router(auth_state.clone()))
-                .merge(layer_protected_web(
-                    web.protected,
-                    auth_state.clone(),
-                    html_auth,
-                    web.api_cors,
-                ))
-                .merge(web.public.layer(axum::middleware::from_fn_with_state(
-                    auth_state.clone(),
-                    expire_legacy_cookie_mw,
-                )));
-            #[cfg(not(feature = "management-ui"))]
-            let management_ui_enabled = false;
-            #[cfg(feature = "management-ui")]
-            let management_ui_enabled = args.enable_management_ui;
-            let router = if args.enable_session_management || management_ui_enabled {
-                router.merge(ai_memory_mcp::session_management::router(
-                    ai_memory_mcp::session_management::SessionManagementState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        wiki: wiki.clone(),
-                    },
-                    auth_state.clone(),
-                ))
-            } else {
-                router
-            };
-            let router = if args.enable_self_service_keys || management_ui_enabled {
-                router.merge(ai_memory_mcp::self_service_keys::router(
-                    ai_memory_mcp::self_service_keys::SelfServiceKeysState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        pepper: config
-                            .auth
-                            .token_pepper
-                            .clone()
-                            .filter(|p| !p.trim().is_empty())
-                            .map(TokenPepper::new),
-                    },
-                    auth_state.clone(),
-                ))
-            } else {
-                router
-            };
-            #[cfg(feature = "management-ui")]
-            let router = if management_ui_enabled {
-                // Delegate forms to the same already-authenticated engine routers.
-                let backend = router.clone();
-                router.merge(ai_memory_web::management::router(&base_path, backend))
-            } else {
-                router
-            };
-            let router = apply_host_layer(router, config.allowed_hosts.clone());
-            // Host the entire surface under the configured base path. Empty
-            // base = root (unchanged). The auth/host layers are already
-            // attached to `router`, so they run for every nested route.
-            let router = if base_path.is_empty() {
-                router
-            } else {
-                axum::Router::new().nest(&base_path, router)
-            };
-            // Mount `/favicon.ico` at the absolute HOST root — outside the
-            // auth gate, outside `--base-path`, outside the `/web` nest.
-            // Browsers auto-fetch `<host>/favicon.ico` without auth headers
-            // regardless of where the app is mounted; routing it under
-            // `/web` (as PR #79 originally did) made it unreachable to the
-            // browser's automatic fetch. Negligible info leak — the icon
-            // is the same embedded PNG anyone hitting `/web` already sees.
-            let router = if args.enable_web {
-                router.merge(ai_memory_web::favicon_router())
-            } else {
-                router
-            };
+                trusted_proxy_cidrs: &trusted_proxy_cidrs,
+                cors_origins: &cors_origins,
+                oauth,
+            })
+            .await?;
             let listener = tokio::net::TcpListener::bind(&bind)
                 .await
                 .with_context(|| format!("binding {bind}"))?;
@@ -2409,6 +2192,542 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What the HTTP transport is assembled from: everything `run` has opened and
+/// validated by the time it binds the listener.
+struct HttpSurface<'a> {
+    config: &'a Config,
+    args: &'a ServeArgs,
+    store: &'a Store,
+    wiki: &'a Wiki,
+    server: &'a AiMemoryServer,
+    cancel: &'a CancellationToken,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    sanitizer: &'a Sanitizer,
+    active_project: &'a ActiveProject,
+    consolidator: Option<Arc<Consolidator>>,
+    llm_providers: LlmProviders,
+    embedder: Option<Arc<dyn Embedder>>,
+    provider_health: &'a ProviderHealth,
+    session_consolidation_notify: Option<Arc<tokio::sync::Notify>>,
+    profile_notify: Arc<tokio::sync::Notify>,
+    bind: &'a str,
+    human_mode: bool,
+    trusted_proxy_cidrs: &'a [Cidr],
+    cors_origins: &'a [String],
+    /// Validated `[auth] oauth.*`; `None` without `--enable-oauth`.
+    oauth: Option<OAuthSettings>,
+}
+
+/// The router `serve` hands to the listener.
+struct HttpApp {
+    router: axum::Router,
+    /// Whether any authority is configured ([`AuthState::enabled`]).
+    auth_enabled: bool,
+}
+
+/// Assemble every HTTP route, with its auth, host and base-path layers.
+///
+/// Split out of [`run`] so a test can drive the exact router `serve` listens
+/// with, rather than a hand-built copy of it.
+async fn build_http_app(surface: HttpSurface<'_>) -> Result<HttpApp> {
+    let HttpSurface {
+        config,
+        args,
+        store,
+        wiki,
+        server,
+        cancel,
+        ws,
+        proj,
+        sanitizer,
+        active_project,
+        consolidator,
+        llm_providers,
+        embedder,
+        provider_health,
+        session_consolidation_notify,
+        profile_notify,
+        bind,
+        human_mode,
+        trusted_proxy_cidrs,
+        cors_origins,
+        oauth,
+    } = surface;
+    let decay_params = config.decay.decay_params();
+    let llm_configured = llm_providers.is_configured();
+    let profile_llm = llm_providers.get(LlmWorkload::Profile).cloned();
+    let server_clone = server.clone();
+    // `Host`-header allowlist for the HTTP DNS-rebinding guard.
+    // Sourced from Config (which already handles the
+    // `AI_MEMORY_ALLOWED_HOSTS=a,b,c` env-string vs.
+    // config.toml sequence forms via the string-or-vec
+    // deserializer). Logged so operators can verify the
+    // effective list against what they intended.
+    info!(
+        allowed_hosts = ?config.allowed_hosts,
+        "HTTP Host-header allowlist"
+    );
+    // Default to stateless Streamable HTTP: each POST is serviced
+    // independently and answered as plain `application/json`, so
+    // stateless clients (OpenCode `type: "remote"`, curl) work
+    // without an `mcp-remote` shim (issue #3). ai-memory's tools
+    // are pure request-response and project resolution rides the
+    // in-process `ActiveProject` pointer, not the transport
+    // session — so session mode buys us nothing. `--http-stateful`
+    // restores rmcp's session+SSE behaviour for legacy clients
+    // that want it. rmcp 3 renamed the switch to
+    // `legacy_session_mode` and scoped it: under the 2026-07-28
+    // revision (SEP-2567) sessions no longer exist, so requests
+    // negotiating that version are always served statelessly and
+    // the flag only governs `initialize`-era versions.
+    info!(
+        stateful = args.http_stateful,
+        "MCP Streamable HTTP transport mode"
+    );
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(server_clone.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default()
+            .with_cancellation_token(cancel.child_token())
+            .with_allowed_hosts(config.allowed_hosts.clone())
+            .with_legacy_session_mode(args.http_stateful)
+            .with_json_response(!args.http_stateful),
+    );
+    // Shared per-cwd project cache: the hook router owns it; the admin
+    // router gets an awaited eviction hook so scope mutations can
+    // proactively drop stale entries before the next hook re-resolves.
+    let project_cache: ai_memory_hooks::ProjectCache =
+        std::sync::Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default()));
+    let scope_invalidator: ai_memory_mcp::ScopeInvalidator = {
+        let cache = project_cache.clone();
+        std::sync::Arc::new(
+            move |target: ScopeInvalidation| -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = ()> + Send + 'static>,
+            > {
+                let cache = cache.clone();
+                Box::pin(async move {
+                    cache.lock().await.retain(|_, v| match target {
+                        ScopeInvalidation::Project(proj) => v.1 != proj,
+                        ScopeInvalidation::Workspace(ws) => v.0 != ws,
+                    });
+                })
+            },
+        )
+    };
+    // One shared counter set: the hook path writes it, /admin/status
+    // reads it. Two instances would report zeros to the operator
+    // while the real counts accumulated somewhere unreachable.
+    let ingest_metrics = std::sync::Arc::new(ai_memory_core::IngestMetrics::default());
+    let hooks = hook_router(HookState {
+        ingest_metrics: ingest_metrics.clone(),
+        workspace_id: ws,
+        project_id: proj,
+        writer: store.writer.clone(),
+        reader: store.reader.clone(),
+        wiki: wiki.clone(),
+        consolidator: consolidator.clone(),
+        sanitizer: sanitizer.clone(),
+        project_cache: project_cache.clone(),
+        active_project: active_project.clone(),
+        ingest_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+            DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+        )),
+        ingest_gates: ai_memory_hooks::IngestGates::default(),
+        session_agents: ai_memory_hooks::SessionAgents::default(),
+        project_briefs: ai_memory_hooks::ProjectBriefs::new(config.routing.brief_on_project_change),
+        cwd_probes: ai_memory_hooks::CwdProbes::default().with_home_dir(config.home_dir.clone()),
+        consolidate_on_session_end: config.consolidate_on_session_end,
+        session_consolidation_notify,
+        profile_notify: Some(profile_notify.clone()),
+        capture_assistant_enabled: config.capture_assistant,
+        assistant_excerpt_max_bytes: config.assistant_excerpt_max_bytes,
+        claim_handoff_on_session_start: config.handoff.claim_on_session_start,
+        deliver_handoff_on_session_start: config.handoff.deliver_on_session_start,
+        deliver_recovery_on_session_start: config.recovery.deliver_on_session_start,
+        create_handoff_on_session_end: config.handoff.create_on_session_end,
+        per_user_slots: config.slots.per_user,
+        subagent_sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
+            ai_memory_hooks::SubagentSessionSet::default(),
+        )),
+        ingest_rate: std::sync::Arc::new(tokio::sync::Mutex::new(
+            ai_memory_hooks::IngestRateLimiter::new(
+                config.hook_rate_per_sec.max(0.0),
+                if config.hook_rate_burst > 0.0 {
+                    config.hook_rate_burst
+                } else {
+                    config.hook_rate_per_sec.max(1.0)
+                },
+            ),
+        )),
+        home_dir: config.home_dir.clone(),
+        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+        mid_session_routing: config.routing.mid_session,
+        profile: config.profile.clone(),
+        ingest_drop_list: (*config.ingest.drop_list).clone(),
+        record_tool_names: config.ingest.record_tool_names,
+        index_file_paths: config.ingest.index_file_paths,
+        // Benchmark-only escape (docs/benchmarks/README.md), read once
+        // here so the hooks crate keeps making no environment reads.
+        skip_wiki_checkpoints: benchmark_skip_wiki_checkpoints(),
+    });
+    let workstreams = workstream_router(WorkstreamState {
+        writer: store.writer.clone(),
+        reader: store.reader.clone(),
+        sanitizer: sanitizer.clone(),
+        wiki: wiki.clone(),
+        data_dir: config.data_dir.clone(),
+        home_dir: config.home_dir.clone(),
+        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+    });
+    let admin = ai_memory_mcp::admin::admin_router_with_token_tool_retention(
+        AdminState {
+            compact_jobs: Default::default(),
+            ingest_metrics: ingest_metrics.clone(),
+            // The tool server's own instance, so /admin/metrics reads
+            // what memory_query records.
+            mcp_metrics: server.mcp_metrics(),
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki: wiki.clone(),
+            llm_providers,
+            auto_improve_require_approval: config.auto_improve.require_approval,
+            auto_improve_require_approval_prefixes: config
+                .auto_improve
+                .require_approval_prefixes
+                .clone(),
+            auto_improve_review_config: auto_improve_review_config_from_settings(
+                &config.auto_improve,
+                config.consolidation.output_language.clone(),
+            ),
+            embedder: embedder.clone(),
+            provider_health: provider_health.clone(),
+            decay_params,
+            contradiction_band_min: config.contradiction_band_min,
+            contradiction_band_max: config.contradiction_band_max,
+            data_dir: config.data_dir.clone(),
+            db_path: store.db_path().to_path_buf(),
+            bind: bind.to_owned(),
+            home_dir: config.home_dir.clone(),
+            bootstrap_gate: ai_memory_mcp::BootstrapGate::new(config.bootstrap_max_concurrent),
+            token_pepper: config
+                .auth
+                .token_pepper
+                .as_ref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| ai_memory_store::TokenPepper::new(p.clone())),
+            active_project: active_project.clone(),
+            scope_invalidator: Some(scope_invalidator),
+            trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+        },
+        config.decay.breadth_weight,
+        config.decay.observation_retention(),
+        config.decay.ledger_retention(),
+        config.decay.token_call_tool_retention_days,
+        config.decay.compact_cold_episodic,
+    );
+    // Multi-rung auth assembly:
+    //   - rung 0 (no bearer_token configured) → AuthState::new
+    //     stays as-is, middleware injects anonymous actor.
+    //   - rung 1 (bearer_token set, no token_pepper) → root_actor
+    //     stamps writes with [auth].root_* identity.
+    //   - token_pepper present → unknown bearers always route through
+    //     the users-table lookup, including before the first user is
+    //     created. Admin mode separately switches on a fresh
+    //     store-backed users-exist read.
+    store
+        .writer
+        .set_new_project_mode(if config.auth.new_projects_restricted {
+            ai_memory_store::AccessMode::Restricted
+        } else {
+            ai_memory_store::AccessMode::Open
+        })
+        .await?;
+    let mut auth_state = AuthState::new(config.auth.bearer_token.clone())
+        .with_secure_cookie(config.auth.secure_cookie);
+    let root_user = config
+        .auth
+        .root_username
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    let root_issuer = config
+        .auth
+        .root_issuer
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    let root_subject = config
+        .auth
+        .root_subject
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    if root_user.is_some() || root_issuer.is_some() {
+        auth_state = auth_state.with_root_actor(ai_memory_core::ActorContext {
+            user: root_user,
+            issuer: root_issuer,
+            sub: root_subject,
+            name: config.auth.root_name.clone(),
+            email: config.auth.root_email.clone(),
+            ..ai_memory_core::ActorContext::default()
+        });
+    }
+    if let Some(proxy_token) = config
+        .auth
+        .actor_proxy_bearer_token
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        auth_state = auth_state.with_trusted_proxy_bearer(proxy_token.clone());
+    }
+    if let Some(pepper) = config
+        .auth
+        .token_pepper
+        .as_ref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        auth_state = auth_state.with_multiuser(
+            ai_memory_store::TokenPepper::new(pepper.clone()),
+            store.reader.clone(),
+            store.writer.clone(),
+        );
+    }
+    let recovery_token_hash = config
+        .auth
+        .recovery_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret)
+        .filter(|s| !s.trim().is_empty())
+        .map(hash_session_secret);
+    let root_username = config
+        .auth
+        .root_username
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "root".to_string());
+    let human = HumanAuthRuntime {
+        reader: store.reader.clone(),
+        writer: store.writer.clone(),
+        recovery_token_hash,
+        root_username,
+        root_name: config.auth.root_name.clone(),
+        root_email: config.auth.root_email.clone(),
+        reserved_passwords: reserved_human_passwords(&config.auth),
+        trusted_proxy_cidrs: trusted_proxy_cidrs.to_vec(),
+        limiter: Arc::new(LoginLimiter::default()),
+    };
+    // The OAuth page shares this runtime's login limiter and trusted proxies,
+    // so a password guesser gets one budget across `/auth/login` and the page.
+    let oauth_state = oauth.map(|settings| {
+        let sign_in = oauth_sign_in(&config.auth, human_mode);
+        // The pepper goes in exactly when the key method is offered, so the
+        // page never lists a method the engine would refuse as unavailable.
+        let pepper = config
+            .auth
+            .token_pepper
+            .as_ref()
+            .filter(|p| sign_in.api_key && !p.trim().is_empty())
+            .map(|p| TokenPepper::new(p.clone()));
+        OAuthState::new(
+            settings,
+            store.reader.clone(),
+            store.writer.clone(),
+            pepper,
+            Some(human.clone()),
+            sign_in,
+        )
+    });
+    auth_state = auth_state.with_human_runtime(human, human_mode);
+    if let Some(state) = &oauth_state {
+        auth_state = auth_state.with_oauth(state.bearer());
+    }
+    let auth_state = Arc::new(auth_state);
+    let auth_enabled = auth_state.enabled();
+    let machine =
+        mount_machine_routes(
+            mcp_service,
+            axum::Router::new().merge(hooks).merge(workstreams).merge(
+                ai_memory_mcp::messages::router(ai_memory_mcp::messages::MessageState {
+                    reader: store.reader.clone(),
+                    writer: store.writer.clone(),
+                    wiki: wiki.clone(),
+                    trusted_proxy_identity: auth_state.actor_proxy_bearer().is_some(),
+                }),
+            ),
+            store.reader.clone(),
+            auth_state.clone(),
+        );
+    let admin = admin
+        .merge(ai_memory_mcp::admin_profile::profile_admin_router(
+            ai_memory_mcp::admin_profile::ProfileAdminState {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                wiki: wiki.clone(),
+                llm: profile_llm.clone(),
+                profile: config.profile.clone(),
+                trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+            },
+        ))
+        .layer(DefaultBodyLimit::max(BOOTSTRAP_MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state.clone(),
+            require_dual_auth,
+        ));
+    let configured_base_path = raw_base_path(args, config);
+    let base_path = normalize_prefix(configured_base_path);
+    if base_path.is_empty() && !configured_base_path.trim_matches('/').trim().is_empty() {
+        tracing::warn!(
+            raw = %configured_base_path,
+            "configured base path is not a safe path prefix; serving at root instead",
+        );
+    }
+    // Symmetric warning for `--web-slug` / `AI_MEMORY_WEB_SLUG`. The
+    // original commit only warned on `base_path` downgrade, so an
+    // operator who set `AI_MEMORY_WEB_SLUG=/web space` would have
+    // their slug silently collapsed to the empty mount with no
+    // signal — same hazard as base-path.
+    let web_slug_normal = normalize_prefix(&args.web_slug);
+    if web_slug_normal.is_empty() && !args.web_slug.trim_matches('/').trim().is_empty() {
+        tracing::warn!(
+            raw = %args.web_slug,
+            "AI_MEMORY_WEB_SLUG is not a safe path prefix; serving the web UI at the base-path root instead",
+        );
+    }
+    let base_href = web_base_href(configured_base_path, &args.web_slug);
+    let web = split_web_routers_with_metrics(
+        args.enable_web,
+        store.reader.clone(),
+        wiki.clone(),
+        Some(ingest_metrics.clone()),
+        WebMountSpec {
+            enable_api: args.enable_api,
+            web_ui_dir: args.web_ui_dir.as_deref(),
+            cors_origins,
+            web_slug: &args.web_slug,
+            base_href: &base_href,
+            base_path: &base_path,
+            trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+            // The same embedder and rerank stage `memory_query`
+            // holds (the stage shares its concurrency gate), so web
+            // project search ranks like the MCP tool.
+            recall: ai_memory_web::Recall {
+                embedder: embedder.clone(),
+                rerank: server.rerank_stage(),
+            },
+            runtime: Some(ai_memory_web::features::RuntimeFeatures {
+                llm_configured,
+                consolidate_on_session_end: config.consolidate_on_session_end,
+                capture_assistant_default: config.capture_assistant,
+                backfill_on_start: config.backfill_on_start,
+                learning_scheduled: config.auto_improve.scheduler.enabled
+                    && config.auto_improve.scheduler.interval_secs > 0
+                    && config.auto_improve.scheduler.max_sessions_per_tick > 0,
+                review_requires_approval: config.auto_improve.require_approval,
+                review_approval_prefixes: config.auto_improve.require_approval_prefixes.clone(),
+                maintenance_enabled: config.maintenance.enabled,
+                retention_scheduled: config.maintenance.forget_sweep_interval_secs > 0,
+                human_login: human_mode,
+                observation_stream: config.retrieval.observation_stream,
+            }),
+            health: Some(Arc::new(ai_memory_web::health::HealthSources {
+                ingest: ingest_metrics.clone(),
+                providers: provider_health.clone(),
+                probe: Arc::new(ServeHealthProbe {
+                    writer: store.writer.clone(),
+                    data_dir: config.data_dir.clone(),
+                }),
+            })),
+        },
+    )?;
+    // HTML navigational 401/403 → builtin login / change-password.
+    // Outer layer so it sees dual-auth responses; `/api/v1` stays JSON
+    // (`html_auth_redirect_mw` skips that prefix). Builtin wiki returns
+    // the cfg from split; custom SPA / web-off still builds one so the
+    // layer always has concrete login/change-password targets.
+    let html_auth = web.html_auth.unwrap_or_else(|| {
+        Arc::new(HtmlAuthRedirectConfig::from_mount(
+            &base_path,
+            &args.web_slug,
+        ))
+    });
+    let router = refuse_cross_origin_browser_requests(machine.merge(admin), auth_enabled)
+        .merge(healthz_router())
+        .merge(public_auth_router(auth_state.clone()))
+        .merge(session_auth_router(auth_state.clone()))
+        .merge(internal_auth_router(auth_state.clone()))
+        .merge(layer_protected_web(
+            web.protected,
+            auth_state.clone(),
+            html_auth,
+            web.api_cors,
+        ))
+        .merge(web.public.layer(axum::middleware::from_fn_with_state(
+            auth_state.clone(),
+            expire_legacy_cookie_mw,
+        )));
+    #[cfg(not(feature = "management-ui"))]
+    let management_ui_enabled = false;
+    #[cfg(feature = "management-ui")]
+    let management_ui_enabled = args.enable_management_ui;
+    let router = if args.enable_session_management || management_ui_enabled {
+        router.merge(ai_memory_mcp::session_management::router(
+            ai_memory_mcp::session_management::SessionManagementState {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                wiki: wiki.clone(),
+            },
+            auth_state.clone(),
+        ))
+    } else {
+        router
+    };
+    let router = if args.enable_self_service_keys || management_ui_enabled {
+        router.merge(ai_memory_mcp::self_service_keys::router(
+            ai_memory_mcp::self_service_keys::SelfServiceKeysState {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                pepper: config
+                    .auth
+                    .token_pepper
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(TokenPepper::new),
+            },
+            auth_state.clone(),
+        ))
+    } else {
+        router
+    };
+    #[cfg(feature = "management-ui")]
+    let router = if management_ui_enabled {
+        // Delegate forms to the same already-authenticated engine routers.
+        let backend = router.clone();
+        router.merge(ai_memory_web::management::router(&base_path, backend))
+    } else {
+        router
+    };
+    let router = mount_host_guarded(
+        router,
+        &base_path,
+        &config.allowed_hosts,
+        oauth_state.as_ref(),
+    );
+    // Mount `/favicon.ico` at the absolute HOST root — outside the
+    // auth gate, outside `--base-path`, outside the `/web` nest.
+    // Browsers auto-fetch `<host>/favicon.ico` without auth headers
+    // regardless of where the app is mounted; routing it under
+    // `/web` (as PR #79 originally did) made it unreachable to the
+    // browser's automatic fetch. Negligible info leak — the icon
+    // is the same embedded PNG anyone hitting `/web` already sees.
+    let router = if args.enable_web {
+        router.merge(ai_memory_web::favicon_router())
+    } else {
+        router
+    };
+    Ok(HttpApp {
+        router,
+        auth_enabled,
+    })
 }
 
 /// Cooperative join budget for cancelled background maintenance tasks before
@@ -2693,6 +3012,7 @@ async fn start_maintenance_scheduler(
                             compacted = outcome.compacted,
                             expired = outcome.expired,
                             hard_deleted = outcome.hard_deleted,
+                            expired_messages = outcome.expired_messages,
                             observations_pruned = outcome.observations_pruned,
                             token_call_tools_pruned = outcome.token_call_tools_pruned,
                             abandoned_sessions_closed = outcome.abandoned_sessions_closed,
@@ -3349,6 +3669,7 @@ struct ScheduledSweepTickOutcome {
     compacted: usize,
     expired: usize,
     hard_deleted: usize,
+    expired_messages: usize,
     observations_pruned: usize,
     token_call_tools_pruned: usize,
     ledgers_pruned: usize,
@@ -3458,6 +3779,7 @@ async fn run_scheduled_sweep_tick_with_cancel(
                     .count();
                 outcome.expired += report.expired.len();
                 outcome.hard_deleted += report.hard_deleted;
+                outcome.expired_messages += report.expired_messages;
                 outcome.observations_pruned += report.observations_pruned;
                 outcome.token_call_tools_pruned += report.token_call_tools_pruned;
                 outcome.ledgers_pruned += report.ledgers_pruned;
@@ -3808,6 +4130,7 @@ fn auto_improve_review_config_from_settings(
         min_session_duration_secs: settings.min_session_duration_secs,
         min_confidence: settings.min_confidence,
         max_input_tokens: settings.max_input_tokens,
+        max_output_tokens: settings.max_output_tokens,
         max_proposals_per_run: settings.max_proposals_per_run,
         include_raw_fallback: settings.include_raw_fallback,
         include_global_titles: settings.include_global_titles,
@@ -3880,6 +4203,18 @@ async fn configure_embedder(
     let model = cfg.model.clone();
     let dim = cfg.dim;
     let defaulted = cfg.defaulted;
+    // The unset-provider default degrades to no embedder on any failure,
+    // which would swallow reserve keys the operator listed (they can never
+    // apply to the keyless local default). Refuse before the best-effort
+    // paths below, including the background model fetch, can hide it.
+    if defaulted && !config.embedding_fallback_api_key_envs.is_empty() {
+        anyhow::bail!(
+            "embedding_fallback_api_key_envs is set, but embedding_provider is unset, so \
+             the keyless local default would run and ignore those keys; set \
+             embedding_provider to the provider the keys belong to, or remove \
+             embedding_fallback_api_key_envs"
+        );
+    }
     // Local embeddings: fetch the model once, checksum-pinned, before
     // the loader runs (docs/local-embeddings.md). Offline installs drop
     // the files into models/ by hand and never hit the network.
@@ -3928,7 +4263,7 @@ async fn configure_embedder(
                  docs/local-embeddings.md if this host has no network)",
             )?;
     }
-    let embedder = match build_embedder(cfg) {
+    let embedder = match config.build_embedder_with_fallback_keys(cfg) {
         Ok(e) => e,
         Err(e) if defaulted => {
             tracing::warn!(
@@ -4099,15 +4434,90 @@ fn configure_consolidator(
     if let Some(consolidator) = &consolidator {
         server = server.with_consolidator(wiki.clone(), consolidator.clone());
     }
+    let rerank_endpoint = match reranker_backend {
+        Some(
+            RerankerBackend::RerankApi
+            | RerankerBackend::DecisionsChoice
+            | RerankerBackend::GeminiDecisions,
+        ) => config.rerank_endpoint()?,
+        _ => {
+            if config.rerank_endpoint.is_set() {
+                tracing::warn!(
+                    "[rerank_endpoint] is set but reranker is not `rerank-api`, \
+                     `decisions-choice`, or `gemini-decisions`; it is ignored"
+                );
+            }
+            None
+        }
+    };
+    if config.rerank_llm_format != ai_memory_llm::LlmRerankFormat::default()
+        && reranker_backend != Some(RerankerBackend::Llm)
+    {
+        tracing::warn!("rerank_llm_format is set but reranker is not `llm`; it is ignored");
+    }
+    // Only these two backends read past the 600-byte snippet budget. Every
+    // other one would truncate a body prefix back to 600 bytes, so it would
+    // judge the page's opening instead of the FTS window around the match.
+    let body_candidates = matches!(
+        reranker_backend,
+        Some(RerankerBackend::Llm | RerankerBackend::RerankApi)
+    );
+    if config.rerank_candidate_chars.is_some() && reranker_backend.is_some() && !body_candidates {
+        tracing::warn!(
+            "rerank_candidate_chars is set but the selected reranker is not `llm` or `rerank-api`; it is ignored"
+        );
+    }
     if let Some(backend) = reranker_backend {
-        let reranker: Arc<dyn ai_memory_llm::Reranker> = match backend {
-            RerankerBackend::Llm => {
+        let reranker: Arc<dyn ai_memory_llm::Reranker> = match (backend, rerank_endpoint) {
+            (RerankerBackend::Llm, _) => {
                 let llm = providers.get(LlmWorkload::Rerank).context(
                     "AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider",
                 )?;
-                Arc::new(ai_memory_llm::LlmReranker::new(llm.clone()))
+                Arc::new(
+                    ai_memory_llm::LlmReranker::new(llm.clone())
+                        .with_format(config.rerank_llm_format)
+                        .with_candidate_chars(config.rerank_candidate_chars),
+                )
             }
-            RerankerBackend::DecisionsChoice => {
+            (RerankerBackend::DecisionsChoice, Some(endpoint)) => {
+                let adapter = ai_memory_llm::DecisionsReranker::gateway(
+                    endpoint.auth,
+                    endpoint.model,
+                    &endpoint.url,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https \
+                     url (or http to a loopback IP) and, for a non-loopback url, \
+                     rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::RerankApi, Some(endpoint)) => {
+                let adapter = ai_memory_llm::RerankApiReranker::new(
+                    endpoint.auth,
+                    &endpoint.url,
+                    endpoint.model,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http \
+                     to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone())
+                .with_candidate_chars(config.rerank_candidate_chars);
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::RerankApi, None) => anyhow::bail!(
+                "AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model \
+                 (and api_key_env for a non-loopback url); no endpoint or key is inferred"
+            ),
+            (RerankerBackend::DecisionsChoice, None) => {
                 let key = config
                     .provider_api_key(ProviderChoice::OpenAi)
                     .filter(|key| !key.expose_secret().trim().is_empty());
@@ -4137,7 +4547,47 @@ fn configure_consolidator(
                 }
                 Arc::new(adapter)
             }
-            RerankerBackend::Local => {
+            (RerankerBackend::GeminiDecisions, Some(endpoint)) => {
+                let adapter = ai_memory_llm::GeminiDecisionsReranker::gateway(
+                    endpoint.auth,
+                    endpoint.model,
+                    &endpoint.url,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=gemini-decisions with [rerank_endpoint] needs an https \
+                     url (or http to a loopback IP) and, for a non-loopback url, \
+                     rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::GeminiDecisions, None) => {
+                let key = config
+                    .provider_api_key(ProviderChoice::Gemini)
+                    .filter(|key| !key.expose_secret().trim().is_empty());
+                let Some(key) = key else {
+                    anyhow::bail!(
+                        "AI_MEMORY_RERANKER=gemini-decisions requires GEMINI_API_KEY or GOOGLE_API_KEY"
+                    );
+                };
+                let auth = ProviderAuth::required_api_key_from_env(
+                    "GEMINI_API_KEY or GOOGLE_API_KEY",
+                    Some(key),
+                );
+                let adapter = ai_memory_llm::GeminiDecisionsReranker::new(
+                    auth,
+                    ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL,
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::Local, _) => {
                 let models_dir = config.data_dir.join("models");
                 let reranker = ai_memory_llm::LocalReranker::load(&models_dir)
                     .context("loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)")?
@@ -4149,10 +4599,14 @@ fn configure_consolidator(
             provider = reranker.name(),
             model = reranker.model(),
             timeout_secs = config.rerank_timeout_secs,
+            overfetch = config.rerank_overfetch,
             "project/scopes memory_query reranking enabled",
         );
         let stage = ai_memory_llm::RerankStage::new(reranker)
-            .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs));
+            .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs))
+            .with_overfetch(config.rerank_overfetch)
+            .with_candidate_chars(config.rerank_candidate_chars.filter(|_| body_candidates))
+            .with_candidate_window(config.rerank_candidate_window && body_candidates);
         server = server.with_rerank_stage(stage);
     }
     Ok(ConsolidatorSetup {
@@ -4288,6 +4742,50 @@ fn apply_host_layer(router: axum::Router, allowed_hosts: Vec<String>) -> axum::R
         Arc::new(allowed_hosts),
         require_allowed_host,
     ))
+}
+
+/// Put the Host guard and the base path around `router`, adding the OAuth
+/// routes when `oauth` is set (`--enable-oauth`).
+///
+/// The token endpoint and the sign-in page join before the guard, so they sit
+/// under the base path like every other route. The authorization engine is
+/// never merged: the page reaches it in-process, so it has no URL. The
+/// `.well-known` documents go on the host root, outside the nest, because RFC
+/// 8414 and RFC 9728 insert the well-known segment before the issuer path;
+/// they get a Host guard of their own.
+fn mount_host_guarded(
+    router: axum::Router,
+    base_path: &str,
+    allowed_hosts: &[String],
+    oauth: Option<&OAuthState>,
+) -> axum::Router {
+    let router = match oauth {
+        Some(state) => {
+            router
+                .merge(token_router(state.clone()))
+                .merge(ai_memory_web::oauth::router(
+                    base_path,
+                    engine_router(state.clone()),
+                ))
+        }
+        None => router,
+    };
+    let router = apply_host_layer(router, allowed_hosts.to_vec());
+    // Host the entire surface under the configured base path. Empty
+    // base = root (unchanged). The auth/host layers are already
+    // attached to `router`, so they run for every nested route.
+    let router = if base_path.is_empty() {
+        router
+    } else {
+        axum::Router::new().nest(base_path, router)
+    };
+    match oauth {
+        Some(state) => router.merge(apply_host_layer(
+            well_known_router(state.clone()),
+            allowed_hosts.to_vec(),
+        )),
+        None => router,
+    }
 }
 
 async fn require_allowed_host(
@@ -5750,6 +6248,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6080,6 +6579,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: Some(last_activity),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6362,6 +6862,8 @@ mod tests {
         MalformedRequest,
         /// The provider is rate-limiting: a later attempt may clear it.
         RateLimited,
+        /// The gateway has no backend for the request.
+        NoBackend,
         BillingExhausted(Option<Duration>),
     }
 
@@ -6431,6 +6933,11 @@ mod tests {
                         body: "rate limited".into(),
                         retry_after: None,
                     },
+                    ConsolidationFailure::NoBackend => LlmError::Provider {
+                        status: 503,
+                        body: r#"{"error":{"type":"llm_unavailable"}}"#.into(),
+                        retry_after: Some(Duration::ZERO),
+                    },
                     ConsolidationFailure::BillingExhausted(retry_after) => LlmError::Provider {
                         status: 429,
                         body: r#"{"error":{"code":"insufficient_quota"}}"#.into(),
@@ -6461,6 +6968,7 @@ mod tests {
             ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
                 attempted: 1,
                 summary: "mixed provider failure".into(),
+                outage: None,
             }),
             ConsolidatorError::Llm(LlmError::Serde("missing field `title`".into())),
             ConsolidatorError::Llm(LlmError::UnexpectedShape("no tool block".into())),
@@ -6552,6 +7060,7 @@ mod tests {
             ai_memory_consolidate::ConsolidatorError::Llm(LlmError::FallbackTransportUnreachable {
                 attempted: 2,
                 summary: "first/model: http; second/model: http".into(),
+                outage: None,
             });
         assert!(is_transport_unreachable_session_consolidation_error(&error));
         assert!(!is_terminal_session_consolidation_error(&error));
@@ -6598,6 +7107,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6704,6 +7214,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6787,6 +7298,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6946,6 +7458,7 @@ mod tests {
                         cwd: None,
                         actor_user: None,
                         origin: None,
+                        lineage: None,
                     })
                     .await
                     .unwrap();
@@ -7100,6 +7613,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7211,6 +7725,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7313,6 +7828,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7472,6 +7988,7 @@ mod tests {
             store.db_path().parent().unwrap(),
             [0; 32],
             ai_memory_llm::DEFAULT_QUOTA_COOLDOWN,
+            &crate::config::ConsolidationSettings::default(),
         )
     }
 
@@ -7479,6 +7996,15 @@ mod tests {
         store: &Store,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
+    ) -> SessionId {
+        enqueue_test_prompt(store, workspace_id, project_id, "complete the durable job").await
+    }
+
+    async fn enqueue_test_prompt(
+        store: &Store,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        prompt: &str,
     ) -> SessionId {
         let session_id = SessionId::new();
         store
@@ -7492,6 +8018,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7507,7 +8034,7 @@ mod tests {
                     extension: None,
                     source_event: None,
                     title: "finish".into(),
-                    body: "complete the durable job".into(),
+                    body: prompt.into(),
                     importance: 8,
                     file_path: None,
                     trust_class: None,
@@ -7717,7 +8244,12 @@ mod tests {
 
         let cooldown = if routed {
             // Changing the configured route can also resume pending work.
-            ConsolidationCooldown::open(tmp.path(), [1; 32], ai_memory_llm::DEFAULT_QUOTA_COOLDOWN)
+            ConsolidationCooldown::open(
+                tmp.path(),
+                [1; 32],
+                ai_memory_llm::DEFAULT_QUOTA_COOLDOWN,
+                &crate::config::ConsolidationSettings::default(),
+            )
         } else {
             expire();
             test_consolidation_cooldown(&store)
@@ -7735,20 +8267,19 @@ mod tests {
             Arc::new(SuccessfulConsolidationLlm)
         };
         let (cancel, worker) = start_worker(&store, recovered_route, cooldown);
-        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
-            while store
-                .reader
-                .session_consolidation_queue()
-                .await
-                .unwrap()
-                .completed
-                < 4
-            {
-                completed.notified().await;
-            }
-        })
-        .await
-        .expect("real queued work should drain after recovery");
+        // The worker completes these jobs serially. Bound each wait for
+        // progress and read the durable count because Notify can coalesce signals.
+        while store
+            .reader
+            .session_consolidation_queue()
+            .await
+            .unwrap()
+            .completed
+            < 4
+        {
+            wait_for_worker_settled(&completed, "real queued work should drain after recovery")
+                .await;
+        }
         cancel.cancel();
         worker.await.unwrap();
         for (session, attempts) in [(first, 3), (second, 1), (third, 1), (fourth, 1)] {
@@ -8135,6 +8666,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -8504,6 +9036,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -8627,6 +9160,7 @@ mod tests {
                     actor_user: None,
                     occurred_at: Some(last_activity),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -9629,9 +10163,14 @@ mod tests {
                 store.writer.clone(),
             ),
         );
-        let app = mount_machine_routes(axum::Router::new(), store.reader.clone(), auth)
-            .merge(web.protected)
-            .merge(web.public);
+        let app = mount_machine_routes(
+            axum::Router::new(),
+            axum::Router::new(),
+            store.reader.clone(),
+            auth,
+        )
+        .merge(web.protected)
+        .merge(web.public);
         for (token, status) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some("invalid-test-token"), StatusCode::UNAUTHORIZED),
@@ -10285,6 +10824,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reserve_embedding_keys_with_the_unset_provider_default_stop_startup() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let cfg = Config {
+            data_dir: tmp.path().to_path_buf(),
+            embedding_fallback_api_key_envs: vec!["GEMINI_KEY_B".into()],
+            ..Config::default()
+        };
+        assert!(cfg.embedder_config().unwrap().unwrap().defaulted);
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        let err = match configure_embedder(&cfg, &store, wiki, &ProviderHealth::default()).await {
+            Ok(_) => panic!("reserve keys must not be silently dropped by the local default"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("embedding_fallback_api_key_envs"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn embedder_mismatch_warns_but_keeps_server_startable() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -10487,6 +11048,900 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(login.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The inputs of [`resolve_oauth_settings`], valid until a case breaks one.
+    #[derive(Clone)]
+    struct OAuthInputs {
+        argv: Vec<&'static str>,
+        auth: AuthSettings,
+        base_path: &'static str,
+        allowed_hosts: Vec<String>,
+        auth_enabled: bool,
+        sign_in: SignInMethods,
+    }
+
+    impl OAuthInputs {
+        fn valid() -> Self {
+            Self {
+                argv: vec![
+                    "ai-memory",
+                    "serve",
+                    "--transport",
+                    "http",
+                    "--enable-oauth",
+                ],
+                auth: AuthSettings {
+                    token_pepper: Some("pepper".into()),
+                    oauth: crate::config::OAuthConfigSettings {
+                        issuer: Some("https://memory.example/memory".into()),
+                        client_origins: vec!["https://claude.ai".into()],
+                    },
+                    ..AuthSettings::default()
+                },
+                base_path: "/memory",
+                allowed_hosts: vec!["memory.example".into()],
+                auth_enabled: true,
+                sign_in: SignInMethods {
+                    password: true,
+                    api_key: true,
+                },
+            }
+        }
+
+        fn with(mut self, change: impl FnOnce(&mut Self)) -> Self {
+            change(&mut self);
+            self
+        }
+
+        fn issuer(self, issuer: &str) -> Self {
+            let issuer = issuer.to_owned();
+            self.with(|i| i.auth.oauth.issuer = Some(issuer))
+        }
+
+        fn resolve(&self) -> Result<Option<OAuthSettings>> {
+            use clap::Parser as _;
+            let parsed = crate::cli::Cli::try_parse_from(&self.argv).unwrap();
+            let crate::cli::Command::Serve(args) = parsed.command else {
+                panic!("serve")
+            };
+            resolve_oauth_settings(
+                &args,
+                &self.auth,
+                self.base_path,
+                &self.allowed_hosts,
+                self.auth_enabled,
+                self.sign_in,
+            )
+        }
+    }
+
+    /// One case per startup refusal of `serve --enable-oauth` (#2950), each
+    /// with its exact message, plus the controls: a valid configuration
+    /// resolves, and without the flag nothing in `[auth] oauth.*` is read.
+    #[test]
+    fn resolve_oauth_settings_refuses_each_misconfiguration() {
+        let valid = OAuthInputs::valid;
+        let cases: Vec<(&str, OAuthInputs, &str)> = vec![
+            (
+                "stdio transport",
+                valid().with(|i| i.argv = vec!["ai-memory", "serve", "--enable-oauth"]),
+                "--enable-oauth requires --transport http",
+            ),
+            (
+                // Without authority `/mcp` admits everyone, so an `amo_` bearer
+                // would be pointless and no client would ever see a 401.
+                "no root bearer and no human password login",
+                valid().with(|i| i.auth_enabled = false),
+                "--enable-oauth requires authentication: configure a root bearer token or human password login",
+            ),
+            (
+                "neither sign-in method",
+                valid().with(|i| {
+                    i.sign_in = SignInMethods {
+                        password: false,
+                        api_key: false,
+                    };
+                }),
+                "--enable-oauth requires a sign-in method: configure human password login or [auth].token_pepper",
+            ),
+            (
+                "issuer unset",
+                valid().with(|i| i.auth.oauth.issuer = None),
+                "--enable-oauth requires [auth] oauth.issuer",
+            ),
+            (
+                "issuer blank",
+                valid().issuer("  "),
+                "--enable-oauth requires [auth] oauth.issuer",
+            ),
+            (
+                "issuer over plain http on a public host",
+                valid().issuer("http://memory.example/memory"),
+                "invalid [auth] oauth.issuer http://memory.example/memory: `http://memory.example/memory` must use https unless the host is loopback",
+            ),
+            (
+                "issuer with a query",
+                valid().issuer("https://memory.example/memory?x=1"),
+                "invalid [auth] oauth.issuer https://memory.example/memory?x=1: `https://memory.example/memory?x=1` must not have a query or fragment",
+            ),
+            (
+                "issuer path differs from the base path",
+                valid().issuer("https://memory.example/other"),
+                "[auth] oauth.issuer path /other must equal the base path /memory",
+            ),
+            (
+                "issuer at the root of a server under a base path",
+                valid().issuer("https://memory.example"),
+                "[auth] oauth.issuer path / must equal the base path /memory",
+            ),
+            (
+                // Ruling R12: axum panics on a `:` or `*` segment, and the
+                // well-known routes are built from the issuer path. Such a
+                // base path is not served (normalization drops it), so the
+                // equality check refuses the issuer before any router exists.
+                "issuer path axum cannot route (`:`)",
+                valid()
+                    .issuer("https://memory.example/:x")
+                    .with(|i| i.base_path = "/:x"),
+                "[auth] oauth.issuer path /:x must equal the base path /",
+            ),
+            (
+                "issuer path axum cannot route (`*`)",
+                valid()
+                    .issuer("https://memory.example/*x")
+                    .with(|i| i.base_path = "/*x"),
+                "[auth] oauth.issuer path /*x must equal the base path /",
+            ),
+            (
+                "issuer host outside allowed_hosts",
+                valid().with(|i| i.allowed_hosts = vec!["other.example".into()]),
+                "[auth] oauth.issuer host memory.example is not in allowed_hosts",
+            ),
+            (
+                // The guard compares the Host header a client sends, port
+                // included, so the check does too.
+                "issuer port outside allowed_hosts",
+                valid()
+                    .issuer("https://memory.example:8443/memory")
+                    .with(|i| i.allowed_hosts = vec!["memory.example:9443".into()]),
+                "[auth] oauth.issuer host memory.example:8443 is not in allowed_hosts",
+            ),
+            (
+                "no client origins",
+                valid().with(|i| i.auth.oauth.client_origins.clear()),
+                "--enable-oauth requires at least one [auth] oauth.client_origins entry",
+            ),
+            (
+                "client origin with a path",
+                valid().with(|i| {
+                    i.auth
+                        .oauth
+                        .client_origins
+                        .push("https://claude.ai/oauth".into());
+                }),
+                "invalid [auth] oauth.client_origins entry https://claude.ai/oauth: `https://claude.ai/oauth` must be an origin only (scheme, host and optional port), without a path",
+            ),
+        ];
+        // Every row is checked before failing, so a missing guard shows all
+        // the cases it covers.
+        let mut wrong = Vec::new();
+        for (name, inputs, expected) in cases {
+            match inputs.resolve() {
+                Err(err) if err.to_string() == expected => {}
+                other => wrong.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "not refused as expected:\n{}",
+            wrong.join("\n")
+        );
+
+        // Controls: the valid configuration resolves, as does each variant
+        // the guards above must not catch.
+        for (name, inputs) in [
+            ("valid", valid()),
+            (
+                "trailing slashes",
+                valid()
+                    .issuer("https://memory.example/memory/")
+                    .with(|i| i.base_path = "/memory/"),
+            ),
+            (
+                "no Host allowlist",
+                valid().with(|i| i.allowed_hosts.clear()),
+            ),
+            (
+                "allowlisted without the port",
+                valid().issuer("https://memory.example:8443/memory"),
+            ),
+            (
+                "password sign-in only",
+                valid().with(|i| i.sign_in.api_key = false),
+            ),
+            (
+                "key sign-in only",
+                valid().with(|i| i.sign_in.password = false),
+            ),
+            (
+                "loopback http",
+                valid()
+                    .issuer("http://127.0.0.1:49374/memory")
+                    .with(|i| i.allowed_hosts = vec!["127.0.0.1".into()]),
+            ),
+        ] {
+            let settings = inputs
+                .resolve()
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .unwrap_or_else(|| panic!("{name}: no settings"));
+            assert_eq!(settings.issuer.path(), "/memory", "{name}");
+            assert_eq!(
+                settings
+                    .client_origins
+                    .iter()
+                    .map(ClientOrigin::as_str)
+                    .collect::<Vec<_>>(),
+                ["https://claude.ai"],
+                "{name}"
+            );
+        }
+        // Without the flag the keys are ignored, however broken.
+        let off = OAuthInputs {
+            argv: vec!["ai-memory", "serve"],
+            auth: AuthSettings {
+                oauth: crate::config::OAuthConfigSettings {
+                    issuer: Some("not a url".into()),
+                    client_origins: vec!["ftp://nowhere/x".into()],
+                },
+                ..AuthSettings::default()
+            },
+            base_path: "/:x",
+            allowed_hosts: Vec::new(),
+            auth_enabled: false,
+            sign_in: SignInMethods {
+                password: false,
+                api_key: false,
+            },
+        };
+        assert!(off.resolve().unwrap().is_none());
+    }
+
+    /// `serve --enable-oauth` mounts the metadata on the host root and the
+    /// page and token endpoint under the base path, all behind the Host guard;
+    /// without the flag none of them exists and `/mcp` keeps today's challenge.
+    #[tokio::test]
+    async fn oauth_routes_mount_only_with_the_flag_and_honor_base_path_and_host_guard() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let hosts = vec!["memory.example".to_string()];
+        let state = |issuer: &str| {
+            OAuthState::new(
+                OAuthSettings {
+                    issuer: Issuer::parse(issuer).unwrap(),
+                    client_origins: vec![ClientOrigin::parse("https://claude.ai").unwrap()],
+                },
+                store.reader.clone(),
+                store.writer.clone(),
+                None,
+                None,
+                SignInMethods {
+                    password: true,
+                    api_key: false,
+                },
+            )
+        };
+        let app = |base: &str, oauth: Option<&OAuthState>| {
+            let auth = Arc::new(AuthState::new(Some("root-bearer".into())));
+            let machine = mount_machine_routes(
+                axum::Router::new(),
+                axum::Router::new(),
+                store.reader.clone(),
+                auth,
+            );
+            mount_host_guarded(machine, base, &hosts, oauth)
+        };
+        async fn call(app: &axum::Router, method: &str, uri: &str, host: Option<&str>) -> Response {
+            let mut request = Request::builder().method(method).uri(uri);
+            if let Some(host) = host {
+                request = request.header(header::HOST, host);
+            }
+            app.clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+        let host = Some("memory.example");
+        let metadata = "/.well-known/oauth-authorization-server/memory";
+        let resource = "/.well-known/oauth-protected-resource/memory/mcp";
+
+        let on = app("/memory", Some(&state("https://memory.example/memory")));
+        for path in [metadata, resource] {
+            assert_eq!(
+                call(&on, "GET", path, host).await.status(),
+                StatusCode::OK,
+                "{path}"
+            );
+            assert_eq!(
+                call(&on, "GET", path, Some("evil.example")).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+            assert_eq!(
+                call(&on, "GET", path, None).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+        }
+        // The page and the token endpoint answer under the base path only.
+        let page = call(&on, "GET", "/memory/oauth/authorize", host).await;
+        assert_ne!(page.status(), StatusCode::NOT_FOUND);
+        assert!(
+            page.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let token = call(&on, "POST", "/memory/oauth/token", host).await;
+        assert_eq!(token.status(), StatusCode::BAD_REQUEST);
+        for (method, path) in [
+            ("GET", "/memory/oauth/authorize"),
+            ("POST", "/memory/oauth/token"),
+        ] {
+            assert_eq!(
+                call(&on, method, path, Some("evil.example")).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        for (method, path) in [("GET", "/oauth/authorize"), ("POST", "/oauth/token")] {
+            assert_eq!(
+                call(&on, method, path, host).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+
+        // At the root, the documents and everything else share one router.
+        let root = app("", Some(&state("https://memory.example")));
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            assert_eq!(
+                call(&root, "GET", path, host).await.status(),
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        assert_ne!(
+            call(&root, "GET", "/oauth/authorize", host).await.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let off = app("/memory", None);
+        for (method, path) in [
+            ("GET", metadata),
+            ("GET", resource),
+            ("GET", "/.well-known/oauth-protected-resource"),
+            ("GET", "/memory/oauth/authorize"),
+            ("POST", "/memory/oauth/token"),
+        ] {
+            assert_eq!(
+                call(&off, method, path, host).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let mcp = call(&off, "POST", "/memory/mcp", host).await;
+        assert_eq!(mcp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            mcp.headers()[header::WWW_AUTHENTICATE],
+            "Bearer realm=\"ai-memory\", error=\"invalid_token\""
+        );
+    }
+
+    /// Ruling R10 (#2950): the whole sign-in flow through the router `serve`
+    /// listens with, assembled by `build_http_app` under `--base-path
+    /// /memory`. The engine, the page, the token endpoint, the `/mcp` guard and
+    /// the mounts are each tested alone; this is where wiring them together
+    /// wrong would show.
+    #[tokio::test]
+    async fn oauth_flow_end_to_end_on_the_assembled_server() {
+        use ai_memory_core::{NewUser, UserRole};
+        use clap::Parser as _;
+        use std::collections::HashMap;
+
+        const HOST: &str = "memory.example";
+        const ISSUER: &str = "https://memory.example/memory";
+        const ROOT: &str = "root-bearer-for-the-oauth-e2e-test";
+        const PROXY: &str = "proxy-bearer-for-the-oauth-e2e-test";
+        const PEPPER: &str = "oauth-e2e-pepper";
+        const PASSWORD: &str = "password-for-the-oauth-e2e";
+        // RFC 7636 appendix B.
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"oauth-e2e","version":"1.0"}}}"#;
+
+        fn form(pairs: &[(&str, &str)]) -> String {
+            let mut url = reqwest::Url::parse("http://form.invalid/").unwrap();
+            url.query_pairs_mut().extend_pairs(pairs);
+            url.query().unwrap_or_default().to_owned()
+        }
+        async fn body_json(response: Response) -> serde_json::Value {
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        // The client's metadata document, on a loopback origin (http is
+        // allowed there).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client_id = format!("{origin}/client.json");
+        // A client returns only to its own origin (or loopback).
+        let redirect = format!("{origin}/cb");
+        let document = serde_json::json!({
+            "client_id": client_id,
+            "client_name": "OAuth E2E",
+            "redirect_uris": [redirect],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        })
+        .to_string();
+        let documents = axum::Router::new().route(
+            "/client.json",
+            axum::routing::get(move || {
+                let document = document.clone();
+                async move { ([(header::CONTENT_TYPE, "application/json")], document) }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, documents).await;
+        });
+
+        // alice signs in with a password and also holds an `aim_` key.
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let phc = ai_memory_store::password::hash_password(PASSWORD.into())
+            .await
+            .unwrap();
+        let alice = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                UserRole::User,
+                Some(phc),
+                false,
+            )
+            .await
+            .unwrap();
+        let key = ai_memory_store::generate_api_key().unwrap();
+        let key_id = ApiCredentialId::new();
+        store
+            .writer
+            .create_api_credential(
+                key_id,
+                alice,
+                "e2e".into(),
+                hash_token(&key, &TokenPepper::new(PEPPER)),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            allowed_hosts: vec![HOST.into()],
+            auth: AuthSettings {
+                bearer_token: Some(ROOT.into()),
+                actor_proxy_bearer_token: Some(PROXY.into()),
+                token_pepper: Some(PEPPER.into()),
+                oauth: crate::config::OAuthConfigSettings {
+                    issuer: Some(ISSUER.into()),
+                    client_origins: vec![origin.clone()],
+                },
+                ..AuthSettings::default()
+            },
+            ..Config::default()
+        };
+        let parsed = crate::cli::Cli::try_parse_from([
+            "ai-memory",
+            "serve",
+            "--transport",
+            "http",
+            "--base-path",
+            "/memory",
+            "--enable-oauth",
+        ])
+        .unwrap();
+        let crate::cli::Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        // The decisions `run` takes before it assembles the router.
+        let human_mode = human_auth_intended(
+            &config.auth,
+            store.reader.bootstrap_completed().await.unwrap(),
+            store.reader.any_password_hash().await.unwrap(),
+        );
+        assert!(human_mode);
+        let oauth = oauth_settings_for(&args, &config, human_mode).unwrap();
+        assert!(oauth.is_some());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+            .with_wiki(wiki.clone());
+        let sanitizer = Sanitizer::new(&config.sanitize).unwrap();
+        let active_project = ActiveProject::new();
+        let cancel = CancellationToken::new();
+        let provider_health = ProviderHealth::default();
+        let HttpApp {
+            router,
+            auth_enabled,
+        } = build_http_app(HttpSurface {
+            config: &config,
+            args: &args,
+            store: &store,
+            wiki: &wiki,
+            server: &server,
+            cancel: &cancel,
+            ws,
+            proj,
+            sanitizer: &sanitizer,
+            active_project: &active_project,
+            consolidator: None,
+            llm_providers: LlmProviders::default(),
+            embedder: None,
+            provider_health: &provider_health,
+            session_consolidation_notify: None,
+            profile_notify: Arc::new(tokio::sync::Notify::new()),
+            bind: "127.0.0.1:49374",
+            human_mode,
+            trusted_proxy_cidrs: &[],
+            cors_origins: &[],
+            oauth,
+        })
+        .await
+        .unwrap();
+        assert!(auth_enabled);
+
+        // `peer` is what `into_make_service_with_connect_info` gives every
+        // request: the login limiter keys on it.
+        let send_from = |peer: [u8; 4], request: axum::http::request::Builder, body: String| {
+            let router = router.clone();
+            async move {
+                let mut request = request
+                    .header(header::HOST, HOST)
+                    .body(Body::from(body))
+                    .unwrap();
+                request
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(SocketAddr::from((peer, 40_000))));
+                router.oneshot(request).await.unwrap()
+            }
+        };
+        let send = |request: axum::http::request::Builder, body: String| {
+            send_from([127, 0, 0, 1], request, body)
+        };
+        // `actor` is the user a trusted proxy names.
+        let mcp_as = |bearer: Option<&str>, actor: Option<&str>| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/memory/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream");
+            if let Some(bearer) = bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+            }
+            if let Some(actor) = actor {
+                request = request.header("x-memory-actor-user", actor);
+            }
+            send(request, INITIALIZE.to_owned())
+        };
+        let mcp = |bearer: Option<&str>| mcp_as(bearer, None);
+        let hook = |bearer: &str, actor: Option<&str>| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/memory/hook")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+            if let Some(actor) = actor {
+                request = request.header("x-memory-actor-user", actor);
+            }
+            send(request, "{}".to_owned())
+        };
+        let params = [
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect.as_str()),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+            ("state", "e2e-state"),
+        ];
+        // The page's form POST, from the page's own origin.
+        let page_post = |peer: [u8; 4], fields: &[(&str, &str)]| {
+            send_from(
+                peer,
+                Request::builder()
+                    .method("POST")
+                    .uri("/memory/oauth/authorize")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::ORIGIN, "https://memory.example")
+                    .header("sec-fetch-site", "same-origin"),
+                form(fields),
+            )
+        };
+        let sign_in = |credentials: &[(&str, &str)]| {
+            let mut fields = params.to_vec();
+            fields.extend_from_slice(credentials);
+            page_post([127, 0, 0, 1], &fields)
+        };
+        let code_from = |response: Response| {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let location = response.headers()[header::LOCATION].to_str().unwrap();
+            assert!(location.starts_with(&format!("{redirect}?")), "{location}");
+            let query: HashMap<String, String> = reqwest::Url::parse(location)
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect();
+            assert_eq!(query["state"], "e2e-state");
+            assert_eq!(query["iss"], ISSUER);
+            assert!(query["code"].starts_with("amc_"), "{location}");
+            query["code"].clone()
+        };
+        let exchange = |code: String| {
+            send(
+                Request::builder()
+                    .method("POST")
+                    .uri("/memory/oauth/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+                form(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", code.as_str()),
+                    ("redirect_uri", redirect.as_str()),
+                    ("client_id", client_id.as_str()),
+                    ("code_verifier", VERIFIER),
+                ]),
+            )
+        };
+
+        // 1. A bare `/mcp` request learns where to sign in, byte for byte.
+        let bare = send(Request::builder().uri("/memory/mcp"), String::new()).await;
+        assert_eq!(bare.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            bare.headers()[header::WWW_AUTHENTICATE],
+            "Bearer realm=\"ai-memory\", resource_metadata=\"https://memory.example/.well-known/oauth-protected-resource/memory/mcp\", scope=\"mcp\""
+        );
+
+        // 2. Both metadata documents, where RFC 9728 and RFC 8414 put them.
+        for path in [
+            "/.well-known/oauth-protected-resource/memory/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            let response = send(Request::builder().uri(path), String::new()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let prm = body_json(response).await;
+            assert_eq!(
+                prm["resource"], "https://memory.example/memory/mcp",
+                "{path}"
+            );
+            assert_eq!(prm["authorization_servers"], serde_json::json!([ISSUER]));
+        }
+        let response = send(
+            Request::builder().uri("/.well-known/oauth-authorization-server/memory"),
+            String::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let asm = body_json(response).await;
+        assert_eq!(asm["issuer"], ISSUER);
+        assert_eq!(
+            asm["authorization_endpoint"],
+            "https://memory.example/memory/oauth/authorize"
+        );
+        assert_eq!(
+            asm["token_endpoint"],
+            "https://memory.example/memory/oauth/token"
+        );
+
+        // 3. The sign-in page, offering both methods (a pepper is set).
+        let page = send(
+            Request::builder().uri(format!("/memory/oauth/authorize?{}", form(&params))),
+            String::new(),
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(r#"name="method" value="password""#), "{html}");
+        assert!(html.contains(r#"name="method" value="api_key""#), "{html}");
+
+        // 4. The password form, from the page's own origin, redirects with a code.
+        let code = code_from(
+            sign_in(&[
+                ("method", "password"),
+                ("username", "alice"),
+                ("password", PASSWORD),
+            ])
+            .await,
+        );
+
+        // 5. The code buys a token pair.
+        let response = exchange(code).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let tokens = body_json(response).await;
+        let access = tokens["access_token"].as_str().unwrap().to_owned();
+        assert!(access.starts_with("amo_"), "{tokens}");
+        assert!(
+            tokens["refresh_token"]
+                .as_str()
+                .unwrap()
+                .starts_with("amr_"),
+            "{tokens}"
+        );
+
+        // 6. The access token opens `/mcp` and nothing else.
+        assert_eq!(mcp(Some(access.as_str())).await.status(), StatusCode::OK);
+        assert_eq!(
+            hook(access.as_str(), None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 7. The engine the page calls in-process has no URL, under the base
+        // path or at the root.
+        let check = serde_json::Value::Object(
+            params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), serde_json::json!(v)))
+                .collect(),
+        )
+        .to_string();
+        for path in [
+            "/memory/oauth/v1/authorize/check",
+            "/memory/oauth/v1/authorize/decision",
+            "/oauth/v1/authorize/check",
+            "/oauth/v1/authorize/decision",
+        ] {
+            let response = send(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json"),
+                check.clone(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+
+        // 8. The bearers that worked before still work, on `/mcp` and off it:
+        // root, an `aim_` key and the trusted proxy naming its user.
+        for (name, bearer, actor) in [
+            ("root", ROOT, None),
+            ("aim_", key.as_str(), None),
+            ("proxy", PROXY, Some("alice")),
+        ] {
+            assert_eq!(
+                mcp_as(Some(bearer), actor).await.status(),
+                StatusCode::OK,
+                "{name} on /mcp"
+            );
+            // Past the guard, the hook handler itself refuses the empty event.
+            assert_eq!(
+                hook(bearer, actor).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{name} on /hook"
+            );
+        }
+
+        // Cascade: a token from a key sign-in ends with the key, and only it.
+        let code = code_from(sign_in(&[("method", "api_key"), ("api_key", key.as_str())]).await);
+        let response = exchange(code).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let key_access = body_json(response).await["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            mcp(Some(key_access.as_str())).await.status(),
+            StatusCode::OK
+        );
+        store.writer.revoke_api_credential(key_id).await.unwrap();
+        let revoked = mcp(Some(key_access.as_str())).await;
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            revoked.headers()[header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap()
+                .ends_with(", error=\"invalid_token\"")
+        );
+        assert_eq!(
+            mcp(Some(key.as_str())).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Control: the password grant does not depend on the key.
+        assert_eq!(mcp(Some(access.as_str())).await.status(), StatusCode::OK);
+
+        // A hostile `state` comes back byte for byte, as the one `state`
+        // parameter, and adds no parameter of its own (T8b).
+        let hostile = "a\"b&c#d=e\nf&code=forged&iss=https://evil.example";
+        let mut fields: Vec<(&str, &str)> = params
+            .iter()
+            .map(|&(k, v)| (k, if k == "state" { hostile } else { v }))
+            .collect();
+        fields.extend_from_slice(&[
+            ("method", "password"),
+            ("username", "alice"),
+            ("password", PASSWORD),
+        ]);
+        let response = page_post([127, 0, 0, 1], &fields).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        let pairs: Vec<(String, String)> = reqwest::Url::parse(location)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["code", "state", "iss"], "{location}");
+        assert_eq!(pairs[1].1, hostile);
+        assert_eq!(pairs[2].1, ISSUER);
+
+        // One login budget per peer across `/auth/login` and the page (R1,
+        // R14): ten bad logins from peer A spend A's window for the page too,
+        // and peer B keeps its own.
+        let (peer_a, peer_b) = ([198, 51, 100, 7], [192, 0, 2, 44]);
+        for attempt in 0..10 {
+            let response = send_from(
+                peer_a,
+                Request::builder()
+                    .method("POST")
+                    .uri("/memory/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json"),
+                serde_json::json!({"username": "alice", "password": "wrong-password-123"})
+                    .to_string(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "login attempt {attempt}"
+            );
+        }
+        let mut good = params.to_vec();
+        good.extend_from_slice(&[
+            ("method", "password"),
+            ("username", "alice"),
+            ("password", PASSWORD),
+        ]);
+        let throttled = page_post(peer_a, &good).await;
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(throttled.headers().get(header::LOCATION).is_none());
+        // Control: another peer signs in with the same credentials.
+        code_from(page_post(peer_b, &good).await);
     }
 
     #[tokio::test]
@@ -10883,5 +12338,581 @@ mod tests {
             settled_calls,
             "no background maintenance work may continue running after shutdown completes"
         );
+    }
+
+    /// These wait out real one-second pauses.
+    mod slow_provider_outage {
+        use super::*;
+        use ai_memory_llm::ProviderOutage;
+        use axum::http::StatusCode;
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Copy)]
+        enum Step {
+            /// Every provider refused the request.
+            Refused,
+            /// Every provider failed, one of them after taking the request.
+            Ambiguous,
+            /// The primary answers a plain 429 and the fallback has no backend.
+            RateLimited,
+            /// The provider broke while it worked on the request.
+            BadGateway,
+            /// The gateway has no backend.
+            NoBackend,
+            /// Another caller had already opened every circuit.
+            Skipped,
+            /// The provider answered, with nothing usable.
+            Empty,
+            Page,
+        }
+
+        /// Follows the script, then keeps repeating its last step.
+        struct Scripted {
+            steps: Mutex<VecDeque<Step>>,
+            /// The answers, in turn, to the requests that carry [`POISON`].
+            poison: Vec<Step>,
+            /// Whether each request so far carried [`POISON`].
+            asked: Mutex<Vec<bool>>,
+        }
+
+        impl Scripted {
+            fn new(steps: &[Step], poison: &[Step]) -> Self {
+                Self {
+                    steps: Mutex::new(steps.iter().copied().collect()),
+                    poison: poison.to_vec(),
+                    asked: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn asked(&self) -> Vec<bool> {
+                self.asked.lock().unwrap().clone()
+            }
+        }
+
+        const POISON: &str = "brings the model down";
+
+        #[async_trait::async_trait]
+        impl LlmProvider for Scripted {
+            fn name(&self) -> &'static str {
+                "scripted"
+            }
+
+            fn model(&self) -> &str {
+                "test"
+            }
+
+            async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+                panic!("session consolidation uses structured output")
+            }
+
+            async fn complete_structured_raw(
+                &self,
+                request: ChatRequest,
+                schema: serde_json::Value,
+            ) -> LlmResult<serde_json::Value> {
+                let poisoned = request.messages.iter().any(|m| m.content.contains(POISON));
+                let before = self
+                    .asked()
+                    .into_iter()
+                    .filter(|poisoned| *poisoned)
+                    .count();
+                self.asked.lock().unwrap().push(poisoned);
+                let step = if poisoned {
+                    self.poison[before % self.poison.len()]
+                } else {
+                    let mut steps = self.steps.lock().unwrap();
+                    let step = steps[0];
+                    if steps.len() > 1 {
+                        steps.pop_front();
+                    }
+                    step
+                };
+                let (attempted, refused) = match step {
+                    Step::Refused => (2, true),
+                    Step::Ambiguous => (2, false),
+                    Step::Skipped => (0, true),
+                    Step::RateLimited => {
+                        // A new chain each time: its circuits are closed.
+                        let candidate = |failure| {
+                            let calls = Arc::new(AtomicUsize::new(0));
+                            let provider = Arc::new(FailingConsolidationLlm { failure, calls });
+                            ai_memory_llm::Candidate::new("test", "test", provider)
+                        };
+                        return ai_memory_llm::FallbackLlmProvider::new(vec![
+                            candidate(ConsolidationFailure::RateLimited),
+                            candidate(ConsolidationFailure::NoBackend),
+                        ])
+                        .complete_structured_raw(request, schema)
+                        .await;
+                    }
+                    Step::BadGateway | Step::NoBackend => {
+                        let broke = matches!(step, Step::BadGateway);
+                        return Err(LlmError::Provider {
+                            status: if broke { 502 } else { 503 },
+                            body: r#"{"error":{"type":"llm_unavailable"}}"#.into(),
+                            retry_after: Some(Duration::ZERO),
+                        });
+                    }
+                    Step::Empty => {
+                        return Err(LlmError::EmptyContent {
+                            model: "test".into(),
+                        });
+                    }
+                    Step::Page => {
+                        return Ok(serde_json::json!({
+                            "title": "Session", "body_markdown": "Summary.", "tags": []
+                        }));
+                    }
+                };
+                Err(LlmError::AllCandidatesFailed {
+                    attempted,
+                    summary: String::new(),
+                    outage: Some(ProviderOutage {
+                        attempted,
+                        refused,
+                        retry_after: None,
+                    }),
+                })
+            }
+        }
+
+        type Rows = Vec<(String, u32)>;
+
+        /// Queue rows as `(state, attempts)`, oldest session first.
+        fn queue(db: &Path) -> Rows {
+            let db = rusqlite::Connection::open(db).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.prepare(
+                "SELECT state, attempts FROM session_consolidation_jobs ORDER BY requested_at",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        }
+
+        async fn wait_for(what: &str, ready: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !ready() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("never happened: {what}"));
+        }
+
+        struct Worker<L> {
+            _root: TempDir,
+            store: Store,
+            ids: (WorkspaceId, ProjectId),
+            llm: Arc<L>,
+            notify: Arc<tokio::sync::Notify>,
+            cancel: CancellationToken,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        /// The worker over `sessions` queued sessions, with a constant pause.
+        async fn start(steps: &[Step], sessions: usize, pause_secs: u64) -> Worker<Scripted> {
+            let llm = Scripted::new(steps, &[]);
+            start_with(llm, &vec!["finish"; sessions], 0, pause_secs).await
+        }
+
+        /// One session per prompt; the first has already spent `attempts`.
+        async fn start_with<L: LlmProvider + 'static>(
+            llm: L,
+            prompts: &[&str],
+            attempts: u32,
+            pause_secs: u64,
+        ) -> Worker<L> {
+            let root = TempDir::new().unwrap();
+            let store = Store::open(root.path()).unwrap();
+            let writer = &store.writer;
+            let workspace = writer.get_or_create_workspace("default").await.unwrap();
+            let project = writer
+                .get_or_create_project(workspace, "test", None)
+                .await
+                .unwrap();
+            for prompt in prompts {
+                enqueue_test_prompt(&store, workspace, project, prompt).await;
+            }
+            rusqlite::Connection::open(store.db_path())
+                .unwrap()
+                .execute(
+                    "UPDATE session_consolidation_jobs SET attempts = ?1 WHERE requested_at = \
+                     (SELECT MIN(requested_at) FROM session_consolidation_jobs)",
+                    [attempts],
+                )
+                .unwrap();
+            let llm = Arc::new(llm);
+            let consolidator = Arc::new(Consolidator::new(
+                store.reader.clone(),
+                store.writer.clone(),
+                Wiki::new(root.path(), store.writer.clone()).unwrap(),
+                llm.clone(),
+                workspace,
+                project,
+            ));
+            let cooldown = ConsolidationCooldown::open(
+                root.path(),
+                [0; 32],
+                ai_memory_llm::DEFAULT_QUOTA_COOLDOWN,
+                &crate::config::ConsolidationSettings {
+                    outage_pause_initial_secs: pause_secs,
+                    outage_pause_max_secs: pause_secs,
+                    ..Default::default()
+                },
+            );
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(run_session_consolidation_worker(
+                store.writer.clone(),
+                store.reader.clone(),
+                consolidator,
+                cooldown,
+                notify.clone(),
+                cancel.child_token(),
+                Arc::new(tokio::sync::Notify::new()),
+            ));
+            Worker {
+                _root: root,
+                store,
+                ids: (workspace, project),
+                llm,
+                notify,
+                cancel,
+                task,
+            }
+        }
+
+        /// Rows and provider calls once no session is left to consolidate.
+        async fn drained(steps: &[Step], sessions: usize, pause_secs: u64) -> (Rows, usize) {
+            let worker = start(steps, sessions, pause_secs).await;
+            wait_for("the queue drains", || {
+                queue(worker.store.db_path())
+                    .iter()
+                    .all(|(state, _)| state == "completed" || state == "failed")
+            })
+            .await;
+            worker.cancel.cancel();
+            worker.task.await.unwrap();
+            let rows = queue(worker.store.db_path());
+            (rows, worker.llm.asked().len())
+        }
+
+        fn rows(expected: &[(&str, u32)]) -> Rows {
+            expected
+                .iter()
+                .map(|(state, attempts)| ((*state).to_owned(), *attempts))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn an_outage_costs_one_attempt_however_long_it_lasts() {
+            let mut steps = vec![Step::RateLimited; 7];
+            steps[1] = Step::Refused;
+            steps.push(Step::Page);
+            assert_eq!(
+                drained(&steps, 3, 1).await,
+                (
+                    rows(&[("completed", 2), ("completed", 1), ("completed", 1)]),
+                    10
+                )
+            );
+        }
+
+        /// The provider refuses two sessions every time, and works. The third
+        /// one is served, which ends the sequence, so the first pays again.
+        #[tokio::test]
+        async fn refused_sessions_do_not_hold_back_the_others() {
+            let run = async |refusal| {
+                let llm = Scripted::new(&[Step::Page], &[refusal]);
+                let worker = start_with(llm, &[POISON, POISON, "finish"], 3, 1).await;
+                let db = worker.store.db_path().to_owned();
+                wait_for("the first session ends and the third is served", || {
+                    let rows = queue(&db);
+                    rows[0].0 == "failed" && rows[2].0 == "completed"
+                })
+                .await;
+                worker.cancel.cancel();
+                worker.task.await.unwrap();
+                let seen = queue(&db);
+                assert_eq!([&seen[0].1, &seen[2].1], [&5, &1]);
+            };
+            tokio::join!(run(Step::RateLimited), run(Step::Refused));
+        }
+
+        #[tokio::test]
+        async fn a_session_that_ends_during_the_pause_goes_before_a_refused_one() {
+            let llm = Scripted::new(&[Step::Page], &[Step::RateLimited]);
+            let worker = start_with(llm, &[POISON], 0, 2).await;
+            wait_for("the second refusal", || worker.llm.asked().len() == 2).await;
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            enqueue_test_session(&worker.store, worker.ids.0, worker.ids.1).await;
+            wait_for("a third request", || worker.llm.asked().len() > 2).await;
+            assert_eq!(worker.llm.asked()[..3], [true, true, false]);
+            worker.cancel.cancel();
+            worker.task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_claim_that_reached_no_provider_costs_nothing() {
+            let started = std::time::Instant::now();
+            assert_eq!(
+                drained(&[Step::Skipped, Step::Page], 1, 1).await,
+                (rows(&[("completed", 1)]), 2)
+            );
+            // The worker wakes for the deferred session, not at its next poll.
+            assert!(started.elapsed() < SESSION_CONSOLIDATION_POLL_INTERVAL);
+        }
+
+        /// The request may be what brings a provider down, so it cannot be
+        /// repeated without a limit.
+        #[tokio::test]
+        async fn a_request_that_may_have_been_received_is_always_charged() {
+            assert_eq!(
+                drained(&[Step::Ambiguous], 1, 1).await,
+                (rows(&[("failed", 5)]), 5)
+            );
+        }
+
+        /// The request breaks the provider, which is out of service for the two
+        /// retries. The session ends at the limit, and the other is served.
+        #[tokio::test]
+        async fn a_request_that_breaks_the_provider_cannot_repeat_forever() {
+            let llm = Scripted::new(
+                &[Step::Page],
+                &[Step::BadGateway, Step::NoBackend, Step::NoBackend],
+            );
+            let worker = start_with(llm, &[POISON, "finish"], 0, 1).await;
+            let db = worker.store.db_path().to_owned();
+            let ended = rows(&[("failed", 5), ("completed", 1)]);
+            wait_for("the first session ends and the other is served", || {
+                // Skip the backoff between two attempts of one session.
+                let writer = rusqlite::Connection::open(&db).unwrap();
+                writer.busy_timeout(Duration::from_secs(5)).unwrap();
+                writer
+                    .execute(
+                        "UPDATE session_consolidation_jobs SET next_attempt_at = 0 \
+                         WHERE state = 'pending'",
+                        [],
+                    )
+                    .unwrap();
+                worker.notify.notify_one();
+                queue(&db) == ended
+            })
+            .await;
+            worker.cancel.cancel();
+            worker.task.await.unwrap();
+        }
+
+        /// The second session's outage starts a new sequence, so it is charged.
+        #[tokio::test]
+        async fn an_answer_ends_the_sequence_of_outages() {
+            use Step::{Empty, Page, Refused};
+            assert_eq!(
+                drained(&[Refused, Empty, Refused, Page], 2, 1).await,
+                (rows(&[("failed", 2), ("completed", 2)]), 4)
+            );
+            assert_eq!(
+                drained(&[Refused, Page, Refused, Page], 2, 1).await,
+                (rows(&[("completed", 2), ("completed", 2)]), 4)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_pause_of_zero_keeps_the_failure_terminal() {
+            assert_eq!(
+                drained(&[Step::Refused], 1, 0).await,
+                (rows(&[("failed", 1)]), 1)
+            );
+        }
+
+        #[tokio::test]
+        async fn new_work_waits_for_the_pause_and_shutdown_does_not() {
+            let worker = start(&[Step::Refused], 1, 600).await;
+            let db = worker.store.db_path().to_owned();
+            wait_for("the first outage settles", || {
+                queue(&db) == rows(&[("pending", 1)])
+            })
+            .await;
+            enqueue_test_session(&worker.store, worker.ids.0, worker.ids.1).await;
+            worker.notify.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(queue(&db), rows(&[("pending", 1), ("pending", 0)]));
+            assert_eq!(worker.llm.asked().len(), 1);
+            // The charged session is due at once: only the pause holds it.
+            let due: i64 = rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT MAX(next_attempt_at) FROM session_consolidation_jobs",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(due <= jiff::Timestamp::now().as_microsecond());
+            worker.cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(10), worker.task)
+                .await
+                .expect("shutdown must not wait for the pause")
+                .unwrap();
+        }
+
+        /// A provider that has no backend for its first `down` requests.
+        async fn provider(down: usize) -> (String, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let app = axum::Router::new().fallback(move || {
+                let up = seen.fetch_add(1, Ordering::SeqCst) >= down;
+                async move {
+                    let page = serde_json::json!({
+                        "title": "Session", "body_markdown": "Summary.", "tags": []
+                    });
+                    let (status, body) = if up {
+                        let answer = serde_json::json!({
+                            "id": "1", "object": "chat.completion", "created": 0, "model": "test",
+                            "choices": [{
+                                "index": 0, "finish_reason": "stop",
+                                "message": { "role": "assistant", "content": page.to_string() }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2
+                            }
+                        });
+                        (StatusCode::OK, answer)
+                    } else {
+                        let error = serde_json::json!({
+                            "error": { "type": "llm_unavailable", "message": "no backend" }
+                        });
+                        (StatusCode::SERVICE_UNAVAILABLE, error)
+                    };
+                    (status, [("retry-after", "1")], axum::Json(body))
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (url, calls)
+        }
+
+        /// The real `serve` with a config file: end one session over `/hook` and
+        /// return its queue row once `settled` accepts it.
+        async fn serve_one_session(
+            primary: &str,
+            fallback: Option<&str>,
+            settled: impl Fn(&(String, u32)) -> bool,
+        ) -> (String, u32) {
+            let root = TempDir::new().unwrap();
+            // Released before `run` binds it; a lost race fails the bind loudly.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let fallback = fallback.map_or_else(String::new, |url| {
+                format!(
+                    "[[llm_fallbacks]]\nprovider = \"openai-compat\"\n\
+                     model = \"test\"\nbase_url = \"{url}\"\n"
+                )
+            });
+            let file = root.path().join("config.toml");
+            std::fs::write(
+                &file,
+                format!(
+                    "bind = \"127.0.0.1:{port}\"\nconsolidate_on_session_end = true\n\
+                     backfill_on_start = false\nembedding_provider = \"none\"\n\
+                     llm_provider = \"openai-compat\"\nllm_model = \"test\"\n\
+                     llm_base_url = \"{primary}\"\n\
+                     [maintenance]\nenabled = false\n\
+                     [auto_improve.scheduler]\nenabled = false\n\
+                     [consolidation]\noutage_pause_initial_secs = 1\n\
+                     outage_pause_max_secs = 1\n{fallback}"
+                ),
+            )
+            .unwrap();
+            let data = root.path().join("data");
+            let mut config = Config::load(Some(&file), Some(data.clone())).unwrap();
+            config.home_dir = None;
+            let cli = <crate::cli::Cli as clap::Parser>::try_parse_from([
+                "ai-memory",
+                "serve",
+                "--transport",
+                "http",
+                "--no-watcher",
+            ])
+            .unwrap();
+            let crate::cli::Command::Serve(args) = cli.command else {
+                panic!("serve was parsed as another command");
+            };
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let origin = format!("http://127.0.0.1:{port}");
+            let drive = async {
+                while client
+                    .get(format!("{origin}/healthz"))
+                    .send()
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                for event in ["user-prompt-submit", "session-end"] {
+                    client
+                        .post(format!(
+                            "{origin}/hook?event={event}&agent=claude-code&workspace=w&project=p"
+                        ))
+                        .json(&serde_json::json!({
+                            "session_id": "5e551011-0000-4000-8000-000000000001",
+                            "prompt": "finish the work",
+                        }))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap();
+                    // `/hook` acknowledges before it stores: keep the order.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                loop {
+                    if let Some(row) = queue(&data.join("db/memory.sqlite")).pop()
+                        && settled(&row)
+                    {
+                        return row;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                stopped = run(&config, args) => panic!("serve stopped: {stopped:?}"),
+                row = tokio::time::timeout(Duration::from_secs(60), drive) => {
+                    row.expect("the queued session never settled")
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn serve_uses_the_fallback_or_pauses_and_recovers_by_itself() {
+            let completed = |row: &(String, u32)| row.0 == "completed";
+
+            // Only the primary is out: the fallback answers the same attempt.
+            let (down, down_calls) = provider(usize::MAX).await;
+            let (up, up_calls) = provider(0).await;
+            let row = serve_one_session(&down, Some(&up), completed).await;
+            assert_eq!(row, ("completed".to_owned(), 1));
+            assert_eq!(down_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(up_calls.load(Ordering::SeqCst), 1);
+
+            // Both are out: the session stays queued instead of failing.
+            let settled = |row: &(String, u32)| row.0 != "running" && row.1 > 0;
+            let row = serve_one_session(&down, Some(&down), settled).await;
+            assert_eq!(row, ("pending".to_owned(), 1));
+
+            // Two outages of three requests each, then the provider is back:
+            // only the first outage was charged.
+            let (recovering, calls) = provider(6).await;
+            let row = serve_one_session(&recovering, None, completed).await;
+            assert_eq!(row, ("completed".to_owned(), 2));
+            assert_eq!(calls.load(Ordering::SeqCst), 7);
+        }
     }
 }

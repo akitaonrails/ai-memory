@@ -48,8 +48,16 @@ fn mount(server: AiMemoryServer) -> Router {
 /// project"), `project-b`, and `project-c`. All must exist because sends and
 /// reads resolve scope through the no-create lookup.
 async fn harness() -> Harness {
+    harness_with_capacity(None).await
+}
+
+/// [`harness`] with the writer's `[messaging] inbox_capacity` set (#3011).
+async fn harness_with_capacity(capacity: Option<u64>) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
-    let store = Store::open(tmp.path()).expect("store");
+    let mut store = Store::open(tmp.path()).expect("store");
+    if let Some(capacity) = capacity {
+        store.writer.set_inbox_capacity(capacity);
+    }
     let ws = store.writer.get_or_create_workspace(WS).await.expect("ws");
     let baked = store
         .writer
@@ -333,5 +341,65 @@ async fn no_scope_inbox_list_that_misses_the_mail_names_the_inferred_scope() {
     assert!(
         seen.get("hint").is_none(),
         "a non-empty explicit list carries no scope hint: {seen}",
+    );
+}
+
+/// `memory_briefing` reports the inbox's usage against the configured capacity
+/// with early warnings at 80% and 95% (#3011), before a send is refused.
+#[tokio::test]
+async fn briefing_reports_inbox_capacity_with_early_warnings() {
+    let h = harness_with_capacity(Some(20)).await;
+    let usage = |brief: Value| brief["inbox_capacity"].clone();
+    let brief = |project: &'static str| {
+        let router = h.router.clone();
+        async move {
+            call(
+                &router,
+                "memory_briefing",
+                json!({ "workspace": WS, "project": project }),
+            )
+            .await
+        }
+    };
+
+    assert_eq!(
+        usage(brief(B).await),
+        json!({ "used": 0, "limit": 20, "warning": null })
+    );
+    for i in 0..16 {
+        send_to_b(&h.router, &format!("s{i}"), &format!("task {i}")).await;
+    }
+    assert_eq!(
+        usage(brief(B).await),
+        json!({ "used": 16, "limit": 20, "warning": "near_full" }),
+        "16 of 20 is the 80% threshold"
+    );
+    for i in 16..19 {
+        send_to_b(&h.router, &format!("s{i}"), &format!("task {i}")).await;
+    }
+    assert_eq!(
+        usage(brief(B).await),
+        json!({ "used": 19, "limit": 20, "warning": "almost_full" }),
+        "19 of 20 is the 95% threshold"
+    );
+    send_to_b(&h.router, "s19", "task 19").await;
+    assert_eq!(
+        usage(brief(B).await),
+        json!({ "used": 20, "limit": 20, "warning": "full" })
+    );
+    let refused = call_err(
+        &h.router,
+        "memory_message_send",
+        json!({
+            "from_workspace": WS, "from_project": A,
+            "to_workspace": WS, "to_project": B, "body": "one too many",
+        }),
+    )
+    .await;
+    assert!(refused.contains("full"), "{refused}");
+    // Control: usage is per recipient project.
+    assert_eq!(
+        usage(brief(C).await),
+        json!({ "used": 0, "limit": 20, "warning": null })
     );
 }

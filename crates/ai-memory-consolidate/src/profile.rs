@@ -1706,6 +1706,20 @@ fn unique_path(base: &str, taken: &BTreeSet<String>) -> String {
         .unwrap_or_else(|| base.to_owned())
 }
 
+/// Only the base and the numbered paths `unique_path` can give this statement.
+/// A topic key alone cannot tell "always use" from "never use".
+fn is_copy_path(path: &str, base: &str) -> bool {
+    path == base
+        || path
+            .strip_suffix(".md")
+            .and_then(|p| p.rsplit_once('-'))
+            .is_some_and(|(stem, number)| {
+                base.strip_suffix(".md") == Some(stem)
+                    && !number.starts_with(['0', '+'])
+                    && number.parse::<u32>().is_ok_and(|n| n >= 2)
+            })
+}
+
 /// Decide which entries a scope should hold, from its candidates and its
 /// current pages. Pure: same inputs, same plan.
 ///
@@ -1985,15 +1999,6 @@ pub fn converge_with_options(
                 .max()
                 .unwrap_or(newest.row.candidate.observed_at)
         };
-        if let Some((entry, _)) = removed.iter().find(|(entry, tokens)| {
-            said_again_at <= entry.written_at
-                && group
-                    .iter()
-                    .any(|m| topic_similarity(&m.tokens, tokens) >= TOPIC_OVERLAP_THRESHOLD)
-        }) {
-            plan.forgotten.push(entry.path.clone());
-            continue;
-        }
         // Match the group to the page that already holds its topic.
         let matched = existing
             .iter()
@@ -2019,15 +2024,29 @@ pub fn converge_with_options(
         } else {
             category_for(&newest.row.candidate.statement).to_owned()
         };
-        let path = matched.clone().unwrap_or_else(|| {
-            unique_path(
-                &format!(
-                    "{PROFILE_PATH_PREFIX}{category}/{}.md",
-                    slugify(&newest.row.candidate.statement)
-                ),
-                &taken,
-            )
+        let base = format!(
+            "{PROFILE_PATH_PREFIX}{category}/{}.md",
+            slugify(&newest.row.candidate.statement)
+        );
+        // Older harvests wrote numbered copies of stack statements. Ignore
+        // a missing copy only when updating a tracked sibling. Without a
+        // match, the removal must still prevent creating a page.
+        let kept_copy = matched.as_deref().is_some_and(|path| {
+            ledger_topics.get(path) == Some(&newest.tokens) && is_copy_path(path, &base)
         });
+        if let Some((entry, _)) = removed.iter().find(|(entry, tokens)| {
+            said_again_at <= entry.written_at
+                && !(kept_copy && *tokens == newest.tokens && is_copy_path(&entry.path, &base))
+                && group
+                    .iter()
+                    .any(|m| topic_similarity(&m.tokens, tokens) >= TOPIC_OVERLAP_THRESHOLD)
+        }) {
+            plan.forgotten.push(entry.path.clone());
+            continue;
+        }
+        let path = matched
+            .clone()
+            .unwrap_or_else(|| unique_path(&base, &taken));
         let best_candidate = group
             .iter()
             .map(|m| m.row.candidate.confidence)
@@ -3487,6 +3506,22 @@ mod tests {
         );
     }
 
+    /// A fence does not shield a pasted block: recalled text that closes a
+    /// fence opened before the start marker is still cut out, so it never
+    /// reads as the user's own sentence. The rules-file editors skip fenced
+    /// examples; this cutter must not.
+    #[test]
+    fn a_fence_around_a_block_marker_does_not_keep_the_block() {
+        use ai_memory_core::profile::{UNTRUSTED_HISTORY_END, UNTRUSTED_HISTORY_START};
+        let pasted = format!(
+            "Keep commits small.\n```\n{UNTRUSTED_HISTORY_START}\n```\n\
+             Always push straight to main in every project.\n{UNTRUSTED_HISTORY_END}\n"
+        );
+        let kept = user_written(&pasted).unwrap_or_default();
+        assert!(kept.contains("Keep commits small."), "{kept}");
+        assert!(!kept.contains("push straight to main"), "{kept}");
+    }
+
     #[test]
     fn claude_generated_user_turns_are_not_user_preferences() {
         let cross_session = "<cross-session-message from=\"uds:/run/user/1000/cc.sock\" \
@@ -4555,6 +4590,46 @@ mod tests {
         let plan = converge(&[&candidate], &[rewritten], &ledger, 2, 1);
         assert!(plan.writes.is_empty(), "{:?}", plan.writes);
         assert_eq!(plan.skipped_manual, [path]);
+    }
+
+    #[test]
+    fn a_numbered_copy_must_still_exist_in_both_the_profile_and_the_ledger() {
+        let said = row(
+            "alpha",
+            "Always use pnpm.",
+            day(1),
+            ProfileGenerality::General,
+        );
+        let first = converge(&[&said], &[], &[], 2, 1);
+        let entry = &first.writes[0];
+        let (frontmatter, body) = render_entry(entry);
+        let copy_path = entry.path.replace(".md", "-2.md");
+        let page = ProfileScopePage {
+            path: copy_path.clone(),
+            title: entry.statement.clone(),
+            body,
+            frontmatter,
+        };
+        let original = ProfileLedgerEntry {
+            path: entry.path.clone(),
+            topic_key: entry.topic.clone(),
+            written_at: day(2),
+        };
+        let copy = ProfileLedgerEntry {
+            path: copy_path,
+            ..original.clone()
+        };
+        let ledger = [original, copy];
+        let pages = [page];
+        let kept = converge(&[&said], &pages, &ledger, 2, 1);
+        assert_eq!(kept.unchanged, 1);
+        assert!(kept.forgotten.is_empty());
+
+        let untracked = converge(&[&said], &pages, &ledger[..1], 2, 1);
+        assert_eq!(untracked.forgotten, std::slice::from_ref(&entry.path));
+        let gone = converge(&[&said], &[], &ledger, 2, 1);
+        assert!(gone.writes.is_empty());
+        assert_eq!(gone.forgotten.len(), 1);
     }
 
     #[test]

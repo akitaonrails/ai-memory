@@ -18,7 +18,8 @@ Use this skill only for deliberate durable wiki mutations. Routine session captu
   atomically for a bulk importer. Every entry must be conditional; do not use
   it for routine notes.
 - `memory_patch_page` atomically changes named Markdown sections in an existing
-  page without re-emitting its frontmatter or unrelated body.
+  page without re-emitting its frontmatter or unrelated body. Its `pinned`
+  argument pins or unpins the page; with `pinned` set, `edits` may be empty.
 - `memory_delete_page` removes a durable wiki page by exact path.
 - `memory_restore_page` lists a page's checkpoints (no `rev`) or writes an
   earlier version back (with `rev`), including a deleted page. It is admin
@@ -101,9 +102,9 @@ Choose scope from the MCP client's identity support:
 
 This rule applies only to project-scoped calls. For cross-project retrieval, `global=true` must omit `workspace`, `project`, and `scopes`. For a standing preference written with `scope: "global"`, omit `workspace` and `project`.
 
-## Architectural decisions get ADR structure and a pin
+## Architectural decisions get ADR structure
 
-When the user asks to record an architectural decision (a chosen approach, a rejected alternative, a standing trade-off), write it as a durable page under `decisions/<short-slug>.md` with `pinned: true` and this structure in the body:
+When the user asks to record an architectural decision (a chosen approach, a rejected alternative, a standing trade-off), write it as a durable page under `decisions/<short-slug>.md` with this structure in the body:
 
 ```markdown
 # <Decision title>
@@ -121,7 +122,9 @@ What becomes easier, what becomes harder, what was given up.
 Rejected alternatives and WHY, so future sessions don't re-propose them.
 ```
 
-Pinned pages are exempt from retention decay and curation, and the auto-improvement path refuses to rewrite them — the record stays immutable unless a human unpins it. To supersede a decision, write a NEW page and set the old page's status line to `superseded by [[decisions/<new>]]`; never edit the old decision's substance. Note: ai-memory never touches files in the project repository — a `docs/adr/` directory managed there (by hand or by another tool) is outside ai-memory entirely; these wiki ADRs complement it for cross-session retrieval.
+Do not pin a decision by default. Pass `pinned: true` only when the user asks to pin it, or when the decision states a standing rule you must apply in every session. Pinned pages go into the context every session starts with, so a project that pins each decision fills that context with them. Pinned pages are also exempt from retention decay and curation, and the auto-improvement path refuses to rewrite them, so a pinned record stays as written until someone unpins it. An unpinned decision is still a semantic-tier page that decay skips and search finds.
+
+To supersede a decision, write a NEW page, then rewrite the old one with `memory_write_page` so its status line reads `superseded by [[decisions/<new>]]`, keeping its other metadata and never editing its substance. Leave `pinned` out of that rewrite, which unpins the old page: a superseded decision is never pinned. Note: ai-memory never touches files in the project repository — a `docs/adr/` directory managed there (by hand or by another tool) is outside ai-memory entirely; these wiki ADRs complement it for cross-session retrieval.
 
 ## Standing user/team preferences go to the cross-project profile
 

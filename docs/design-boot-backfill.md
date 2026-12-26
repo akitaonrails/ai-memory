@@ -183,6 +183,13 @@ Bound everything, defaults chosen to protect boot and the single-writer actor:
 - On hitting a cap: import what fits (newest-first), record the truncation in `losses`,
   print it in the notice. Never silently drop without a trace.
 
+As built (#3212): one session is read in transcript pages, at most 16 pages,
+50,000 events and 128 MiB of buffered hook payload, and never more events than
+remain of the run's 50,000-event total. A session that reaches a cap imports the
+events that fit, oldest first, and prints the cap on stderr. A rerun does not
+continue past the cap; ingest keys make the repeated prefix a no-op. A pagination
+cursor that does not advance fails the session before anything is posted.
+
 ### 6. Security
 
 Retroactive text is exactly as untrusted as live hook text, since it is old model/tool output.

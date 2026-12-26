@@ -128,6 +128,7 @@ async fn begin(
             actor_user,
             occurred_at: Some(at),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

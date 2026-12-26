@@ -32,15 +32,32 @@ function Get-EnvOrDefault {
 }
 
 # Resolve the real subcommand, skipping the global options that may precede
-# it. `--config` and `--data-dir` take a separate value, so their argument has
-# to be stepped over as well or it would be mistaken for the subcommand.
+# it. Skip separate values too so they are not mistaken for subcommands.
 function Get-WrapperSubcommandIndex {
     param([string[]]$WrapperArgs)
 
     $Index = 0
+    $WrapperLanguage = $null
     while ($Index -lt $WrapperArgs.Count) {
         $Arg = $WrapperArgs[$Index]
-        if ($Arg -ceq "--config" -or $Arg -ceq "--data-dir") {
+        if ($Arg -ceq "--language" -or $Arg -clike "--language=*") {
+            if ($null -ne $WrapperLanguage) {
+                return -1
+            }
+            if ($Arg -ceq "--language") {
+                $Index += 1
+                if ($Index -ge $WrapperArgs.Count) {
+                    return -1
+                }
+                $WrapperLanguage = $WrapperArgs[$Index]
+            } else {
+                $WrapperLanguage = $Arg.Substring("--language=".Length)
+            }
+            if ([string]::IsNullOrEmpty($WrapperLanguage) -or $WrapperLanguage.StartsWith("-")) {
+                return -1
+            }
+            $Index += 1
+        } elseif ($Arg -ceq "--config" -or $Arg -ceq "--data-dir") {
             if ($Index + 1 -ge $WrapperArgs.Count -or
                 [string]::IsNullOrEmpty($WrapperArgs[$Index + 1]) -or
                 ($WrapperArgs[$Index + 1].Length -gt 1 -and
@@ -57,6 +74,12 @@ function Get-WrapperSubcommandIndex {
             # Leave unknown and malformed options to the CLI parser.
             return -1
         } else {
+            # Only upgrade bypasses the CLI parser. Match Language::from_str
+            # so an unsupported locale cannot trigger an image pull.
+            if ($Arg -ceq "upgrade" -and $WrapperLanguage -and
+                $WrapperLanguage.Trim() -notmatch '^(c|posix|(en|pt|es)([-_].*)?)([.@].*)?$') {
+                return -1
+            }
             return $Index
         }
     }
@@ -330,8 +353,33 @@ if ((Get-WrapperSubcommand $CommandArgs) -ceq "upgrade") {
     exit 0
 }
 
-$HomePath = (Resolve-Path -LiteralPath $HOME).Path
+# Windows PowerShell can leave an 8.3 prefix in place if the agent has
+# not created its directory yet. Expand the nearest parent that resolves
+# and keep the missing suffix. This does not create directories.
+function Get-ExpandedAgentPath([string]$Path) {
+    $FullPath = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::DirectorySeparatorChar -eq '\' -and $FullPath.Contains('~')) {
+        $Parent = [IO.Path]::GetDirectoryName($FullPath)
+        while ($Parent -and $Parent.Contains('~')) {
+            $Expanded = [IO.Path]::GetFullPath($Parent)
+            if ($Expanded -cne $Parent) {
+                return $Expanded + $FullPath.Substring($Parent.Length)
+            }
+            $Parent = [IO.Path]::GetDirectoryName($Parent)
+        }
+    }
+    return $FullPath
+}
+
+# Resolve-Path keeps an 8.3 short name (C:\Users\RUNNER~1) that the paths
+# compared with home below have already expanded; GetFullPath expands it too.
+$HomePath = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $HOME).Path)
+# Compare the working directory in the same spelling as home. Leave
+# provider-qualified locations alone.
 $WorkPath = (Get-Location).Path
+if ([IO.Path]::IsPathRooted($WorkPath)) {
+    try { $WorkPath = [IO.Path]::GetFullPath($WorkPath) } catch { }
+}
 $HookHostRoot = ($HomePath -replace '\\', '/') + "/.local/share/ai-memory/hooks"
 
 $HomeRoot = $HomePath.TrimEnd([char[]]@('/', '\'))
@@ -409,7 +457,8 @@ if ($env:AI_MEMORY_DATA_DIR -and (Test-Path -LiteralPath $env:AI_MEMORY_DATA_DIR
     $DockerArgs += @("-v", "${DataVolume}:/data")
 }
 
-# Path-valued agent relocation variables whose host path lies under $HomeRoot
+# Path-valued agent relocation variables (and the two Vertex AI credential
+# paths) whose host path lies under $HomeRoot
 # must be rewritten to /host-home/... inside the Linux helper container (where
 # $HomePath is mounted at /host-home, not at C:\Users\...). Name-only relocation
 # variables (OMP_PROFILE, PI_PROFILE, PI_CONFIG_DIR, HERMES_DATA_DIR_SUFFIX) and
@@ -420,15 +469,22 @@ $HomeMappedRelocationVars = @(
     "COPILOT_HOME",
     "GEMINI_CLI_HOME",
     "GROK_HOME",
+    "JUNIE_HOME",
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "HERMES_HOME",
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
-    "PI_CODING_AGENT_DIR"
+    "MINIMAX_DATA_DIR",
+    "QWEN_HOME",
+    "QWEN_RUNTIME_DIR",
+    "PI_CODING_AGENT_DIR",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_CONFIG"
 )
 
 foreach ($Name in @(
+    "AI_MEMORY_LANGUAGE",
     "AI_MEMORY_SERVER_URL",
     "AI_MEMORY_AUTH_TOKEN",
     "AI_MEMORY_LLM_PROVIDER",
@@ -443,17 +499,22 @@ foreach ($Name in @(
     "AI_MEMORY_EMBEDDING_DIM",
     "AI_MEMORY_ALLOWED_HOSTS",
     "AI_MEMORY_WORKSTREAM_ID",
+    "AI_MEMORY_MESSAGING__ENVIRONMENT",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "COPILOT_HOME",
     "GEMINI_CLI_HOME",
     "GROK_HOME",
+    "JUNIE_HOME",
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "HERMES_HOME",
     "HERMES_DATA_DIR_SUFFIX",
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
+    "MINIMAX_DATA_DIR",
+    "QWEN_HOME",
+    "QWEN_RUNTIME_DIR",
     "OMP_PROFILE",
     "PI_PROFILE",
     "PI_CODING_AGENT_DIR",
@@ -466,6 +527,10 @@ foreach ($Name in @(
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUDSDK_CONFIG",
     "COPILOT_GITHUB_TOKEN",
     "GITHUB_COPILOT_API_TOKEN",
     "COPILOT_API_URL",
@@ -473,6 +538,9 @@ foreach ($Name in @(
     "LLM_API_KEY",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
     "RUST_LOG"
 )) {
     $Value = [Environment]::GetEnvironmentVariable($Name)
@@ -491,7 +559,7 @@ foreach ($Name in @(
             if ($NormalizedReloc -match '^[A-Za-z]:[\\/]' -or
                 ($HomeRoot.StartsWith("/") -and $NormalizedReloc.StartsWith("/"))) {
                 try {
-                    $NormalizedReloc = [IO.Path]::GetFullPath($NormalizedReloc)
+                    $NormalizedReloc = Get-ExpandedAgentPath $NormalizedReloc
                 } catch {
                     # Leave unparseable paths untouched.
                 }
@@ -735,7 +803,10 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                 $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
                 $NeedsArchiveMount = $true
                 if ("/$ArchiveRawPath/" -notlike "*/../*" -and "/$ArchiveRawPath/" -notlike "*\..\*") {
-                    if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    # The expanded path covers an argument in 8.3 or mixed spelling.
+                    if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                        ([IO.Path]::IsPathRooted($ArchiveRawPath) -and
+                            $FullArchivePath.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase))) {
                         if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
                             $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
                             $NeedsArchiveMount = $false

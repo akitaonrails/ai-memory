@@ -102,8 +102,12 @@ what the project is and is not designed to defend against.
   `[auth].actor_proxy_bearer_token` plus trusted `X-Memory-Actor-*` headers,
   which is root only on an exact `root_issuer` + `root_subject` match), and
   database-user `aim_` tokens, which attribute writes but never grant admin
-  access; an unknown bearer gets 401. The server itself does not validate
-  OIDC tokens. `ai-memory auth login oidc-device` stores a per-developer
+  access; an unknown bearer gets 401. With `serve --enable-oauth`, `/mcp`
+  also accepts the `amo_` access tokens the server itself issues after a
+  member signs in (`docs/oauth.md`). They are user level, valid on `/mcp`
+  only, stored as hashes, and end with the credential they came from. The
+  server still does not validate OIDC tokens from a third party.
+  `ai-memory auth login oidc-device` stores a per-developer
   token for an external OIDC-aware gateway or bridge in front of the server,
   which must translate it into one of the rungs above (`docs/sso.md`). The
   first database user (or a configured proxy bearer) makes every `/admin/*`
@@ -171,7 +175,7 @@ what the project is and is not designed to defend against.
   manipulated; operators and agents must verify security-sensitive claims
   against current instructions and the checkout.
 
-- **Search reranking is an outbound-data opt-in only for `llm` and `decisions-choice`.** Setting
+- **Search reranking is an outbound-data opt-in only for `llm`, `decisions-choice`, `gemini-decisions` and `rerank-api`.** Setting
   `AI_MEMORY_RERANKER=local` (alias `hs-rerank-1`) runs the MIT-licensed
   `hindsight-ai/hs-rerank-1` Candle cross-encoder in-process on CPU with zero
   query or snippet egress; like the local embedding models, its only network
@@ -182,7 +186,13 @@ what the project is and is not designed to defend against.
   titles and search snippets to the configured LLM provider.
   `AI_MEMORY_RERANKER=decisions-choice` sends those values directly to OpenAI Decisions, together with the candidate page-version IDs, which are time-ordered UUIDs that reveal each version's creation time.
   Its API key goes only to `https://api.openai.com:443`; an HTTP loopback IP override never receives Authorization, and all redirects are rejected.
+  `AI_MEMORY_RERANKER=gemini-decisions` sends the query and bounded titles and snippets (no page IDs) directly to Google's Gemini Decisions API (`https://generativelanguage.googleapis.com:443/v1beta/decisions`) with `GEMINI_API_KEY` / `GOOGLE_API_KEY` in `x-goog-api-key`, omitting credentials on loopback test origins and rejecting redirects.
   The client ignores inherited proxy settings so a proxy cannot forward a loopback request off-host.
+  With a `[rerank_endpoint]` table, `decisions-choice` and `gemini-decisions` send them to that gateway instead, and
+  `AI_MEMORY_RERANKER=rerank-api` sends the query and bounded titles and snippets to the `/rerank`
+  URL the table names. All three send only the credential `api_key_env` names (never `OPENAI_API_KEY`
+  or `GEMINI_API_KEY` by inference), and only over `https` or plain `http` to a loopback IP literal; userinfo, query and
+  fragment URLs are refused at startup, and redirects and inherited proxies are not followed.
   Managed writes use
   ai-memory's sanitizer, but manually edited wiki files can contain unsanitized
   text; the live query is bounded but is not sanitized because redaction could

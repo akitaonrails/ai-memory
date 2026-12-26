@@ -45,6 +45,7 @@ async fn scope(store: &Store) -> (WorkspaceId, ProjectId, SessionId) {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

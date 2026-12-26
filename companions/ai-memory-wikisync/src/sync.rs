@@ -235,8 +235,21 @@ pub fn render_page(page: &ApiPage) -> Result<String> {
             page.body_markdown.len()
         );
     }
-    let meta = PageMeta::from_server(&page.title, &page.tier, page.pinned, &page.frontmatter);
+    let meta = PageMeta::from_server(&page.tier, page.pinned, &page.frontmatter);
     Ok(page_file::render(&meta, &page.body_markdown))
+}
+
+/// The file a build before #3173 exported for `page`: today's rendering
+/// plus the server's derived title as `title:`. Such a file holds nothing
+/// the server does not, so rewriting it is lossless. `None` when the page
+/// sets its own title (or has none), because both builds render it alike.
+pub fn derived_title_export(page: &ApiPage) -> Option<String> {
+    if page.frontmatter.get("title").is_some() || page.title.is_empty() {
+        return None;
+    }
+    let mut meta = PageMeta::from_server(&page.tier, page.pinned, &page.frontmatter);
+    meta.title = Some(page.title.clone());
+    Some(page_file::render(&meta, &page.body_markdown))
 }
 
 /// Bounded, printable diff summary for a divergent file: sizes, line counts
@@ -443,6 +456,14 @@ async fn run_batch(
             base,
             body.as_deref().map(|b: &str| b.as_bytes()),
         );
+        if decision == Classification::Divergent(DivergentReason::UnknownFile)
+            && let (Some(page), Some(disk)) = (&read.page, &disk)
+            && derived_title_export(page).is_some_and(|old| old.as_bytes() == disk.as_slice())
+        {
+            // A fresh checkout of an earlier build's export: drop the title
+            // line instead of refusing the file.
+            decision = Classification::Write(WriteKind::Update);
+        }
         if matches!(decision, Classification::Divergent(_)) && args.force && body.is_none() {
             // A 304 proves the server is unchanged, but --force still needs
             // the bytes to overwrite the divergent file.

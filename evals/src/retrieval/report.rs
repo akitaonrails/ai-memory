@@ -28,8 +28,7 @@ pub struct Report {
     /// Human-readable knob summary for this config (e.g.
     /// `embeddings=local reranker=off`).
     pub config: String,
-    /// Haystack document vectors came from the eval embedding cache when
-    /// present (query embeddings are always live).
+    /// Document embedding cache enabled, regardless of hits. Queries stay live.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub embedding_cache: bool,
     pub questions_scored: usize,
@@ -196,17 +195,34 @@ pub fn commit_sha() -> String {
 }
 
 pub fn hardware() -> String {
-    let model = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("model name"))
-                .map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string())
-        })
-        .unwrap_or_else(|| "unknown cpu".into());
+    // sysinfo reads the CPU brand on Linux, macOS and Windows alike; the old
+    // /proc/cpuinfo parse printed "unknown cpu" on every non-Linux host. Only
+    // the CPU list is refreshed: enumerating processes or memory here would
+    // cost a full system scan for one provenance line.
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
+    )
+    .ok();
+    // available_parallelism honours CPU affinity and cgroup quotas, which is
+    // what a benchmark run inside a container or under taskset actually got.
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(0);
+    hardware_line(
+        sys.as_ref()
+            .and_then(|sys| sys.cpus().first())
+            .map(sysinfo::Cpu::brand),
+        threads,
+    )
+}
+
+/// Formats the provenance line. A missing or blank brand (some aarch64 Linux
+/// kernels expose none) reads as `unknown cpu` rather than an empty name.
+fn hardware_line(brand: Option<&str>, threads: usize) -> String {
+    let model = brand
+        .map(str::trim)
+        .filter(|brand| !brand.is_empty())
+        .unwrap_or("unknown cpu");
     format!("{model} ({threads} threads)")
 }
 
@@ -237,12 +253,12 @@ fn slices_table_md(r: &Report) -> String {
     for k in &r.ks {
         md.push_str(&format!(" recall-all@{k} |"));
     }
-    md.push_str(" p50 ms | p95 ms | ctx tok mean | ctx tok med |\n");
+    md.push_str(" p50 ms | p95 ms | ctx tok mean | ctx tok med | top 5 ctx tok mean |\n");
     md.push_str("|---|---|");
     for _ in r.ks.iter().chain(r.ks.iter()).chain(r.ks.iter()) {
         md.push_str("---|");
     }
-    md.push_str("---|---|---|---|\n");
+    md.push_str("---|---|---|---|---|\n");
     for (name, m) in &r.slices {
         md.push_str(&format!("| {name} | {} |", m.questions));
         for k in &r.ks {
@@ -254,8 +270,11 @@ fn slices_table_md(r: &Report) -> String {
         for k in &r.ks {
             md.push_str(&format!(" {:.3} |", m.recall_all_at[k]));
         }
+        let top_five = m
+            .top_five_context_tokens_mean
+            .map_or_else(|| "—".to_string(), |mean| format!("{mean:.1}"));
         md.push_str(&format!(
-            " {} | {} | {:.1} | {:.1} |\n",
+            " {} | {} | {:.1} | {:.1} | {top_five} |\n",
             m.latency_p50_ms, m.latency_p95_ms, m.context_tokens_mean, m.context_tokens_median,
         ));
     }
@@ -306,9 +325,15 @@ const METRIC_NOTES: &str = "\nNotes: hit@k = any evidence session in top k (the 
      recall-all@k = all evidence sessions found in top k. \
      Latency is the `memory_query` MCP round trip (send→parse); ctx tok is \
      the estimated context an agent ingests from the result = chars/4 over \
-     returned hit titles + snippets. Session attribution: `sessions/<id>.md` \
+     returned hit titles + snippets. Top 5 uses the first five displayed hits. \
+     Session attribution: `sessions/<id>.md` \
      pages and raw observation hits; unattributable pages never score. \
      Capture is production-shaped: excerpts bounded at the 2 KB privacy boundary.\n";
+
+/// Older reports omit this field, so only label a cache known to be enabled.
+pub(super) fn cache_label(enabled: bool) -> &'static str {
+    if enabled { " embedding_cache=true" } else { "" }
+}
 
 pub fn to_markdown(r: &Report) -> String {
     let mut md = String::new();
@@ -319,7 +344,7 @@ pub fn to_markdown(r: &Report) -> String {
     md.push_str(&provenance_md(r));
     md.push_str(&format!("- mode: {}\n- config: {}\n", r.mode, r.config));
     if r.embedding_cache {
-        md.push_str("- document embeddings: eval cache (`evals/.cache/embeddings`)\n");
+        md.push_str("- document embeddings: eval cache\n");
     }
     md.push('\n');
     md.push_str(&slices_table_md(r));
@@ -351,6 +376,8 @@ pub struct AbDelta {
     pub latency_p95_ms: i128,
     pub context_tokens_mean: f64,
     pub context_tokens_median: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_five_context_tokens_mean: Option<f64>,
     /// Per-question hit@k changes keyed by k: `(gained, lost)`, questions
     /// the candidate hits and the baseline misses, and the reverse. A net
     /// delta built from many flips both ways is noisier than its size.
@@ -419,6 +446,10 @@ fn compute_delta(baseline: &Report, candidate: &Report) -> AbDelta {
         latency_p95_ms: c.latency_p95_ms as i128 - b.latency_p95_ms as i128,
         context_tokens_mean: c.context_tokens_mean - b.context_tokens_mean,
         context_tokens_median: c.context_tokens_median - b.context_tokens_median,
+        top_five_context_tokens_mean: c
+            .top_five_context_tokens_mean
+            .zip(b.top_five_context_tokens_mean)
+            .map(|(candidate, baseline)| candidate - baseline),
         qa_accuracy: match (
             overall_qa_accuracy(baseline),
             overall_qa_accuracy(candidate),
@@ -437,10 +468,15 @@ pub fn ab_to_markdown(r: &AbReport) -> String {
     ));
     // Provenance is shared (same dataset/commit/hardware/question set).
     md.push_str(&provenance_md(&r.candidate));
-    md.push_str(&format!(
-        "- baseline: {} ({})\n- candidate: {} ({})\n\n",
-        r.baseline.config, r.baseline.mode, r.candidate.config, r.candidate.mode,
-    ));
+    for (side, run) in [("baseline", &r.baseline), ("candidate", &r.candidate)] {
+        md.push_str(&format!(
+            "- {side}: {}{} ({})\n",
+            run.config,
+            cache_label(run.embedding_cache),
+            run.mode
+        ));
+    }
+    md.push('\n');
 
     md.push_str("## Baseline\n\n");
     md.push_str(&slices_table_md(&r.baseline));
@@ -491,6 +527,15 @@ pub fn ab_to_markdown(r: &AbReport) -> String {
         "| ctx tok median | {:.1} | {:.1} | {:+.1} |\n",
         b.context_tokens_median, c.context_tokens_median, r.delta.context_tokens_median
     ));
+    if let (Some(b), Some(c), Some(delta)) = (
+        b.top_five_context_tokens_mean,
+        c.top_five_context_tokens_mean,
+        r.delta.top_five_context_tokens_mean,
+    ) {
+        md.push_str(&format!(
+            "| top 5 ctx tok mean | {b:.1} | {c:.1} | {delta:+.1} |\n"
+        ));
+    }
     if let (Some(bq), Some(cq), Some(dq)) = (b.qa.as_ref(), c.qa.as_ref(), r.delta.qa_accuracy) {
         md.push_str(&format!(
             "| qa accuracy | {:.3} | {:.3} | {:+.3} |\n",
@@ -505,6 +550,35 @@ pub fn ab_to_markdown(r: &AbReport) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hardware_line_names_a_blank_or_missing_brand_unknown() {
+        assert_eq!(
+            hardware_line(Some("  AMD Ryzen 9 7950X  "), 32),
+            "AMD Ryzen 9 7950X (32 threads)"
+        );
+        assert_eq!(hardware_line(Some("   "), 8), "unknown cpu (8 threads)");
+        assert_eq!(hardware_line(None, 0), "unknown cpu (0 threads)");
+    }
+
+    #[test]
+    fn hardware_counts_the_threads_this_process_may_use() {
+        let threads = std::thread::available_parallelism().unwrap().get();
+        assert!(hardware().ends_with(&format!(" ({threads} threads)")));
+    }
+
+    // The /proc/cpuinfo parse this replaced printed "unknown cpu" on every
+    // macOS and Windows host; these platforms always expose a CPU brand.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn hardware_names_the_cpu_on_platforms_that_expose_a_brand() {
+        let line = hardware();
+        assert!(!line.starts_with("unknown cpu"), "{line}");
+    }
+
     fn slice(questions: usize, hit5: f64, recall5: f64, recall_all5: f64) -> SliceMetrics {
         SliceMetrics {
             questions,
@@ -515,6 +589,7 @@ mod tests {
             latency_p95_ms: 34,
             context_tokens_mean: 100.0,
             context_tokens_median: 90.0,
+            top_five_context_tokens_mean: None,
             qa: None,
         }
     }
@@ -571,6 +646,61 @@ mod tests {
         );
         assert!(md.contains("abstention questions excluded"));
         assert!(md.contains("ctx tok is"));
+    }
+
+    #[test]
+    fn reports_top_five_context_and_compares_measured_runs() {
+        let mut baseline = report("baseline", 0.5, 0.25, 0.0);
+        let mut candidate = report("candidate", 0.5, 0.25, 0.0);
+        candidate
+            .slices
+            .get_mut("overall")
+            .unwrap()
+            .top_five_context_tokens_mean = Some(75.0);
+        let json = serde_json::to_value(&candidate).unwrap();
+        assert_eq!(
+            json["slices"]["overall"]["top_five_context_tokens_mean"],
+            75.0
+        );
+        assert!(to_markdown(&candidate).contains("| 100.0 | 90.0 | 75.0 |"));
+        assert!(to_markdown(&baseline).contains("| 100.0 | 90.0 | — |"));
+
+        baseline
+            .slices
+            .get_mut("overall")
+            .unwrap()
+            .top_five_context_tokens_mean = Some(50.0);
+        let ab = AbReport::new(baseline, candidate);
+        assert_eq!(ab.delta.top_five_context_tokens_mean, Some(25.0));
+        assert!(ab_to_markdown(&ab).contains("| top 5 ctx tok mean | 50.0 | 75.0 | +25.0 |"));
+    }
+
+    #[test]
+    fn custom_embedding_cache_does_not_claim_the_default_directory() {
+        let mut run = report(
+            "embeddings=local env:AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR=/custom",
+            0.5,
+            0.25,
+            0.0,
+        );
+        run.embedding_cache = true;
+        let md = to_markdown(&run);
+        assert!(md.contains("document embeddings: eval cache"));
+        assert!(md.contains("AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR=/custom"));
+        assert!(!md.contains("evals/.cache/embeddings"));
+    }
+
+    #[test]
+    fn ab_report_marks_the_cached_side() {
+        let mut baseline = report("embeddings=local", 0.5, 0.25, 0.0);
+        baseline.mode = "local-embeddings";
+        baseline.embedding_cache = true;
+        let candidate = report("embeddings=none", 0.5, 0.25, 0.0);
+        let md = ab_to_markdown(&AbReport::new(baseline, candidate));
+        assert!(
+            md.contains("- baseline: embeddings=local embedding_cache=true (local-embeddings)")
+        );
+        assert!(md.contains("- candidate: embeddings=none (zero-llm)"));
     }
 
     #[test]
@@ -665,6 +795,7 @@ mod tests {
             retrieved_sessions: 1,
             latency_ms: 0,
             context_tokens: 0,
+            top_five_context_tokens: None,
             ingest_ms: 0,
             raw_hits: 0,
             vector_stream_active: None,

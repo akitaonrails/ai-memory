@@ -404,6 +404,10 @@ pub struct AdmissionContext {
     /// for shared project mail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_agent: Option<ai_memory_core::AgentKind>,
+    /// `message_send` only: the session the message is addressed to; absent
+    /// when any session (of `to_agent`, if set) may claim it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_session: Option<ai_memory_core::SessionId>,
     /// `message_send` only: the sender's workspace name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_workspace: Option<String>,

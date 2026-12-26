@@ -22,8 +22,16 @@ await memory.status({ scope: { workspace: "acme", project: "infra" } }); // acme
 ```
 
 A call with no scope, half a scope or an empty name fails with `ScopeError`
-before any request. The SDK never sends `cwd`, never reads `.ai-memory.toml`,
-and never relies on the server's notion of a current project.
+before any request. The typed methods never send `cwd`, read `.ai-memory.toml`,
+or rely on the server's notion of a current project.
+
+A 3.8 server also accepts `cwd` on `memory_write_page` and
+`memory_write_pages_batch`, but only as a fallback for a write that names no
+destination. The batch tool refuses a `cwd` that matches no registered
+checkout instead of using the active project. It does not replace a scope: the
+SDK is a static client, so a raw `callTool` page write should still send
+`workspace` and `project`. An older server ignores an unrecognized `cwd` on
+`memory_write_page` and writes to its active project.
 
 Writes and `handoffs.begin` create a missing workspace or project. Reads never
 do: reading a project that does not exist yet fails with `InvalidParamsError`.
@@ -56,6 +64,12 @@ metadata over, and writes with the version it read as `expectedPageId`. Set a
 field to `null` in the change to clear it. For profile entries, this includes
 `appliesTo` and `enforcedBy`. Use the explicit profile scope, for example
 `{ workspace: "default", project: "_global" }` for a single-operator profile.
+
+Hand-edited YAML can contain values a write cannot represent. For example,
+`tags: [rust, 2026]` contains a number, and `pages.write` takes only strings
+as tags. In this case `update` raises `ProtocolError` before writing. Return
+`{ tags: ["rust", "2026"] }` to repair the list, `{ tags: null }` to clear it,
+or use `pages.patch` to edit the body and keep the original tags.
 
 If the first read is truncated and the reported size is at most 64,000
 characters, `update` reads the page once more with that cap and uses the
@@ -114,6 +128,17 @@ unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,
 also return `globalScopeHits`: standing preferences from the reserved
 `_global` scope.
 
+The read-only HTTP methods `api.search` and `api.searchExplain` accept the
+same four page filters for a single project or `scopes`. For example,
+`api.search({ query: "deploy", tag: "infra", limit: 1 })` returns the best
+match within that tag. A nonblank `pathPrefix` keeps its spaces. A global
+HTTP search with an active filter raises `ScopeError`. For JavaScript callers,
+a `null` filter or limit is equivalent to omitting it. The string `"null"`
+still selects a literal value, such as a tag named `null`.
+
+These methods send a JSON POST when you pass `scopes` or the encoded URL
+would exceed 8,000 bytes. Otherwise they use GET.
+
 `recent` (with optional `pathPrefix`), `briefing` and `explore` give a project overview without a search.
 `explore` writes prose only when the server has an LLM provider; otherwise it
 returns the briefing with `prose: null`.
@@ -152,6 +177,7 @@ await memory.messages.send({
   body: "The retry test passed 100 times.",
   nature: "measured",
   evidence: "tests/retry.test.ts (100/100 runs)",
+  intent: "information",
 });
 const { message } = await memory.messages.pop({ scope: { workspace: "acme", project: "infra" } });
 ```

@@ -27,47 +27,53 @@ const MAX_TOKEN_LEN: usize = 128;
 /// Below this a token carries no signal (single characters, stray punctuation).
 const MIN_TOKEN_LEN: usize = 2;
 
+/// A slash-separated path ending in an extension, in group 1. A leading dot
+/// (`.github/`), `../`, `~/`, `/` or drive belongs to the path. The boundary
+/// before it leaves out `/` and `.`, and `//` after a colon, so a URL's host is
+/// not read as a path.
+const PATH_PATTERN: &str = r"(?:^|[^A-Za-z0-9_./]|(?:^|[^:])//)((?:(?:[A-Za-z]:|~)?/|(?:\.{1,2}/)+|\.)?[A-Za-z0-9_][A-Za-z0-9_.-]*/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]+)\b";
+/// A bare filename with a recognised source/config extension.
+const FILE_PATTERN: &str = r"(?:\.|\b)[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:rs|md|toml|sql|json|ya?ml|sh|py|js|ts|tsx|jsx|rb|go|c|h|cc|cpp|hpp|txt|lock|cfg|ini|env|xml|html|css|proto)\b";
+
+/// Cleans matched text into the token.
+type Clean = fn(&str) -> &str;
+
 /// One ordered set of pattern + capture-group, evaluated over the whole body.
 struct Pattern {
     re: Regex,
     /// Capture group whose text is the token (0 = the whole match).
     group: usize,
-    /// Diagnostic-line matches are clipped, not discarded, when long.
-    line: bool,
+    clean: Clean,
 }
 
 /// The mined token classes, in the order they are appended (higher-signal
 /// classes first, so the cap keeps the most useful tokens when a body overflows
 /// it).
 static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
-    let raw: &[(&str, usize)] = &[
+    let raw: &[(&str, usize, Clean)] = &[
         // URLs (http/https). Trailing sentence punctuation is trimmed below.
-        (r#"https?://[^\s<>()\[\]"'`]+"#, 0),
-        // File paths: a slash-separated path ending in an extension …
-        (r"\b(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+\b", 0),
-        // … or a bare filename with a recognised source/config extension.
-        (
-            r"\b[A-Za-z0-9_.-]+\.(?:rs|md|toml|sql|json|ya?ml|sh|py|js|ts|tsx|jsx|rb|go|c|h|cc|cpp|hpp|txt|lock|cfg|ini|env|xml|html|css|proto)\b",
-            0,
-        ),
+        (r#"https?://[^\s<>()\[\]"'`]+"#, 0, trim_url),
+        (PATH_PATTERN, 1, str::trim),
+        (FILE_PATTERN, 0, str::trim),
         // Rust-style error codes (E0433) and HTTP status codes (HTTP 500).
-        (r"\bE\d{2,4}\b", 0),
-        (r"\bHTTP\s?\d{3}\b", 0),
+        (r"\bE\d{2,4}\b", 0, str::trim),
+        (r"\bHTTP\s?\d{3}\b", 0, str::trim),
         // Inline code spans: keep the inner text, not the backticks.
-        (r"`([^`\n]{1,120})`", 1),
+        (r"`([^`\n]{1,120})`", 1, str::trim),
         // UPPER_SNAKE_CASE constants and env-var names.
-        (r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", 0),
+        (r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", 0, str::trim),
         // Long identifiers: snake_case (has `_`) or camelCase (lower→Upper).
         (
             r"\b(?:[a-z][a-z0-9]*_[a-z0-9_]+|[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\b",
             0,
+            str::trim,
         ),
     ];
     raw.iter()
-        .map(|(p, group)| Pattern {
+        .map(|(p, group, clean)| Pattern {
             re: Regex::new(p).expect("keep-token pattern must compile"),
             group: *group,
-            line: false,
+            clean: *clean,
         })
         .collect()
 });
@@ -78,37 +84,29 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
 /// identifiers: source reads otherwise consume the bounded residue with names
 /// that carry little diagnostic value.
 static RESIDUE_PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
-    let raw: &[(&str, usize, bool)] = &[
+    let raw: &[(&str, usize, Clean)] = &[
         (
             r"(?m)((?:\berror(?:\[E\d{2,4}\])?: |\bERROR: |\bERRO: |\bErro: |\bERR! |\b\w*(?:Error|Exception): |\bpanicked at |\bFAILED\b|\bfatal: |\bFATAL: |Traceback \(most recent call last\))[^\n\r\u{2028}\u{2029}]*)",
             1,
-            true,
+            clip_diagnostic_line,
         ),
-        (r#"https?://[^\s<>()\[\]\"'`]+"#, 0, false),
-        (
-            r"(?:/|\b)(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+\b",
-            0,
-            false,
-        ),
-        (
-            r"\b[A-Za-z0-9_.-]+\.(?:rs|md|toml|sql|json|ya?ml|sh|py|js|ts|tsx|jsx|rb|go|c|h|cc|cpp|hpp|txt|lock|cfg|ini|env|xml|html|css|proto)\b",
-            0,
-            false,
-        ),
-        (r"\bE\d{2,4}\b", 0, false),
-        (r"\bHTTP\s?\d{3}\b", 0, false),
+        (r#"https?://[^\s<>()\[\]\"'`]+"#, 0, trim_url),
+        (PATH_PATTERN, 1, str::trim),
+        (FILE_PATTERN, 0, str::trim),
+        (r"\bE\d{2,4}\b", 0, str::trim),
+        (r"\bHTTP\s?\d{3}\b", 0, str::trim),
         (
             r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\bv?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b",
             0,
-            false,
+            str::trim,
         ),
-        (r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", 0, false),
+        (r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", 0, str::trim),
     ];
     raw.iter()
-        .map(|(pattern, group, line)| Pattern {
+        .map(|(pattern, group, clean)| Pattern {
             re: Regex::new(pattern).expect("residue-token pattern must compile"),
             group: *group,
-            line: *line,
+            clean: *clean,
         })
         .collect()
 });
@@ -186,11 +184,7 @@ fn mine(patterns: &[Pattern], body: &str, max_tokens: usize) -> Vec<String> {
             let Some(m) = caps.get(pattern.group) else {
                 continue;
             };
-            let token = if pattern.line {
-                clip_diagnostic_line(m.as_str())
-            } else {
-                trim_token(m.as_str())
-            };
+            let token = (pattern.clean)(m.as_str());
             if token.len() < MIN_TOKEN_LEN || token.len() > MAX_TOKEN_LEN {
                 continue;
             }
@@ -205,6 +199,7 @@ fn mine(patterns: &[Pattern], body: &str, max_tokens: usize) -> Vec<String> {
     out
 }
 
+/// Diagnostic lines are clipped, not discarded, when long.
 fn clip_diagnostic_line(raw: &str) -> &str {
     let raw = raw.trim();
     if raw.len() <= MAX_TOKEN_LEN {
@@ -217,11 +212,11 @@ fn clip_diagnostic_line(raw: &str) -> &str {
     raw[..end].trim_end()
 }
 
-/// Trim wrapping punctuation a regex greedily swallowed at a token's edges — a
-/// URL at the end of a sentence, a path inside parentheses — without touching
-/// the token's interior.
-fn trim_token(raw: &str) -> &str {
-    raw.trim().trim_matches(|c: char| {
+/// Trim the sentence punctuation the URL regex greedily swallowed. The other
+/// patterns end at a word character or a closing backtick, so their text is
+/// already exact.
+fn trim_url(raw: &str) -> &str {
+    raw.trim().trim_end_matches(|c: char| {
         matches!(
             c,
             '.' | ',' | ';' | ':' | ')' | '(' | '"' | '\'' | '<' | '>' | '`'
@@ -303,6 +298,56 @@ mod tests {
             !tokens.iter().any(|t| t.contains('`')),
             "backticks are stripped: {tokens:?}"
         );
+    }
+
+    #[test]
+    fn code_span_keeps_its_own_punctuation() {
+        let tokens = mine_keep_tokens(
+            "`Vec<String>` came back from `load_pages()`, see `.env` and `\"strict\": true,`",
+        );
+        for expected in ["Vec<String>", "load_pages()", ".env", "\"strict\": true,"] {
+            assert!(
+                tokens.iter().any(|token| token == expected),
+                "{expected}: {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_keeps_its_leading_dot_and_root() {
+        let body = "Edited .github/workflows/ci.yml, ../shared/lib.rs, ~/notes/todo.md, \
+             (/etc/caddy/site.conf) C:/work/app/main.rs, ../../up/two.rs, \
+             //src/note.rs and .ai-memory.toml. Not \
+             https://example.com/docs/page.html, though.";
+        for tokens in [mine_keep_tokens(body), mine_residue_tokens(body, 64)] {
+            for expected in [
+                ".github/workflows/ci.yml",
+                "../shared/lib.rs",
+                "~/notes/todo.md",
+                "/etc/caddy/site.conf",
+                "C:/work/app/main.rs",
+                "../../up/two.rs",
+                "src/note.rs",
+                ".ai-memory.toml",
+                "https://example.com/docs/page.html",
+            ] {
+                assert!(
+                    tokens.iter().any(|token| token == expected),
+                    "{expected}: {tokens:?}"
+                );
+            }
+            for broken in [
+                "github/workflows/ci.yml",
+                "etc/caddy/site.conf",
+                "ai-memory.toml",
+                "/example.com/docs/page.html",
+            ] {
+                assert!(
+                    !tokens.iter().any(|token| token == broken),
+                    "{broken}: {tokens:?}"
+                );
+            }
+        }
     }
 
     #[test]

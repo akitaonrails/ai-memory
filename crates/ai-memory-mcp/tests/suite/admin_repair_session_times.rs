@@ -86,6 +86,7 @@ async fn seed_session(store: &Store, workspace: &str, project: &str, ended: bool
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

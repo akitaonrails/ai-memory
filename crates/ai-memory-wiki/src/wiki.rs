@@ -402,6 +402,21 @@ impl Wiki {
         self
     }
 
+    /// This wiki with its store writes re-checked against `caller`'s project
+    /// access as each one runs; see [`WriterHandle::for_caller`]. Shares every
+    /// lock and cache with `self`, so it is cheap to make per request.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: ai_memory_store::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> Self {
+        Self {
+            writer: self.writer.for_caller(caller, checks),
+            ..self.clone()
+        }
+    }
+
     /// Opt into the watcher reconcile pass's tombstone-on-missing-file safety
     /// net (`[maintenance] reconcile_tombstones_deleted_pages`, #929). `false`
     /// (the default from [`Wiki::new`]) leaves reconcile's behavior exactly
@@ -462,14 +477,15 @@ impl Wiki {
                 Vec::new(),
             )
             .await?;
-        let (to_agent, from_ws, from_proj) = (
+        let (to_agent, to_session, from_ws, from_proj) = (
             message.to_agent,
+            message.to_session,
             message.from_workspace_id,
             message.from_project_id,
         );
         let id = self.writer.insert_message(message).await?;
         if let Some(mut ctx) = admission {
-            self.describe_queued_message(&mut ctx, id, to_agent, from_ws, from_proj)
+            self.describe_queued_message(&mut ctx, id, to_agent, to_session, from_ws, from_proj)
                 .await;
             self.notify_operation_observers(&ctx);
         }
@@ -548,6 +564,7 @@ impl Wiki {
                     &mut ctx,
                     id,
                     message.to_agent,
+                    message.to_session,
                     message.origin.from_workspace_id,
                     message.origin.from_project_id,
                 )
@@ -559,7 +576,7 @@ impl Wiki {
     }
 
     /// Tell `message_send` observers which message was queued: its id, the
-    /// harness it is addressed to and the sender's names. Never its text, which
+    /// harness and session it is addressed to and the sender's names. Never its text, which
     /// reaches an agent only through a deliberate pop. Every path that queues a
     /// message calls this between the commit and
     /// [`Self::notify_operation_observers`], so a bot woken by the webhook gets
@@ -569,11 +586,13 @@ impl Wiki {
         ctx: &mut AdmissionContext,
         id: ai_memory_core::MessageId,
         to_agent: Option<ai_memory_core::AgentKind>,
+        to_session: Option<ai_memory_core::SessionId>,
         from_workspace_id: WorkspaceId,
         from_project_id: ProjectId,
     ) {
         ctx.message_id = Some(id.to_string());
         ctx.to_agent = to_agent;
+        ctx.to_session = to_session;
         if let Some(reader) = &self.store_reader {
             if let Ok(Some(name)) = reader.workspace_name_by_id(from_workspace_id).await {
                 ctx.from_workspace = Some(name);
@@ -5199,23 +5218,10 @@ fn restore_quarantined_file(
     }
 }
 
+/// Scrub frontmatter keys and string values in place, including secrets the
+/// sanitizer only recognises from a key and its value together.
 fn scrub_frontmatter_strings(value: &mut serde_json::Value, sanitizer: &Sanitizer) {
-    match value {
-        serde_json::Value::String(s) => {
-            *s = sanitizer.scrub(s);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                scrub_frontmatter_strings(item, sanitizer);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for item in map.values_mut() {
-                scrub_frontmatter_strings(item, sanitizer);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
-    }
+    *value = sanitizer.scrub_json(std::mem::take(value));
 }
 
 /// Keep the engine's typed write contract after an admission webhook has
@@ -5353,6 +5359,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6776,6 +6783,7 @@ mod tests {
         store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -7225,6 +7233,125 @@ mod tests {
         assert!(!content.contains("sk-ant-leak"));
         assert!(!content.contains("hunter2"));
         assert!(!content.contains("ghp_"));
+
+        // The stored row every other reader (pending detail, diff, approval)
+        // serves must be scrubbed too, not just this sidecar
+        // (GHSA-6fpm-xh8x-r46x).
+        let detail = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = format!(
+            "{}\n{}\n{}",
+            detail.body_markdown, detail.rationale, detail.evidence_json
+        );
+        assert!(stored.contains("[REDACTED:"));
+        assert!(!stored.contains("sk-ant-leak"));
+        assert!(!stored.contains("hunter2"));
+        assert!(!stored.contains("ghp_"));
+    }
+
+    /// Frontmatter secrets recognisable only from key and value together
+    /// (`password: …`) are redacted like any other, keys and ordinary
+    /// entries surviving.
+    #[tokio::test]
+    async fn write_page_scrubs_key_dependent_frontmatter_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let fm = serde_json::json!({
+            "title": "Rotation notes",
+            "password": "hunter2hunter2",
+            "nested": { "api_key": "abcdefgh12345678", "count": 2 },
+            "tier": "semantic",
+            "pinned": true,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "tags": ["ops", "rotation"],
+            "generated": { "by": "human:operator", "at": "2026-01-02T03:04:05Z" },
+        });
+        let mut request = req(ws, proj, "notes/fm-secret.md", "body", fm.clone());
+        request.pinned = true;
+        wiki.write_page(request).await.unwrap();
+        let on_disk = std::fs::read_to_string(wiki.abs_path(
+            ws,
+            proj,
+            &PagePath::new("notes/fm-secret.md").unwrap(),
+        ))
+        .unwrap();
+        assert!(!on_disk.contains("hunter2hunter2"), "{on_disk}");
+        assert!(!on_disk.contains("abcdefgh12345678"), "{on_disk}");
+        assert!(on_disk.contains("[REDACTED:"), "{on_disk}");
+        let parsed = crate::markdown::parse(&on_disk).unwrap().frontmatter;
+        for key in ["title", "tier", "pinned", "expires_at", "tags"] {
+            assert_eq!(parsed[key], fm[key], "{key}: {on_disk}");
+        }
+        // `generated.at` is re-stamped by the write itself.
+        assert_eq!(
+            parsed["generated"]["by"], fm["generated"]["by"],
+            "{on_disk}"
+        );
+        assert!(parsed["generated"]["at"].is_string(), "{on_disk}");
+        assert_eq!(parsed["nested"]["count"], 2, "{on_disk}");
+    }
+
+    /// Approval writes the stored (already scrubbed) body, so a proposal whose
+    /// body and patch carried a credential still applies cleanly: the page
+    /// gets the redacted text and the stage-time hash check still passes.
+    #[tokio::test]
+    async fn auto_improve_approval_applies_a_proposal_scrubbed_at_staging() {
+        let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        wiki.write_page(req(
+            ws,
+            proj,
+            "notes/scrubbed-update.md",
+            "old body",
+            serde_json::json!({ "title": "Old" }),
+        ))
+        .await
+        .unwrap();
+        let id = stage_one_op(
+            &store,
+            ws,
+            proj,
+            NewAutoImproveProposal {
+                patch_json: Some(serde_json::json!([{ "content": format!("set {secret}") }])),
+                ..proposal(
+                    "notes/scrubbed-update.md",
+                    AutoImproveProposalOperation::Update,
+                    &format!("new body with {secret}\nkeep this line"),
+                )
+            },
+        )
+        .await;
+        let staged = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!staged.patch_json.unwrap().to_string().contains(secret));
+        let result = wiki
+            .approve_auto_improve_proposal(ws, proj, id, ActorContext::default(), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            ApproveAutoImproveProposalResult::Approved { .. }
+        ));
+        let body = store
+            .reader
+            .page_body_by_ids(ws, proj, "notes/scrubbed-update.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(body, staged.body_markdown);
+        assert!(body.contains("[REDACTED:"));
+        assert!(body.contains("keep this line"));
+        assert!(!body.contains(secret));
     }
 
     #[tokio::test]
@@ -12597,6 +12724,7 @@ mod tests {
                 cwd: Some("/repo/src".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -12835,6 +12963,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:purge-owner".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -13109,6 +13238,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

@@ -135,7 +135,15 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
         }
     }
     let mut fence = None;
+    let mut in_comment = false;
     for line in body.lines() {
+        if fence.is_none() {
+            let (next, is_comment) = html_comment_step(in_comment, line);
+            in_comment = next;
+            if is_comment {
+                continue;
+            }
+        }
         // A `# ` line inside a fenced block is a shell or Python comment,
         // not a heading.
         let (next, in_code) = CodeFence::step(fence, line);
@@ -150,6 +158,18 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
     let s = path.as_str();
     let stem = s.rsplit_once('/').map_or(s, |(_, name)| name);
     stem.strip_suffix(".md").unwrap_or(stem).to_string()
+}
+
+/// Track an HTML comment block (CommonMark §4.6, type 2) across lines: it opens
+/// on a line that starts with `<!--` after at most three spaces and runs
+/// through the line that holds `-->`. Call it only outside a code fence.
+///
+/// Returns `(still_in_comment, line_is_comment)`.
+#[must_use]
+pub fn html_comment_step(in_comment: bool, line: &str) -> (bool, bool) {
+    let trimmed = line.trim_start_matches(' ');
+    let is_comment = in_comment || (line.len() - trimmed.len() <= 3 && trimmed.starts_with("<!--"));
+    (is_comment && !line.contains("-->"), is_comment)
 }
 
 /// Extract the text of a CommonMark §4.2 ATX H1 heading line.
@@ -381,8 +401,10 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
 /// re-derives every stored page's links once. Stores that never recorded a
 /// version were indexed by the line scanner before #3041 (version 1 is the
 /// CommonMark code ranges; version 2 decodes character references in a
-/// Markdown link destination, #3070).
-pub const LINK_SCANNER_VERSION: i64 = 2;
+/// Markdown link destination, #3070; version 3 reads `\|` before a wikilink
+/// label, #3204). Version 4 decodes backslash escapes in Markdown link
+/// destinations.
+pub const LINK_SCANNER_VERSION: i64 = 4;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
@@ -577,6 +599,28 @@ fn split_line_terminator(raw: &str) -> (&str, &str) {
     }
 }
 
+/// Append a resolved wikilink to the surrounding Markdown for export or
+/// web rendering. The caller supplies the destination in Markdown syntax.
+pub fn push_wikilink(out: &mut String, label: &str, destination: &str) {
+    // A literal exclamation mark just before the opening bracket would turn
+    // this page link into an image. An odd run of backslashes already escapes it.
+    if let Some(prefix) = out.strip_suffix('!')
+        && prefix
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            .is_multiple_of(2)
+    {
+        out.insert(prefix.len(), '\\');
+    }
+    out.push('[');
+    out.push_str(&escape_markdown_link_label(label));
+    out.push_str("](");
+    out.push_str(destination);
+    out.push(')');
+}
+
 fn rewrite_wikilinks_in_segment(
     seg: &str,
     page_path: &PagePath,
@@ -599,13 +643,7 @@ fn rewrite_wikilinks_in_segment(
         let resolved = resolve_local_wikilink(raw, page_path, own_scope)
             .and_then(|(href, label)| Some((markdown_destination(&href)?, label)));
         match resolved {
-            Some((destination, label)) => {
-                out.push('[');
-                out.push_str(&escape_markdown_link_label(&label));
-                out.push_str("](");
-                out.push_str(&destination);
-                out.push(')');
-            }
+            Some((destination, label)) => push_wikilink(out, &label, &destination),
             None => {
                 out.push_str("[[");
                 out.push_str(raw);
@@ -666,9 +704,7 @@ fn delink_wikilinks_in_segment(
         let raw = &after_start[..end];
         // Parse exactly as `extract_wikilinks` does so a key in `delink`
         // (built from `extract_links` output) hits the same occurrence.
-        let (target_part, label) = raw
-            .split_once('|')
-            .map_or((raw, None), |(t, l)| (t, Some(l)));
+        let (target_part, label) = split_wikilink_label(raw);
         let unlabelled = target_part.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         let delinked = normalize_link_target(&path_part, page_path)
@@ -778,9 +814,7 @@ fn rewrite_wikilink_targets_in_segment(
         // Parse exactly as `extract_wikilinks` does, mirroring
         // `delink_wikilinks_in_segment`, so the occurrence matched here is
         // the occurrence the extractor indexed.
-        let (target_part, label) = raw
-            .split_once('|')
-            .map_or((raw, None), |(t, l)| (t, Some(l)));
+        let (target_part, label) = split_wikilink_label(raw);
         let unlabelled = target_part.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         let redirected = (workspace.is_none() && project.is_none())
@@ -801,9 +835,9 @@ fn rewrite_wikilink_targets_in_segment(
             if let Some(index) = path_part.find(['#', '?']) {
                 out.push_str(&path_part[index..]);
             }
-            if let Some(label) = label {
-                out.push('|');
-                out.push_str(label);
+            if label.is_some() {
+                // The separator as written: `|`, or `\|` in a table cell.
+                out.push_str(&raw[target_part.len()..]);
             } else if label_from_target {
                 out.push('|');
                 out.push_str(unlabelled);
@@ -827,9 +861,7 @@ fn resolve_local_wikilink(
     page_path: &PagePath,
     own_scope: (&str, &str),
 ) -> Option<(String, String)> {
-    let (target_part, label) = raw
-        .split_once('|')
-        .map_or((raw, None), |(t, l)| (t, Some(l)));
+    let (target_part, label) = split_wikilink_label(raw);
     let target_part = target_part.trim();
     let (workspace, project, path_part) = split_scope(target_part);
     let (own_workspace, own_project) = own_scope;
@@ -945,6 +977,18 @@ fn escape_markdown_link_label(label: &str) -> String {
         .replace(')', r"\)")
 }
 
+/// Split the inner text of a `[[target|label]]` wikilink at its first `|`.
+///
+/// Inside a table a bare `|` ends the cell, so the separator is written `\|`
+/// there (Obsidian inserts it that way). That backslash belongs to the
+/// separator: a page path cannot hold one.
+#[must_use]
+pub fn split_wikilink_label(raw: &str) -> (&str, Option<&str>) {
+    raw.split_once('|').map_or((raw, None), |(target, label)| {
+        (target.strip_suffix('\\').unwrap_or(target), Some(label))
+    })
+}
+
 fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKey>) {
     let mut rest = line;
     while let Some(start) = rest.find("[[") {
@@ -955,7 +999,7 @@ fn extract_wikilinks(line: &str, page_path: &PagePath, out: &mut BTreeSet<LinkKe
         let raw = &after_start[..end];
         // Strip the `|label` first, then peel any cross-project scope so the
         // remaining path normalises the same way a bare wikilink does.
-        let unlabelled = raw.split_once('|').map_or(raw, |(target, _)| target).trim();
+        let unlabelled = split_wikilink_label(raw).0.trim();
         let (workspace, project, path_part) = split_scope(unlabelled);
         if let Some(path) = normalize_link_target(&path_part, page_path) {
             out.insert((workspace, project, path));
@@ -1018,13 +1062,13 @@ fn extract_markdown_links(
     }
 }
 
-/// The destination of one inline link, with character references decoded as
-/// the web renderer decodes them. A reference that decodes to a control
+/// The destination of one inline link, with character references and backslash
+/// escapes decoded as in the web UI. A reference that decodes to a control
 /// character names no page, as an encoded control byte does in
 /// [`decode_markdown_destination_path`], so it yields `None`.
 fn markdown_link_destination<'a>(raw: &'a str, suffix: &str) -> Option<std::borrow::Cow<'a, str>> {
-    if raw.contains('&') {
-        // Match the renderer's entity decoding while keeping legacy bare-space links.
+    if raw.contains(['&', '\\']) {
+        // Match the renderer's decoding while keeping legacy bare-space links.
         let inline = format!("[link]{suffix}");
         for (event, range) in Parser::new_ext(&inline, markdown_options()).into_offset_iter() {
             if let Event::Start(Tag::Link { dest_url, .. }) = event
@@ -1062,7 +1106,18 @@ fn parse_link_destination(rest: &str) -> Option<(&str, usize)> {
     let trimmed = rest.trim_start();
     let leading = rest.len() - trimmed.len();
     if let Some(after_lt) = trimmed.strip_prefix('<') {
-        let rel_gt = after_lt.find('>')?;
+        // An escaped '>' in a fragment or query is part of the destination.
+        let mut chars = after_lt.char_indices();
+        let rel_gt = loop {
+            let (i, c) = chars.next()?;
+            match c {
+                '>' => break i,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        };
         let after_gt = &after_lt[rel_gt + 1..];
         let rel_paren = closing_paren_after_destination(after_gt)?;
         Some((&after_lt[..rel_gt], leading + 1 + rel_gt + 1 + rel_paren))
@@ -1070,9 +1125,14 @@ fn parse_link_destination(rest: &str) -> Option<(&str, usize)> {
         let mut depth = 0usize;
         let mut probes = 0;
         let mut prev_ws = false;
-        for (i, c) in trimmed.char_indices() {
+        let mut chars = trimmed.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
             let ws = c.is_ascii_whitespace();
             match c {
+                // Escaped parentheses are part of the path, even when unpaired.
+                '\\' => {
+                    chars.next_if(|(_, c)| c.is_ascii_punctuation());
+                }
                 '(' => depth += 1,
                 ')' if depth == 0 => return Some((trimmed[..i].trim_end(), leading + i)),
                 ')' => depth -= 1,
@@ -1180,12 +1240,17 @@ fn normalize_link_target(raw: &str, page_path: &PagePath) -> Option<String> {
 /// A link target reduced to the page path it names, `.md` appended, not yet
 /// resolved against any directory. `None` when it names no local page.
 fn clean_link_target(raw: &str, wikilink: bool) -> Option<String> {
-    let target = raw
-        .split_once('|')
-        .map_or(raw, |(path, _)| path)
-        .trim()
-        .trim_matches('<')
-        .trim_matches('>');
+    // Only a wikilink has a |label. The Markdown parser has already
+    // removed destination brackets and decoded escaped punctuation.
+    let target = if wikilink {
+        raw.split_once('|')
+            .map_or(raw, |(path, _)| path)
+            .trim()
+            .trim_matches('<')
+            .trim_matches('>')
+    } else {
+        raw.trim()
+    };
     if target.is_empty() || target.starts_with('#') {
         return None;
     }
@@ -1603,6 +1668,40 @@ mod tests {
         assert_eq!(l.path.as_str(), "decisions/adr-1.md");
     }
 
+    /// A table cell needs its `|` escaped, so the label separator is `\|`.
+    #[test]
+    fn wikilinks_in_a_table_cell_split_at_the_escaped_pipe() {
+        let body = "| Topic | Page |\n| --- | --- |\n\
+                    | WAL | [[decisions/wal.md\\|WAL mode]] |\n\
+                    | Ops | [[infra:runbooks/02\\|runbook]] |\n";
+        let links = extract_links(body, &page());
+        assert_eq!(
+            links.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(),
+            ["decisions/wal.md", "runbooks/02.md"]
+        );
+        assert_eq!(
+            rewrite_local_wikilinks(body, &page(), ("default", "proj")),
+            body.replace(
+                "[[decisions/wal.md\\|WAL mode]]",
+                "[WAL mode](../decisions/wal.md)"
+            )
+        );
+        let delink = delink_set(body, &page(), &["runbooks/02.md"]);
+        assert_eq!(
+            delink_wikilinks(body, &page(), &delink),
+            body.replace("[[infra:runbooks/02\\|runbook]]", "runbook")
+        );
+        // A retargeted link keeps the escape, or the row gains a cell.
+        let redirects = BTreeMap::from([(
+            "decisions/wal.md".to_owned(),
+            "decisions/wal-mode.md".to_owned(),
+        )]);
+        assert_eq!(
+            rewrite_wikilink_targets(body, &page(), &redirects),
+            body.replace("decisions/wal.md", "decisions/wal-mode.md")
+        );
+    }
+
     /// `[[_global:path]]` is a project-only qualifier, but the reserved
     /// preferences project lives in the default workspace (#1042). Pinning
     /// the workspace here is what lets a page outside `default` resolve.
@@ -1976,6 +2075,43 @@ mod tests {
         }
     }
 
+    /// Quoted scalars whose continuation lines sit at or left of the key's
+    /// indentation, or behind a tab. libyaml (serde_yaml 0.9) read them as
+    /// below; serde-saphyr 1.x refused the page, 3.x reads them again.
+    #[test]
+    fn under_indented_quoted_continuations_read_as_serde_yaml_did() {
+        use serde_json::json;
+        let cases = [
+            ("k: \"under\nindent\"", json!({ "k": "under indent" })),
+            ("k: 'a\n b'", json!({ "k": "a b" })),
+            ("k: \"a\n\tb\"", json!({ "k": "a b" })),
+            ("a:\n  b: \"x\n   y\"", json!({ "a": { "b": "x y" } })),
+            ("l:\n- 'a\nb'", json!({ "l": ["a b"] })),
+        ];
+        for (yaml, expected) in cases {
+            assert_eq!(frontmatter_of(yaml), expected, "{yaml:?}");
+        }
+    }
+
+    /// serde-saphyr 3 writes the blank lines of a block scalar without
+    /// indentation, and gives a block whose first line starts with a tab an
+    /// explicit indentation indicator. Both read back to the same value.
+    #[test]
+    fn emitted_block_scalars_round_trip() {
+        for text in ["multi\n\nblank", "multi\n\n\nblanks", "\ttab first\nx"] {
+            let md = Markdown {
+                frontmatter: serde_json::json!({ "k": text }),
+                body: "body\n".into(),
+            };
+            let emitted = emit(&md).unwrap();
+            assert!(
+                !emitted.lines().any(|line| line.ends_with(' ')),
+                "{emitted:?}"
+            );
+            assert_eq!(parse(&emitted).unwrap(), md, "{emitted:?}");
+        }
+    }
+
     #[test]
     fn last_block_scalar_drops_its_final_newline_as_serde_yaml_did() {
         // The fence drops the newline before `---`, so the YAML ends without
@@ -2188,6 +2324,24 @@ mod tests {
             derive_title(&null, "```inline``` text\n# Heading\n", &path),
             "Heading"
         );
+    }
+
+    /// A template note left in a comment is not on the rendered page, so a
+    /// heading inside it must not name the page.
+    #[test]
+    fn title_skips_headings_inside_html_comments() {
+        let path = PagePath::new("notes/setup.md").unwrap();
+        let null = serde_json::Value::Null;
+        for (body, expected) in [
+            ("<!--\n# Template\n-->\n# Real Title\n", "Real Title"),
+            ("<!-- note\r\n# Template\r\n-->\r\ntext\r\n", "setup"),
+            ("<!-- one line -->\n# Real Title\n", "Real Title"),
+            ("<!--\n```\n-->\n# Real Title\n", "Real Title"),
+            ("```html\n<!--\n```\n# Real Title\n", "Real Title"),
+            ("text <!--\n# Real Title\n", "Real Title"),
+        ] {
+            assert_eq!(derive_title(&null, body, &path), expected, "{body:?}");
+        }
     }
 
     #[test]
@@ -2522,6 +2676,26 @@ mod tests {
         for target in CODE_FORMS_CODE {
             assert!(retargeted.contains(&format!("[[{target}]]")), "{target}");
         }
+    }
+
+    #[test]
+    fn wikilink_after_exclamation_mark_survives_export_and_reindex() {
+        let page = PagePath::new("concepts/a.md").unwrap();
+        for (prefix, escaped) in [("!", r"\!"), (r"\!", r"\!"), (r"\\!", r"\\\!")] {
+            let source = format!("{prefix}[[notes/b#setup|Setup]]");
+            let links = extract_links(&source, &page);
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].path.as_str(), "notes/b.md");
+            let exported = rewrite_local_wikilinks(&source, &page, ("default", "proj"));
+            assert_eq!(extract_links(&exported, &page), links, "{exported}");
+            assert_eq!(exported, format!("{escaped}[Setup](../notes/b.md#setup)"));
+        }
+
+        let unchanged = "![[map.png]] ![map](map.png) ![[other:b]] `![[b]]`";
+        assert_eq!(
+            rewrite_local_wikilinks(unchanged, &page, ("default", "proj")),
+            unchanged
+        );
     }
 
     #[test]
@@ -2950,6 +3124,41 @@ mod tests {
             .into_iter()
             .map(|l| l.path.as_str().to_string())
             .collect()
+    }
+
+    #[test]
+    fn extract_links_decodes_escaped_punctuation_in_markdown_destinations() {
+        for (body, path) in [
+            (r"[doc](notes/plan\(draft\).md)", "notes/plan(draft).md"),
+            (
+                r#"[doc](notes/plan\(draft.md "title")"#,
+                "notes/plan(draft.md",
+            ),
+            (r"[doc](notes/plan\)draft.md)", "notes/plan)draft.md"),
+            (r"[doc](<notes/plan \(v2\).md>)", "notes/plan (v2).md"),
+            (
+                r"[doc](<notes/with spaces.md#x\>y>)",
+                "notes/with spaces.md",
+            ),
+            (
+                r#"[doc](<notes/query.md?x=a\>b> "title")"#,
+                "notes/query.md",
+            ),
+            (r"[doc](<notes/plan.md#x\\>)", "notes/plan.md"),
+            (r"[doc](notes/our\_plan.md)", "notes/our_plan.md"),
+            (r"[doc](notes/p\|lan.md)", "notes/p|lan.md"),
+            (
+                r"[doc](notes/our\_plan&amp;more.md)",
+                "notes/our_plan&more.md",
+            ),
+        ] {
+            assert_eq!(linked(body), [path], "{body}");
+        }
+        assert!(linked(r"[x](notes\plans.md) [y](notes/plan\\(draft).md)").is_empty());
+        assert_eq!(
+            linked(r"`[code](a\(v2\).md)` ![img](b\(v2\).md) [ok](ok.md)"),
+            ["ok.md"]
+        );
     }
 
     #[test]

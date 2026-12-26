@@ -132,6 +132,7 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | macOS | Supported |
 | Windows via WSL2 | Supported |
 | Native Windows | Experimental |
+| Android (Termux) | Experimental |
 | Claude Code | Supported |
 | Codex | Supported |
 | Command Code | Supported |
@@ -161,6 +162,8 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | IBM Bob | Supported |
 | Qwen Code | Supported |
 | Qoder | Supported |
+| MiniMax Code | Supported |
+| Junie CLI | Supported |
 | VS Code Copilot | MCP-only |
 | Zed | MCP-only |
 | DeepSeek Harness (DSH) | Hooks + MCP |
@@ -418,7 +421,7 @@ docker run -d --name ai-memory \
 # 3. Wire your agent CLI in two commands. The wrapper takes care of
 #    mounts and each client's config-path detection. Re-run with
 #    `--agent codex`, `--agent command-code`, `--agent devin`, `--agent opencode`, `--agent gemini-cli`,
-#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent omp`,
+#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent mcode`, `--agent junie`, `--agent omp`,
 #    `--agent oh-my-pi`, `--client cursor`,
 #    `--client gemini-cli`, `--client grok`, `--client kiro-cli`,
 #    `--client cline`, `--client freebuff`, etc.
@@ -485,6 +488,7 @@ Pass `--require-server` to fail closed instead.
 ai-memory run claude
 ai-memory run codex --yolo   # same workstream + local Claude history dossier
 ai-memory run gemini         # Gemini CLI managed workstream + read-only transcript import
+ai-memory run qwen           # Qwen Code managed workstream + read-only transcript import
 ai-memory run --profile work claude  # reusable config.toml env/account preset
 ai-memory continue           # resume the newest managed checkout
 # after a dead launcher left its lease behind (same operator only)
@@ -531,7 +535,7 @@ cap the matching results. Workstreams from other repositories or worktrees
 are left out unless you pass `--all`, which lists every linked checkout (the
 current one first); `continue` still resumes the newest linked checkout from
 anywhere. Listing reads Git identity only; it does not scan the working tree
-with `git status` before showing the picker. Full checkpoints are still captured
+before showing the picker. Full checkpoints are still captured
 when launching the selected workstream.
 
 Auto-wiring is on by default; opt out with `ai-memory run --no-autowire` or
@@ -649,7 +653,8 @@ readable wiki pages; the next session starts with a handoff.
 - Run `ai-memory bootstrap` once when adopting an existing project with
   months of history.
 - Start the server with `--enable-web` for a read-only browser view of
-  the wiki, a link graph at `/web/graph`, a root/operator managed-workstream
+  the wiki with [Mermaid diagrams](docs/features.md#mermaid-diagrams-in-wiki-pages),
+  a link graph at `/web/graph`, a root/operator managed-workstream
   overview at `/web/workstreams`,
   and a JSON API under `/api/v1`. On a server with a bearer token
   and no user accounts (every fresh install), the browser asks for a username
@@ -683,7 +688,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese. The web interface follows the browser's language
+for Brazilian Portuguese, and `es-AR` for Argentine Spanish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
@@ -707,8 +712,8 @@ Two opt-in HTTP surfaces build on the same browser sign-in, and both are off
 by default. `serve --enable-session-management` lets signed-in users inspect
 sessions and purge the ones they own
 ([`docs/session-management.md`](docs/session-management.md)).
-`serve --enable-self-service-keys` lets them issue and revoke their own `aim_`
-API keys ([`docs/self-service-keys.md`](docs/self-service-keys.md)).
+`serve --enable-self-service-keys` lets them issue, rename and revoke their
+own `aim_` API keys ([`docs/self-service-keys.md`](docs/self-service-keys.md)).
 
 ## Security
 
@@ -753,14 +758,17 @@ release, and the privacy policy are in
 Optional. Everything works with zero LLM calls; adding a provider
 upgrades session summaries and enables semantic search. Anthropic,
 OpenAI (including OAuth), Codex CLI credential reuse, GitHub Copilot, Gemini
-(through AI Studio or Vertex AI), OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
+(through AI Studio or Vertex AI), Amazon Bedrock, OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
 any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, with optional rotating
 `llm_api_key_file`) are supported for consolidation; local in-process
 (`all-MiniLM-L6-v2` default, or checksum-pinned `multilingual-e5-small` or `bge-small-en-v1.5`),
 OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
 and optional post-fusion reranking via zero-API local cross-encoder
-(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, or the native OpenAI
-Decisions Choice backend (`reranker = "decisions-choice"`). Configuration lives
+(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
+Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
+explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
+direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+endpoint (`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 
 For optional synthesized query answers, operators can set
@@ -826,6 +834,7 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/use-cases.md`](docs/use-cases.md) | Scenario walkthroughs. |
 | [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the opt-in external paths, and how deletion/retention work. |
 | [`docs/sso.md`](docs/sso.md) | Enterprise identity: the OIDC device-auth flow, its scope, and how to front the server with an OIDC-aware gateway. |
+| [`docs/oauth.md`](docs/oauth.md) | OAuth sign-in for the remote `/mcp` endpoint: enabling it, Claude Team/Enterprise and Claude Code setup, the two sign-in methods, revocation and proxy requirements. |
 | [`docs/airgapped-install.md`](docs/airgapped-install.md) | Offline/air-gapped install: self-contained build, checksum-verified release binaries, and offline local embedding models. |
 | [`docs/upgrading-to-3.0.md`](docs/upgrading-to-3.0.md) | Upgrading a 2.x install to 3.0: what changed, the removed token commands and their replacements, upgrade steps, and rollback. |
 | [`docs/MIGRATION-2.0.md`](docs/MIGRATION-2.0.md) | Upgrading an existing store to 2.0: the backup-gated automatic migration and how to restore. |

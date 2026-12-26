@@ -382,6 +382,7 @@ async fn a_sender_named_by_its_remote_reaches_the_repository_owner_past_an_empty
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .expect("twin session");

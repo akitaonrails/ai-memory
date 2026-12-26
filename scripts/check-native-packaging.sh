@@ -54,6 +54,7 @@ assert_contains() {
 # their build files starts referencing the SDK.
 SERVER_DISTRIBUTION_FILES=(
   .github/workflows/release.yml
+  .github/workflows/windows-release.yml
   bin/release
   docker/Dockerfile
   packaging/aur/PKGBUILD
@@ -114,8 +115,10 @@ check_scoop_manifest() {
     and .autoupdate.hash.url == "$url.sha256"
   ' "${manifest}" >/dev/null \
     || fail "${manifest} does not match the release's Windows zip or Scoop's manifest fields"
-  grep -Fq "RELEASE_ARTIFACT: ${zip%.zip}" .github/workflows/release.yml \
-    || fail "release.yml no longer builds ${zip}, which ${manifest} installs"
+  grep -Fq "RELEASE_ARTIFACT: ${zip%.zip}" .github/workflows/windows-release.yml \
+    || fail "windows-release.yml no longer builds ${zip}, which ${manifest} installs"
+  grep -Fq "uses: ./.github/workflows/windows-release.yml" .github/workflows/release.yml \
+    || fail "release.yml no longer publishes the zip windows-release.yml builds"
 }
 
 main() {

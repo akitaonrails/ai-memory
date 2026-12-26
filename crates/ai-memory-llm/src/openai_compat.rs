@@ -16,9 +16,7 @@ use secrecy::SecretString;
 use tracing::debug;
 
 use crate::error::{LlmError, LlmResult};
-use crate::openai::{
-    OpenAiProvider, RequestDialect, enforce_strict_object_schemas, is_length_truncated,
-};
+use crate::openai::{OpenAiProvider, RequestDialect, enforce_strict_object_schemas};
 use crate::provider::LlmProvider;
 use crate::text::{suffix_within_bytes, truncate_with_ellipsis};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
@@ -378,6 +376,7 @@ impl OpenAiCompatProvider {
         // so we can't reuse the response body. Operators on engines that
         // routinely fall back (e.g. reasoning models with `<think>` in
         // `content`) should keep `strict=false` to avoid the double call.
+        let mut answered = false;
         if self.strict {
             let mut strict_schema = schema.clone();
             enforce_strict_object_schemas(&mut strict_schema);
@@ -392,9 +391,11 @@ impl OpenAiCompatProvider {
             match strict_result {
                 Ok(response) if response.value.is_object() => return Ok(response),
                 Ok(_) => {
+                    answered = true;
                     debug!("compat strict: non-object response, falling back to tolerant parser");
                 }
                 Err(err) if is_parse_shape_error(&err) => {
+                    answered = true;
                     debug!(error = %err, "compat strict parse-shape mismatch, falling back to tolerant parser");
                 }
                 Err(err) if is_response_format_rejection(&err) => {
@@ -412,21 +413,20 @@ impl OpenAiCompatProvider {
         // honour `response_format`. Put the schema in the prompt before
         // extracting the first balanced `{…}` object from the response.
         let request = with_tolerant_schema_prompt(request, &schema)?;
-        let (res, finish_reason) = self
+        let res = self
             .inner
-            .complete_with_operation_id_and_finish_reason(request, operation_id)
-            .await?;
-        // A `length` stop means the engine hit its output budget before
-        // the JSON could finish (the Qwen3-with-thinking-on case this
-        // guard exists for). Terminal and content-free: a tolerant retry
-        // would just re-truncate and double the token spend, and the old
-        // `unexpected-shape` / `serde` classes pointed at the wrong cause.
-        if is_length_truncated(finish_reason.as_deref()) {
-            return Err(LlmError::TruncatedResponse {
-                model: res.model,
-                completion_tokens: res.usage.as_ref().map(|u| u.output_tokens),
-            });
-        }
+            .complete_for_tolerant_parser(request, operation_id)
+            .await
+            .map_err(|err| match err.provider_outage() {
+                // The model already received this request, so the outage must
+                // not read as a request that never reached it.
+                Some(outage) if answered => LlmError::Provider {
+                    status: 503,
+                    body: "provider went out of service after an unusable answer".into(),
+                    retry_after: outage.retry_after,
+                },
+                _ => err,
+            })?;
         // No content at all (missing, empty, or whitespace-only) is a
         // distinct terminal failure: nothing was produced to parse.
         if res.text.trim().is_empty() {
@@ -1141,6 +1141,46 @@ mod tests {
             body: "response_format requires authentication".into(),
             retry_after: None,
         }));
+    }
+
+    /// The strict answer proves that the model received the request, so the
+    /// outage behind it is reported as an ordinary 503. Control: an engine that
+    /// rejects `response_format` never ran the model.
+    #[tokio::test]
+    async fn an_outage_after_a_strict_answer_is_not_a_refused_request() {
+        let no_backend = || {
+            ResponseTemplate::new(503)
+                .insert_header("retry-after", "7")
+                .set_body_json(json!({"error": {"type": "llm_unavailable"}}))
+        };
+        let unusable = || ResponseTemplate::new(200).set_body_json(chat_response_with_content("?"));
+        let list = || ResponseTemplate::new(200).set_body_json(chat_response_with_content("[]"));
+        let rejected = || {
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error": "response_format unsupported"}))
+        };
+        for (strict_answer, refused) in [(unusable(), false), (list(), false), (rejected(), true)] {
+            let server = MockServer::start().await;
+            for (answer, times) in [(strict_answer, 1), (no_backend(), 9)] {
+                Mock::given(method("POST"))
+                    .respond_with(answer)
+                    .up_to_n_times(times)
+                    .mount(&server)
+                    .await;
+            }
+            let error = OpenAiCompatProvider::new(server.uri(), None, "model-x")
+                .unwrap()
+                .with_strict(true)
+                .complete_structured_raw(ChatRequest::user_prompt("hi"), json!({"type": "object"}))
+                .await
+                .unwrap_err();
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            assert_eq!(error.http_status(), Some(503));
+            assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(7)));
+            assert!(error.is_transient());
+            assert_eq!(error.refused_before_model(), refused, "{error}");
+            assert_eq!(error.provider_outage().is_some(), refused, "{error}");
+        }
     }
 
     /// Parse-shape failures are retryable. Provider capability rejection is

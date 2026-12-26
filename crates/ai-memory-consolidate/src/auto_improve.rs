@@ -91,7 +91,6 @@ pub const DEFAULT_AUTO_IMPROVE_MAX_FINAL_BODY_CHARS: usize = MAX_PROPOSAL_BODY_C
 pub const DEFAULT_AUTO_IMPROVE_MAX_RULE_PAGE_TOKENS: usize = 2_000;
 /// Default approximate token budget for one procedure page.
 pub const DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS: usize = 2_000;
-const DEFAULT_REVIEW_MAX_TOKENS: u32 = 16_000;
 const MAX_SESSION_PAGE_CHARS: usize = 32_000;
 const SAMPLE_LIMIT_WITH_SESSION_PAGE: usize = 48;
 const SAMPLE_LIMIT_WITHOUT_SESSION_PAGE: usize = 72;
@@ -120,6 +119,8 @@ pub const DEFAULT_AUTO_IMPROVE_MIN_OBSERVATIONS: usize = 8;
 pub const DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS: u64 = 120;
 /// Default approximate input token budget for one review.
 pub const DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS: usize = 24_000;
+/// Default output token limit for one session review.
+pub const DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS: u32 = 16_000;
 /// Default maximum validated proposals per review.
 pub const DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS: usize = 5;
 /// Default synthetic actor name for autonomous proposal provenance.
@@ -184,6 +185,8 @@ pub struct AutoImproveReviewConfig {
     pub min_confidence: f32,
     /// Approximate total input budget, using bytes/4.
     pub max_input_tokens: usize,
+    /// Maximum output tokens requested from the review model.
+    pub max_output_tokens: u32,
     /// Maximum validated proposals returned from one run.
     pub max_proposals_per_run: usize,
     /// Whether raw fallback content may be considered. Hooks still provide raw observations.
@@ -235,6 +238,7 @@ impl Default for AutoImproveReviewConfig {
             min_session_duration_secs: DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
             min_confidence: DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
             max_input_tokens: DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
+            max_output_tokens: DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
             include_raw_fallback: false,
             include_global_titles: false,
@@ -813,7 +817,7 @@ pub async fn run_auto_improve_review(
                     role: Role::User,
                     content: prompt_input.prompt,
                 }],
-                max_tokens: DEFAULT_REVIEW_MAX_TOKENS,
+                max_tokens: cfg.max_output_tokens,
                 temperature: Some(0.1),
             };
             // One review call is one LLM operation: a fresh identity, never
@@ -1344,7 +1348,7 @@ fn builtin_structure_score(path: &str, body: &str) -> (f64, Vec<String>) {
     let placeholder = builtin_has_placeholder(&body);
     let prose_beyond_heading = body
         .lines()
-        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+        .any(|line| !line.trim().is_empty() && !ai_memory_core::excerpt::is_atx_heading(line));
 
     if has_h1 {
         score += 0.25;
@@ -1765,19 +1769,21 @@ pub(crate) async fn load_global_pages(
     if global.workspace_id == workspace_id && global.project_id == project_id {
         return Ok(Vec::new());
     }
-    let briefing = reader
-        .briefing_for_project(
-            global.workspace_id,
-            global.project_id,
-            MAX_GLOBAL_TITLES,
-            ai_memory_core::OwnerFilter::Any,
-            false,
-        )
-        .await?;
-    Ok(briefing
-        .recent_pages
+    // Drop session pages before the cap, or a busy `_global` hides its rules.
+    let mut pages = load_project_page_index(reader, global.workspace_id, global.project_id).await?;
+    pages.retain(|page| !page.path.starts_with("sessions/"));
+    pages.sort_by_cached_key(|page| {
+        std::cmp::Reverse(page.updated_at.parse::<jiff::Timestamp>().ok())
+    });
+    pages.truncate(MAX_GLOBAL_TITLES);
+    Ok(pages
         .into_iter()
-        .filter(|page| !page.path.starts_with("sessions/"))
+        .map(|page| BriefingPage {
+            path: page.path,
+            title: page.title,
+            kind: page.kind,
+            updated_at: page.updated_at,
+        })
         .collect())
 }
 
@@ -3358,6 +3364,7 @@ mod tests {
             min_session_duration_secs: 60,
             min_confidence: 0.75,
             max_input_tokens: 24_000,
+            max_output_tokens: DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: 2,
             include_raw_fallback: false,
             include_global_titles: false,
@@ -3572,6 +3579,21 @@ mod tests {
                 .contains("TODO"),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn builtin_structure_counts_issue_references_and_hashtags_as_rule_text() {
+        for (line, expected) in [
+            ("#123 tracks the migration.", true),
+            ("#release requires a review.", true),
+            ("## Next steps", false),
+            ("   ######\tNotes", false),
+            ("###", false),
+        ] {
+            let body = format!("# Review\n\n{line}\n");
+            let result = builtin_eval_outcome("structure", "_rules/review.md", "", &body).unwrap();
+            assert_eq!(result.passed, expected, "{line}: {result:?}");
+        }
     }
 
     /// CRLF is the same page: a Windows checkout must not pass a rule with no
@@ -4058,6 +4080,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4140,6 +4163,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4272,6 +4296,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

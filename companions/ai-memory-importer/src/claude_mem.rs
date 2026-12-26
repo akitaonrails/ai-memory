@@ -30,10 +30,11 @@ use crate::mcp::READ_PAGE_MAX_CHARS;
 use crate::{DEFAULT_SERVER_URL, ImportClient, validate_label};
 
 const IMPORT_VERSION: &str = "claude-mem-sqlite-v1";
-const DEFAULT_SOURCE: &str = "~/.claude-mem/claude-mem.db";
+const DATABASE_NAME: &str = "claude-mem.db";
 const DEFAULT_DEST_PREFIX: &str = "imported/claude-mem";
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MAPPING_BYTES: u64 = 1024 * 1024;
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const MAX_ROWS: usize = 100_000;
 const MAX_FIELD_BYTES: usize = 1024 * 1024;
 const MAX_SQLITE_VALUE_BYTES: i32 = 8 * 1024 * 1024;
@@ -45,7 +46,7 @@ const MAX_TIMESTAMP_BYTES: usize = 128;
 
 #[derive(Parser, Debug, Clone)]
 pub(crate) struct ClaudeMemArgs {
-    /// claude-mem SQLite database (defaults to ~/.claude-mem/claude-mem.db).
+    /// SQLite database (defaults to claude-mem.db in claude-mem's data directory).
     #[arg(long, value_name = "PATH")]
     pub(crate) database: Option<PathBuf>,
     /// JSON mapping claude-mem projects/cwds to ai-memory destinations.
@@ -56,6 +57,8 @@ pub(crate) struct ClaudeMemArgs {
     pub(crate) dest_prefix: String,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     pub(crate) server_url: String,
+    #[command(flatten)]
+    pub(crate) auth: crate::AuthArgs,
     /// Write pages. Without this flag the command only prints a plan.
     #[arg(long)]
     pub(crate) apply: bool,
@@ -274,7 +277,9 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
     if args.apply && args.manifest_out.is_none() {
         bail!("--apply requires --manifest-out <path>");
     }
-    let source = resolve_source(args.database.as_deref())?;
+    let source = resolve_source(args.database.as_deref(), cfg!(windows), |name| {
+        std::env::var_os(name)
+    })?;
     crate::validate_manifest_destination(args.manifest_out.as_deref(), &[&source, &args.mapping])?;
     let prefix = validate_dest_prefix(&args.dest_prefix)?;
     let mapping = Mapping::load(&args.mapping)?;
@@ -314,7 +319,11 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
         return Err(manifest.fail(manifest_path, error));
     }
     manifest.write(manifest_path)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     if let Err(error) = client.ensure_batch_writes().await {
         return Err(manifest.fail(manifest_path, error));
     }
@@ -340,14 +349,98 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_source(explicit: Option<&Path>) -> Result<PathBuf> {
+fn resolve_source(
+    explicit: Option<&Path>,
+    windows: bool,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_owned());
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| {
-        anyhow!("HOME is not set; pass --database instead of relying on {DEFAULT_SOURCE}")
-    })?;
-    Ok(PathBuf::from(home).join(".claude-mem/claude-mem.db"))
+    // claude-mem uses Node's `os.homedir()`, which reads
+    // USERPROFILE first on Windows, even where Git Bash or MSYS set HOME, and
+    // HOME elsewhere (https://nodejs.org/api/os.html#oshomedir). cmd and
+    // PowerShell leave HOME unset, so it is only the fallback there.
+    let home = || {
+        let vars: &[&str] = if windows {
+            &["USERPROFILE", "HOME"]
+        } else {
+            &["HOME"]
+        };
+        vars.iter()
+            .filter_map(|name| env(name))
+            .find(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} is not set. Pass --database to specify the database path.",
+                    vars.join(" or ")
+                )
+            })
+    };
+    // claude-mem's resolveDataDir: the environment variable, then the
+    // CLAUDE_MEM_DATA_DIR that ~/.claude-mem/settings.json names, then
+    // ~/.claude-mem (src/shared/data-dir.ts in thedotmack/claude-mem).
+    if let Some(dir) = env("CLAUDE_MEM_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        return Ok(expand_home(dir, windows, home)?.join(DATABASE_NAME));
+    }
+    let default_dir = home()?.join(".claude-mem");
+    match settings_data_dir(&default_dir.join("settings.json")) {
+        Some(dir) => Ok(expand_home(dir.into(), windows, home)?.join(DATABASE_NAME)),
+        None => Ok(default_dir.join(DATABASE_NAME)),
+    }
+}
+
+/// claude-mem's expandHome. A backslash is a filename character on POSIX, and
+/// neither platform expands another user's home.
+fn expand_home(
+    dir: std::ffi::OsString,
+    windows: bool,
+    home: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let relative = match dir.to_str() {
+        Some("~") => "",
+        Some(path) if path.starts_with("~/") || (windows && path.starts_with(r"~\")) => {
+            path[2..].trim_start_matches(|c| c == '/' || (windows && c == '\\'))
+        }
+        _ => return Ok(PathBuf::from(dir)),
+    };
+    Ok(home()?.join(relative))
+}
+
+/// The data directory claude-mem's settings file names, if it names one.
+///
+/// claude-mem falls back to its default directory when the file is missing or
+/// unreadable, so every failure here is `None` too. The file also holds API
+/// keys and tokens: only this one value is taken from it, and nothing from it
+/// is printed.
+fn settings_data_dir(path: &Path) -> Option<String> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_SETTINGS_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_SETTINGS_BYTES {
+        return None;
+    }
+    let document: serde_json::Value =
+        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).ok()?;
+    let root = document.as_object()?;
+    // A "nested" document keeps the settings under `env` once any
+    // CLAUDE_MEM_ key lives there (settings-document-shape.ts).
+    let settings = match root.get("env").and_then(serde_json::Value::as_object) {
+        Some(env) if env.keys().any(|key| key.starts_with("CLAUDE_MEM_")) => env,
+        _ => root,
+    };
+    settings
+        .get("CLAUDE_MEM_DATA_DIR")?
+        .as_str()
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_owned)
 }
 
 fn snapshot_database(source: &Path) -> Result<Snapshot> {
@@ -424,7 +517,7 @@ fn snapshot_database(source: &Path) -> Result<Snapshot> {
     Ok(Snapshot {
         _dir: dir,
         path,
-        source_sha256: format!("{:x}", hasher.finalize()),
+        source_sha256: crate::hex_digest(hasher.finalize()),
     })
 }
 
@@ -1077,6 +1170,141 @@ mod tests {
     }
 
     #[test]
+    fn claude_mem_data_dir_overrides_home_but_not_an_explicit_database() {
+        let explicit = Path::new("backup.db");
+        assert_eq!(
+            resolve_source(Some(explicit), false, |_| panic!("unexpected lookup")).unwrap(),
+            explicit
+        );
+        let resolve = |windows, dir: &str| {
+            resolve_source(None, windows, |name| match name {
+                "CLAUDE_MEM_DATA_DIR" => Some(dir.into()),
+                "USERPROFILE" => Some("profile".into()),
+                "HOME" => Some("home".into()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let db = |dir: &str| Path::new(dir).join("claude-mem.db");
+        assert_eq!(resolve(false, ""), db("home/.claude-mem"));
+        assert_eq!(resolve(false, "~"), db("home"));
+        assert_eq!(resolve(false, "~/custom"), db("home/custom"));
+        assert_eq!(resolve(true, "~//custom"), db("profile/custom"));
+        assert_eq!(resolve(true, r"~\custom"), db("profile/custom"));
+        #[cfg(not(windows))]
+        assert_eq!(resolve(false, r"~\custom"), db(r"~\custom"));
+        assert_eq!(resolve(false, "~other/custom"), db("~other/custom"));
+        assert_eq!(
+            resolve_source(None, true, |name| {
+                (name == "CLAUDE_MEM_DATA_DIR").then(|| "custom dir".into())
+            })
+            .unwrap(),
+            db("custom dir")
+        );
+    }
+
+    #[test]
+    fn the_settings_file_names_the_data_directory_when_the_environment_does_not() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".claude-mem");
+        fs::create_dir(&data).unwrap();
+        let resolve = |env_dir: Option<&str>, settings: &str| {
+            fs::write(data.join("settings.json"), settings).unwrap();
+            resolve_source(None, false, |name| match name {
+                "CLAUDE_MEM_DATA_DIR" => env_dir.map(Into::into),
+                "HOME" => Some(home.path().into()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let db = |dir: &Path| dir.join("claude-mem.db");
+        let moved = home.path().join("moved");
+        let moved_str = moved.to_str().unwrap();
+
+        assert_eq!(
+            resolve(None, &format!(r#"{{"CLAUDE_MEM_DATA_DIR":{moved_str:?}}}"#)),
+            db(&moved)
+        );
+        assert_eq!(
+            resolve(None, r#"{"CLAUDE_MEM_DATA_DIR":"~/elsewhere"}"#),
+            db(&home.path().join("elsewhere"))
+        );
+        assert_eq!(
+            resolve(None, "\u{feff}{\"CLAUDE_MEM_DATA_DIR\":\"~/bom\"}"),
+            db(&home.path().join("bom"))
+        );
+        // A nested document reads `env`, not a stale root copy.
+        assert_eq!(
+            resolve(
+                None,
+                r#"{"CLAUDE_MEM_DATA_DIR":"~/stale","env":{"CLAUDE_MEM_DATA_DIR":"~/nested"}}"#
+            ),
+            db(&home.path().join("nested"))
+        );
+        // An `env` object without CLAUDE_MEM_ keys leaves the document flat.
+        assert_eq!(
+            resolve(
+                None,
+                r#"{"CLAUDE_MEM_DATA_DIR":"~/flat","env":{"PATH":"x"}}"#
+            ),
+            db(&home.path().join("flat"))
+        );
+        // The environment wins over the settings file.
+        assert_eq!(
+            resolve(Some("~/from-env"), r#"{"CLAUDE_MEM_DATA_DIR":"~/flat"}"#),
+            db(&home.path().join("from-env"))
+        );
+        // Blank, non-string, corrupt and non-object settings keep the default.
+        for settings in [
+            r#"{"CLAUDE_MEM_DATA_DIR":""}"#,
+            r#"{"CLAUDE_MEM_DATA_DIR":7}"#,
+            "{not json",
+            r#"["CLAUDE_MEM_DATA_DIR"]"#,
+            "null",
+        ] {
+            assert_eq!(resolve(None, settings), db(&data), "{settings}");
+        }
+        fs::remove_file(data.join("settings.json")).unwrap();
+        fs::create_dir(data.join("settings.json")).unwrap();
+        assert_eq!(
+            resolve_source(None, false, |name| (name == "HOME")
+                .then(|| home.path().into()))
+            .unwrap(),
+            db(&data)
+        );
+    }
+
+    #[test]
+    fn the_default_database_follows_the_node_home_directory() {
+        let resolve = |windows: bool, vars: &[(&str, &str)]| {
+            resolve_source(None, windows, |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.into())
+            })
+        };
+        let under = |home: &str| Path::new(home).join(".claude-mem/claude-mem.db");
+        // Windows: USERPROFILE wins, as in Node, even when HOME is set.
+        assert_eq!(resolve(true, &[("USERPROFILE", "u")]).unwrap(), under("u"));
+        assert_eq!(
+            resolve(true, &[("HOME", "h"), ("USERPROFILE", "u")]).unwrap(),
+            under("u")
+        );
+        assert_eq!(
+            resolve(true, &[("HOME", "h"), ("USERPROFILE", "")]).unwrap(),
+            under("h")
+        );
+        assert!(resolve(true, &[]).is_err());
+        // Elsewhere only HOME counts.
+        assert_eq!(
+            resolve(false, &[("HOME", "h"), ("USERPROFILE", "u")]).unwrap(),
+            under("h")
+        );
+        assert!(resolve(false, &[("USERPROFILE", "u")]).is_err());
+        assert!(resolve(false, &[("HOME", "")]).is_err());
+    }
+
+    #[test]
     fn plans_known_legacy_and_structured_families_and_skips_sensitive_rows() {
         for (structured, layout) in [
             (false, ObservationLayout::LegacyText),
@@ -1378,6 +1606,7 @@ mod tests {
                 mapping: mapping.clone(),
                 dest_prefix: DEFAULT_DEST_PREFIX.into(),
                 server_url: DEFAULT_SERVER_URL.into(),
+                auth: Default::default(),
                 apply: false,
                 manifest_out: Some(input.clone()),
                 show_body: false,
@@ -1415,6 +1644,7 @@ mod tests {
             mapping: mapping.clone(),
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             server_url: server.url.clone(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.clone()),
             show_body: false,
@@ -1495,6 +1725,7 @@ mod tests {
                 mapping: mapping_file,
                 dest_prefix: DEFAULT_DEST_PREFIX.into(),
                 server_url: server.url.clone(),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: Some(files.path().join("manifest.json")),
                 show_body: false,
@@ -1545,6 +1776,7 @@ mod tests {
             mapping,
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             server_url: server.url.clone(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(files.path().join("manifest.json")),
             show_body: false,

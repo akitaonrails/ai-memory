@@ -59,6 +59,7 @@ fn config(provider: ProviderChoice, auth: ProviderAuth, base_url: String) -> Pro
         compat_stream: None,
         request_timeout_secs: 5,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::parse(["x-gateway-key: gateway-secret"]).expect("valid"),
         request_metadata_headers: false,
     }
@@ -115,6 +116,36 @@ async fn anthropic_api_key_does_not_follow_a_cross_origin_redirect() {
         .await
         .into_iter()
         .filter(|r| has_header(r, "x-api-key") || has_header(r, "x-gateway-key"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "the redirect target received the API key or an operator header ({} request(s))",
+        leaked.len()
+    );
+}
+
+/// Bedrock sends its API key as `Authorization: Bearer` plus any operator
+/// header; neither may reach the host a redirect names.
+#[tokio::test]
+async fn bedrock_api_key_does_not_follow_a_cross_origin_redirect() {
+    let second = recording().await;
+    let first = redirecting_to(&format!("{}/elsewhere", second.uri()), 307).await;
+    let provider = build_provider(config(
+        ProviderChoice::Bedrock,
+        ProviderAuth::required_api_key_from_env(
+            "AWS_BEARER_TOKEN_BEDROCK",
+            Some(SecretString::from("bedrock-secret".to_string())),
+        ),
+        first.uri(),
+    ))
+    .expect("provider builds");
+
+    let _ = provider.complete(ChatRequest::user_prompt("hi")).await;
+
+    let leaked: Vec<_> = received(&second)
+        .await
+        .into_iter()
+        .filter(|r| has_header(r, "authorization") || has_header(r, "x-gateway-key"))
         .collect();
     assert!(
         leaked.is_empty(),

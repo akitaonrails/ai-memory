@@ -176,6 +176,11 @@ pub enum Capability {
     NormalWrite,
     /// Loop-prevention admission-chain skip header.
     SkipAdmissionChain,
+    /// Per-write redaction exemptions (`POST /admin/write-page` `allow_text`,
+    /// #2704). Root-only even on single-user installs so an unauthenticated
+    /// local caller or a jailed harness without the root bearer cannot skip
+    /// sanitization.
+    RedactionExemption,
 }
 
 /// Authorization failure independent of any HTTP framework.
@@ -231,6 +236,10 @@ impl AuthLevel {
             Capability::UserManagement => self.require_root(
                 "user management requires authentication",
                 "user management is root-only",
+            ),
+            Capability::RedactionExemption => self.require_root(
+                "allow_text requires root authentication",
+                "allow_text is root-only",
             ),
         }
     }
@@ -601,6 +610,27 @@ mod tests {
             AuthLevel::User.authorize(Capability::UserManagement, true),
             Err(AuthzError::Forbidden("user management is root-only"))
         ));
+    }
+
+    #[test]
+    fn redaction_exemption_is_always_root_only() {
+        for distinguishes_operators in [false, true] {
+            assert_eq!(
+                AuthLevel::Root.authorize(Capability::RedactionExemption, distinguishes_operators),
+                Ok(())
+            );
+            assert!(matches!(
+                AuthLevel::Anonymous
+                    .authorize(Capability::RedactionExemption, distinguishes_operators),
+                Err(AuthzError::AuthenticationRequired(
+                    "allow_text requires root authentication"
+                ))
+            ));
+            assert!(matches!(
+                AuthLevel::User.authorize(Capability::RedactionExemption, distinguishes_operators),
+                Err(AuthzError::Forbidden("allow_text is root-only"))
+            ));
+        }
     }
 
     #[test]

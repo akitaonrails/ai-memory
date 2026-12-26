@@ -135,6 +135,7 @@ pub struct RetrievalArgs {
 
     /// Embed every haystack document live instead of reusing vectors cached
     /// under `evals/.cache/embeddings/` by earlier local-embeddings runs.
+    /// This takes precedence over an explicit cache directory on either side.
     /// Query embeddings are never cached either way.
     #[arg(long)]
     no_embedding_cache: bool,
@@ -271,6 +272,7 @@ enum Engine {
 /// Where local-embeddings runs keep haystack document vectors between runs,
 /// keyed by provider, model, dimension and text hash (gitignored).
 const EMBEDDING_CACHE_DIR: &str = "evals/.cache/embeddings";
+const EMBEDDING_CACHE_ENV: &str = "AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR";
 
 /// One resolved server + query configuration.
 struct Knobs {
@@ -280,7 +282,7 @@ struct Knobs {
     /// Effective embedding mode for report provenance.
     mode: &'static str,
     models_root: Option<PathBuf>,
-    /// Document-embedding cache root handed to the server (local mode only).
+    /// Effective document-embedding cache root for the server and report.
     embedding_cache: Option<PathBuf>,
     reranker: bool,
     local_reranker: bool,
@@ -337,10 +339,20 @@ impl Knobs {
         // The last override wins in the child. Normalize the key so a
         // mixed-case spelling cannot leave two competing values on Unix.
         let mut provider = embeddings;
+        let mut reranker_backend = if local_reranker_flag {
+            "local"
+        } else if reranker {
+            "llm"
+        } else {
+            ""
+        };
         for (key, value) in &mut env {
             if key.eq_ignore_ascii_case("AI_MEMORY_EMBEDDING_PROVIDER") {
                 key.make_ascii_uppercase();
                 provider = value.trim();
+            } else if key.eq_ignore_ascii_case("AI_MEMORY_RERANKER") {
+                key.make_ascii_uppercase();
+                reranker_backend = value.trim();
             }
         }
         let (embeddings_kind, mode, embeddings) = match provider {
@@ -353,22 +365,19 @@ impl Knobs {
             ),
             _ => (EvalEmbeddings::External, "external-embeddings", "external"),
         };
-        let env_requests_local_reranker = env.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("AI_MEMORY_RERANKER")
-                && (v.trim().eq_ignore_ascii_case("local")
-                    || v.trim().eq_ignore_ascii_case("hs-rerank-1"))
-        });
-        let local_reranker = local_reranker_flag || env_requests_local_reranker;
+        let local_reranker = reranker_backend.eq_ignore_ascii_case("local")
+            || reranker_backend.eq_ignore_ascii_case("hs-rerank-1");
+        let reranker = reranker_backend.eq_ignore_ascii_case("llm");
         let models_root = (local_reranker || embeddings_kind == EvalEmbeddings::Local)
             .then(|| PathBuf::from("evals/models"));
         let query_args = parse_query_args(side, query_arg)?;
 
-        let reranker_label = if reranker {
-            "on"
-        } else if local_reranker_flag {
+        let reranker_label = if local_reranker {
             "local"
-        } else {
+        } else if reranker_backend.is_empty() {
             "off"
+        } else {
+            "on"
         };
         let mut summary = format!("embeddings={embeddings} reranker={reranker_label}");
         // A value kept in the summary still goes through the built-in
@@ -414,12 +423,28 @@ impl Knobs {
         })
     }
 
-    /// Point a local-embeddings server at the document-vector cache; a
-    /// zero-LLM server has no embedder, so it never gets one.
-    fn use_embedding_cache(&mut self, root: &std::path::Path) {
-        if self.embeddings == EvalEmbeddings::Local {
-            self.embedding_cache = Some(root.to_path_buf());
-        }
+    /// Resolve the last explicit directory once, before launching the server.
+    /// Consume the overrides so they cannot re-enable caching on a cold run.
+    fn configure_embedding_cache(&mut self, default_root: Option<&std::path::Path>) {
+        let mut explicit = None;
+        self.env.retain(|(key, value)| {
+            if key.eq_ignore_ascii_case(EMBEDDING_CACHE_ENV) {
+                explicit = Some(PathBuf::from(value));
+                return false;
+            }
+            true
+        });
+        self.embedding_cache = match (self.embeddings, default_root, explicit) {
+            (EvalEmbeddings::None, _, _) => None,
+            (_, None, Some(path)) if !path.as_os_str().is_empty() => {
+                self.summary.push_str(" --no-embedding-cache");
+                None
+            }
+            (_, None, _) => None,
+            (_, _, Some(path)) => (!path.as_os_str().is_empty()).then_some(path),
+            (EvalEmbeddings::Local, Some(root), None) => Some(root.to_path_buf()),
+            (EvalEmbeddings::External, _, None) => None,
+        };
     }
 
     fn launch_config(&self) -> LaunchConfig<'_> {
@@ -649,12 +674,12 @@ pub async fn run(args: RetrievalArgs) -> Result<()> {
         None
     };
 
-    if !args.no_embedding_cache {
-        let root = std::path::absolute(EMBEDDING_CACHE_DIR)
-            .context("resolving the embedding cache directory")?;
-        for knobs in std::iter::once(&mut baseline).chain(candidate.as_mut()) {
-            knobs.use_embedding_cache(&root);
-        }
+    let cache_root = (!args.no_embedding_cache)
+        .then(|| std::path::absolute(EMBEDDING_CACHE_DIR))
+        .transpose()
+        .context("resolving the embedding cache directory")?;
+    for knobs in std::iter::once(&mut baseline).chain(candidate.as_mut()) {
+        knobs.configure_embedding_cache(cache_root.as_deref());
     }
 
     // Fetch each local embedding model required by baseline, candidate, or
@@ -899,6 +924,7 @@ async fn run_config(run: &RunContext<'_>, knobs: &Knobs) -> Result<report::Repor
                 outcome.latency.as_millis(),
                 outcome.context_tokens,
             );
+            score.top_five_context_tokens = Some(outcome.top_five_context_tokens());
             score.ingest_ms = ingest_stats.elapsed.as_millis();
             score.raw_hits = outcome.raw_hits;
             score.vector_stream_active = outcome.vector_stream_active;
@@ -1153,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn embedding_cache_reaches_only_local_embedding_servers() {
+    fn embedding_cache_defaults_to_local_embedding_servers() {
         let root = std::path::Path::new("/cache");
         let parse = |embeddings| {
             Knobs::parse(
@@ -1169,14 +1195,59 @@ mod tests {
         };
         let mut local = parse("local");
         assert_eq!(local.launch_config().embedding_cache, None);
-        local.use_embedding_cache(root);
+        local.configure_embedding_cache(Some(root));
         assert_eq!(local.launch_config().embedding_cache, Some(root));
         // The published config line stays comparable with earlier runs.
         assert_eq!(local.summary, "embeddings=local reranker=off");
 
         let mut fts = parse("none");
-        fts.use_embedding_cache(root);
+        fts.configure_embedding_cache(Some(root));
         assert_eq!(fts.launch_config().embedding_cache, None);
+    }
+
+    #[test]
+    fn embedding_cache_overrides_match_the_server_and_report() {
+        let root = std::path::Path::new("/default");
+        let check = |side, provider, values: &[&str], cold: bool, expected: Option<&str>| {
+            let mut env = vec![format!("AI_MEMORY_EMBEDDING_PROVIDER={provider}")];
+            for value in values {
+                env.push(format!("AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR={value}"));
+            }
+            let mut knobs = Knobs::parse(
+                side,
+                "none",
+                false,
+                &env,
+                &[],
+                IngestMode::Hooks,
+                DatePrefix::Turn,
+            )
+            .unwrap();
+            knobs.configure_embedding_cache((!cold).then_some(root));
+            let launch = knobs.launch_config();
+            assert_eq!(launch.embedding_cache, expected.map(std::path::Path::new));
+            assert_eq!(knobs.summary.contains(" --no-embedding-cache"), cold);
+            // No later environment override may change the reported setting.
+            assert!(
+                !launch
+                    .env
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(EMBEDDING_CACHE_ENV))
+            );
+        };
+        check("baseline", "local", &["/cache", ""], false, None);
+        check("candidate", "local", &["", "/cache"], false, Some("/cache"));
+        check(
+            "baseline",
+            "openai-compat",
+            &["/cache"],
+            false,
+            Some("/cache"),
+        );
+        check("candidate", "none", &["/cache"], false, None);
+        for provider in ["local", "openai-compat"] {
+            check("candidate", provider, &["/cache"], true, None);
+        }
     }
 
     #[test]
@@ -1193,7 +1264,7 @@ mod tests {
                 DatePrefix::Turn,
             )
             .unwrap();
-            knobs.use_embedding_cache(cache);
+            knobs.configure_embedding_cache(Some(cache));
             knobs
         };
         for provider in ["none", "off", "disabled"] {
@@ -1340,6 +1411,42 @@ mod tests {
     }
 
     #[test]
+    fn last_reranker_override_controls_model_staging_and_report() {
+        let parse = |llm, local, env: &[&str]| {
+            Knobs::parse_with_local_reranker(
+                "candidate",
+                "none",
+                llm,
+                local,
+                &env.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &[],
+                IngestMode::Hooks,
+                DatePrefix::Turn,
+            )
+            .unwrap()
+        };
+        let off = parse(
+            true,
+            false,
+            &["AI_MEMORY_RERANKER=local", "ai_memory_reranker="],
+        );
+        assert!(!off.local_reranker && !off.reranker);
+        assert_eq!(off.launch_config().models_root, None);
+        assert_eq!(off.env[1].0, "AI_MEMORY_RERANKER");
+        assert!(off.summary.starts_with("embeddings=none reranker=off "));
+
+        let remote = parse(false, true, &["AI_MEMORY_RERANKER=decisions-choice"]);
+        assert!(!remote.local_reranker);
+        assert_eq!(remote.launch_config().models_root, None);
+        assert!(remote.summary.starts_with("embeddings=none reranker=on "));
+
+        let local = parse(true, false, &["AI_MEMORY_RERANKER= HS-RERANK-1 "]);
+        assert!(local.local_reranker && !local.reranker);
+        assert!(local.launch_config().models_root.is_some());
+        assert!(local.summary.starts_with("embeddings=none reranker=local "));
+    }
+
+    #[test]
     fn local_reranker_knobs_seed_models_and_reject_conflicting_flags() {
         let flag = Knobs::parse_with_local_reranker(
             "candidate",
@@ -1455,7 +1562,7 @@ mod tests {
             DatePrefix::Turn,
         )
         .unwrap();
-        remote_override.use_embedding_cache(std::path::Path::new("/cache"));
+        remote_override.configure_embedding_cache(Some(std::path::Path::new("/cache")));
         assert_eq!(remote_override.mode, "external-embeddings");
         assert_eq!(remote_override.launch_config().models_root, None);
         assert_eq!(remote_override.launch_config().embedding_cache, None);

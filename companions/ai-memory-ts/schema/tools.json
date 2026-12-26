@@ -60,6 +60,12 @@
   },
   "memory_briefing": {
     "properties": {
+      "include_lease_state": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
         "type": [
           "null",
@@ -376,6 +382,18 @@
   },
   "memory_handoff_list": {
     "properties": {
+      "accepted_by_session": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "after": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "any_owner": {
         "type": [
           "boolean",
@@ -388,7 +406,19 @@
           "null"
         ]
       },
+      "metadata_only": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "state": {
         "type": [
           "null",
           "string"
@@ -474,7 +504,25 @@
           "string"
         ]
       },
+      "agent": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "box": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "claimable_only": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "environment": {
         "type": [
           "null",
           "string"
@@ -487,6 +535,18 @@
         ]
       },
       "project": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "receipt_for": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "session_id": {
         "type": [
           "null",
           "string"
@@ -509,6 +569,12 @@
           "string"
         ]
       },
+      "environment": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "message_id": {
         "type": [
           "null",
@@ -516,6 +582,12 @@
         ]
       },
       "project": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "session_id": {
         "type": [
           "null",
           "string"
@@ -535,7 +607,19 @@
       "body": {
         "type": "string"
       },
+      "broadcast": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "evidence": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "expires_at": {
         "type": [
           "null",
           "string"
@@ -554,6 +638,16 @@
         ]
       },
       "from_workspace": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "intent": {
+        "enum": [
+          "action_requested",
+          "information"
+        ],
         "type": [
           "null",
           "string"
@@ -580,8 +674,20 @@
           "string"
         ]
       },
+      "to_environment": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "to_project": {
         "type": "string"
+      },
+      "to_session": {
+        "type": [
+          "null",
+          "string"
+        ]
       },
       "to_workspace": {
         "type": "string"
@@ -607,6 +713,12 @@
       "path": {
         "type": "string"
       },
+      "pinned": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
         "type": [
           "null",
@@ -627,7 +739,6 @@
       }
     },
     "required": [
-      "edits",
       "expected_page_id",
       "path"
     ]
@@ -1003,6 +1114,12 @@
       "create_only": {
         "type": "boolean"
       },
+      "cwd": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "enforced_by": {
         "type": [
           "null",
@@ -1122,6 +1239,12 @@
   },
   "memory_write_pages_batch": {
     "properties": {
+      "cwd": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "pages": {
         "items": {
           "properties": {
@@ -1246,12 +1369,14 @@
         ]
       },
       "workspace": {
-        "type": "string"
+        "type": [
+          "null",
+          "string"
+        ]
       }
     },
     "required": [
-      "pages",
-      "workspace"
+      "pages"
     ]
   }
 }

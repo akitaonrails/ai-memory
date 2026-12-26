@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{PagePath, ProjectId, Tier, WorkspaceId};
+use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, LlmSubject, LlmWorkload, Role,
     complete_structured_with_operation_id,
@@ -597,6 +597,11 @@ impl Bootstrap {
                 BOOTSTRAP_CHUNK_RETRY_DELAY,
             )
             .await?;
+            // Durable progress is a store write of model text, so it passes the
+            // same privacy strip the page write applies (GHSA-6fpm-xh8x-r46x).
+            // Scrub the fields, not the serialized JSON, so the record stays
+            // parseable for a resumed run.
+            let batch = scrub_bootstrap_batch(batch, self.wiki.sanitizer());
 
             let pages_json = serde_json::to_string(&batch.pages).unwrap_or_else(|_| "[]".into());
             self.writer
@@ -1037,7 +1042,7 @@ pub enum ProjectNameStrategy {
 /// the project record use it; CLI callers ignore it.
 ///
 /// `None` is returned only for degenerate paths that cannot be
-/// reduced to a non-empty basename (e.g. `/`, `""`).
+/// reduced to a non-empty basename (e.g. `/`, `C:\`, `""`).
 #[must_use]
 pub fn derive_project_name(
     cwd: &Path,
@@ -1060,6 +1065,13 @@ pub fn derive_project_name(
 fn basename_with_alt_separators(path: &Path) -> Option<String> {
     let s = path.to_str()?;
     let name = s.rsplit(['/', '\\']).find(|seg| !seg.is_empty())?;
+    // `C:\` is a drive root: like `/`, it has no basename.
+    if let [drive, b':'] = name.as_bytes()
+        && drive.is_ascii_alphabetic()
+        && s.starts_with(name)
+    {
+        return None;
+    }
     Some(name.to_string())
 }
 
@@ -1079,7 +1091,10 @@ fn collect_git_commits(
         .transpose()?;
     let repo = match git2::Repository::open(repo_path) {
         Ok(repo) => repo,
+        #[cfg(windows)]
         Err(err) => return collect_git_commits_fallback(repo_path, since_epoch, err),
+        #[cfg(not(windows))]
+        Err(err) => return Err(err.into()),
     };
     collect_git_commits_git2(&repo, since_epoch)
 }
@@ -1088,6 +1103,10 @@ fn collect_git_commits_git2(
     repo: &git2::Repository,
     since_epoch: Option<i64>,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
+    // `git init` with no commit yet: HEAD names a branch that does not exist.
+    if matches!(repo.head(), Err(err) if err.code() == git2::ErrorCode::UnbornBranch) {
+        return Ok(Vec::new());
+    }
     let mut revwalk = repo.revwalk()?;
     revwalk.set_sorting(git2::Sort::TIME)?;
     revwalk.push_head()?;
@@ -1129,7 +1148,7 @@ fn collect_git_commits_git2(
     Ok(out)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn collect_git_commits_fallback(
     repo_path: &Path,
     since_epoch: Option<i64>,
@@ -1140,16 +1159,23 @@ fn collect_git_commits_fallback(
         path = %repo_path.display(),
         "git2 failed to open repository; falling back to git CLI"
     );
-    let output = git_command()
-        .arg("-C")
-        .arg(repo_path)
-        .args([
-            "log",
-            "--date=unix",
-            "--format=%H%x1f%an%x1f%ct%x1f%s%x1f%b%x1e",
-        ])
-        .output()?;
+    let git = |args: &[&str]| git_command().arg("-C").arg(repo_path).args(args).output();
+    let output = git(&[
+        "log",
+        "--date=unix",
+        "--format=%H%x1f%an%x1f%ct%x1f%s%x1f%b%x1e",
+    ])?;
     if !output.status.success() {
+        // An unborn HEAD names a branch but resolves to no object. A failed
+        // log alone could also mean a broken ref or an unreadable repository.
+        if git(&["symbolic-ref", "--quiet", "HEAD"])?.status.success()
+            && git(&["rev-parse", "--verify", "--quiet", "HEAD"])?
+                .status
+                .code()
+                == Some(1)
+        {
+            return Ok(Vec::new());
+        }
         return Err(BootstrapError::Git(original));
     }
 
@@ -1203,16 +1229,31 @@ fn git_command() -> std::process::Command {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new("git");
     command.creation_flags(CREATE_NO_WINDOW);
+    pin_repository_programs_off(&mut command);
     command
 }
 
-#[cfg(not(windows))]
-fn collect_git_commits_fallback(
-    _repo_path: &Path,
-    _since_epoch: Option<i64>,
-    original: git2::Error,
-) -> Result<Vec<BootstrapSource>, BootstrapError> {
-    Err(BootstrapError::Git(original))
+#[cfg(all(test, not(windows)))]
+fn git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    pin_repository_programs_off(&mut command);
+    command
+}
+
+/// The fallback reads a repository the operator pointed bootstrap at, whose
+/// own config may name programs: `log.showSignature` runs `gpg.program` on
+/// `git log`, and the monitor and hooks are pinned off with them so a later
+/// command cannot pick one up either.
+#[cfg(any(windows, test))]
+fn pin_repository_programs_off(command: &mut std::process::Command) {
+    command.args([
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=",
+    ]);
 }
 
 /// Parse a `git log --since=<x>` value into a unix epoch. Supports
@@ -1245,7 +1286,7 @@ fn parse_since_to_epoch(since: &str) -> Option<i64> {
 
     // YYYY-MM-DD fallback.
     if let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", &lower)
-        && let Ok(zoned) = date.to_zoned(jiff::tz::TimeZone::UTC)
+        && let Ok(zoned) = date.to_zoned_datetime(jiff::tz::TimeZone::UTC)
     {
         return Some(zoned.timestamp().as_second());
     }
@@ -1270,8 +1311,10 @@ fn is_conventional_substantive(summary: &str) -> bool {
 fn collect_readme(repo_path: &Path) -> Result<Vec<BootstrapSource>, BootstrapError> {
     for candidate in ["README.md", "README", "Readme.md", "readme.md"] {
         let p = repo_path.join(candidate);
-        if p.is_file() {
-            let text = std::fs::read_to_string(&p)?;
+        // Text that is not UTF-8 is skipped, like docs and rules files.
+        if p.is_file()
+            && let Ok(text) = std::fs::read_to_string(&p)
+        {
             return Ok(vec![BootstrapSource {
                 kind: SourceKind::Readme,
                 label: format!("README ({})", candidate),
@@ -1675,6 +1718,20 @@ fn parse_decision_serial(path: &str) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Scrub every free-text field of a chunk's output. The path is left as the
+/// model wrote it: the page write keys on it and slugifies it later.
+fn scrub_bootstrap_batch(mut batch: BootstrapBatch, sanitizer: &Sanitizer) -> BootstrapBatch {
+    for page in &mut batch.pages {
+        page.title = sanitizer.scrub(&page.title);
+        page.body_markdown = sanitizer.scrub(&page.body_markdown);
+        for tag in &mut page.tags {
+            *tag = sanitizer.scrub(tag);
+        }
+    }
+    batch.rationale = sanitizer.scrub(&batch.rationale);
+    batch
 }
 
 fn insert_bootstrap_page(
@@ -2136,6 +2193,19 @@ mod tests {
         assert_eq!(sources.len(), 1);
     }
 
+    /// A UTF-16 README (what `>` writes in Windows PowerShell) used to fail
+    /// the whole bootstrap, while docs and rules files like it are skipped.
+    #[test]
+    fn a_readme_that_is_not_utf8_does_not_stop_the_other_sources() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("README.md"), b"\xff\xfe#\0 \0h\0i\0").unwrap();
+        fs::write(tmp.path().join("README"), "plain readme\n").unwrap();
+        fs::write(tmp.path().join("CLAUDE.md"), "# Rules\n").unwrap();
+        let sources = collect_sources(tmp.path(), None, false, true, false, false).unwrap();
+        let labels: Vec<_> = sources.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["README (README)", "rules: CLAUDE.md"]);
+    }
+
     /// Conventional Commits marks a breaking change with `!` before the
     /// colon and reads the type case-insensitively, so a short `feat!:` or
     /// `Fix:` commit is as significant as a short `feat:` one.
@@ -2159,6 +2229,110 @@ mod tests {
         ] {
             assert!(!is_conventional_substantive(summary), "{summary}");
         }
+    }
+
+    /// `git init` with no commit yet has no history to collect; that is not
+    /// an error, and the README and rules are still worth reading.
+    #[test]
+    fn a_repository_without_commits_collects_the_other_sources() {
+        let tmp = TempDir::new().unwrap();
+        git2::Repository::init(tmp.path()).unwrap();
+        fs::write(tmp.path().join("README.md"), "# Project\n").unwrap();
+        let sources = collect_sources(tmp.path(), None, true, true, false, false).unwrap();
+        assert_eq!(sources.len(), 1);
+    }
+
+    #[test]
+    fn git_cli_fallback_accepts_an_unborn_head() {
+        let tmp = TempDir::new().unwrap();
+        let collect = |path: &Path| {
+            collect_git_commits_fallback(path, None, git2::Error::from_str("forced fallback"))
+        };
+        assert!(matches!(
+            collect(&tmp.path().join("missing")),
+            Err(BootstrapError::Git(_))
+        ));
+        let init = git_command()
+            .current_dir(tmp.path())
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        assert!(collect(tmp.path()).unwrap().is_empty());
+
+        let populated = TempDir::new().unwrap();
+        make_repo(populated.path()).expect("git setup");
+        assert_eq!(collect(populated.path()).unwrap().len(), 2);
+    }
+
+    /// A repository that asks `git log` to verify signatures must not get its
+    /// `gpg.program` run by the fallback. The control `git log` at the end
+    /// proves the fixture arms the program.
+    #[cfg(unix)]
+    #[test]
+    fn git_cli_fallback_runs_no_program_the_repository_config_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        make_repo(&repo).expect("git setup");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+        let tree = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"]).stdout).unwrap();
+        let signed = format!(
+            "tree {}\nparent {}\nauthor A <a@example.invalid> 1700000000 +0000\n\
+             committer A <a@example.invalid> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\n\
+             feat: a signed commit with a body long enough to be collected\n",
+            tree.trim(),
+            head.trim()
+        );
+        let object = repo.join("signed-commit");
+        fs::write(&object, signed).unwrap();
+        let written = git(&["hash-object", "-t", "commit", "-w", "signed-commit"]);
+        assert!(written.status.success());
+        let id = String::from_utf8(written.stdout).unwrap();
+        fs::remove_file(&object).unwrap();
+        assert!(git(&["update-ref", "HEAD", id.trim()]).status.success());
+
+        let canary = tmp.path().join("ran");
+        let program = tmp.path().join("gpg.sh");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", canary.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            git(&["config", "gpg.program", &program.display().to_string()])
+                .status
+                .success()
+        );
+        assert!(
+            git(&["config", "log.showSignature", "true"])
+                .status
+                .success()
+        );
+
+        let sources =
+            collect_git_commits_fallback(&repo, None, git2::Error::from_str("forced fallback"))
+                .unwrap();
+        assert_eq!(sources.len(), 3);
+        assert!(
+            !canary.exists(),
+            "the fallback ran the repository's gpg.program"
+        );
+
+        assert!(git(&["log", "-1"]).status.success());
+        assert!(canary.exists(), "the fixture no longer arms git log");
     }
 
     #[test]
@@ -2506,6 +2680,11 @@ mod tests {
     fn derive_project_name_rejects_degenerate_paths() {
         assert!(derive_project_name(Path::new("/"), ProjectNameStrategy::Basename).is_none());
         assert!(derive_project_name(Path::new(""), ProjectNameStrategy::Basename).is_none());
+        // A Windows drive root is a root too, also on a Linux server.
+        for root in [r"C:\", "d:/", "C:"] {
+            let name = derive_project_name(Path::new(root), ProjectNameStrategy::Basename);
+            assert!(name.is_none(), "{root}: {name:?}");
+        }
     }
 
     /// `MainRepoRoot` strategy walks up to the main repo and uses its
@@ -2988,6 +3167,92 @@ mod tests {
                 .pages_written
                 .contains(&"concepts/stale.md".to_string()),
             "the stale chunk-2 page across the gap must not be adopted"
+        );
+    }
+
+    /// GHSA-6fpm-xh8x-r46x: a completed chunk's `pages_json` and `rationale`
+    /// pass the wiki's sanitizer before they are recorded, so durable
+    /// progress never holds a credential the page write would redact. The
+    /// recorded JSON must still parse, ordinary text (quotes included) must
+    /// survive, and a resumed run must still write the seeded page.
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_is_scrubbed_and_still_resumes() {
+        let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        let control = r#"keep "quoted" text, a \ backslash and {braces}"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        assert_eq!(planned.len(), 2, "fixture must produce exactly two chunks");
+
+        let first_llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [{
+                    "path": "concepts/leaky.md",
+                    "title": format!("title {secret}"),
+                    "body_markdown": format!("token {secret}\n\n{control}"),
+                    "tags": [format!("tag-{secret}"), "ordinary-tag"],
+                }],
+                "rationale": format!("rationale {secret} / {control}"),
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), first_llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources.clone())
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+
+        let fingerprint = bootstrap_fingerprint(ws, proj, chunk_budget, &planned);
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(fingerprint)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        let record = &recorded[0];
+        for stored in [&record.pages_json, &record.rationale] {
+            assert!(
+                !stored.contains(secret),
+                "recorded chunk leaks a credential: {stored}"
+            );
+            assert!(
+                stored.contains("[REDACTED:"),
+                "expected a redaction: {stored}"
+            );
+        }
+        assert!(
+            record.rationale.contains(control),
+            "control text must survive"
+        );
+        let pages: Vec<BootstrapPage> =
+            serde_json::from_str(&record.pages_json).expect("recorded pages_json stays valid");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].path, "concepts/leaky.md");
+        assert!(pages[0].body_markdown.contains(control));
+        assert!(pages[0].tags.contains(&"ordinary-tag".to_string()));
+
+        let second_llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![page_response("concepts/b.md", "chunk1")],
+            fail_at: None,
+        });
+        let resumed = Bootstrap {
+            reader: store.reader.clone(),
+            wiki: bootstrap.wiki.clone(),
+            llm: second_llm.clone(),
+            writer: store.writer.clone(),
+        };
+        let outcome = resumed
+            .process_sources(&resume_test_config(ws, proj, true), sources)
+            .await
+            .expect("resume completes from the scrubbed record");
+        assert_eq!(second_llm.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            outcome
+                .pages_written
+                .contains(&"concepts/leaky.md".to_string())
         );
     }
 

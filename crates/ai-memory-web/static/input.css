@@ -317,6 +317,13 @@ body.dashboard-shell { margin:0; min-height:100vh; background:var(--dash-bg); co
 .markdown-body blockquote { margin:18px 0; padding:4px 18px; border-left:3px solid var(--dash-line); color:var(--dash-muted); }
 .markdown-body hr { border:0; border-top:1px solid var(--dash-line); margin:28px 0; }
 .markdown-body img { max-width:100%; height:auto; }
+.wiki-diagram { margin:18px 0; border:1px solid var(--dash-line); border-radius:var(--ma-radius); overflow:hidden; }
+.wiki-diagram > div { background:#fff; padding:16px; overflow-x:auto; }
+.wiki-diagram img { display:block; margin:auto; }
+.wiki-diagram .wide img { max-width:none; }
+:root.dark .wiki-diagram > div { filter:invert(.9) hue-rotate(180deg); }
+.wiki-diagram summary { cursor:pointer; padding:8px 14px; color:var(--dash-accent); font-size:.875rem; }
+.wiki-diagram pre { margin:0; border-radius:0; }
 .markdown-body .footnote-definition { font-size:.875rem; color:var(--dash-muted); margin-top:12px; }.markdown-body .footnote-definition p { display:inline; }.markdown-body sup { font-size:.75rem; }.markdown-body sup a { text-decoration:none; font-family:var(--ma-font-mono); }
 
 /* Knowledge graph: a dark technical panel in both themes, like the site's

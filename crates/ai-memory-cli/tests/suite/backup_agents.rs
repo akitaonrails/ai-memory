@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
+use ai_memory_core::lower_hex;
+
 static CLI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn cli_test_lock() -> MutexGuard<'static, ()> {
@@ -39,8 +41,11 @@ fn command_with_env(home: &Path, cwd: &Path) -> Command {
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
-        .env_remove("KIRO_HOME");
+        .env_remove("KIRO_HOME")
+        .env_remove("QWEN_HOME")
+        .env_remove("MINIMAX_DATA_DIR");
     #[cfg(windows)]
     command
         .env("APPDATA", home.join("AppData/Roaming"))
@@ -162,7 +167,7 @@ fn claude_desktop_config_in(home: &Path) -> PathBuf {
 
 fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn write_agent_archive(path: &Path, entries: serde_json::Value, bodies: &[(&str, &[u8])]) {
@@ -504,6 +509,130 @@ fn assert_success(output: &std::process::Output, what: &str) {
 }
 
 #[test]
+fn claude_mcp_follows_claude_config_dir_on_backup_and_restore() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let active = home.path().join("active profile");
+    fs::create_dir(&active).unwrap();
+    let mcp = r#"{"mcpServers":{"active":{}}}"#;
+    let inactive = r#"{"mcpServers":{"inactive":{}}}"#;
+    fs::write(active.join(".claude.json"), mcp).unwrap();
+    fs::write(home.path().join(".claude.json"), inactive).unwrap();
+
+    let archive = project.path().join("active.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("CLAUDE_CONFIG_DIR", &active)
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup relocated profile");
+    let restored = tempfile::tempdir().unwrap();
+    let restore = command_with_env(restored.path(), project.path())
+        .args(restore_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restore into default home");
+    assert_eq!(
+        fs::read_to_string(restored.path().join(".claude.json")).unwrap(),
+        mcp
+    );
+
+    // A default-home archive has the same .claude.json entry as older backups.
+    let archive = project.path().join("default.tar.gz");
+    let backup = command_with_env(restored.path(), project.path())
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup default home");
+    let destination = home.path().join("destination profile");
+    fs::create_dir(&destination).unwrap();
+    let target = destination.join(".claude.json");
+    fs::write(&target, inactive).unwrap();
+    let mut restore = command_with_env(home.path(), project.path());
+    restore
+        .env("CLAUDE_CONFIG_DIR", &destination)
+        .args(restore_agents_args(&archive, "claude"));
+    assert_success(&restore.output().unwrap(), "skip existing MCP config");
+    assert_eq!(fs::read_to_string(&target).unwrap(), inactive);
+    assert_success(
+        &restore.arg("--force").output().unwrap(),
+        "replace relocated MCP config",
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), mcp);
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude.json")).unwrap(),
+        inactive
+    );
+}
+
+/// `$CLAUDE_CONFIG_DIR/.claude.json` is a new read and write location: a
+/// symlink there is neither archived on backup nor written through on
+/// restore, with or without `--force`.
+/// `claude_mcp_follows_claude_config_dir_on_backup_and_restore` is the
+/// regular-file control.
+#[cfg(unix)]
+#[test]
+fn claude_config_dir_mcp_symlinks_are_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.json");
+    let secret_body = r#"{"token":"must-not-leak"}"#;
+    fs::write(&secret, secret_body).unwrap();
+    let profile = home.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    symlink(&secret, profile.join(".claude.json")).unwrap();
+
+    let archive = project.path().join("linked.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("CLAUDE_CONFIG_DIR", &profile)
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup linked profile");
+    assert!(
+        !archive.exists(),
+        "a symlinked .claude.json must not be archived"
+    );
+
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let archive = project.path().join("plain.tar.gz");
+    let backup = command_with_env(source.path(), project.path())
+        .args(backup_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup default home");
+    for force in [false, true] {
+        let mut restore = command_with_env(home.path(), project.path());
+        restore
+            .env("CLAUDE_CONFIG_DIR", &profile)
+            .args(restore_agents_args(&archive, "claude"));
+        if force {
+            restore.arg("--force");
+        }
+        let output = restore.output().unwrap();
+        assert!(!output.status.success(), "force={force}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("symlinked path"),
+            "force={force}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&secret).unwrap(), secret_body);
+        assert!(
+            fs::symlink_metadata(profile.join(".claude.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}
+
+#[test]
 fn codex_assets_follow_codex_home_on_backup_and_restore() {
     let _guard = cli_test_lock();
     let home = tempfile::tempdir().unwrap();
@@ -619,6 +748,55 @@ fn gemini_assets_follow_gemini_cli_home_on_backup_and_restore() {
         "# Example Gemini skill"
     );
     assert!(!restored_home.path().join(".gemini").exists());
+}
+
+/// `install-hooks` and `install-mcp` write Qwen Code's settings under
+/// `QWEN_HOME`, so backup reads them there and restore puts them back there.
+#[test]
+fn qwen_assets_follow_qwen_home_on_backup_and_restore() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let qwen_home = home.path().join("active Qwen home");
+    let fixtures = [
+        ("settings.json", r#"{"mcpServers":{}}"#),
+        ("skills/example/SKILL.md", "# Example Qwen skill"),
+    ];
+    for (relative, body) in fixtures {
+        let path = qwen_home.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let stale = home.path().join(".qwen/skills/stale/SKILL.md");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(stale, "# Stale skill").unwrap();
+
+    let archive = project.path().join("qwen-home.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("QWEN_HOME", &qwen_home)
+        .args(backup_agents_args(&archive, "qwen-code"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup");
+
+    let restored_home = tempfile::tempdir().unwrap();
+    let restored_project = tempfile::tempdir().unwrap();
+    let destination = restored_home.path().join("destination Qwen home");
+    let restore = command_with_env(restored_home.path(), restored_project.path())
+        .env("QWEN_HOME", &destination)
+        .args(restore_agents_args(&archive, "qwen-code"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restore");
+
+    for (relative, body) in fixtures {
+        assert_eq!(
+            fs::read_to_string(destination.join(relative)).unwrap(),
+            body
+        );
+    }
+    assert!(!restored_home.path().join(".qwen").exists());
+    assert!(!destination.join("skills/stale").exists());
 }
 
 #[test]
@@ -964,6 +1142,129 @@ fn copilot_cli_skills_follow_copilot_home_on_backup_and_restore() {
         !restored_copilot_home.join("skills/ignored").exists(),
         "the default root is not collected while COPILOT_HOME points elsewhere"
     );
+}
+
+#[test]
+fn junie_project_backup_preserves_both_instruction_files_and_shared_ownership() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("AGENTS.md"), "# Shared rules").unwrap();
+    fs::create_dir(project.path().join(".junie")).unwrap();
+    fs::write(project.path().join(".junie/AGENTS.md"), "# Junie rules").unwrap();
+
+    for agents in ["junie", "junie,codex", "junie,opencode"] {
+        let archive = home.path().join(format!("{agents}.tar.gz"));
+        let backup = command_with_env(home.path(), project.path())
+            .args(backup_agents_args(&archive, agents))
+            .args(["--scope", "project"])
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        let restored = tempfile::tempdir().unwrap();
+        let restore = command_with_env(home.path(), restored.path())
+            .args(restore_agents_args(&archive, "junie"))
+            .output()
+            .unwrap();
+        assert_success(&restore, agents);
+        assert_eq!(
+            fs::read_to_string(restored.path().join(".junie/AGENTS.md")).unwrap(),
+            "# Junie rules"
+        );
+        let shared = restored.path().join("AGENTS.md");
+        if agents == "junie" {
+            assert_eq!(fs::read_to_string(shared).unwrap(), "# Shared rules");
+        } else {
+            assert!(!shared.exists(), "{agents} must keep the original owner");
+        }
+    }
+}
+
+#[test]
+fn project_backup_respects_the_agent_filter_for_opencode_and_vscode() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("AGENTS.md"), "# Shared rules").unwrap();
+    fs::create_dir(project.path().join(".vscode")).unwrap();
+    fs::write(project.path().join(".vscode/mcp.json"), r#"{"servers":{}}"#).unwrap();
+
+    // Unfiltered restores expose any extra files in the archive. Filtered
+    // restores also check the owner of the shared instructions.
+    for (agents, restore_as, rules, vscode) in [
+        ("opencode", None, true, false),
+        ("opencode2", Some("opencode"), true, false),
+        ("codex", None, true, false),
+        ("vscode", None, false, true),
+        ("opencode,vs-code", None, true, true),
+        ("opencode,vscode", Some("vs-code"), false, true),
+        ("opencode,codex", Some("codex"), true, false),
+        ("opencode,qwen", Some("qwen"), true, false),
+        ("opencode,qoder", Some("qoder"), true, false),
+        ("opencode,mcode", Some("mcode"), true, false),
+    ] {
+        let archive = home.path().join(format!("{agents}.tar.gz"));
+        let backup = command_with_env(home.path(), project.path())
+            .args(backup_agents_args(&archive, agents))
+            .args(["--scope", "project"])
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        let restored = tempfile::tempdir().unwrap();
+        let mut restore = command_with_env(home.path(), restored.path());
+        restore
+            .args(["restore-agents", "--apply", "-i"])
+            .arg(&archive);
+        if let Some(agent) = restore_as {
+            restore.args(["--agents", agent]);
+        }
+        assert_success(&restore.output().unwrap(), agents);
+        assert_eq!(
+            restored.path().join("AGENTS.md").exists(),
+            rules,
+            "{agents}"
+        );
+        assert_eq!(
+            restored.path().join(".vscode/mcp.json").exists(),
+            vscode,
+            "{agents}"
+        );
+    }
+}
+
+/// The project files the agent filter now selects (OpenCode's `AGENTS.md`,
+/// VS Code's `.vscode/mcp.json`) are read through the same no-follow check as
+/// every other asset: a symlink to a file outside the project is not archived.
+/// `project_backup_respects_the_agent_filter_for_opencode_and_vscode` is the
+/// regular-file control.
+#[cfg(unix)]
+#[test]
+fn project_backup_does_not_follow_symlinked_opencode_or_vscode_files() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.json");
+    fs::write(&secret, br#"{"token":"must-not-leak"}"#).unwrap();
+    symlink(&secret, project.path().join("AGENTS.md")).unwrap();
+    fs::create_dir(project.path().join(".vscode")).unwrap();
+    symlink(&secret, project.path().join(".vscode/mcp.json")).unwrap();
+
+    for agents in ["opencode", "vscode", "opencode,vscode"] {
+        let archive = home.path().join(format!("{agents}.tar.gz"));
+        let backup = command_with_env(home.path(), project.path())
+            .args(backup_agents_args(&archive, agents))
+            .args(["--scope", "project"])
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        assert!(
+            !archive.exists(),
+            "{agents}: a symlinked project file must not be archived"
+        );
+    }
 }
 
 #[test]
@@ -1379,6 +1680,112 @@ fn qoder_backup_round_trips_shared_assets() {
     ] {
         assert_eq!(fs::read_to_string(path).unwrap(), body);
     }
+}
+
+#[test]
+fn mcode_backup_round_trips_relocated_data_dir_and_plugins() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let src_data = home.path().join("src-minimax");
+    let fixtures = [
+        (
+            src_data.join("mcp.json"),
+            r#"{"mcpServers":{"ai-memory":{"type":"http","url":"http://localhost:49374/mcp"}}}"#,
+        ),
+        (
+            src_data.join("plugins/ai-memory/.claude-plugin/plugin.json"),
+            r#"{"name":"ai-memory","version":"3.7.4"}"#,
+        ),
+        (
+            src_data.join("plugins/ai-memory/hooks/hooks.json"),
+            r#"{"hooks":{"SessionStart":[]}}"#,
+        ),
+        (
+            home.path().join(".agents/skills/shared/SKILL.md"),
+            "# Shared global skill",
+        ),
+        (
+            project.path().join(".agents/skills/proj/SKILL.md"),
+            "# Shared project skill",
+        ),
+        (project.path().join("CLAUDE.md"), "# Claude instructions"),
+        (project.path().join("AGENTS.md"), "# Shared instructions"),
+    ];
+    for (path, body) in &fixtures {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    let archive = project.path().join("mcode.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("MINIMAX_DATA_DIR", &src_data)
+        .args([
+            "backup-agents",
+            "-o",
+            archive.to_str().unwrap(),
+            "--agents",
+            "mcode",
+            "--include-secrets",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        backup.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+
+    let restored_home = tempfile::tempdir().unwrap();
+    let restored_project = tempfile::tempdir().unwrap();
+    let dst_data = restored_home.path().join("dst-minimax");
+    let restore = command_with_env(restored_home.path(), restored_project.path())
+        .env("MINIMAX_DATA_DIR", &dst_data)
+        .args([
+            "restore-agents",
+            "-i",
+            archive.to_str().unwrap(),
+            "--agents",
+            "minimax-code",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+
+    for (path, body) in [
+        (dst_data.join("mcp.json"), fixtures[0].1),
+        (
+            dst_data.join("plugins/ai-memory/.claude-plugin/plugin.json"),
+            fixtures[1].1,
+        ),
+        (
+            dst_data.join("plugins/ai-memory/hooks/hooks.json"),
+            fixtures[2].1,
+        ),
+        (
+            restored_home.path().join(".agents/skills/shared/SKILL.md"),
+            fixtures[3].1,
+        ),
+        (
+            restored_project.path().join(".agents/skills/proj/SKILL.md"),
+            fixtures[4].1,
+        ),
+        (restored_project.path().join("CLAUDE.md"), fixtures[5].1),
+        (restored_project.path().join("AGENTS.md"), fixtures[6].1),
+    ] {
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            body,
+            "{}",
+            path.display()
+        );
+    }
+    assert!(!restored_home.path().join(".minimax").exists());
 }
 
 #[test]
@@ -2326,6 +2733,68 @@ fn backup_agents_keeps_plugin_manifest_directories() {
     );
 }
 
+// Linux accepts non-UTF-8 names and literal backslashes in a filename.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonportable_agent_asset_names_keep_the_previous_archive() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let archive = project.path().join("agents.tar.gz");
+    let backup = || {
+        command_with_env(home.path(), project.path())
+            .args(["--language", "en"])
+            .args(backup_agents_args(&archive, "claude"))
+            .output()
+            .unwrap()
+    };
+
+    let skill = home.path().join(".claude/skills/notes");
+    fs::create_dir_all(&skill).unwrap();
+    // Excluded files and directories must not prevent the backup.
+    fs::create_dir(skill.join(OsStr::from_bytes(b".cache-\xe9"))).unwrap();
+    fs::write(skill.join(OsStr::from_bytes(b"notes-\xe9.pyc")), b"ignored").unwrap();
+    // U+FFFD itself is valid. Lossy conversion of the first case below
+    // would give two distinct files this same archive path.
+    let valid = "notes-\u{fffd}.md";
+    fs::write(skill.join(valid), b"original").unwrap();
+    assert_success(&backup(), "backing up a UTF-8 filename");
+    let previous = fs::read(&archive).unwrap();
+
+    for name in [
+        b"notes-\xe9.md".as_slice(),
+        b"caf\xe9/notes.md",
+        br"notes\setup.md",
+        br"notes\local/setup.md",
+    ] {
+        let path = skill.join(OsStr::from_bytes(name));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"other").unwrap();
+        let rejected = backup();
+        assert!(!rejected.status.success(), "{path:?}: {rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("UTF-8"));
+        assert_eq!(fs::read(&archive).unwrap(), previous);
+        fs::remove_file(&path).unwrap();
+        if path.parent() != Some(skill.as_path()) {
+            fs::remove_dir(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    let restored = tempfile::tempdir().unwrap();
+    let restore = command_with_env(restored.path(), project.path())
+        .args(restore_agents_args(&archive, "claude"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restoring the previous archive");
+    assert_eq!(
+        fs::read(restored.path().join(".claude/skills/notes").join(valid)).unwrap(),
+        b"original"
+    );
+}
+
 #[test]
 fn failed_backup_leaves_the_previous_archive_intact() {
     let _guard = cli_test_lock();
@@ -2718,7 +3187,7 @@ fn every_documented_skill_root_survives_a_backup_and_restore() {
     let _guard = cli_test_lock();
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let agents = "claude,codex,antigravity,gemini,qwen,qoder,opencode,devin,grok,kimi-code,kiro-cli,copilot-cli";
+    let agents = "claude,codex,antigravity,gemini,qwen,qoder,mcode,opencode,devin,grok,kimi-code,kiro-cli,copilot-cli";
 
     // Section "2. Target Matrix by Agent Harness", Skills column: the
     // (scope, root, file name) every supported harness documents.

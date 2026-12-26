@@ -7,8 +7,8 @@ use ai_memory_core::routing_skills::{
     AGENTS_SKILL_DIR, ANTIGRAVITY_APP_SKILL_DIR, ANTIGRAVITY_CLI_SKILL_DIR, ANTIGRAVITY_HOME_DIR,
     CLAUDE_SKILL_DIR, COPILOT_SKILL_DIR, DEVIN_SKILL_DIR, GITHUB_SKILL_DIR,
     GROK_HANDOFF_RULE_CONTENT, GROK_HANDOFF_RULE_FILENAME, GROK_HANDOFF_RULE_MARKER,
-    GROK_RULES_DIR, GROK_SKILL_DIR, HERMES_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, ManagedSkill,
-    SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+    GROK_RULES_DIR, GROK_SKILL_DIR, HERMES_SKILL_DIR, JUNIE_SKILL_DIR, MANAGED_MARKER,
+    MANAGED_SKILLS, ManagedSkill, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
 };
 use anyhow::{Context, Result, bail};
 
@@ -207,6 +207,9 @@ fn resolve_target_roots_from_env(
         (InstallSkillsScope::Global, InstallSkillsAgent::CopilotCli) => {
             Some(install_mcp::copilot_home_in(env.var_os("COPILOT_HOME"))?)
         }
+        (InstallSkillsScope::Global, InstallSkillsAgent::Junie) => {
+            Some(install_mcp::junie_home_in(env.var_os("JUNIE_HOME"))?)
+        }
         // Hermes reads `skills/` from its own home (`get_skills_dir` in
         // `hermes_constants.py`): `$HERMES_HOME`, else the platform default.
         (InstallSkillsScope::Global, InstallSkillsAgent::Hermes) => Some(
@@ -334,6 +337,18 @@ fn resolve_target_roots_for_platform(
                 platform,
             )?]
         }
+        InstallSkillsAgent::Junie => {
+            vec![agent_root(
+                args.scope,
+                SkillRootKind::Junie,
+                cwd,
+                home,
+                appdata,
+                agent_home,
+                claude_config_dir,
+                platform,
+            )?]
+        }
         // Antigravity reads workspace skills from the cross-agent root.
         InstallSkillsAgent::Antigravity if args.scope == InstallSkillsScope::Project => {
             vec![agent_root(
@@ -415,6 +430,7 @@ enum SkillRootKind {
     CopilotCli,
     Hermes,
     WorkBuddy,
+    Junie,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -441,7 +457,10 @@ fn agent_root(
     if scope == InstallSkillsScope::Global
         && matches!(
             kind,
-            SkillRootKind::Grok | SkillRootKind::CopilotCli | SkillRootKind::Hermes
+            SkillRootKind::Grok
+                | SkillRootKind::CopilotCli
+                | SkillRootKind::Hermes
+                | SkillRootKind::Junie
         )
         && let Some(agent_home) = agent_home
     {
@@ -477,6 +496,7 @@ fn agent_root(
         },
         SkillRootKind::Hermes => HERMES_SKILL_DIR,
         SkillRootKind::WorkBuddy => WORKBUDDY_SKILL_DIR,
+        SkillRootKind::Junie => JUNIE_SKILL_DIR,
     };
     Ok(base.join(agent_dir).join(SKILLS_DIR))
 }
@@ -1019,6 +1039,7 @@ mod tests {
             let copilot_home = relocated.then_some(Path::new("/custom/copilot"));
             let hermes_home = relocated.then_some(Path::new("/custom/hermes"));
             let claude_config_dir = relocated.then_some(Path::new("/custom/claude"));
+            let junie_home = relocated.then_some(Path::new("/custom/junie"));
             let swept = crate::commands::uninstall::skill_roots(
                 cwd,
                 Some(home),
@@ -1027,6 +1048,7 @@ mod tests {
                 copilot_home,
                 claude_config_dir,
                 hermes_home,
+                junie_home,
             );
             for &agent in InstallSkillsAgent::value_variants() {
                 // Exhaustive on purpose: a new agent must say which relocated
@@ -1035,6 +1057,7 @@ mod tests {
                     InstallSkillsAgent::Grok => grok_home,
                     InstallSkillsAgent::CopilotCli => copilot_home,
                     InstallSkillsAgent::Hermes => hermes_home,
+                    InstallSkillsAgent::Junie => junie_home,
                     InstallSkillsAgent::ClaudeCode
                     | InstallSkillsAgent::Agents
                     | InstallSkillsAgent::Devin

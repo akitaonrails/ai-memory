@@ -93,16 +93,40 @@ pub(crate) async fn search_scopes(
     let hits = match &state.recall.rerank {
         Some(stage) => {
             let started = explain.then(std::time::Instant::now);
+            let bodies = if let Some(max_chars) = stage.candidate_chars() {
+                let count = stage.candidate_count(hits.len(), limit);
+                if count > 0 {
+                    let ids = hits.iter().take(count).map(|(h, _)| h.id).collect();
+                    state
+                        .reader
+                        .page_body_prefixes(ids, max_chars)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    std::collections::HashMap::new()
+                }
+            } else {
+                std::collections::HashMap::new()
+            };
+            let with_window = stage.candidate_window();
             let hits = stage
                 .apply(
                     query,
                     hits,
                     limit,
                     stage.timeout(),
-                    |(hit, _)| RerankCandidate {
-                        id: hit.id.to_string(),
-                        title: hit.title.clone(),
-                        snippet: ai_memory_store::plain_snippet(&hit.snippet),
+                    |(hit, _)| {
+                        let snippet = ai_memory_store::plain_snippet(&hit.snippet);
+                        let text = ai_memory_llm::reranker::candidate_text_for_hit(
+                            &snippet,
+                            bodies.get(&hit.id).map(String::as_str),
+                            with_window,
+                        );
+                        RerankCandidate {
+                            id: hit.id.to_string(),
+                            title: hit.title.clone(),
+                            snippet: text,
+                        }
                     },
                     |(_, details), relevance| {
                         if let Some(details) = details.as_mut() {

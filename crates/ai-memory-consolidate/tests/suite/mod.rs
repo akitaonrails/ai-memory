@@ -22,6 +22,7 @@ mod ledger_sweep;
 mod lifecycle;
 mod lint_report_state;
 mod local_embeddings;
+mod message_expiry_sweep;
 mod multi_machine;
 mod observation_retention;
 mod profile_harvest;

@@ -22,7 +22,7 @@ The interface is server-rendered. There is no SPA and no JavaScript build.
 | Scripts | Inline `<script>` blocks in templates; `static/management/theme.js` | Progressive enhancement only: theme, navigation drawer, tab switching, filters, usage refresh, inbox actions, pending decisions, session scrubber. |
 | Fonts | `static/management/*.woff2` | Instrument Sans, Bricolage Grotesque, Commit Mono (Latin subsets, OFL). Served by a fixed match table in `src/routes/statics.rs` (`/web/static/{font}`) and again in `src/management/mod.rs` (`/manage/static/{asset}`). |
 | Logo | `docs/logo.png` embedded by `statics.rs` | Same brain artwork as the site. |
-| Markdown | `src/markdown.rs` (pulldown-cmark 0.12) | Tables, footnotes, strikethrough, task lists, smart punctuation. No syntax highlighting. Search snippets arrive as escaped text with `<mark>` highlights. |
+| Markdown | `src/markdown.rs` (pulldown-cmark 0.13) | Tables, footnotes, strikethrough, task lists, smart punctuation. No syntax highlighting. Search snippets arrive as escaped text with `<mark>` highlights. |
 | Graph | `templates/graph.html` | Server-computed layout drawn as inline SVG: lines, circles, text, one link per node. No zoom, pan, legend or client script. |
 
 ## 2. Technologies

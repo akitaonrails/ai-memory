@@ -502,6 +502,12 @@ just accuracy:
 - **context tokens** — the context an agent would ingest from the result,
   estimated as **chars / 4** over each returned hit's `title` + `snippet`
   (a documented heuristic, not a real tokenizer), reported **mean / median**.
+  The **top 5 context tokens** mean counts only the first five displayed hits
+  per question, or all hits if fewer were returned. It is unavailable for `grep`,
+  which returns session ranks without display text. The count is measured from
+  those hits. The top-five figures published for 3.0.0 were instead prorated
+  from the all-hits total by `min(returned, 5) / returned`, so do not compare
+  the two directly.
 
 ### `retrieval --engine raw-rag` — source-preserving local baseline
 
@@ -618,10 +624,20 @@ each side.
 
 On each side the last `AI_MEMORY_EMBEDDING_PROVIDER` override takes priority
 over the flag. Only `local` seeds local embedding models and enables the
-document cache. Use `none` to turn vectors off. An empty provider is rejected
+document cache by default. Use `none` to turn vectors off. An empty provider is rejected
 because it would let the server start a model download. The report records
 the effective mode as `zero-llm`, `local-embeddings` or `external-embeddings`
 for a provider such as OpenAI.
+
+For a server with embeddings, the last `AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR`
+override on each side selects the document cache directory. An empty value
+disables the cache for that side. `--no-embedding-cache` disables it for
+both sides even if an override names a directory.
+
+The last `AI_MEMORY_RERANKER` override also takes priority on each side.
+Only `local` and its alias `hs-rerank-1` need the local cross-encoder.
+For example, `--local-reranker --server-env AI_MEMORY_RERANKER=` skips
+the reranker download and reports `reranker=off`.
 
 The report's config line names every `--server-env` variable and
 prints `<redacted>` for the value of any variable
@@ -697,6 +713,10 @@ Configs and question sets may differ, and older reports that lack later
 optional fields, including the digest, still load. Empty runs and runs with
 no shared questions remain supported.
 The comparison labels show each report's recorded concurrency when available.
+A/B reports and `retrieval-compare` also show `embedding_cache=true` on each
+side that recorded the document embedding cache as enabled. This setting
+does not count cache hits. Older reports can omit the field, so a missing
+label alone cannot establish that a run was cold.
 Keep both the question set and concurrency fixed when comparing revisions.
 Each worker queries its project as soon as it finishes ingesting that
 question. Other workers can still be adding rows to the same FTS5 tables.
