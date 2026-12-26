@@ -204,15 +204,32 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 /// can switch off the first but not a filter driver git has no list of, so
 /// the status comes from libgit2, which starts no process: it supports
 /// neither a filesystem monitor nor external filter drivers.
+///
+/// Untracked files are left out under `status.showUntrackedFiles=no`, as
+/// `git status` does. A repository libgit2 opens but cannot read the status
+/// of is logged, since the empty checkpoint would otherwise read as clean.
 fn status_bytes(cwd: &Path) -> Option<Vec<u8>> {
     let repo = git2::Repository::discover(cwd).ok()?;
+    let hide_untracked = repo
+        .config()
+        .and_then(|config| config.get_string("status.showUntrackedFiles"))
+        .is_ok_and(|value| value == "no");
     let mut options = git2::StatusOptions::new();
     options
-        .include_untracked(true)
+        .include_untracked(!hide_untracked)
         .recurse_untracked_dirs(false)
         .include_ignored(false)
         .renames_head_to_index(true);
-    let statuses = repo.statuses(Some(&mut options)).ok()?;
+    let statuses = repo
+        .statuses(Some(&mut options))
+        .inspect_err(|error| {
+            tracing::warn!(
+                cwd = %cwd.display(),
+                %error,
+                "cannot read git status; the checkpoint records no changes"
+            );
+        })
+        .ok()?;
     let mut out = Vec::new();
     for entry in statuses.iter() {
         let status = entry.status();
@@ -472,6 +489,22 @@ mod tests {
             inspect_repository(repo).unwrap().origin_push_url.as_deref(),
             Some("work-gh:example/repo.git")
         );
+    }
+
+    #[test]
+    fn checkpoint_honours_hidden_untracked_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git_fixture(repo, &["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git_fixture(repo, &["add", "tracked.txt"]);
+        git_fixture(repo, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+        git_fixture(repo, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+        assert!(checkpoint(repo).changed_paths.is_empty());
+
+        std::fs::write(repo.join("tracked.txt"), "two\n").unwrap();
+        assert_eq!(checkpoint(repo).changed_paths, ["tracked.txt"]);
     }
 
     #[test]
