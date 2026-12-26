@@ -2025,11 +2025,16 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         );
     }
     for action in ["edit", "save", "release"] {
+        let response = app.clone().oneshot(as_user(action)).await.unwrap();
         assert_eq!(
-            app.clone().oneshot(as_user(action)).await.unwrap().status(),
+            response.status(),
             StatusCode::FORBIDDEN,
             "{action}: mailbox write access cannot rewrite a sender with only read access"
         );
+        // The up-front scope check refuses it; the writer's re-check, which
+        // answers "Check project access.", is only the backstop.
+        let body = text(response).await;
+        assert!(!body.contains("Check project access."), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),
@@ -2046,11 +2051,16 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         .await
         .unwrap();
     for action in ["edit", "save", "release"] {
+        let response = app.clone().oneshot(as_user(action)).await.unwrap();
         assert_eq!(
-            app.clone().oneshot(as_user(action)).await.unwrap().status(),
+            response.status(),
             StatusCode::FORBIDDEN,
             "{action}: sender write access cannot rewrite a read-only mailbox"
         );
+        // The up-front scope check refuses it; the writer's re-check, which
+        // answers "Check project access.", is only the backstop.
+        let body = text(response).await;
+        assert!(!body.contains("Check project access."), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),
