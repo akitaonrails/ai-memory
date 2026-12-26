@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed missing backlinks and graph edges for Markdown links with escaped
+  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
+  start repairs existing pages' link rows once in the background. (#3284)
+
+## [3.8.3] - 2026-12-26
+
+### Fixed
+
 - Fixed token usage missing from the per-response breakdown when a capture
   exclusion reduced a tool call to its metadata. The server dropped the token
   counts that came with the event, and the client had already moved past them,
@@ -41,10 +49,6 @@ version in [`docs/changelog/`](docs/changelog/):
   now trims `label` and enforces the same 1-to-128 character rule as
   `POST /management/v1/credentials`, answering `400 Bad Request` when invalid.
   (#3271)
-
-- Fixed missing backlinks and graph edges for Markdown links with escaped
-  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
-  start repairs existing pages' link rows once in the background. (#3284)
 
 - Fixed `repair-backfill-timestamps` skipping a session when its transcript
   exceeded one page of 4,096 events. The command now checks up to 16 pages
@@ -9705,7 +9709,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...HEAD
+[3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
 [3.8.2]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...v3.8.2
 [3.8.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.1
 [3.8.0]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.0
