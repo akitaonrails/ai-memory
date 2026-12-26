@@ -974,16 +974,14 @@ fn stage_run_impl(
         let title = input.sanitizer.scrub(&proposal.title);
         let rationale = input.sanitizer.scrub(&proposal.rationale);
         let body_markdown = input.sanitizer.scrub(&proposal.body_markdown);
-        let evidence_json = serde_json::to_string(&scrub_json_strings(
-            proposal.evidence_json.clone(),
-            &input.sanitizer,
-        ))?;
+        let evidence_json =
+            serde_json::to_string(&input.sanitizer.scrub_json(proposal.evidence_json.clone()))?;
         let body_sha256 = sha256(body_markdown.as_bytes());
         let edit_mode = proposal.edit_mode.as_deref().unwrap_or("full_page");
         let patch_json = proposal
             .patch_json
             .clone()
-            .map(|patch| serde_json::to_string(&scrub_json_strings(patch, &input.sanitizer)))
+            .map(|patch| serde_json::to_string(&input.sanitizer.scrub_json(patch)))
             .transpose()?;
         let target_snapshot = latest_target_snapshot(
             &tx,
@@ -1140,27 +1138,6 @@ fn stage_run_impl(
         proposal_ids,
         skipped,
     })
-}
-
-/// Scrub every string inside a JSON value, leaving its shape and non-string
-/// values alone so the stored document still parses as the same structure.
-fn scrub_json_strings(value: serde_json::Value, sanitizer: &Sanitizer) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::String(text) => Value::String(sanitizer.scrub(&text)),
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| scrub_json_strings(item, sanitizer))
-                .collect(),
-        ),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, item)| (key, scrub_json_strings(item, sanitizer)))
-                .collect(),
-        ),
-        other => other,
-    }
 }
 
 /// Mark a pending proposal `failed`, record the rejection fingerprint when
