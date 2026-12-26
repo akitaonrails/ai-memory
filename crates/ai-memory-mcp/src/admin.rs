@@ -10104,11 +10104,21 @@ struct CreateUserRequest {
     role: Option<ai_memory_core::UserRole>,
 }
 
+/// Distinguish an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) so PATCH requests can clear optional user fields.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchUserRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     email: Option<Option<String>>,
     #[serde(default)]
     role: Option<ai_memory_core::UserRole>,
@@ -10290,10 +10300,28 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let name = req.name.map(|value| {
+        value
+            .map(|raw| raw.trim().to_string())
+            .filter(|trimmed| !trimmed.is_empty())
+    });
+    let email = match req.email {
+        Some(Some(raw)) => {
+            let normalized = raw.trim().to_lowercase();
+            if normalized.is_empty() {
+                Some(None)
+            } else {
+                ai_memory_core::validate_email(&normalized)
+                    .map_err(|e| validation_error(e.to_string()))?;
+                Some(Some(normalized))
+            }
+        }
+        other => other,
+    };
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
-        .patch_user(user.id, req.name, req.email, req.role)
+        .patch_user(user.id, name, email, req.role)
         .await
         .map_err(map_user_store_err)?;
     let user = state
