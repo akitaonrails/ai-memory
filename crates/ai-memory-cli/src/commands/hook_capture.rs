@@ -1650,13 +1650,20 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = seen.clone();
         tokio::spawn(async move {
-            for status in statuses {
+            let mut next = 0;
+            while let Some(status) = statuses.get(next) {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut buf = [0_u8; 4096];
-                let _ = stream.read(&mut buf).await;
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                // Another local process may probe any fresh loopback port;
+                // only the finish POST spends a scripted status.
+                if !buf[..read].starts_with(b"POST ") {
+                    continue;
+                }
+                next += 1;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let response =
                     format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 let _ = stream.write_all(response.as_bytes()).await;

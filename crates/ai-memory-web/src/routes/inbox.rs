@@ -660,6 +660,20 @@ async fn editable_message(
     Ok((target.workspace_id, target.project_id, id, wiki))
 }
 
+/// A failed hold or release: a grant revoked mid-request is a refusal.
+fn edit_hold_error(e: &ai_memory_wiki::WikiError) -> Response {
+    if matches!(
+        e,
+        ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::Forbidden(_))
+    ) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "The message could not be changed. Check project access.",
+        );
+    }
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
 /// Take a queued message out of the queue so it can be edited.
 pub(crate) async fn begin_edit(
     State(state): State<Arc<WebState>>,
@@ -693,7 +707,7 @@ pub(crate) async fn begin_edit(
             StatusCode::CONFLICT,
             "An agent already collected this message, or it is no longer queued.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => edit_hold_error(&e),
     }
 }
 
@@ -780,6 +794,6 @@ pub(crate) async fn release_edit(
             StatusCode::CONFLICT,
             "This message is no longer being edited.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => edit_hold_error(&e),
     }
 }

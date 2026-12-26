@@ -310,6 +310,17 @@ async fn call(
         .unwrap_or_else(|e| panic!("tool text not JSON: {joined}: {e}")))
 }
 
+/// The writer's refusal reaches the client as `invalid_params`, the code the
+/// up-front check uses, not as a server fault.
+fn assert_refusal(refused: &Result<Value, String>) {
+    let text = refused
+        .as_ref()
+        .expect_err("a call whose grant was revoked mid-request must be refused");
+    let error: Value =
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("not an MCP error: {text}: {e}"));
+    assert_eq!(error["code"], -32602, "{error}");
+}
+
 fn in_secret(extra: Value) -> Value {
     let mut args = json!({ "workspace": "default", "project": "secret" });
     if let (Some(map), Value::Object(extra)) = (args.as_object_mut(), extra) {
@@ -347,10 +358,7 @@ async fn a_page_write_is_refused_when_the_grant_is_revoked_mid_request() {
         in_secret(json!({ "path": "notes/late.md", "body": "# Late\n\nwritten after revoke" })),
     )
     .await;
-    assert!(
-        refused.is_err(),
-        "a write whose grant was revoked mid-request must be refused: {refused:?}"
-    );
+    assert_refusal(&refused);
     assert_eq!(
         h.armed.lock().unwrap().take(),
         None,
@@ -442,13 +450,11 @@ async fn a_message_pop_claims_nothing_when_the_grant_is_revoked_mid_request() {
 
     arm(&h, alice);
     let refused = call(&h.http, &token, "memory_message_pop", in_secret(json!({}))).await;
-    match &refused {
-        Ok(v) => panic!("a pop whose grant was revoked mid-request must be refused: {v}"),
-        Err(text) => assert!(
-            !text.contains("the secret plan"),
-            "a refused pop must not carry the message: {text}"
-        ),
-    }
+    assert_refusal(&refused);
+    assert!(
+        !format!("{refused:?}").contains("the secret plan"),
+        "a refused pop must not carry the message: {refused:?}"
+    );
     assert_eq!(
         h.armed.lock().unwrap().take(),
         None,
@@ -504,13 +510,11 @@ async fn a_handoff_accept_claims_nothing_when_the_grant_is_revoked_mid_request()
         in_secret(json!({ "handoff_id": id })),
     )
     .await;
-    match &refused {
-        Ok(v) => panic!("an accept whose grant was revoked mid-request must be refused: {v}"),
-        Err(text) => assert!(
-            !text.contains("the secret baton"),
-            "a refused accept must not carry the handoff: {text}"
-        ),
-    }
+    assert_refusal(&refused);
+    assert!(
+        !format!("{refused:?}").contains("the secret baton"),
+        "a refused accept must not carry the handoff: {refused:?}"
+    );
     assert_eq!(
         h.armed.lock().unwrap().take(),
         None,
@@ -624,7 +628,7 @@ async fn a_consolidation_stops_before_the_model_when_the_grant_is_revoked_at_adm
 
     arm(&h, alice);
     let refused = consolidate(&h, &token, session).await;
-    assert!(refused.is_err(), "must be refused: {refused:?}");
+    assert_refusal(&refused);
     assert_eq!(
         h.armed.lock().unwrap().take(),
         None,
@@ -650,7 +654,7 @@ async fn a_consolidation_writes_nothing_when_the_grant_is_revoked_during_the_mod
 
     *h.model_armed.lock().unwrap() = Some((alice, h.secret));
     let refused = consolidate(&h, &token, session).await;
-    assert!(refused.is_err(), "must be refused: {refused:?}");
+    assert_refusal(&refused);
     assert_eq!(
         h.model_calls.load(Ordering::SeqCst),
         1,

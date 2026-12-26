@@ -701,7 +701,7 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
         None => Vec::new(),
     };
     let styles = read_zip_entry(&mut archive, "xl/styles.xml")?;
-    let dates = XlsxDates::parse(&workbook, styles.as_deref())?;
+    let dates = XlsxDates::parse(&workbook, styles.as_deref());
     let mut output = String::new();
     let mut cells = 0_usize;
     let mut has_text = false;
@@ -2813,13 +2813,23 @@ mod tests {
             </row>
           </sheetData>
         </worksheet>"#;
-        let dates = XlsxDates::parse(workbook, Some(styles)).unwrap();
+        let dates = XlsxDates::parse(workbook, Some(styles));
         let mut output = String::new();
         extract_xlsx_sheet(sheet, &["tbd".into()], &dates, &mut 0, &mut output).unwrap();
         assert_eq!(
             output,
             "    2026-12-25\t2026-12-25 12:00:00\t46381\t46381\t46381\t\t46381\ttbd\tTRUE\n"
         );
+    }
+
+    #[test]
+    fn malformed_styles_leave_dates_as_numbers() {
+        let styles = r#"<styleSheet><cellXfs><xf numFmtId="14"/></fonts></styleSheet>"#;
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" s="0"><v>46381</v></c></row></sheetData></worksheet>"#;
+        let dates = XlsxDates::parse("<workbook/>", Some(styles));
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], &dates, &mut 0, &mut output).unwrap();
+        assert_eq!(output, "    46381\n");
     }
 
     #[test]

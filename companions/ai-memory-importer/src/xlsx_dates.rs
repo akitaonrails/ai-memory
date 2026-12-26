@@ -44,11 +44,15 @@ impl XlsxDates {
         date_1904: false,
     };
 
-    pub(crate) fn parse(workbook: &str, styles: Option<&str>) -> Result<Self> {
-        Ok(Self {
-            styles: styles.map_or_else(|| Ok(Vec::new()), cell_styles)?,
-            date_1904: uses_1904_dates(workbook)?,
-        })
+    /// Dates are a refinement of the numbers a sheet stores, so metadata that
+    /// does not parse leaves those numbers instead of failing the import.
+    pub(crate) fn parse(workbook: &str, styles: Option<&str>) -> Self {
+        Self {
+            styles: styles
+                .and_then(|xml| cell_styles(xml).ok())
+                .unwrap_or_default(),
+            date_1904: uses_1904_dates(workbook).unwrap_or(false),
+        }
     }
 
     /// The date in a number cell, in ISO order whatever the locale of the
@@ -291,7 +295,7 @@ mod tests {
             (r#"<workbook><workbookPr/></workbook>"#, false),
             (r#"<workbook/>"#, false),
         ] {
-            let dates = XlsxDates::parse(workbook, None).unwrap();
+            let dates = XlsxDates::parse(workbook, None);
             assert_eq!(dates.date_1904, expected, "{workbook}");
         }
     }

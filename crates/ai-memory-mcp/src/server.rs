@@ -2784,6 +2784,28 @@ impl AiMemoryServer {
         }
     }
 
+    /// The error for a failed gated write: a grant the writer found revoked
+    /// as the command ran is a refusal, the same code [`Self::scope_error`]
+    /// gives the up-front one, not a server fault.
+    fn write_error(error: impl std::error::Error + 'static) -> McpError {
+        match forbidden_reason(&error) {
+            Some(reason) => McpError::invalid_params(reason, None),
+            None => McpError::internal_error(error.to_string(), None),
+        }
+    }
+
+    /// [`Self::write_error`] for consolidation, whose other failures are
+    /// redacted because their detail can quote captured text.
+    fn consolidation_error(error: ai_memory_consolidate::ConsolidatorError) -> McpError {
+        match forbidden_reason(&error) {
+            Some(reason) => McpError::invalid_params(reason, None),
+            None => McpError::internal_error(
+                ai_memory_consolidate::redacted_error_summary(&error),
+                None,
+            ),
+        }
+    }
+
     /// Construct a server backed by the given reader/writer + 3-tuple
     /// identity coordinates.
     #[must_use]
@@ -5169,7 +5191,7 @@ impl AiMemoryServer {
                 self.decay_params,
             )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         match recorded {
             Some((page_id, salience)) => {
                 // `helpful` confirms the preceding query's hit; `not_helpful`
@@ -5680,7 +5702,7 @@ impl AiMemoryServer {
             },
         )
         .await
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        .map_err(Self::write_error)?;
         ok_json(&report)
     }
 
@@ -5853,9 +5875,7 @@ impl AiMemoryServer {
                         .await
                 }
             }
-            .map_err(|e| {
-                McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
-            })?;
+            .map_err(Self::consolidation_error)?;
             if !dry {
                 self.reconcile_consolidation_job(session_id).await;
             }
@@ -5881,9 +5901,7 @@ impl AiMemoryServer {
                         .await
                 }
             }
-            .map_err(|e| {
-                McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
-            })?;
+            .map_err(Self::consolidation_error)?;
             if !dry {
                 self.reconcile_consolidation_job(session_id).await;
             }
@@ -6245,13 +6263,13 @@ impl AiMemoryServer {
                 staging_owner,
             )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let mut sidecar_paths = Vec::with_capacity(staged.proposal_ids.len());
         for id in &staged.proposal_ids {
             let path = wiki
                 .write_auto_improve_sidecar(ws, proj, *id)
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                .map_err(Self::write_error)?;
             sidecar_paths.push(path.display().to_string());
         }
         let mut outcomes = Vec::with_capacity(staged.proposal_ids.len());
@@ -6305,7 +6323,7 @@ impl AiMemoryServer {
                     }),
                 )
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map_err(Self::write_error)?
             {
                 ai_memory_store::ApproveAutoImproveProposalResult::Approved { page_id } => {
                     outcomes.push(serde_json::json!({
@@ -6906,10 +6924,7 @@ impl AiMemoryServer {
             (false, Some(precondition)) => wiki.write_page_if(request, precondition).await,
         }
         .map_err(|e| {
-            Self::with_manifest_warning(
-                McpError::internal_error(e.to_string(), None),
-                manifest_warning.as_ref(),
-            )
+            Self::with_manifest_warning(Self::write_error(e), manifest_warning.as_ref())
         })?;
         let page_id = match written {
             ai_memory_wiki::ConditionalWrite::Written(page_id) => page_id,
@@ -7220,7 +7235,7 @@ impl AiMemoryServer {
             )
             .apply_batch_if_non_escalating(requests)
             .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let ids = match written {
             ai_memory_wiki::ConditionalBatchWrite::Written(ids) => ids,
             ai_memory_wiki::ConditionalBatchWrite::Mismatch { index, current } => {
@@ -7473,7 +7488,7 @@ impl AiMemoryServer {
                 ai_memory_store::PagePrecondition::Latest(expected),
             )
             .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let page_id = match result {
             ai_memory_wiki::ConditionalWrite::Written(page_id) => page_id,
             ai_memory_wiki::ConditionalWrite::Mismatch { current } => {
@@ -8467,7 +8482,7 @@ impl AiMemoryServer {
                 gated
                     .delete_page(ws, proj, &path, admission_ctx, author_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
             }
             Some(expected) => {
                 // The authority: re-checked under the exclusive mutation lock
@@ -8475,7 +8490,7 @@ impl AiMemoryServer {
                 let deleted = gated
                     .delete_page_if_latest(ws, proj, &path, expected, admission_ctx, author_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
                 if !deleted {
                     let current = self.latest_page_id(ws, proj, &path).await?;
                     return Err(precondition_failed(
@@ -8700,10 +8715,7 @@ impl AiMemoryServer {
             .insert_manual_handoff(handoff, scope_inferred)
             .await
             .map_err(|e| {
-                Self::with_manifest_warning(
-                    McpError::internal_error(e.to_string(), None),
-                    manifest_warning.as_ref(),
-                )
+                Self::with_manifest_warning(Self::write_error(e), manifest_warning.as_ref())
             })?;
         self.notify_operation_observers(admission.as_ref());
         let mut result = serde_json::json!({ "handoff_id": id.to_string() });
@@ -9064,7 +9076,7 @@ impl AiMemoryServer {
                         receiving_cwd,
                     })
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
                 if claimed {
                     self.notify_operation_observers(admission.as_ref());
                     // Return the row as the claim left it, not the open row read
@@ -9218,7 +9230,7 @@ impl AiMemoryServer {
             .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_handoff(handoff_id, ws, proj, cancel_owner_filter)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if cancelled {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -9490,7 +9502,7 @@ impl AiMemoryServer {
             )
             .insert_message(message)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if let (Some(wiki), Some(ctx)) = (self.wiki.as_ref(), admission.as_mut()) {
             wiki.describe_queued_message(
                 ctx,
@@ -9794,7 +9806,7 @@ impl AiMemoryServer {
                 ai_memory_store::StoreError::InvalidState(reason) => {
                     McpError::invalid_params(reason, None)
                 }
-                other => McpError::internal_error(other.to_string(), None),
+                other => Self::write_error(other),
             })?;
         match popped {
             None => ok_json(&serde_json::json!({ "message": null })),
@@ -9864,7 +9876,7 @@ impl AiMemoryServer {
             .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_messages(ws, proj, specific_id)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if cancelled > 0 {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -11481,6 +11493,34 @@ impl AiMemoryServer {
             }
         });
     }
+}
+
+/// The reason when `error` is the writer refusing a gated command
+/// ([`StoreError::Forbidden`]). The wrappers are matched by variant because
+/// `#[error(transparent)]` forwards `source()` past the error it wraps.
+///
+/// [`StoreError::Forbidden`]: ai_memory_store::StoreError::Forbidden
+fn forbidden_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use ai_memory_consolidate::{ConsolidatorError, LintError};
+    use ai_memory_store::StoreError;
+
+    if let Some(StoreError::Forbidden(reason)) = error.downcast_ref() {
+        return Some(reason);
+    }
+    if let Some(WikiError::Store(inner)) = error.downcast_ref() {
+        return forbidden_reason(inner);
+    }
+    match error.downcast_ref() {
+        Some(LintError::Store(inner)) => return forbidden_reason(inner),
+        Some(LintError::Wiki(inner)) => return forbidden_reason(inner),
+        _ => {}
+    }
+    match error.downcast_ref() {
+        Some(ConsolidatorError::Store(inner)) => return forbidden_reason(inner),
+        Some(ConsolidatorError::Wiki(inner)) => return forbidden_reason(inner),
+        _ => {}
+    }
+    forbidden_reason(error.source()?)
 }
 
 /// True when the caller explicitly scoped the read by name — a non-empty
