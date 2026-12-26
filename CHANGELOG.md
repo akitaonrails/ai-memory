@@ -11,6 +11,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the sanitizer storing several common credentials in clear. It now
+  redacts Hugging Face, SendGrid, Vault, DigitalOcean, Databricks, Shopify and
+  Atlassian tokens, Stripe test keys, Google `ya29.` access tokens and
+  `GOCSPX-` client secrets, `whsec_` signing secrets, age identities, Slack and
+  Discord webhook URLs, the signature of a presigned URL, URLs with a password
+  but no user (`redis://:pass@host`), `curl -u user:pass`, `--password VALUE`
+  and a bare `SECRET=`. The scrub in the relay and importer covers the same
+  formats. Text stored before the upgrade is not changed.
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
