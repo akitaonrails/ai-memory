@@ -8341,7 +8341,12 @@ async fn process_authorized(
         let baton_admitted = handoff.is_some();
         let handoff_id = if turn_checkpoint {
             match handoff {
-                Some(handoff) => state.writer.checkpoint_session_handoff(handoff).await?,
+                Some(handoff) => {
+                    state
+                        .writer
+                        .checkpoint_session_handoff(Sanitized::new(handoff, &state.sanitizer))
+                        .await?
+                }
                 None => None,
             }
         } else {
@@ -8352,7 +8357,7 @@ async fn process_authorized(
                         .end_admitted_session_with_handoff(
                             admitted.clone(),
                             Some(page_id),
-                            handoff,
+                            Sanitized::new(handoff, &state.sanitizer),
                             env.occurred_at_micros(),
                         )
                         .await?
@@ -9307,6 +9312,11 @@ const fn importance_for(event: HookEvent) -> u8 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -9486,7 +9496,7 @@ pub(crate) mod tests {
         for i in 0..count {
             state
                 .writer
-                .insert_message(ai_memory_core::NewAgentMessage {
+                .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                     from_workspace_id: state.workspace_id,
                     from_project_id: sender,
                     from_agent: AgentKind::ClaudeCode,
@@ -9504,7 +9514,7 @@ pub(crate) mod tests {
                     evidence: None,
                     expires_at: None,
                     broadcast: false,
-                })
+                }))
                 .await
                 .unwrap();
         }
@@ -9749,7 +9759,7 @@ pub(crate) mod tests {
         // fetch untouched.
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -9761,7 +9771,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let state = Arc::new(state);
@@ -9891,7 +9901,7 @@ pub(crate) mod tests {
         seed_inbox(&state, 2).await;
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -9903,7 +9913,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let state = Arc::new(state);
@@ -9970,7 +9980,7 @@ pub(crate) mod tests {
             .unwrap();
         state
             .writer
-            .insert_message(ai_memory_core::NewAgentMessage {
+            .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                 from_workspace_id: state.workspace_id,
                 from_project_id: sender,
                 from_agent: AgentKind::ClaudeCode,
@@ -9988,7 +9998,7 @@ pub(crate) mod tests {
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
-            })
+            }))
             .await
             .unwrap();
         let state = Arc::new(state);
@@ -10493,7 +10503,7 @@ pub(crate) mod tests {
         let id = state
             .writer
             .insert_manual_handoff(
-                ai_memory_core::NewHandoff {
+                sanitized(ai_memory_core::NewHandoff {
                     workspace_id: state.workspace_id,
                     project_id: state.project_id,
                     from_session_id: Some(SessionId::from_native("writer-x")),
@@ -10505,7 +10515,7 @@ pub(crate) mod tests {
                     next_steps: vec![],
                     files_touched: vec![],
                     owner_user: None,
-                },
+                }),
                 false,
             )
             .await
@@ -25206,7 +25216,7 @@ pub(crate) mod tests {
         // Recovery opt-out is independent of the ordinary handoff baton.
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -25218,7 +25228,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let handed_off = fetch_and_accept_handoff(
@@ -26146,7 +26156,7 @@ pub(crate) mod tests {
         // A third task's project-wide baton, open in the same checkout.
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -26158,7 +26168,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
 
@@ -26272,8 +26282,13 @@ pub(crate) mod tests {
                     owner_user: None,
                 };
                 let id = match inferred {
-                    Some(inferred) => state.writer.insert_manual_handoff(handoff, inferred).await,
-                    None => state.writer.insert_handoff(handoff).await,
+                    Some(inferred) => {
+                        state
+                            .writer
+                            .insert_manual_handoff(sanitized(handoff), inferred)
+                            .await
+                    }
+                    None => state.writer.insert_handoff(sanitized(handoff)).await,
                 }
                 .unwrap();
                 let run = state
@@ -26552,7 +26567,7 @@ pub(crate) mod tests {
         let state = make_state(&tmp).await;
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -26572,7 +26587,7 @@ pub(crate) mod tests {
                     }),
                     true,
                 ),
-            })
+            }))
             .await
             .unwrap();
         let state = Arc::new(state);
@@ -27197,7 +27212,7 @@ pub(crate) mod tests {
         let cwd = tmp.path().to_string_lossy().into_owned();
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -27209,7 +27224,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let human = |name: &'static str| {
@@ -27325,7 +27340,7 @@ pub(crate) mod tests {
         let cwd = tmp.path().to_string_lossy().into_owned();
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -27337,7 +27352,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let query = || HandoffQuery {
@@ -27428,7 +27443,7 @@ pub(crate) mod tests {
         let cwd = tmp.path().to_string_lossy().into_owned();
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -27440,7 +27455,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let handoff_id = state
@@ -27629,7 +27644,7 @@ pub(crate) mod tests {
         let state = make_state_with_admission(tmp, chain).await;
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -27641,7 +27656,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         Arc::new(state)
@@ -27747,7 +27762,7 @@ pub(crate) mod tests {
         state.deliver_handoff_on_session_start = false;
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -27759,7 +27774,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let state = Arc::new(state);
@@ -27871,7 +27886,7 @@ pub(crate) mod tests {
             .unwrap();
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: other,
                 from_session_id: None,
@@ -27883,7 +27898,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
 
@@ -28489,7 +28504,7 @@ pub(crate) mod tests {
         );
         state
             .writer
-            .end_session_with_handoff(session_id, Some(page_id), handoff)
+            .end_session_with_handoff(session_id, Some(page_id), sanitized(handoff))
             .await
             .unwrap();
 
@@ -29248,7 +29263,7 @@ pub(crate) mod tests {
         .unwrap();
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -29260,7 +29275,7 @@ pub(crate) mod tests {
                 next_steps: vec!["continue".to_string()],
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
 
@@ -29335,7 +29350,7 @@ pub(crate) mod tests {
                 .unwrap();
             let id = state
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id: state.workspace_id,
                     project_id: state.project_id,
                     from_session_id: Some(session_id),
@@ -29347,7 +29362,7 @@ pub(crate) mod tests {
                     next_steps: Vec::new(),
                     files_touched: Vec::new(),
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
             // A SessionEnd baton: its source is over.
@@ -29429,7 +29444,7 @@ pub(crate) mod tests {
         let cwd = tmp.path().to_string_lossy().into_owned();
         let handoff_id = state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -29441,7 +29456,7 @@ pub(crate) mod tests {
                 next_steps: vec!["continue the real work".into()],
                 files_touched: vec!["src/main.rs".into()],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let query = |session_id: &str| HandoffQuery {
@@ -29606,7 +29621,7 @@ pub(crate) mod tests {
         state
             .writer
             .insert_manual_handoff(
-                NewHandoff {
+                sanitized(NewHandoff {
                     workspace_id: state.workspace_id,
                     project_id: state.project_id,
                     from_session_id: None,
@@ -29618,7 +29633,7 @@ pub(crate) mod tests {
                     next_steps: vec!["resume the curated thread".to_string()],
                     files_touched: Vec::new(),
                     owner_user: None,
-                },
+                }),
                 false,
             )
             .await
@@ -30461,7 +30476,7 @@ pub(crate) mod tests {
             .unwrap();
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: state.workspace_id,
                 project_id: state.project_id,
                 from_session_id: None,
@@ -30473,7 +30488,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let query = HandoffQuery {
@@ -31090,7 +31105,7 @@ pub(crate) mod tests {
         // Truthy opt-in with a pending handoff: handoff first, brief after.
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -31102,7 +31117,7 @@ pub(crate) mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let rendered =
@@ -32048,7 +32063,7 @@ pub(crate) mod tests {
         .unwrap();
         state
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -32060,7 +32075,7 @@ pub(crate) mod tests {
                 next_steps: vec!["resume plain repo".to_string()],
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
 
@@ -37298,7 +37313,7 @@ pub(crate) mod tests {
         for marker in ["BATON-ONE", "BATON-TWO"] {
             state
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id: ws,
                     project_id: proj,
                     from_session_id: None,
@@ -37310,7 +37325,7 @@ pub(crate) mod tests {
                     next_steps: Vec::new(),
                     files_touched: Vec::new(),
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
             let text = session_start_text(&state, profile_query(cwd, "claude-code"))

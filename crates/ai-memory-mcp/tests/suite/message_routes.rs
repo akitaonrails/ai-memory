@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ai_memory_core::{
     AgentKind, ApiCredentialId, MessageBox, MessageNature, NewAgentMessage, NewUser, ProjectId,
-    SKIP_ADMISSION_CHAIN_HEADER, UserId, UserRole, WorkspaceId,
+    SKIP_ADMISSION_CHAIN_HEADER, SanitizeConfig, Sanitizer, UserId, UserRole, WorkspaceId,
 };
 use ai_memory_mcp::auth::{AuthState, require_bearer};
 use ai_memory_mcp::messages::{MessageState, router};
@@ -49,6 +49,10 @@ async fn rejecting_webhook() -> String {
 }
 
 async fn fixture(reject_admission: bool) -> Fixture {
+    fixture_with(reject_admission, Sanitizer::builtin()).await
+}
+
+async fn fixture_with(reject_admission: bool, sanitizer: Sanitizer) -> Fixture {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let ws = store.writer.get_or_create_workspace("w").await.unwrap();
@@ -107,7 +111,8 @@ async fn fixture(reject_admission: bool) -> Fixture {
 
     let mut wiki = Wiki::new(tmp.path(), store.writer.clone())
         .unwrap()
-        .with_store_reader(store.reader.clone());
+        .with_store_reader(store.reader.clone())
+        .with_sanitizer(sanitizer);
     if reject_admission {
         wiki = wiki.with_admission_chain(
             AdmissionChain::new(vec![WebhookConfig {
@@ -152,7 +157,7 @@ impl Fixture {
     async fn seed(&self, from: ProjectId, to: ProjectId) -> String {
         self.store
             .writer
-            .insert_message(NewAgentMessage {
+            .insert_message(sanitized(NewAgentMessage {
                 from_workspace_id: self.ws,
                 from_project_id: from,
                 from_agent: AgentKind::Other,
@@ -170,7 +175,7 @@ impl Fixture {
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
-            })
+            }))
             .await
             .unwrap()
             .to_string()
@@ -851,7 +856,7 @@ async fn a_named_session_claims_as_its_recorded_harness() {
         let id = f
             .store
             .writer
-            .insert_message(NewAgentMessage {
+            .insert_message(sanitized(NewAgentMessage {
                 from_workspace_id: f.ws,
                 from_project_id: f.open_a,
                 from_agent: AgentKind::Other,
@@ -869,7 +874,7 @@ async fn a_named_session_claims_as_its_recorded_harness() {
                 evidence: None,
                 expires_at: None,
                 broadcast: false,
-            })
+            }))
             .await
             .unwrap();
         ids.push(id.to_string());
@@ -913,4 +918,47 @@ async fn a_named_session_claims_as_its_recorded_harness() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(popped["message"]["id"], ids[1], "{popped}");
     assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 1);
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+}
+
+#[tokio::test]
+async fn send_scrubs_with_the_configured_sanitizer() {
+    let sanitizer = Sanitizer::new(&SanitizeConfig {
+        extra_patterns: vec!["PRIVATE_MARKER".into()],
+        allowlist: Vec::new(),
+    })
+    .unwrap();
+    let f = fixture_with(false, sanitizer).await;
+    let token = format!("ghp_{}", "c4n4ry".repeat(6));
+    let leak = format!("PRIVATE_MARKER {token}");
+    let (status, reply) = f
+        .post(
+            Some(ROOT),
+            "/messages/send",
+            json!({
+                "from_workspace": "w", "from_project": "open-a",
+                "to_workspace": "w", "to_project": "open-b",
+                "body": leak, "subject": leak, "evidence": leak, "nature": "measured"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mail = f
+        .store
+        .reader
+        .list_messages(f.ws, f.open_b, MessageBox::Inbox, 10)
+        .await
+        .unwrap();
+    for text in [
+        &mail[0].body,
+        mail[0].subject.as_ref().unwrap(),
+        mail[0].evidence.as_ref().unwrap(),
+    ] {
+        assert!(!text.contains("PRIVATE_MARKER"), "{text}");
+        assert!(!text.contains(&token), "{text}");
+    }
 }

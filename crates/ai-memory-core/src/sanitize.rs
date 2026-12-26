@@ -76,7 +76,7 @@ use std::sync::Arc;
 use regex::Regex;
 use tracing::debug;
 
-use crate::NewObservation;
+use crate::{MessageEdit, NewAgentMessage, NewHandoff, NewObservation};
 
 /// Universal durable-body ceiling for lifecycle observations. Event adapters
 /// may impose smaller limits, but no sanitized observation can cross the store
@@ -1743,10 +1743,25 @@ impl<T> Sanitized<T> {
     }
 }
 
-impl Sanitized<NewObservation> {
-    /// Apply the privacy strip to an observation's title + body, then enforce
-    /// the universal durable-body ceiling and the title display cap after
-    /// redaction.
+/// A record carrying untrusted free text, scrubbed in place by
+/// [`Sanitized::new`].
+pub trait Scrub {
+    /// Apply the privacy strip to every free-text field.
+    fn scrub(&mut self, sanitizer: &Sanitizer);
+}
+
+impl<T: Scrub> Sanitized<T> {
+    /// Apply the privacy strip to `value` and seal it.
+    #[must_use]
+    pub fn new(mut value: T, sanitizer: &Sanitizer) -> Self {
+        value.scrub(sanitizer);
+        Self(value)
+    }
+}
+
+impl Scrub for NewObservation {
+    /// Scrub title and body, then enforce the universal durable-body ceiling
+    /// and the title display cap after redaction.
     ///
     /// Scrub-then-truncate, for both fields, in that order. Truncating first
     /// (as `ai-memory-hooks::payload` used to do for `title_hint`, before
@@ -1755,15 +1770,52 @@ impl Sanitized<NewObservation> {
     /// lands in the title unredacted. Scrubbing first also means a
     /// `[REDACTED:…]` marker is already in place before the length cap runs,
     /// same as the body.
-    #[must_use]
-    pub fn new(mut obs: NewObservation, sanitizer: &Sanitizer) -> Self {
-        obs.title = truncate_for_title(&sanitizer.scrub(&obs.title));
-        obs.body =
-            truncate_utf8_bytes_head_tail(&sanitizer.scrub(&obs.body), OBSERVATION_BODY_MAX_BYTES);
-        obs.file_path = obs
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.title = truncate_for_title(&sanitizer.scrub(&self.title));
+        self.body =
+            truncate_utf8_bytes_head_tail(&sanitizer.scrub(&self.body), OBSERVATION_BODY_MAX_BYTES);
+        self.file_path = self
             .file_path
+            .take()
             .filter(|path| sanitizer.admits_file_path(path));
-        Self(obs)
+    }
+}
+
+/// `cwd` and `owner_user` are routing keys matched against later sessions,
+/// not free text, and are stored as given.
+impl Scrub for NewHandoff {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.summary = sanitizer.scrub(&self.summary);
+        for items in [
+            &mut self.open_questions,
+            &mut self.next_steps,
+            &mut self.files_touched,
+        ] {
+            for item in items {
+                *item = sanitizer.scrub(item);
+            }
+        }
+    }
+}
+
+impl Scrub for NewAgentMessage {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.body = sanitizer.scrub(&self.body);
+        for text in [&mut self.subject, &mut self.evidence]
+            .into_iter()
+            .flatten()
+        {
+            *text = sanitizer.scrub(text);
+        }
+    }
+}
+
+impl Scrub for MessageEdit {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.body = sanitizer.scrub(&self.body);
+        if let Some(subject) = &mut self.subject {
+            *subject = sanitizer.scrub(subject);
+        }
     }
 }
 
@@ -1949,7 +2001,72 @@ fn head_tail_half(max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ObservationKind, ProjectId, SessionId, WorkspaceId};
+    use crate::{AgentKind, ObservationKind, ProjectId, SessionId, WorkspaceId};
+
+    fn canary() -> String {
+        format!("ghp_{}", "c4n4ry".repeat(6))
+    }
+
+    #[test]
+    fn sealing_a_handoff_scrubs_every_free_text_field() {
+        let token = canary();
+        let sealed = Sanitized::new(
+            NewHandoff {
+                workspace_id: WorkspaceId::new(),
+                project_id: ProjectId::new(),
+                from_session_id: None,
+                from_agent: AgentKind::Codex,
+                to_agent: None,
+                cwd: Some("/tmp/aim".into()),
+                summary: token.clone(),
+                open_questions: vec![token.clone()],
+                next_steps: vec![token.clone()],
+                files_touched: vec![token.clone()],
+                owner_user: None,
+            },
+            &s(),
+        )
+        .into_inner();
+        let text = format!(
+            "{} {:?} {:?} {:?}",
+            sealed.summary, sealed.open_questions, sealed.next_steps, sealed.files_touched
+        );
+        assert!(!text.contains(&token), "{text}");
+        assert_eq!(text.matches("[REDACTED:").count(), 4, "{text}");
+        assert_eq!(sealed.cwd, Some("/tmp/aim".into()));
+    }
+
+    #[test]
+    fn sealing_a_message_edit_scrubs_subject_and_body() {
+        let token = canary();
+        let sealed = Sanitized::new(
+            MessageEdit {
+                subject: Some(token.clone()),
+                body: token.clone(),
+            },
+            &s(),
+        )
+        .into_inner();
+        assert!(!sealed.body.contains(&token));
+        assert!(!sealed.subject.unwrap().contains(&token));
+    }
+
+    #[test]
+    fn scrubbing_capped_text_again_changes_nothing() {
+        let token = canary();
+        for input in [
+            format!("token {token} tail"),
+            format!("GITHUB_TOKEN={token}"),
+            format!("Authorization: Bearer {token}"),
+            format!("postgres://admin:hunter2@db.internal/prod {token}"),
+        ] {
+            let once = s().scrub(&input);
+            for cut in (0..=once.len()).filter(|cut| once.is_char_boundary(*cut)) {
+                let capped = format!("{}…[truncated]", &once[..cut]);
+                assert_eq!(s().scrub(&capped), capped, "cut {cut} of {once}");
+            }
+        }
+    }
 
     fn s() -> Sanitizer {
         Sanitizer::builtin()

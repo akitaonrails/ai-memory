@@ -2480,7 +2480,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: Some(sid),
@@ -2492,7 +2492,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
     store
@@ -2849,7 +2849,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
     // Collateral handoff: lives in `other`, authored by the `doomed` session.
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: other_ws,
             project_id: other_proj,
             from_session_id: Some(sid),
@@ -2861,7 +2861,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2979,7 +2979,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws_a,
             project_id: proj_a,
             from_session_id: Some(sid_a),
@@ -2991,7 +2991,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -3071,7 +3071,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws_b,
             project_id: proj_b1,
             from_session_id: Some(sid_b),
@@ -3083,7 +3083,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -4132,4 +4132,79 @@ async fn concurrent_project_merges_have_one_winner_without_losing_the_page() {
             .total,
         1
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+}
+
+/// A page stored at a path the sanitizer now refuses for new pages (#3279)
+/// still merges into another workspace: the path is already stored, and a
+/// refusal would only leave the source project impossible to merge. A new
+/// page at such a path stays refused.
+#[tokio::test]
+async fn copy_purge_merge_carries_a_stored_credential_path() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(&store, &state.wiki, "src", "proj", "notes/a.md", "body a").await;
+    seed_page(&store, &state.wiki, "dst", "proj", "notes/b.md", "body b").await;
+    let leaky = format!("notes/{}.md", format_args!("ghp_{}", "c4n4ry".repeat(6)));
+
+    let src_ws = store.writer.get_or_create_workspace("src").await.unwrap();
+    let src_proj = store
+        .writer
+        .get_or_create_project(src_ws, "proj", None)
+        .await
+        .unwrap();
+
+    // Attempt: a new page at the path is refused.
+    let refused = state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: src_ws,
+            project_id: src_proj,
+            path: PagePath::new(leaky.clone()).unwrap(),
+            frontmatter: json!({}),
+            body: "body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await;
+    assert!(refused.is_err(), "a new credential path must be refused");
+
+    // A page stored at that path before the rule existed.
+    let stored = state
+        .wiki
+        .abs_path(src_ws, src_proj, &PagePath::new(leaky.clone()).unwrap());
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, "old").unwrap();
+    seed_page(&store, &state.wiki, "src", "proj", &leaky, "stored body").await;
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["moved_via"], "copy-purge", "{body}");
+    let mut dst_paths: Vec<String> = store
+        .reader
+        .list_pages("dst", "proj")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.path)
+        .collect();
+    dst_paths.sort();
+    assert_eq!(dst_paths, vec!["notes/a.md", "notes/b.md", leaky.as_str()]);
 }

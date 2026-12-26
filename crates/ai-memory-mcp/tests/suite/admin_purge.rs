@@ -262,7 +262,7 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
         if label == "doomed" {
             store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id: ws,
                     project_id: proj,
                     from_session_id: Some(sid),
@@ -274,7 +274,7 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
                     next_steps: vec![],
                     files_touched: vec![],
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
         }
@@ -971,7 +971,7 @@ async fn purge_session_dry_run_and_confirmed_purge_both_report_collateral_damage
     // Collateral handoff: lives in `other`, authored by the `owner` session.
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: other,
             from_session_id: Some(sid),
@@ -983,7 +983,7 @@ async fn purge_session_dry_run_and_confirmed_purge_both_report_collateral_damage
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -1117,7 +1117,7 @@ async fn expire_handoffs_with_a_huge_older_than_days_expires_nothing() {
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: None,
@@ -1129,7 +1129,7 @@ async fn expire_handoffs_with_a_huge_older_than_days_expires_nothing() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -1911,7 +1911,7 @@ async fn purge_project_dry_run_and_confirmed_purge_both_report_collateral_damage
     // Collateral handoff: lives in `other`, authored by the `doomed` session.
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: other,
             from_session_id: Some(sid),
@@ -1923,7 +1923,7 @@ async fn purge_project_dry_run_and_confirmed_purge_both_report_collateral_damage
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2398,13 +2398,21 @@ async fn purge_messages_previews_then_removes_only_old_finished_mail() {
         expires_at: None,
         broadcast: false,
     };
-    let old = store.writer.insert_message(send("old")).await.unwrap();
+    let old = store
+        .writer
+        .insert_message(sanitized(send("old")))
+        .await
+        .unwrap();
     store
         .writer
         .cancel_messages(ws, sender, Some(old))
         .await
         .unwrap();
-    let recent = store.writer.insert_message(send("recent")).await.unwrap();
+    let recent = store
+        .writer
+        .insert_message(sanitized(send("recent")))
+        .await
+        .unwrap();
     store
         .writer
         .cancel_messages(ws, sender, Some(recent))
@@ -2412,7 +2420,7 @@ async fn purge_messages_previews_then_removes_only_old_finished_mail() {
         .unwrap();
     store
         .writer
-        .insert_message(send("still pending"))
+        .insert_message(sanitized(send("still pending")))
         .await
         .unwrap();
     rusqlite::Connection::open(store.db_path())
@@ -2533,7 +2541,7 @@ async fn purge_messages_confirm_true_and_dry_run_true_still_only_previews() {
         .unwrap();
     let old = store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: sender,
             from_agent: AgentKind::Other,
@@ -2551,7 +2559,7 @@ async fn purge_messages_confirm_true_and_dry_run_true_still_only_previews() {
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
     store
@@ -2617,4 +2625,9 @@ async fn purge_messages_confirm_true_and_dry_run_true_still_only_previews() {
             .is_none(),
         "{{confirm: true, dry_run: false}} control must delete the eligible finished message"
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

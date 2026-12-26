@@ -421,6 +421,11 @@ fn create_private_file_if_missing(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{
         ActorContext, AgentKind, HandoffAcceptance, HandoffId, HandoffState, LinkTarget,
@@ -3670,12 +3675,12 @@ mod tests {
         };
         let first = store
             .writer
-            .insert_handoff(new_handoff(AgentKind::ClaudeCode))
+            .insert_handoff(sanitized(new_handoff(AgentKind::ClaudeCode)))
             .await
             .unwrap();
         let second = store
             .writer
-            .insert_handoff(new_handoff(AgentKind::Codex))
+            .insert_handoff(sanitized(new_handoff(AgentKind::Codex)))
             .await
             .unwrap();
 
@@ -4954,7 +4959,11 @@ mod tests {
         assert!(
             store
                 .writer
-                .end_session_with_handoff(session_id, None, handoff(other, Some("user:alice")),)
+                .end_session_with_handoff(
+                    session_id,
+                    None,
+                    sanitized(handoff(other, Some("user:alice"))),
+                )
                 .await
                 .is_err(),
             "a mismatched handoff must reject the whole end transition"
@@ -4972,7 +4981,11 @@ mod tests {
         assert!(
             store
                 .writer
-                .end_session_with_handoff(session_id, None, handoff(proj, Some("user:bob")),)
+                .end_session_with_handoff(
+                    session_id,
+                    None,
+                    sanitized(handoff(proj, Some("user:bob"))),
+                )
                 .await
                 .is_err(),
             "a mismatched owner must reject the whole end transition"
@@ -4989,7 +5002,11 @@ mod tests {
 
         store
             .writer
-            .end_session_with_handoff(session_id, None, handoff(proj, Some("user:alice")))
+            .end_session_with_handoff(
+                session_id,
+                None,
+                sanitized(handoff(proj, Some("user:alice"))),
+            )
             .await
             .unwrap();
         let conn = Connection::open(store.db_path()).unwrap();
@@ -9852,7 +9869,7 @@ mod tests {
             .unwrap();
         let id = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -9864,7 +9881,7 @@ mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
@@ -9947,7 +9964,11 @@ mod tests {
             receiving_cwd,
         };
 
-        let first_handoff = store.writer.insert_handoff(insert_handoff()).await.unwrap();
+        let first_handoff = store
+            .writer
+            .insert_handoff(sanitized(insert_handoff()))
+            .await
+            .unwrap();
         let accepted = store
             .writer
             .accept_startup_context(
@@ -9974,7 +9995,11 @@ mod tests {
                 .is_none()
         );
 
-        let second_handoff = store.writer.insert_handoff(insert_handoff()).await.unwrap();
+        let second_handoff = store
+            .writer
+            .insert_handoff(sanitized(insert_handoff()))
+            .await
+            .unwrap();
         let rejected = store
             .writer
             .accept_startup_context(
@@ -10025,7 +10050,7 @@ mod tests {
                 .unwrap();
             store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id,
                     project_id,
                     from_session_id: Some(session_id),
@@ -10037,7 +10062,7 @@ mod tests {
                     next_steps: Vec::new(),
                     files_touched: Vec::new(),
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap()
         }

@@ -19897,6 +19897,11 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     #[test]
     fn hits_without_an_authority_row_are_dropped() {
         use super::{
@@ -21280,7 +21285,7 @@ mod tests {
 
         store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws_b,
                 project_id: proj_b,
                 from_session_id: None,
@@ -21292,12 +21297,12 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws_a,
                 project_id: proj_a,
                 from_session_id: None,
@@ -21309,7 +21314,7 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
 
@@ -21367,7 +21372,7 @@ mod tests {
                 .unwrap();
             let id = store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id,
                     project_id,
                     from_session_id: Some(session_id),
@@ -21379,7 +21384,7 @@ mod tests {
                     next_steps: vec![],
                     files_touched: vec![],
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
             // A SessionEnd baton: its source is over.
@@ -21427,7 +21432,7 @@ mod tests {
         // be swept by automatic-handoff cleanup.
         let manual = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -21439,7 +21444,7 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         store

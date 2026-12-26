@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ai_memory_core::{
-    ActorContext, AutoImproveProposalId, NewPage, PageId, PagePath, ProjectId, Sanitizer,
-    SessionId, Tier, UserId, WorkspaceId,
+    ActorContext, AutoImproveProposalId, MessageEdit, NewPage, PageId, PagePath, ProjectId,
+    Sanitized, Sanitizer, SessionId, Tier, UserId, WorkspaceId,
 };
 use ai_memory_llm::Embedder;
 use ai_memory_store::{
@@ -335,6 +335,10 @@ pub struct Wiki {
     /// tombstones a page whose file vanished — deletions still require
     /// `ai-memory delete-page`, unchanged from before this feature existed.
     reconcile_tombstones_deleted_pages: bool,
+    /// Set only on the handle that copies stored pages into another project
+    /// (`move-project` merge): their paths are already stored, so the
+    /// credential-path refusal for new pages would only strand the source.
+    copies_stored_paths: bool,
 }
 
 /// Key uniquely identifying a page for per-path write serialization.
@@ -368,6 +372,7 @@ impl Wiki {
             reindex_read_barrier: None,
             manifested_scopes: Arc::new(Mutex::new(HashSet::new())),
             reconcile_tombstones_deleted_pages: false,
+            copies_stored_paths: false,
         })
     }
 
@@ -483,7 +488,10 @@ impl Wiki {
             message.from_workspace_id,
             message.from_project_id,
         );
-        let id = self.writer.insert_message(message).await?;
+        let id = self
+            .writer
+            .insert_message(Sanitized::new(message, &self.sanitizer))
+            .await?;
         if let Some(mut ctx) = admission {
             self.describe_queued_message(&mut ctx, id, to_agent, to_session, from_ws, from_proj)
                 .await;
@@ -549,7 +557,15 @@ impl Wiki {
             .await?;
         let saved = self
             .writer
-            .finish_message_edit(to_workspace_id, to_project_id, id, Some((subject, body)))
+            .finish_message_edit(
+                to_workspace_id,
+                to_project_id,
+                id,
+                Some(Sanitized::new(
+                    MessageEdit { subject, body },
+                    &self.sanitizer,
+                )),
+            )
             .await?;
         if saved && let Some(mut ctx) = admission {
             ctx.message_id = Some(id.to_string());
@@ -635,6 +651,16 @@ impl Wiki {
     #[must_use]
     pub fn without_embedder(mut self) -> Self {
         self.embedder = None;
+        self
+    }
+
+    /// Return a handle for copying pages that are already stored to another
+    /// project. A new page path that carries a credential is refused on every
+    /// other handle; here the path comes from an existing row, so refusing it
+    /// would only leave the source project impossible to merge.
+    #[must_use]
+    pub fn for_stored_page_copy(mut self) -> Self {
+        self.copies_stored_paths = true;
         self
     }
 
@@ -1773,6 +1799,32 @@ impl Wiki {
     fn inspect_workspace_tree(&self, workspace_id: WorkspaceId) -> WikiResult<()> {
         let root = workspace_path(&self.root, workspace_id, Prepare::Inspect)?;
         crate::confinement::inspect_tree_if_present(&root)
+    }
+
+    /// Refuse to create a page whose path carries a credential. A path cannot
+    /// be redacted the way a body can, and it reaches rows, file names and git.
+    ///
+    /// A page already on disk stays writable, so a path stored before a rule
+    /// existed (or a false positive) does not freeze it. The error never
+    /// repeats the path.
+    fn refuse_credential_path(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+    ) -> WikiResult<()> {
+        let markers = |text: &str| text.matches("[REDACTED:").count();
+        let raw = path.as_str();
+        if self.copies_stored_paths
+            || markers(&self.sanitizer.scrub(raw)) <= markers(raw)
+            || self.abs_path(workspace_id, project_id, path).is_file()
+        {
+            return Ok(());
+        }
+        Err(ai_memory_core::MemoryError::InvalidPagePath(
+            "the path contains a credential; choose another path".into(),
+        )
+        .into())
     }
 
     fn confined_page_path(
@@ -3032,6 +3084,7 @@ impl Wiki {
             .ok_or_else(|| ai_memory_wiki_error("auto-improve proposal not found in scope"))?;
 
         let path = detail.summary.target_path.clone();
+        self.refuse_credential_path(workspace_id, project_id, &path)?;
         path.ensure_portable()?;
         refuse_scope_manifest(&path)?;
         self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
@@ -3964,6 +4017,7 @@ impl Wiki {
         // Reject any path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
         for req in &requests {
+            self.refuse_credential_path(req.workspace_id, req.project_id, &req.path)?;
             req.path.ensure_portable()?;
             refuse_scope_manifest(&req.path)?;
             self.confined_page_path(
@@ -4371,6 +4425,7 @@ impl Wiki {
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
         cap_to_prior_lineage: bool,
     ) -> WikiResult<ConditionalWrite> {
+        self.refuse_credential_path(req.workspace_id, req.project_id, &req.path)?;
         self.confined_page_path(
             req.workspace_id,
             req.project_id,
@@ -13861,5 +13916,76 @@ mod tests {
             "at least one concurrent commit must record the pending page writes"
         );
         rt.block_on(store.close());
+    }
+
+    #[tokio::test]
+    async fn a_new_page_path_carrying_a_credential_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        let leaky = format!("notes/{token}.md");
+        let page = |path: &str| req(ws, proj, path, "body", serde_json::json!({}));
+
+        for error in [
+            wiki.write_page(page(&leaky)).await.unwrap_err(),
+            wiki.apply_batch(vec![page("notes/fine.md"), page(&leaky)])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_))
+                ),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(&token), "{error}");
+        }
+        for path in ["notes/fine.md", leaky.as_str()] {
+            let path = PagePath::new(path).unwrap();
+            assert!(!wiki.abs_path(ws, proj, &path).exists(), "nothing written");
+        }
+
+        // A path that names a credential without carrying one is admitted.
+        for path in [
+            "notes/password-reset-flow.md",
+            "docs/token-bucket.md",
+            "notes/api_key-rotation.md",
+            "gotchas/AWS_SECRET_ACCESS_KEY.md",
+            "procedures/rotate-the-SECRET_KEY_BASE.md",
+            "notes/ghp_tokens-explained.md",
+        ] {
+            wiki.write_page(page(path)).await.unwrap();
+        }
+
+        // A path stored before the rule existed stays writable, and a
+        // deleted one can be restored from its checkpoint.
+        let stored = wiki.abs_path(ws, proj, &PagePath::new(leaky.clone()).unwrap());
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "old").unwrap();
+        wiki.write_page(page(&leaky)).await.unwrap();
+        let leaky_path = PagePath::new(leaky.clone()).unwrap();
+        let rev = wiki.commit_all("stored").unwrap().unwrap().to_string();
+        assert!(
+            wiki.delete_page(ws, proj, &leaky_path, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(!stored.exists());
+        wiki.restore_page_from_checkpoint(ws, proj, leaky_path, &rev)
+            .await
+            .unwrap();
+        assert!(stored.is_file());
     }
 }
