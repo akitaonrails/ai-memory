@@ -265,10 +265,10 @@ operator cannot read your receipt even by naming your session.
 Many messages are status notices that go stale within hours ("main is now
 `<sha>`", "the review finished"). Set `expires_at` on `memory_message_send`
 (CLI `--expires-at`, `/messages/send` `expires_at`) to end delivery at a given
-instant. It takes the same values as a page's `expires_at`: an RFC 3339
-instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. The value
-must be in the future; a past or unparseable one is refused and nothing is
-queued.
+instant. Like a page, it accepts an RFC 3339
+instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. Include
+`Z` or a numeric offset whenever you give a time, for example
+`2030-06-30T12:00:00-03:00`. A past or invalid expiry queues nothing.
 
 From that instant the message:
 

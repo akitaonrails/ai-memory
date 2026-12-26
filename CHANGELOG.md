@@ -17,6 +17,10 @@ version in [`docs/changelog/`](docs/changelog/):
   server's wiki file and index disagree about its pin. Deleting a page
   pinned in either place now requires `--prefer repo`. (#3281)
 
+- Fixed page writes and message sends silently extending a time without a
+  UTC offset to the end of the day. New deadlines that include a time now
+  require an offset. Bare dates still expire at the end of the UTC day. (#3282)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

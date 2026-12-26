@@ -6616,10 +6616,12 @@ impl AiMemoryServer {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            && ai_memory_core::parse_expires_at_instant(expires_at).is_none()
+            && ai_memory_core::page::parse_expires_at_input(expires_at).is_none()
         {
             return Err(McpError::invalid_params(
-                format!("invalid expires_at (want RFC3339 or YYYY-MM-DD): {expires_at}"),
+                format!(
+                    "invalid expires_at (want RFC3339 with Z or an offset, or YYYY-MM-DD): {expires_at}"
+                ),
                 None,
             ));
         }
@@ -7174,10 +7176,10 @@ impl AiMemoryServer {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                if ai_memory_core::parse_expires_at_instant(expires_at).is_none() {
+                if ai_memory_core::page::parse_expires_at_input(expires_at).is_none() {
                     return Err(McpError::invalid_params(
                         format!(
-                            "invalid pages[{index}].expires_at (want RFC3339 or YYYY-MM-DD): {expires_at}"
+                            "invalid pages[{index}].expires_at (want RFC3339 with Z or an offset, or YYYY-MM-DD): {expires_at}"
                         ),
                         None,
                     ));
@@ -24521,6 +24523,39 @@ mod tests {
         assert!(duplicate.message.contains("duplicate batch path"));
     }
 
+    #[tokio::test]
+    async fn memory_write_pages_batch_rejects_expiry_without_an_offset() {
+        let (tmp, store, server, ws, project) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
+        let first = batch_entry("imported/a.md", "# A", true, None);
+        let mut second = batch_entry("imported/b.md", "# B", true, None);
+        second.expires_at = Some("2099-07-01T08:00:00".into());
+        let err = server
+            .memory_write_pages_batch(
+                Parameters(BatchWritePagesArgs {
+                    cwd: None,
+                    workspace: Some("default".into()),
+                    project: None,
+                    project_id: Some(project.to_string()),
+                    pages: vec![first, second],
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("pages[1].expires_at"), "{err:?}");
+        assert!(err.message.contains("offset"), "{err:?}");
+        assert!(
+            store
+                .reader
+                .existing_latest_paths(ws, project, vec!["imported/a.md".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// A batch entry whose `expected_page_id` is blank is refused for that
     /// reason, the way a single write is, and nothing is written.
     #[tokio::test]
@@ -24629,6 +24664,7 @@ mod tests {
             })).unwrap()), OptionalParts(test_parts_default()),
         ).await.unwrap();
         for metadata in [
+            serde_json::json!({"expires_at": "2099-06-30T12:00:00"}),
             serde_json::json!({"entities": ["x".repeat(65)]}),
             serde_json::json!({"entities": [format!("{}      ", "x".repeat(60))]}),
             serde_json::json!({"entities": vec!["entity"; 11]}),
