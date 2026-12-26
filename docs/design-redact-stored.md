@@ -133,6 +133,15 @@ it and updates it in one transaction, so a capture waits at most for one
 batch and no compare-and-swap is needed. A preview runs the same scan on the
 reader pool and never touches the writer.
 
+A batch also stops once its rows hold 32 MiB of text, measured with
+`length()` before the rows are loaded, and always takes at least one row. A
+superseded pre-2.1.1 ledger version can be hundreds of megabytes, so 256 such
+rows would otherwise be loaded at once.
+
+A version whose only match is in its frontmatter keeps its title and body.
+The CJK update triggers leave its derived row alone in that case, so the
+rewrite re-indexes CJK only when the title or body changed.
+
 Each batch commits on its own. A run that stops part way (a crash, a
 restart, an error) leaves every committed batch redacted and every other row
 as it was. Rerunning is the recovery: rows already redacted no longer match,

@@ -261,6 +261,19 @@ pub enum Command {
     /// Prints what it would remove and changes nothing unless `--confirm` is
     /// passed. See also `ai-memory status` for the reclaimable figure.
     ReclaimLedgerVersions(ReclaimLedgerVersionsArgs),
+    /// Find and redact credentials already stored, with the current sanitizer rules.
+    ///
+    /// A sanitizer rule added after a credential was captured only protects new
+    /// writes. `redact --rescrub` applies the server's current rules to stored
+    /// observations, handoffs, messages, workstream events, retrieval history
+    /// and every page version, and reports where they match: counts by table
+    /// and kind, session ids and page paths, never the value.
+    ///
+    /// Nothing changes unless `--confirm` is passed. Live pages are rewritten
+    /// through the wiki, so each one gets a new version and a git checkpoint.
+    /// Git history, hook ledger files and backups keep their copies; see
+    /// docs/lifecycle-ops.md. Rotate the credential either way.
+    Redact(RedactArgs),
     /// Snapshot wiki/, db/, and an in-data-dir config.toml into a gzipped tarball.
     ///
     /// This is not a complete host-migration archive: root/hook credentials,
@@ -1712,6 +1725,32 @@ pub struct ReclaimLedgerVersionsArgs {
     /// database's own size, so it is opt-in.
     #[arg(long)]
     pub compact: bool,
+}
+
+/// Arguments for `redact`.
+#[derive(Debug, Args)]
+pub struct RedactArgs {
+    /// Re-apply the server's current sanitizer rules to text already stored.
+    /// Required: it names what to redact.
+    #[arg(long, required = true)]
+    pub rescrub: bool,
+    /// Workspace name, together with `--project`. Without both, every project.
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// Project name, together with `--workspace`.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Reviewed text to keep from redaction in this run, like a
+    /// `[sanitize].allowlist` entry. Repeatable; needs the root bearer.
+    #[arg(long = "allow-text")]
+    pub allow_text: Vec<String>,
+    /// Rewrite the stored text. Without this the command only reports what it
+    /// would change.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Print the server's report as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `purge-project`.

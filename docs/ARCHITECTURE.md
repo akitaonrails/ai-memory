@@ -1261,7 +1261,7 @@ message                     doctor               backfill
 project                     reclaim-ledger-versions  repair-split
 repair-backfill-timestamps  server               backup-agents
 restore-agents              profile              setup
-healthcheck                 disconnect-profile
+healthcheck                 disconnect-profile   redact
 ```
 
 Run `ai-memory --help` for the full tree.
@@ -1314,6 +1314,15 @@ new installs got one; see [`[auth]` root bearer](#auth-root-bearer).
 
 `auto-improve-report` is read-only by default; `--stage` creates one pending
 telemetry report page for audit/approval without staging learning-memory edits.
+
+`redact --rescrub` re-applies the server's current sanitizer to stored text
+(#3279, `POST /admin/redact`, [`design-redact-stored.md`](design-redact-stored.md)).
+It previews unless `--confirm` is passed. Observations, handoffs, agent
+messages, workstream events, retrieval history and superseded page versions are
+rewritten in place in `rowid` batches, one writer transaction each, so the FTS
+triggers and the CJK re-index commit with the rows; live pages are rewritten
+from their file through `Wiki::write_page_if`. The report lists counts, kinds
+and locations, never the matched text.
 
 `reclaim-ledger-versions` drops the superseded versions of the raw hook event
 ledger that the pre-2.1.1 indexer left behind (#660). It is a dry run unless

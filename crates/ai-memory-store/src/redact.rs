@@ -357,22 +357,40 @@ fn uuid_text(bytes: &[u8]) -> String {
     uuid::Uuid::from_slice(bytes).map_or_else(|_| "?".to_string(), |id| id.to_string())
 }
 
-fn select_sql(spec: &Spec) -> String {
-    let columns: Vec<String> = spec
-        .columns
-        .iter()
-        .map(|c| format!("t.{}", c.name()))
-        .collect();
-    let mut sql = format!(
-        "SELECT t.rowid, {}, {}, {}, {}",
-        spec.workspace,
-        spec.project,
-        spec.record,
-        columns.join(", ")
-    );
-    if spec.pages {
-        sql.push_str(", t.is_latest, t.id, t.path_search");
-    }
+/// Text a batch may load at once, summed over its columns. A superseded
+/// pre-2.1.1 hook ledger version can hold hundreds of megabytes, so a row
+/// count alone does not bound a batch's memory. A batch always takes at least
+/// one row, whatever its size.
+const BATCH_TEXT_BUDGET: i64 = 32 * 1024 * 1024;
+
+/// The batch query, or with `sizes` its cheap twin that returns each row's
+/// `rowid` and total text length so the batch can be cut to the budget first.
+fn select_sql(spec: &Spec, sizes: bool) -> String {
+    let mut sql = if sizes {
+        let lengths: Vec<String> = spec
+            .columns
+            .iter()
+            .map(|c| format!("coalesce(length(t.{}), 0)", c.name()))
+            .collect();
+        format!("SELECT t.rowid, {}", lengths.join(" + "))
+    } else {
+        let columns: Vec<String> = spec
+            .columns
+            .iter()
+            .map(|c| format!("t.{}", c.name()))
+            .collect();
+        let mut sql = format!(
+            "SELECT t.rowid, {}, {}, {}, {}",
+            spec.workspace,
+            spec.project,
+            spec.record,
+            columns.join(", ")
+        );
+        if spec.pages {
+            sql.push_str(", t.is_latest, t.id, t.path_search");
+        }
+        sql
+    };
     sql.push_str(&format!(
         " FROM {} WHERE (?1 IS NULL OR t.rowid > ?1) AND (?3 IS NULL OR ({}))",
         spec.from, spec.scope
@@ -401,15 +419,35 @@ struct PageRow {
     path_search: String,
 }
 
-fn read_rows(conn: &Connection, spec: &Spec, batch: &RedactBatch) -> StoreResult<Vec<Row>> {
-    let sql = select_sql(spec);
-    let mut stmt = conn.prepare_cached(&sql)?;
+/// Read the next batch, cut to [`BATCH_TEXT_BUDGET`]. The flag says whether
+/// rows may remain after it.
+fn read_rows(conn: &Connection, spec: &Spec, batch: &RedactBatch) -> StoreResult<(Vec<Row>, bool)> {
     let (ws, proj) = match batch.scope {
         Some((ws, proj)) => (Some(ws.as_bytes().to_vec()), Some(proj.as_bytes().to_vec())),
         None => (None, None),
     };
-    let limit = i64::from(batch.limit.max(1));
-    let args: [&dyn ToSql; 4] = [&batch.after, &limit, &ws, &proj];
+    let requested = i64::from(batch.limit.max(1));
+    let sizes: Vec<i64> = {
+        let mut stmt = conn.prepare_cached(&select_sql(spec, true))?;
+        let args: [&dyn ToSql; 4] = [&batch.after, &requested, &ws, &proj];
+        stmt.query_map(&args[..], |row| row.get::<_, i64>(1))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut take: i64 = 0;
+    let mut loaded: i64 = 0;
+    for size in &sizes {
+        if take > 0 && loaded.saturating_add(*size) > BATCH_TEXT_BUDGET {
+            break;
+        }
+        loaded = loaded.saturating_add(*size);
+        take += 1;
+    }
+    let more = sizes.len() as i64 == requested || take < sizes.len() as i64;
+    if take == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let mut stmt = conn.prepare_cached(&select_sql(spec, false))?;
+    let args: [&dyn ToSql; 4] = [&batch.after, &take, &ws, &proj];
     let width = spec.columns.len();
     let rows = stmt.query_map(&args[..], |row| {
         let record = match spec.record_kind {
@@ -440,7 +478,7 @@ fn read_rows(conn: &Connection, spec: &Spec, batch: &RedactBatch) -> StoreResult
             page,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    Ok((rows.collect::<Result<_, _>>()?, more))
 }
 
 /// Whether a live page row is a hook event ledger: the filename shape *and*
@@ -471,12 +509,10 @@ pub fn redact_stored_batch(
     apply: bool,
 ) -> StoreResult<RedactBatchOutcome> {
     let spec = batch.table.spec();
-    let rows = read_rows(conn, spec, batch)?;
+    let (rows, more) = read_rows(conn, spec, batch)?;
     let mut outcome = RedactBatchOutcome {
         rows_scanned: rows.len() as u64,
-        next_after: (rows.len() as u64 >= u64::from(batch.limit.max(1)))
-            .then(|| rows.last().map(|r| r.rowid))
-            .flatten(),
+        next_after: more.then(|| rows.last().map(|r| r.rowid)).flatten(),
         ..RedactBatchOutcome::default()
     };
     let apply = apply && batch.table != RedactTable::LivePages;
@@ -618,22 +654,39 @@ fn rewrite_row(
     }
     conn.execute(&sql, &args[..])?;
 
+    // Both CJK-indexed tables put `title` and `body` first. Their update
+    // triggers drop the derived row only when one of those changed, so only
+    // then is there a row to put back; the explicit delete keeps the insert
+    // safe whichever way a trigger is written.
+    let text_changed = changed.iter().any(|(i, _)| *i < 2);
     match spec.table {
-        "observations" => crate::ops::index_observation_cjk(
-            conn,
-            row.rowid,
-            final_value(0).unwrap_or_default(),
-            final_value(1).unwrap_or_default(),
-        )?,
-        "pages" => {
-            let path_search = row.page.as_ref().map_or("", |p| p.path_search.as_str());
-            crate::ops::index_page_cjk(
+        "observations" if text_changed => {
+            conn.execute(
+                "DELETE FROM observations_cjk_fts WHERE rowid = ?1",
+                params![row.rowid],
+            )?;
+            crate::ops::index_observation_cjk(
                 conn,
                 row.rowid,
                 final_value(0).unwrap_or_default(),
                 final_value(1).unwrap_or_default(),
-                path_search,
             )?;
+        }
+        "pages" => {
+            if text_changed {
+                let path_search = row.page.as_ref().map_or("", |p| p.path_search.as_str());
+                conn.execute(
+                    "DELETE FROM pages_cjk_fts WHERE rowid = ?1",
+                    params![row.rowid],
+                )?;
+                crate::ops::index_page_cjk(
+                    conn,
+                    row.rowid,
+                    final_value(0).unwrap_or_default(),
+                    final_value(1).unwrap_or_default(),
+                    path_search,
+                )?;
+            }
             // The vectors were computed from the unredacted text.
             if let Some(page) = &row.page {
                 conn.execute(

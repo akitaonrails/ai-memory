@@ -531,3 +531,80 @@ async fn only_a_real_ledger_live_row_is_redacted_in_place() {
     assert_eq!(live.hits.len(), 1);
     assert_eq!(live.hits[0].record, "log-2026-10.md");
 }
+
+/// A version whose only match is in its frontmatter keeps its title and body,
+/// so the CJK triggers leave its derived row alone; re-inserting one anyway
+/// failed the batch on the row's primary key.
+#[tokio::test]
+async fn a_frontmatter_only_redaction_keeps_the_cjk_row_and_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store, "default", "alpha").await;
+    put_page(&store, ws, proj, "notes/meta.md", "clean v1").await;
+    put_page(&store, ws, proj, "notes/meta.md", "clean v2").await;
+
+    let out = walk(&store, RedactTable::PageHistory, None, true, 10).await;
+    assert_eq!(out.rows_redacted, 1);
+    let (fm, cjk): (String, i64) = raw(&store)
+        .query_row(
+            "SELECT frontmatter_json, \
+               (SELECT count(*) FROM pages_cjk_fts f WHERE f.rowid = pages.rowid) \
+             FROM pages WHERE is_latest = 0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        !fm.contains(CANARY) && fm.contains("[REDACTED:custom]"),
+        "{fm}"
+    );
+    assert_eq!(cjk, 1);
+}
+
+/// Megabytes of text, so the slow tier.
+mod slow {
+    use super::*;
+
+    /// A row count alone does not bound a batch: one superseded ledger
+    /// version can be hundreds of megabytes. A batch stops at its text
+    /// budget (but always takes one row) and the walk still reaches every
+    /// row after it.
+    #[tokio::test]
+    async fn a_batch_stops_at_its_text_budget_and_the_walk_still_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = scope(&store, "default", "alpha").await;
+        let big = "x".repeat(33 * 1024 * 1024);
+        put_page(&store, ws, proj, "notes/big.md", &big).await;
+        put_page(&store, ws, proj, "notes/big.md", "now small").await;
+        put_page(&store, ws, proj, "notes/deploy.md", &format!("v1 {CANARY}")).await;
+        put_page(&store, ws, proj, "notes/deploy.md", "v2 clean").await;
+
+        let first = store
+            .reader
+            .redact_stored_preview(
+                RedactBatch {
+                    table: RedactTable::PageHistory,
+                    scope: None,
+                    after: None,
+                    limit: 256,
+                },
+                new_rule(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first.rows_scanned, 1,
+            "the oversized version fills a batch alone"
+        );
+        assert!(first.next_after.is_some(), "and the walk goes on");
+
+        let all = walk(&store, RedactTable::PageHistory, None, true, 256).await;
+        // Both history versions carry the canary in their frontmatter: the
+        // big one, and the one after it that the walk must still reach.
+        assert_eq!(
+            all.rows_redacted, 2,
+            "the canary after the big row is reached"
+        );
+    }
+}

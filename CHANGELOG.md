@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `ai-memory redact --rescrub` (`POST /admin/redact`), which applies the
+  server's current sanitizer rules to text already stored, so a credential
+  captured before a rule existed can be removed without deleting the page,
+  session or project that holds it. It previews by default, listing counts per
+  table, redaction kinds, session ids and page paths but never the value, and
+  rewrites only with `--confirm`. It covers observations, handoffs, agent
+  messages, workstream events, retrieval history and every page version: live
+  pages get a new version through the wiki, older versions are redacted in
+  place. Git history, ledger files and backups are not rewritten; see
+  `docs/lifecycle-ops.md`. Root-only on a multi-user server. (#3279)
+
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)
