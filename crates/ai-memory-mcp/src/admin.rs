@@ -3423,6 +3423,7 @@ async fn stage_auto_improve_report(
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(session_id),
@@ -3565,6 +3566,7 @@ async fn handle_auto_improve_report(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -3691,6 +3693,7 @@ async fn handle_curator(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: state.wiki.sanitizer().clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -10108,11 +10111,21 @@ struct CreateUserRequest {
     role: Option<ai_memory_core::UserRole>,
 }
 
+/// Distinguish an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) so PATCH requests can clear optional user fields.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchUserRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     email: Option<Option<String>>,
     #[serde(default)]
     role: Option<ai_memory_core::UserRole>,
@@ -10299,10 +10312,17 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    // Same rules as creating a user; `Some(None)` is an explicit clear.
+    let name = req.name.map(ai_memory_core::normalize_user_name);
+    let email = req
+        .email
+        .map(ai_memory_core::normalize_user_email)
+        .transpose()
+        .map_err(|e| validation_error(e.to_string()))?;
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
-        .patch_user(user.id, req.name, req.email, req.role)
+        .patch_user(user.id, name, email, req.role)
         .await
         .map_err(map_user_store_err)?;
     let user = state
@@ -10406,6 +10426,7 @@ async fn handle_create_api_credential(
     Json(req): Json<CreateApiCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
     let pepper = require_pepper(&state)?;
     let user = lookup_user_by_username(&state, &req.username).await?;
     let token = ai_memory_store::generate_api_key().map_err(|e| internal_err(e.to_string()))?;
@@ -10416,7 +10437,7 @@ async fn handle_create_api_credential(
         .create_api_credential(
             ai_memory_core::ApiCredentialId::new(),
             user.id,
-            req.label,
+            label.to_owned(),
             token_hash,
             Some(preview),
         )
@@ -14226,6 +14247,7 @@ mod tests {
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -15626,6 +15648,7 @@ mod tests {
             let staged = store
                 .writer
                 .stage_auto_improve_run(StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -20219,6 +20242,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_api_credential_validates_and_trims_label() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        let resp = post_create_human_user(&router, "root-token", user).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let uri = "/admin/api-credentials";
+        for label in ["", " \t ", &"x".repeat(129), &"é".repeat(129)] {
+            let req = serde_json::json!({"username": "alice", "label": label});
+            let (status, res) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                res["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+            assert!(res.get("token").is_none());
+        }
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["credentials"].as_array().unwrap().is_empty());
+
+        let req = serde_json::json!({"username": "alice", "label": "  laptop  "});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], "laptop");
+        assert!(created["token"].as_str().unwrap().starts_with("aim_"));
+
+        let max_label = "é".repeat(128);
+        let req = serde_json::json!({"username": "alice", "label": max_label.as_str()});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], max_label);
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let labels: Vec<&str> = listed["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"laptop"));
+        assert!(labels.contains(&max_label.as_str()));
+    }
+
+    #[tokio::test]
     async fn rotate_api_credential_issues_a_distinct_secret() {
         let (_tmp, router) = user_admin_test_router("root-token");
         let _ = post_create_human_user(
@@ -20470,6 +20541,97 @@ mod tests {
                 .contains("last recoverable root"),
             "409 body must surface the store InvalidState mapping; got {json:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_user_clears_null_fields_and_validates_name_and_email() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let send_patch = async |user: &str, body: serde_json::Value| {
+            let resp = patch_user(&router, "root-token", user, body).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        };
+        for user in [
+            serde_json::json!({
+                "username": "alice",
+                "name": "Alice Smith",
+                "email": "alice@example.com"
+            }),
+            serde_json::json!({
+                "username": "bob",
+                "email": "bob@example.com"
+            }),
+        ] {
+            let created = post_create_human_user(&router, "root-token", user).await;
+            assert_eq!(created.status(), StatusCode::OK);
+        }
+
+        // Omitting name and email keeps the stored values intact.
+        let body = serde_json::json!({"role": "root"});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice Smith");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+        assert_eq!(json["user"]["role"], "root");
+
+        // Explicit JSON nulls clear the fields as `user patch --name ""` expects.
+        let body = serde_json::json!({"name": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        let body = serde_json::json!({"email": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Non-empty strings are trimmed, and emails are lowercased.
+        let body = serde_json::json!({
+            "name": "  Alice  ",
+            "email": "  Alice@Example.COM  "
+        });
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        // Blank strings normalize to NULL so multiple users do not collide on "".
+        let body = serde_json::json!({"name": "   ", "email": "   "});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert!(json["user"]["email"].is_null());
+
+        let body = serde_json::json!({"email": ""});
+        let (status, json) = send_patch("bob", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Invalid emails are rejected with 400 and leave the stored value intact.
+        let body = serde_json::json!({"email": "alice@example.com"});
+        let (status, _) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in [
+            "not-an-email",
+            "a@b@c",
+            "a b@example.com",
+            "alice\n@example.com",
+            too_long.as_str(),
+        ] {
+            let body = serde_json::json!({"email": bad});
+            let (status, _) = send_patch("alice", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        let body = serde_json::json!({});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["email"], "alice@example.com");
     }
 
     #[tokio::test]

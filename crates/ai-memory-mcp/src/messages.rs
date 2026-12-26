@@ -76,8 +76,10 @@ fn caller_from_auth(level: Option<AuthLevel>, viewer: Viewer) -> ScopeCaller {
     ScopeCaller::from_auth(level, viewer.map(|Extension(viewer)| viewer))
 }
 
-/// Look up an existing scope and check the caller's grant on it. A write is
-/// decided on the writer's connection so it cannot race a grant change.
+/// Look up an existing scope and check the caller's grant on it, failing fast.
+/// This check alone cannot hold for the write that follows, which is a later
+/// writer command; that write goes through [`WriterHandle::for_caller`], which
+/// re-checks the grant as it runs.
 async fn authorized_scope(
     state: &MessageState,
     workspace: &str,
@@ -133,8 +135,10 @@ fn admission_refused(operation: &str, error: impl std::fmt::Display) -> Reply {
 }
 
 /// An `InvalidState` is the full-inbox rejection: a caller error, not a fault.
+/// A `Forbidden` is a grant revoked mid-request: the refusal, not a fault.
 fn store_err(error: StoreError) -> Reply {
     match error {
+        StoreError::Forbidden(reason) => (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))),
         StoreError::InvalidState(msg) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
         other => internal_err(other.to_string()),
     }
@@ -527,6 +531,13 @@ pub(crate) async fn send(
     let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
     let id = state
         .writer
+        .for_caller(
+            caller,
+            &[
+                (from_ws, from_proj, ProjectAccess::Read),
+                (to_ws, to_proj, ProjectAccess::Write),
+            ],
+        )
         .insert_message(message)
         .await
         .map_err(store_err)?;
@@ -635,7 +646,10 @@ pub(crate) async fn pop(
         claiming_environment,
         claiming_user,
     };
-    match state.writer.pop_message(claim, specific_id).await {
+    let writer = state
+        .writer
+        .for_caller(caller, &[(ws, proj, ProjectAccess::Write)]);
+    match writer.pop_message(claim, specific_id).await {
         Ok(Some(message)) => {
             if let Some(ctx) = admission.as_ref() {
                 state.wiki.notify_operation_observers(ctx);
@@ -697,13 +711,28 @@ pub(crate) async fn cancel(
         .map_err(|e| admission_refused("cancel", e))?;
     let cancelled = state
         .writer
+        .for_caller(caller, &[(ws, proj, ProjectAccess::Write)])
         .cancel_messages(ws, proj, specific_id)
         .await
-        .map_err(|e| internal_err(e.to_string()))?;
+        .map_err(store_err)?;
     if cancelled > 0
         && let Some(ctx) = admission.as_ref()
     {
         state.wiki.notify_operation_observers(ctx);
     }
     Ok((StatusCode::OK, Json(json!({ "cancelled": cancelled }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grant_revoked_mid_request_answers_forbidden() {
+        let (status, Json(body)) = store_err(StoreError::Forbidden("grant revoked"));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "grant revoked" }));
+        let (status, _) = store_err(StoreError::MalformedRecord("row".into()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

@@ -33,6 +33,7 @@ mod agent_messages_webhook;
 mod autoscope_multiuser;
 mod code_stale_lint;
 mod dual_key_scope;
+mod grant_revoked_mid_request;
 mod handoff_admission;
 mod handoff_identity;
 mod launch_scope_fallback;

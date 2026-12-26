@@ -123,8 +123,8 @@ pub use user::{
     ApiCredential, EXTERNAL_API_KEY_PREFIX, MAX_EMAIL_LEN, MAX_HUMAN_PASSWORD_BYTES,
     MAX_USERNAME_LEN, MIN_HUMAN_PASSWORD_BYTES, NATIVE_API_KEY_PREFIX, NewUser,
     OAUTH_ACCESS_TOKEN_PREFIX, OAUTH_CODE_PREFIX, OAUTH_REFRESH_TOKEN_PREFIX,
-    SESSION_SECRET_PREFIX, User, UserRole, validate_email, validate_human_password,
-    validate_username,
+    SESSION_SECRET_PREFIX, User, UserRole, normalize_user_email, normalize_user_name,
+    validate_email, validate_human_password, validate_username,
 };
 pub use workstream::{
     AttachedSessionState, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,

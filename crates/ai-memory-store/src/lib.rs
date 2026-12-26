@@ -831,6 +831,7 @@ mod tests {
         proposals: Vec<NewAutoImproveProposal>,
     ) -> StageAutoImproveRun {
         StageAutoImproveRun {
+            sanitizer: Sanitizer::builtin(),
             workspace_id: ws,
             project_id: proj,
             session_id: None,
@@ -5678,6 +5679,7 @@ mod tests {
         store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(reviewed_after_watermark),

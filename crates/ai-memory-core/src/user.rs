@@ -199,24 +199,33 @@ impl NewUser {
         self.username = self.username.trim().to_string();
         validate_username(&self.username)?;
 
-        if let Some(name) = self.name.as_mut() {
-            *name = name.trim().to_string();
-        }
-        if self.name.as_deref() == Some("") {
-            self.name = None;
-        }
-
-        if let Some(email) = self.email.as_mut() {
-            *email = email.trim().to_lowercase();
-        }
-        match self.email.as_deref() {
-            Some("") => self.email = None,
-            Some(e) => validate_email(e)?,
-            None => {}
-        }
-
+        self.name = normalize_user_name(self.name.take());
+        self.email = normalize_user_email(self.email.take())?;
         Ok(())
     }
+}
+
+/// A user's display name as it is stored: trimmed, and `None` when blank.
+#[must_use]
+pub fn normalize_user_name(name: Option<String>) -> Option<String> {
+    name.map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// A user's email as it is stored: trimmed, lowercased, `None` when blank,
+/// and otherwise passing [`validate_email`].
+///
+/// # Errors
+/// [`MemoryError::InvalidEmail`] when a non-blank email fails the check.
+pub fn normalize_user_email(email: Option<String>) -> Result<Option<String>, MemoryError> {
+    let Some(email) = email.map(|email| email.trim().to_lowercase()) else {
+        return Ok(None);
+    };
+    if email.is_empty() {
+        return Ok(None);
+    }
+    validate_email(&email)?;
+    Ok(Some(email))
 }
 
 /// Validate a username after trim. Rules — kept minimal per the v0.8

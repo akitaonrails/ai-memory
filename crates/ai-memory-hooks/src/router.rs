@@ -17,7 +17,7 @@ use ai_memory_core::{
     ActiveProject, ActorKey, AgentKind, DEFAULT_WORKSPACE_NAME, FilePathOutcome, Handoff,
     IdentityKey, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedRunId, MidSessionRouting, NewHandoff,
     NewObservation, NewSession, NewSessionUsage, ObservationKind, PageId, PagePath, ProjectId,
-    Sanitized, Sanitizer, SessionId, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
+    Sanitized, Sanitizer, SessionId, TokenCall, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
     truncate_utf8_bytes, truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around,
 };
 use ai_memory_store::{
@@ -2354,6 +2354,21 @@ fn inspect_capture_envelope(env: HookEnvelope) -> Option<HookEnvelope> {
     Some(env)
 }
 
+/// Token calls to carry over into a metadata-only body. The client advances its
+/// transcript cursor once the event is spooled, so a call dropped here is never
+/// sent again. Rebuilding each call from its type keeps an undeclared field,
+/// which could hold tool content, out of the replacement.
+fn content_free_usage_calls(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    let calls: Vec<TokenCall> = raw
+        .get("_ai_memory_usage_calls")?
+        .as_array()?
+        .iter()
+        .take(256)
+        .filter_map(|value| TokenCall::deserialize(value).ok())
+        .collect();
+    (!calls.is_empty()).then(|| serde_json::json!(calls))
+}
+
 /// Validate and rebuild a client-stripped metadata body without attempting to
 /// recover its intentionally omitted tool arguments. Invalid stripped shapes
 /// are dropped rather than risking retention of an unallowlisted field.
@@ -2403,6 +2418,9 @@ fn metadata_only_protocol_envelope(
         serde_json::json!(canonical_tool_name(protocol.tool_family())),
     );
     raw.insert("_ai_memory_capture".into(), serde_json::json!(protocol));
+    if let Some(calls) = content_free_usage_calls(&env.raw) {
+        raw.insert("_ai_memory_usage_calls".into(), calls);
+    }
     env.title_hint = Some(canonical_tool_name(protocol.tool_family()).into());
     env.body_excerpt = metadata_summary_with_outcome(
         env.event,
@@ -2502,6 +2520,9 @@ fn metadata_envelope(
             serde_json::json!(canonical_tool_name(protocol.tool_family())),
         );
         object.insert("_ai_memory_capture".into(), serde_json::json!(protocol));
+        if let Some(calls) = content_free_usage_calls(&env.raw) {
+            object.insert("_ai_memory_usage_calls".into(), calls);
+        }
     }
     // These were extracted from the pre-replacement raw body. Clearing them is
     // essential: normal extraction must never retain a removed payload.
@@ -36567,6 +36588,82 @@ pub(crate) mod tests {
             "Scrub the complete label before bounding it"
         );
         assert!(public.tools[0].name.chars().count() <= 64);
+    }
+
+    /// A metadata-only event still carries the token calls the client read
+    /// before it, and the client does not send them again. Both rebuilds keep
+    /// the counts and nothing else (#3261).
+    #[tokio::test]
+    async fn metadata_only_events_keep_token_calls_without_their_undeclared_fields() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let calls = |id: &str| {
+            serde_json::json!([
+                {
+                    "call_id": id, "model": "fixture-model",
+                    "input_tokens": 40, "output_tokens": 10,
+                    "cache_read_tokens": 60, "cache_write_tokens": 0,
+                    "command": "SENTINEL_SECRET",
+                    "context": {
+                        "turn_id": "turn-1", "response_id": id, "recorded_at": null,
+                        "tool_input": "SENTINEL_SECRET",
+                        "tools": [{
+                            "id": "call-1", "name": "Bash", "relation": "turn",
+                            "is_error": null, "arguments": "SENTINEL_SECRET",
+                        }],
+                    },
+                },
+                "SENTINEL_SECRET",
+                {"call_id": "SENTINEL_SECRET"},
+            ])
+        };
+        let client_stripped = serde_json::json!({
+            "session_id": "metadata-usage",
+            "tool_family": "non-file", "tool_name": "non-file", "tool_call_id": "call-1",
+            "tool_input": {"command": "SENTINEL_SECRET"},
+            "_ai_memory_capture": capture_protocol("metadata-only", "active", "non-file", 0, "extracted"),
+            "_ai_memory_usage_calls": calls("resp-client"),
+        });
+        let server_stripped = serde_json::json!({
+            "session_id": "metadata-usage",
+            "tool_name": "Write", "tool_input": {"file_path": "/repo/real.txt"},
+            "tool_response": "SENTINEL_SECRET",
+            "_ai_memory_capture": capture_protocol("keep", "invalid", "file", 1, "extracted"),
+            "_ai_memory_usage_calls": calls("resp-server"),
+        });
+        for body in [client_stripped, server_stripped] {
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "post-tool-use".into(),
+                    agent: Some("codex".into()),
+                    ..Default::default()
+                },
+                body,
+            );
+            let env = inspect_capture_envelope(env).unwrap();
+            assert_eq!(
+                env.raw["_ai_memory_capture"]["disposition"],
+                "metadata-only"
+            );
+            assert!(!env.raw.to_string().contains("SENTINEL_SECRET"));
+            process(&state, env, None, Vec::new()).await.unwrap();
+        }
+        let report = state
+            .reader
+            .token_usage_report(
+                state.workspace_id,
+                state.project_id,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.call_count, report.input, report.output),
+            (2, 80, 20)
+        );
+        let mut ids: Vec<_> = report.calls.iter().map(|c| c.call_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["resp-client", "resp-server"]);
     }
 
     #[tokio::test]
