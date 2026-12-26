@@ -89,9 +89,9 @@ use ai_memory_llm::{
 use ai_memory_store::{
     ApproveAutoImproveProposalResult, AuditLogFilter, AutoImproveProposalOperation,
     AutoImproveProposalStatus, DecayParams, NewAutoImproveProposal, PagesMode, ReaderPool,
-    RedactionFindings, RejectAutoImproveProposal, ScopeResolutionError, SkippedProposal,
-    StageAutoImproveRun, StoreError, WriterHandle, f32_vec_to_bytes, lookup_existing_scope,
-    lookup_existing_workspace,
+    RedactionFindings, RejectAutoImproveProposal, ReviewedPage, ScopeResolutionError,
+    SkippedProposal, StageAutoImproveRun, StoreError, WriterHandle, f32_vec_to_bytes,
+    lookup_existing_scope, lookup_existing_workspace,
 };
 use ai_memory_wiki::{
     AdmissionContext, AdmissionOp, Markdown, MergeProjectFile, SessionPageFile, Wiki, WikiError,
@@ -1544,13 +1544,30 @@ async fn handle_redact_preview(
     State(state): State<Arc<AdminState>>,
     Json(req): Json<RedactPreviewRequest>,
 ) -> Result<Json<RedactionFindings>, (StatusCode, Json<serde_json::Value>)> {
+    let (target, reviewed) = redaction_search(&state, req).await?;
+    state
+        .reader
+        .find_redaction_targets(target, reviewed)
+        .await
+        .map(Json)
+        .map_err(|e| internal_err(e.to_string()))
+}
+
+/// What a preview request searches for, and the page versions the rules skip.
+async fn redaction_search(
+    state: &AdminState,
+    req: RedactPreviewRequest,
+) -> Result<
+    (RedactionTarget, std::collections::HashSet<ReviewedPage>),
+    (StatusCode, Json<serde_json::Value>),
+> {
     let unprocessable = |message: String| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": message })),
         )
     };
-    let (target, reviewed) = match (req.rescrub, req.value) {
+    match (req.rescrub, req.value) {
         (true, None) => {
             // Unreadable history exempts nothing: listing a reviewed page is
             // harmless in a preview, hiding a leaked one is not.
@@ -1563,21 +1580,15 @@ async fn handle_redact_preview(
                     Default::default()
                 });
             let rules = state.wiki.sanitizer().clone();
-            (RedactionTarget::Rules(rules), reviewed)
+            Ok((RedactionTarget::Rules(rules), reviewed))
         }
         (false, Some(value)) => {
             let needle = SecretNeedle::new(value.expose_secret())
                 .map_err(|error| unprocessable(error.to_string()))?;
-            (RedactionTarget::Value(needle), Default::default())
+            Ok((RedactionTarget::Value(needle), Default::default()))
         }
-        _ => return Err(unprocessable("set exactly one of rescrub or value".into())),
-    };
-    state
-        .reader
-        .find_redaction_targets(target, reviewed)
-        .await
-        .map(Json)
-        .map_err(|e| internal_err(e.to_string()))
+        _ => Err(unprocessable("set exactly one of rescrub or value".into())),
+    }
 }
 
 /// Query string for `GET /admin/audit-log`. Names are optional independent

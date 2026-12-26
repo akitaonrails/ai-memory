@@ -974,42 +974,8 @@ impl GitAdapter {
             let commit = repo
                 .find_commit(oid.map_err(map_git_err)?)
                 .map_err(map_git_err)?;
-            // `write-page <workspace>/<project>: <path> (--allow-text...)`
-            let Ok(Some(summary)) = commit.summary() else {
-                continue;
-            };
-            let Some((written, _)) = summary
-                .strip_prefix("write-page ")
-                .and_then(|rest| rest.rsplit_once(" (--allow-text"))
-            else {
-                continue;
-            };
-            let tree = commit.tree().map_err(map_git_err)?;
-            let parent = commit
-                .parent(0)
-                .ok()
-                .map(|parent| parent.tree())
-                .transpose()
-                .map_err(map_git_err)?;
-            let diff = repo
-                .diff_tree_to_tree(parent.as_ref(), Some(&tree), None)
-                .map_err(map_git_err)?;
-            for delta in diff.deltas() {
-                let file = delta.new_file();
-                let Some(path) = file.path() else { continue };
-                // The checkpoint may carry other pending files; only the page
-                // named in the message was reviewed.
-                let page: PathBuf = path.components().skip(2).collect();
-                let Some(page) = page.to_str().filter(|page| !page.is_empty()) else {
-                    continue;
-                };
-                if !written.ends_with(&format!(": {}", page.replace('\\', "/")))
-                    || file.id().is_zero()
-                {
-                    continue;
-                }
-                let blob = repo.find_blob(file.id()).map_err(map_git_err)?;
-                blobs.push((path.to_path_buf(), blob.content().to_vec()));
+            if let Some(written) = allow_text_write(&commit) {
+                push_written_page(&repo, &commit, written, &mut blobs)?;
             }
         }
         Ok(blobs)
@@ -1727,6 +1693,58 @@ fn map_git_err(e: git2::Error) -> WikiError {
     }
     warn!(error = %e, "libgit2 error");
     WikiError::Io(std::io::Error::other(e.to_string()))
+}
+
+/// `<workspace>/<project>: <path>` when `commit` is the checkpoint of a
+/// `write-page --allow-text`.
+fn allow_text_write<'c>(commit: &'c git2::Commit<'_>) -> Option<&'c str> {
+    let summary = commit.summary().ok().flatten()?;
+    let (written, _) = summary
+        .strip_prefix("write-page ")?
+        .rsplit_once(" (--allow-text")?;
+    Some(written)
+}
+
+/// Collect the page `written` names from the files `commit` changed. The
+/// checkpoint may carry other pending files; only that page was reviewed.
+fn push_written_page(
+    repo: &Repository,
+    commit: &git2::Commit<'_>,
+    written: &str,
+    blobs: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> WikiResult<()> {
+    let tree = commit.tree().map_err(map_git_err)?;
+    let parent = commit
+        .parent(0)
+        .ok()
+        .map(|parent| parent.tree())
+        .transpose()
+        .map_err(map_git_err)?;
+    let diff = repo
+        .diff_tree_to_tree(parent.as_ref(), Some(&tree), None)
+        .map_err(map_git_err)?;
+    for delta in diff.deltas() {
+        let file = delta.new_file();
+        let Some(path) = file.path().filter(|path| is_named_page(path, written)) else {
+            continue;
+        };
+        if file.id().is_zero() {
+            continue;
+        }
+        let blob = repo.find_blob(file.id()).map_err(map_git_err)?;
+        blobs.push((path.to_path_buf(), blob.content().to_vec()));
+    }
+    Ok(())
+}
+
+/// Whether the repo-relative `path` is the page `written` ends with.
+fn is_named_page(path: &Path, written: &str) -> bool {
+    /// The `<workspace>/<project>` directories above a page.
+    const SCOPE_DIRS: usize = 2;
+    let page: PathBuf = path.components().skip(SCOPE_DIRS).collect();
+    page.to_str()
+        .filter(|page| !page.is_empty())
+        .is_some_and(|page| written.ends_with(&format!(": {}", page.replace('\\', "/"))))
 }
 
 #[cfg(test)]

@@ -1427,7 +1427,7 @@ impl Sanitizer {
     /// Whether [`Self::scrub`] would redact anything in `input`. Removing
     /// terminal escapes or invisible characters alone does not count.
     #[must_use]
-    pub fn detects(&self, input: &str) -> bool {
+    pub(crate) fn detects(&self, input: &str) -> bool {
         self.scrub(input) != self.strip_control(input)
     }
 

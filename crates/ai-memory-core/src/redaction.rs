@@ -38,11 +38,14 @@ impl RedactionTarget {
 /// Why a value cannot be searched for. Never carries the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SecretNeedleError {
-    /// Shorter than [`SecretNeedle::MIN_BYTES`], or only whitespace.
-    #[error("the value must be at least 4 bytes and not blank")]
+    /// Too short to search for, or only whitespace.
+    #[error(
+        "the value must be at least {} bytes and not blank",
+        SecretNeedle::MIN_BYTES
+    )]
     TooShort,
     /// Longer than [`SecretNeedle::MAX_BYTES`].
-    #[error("the value must be at most 16384 bytes")]
+    #[error("the value must be at most {} bytes", SecretNeedle::MAX_BYTES)]
     TooLong,
 }
 
@@ -58,7 +61,7 @@ impl std::fmt::Debug for SecretNeedle {
 
 impl SecretNeedle {
     /// Shorter values would match ordinary text everywhere.
-    pub const MIN_BYTES: usize = 4;
+    const MIN_BYTES: usize = 4;
     /// Room for a multi-line key while bounding the request.
     pub const MAX_BYTES: usize = 16 * 1024;
 

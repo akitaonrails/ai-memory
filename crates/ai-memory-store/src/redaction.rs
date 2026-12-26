@@ -101,7 +101,15 @@ pub(crate) fn find(
         page_ids: BTreeSet::new(),
         skipped_pages: BTreeSet::new(),
     };
-    let tables: Vec<String> = conn
+    for table in &ordinary_tables(conn)? {
+        search.table(conn, table)?;
+    }
+    search.finish(conn)
+}
+
+/// Every table that stores data of its own: no views, virtual or shadow tables.
+fn ordinary_tables(conn: &Connection) -> StoreResult<Vec<String>> {
+    let tables = conn
         .prepare(
             "SELECT name FROM pragma_table_list \
              WHERE schema = 'main' AND type = 'table' \
@@ -111,20 +119,22 @@ pub(crate) fn find(
         )?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    for table in &tables {
-        search.table(conn, table)?;
-    }
-    search.finish(conn)
+    Ok(tables)
+}
+
+/// The stored columns of `table`. `pragma_table_info` leaves generated columns
+/// out: they are copies of the others, and would count against a reviewed page.
+fn stored_columns(conn: &Connection, table: &str) -> StoreResult<Vec<String>> {
+    let columns = conn
+        .prepare("SELECT name FROM pragma_table_info(?1)")?
+        .query_map([table], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(columns)
 }
 
 impl Search<'_> {
     fn table(&mut self, conn: &Connection, table: &str) -> StoreResult<()> {
-        // `pragma_table_info` leaves generated columns out: they are copies of
-        // the columns searched here, and would count against a reviewed page.
-        let columns: Vec<String> = conn
-            .prepare("SELECT name FROM pragma_table_info(?1)")?
-            .query_map([table], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
+        let columns = stored_columns(conn, table)?;
         let selected = columns
             .iter()
             .map(|column| format!("\"{column}\""))
@@ -134,26 +144,35 @@ impl Search<'_> {
         let locators = Locators::of(table, &columns);
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let mut matched = self.matching_columns(table, &columns, row)?;
-            if table == "pages" && !matched.is_empty() && self.is_reviewed(row)? {
-                let before = matched.len();
-                matched.retain(|column| !REVIEWED_COLUMNS.contains(column));
-                if matched.len() < before {
-                    self.skipped_pages.insert(row.get("id")?);
-                }
+            if self.row_matches(table, &columns, row)? {
+                self.record(table, &locators, row)?;
             }
-            if matched.is_empty() {
-                continue;
+        }
+        Ok(())
+    }
+
+    /// Whether anything in `row` is a finding, once a review is accounted for.
+    fn row_matches(&mut self, table: &str, columns: &[String], row: &Row<'_>) -> StoreResult<bool> {
+        let mut matched = self.matching_columns(table, columns, row)?;
+        if table == "pages" && !matched.is_empty() && self.is_reviewed(row)? {
+            let before = matched.len();
+            matched.retain(|column| !REVIEWED_COLUMNS.contains(column));
+            if matched.len() < before {
+                self.skipped_pages.insert(row.get("id")?);
             }
-            *self.findings.tables.entry(table.to_owned()).or_default() += 1;
-            if let Some(id) = blob(row, locators.session)? {
-                let session = uuid::Uuid::from_slice(&id)
-                    .map_or_else(|_| "unknown".to_owned(), |id| id.to_string());
-                self.findings.sessions.insert(session);
-            }
-            if let Some(id) = blob(row, locators.page)? {
-                self.page_ids.insert(id);
-            }
+        }
+        Ok(!matched.is_empty())
+    }
+
+    fn record(&mut self, table: &str, locators: &Locators, row: &Row<'_>) -> StoreResult<()> {
+        *self.findings.tables.entry(table.to_owned()).or_default() += 1;
+        if let Some(id) = row_id(row, locators.session)? {
+            let session = uuid::Uuid::from_slice(&id)
+                .map_or_else(|_| "unknown".to_owned(), |id| id.to_string());
+            self.findings.sessions.insert(session);
+        }
+        if let Some(id) = row_id(row, locators.page)? {
+            self.page_ids.insert(id);
         }
         Ok(())
     }
@@ -201,13 +220,7 @@ impl Search<'_> {
         )?;
         for id in &self.page_ids {
             let location = statement
-                .query_row([id], |row| {
-                    Ok(PageLocation {
-                        workspace: self.target.mask(&row.get::<_, String>(0)?),
-                        project: self.target.mask(&row.get::<_, String>(1)?),
-                        path: self.target.mask(&row.get::<_, String>(2)?),
-                    })
-                })
+                .query_row([id], |row| masked_location(self.target, row))
                 .optional()?;
             self.findings.pages.extend(location);
         }
@@ -216,7 +229,15 @@ impl Search<'_> {
     }
 }
 
-fn blob(row: &Row<'_>, index: Option<usize>) -> StoreResult<Option<Vec<u8>>> {
+fn masked_location(target: &RedactionTarget, row: &Row<'_>) -> rusqlite::Result<PageLocation> {
+    Ok(PageLocation {
+        workspace: target.mask(&row.get::<_, String>(0)?),
+        project: target.mask(&row.get::<_, String>(1)?),
+        path: target.mask(&row.get::<_, String>(2)?),
+    })
+}
+
+fn row_id(row: &Row<'_>, index: Option<usize>) -> StoreResult<Option<Vec<u8>>> {
     Ok(match index {
         Some(index) => row.get(index)?,
         None => None,

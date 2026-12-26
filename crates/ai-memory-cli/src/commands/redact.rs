@@ -28,19 +28,10 @@ struct PreviewRequest {
 /// Returns an error if stdin cannot be read, the server is unreachable or it
 /// refuses the request.
 pub async fn run(config: &Config, args: RedactArgs) -> Result<()> {
-    let i18n = &config.i18n;
-    let value = if args.value_stdin {
-        let stdin = std::io::stdin();
-        if stdin.is_terminal() {
-            eprintln!("{}", i18n.text("cli-redact-paste-the-value-then-end-input"));
-        }
-        Some(
-            read_value(stdin.lock())
-                .context(i18n.text("cli-redact-reading-the-value-from-stdin"))?,
-        )
-    } else {
-        None
-    };
+    let value = args
+        .value_stdin
+        .then(|| value_from_stdin(config))
+        .transpose()?;
     let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
     let findings: RedactionFindings = post_json(
         &endpoint,
@@ -60,12 +51,23 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<()> {
     Ok(())
 }
 
+fn value_from_stdin(config: &Config) -> Result<String> {
+    let i18n = &config.i18n;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("{}", i18n.text("cli-redact-paste-the-value-then-end-input"));
+    }
+    read_value(stdin.lock()).context(i18n.text("cli-redact-reading-the-value-from-stdin"))
+}
+
 /// The value on `input`, without the one line ending a pipe adds. Reads just
 /// past the server's limit so an oversized input is refused, not truncated.
 fn read_value(input: impl Read) -> std::io::Result<String> {
+    // Room for a `\r\n` and one byte that marks the input as too long.
+    const SLACK_BYTES: usize = 3;
     let mut value = String::new();
     input
-        .take(SecretNeedle::MAX_BYTES as u64 + 3)
+        .take((SecretNeedle::MAX_BYTES + SLACK_BYTES) as u64)
         .read_to_string(&mut value)?;
     if value.ends_with('\n') {
         value.pop();
@@ -79,14 +81,36 @@ fn read_value(input: impl Read) -> std::io::Result<String> {
 fn render(config: &Config, findings: &RedactionFindings) -> std::io::Result<()> {
     let i18n = &config.i18n;
     outln!("{}", i18n.text("cli-redact-preview-nothing-was-changed"))?;
-    if findings.tables.is_empty() {
-        outln!("{}", i18n.text("cli-redact-no-stored-row-matches"))?;
-    } else {
-        outln!("\n{}", i18n.text("cli-redact-matching-rows"))?;
-        for (table, rows) in &findings.tables {
-            outln!("  {}: {rows}", terminal_text(table))?;
-        }
+    render_rows(config, findings)?;
+    render_locations(config, findings)?;
+    if findings.reviewed_pages_skipped > 0 {
+        outln!(
+            "\n{}",
+            i18n.format(
+                "cli-redact-skipped-reviewed-pages",
+                &[("value0", findings.reviewed_pages_skipped.to_string())]
+            )
+        )?;
     }
+    outln!("\n{}", i18n.text("cli-redact-not-checked"))?;
+    outln!("{}", i18n.text("cli-redact-rotate-the-credential"))?;
+    Ok(())
+}
+
+fn render_rows(config: &Config, findings: &RedactionFindings) -> std::io::Result<()> {
+    let i18n = &config.i18n;
+    if findings.tables.is_empty() {
+        return outln!("{}", i18n.text("cli-redact-no-stored-row-matches"));
+    }
+    outln!("\n{}", i18n.text("cli-redact-matching-rows"))?;
+    for (table, rows) in &findings.tables {
+        outln!("  {}: {rows}", terminal_text(table))?;
+    }
+    Ok(())
+}
+
+fn render_locations(config: &Config, findings: &RedactionFindings) -> std::io::Result<()> {
+    let i18n = &config.i18n;
     if !findings.sessions.is_empty() {
         outln!("\n{}", i18n.text("cli-redact-sessions"))?;
         for session in &findings.sessions {
@@ -104,17 +128,6 @@ fn render(config: &Config, findings: &RedactionFindings) -> std::io::Result<()> 
             )?;
         }
     }
-    if findings.reviewed_pages_skipped > 0 {
-        outln!(
-            "\n{}",
-            i18n.format(
-                "cli-redact-skipped-reviewed-pages",
-                &[("value0", findings.reviewed_pages_skipped.to_string())]
-            )
-        )?;
-    }
-    outln!("\n{}", i18n.text("cli-redact-not-checked"))?;
-    outln!("{}", i18n.text("cli-redact-rotate-the-credential"))?;
     Ok(())
 }
 
