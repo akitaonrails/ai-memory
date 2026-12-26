@@ -145,8 +145,8 @@ both places, and CI rejects an edit to any of them.
 ## Workflow rules (condensed from AGENTS.md)
 
 The full rules are in [`AGENTS.md`](AGENTS.md), the single
-canonical agent/contributor rules file (`CLAUDE.md` is just a pointer to
-it). Short version:
+canonical agent/contributor rules file (Claude Code reads it directly, so
+there is no `CLAUDE.md`). Short version:
 
 1. Keep changes small and scoped to the task; avoid adjacent feature work.
 2. No dead code or half-built features. Document future work in `docs/`
