@@ -436,8 +436,8 @@ fn emoji_tag_run_len(rest: &str) -> usize {
 /// directory under a `pwd` key. `key` is the match up to the value.
 ///
 /// The `regex` crate has no lookahead, so the rules match and this rejects.
-fn is_placeholder_value(key: &str, value: &str) -> bool {
-    let value = value
+fn is_placeholder_value(key: &str, raw: &str) -> bool {
+    let value = raw
         .trim_start_matches(['\\', '"', '\''])
         .trim_end_matches(['\\', '"', '\'', ',', ';']);
     const WORDS: [&str; 11] = [
@@ -464,7 +464,24 @@ fn is_placeholder_value(key: &str, value: &str) -> bool {
     }
     let is_path = value.starts_with(['/', '~', '.'])
         || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
-    is_path && key.to_ascii_lowercase().contains("pwd")
+    (is_path && key.to_ascii_lowercase().contains("pwd")) || is_pass_call(key, raw)
+}
+
+/// Whether an unquoted `*_PASS`/`*_PWD` value is a function call
+/// (`SHADOW_PASS = createPass(gl)`, `FIRST_PASS = auto()`): code, not a
+/// credential. Scoped to that rule's key, so a password rule elsewhere still
+/// redacts a value with parentheses.
+fn is_pass_call(key: &str, raw: &str) -> bool {
+    let key = key.trim_end_matches([' ', '\t', '=', '>', ':', '"', '\'', '\\']);
+    let value = raw.trim_end_matches([',', ';']);
+    (key.ends_with("_PASS") || key.ends_with("_PWD"))
+        && value.ends_with(')')
+        && value.split_once('(').is_some_and(|(callee, _)| {
+            callee.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && callee
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+        })
 }
 
 struct SpanRule {
@@ -737,7 +754,7 @@ fn credential_patterns() -> &'static [CredentialRule] {
             },
             CredentialRule {
                 rule: SpanRule::new(concat!(
-                    r"\bcurl(?:\.exe)?\b(?:&?(?:[^\r\n|;&\\]|\\[^nr\r\n])|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
+                    r"\bcurl(?:\.exe)?\b(?:&[^\s|;&\\]|[^\r\n|;&\\]|\\[^nr\r\n]|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
                     r#""[^":\\<\[\r\n]*:(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*""#,
                     r"|'[^':<\[\r\n]*:[^'\r\n$<{\[][^'\r\n]*'",
                     r#"|[^\s"'\\:<\[|;&]*:(?:"(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'|(?:[^\s"'\\|;&<>()`${\[/]|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*))"#,

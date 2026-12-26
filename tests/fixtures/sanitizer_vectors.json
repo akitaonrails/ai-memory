@@ -84,6 +84,9 @@
     {"input": "redis://:FAKEfake0123456789@cache.internal:6379/0 next", "secret": "FAKEfake0123456789", "kept": [" next"]},
     {"input": "curl -sS -u admin:FAKEfake0123456789 https://example.test", "secret": "FAKEfake0123456789", "kept": ["curl -sS -u ", " https://example.test"]},
     {"input": "{\"command\":\"curl --user \\\"admin:FAKEfake0123456789\\\" https://example.test\"}", "secret": "FAKEfake0123456789", "kept": ["{\"command\":\"curl --user ", " https://example.test\"}"]},
+    {"input": "curl \"https://example.test/?a=1&b=2\" -u admin:FAKEfake0123456789 & wait", "secret": "FAKEfake0123456789", "kept": ["?a=1&b=2", " & wait"]},
+    {"input": "DB_PASS=hunter2hunter2\nPORT=5432", "secret": "hunter2hunter2", "kept": ["PORT=5432"]},
+    {"input": "DB_PASS=\"createPass(gl)\"\nPORT=5432", "secret": "createPass(gl)", "kept": ["PORT=5432"]},
     {"input": "tool login --password FAKEfake0123456789 --verbose", "secret": "FAKEfake0123456789", "kept": ["tool login --password ", " --verbose"]},
     {"input": "SECRET=FAKEfake0123456789\nPORT=3000", "secret": "FAKEfake0123456789", "kept": ["PORT=3000"]},
     {"input": "{\"password\":\"hunt3r\",\"port\":1}", "secret": "hunt3r", "kept": ["\"port\":1"]},
@@ -194,6 +197,9 @@
     "a;password=$PASS;b",
     "const FIRST_PASS: usize = 3;",
     "NETKIT_PASS = 0,",
-    "{\"command\":\"curl -s https://example.test\\ndocker run -u 1000:1000 img\"}"
+    "{\"command\":\"curl -s https://example.test\\ndocker run -u 1000:1000 img\"}",
+    "curl https://x.test & sudo -u app:FAKEfake0123456789 ls",
+    "SHADOW_PASS = createPass(gl)",
+    "FIRST_PASS = auto()"
   ]
 }
