@@ -58,6 +58,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Added AtomCode as an MCP-only client: `install-mcp --client atomcode` merges
   the server into `$ATOMCODE_HOME/mcp.json` (default `~/.atomcode/mcp.json`),
   and `uninstall` removes it. The Docker wrappers forward `ATOMCODE_HOME`.
+  (#3291)
 
 ### Changed
 
