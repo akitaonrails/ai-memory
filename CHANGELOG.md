@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed page writes and message sends silently extending a time without a
+  UTC offset to the end of the day. New deadlines that include a time now
+  require an offset. Bare dates still expire at the end of the UTC day.
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed
