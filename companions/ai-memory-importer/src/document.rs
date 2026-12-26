@@ -415,9 +415,11 @@ fn plan_document(
         title
     };
     let prefix = validate_dest_prefix(dest_prefix)?;
+    // Redact before the 64-character cut so a credential in the file name
+    // never leaks into the wiki path, git history, or manifest.
     let destination_path = format!(
         "{prefix}/{}-{source_sha256}.md",
-        slugify(&one_line(stem, 64))
+        slugify(&one_line(&sanitize_external_text(stem), 64))
     );
     validate_planned_path(&destination_path, &prefix)?;
 
@@ -2059,6 +2061,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(titled.title, "token=[REDACTED]");
+    }
+
+    #[test]
+    fn destination_path_redacts_file_name_credentials_before_cutting() {
+        let temp = TempDir::new().unwrap();
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let short = format!("notes-{token}.md");
+        let cut = format!("{}-{token}.md", "x".repeat(54));
+        for (filename, leak) in [
+            (short.as_str(), "sk-123"),
+            (cut.as_str(), "sk-123"),
+            ("token=abcdefghijklmnop.txt", "abcdefghijklmnop"),
+        ] {
+            let file = temp.path().join(filename);
+            fs::write(&file, "Ordinary body.\n").unwrap();
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(
+                !plan.destination_path.contains(leak),
+                "{filename}: {}",
+                plan.destination_path
+            );
+            assert!(!plan.body.contains(leak), "{filename}: {}", plan.body);
+        }
+
+        // Control: an ordinary file name keeps the exact same slug.
+        let file = temp.path().join("Release Notes.md");
+        fs::write(&file, "Ordinary body.\n").unwrap();
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        let sha = &plan.source_sha256;
+        assert_eq!(
+            plan.destination_path,
+            format!("imported/documents/release-notes-{sha}.md")
+        );
     }
 
     #[test]
