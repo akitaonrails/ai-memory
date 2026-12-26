@@ -98,10 +98,11 @@ check_sdk_not_distributed() {
 check_scoop_manifest() {
   local manifest=packaging/scoop/ai-memory.json
   local zip=ai-memory-windows-x86_64.zip
+  local arm64_zip=ai-memory-windows-aarch64.zip
   log "Checking Scoop manifest template"
   require_tool jq
   jq -e . "${manifest}" >/dev/null || fail "${manifest} is not valid JSON"
-  jq -e --arg zip "${zip}" '
+  jq -e --arg zip "${zip}" --arg arm64_zip "${arm64_zip}" '
     . as $m
     | (.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
     and .homepage == "https://aimemory.sh"
@@ -112,11 +113,17 @@ check_scoop_manifest() {
     and (.architecture."64bit".hash | test("^[0-9a-f]{64}$"))
     and .autoupdate.architecture."64bit".url
       == "https://github.com/akitaonrails/ai-memory/releases/download/v$version/" + $zip
+    and .autoupdate.architecture.arm64.url
+      == "https://github.com/akitaonrails/ai-memory/releases/download/v$version/" + $arm64_zip
     and .autoupdate.hash.url == "$url.sha256"
   ' "${manifest}" >/dev/null \
     || fail "${manifest} does not match the release's Windows zip or Scoop's manifest fields"
-  grep -Fq "RELEASE_ARTIFACT: ${zip%.zip}" .github/workflows/windows-release.yml \
-    || fail "windows-release.yml no longer builds ${zip}, which ${manifest} installs"
+  grep -Fq 'RELEASE_ARTIFACT: ai-memory-windows-${{ inputs.arch }}' .github/workflows/windows-release.yml \
+    || fail "windows-release.yml no longer names its zip ai-memory-windows-<arch>, which ${manifest} installs"
+  grep -Fq "arch: [x86_64, aarch64]" .github/workflows/release.yml \
+    || fail "release.yml no longer builds both ${zip} and ${arm64_zip}, which ${manifest} installs"
+  grep -Fq "arm64=\"${arm64_zip}\"" .github/workflows/release.yml \
+    || fail "release.yml's scoop job no longer pins ${arm64_zip}"
   grep -Fq "uses: ./.github/workflows/windows-release.yml" .github/workflows/release.yml \
     || fail "release.yml no longer publishes the zip windows-release.yml builds"
 }

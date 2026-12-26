@@ -347,15 +347,20 @@ jobs:
 
   # Build, SignPath signing (a maintainer approves each request) and the
   # signed zip live in windows-release.yml so a test-signing run can exercise
-  # them without publishing. It uploads the same ai-memory-windows-x86_64
-  # artifact this job used to.
+  # them without publishing. Each arch uploads its ai-memory-windows-<arch>
+  # zip artifact; release-signing means one SignPath approval per arch.
   windows:
     needs: validate-version
     permissions:
       contents: read
       actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
     uses: ./.github/workflows/windows-release.yml
     with:
+      arch: ${{ matrix.arch }}
       # `unsigned` while the SignPath Foundation certificate is pending
       # (#2772); set back to `release-signing`, and the attribution in the
       # release notes below, once it is issued.
@@ -674,7 +679,7 @@ jobs:
           echo "" >> body.md
           echo "# Android aarch64 (Termux, experimental): download ai-memory-android-aarch64.tar.gz below and extract it." >> body.md
           echo "" >> body.md
-          echo "# Windows x86_64, no admin (PowerShell): checksum-verified release under %LOCALAPPDATA%\\Programs, then one-step setup" >> body.md
+          echo "# Windows x86_64/aarch64, no admin (PowerShell): checksum-verified release under %LOCALAPPDATA%\\Programs, then one-step setup" >> body.md
           echo "\$env:AI_MEMORY_VERSION='${{ needs.validate-version.outputs.version }}'; irm https://github.com/akitaonrails/ai-memory/releases/download/${GITHUB_REF_NAME}/install.ps1 | iex" >> body.md
           echo "ai-memory setup" >> body.md
           echo "" >> body.md
@@ -838,21 +843,31 @@ jobs:
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
           set -euo pipefail
-          zip="ai-memory-windows-x86_64.zip"
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}"
-          sidecar="$(curl -fsSL --retry 3 "$base/$zip.sha256")"
-          hash="$(printf '%s\n' "$sidecar" | awk -v zip="$zip" '$2 == zip { print $1 }')"
-          if ! printf '%s' "$hash" | grep -Eqx '[0-9a-f]{64}'; then
-            echo "::error::$zip.sha256 on the v${VERSION} release has no sha256 for $zip"
-            exit 1
-          fi
-          jq --arg version "$VERSION" --arg url "$base/$zip" --arg hash "$hash" '
+          sha_for() {
+            local zip="$1" sidecar hash
+            sidecar="$(curl -fsSL --retry 3 "$base/$zip.sha256")"
+            hash="$(printf '%s\n' "$sidecar" | awk -v zip="$zip" '$2 == zip { print $1 }')"
+            if ! printf '%s' "$hash" | grep -Eqx '[0-9a-f]{64}'; then
+              echo "::error::$zip.sha256 on the v${VERSION} release has no sha256 for $zip" >&2
+              return 1
+            fi
+            printf '%s' "$hash"
+          }
+          x64="ai-memory-windows-x86_64.zip"
+          arm64="ai-memory-windows-aarch64.zip"
+          x64_hash="$(sha_for "$x64")"
+          arm64_hash="$(sha_for "$arm64")"
+          jq --arg version "$VERSION" \
+            --arg x64_url "$base/$x64" --arg x64_hash "$x64_hash" \
+            --arg arm64_url "$base/$arm64" --arg arm64_hash "$arm64_hash" '
             del(."##")
             | .version = $version
-            | .architecture."64bit".url = $url
-            | .architecture."64bit".hash = $hash
+            | .architecture."64bit".url = $x64_url
+            | .architecture."64bit".hash = $x64_hash
+            | .architecture.arm64 = { url: $arm64_url, hash: $arm64_hash }
           ' packaging/scoop/ai-memory.json > scoop-manifest.json
-          jq -e '.version and .architecture."64bit".hash' scoop-manifest.json >/dev/null
+          jq -e '.version and .architecture."64bit".hash and .architecture.arm64.hash' scoop-manifest.json >/dev/null
 
       - name: Push manifest to scoop-bucket
         env:

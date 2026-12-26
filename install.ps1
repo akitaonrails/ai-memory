@@ -2,7 +2,8 @@
 #
 #   irm https://github.com/akitaonrails/ai-memory/releases/latest/download/install.ps1 | iex
 #
-# Downloads ai-memory-windows-x86_64.zip from a GitHub release, verifies it
+# Downloads ai-memory-windows-x86_64.zip (ai-memory-windows-aarch64.zip on an
+# ARM64 machine) from a GitHub release, verifies it
 # against the release's published .sha256 file, refuses an archive with an
 # absolute or `..` entry, unpacks it into %LOCALAPPDATA%\Programs\ai-memory and
 # adds that directory to your user PATH. No administrator rights. Existing
@@ -45,8 +46,8 @@ function Install-AiMemory {
     if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
     switch ($arch) {
         'AMD64' { }
-        'ARM64' { Say 'no native ARM64 build yet; installing the x86_64 build, which Windows 11 runs under emulation' }
-        default { Fail "unsupported processor architecture $arch; ai-memory publishes an x86_64 Windows build" }
+        'ARM64' { $asset = 'ai-memory-windows-aarch64.zip' }
+        default { Fail "unsupported processor architecture $arch; ai-memory publishes x86_64 and ARM64 Windows builds" }
     }
 
     $base = if ($env:AI_MEMORY_RELEASE_BASE_URL) { $env:AI_MEMORY_RELEASE_BASE_URL.TrimEnd('/') } else { $defaultBase }
@@ -67,6 +68,13 @@ function Install-AiMemory {
     if ($version) {
         $version = $version.TrimStart('v')
         if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') { Fail "AI_MEMORY_VERSION must look like 3.1.0, not $version" }
+        # Releases before 3.9.0 publish no ARM64 zip; Windows 11 runs their
+        # x86_64 build under emulation.
+        if ($asset -eq 'ai-memory-windows-aarch64.zip' -and
+            [version]($version -replace '^([0-9]+\.[0-9]+\.[0-9]+).*$', '$1') -lt [version]'3.9.0') {
+            Say "$version has no native ARM64 build; installing the x86_64 build, which Windows 11 runs under emulation"
+            $asset = 'ai-memory-windows-x86_64.zip'
+        }
         $url = "$base/download/v$version/$asset"
     } else {
         $url = "$base/latest/download/$asset"
