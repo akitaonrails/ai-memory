@@ -2031,10 +2031,11 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             StatusCode::FORBIDDEN,
             "{action}: mailbox write access cannot rewrite a sender with only read access"
         );
-        // The up-front scope check refuses it; the writer's re-check, which
-        // answers "Check project access.", is only the backstop.
+        // The up-front scope check refuses it; the writer's re-check is only
+        // the backstop. Every backstop answer (edit/release and save word it
+        // differently) says "Check project access"; no up-front refusal does.
         let body = text(response).await;
-        assert!(!body.contains("Check project access."), "{action}: {body}");
+        assert!(!body.contains("Check project access"), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),
@@ -2057,10 +2058,11 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             StatusCode::FORBIDDEN,
             "{action}: sender write access cannot rewrite a read-only mailbox"
         );
-        // The up-front scope check refuses it; the writer's re-check, which
-        // answers "Check project access.", is only the backstop.
+        // The up-front scope check refuses it; the writer's re-check is only
+        // the backstop. Every backstop answer (edit/release and save word it
+        // differently) says "Check project access"; no up-front refusal does.
         let body = text(response).await;
-        assert!(!body.contains("Check project access."), "{action}: {body}");
+        assert!(!body.contains("Check project access"), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),

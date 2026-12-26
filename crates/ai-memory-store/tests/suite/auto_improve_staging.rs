@@ -598,3 +598,151 @@ async fn staged_proposal_text_is_scrubbed_before_it_is_stored() {
         assert!(!review.summary.title.contains(secret));
     }
 }
+
+/// Some secrets are recognisable only from a key and value together
+/// (`"password": "…"`), which scrubbing each JSON string alone never shows
+/// the sanitizer. Evidence and patch JSON must still come back redacted, with
+/// their shape and ordinary entries intact. A body the scrub changed marks
+/// its evidence, since an attached eval result hashed the unredacted body.
+#[tokio::test]
+async fn key_dependent_secrets_in_proposal_json_are_redacted() {
+    let password = "hunter2hunter2";
+    let api_key = "abcdefgh12345678";
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+
+    let leaky = NewAutoImproveProposal {
+        body_markdown: format!("# Leaky\n\npassword={password}\n"),
+        evidence_json: serde_json::json!([
+            { "password": password, "page": "notes/a.md" },
+            { "api_key": api_key, "eval_result": { "status": "success" } },
+        ]),
+        patch_json: Some(serde_json::json!([{
+            "op": "replace_section",
+            "nested": { "config": { "password": password, "api_key": api_key }, "n": 3 },
+        }])),
+        ..proposal("_rules/leaky.md", "unused")
+    };
+    let control = NewAutoImproveProposal {
+        evidence_json: serde_json::json!([
+            { "page": "notes/b.md", "excerpt": "ordinary words", "eval_result": { "status": "success" } },
+        ]),
+        ..proposal("_rules/control.md", "Ordinary")
+    };
+    let staged = store
+        .writer
+        .stage_auto_improve_run(run(ws, proj, vec![leaky, control.clone()]))
+        .await
+        .unwrap();
+
+    let detail = store
+        .reader
+        .auto_improve_proposal_detail(ws, proj, staged.proposal_ids[0])
+        .await
+        .unwrap()
+        .expect("staged proposal is readable");
+    let evidence = detail.evidence_json.clone();
+    let patch = detail.patch_json.clone().expect("patch_json kept");
+    for text in [evidence.to_string(), patch.to_string()] {
+        assert!(!text.contains(password), "stored JSON leaks: {text}");
+        assert!(!text.contains(api_key), "stored JSON leaks: {text}");
+    }
+    assert!(
+        evidence[0]["password"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:")
+    );
+    assert_eq!(evidence[0]["page"], "notes/a.md");
+    assert!(
+        evidence[1]["api_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:")
+    );
+    assert!(
+        patch[0]["nested"]["config"]["password"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:")
+    );
+    assert_eq!(patch[0]["nested"]["n"], 3);
+    assert_eq!(patch[0]["op"], "replace_section");
+    assert_eq!(evidence[1]["eval_result"]["body_redacted"], true);
+
+    let ordinary = store
+        .reader
+        .auto_improve_proposal_detail(ws, proj, staged.proposal_ids[1])
+        .await
+        .unwrap()
+        .expect("control proposal is readable");
+    assert_eq!(ordinary.evidence_json, control.evidence_json);
+}
+
+/// The run row and the rejections built from model-rejected candidates are
+/// model output too: rejections are read back into later review prompts. All
+/// of it is scrubbed before it is stored, while ordinary text survives.
+#[tokio::test]
+async fn run_summary_warnings_and_rejections_are_scrubbed_before_they_are_stored() {
+    let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+    let password = "hunter2hunter2";
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+
+    let mut input = run(ws, proj, Vec::new());
+    input.summary = Some(format!("summary {secret}"));
+    input.warnings_json = serde_json::json!([format!("warning {secret}"), "plain warning"]);
+    input.rejected_candidates_json = serde_json::json!([
+        {
+            "reason": format!("reason {secret}"),
+            "summary": format!("summary {secret}"),
+            "target_path": "_rules/x.md",
+            "detail": { "password": password },
+        },
+        { "reason": "ordinary reason", "summary": "ordinary summary" },
+    ]);
+    store.writer.stage_auto_improve_run(input).await.unwrap();
+
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    let (summary, warnings, rejected): (String, String, String) = conn
+        .query_row(
+            "SELECT summary, warnings_json, rejected_candidates_json FROM auto_improve_runs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let mut stored = vec![summary, warnings.clone(), rejected];
+    let mut statement = conn
+        .prepare(
+            "SELECT reason, summary, evidence_json FROM auto_improve_rejections ORDER BY reason",
+        )
+        .unwrap();
+    let rejections: Vec<(String, String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rejections.len(), 2);
+    assert_eq!(rejections[0].0, "ordinary reason");
+    assert_eq!(rejections[0].1, "ordinary summary");
+    for (reason, summary, evidence) in &rejections {
+        stored.extend([reason.clone(), summary.clone(), evidence.clone()]);
+    }
+    for text in &stored {
+        assert!(!text.contains(secret), "stored run text leaks: {text}");
+        assert!(!text.contains(password), "stored run text leaks: {text}");
+    }
+    assert!(warnings.contains("plain warning"), "{warnings}");
+    assert!(
+        rejections[1].0.contains("[REDACTED:"),
+        "{:?}",
+        rejections[1]
+    );
+    assert!(
+        rejections[1].1.contains("[REDACTED:"),
+        "{:?}",
+        rejections[1]
+    );
+}

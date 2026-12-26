@@ -1331,6 +1331,74 @@ impl Sanitizer {
         spans
     }
 
+    /// Scrub a JSON document: every string value and every object key, keeping
+    /// its shape and non-string values so it still parses as the same
+    /// structure.
+    ///
+    /// Several patterns recognise a secret only from its key and value
+    /// together (`"password": "…"`), which a value scrubbed on its own never
+    /// shows them. So each object entry with a string value is also scrubbed
+    /// as its one-pair serialisation; when that redacts something the value
+    /// alone did not, the value is replaced by the marker the pair produced.
+    #[must_use]
+    pub fn scrub_json(&self, value: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => Value::String(self.scrub(&text)),
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| self.scrub_json(item))
+                    .collect(),
+            ),
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(key, item)| {
+                        let key = self.scrub(&key);
+                        let item = match item {
+                            Value::String(text) => {
+                                Value::String(self.scrub_json_entry_value(&key, &text))
+                            }
+                            other => self.scrub_json(other),
+                        };
+                        (key, item)
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    /// The stored form of one object entry's string value: scrubbed alone,
+    /// or replaced by a marker when only the `{key: value}` pair reveals it
+    /// as a secret. `key` is already scrubbed, so a secret in the key itself
+    /// cannot count against the value.
+    fn scrub_json_entry_value(&self, key: &str, text: &str) -> String {
+        let scrubbed = self.scrub(text);
+        if scrubbed != text {
+            return scrubbed;
+        }
+        let pair = serde_json::json!({ key: text }).to_string();
+        let scrubbed_pair = self.scrub(&pair);
+        if scrubbed_pair == pair {
+            return scrubbed;
+        }
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&scrubbed_pair)
+            && let Some(serde_json::Value::String(value)) = map.get(key)
+            && value != text
+        {
+            return value.clone();
+        }
+        scrubbed_pair
+            .find("[REDACTED:")
+            .and_then(|start| {
+                let rest = &scrubbed_pair[start..];
+                rest.find(']').map(|end| rest[..=end].to_owned())
+            })
+            .unwrap_or_else(|| "[REDACTED:custom]".to_owned())
+    }
+
     /// Whether `path` may be stored as a file index key: a valid key
     /// ([`crate::valid_file_path_key`]) that scrubbing leaves unchanged.
     /// Checked with a leading `/` because the credential-directory patterns
@@ -4314,5 +4382,55 @@ mod tests {
             "token: [REDACTED:gitlab_token]"
         );
         assert_eq!(s.scrub("wordaim_short"), "wordaim_short");
+    }
+
+    #[test]
+    fn scrub_json_redacts_key_dependent_secrets_and_keeps_shape() {
+        let s = Sanitizer::builtin();
+        let input = serde_json::json!({
+            "password": "hunter2hunter2",
+            "nested": [{ "api_key": "abcdefgh12345678", "db_password": "correct-horse-battery" }],
+            "note": "hello world",
+            "count": 3,
+            "flag": true,
+            "short": { "token": "abc" },
+            "inline": "password=hunter2hunter2",
+        });
+        let out = s.scrub_json(input);
+        let text = out.to_string();
+        for secret in [
+            "hunter2hunter2",
+            "abcdefgh12345678",
+            "correct-horse-battery",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(
+            out["password"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("[REDACTED:"))
+        );
+        assert!(
+            out["nested"][0]["api_key"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("[REDACTED:"))
+        );
+        // Controls: keys, ordinary text and non-string values survive.
+        assert_eq!(out["note"], "hello world");
+        assert_eq!(out["count"], 3);
+        assert_eq!(out["flag"], true);
+        assert_eq!(out["short"]["token"], "abc");
+        assert!(out["nested"][0].get("db_password").is_some());
+    }
+
+    #[test]
+    fn scrub_json_scrubs_object_keys() {
+        let s = Sanitizer::builtin();
+        let key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let out = s.scrub_json(serde_json::json!({ key: "plain value" }));
+        let text = out.to_string();
+        assert!(!text.contains(key), "{text}");
+        // The key's own secret must not mark an innocent value.
+        assert!(text.contains("plain value"), "{text}");
     }
 }

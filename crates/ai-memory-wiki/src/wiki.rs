@@ -5218,23 +5218,10 @@ fn restore_quarantined_file(
     }
 }
 
+/// Scrub frontmatter keys and string values in place, including secrets the
+/// sanitizer only recognises from a key and its value together.
 fn scrub_frontmatter_strings(value: &mut serde_json::Value, sanitizer: &Sanitizer) {
-    match value {
-        serde_json::Value::String(s) => {
-            *s = sanitizer.scrub(s);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                scrub_frontmatter_strings(item, sanitizer);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for item in map.values_mut() {
-                scrub_frontmatter_strings(item, sanitizer);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
-    }
+    *value = sanitizer.scrub_json(std::mem::take(value));
 }
 
 /// Keep the engine's typed write contract after an admission webhook has
@@ -7264,6 +7251,34 @@ mod tests {
         assert!(!stored.contains("sk-ant-leak"));
         assert!(!stored.contains("hunter2"));
         assert!(!stored.contains("ghp_"));
+    }
+
+    /// Frontmatter secrets recognisable only from key and value together
+    /// (`password: …`) are redacted like any other, keys and ordinary
+    /// entries surviving.
+    #[tokio::test]
+    async fn write_page_scrubs_key_dependent_frontmatter_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let fm = serde_json::json!({
+            "title": "Rotation notes",
+            "password": "hunter2hunter2",
+            "nested": { "api_key": "abcdefgh12345678", "count": 2 },
+        });
+        wiki.write_page(req(ws, proj, "notes/fm-secret.md", "body", fm))
+            .await
+            .unwrap();
+        let on_disk = std::fs::read_to_string(wiki.abs_path(
+            ws,
+            proj,
+            &PagePath::new("notes/fm-secret.md").unwrap(),
+        ))
+        .unwrap();
+        assert!(!on_disk.contains("hunter2hunter2"), "{on_disk}");
+        assert!(!on_disk.contains("abcdefgh12345678"), "{on_disk}");
+        assert!(on_disk.contains("[REDACTED:"), "{on_disk}");
+        assert!(on_disk.contains("Rotation notes"), "{on_disk}");
+        assert!(on_disk.contains("count: 2"), "{on_disk}");
     }
 
     /// Approval writes the stored (already scrubbed) body, so a proposal whose

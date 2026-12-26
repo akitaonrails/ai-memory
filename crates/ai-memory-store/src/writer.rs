@@ -956,11 +956,11 @@ pub(crate) enum WriteCmd {
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     StageAutoImproveRun {
-        input: StageAutoImproveRun,
+        input: crate::auto_improve::ScrubbedStageAutoImproveRun,
         reply: oneshot::Sender<StoreResult<StagedAutoImproveRun>>,
     },
     StageAutoImproveRunForOwner {
-        input: StageAutoImproveRun,
+        input: crate::auto_improve::ScrubbedStageAutoImproveRun,
         owner: Option<IdentityKey>,
         reply: oneshot::Sender<StoreResult<StagedAutoImproveRunReport>>,
     },
@@ -4589,10 +4589,14 @@ impl WriterHandle {
     }
 
     /// Stage one auto-improvement run and all proposals in one SQL transaction.
+    ///
+    /// The run's model-written text is scrubbed here, on the caller's task,
+    /// before the command reaches the writer thread.
     pub async fn stage_auto_improve_run(
         &self,
         input: StageAutoImproveRun,
     ) -> StoreResult<StagedAutoImproveRun> {
+        let input = input.scrub();
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::StageAutoImproveRun { input, reply: tx })
             .await?;
@@ -4601,11 +4605,13 @@ impl WriterHandle {
 
     /// Stage an auto-improvement run in an optional typed operator bucket,
     /// reporting target collisions without discarding sibling proposals.
+    /// Scrubbed on the caller's task like [`Self::stage_auto_improve_run`].
     pub async fn stage_auto_improve_run_for_owner(
         &self,
         input: StageAutoImproveRun,
         owner: Option<IdentityKey>,
     ) -> StoreResult<StagedAutoImproveRunReport> {
+        let input = input.scrub();
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::StageAutoImproveRunForOwner {
             input,
