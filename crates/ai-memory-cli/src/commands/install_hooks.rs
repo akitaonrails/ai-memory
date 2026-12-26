@@ -985,7 +985,12 @@ fn kiro_cli_home_join(
 /// Returns an error if the hook script directory cannot be located.
 pub fn run(config: &Config, args: InstallHooksArgs) -> Result<()> {
     let i18n = &config.i18n;
-    if args.scope == HookInstallScope::Project && args.agent != AgentChoice::ClaudeCode {
+    // Only these two write a checkout-local hook location: Claude Code's
+    // `.claude/settings.local.json` and Cline CLI's workspace `.cline/hooks`
+    // (github.com/cline/cline/blob/main/sdk/examples/hooks/README.md).
+    if args.scope == HookInstallScope::Project
+        && !matches!(args.agent, AgentChoice::ClaudeCode | AgentChoice::Cline)
+    {
         anyhow::bail!(
             "{}", i18n.format("cli-install-hooks-scope-project-is-only-supported-for-agent-claude-code-ai-memory-writes-no-pr", &[("value0", args.agent.kind().as_str().to_string())]));
     }
