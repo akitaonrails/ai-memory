@@ -370,7 +370,7 @@ Defined by `ProfileSettings` in `ai-memory-core`.
 
 ## `[sanitize]`
 
-Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run.
+Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run. A password in prose, and an unquoted all-letter `passphrase` or `pwd` value, have no shape they can match.
 
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
