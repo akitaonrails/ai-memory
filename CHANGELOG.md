@@ -21,6 +21,10 @@ version in [`docs/changelog/`](docs/changelog/):
   UTC offset to the end of the day. New deadlines that include a time now
   require an offset. Bare dates still expire at the end of the UTC day. (#3282)
 
+- Fixed missing backlinks and graph edges for Markdown links with escaped
+  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
+  start repairs existing pages' link rows once in the background. (#3284)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed
