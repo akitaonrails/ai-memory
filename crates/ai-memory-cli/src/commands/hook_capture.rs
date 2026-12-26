@@ -1657,9 +1657,10 @@ mod tests {
                 };
                 let mut buf = [0_u8; 4096];
                 let read = stream.read(&mut buf).await.unwrap_or(0);
-                // Another local process may probe any fresh loopback port;
-                // only the finish POST spends a scripted status.
-                if !buf[..read].starts_with(b"POST ") {
+                // Another local process may probe any fresh loopback port with
+                // `GET /`; no finish request targets the root, so such a probe
+                // spends no scripted status and is not counted.
+                if buf[..read].starts_with(b"GET / ") {
                     continue;
                 }
                 next += 1;
