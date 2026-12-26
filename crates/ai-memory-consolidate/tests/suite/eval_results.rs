@@ -197,6 +197,7 @@ async fn eval_reason_is_sanitized_before_pending_storage_with_legitimate_control
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(session_id),

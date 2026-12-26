@@ -17,6 +17,69 @@ version in [`docs/changelog/`](docs/changelog/):
   Each generated event script keeps its own setting until an explicit
   `--project-strategy` changes it. (#3285)
 
+- Fixed token usage missing from the per-response breakdown when a capture
+  exclusion reduced a tool call to its metadata. The server dropped the token
+  counts that came with the event, and the client had already moved past them,
+  so only the session total was right. It now keeps the counts; the command,
+  arguments and output are still left out. (#3261)
+
+- Fixed `ai-memory-importer document` importing XLSX dates and times as bare
+  numbers such as `46381`. They now import as ISO dates such as `2026-12-25`,
+  so they can be read and searched. (#3262)
+
+- Fixed `PATCH /admin/users/{username}` and `ai-memory user patch` silently
+  ignoring `--name ""` and `--email ""` clears. Explicit JSON `null` values now
+  clear the stored column while omitted fields stay untouched, and non-null
+  `name` and `email` updates now apply the same trimming, lowercasing,
+  blank-to-null normalization, and email validation as user creation. (#3267)
+
+- Fixed `ai-memory-importer document` copying credentials from local file
+  names into the planned wiki `destination_path`. The file stem is now
+  sanitized before the 64-character slug cut, matching `title` and
+  `source_filename`, while ordinary file names keep the same path. `ai-memory-importer
+  omc` now redacts its page paths the same way. (#3269)
+
+- Fixed `POST /admin/api-credentials` accepting empty, whitespace-only,
+  untrimmed, and unbounded key labels (including `ai-memory api-key add
+  --label "   "` and the management console's admin key form). The endpoint
+  now trims `label` and enforces the same 1-to-128 character rule as
+  `POST /management/v1/credentials`, answering `400 Bad Request` when invalid.
+  (#3271)
+
+- Fixed `repair-backfill-timestamps` skipping a session when its transcript
+  exceeded one page of 4,096 events. The command now checks up to 16 pages
+  and submits a time range only when it reaches the end. (#3275)
+
+- Fixed `ai-memory-importer document` losing a column separator in DOCX
+  and PPTX tables when a blank cell was self-closing or contained an
+  empty paragraph. Values after the blank cell now keep their position. (#3276)
+
+### Security
+
+- `ai-memory run`, `ai-memory workstream rename` and the lifecycle hook no
+  longer run a program that a checkout's own git configuration names when they
+  record the checkout's state: they read it with libgit2 instead of `git
+  status`. The Windows git fallback of `ai-memory bootstrap` no longer runs
+  one on `git log` either (GHSA-22ff-5c5j-57wj).
+
+- On a server with restricted projects, write requests now re-check the
+  caller's project access inside the write, not only before it, so access
+  removed while a request is in flight applies to that request too. This
+  covers page, handoff and message writes (MCP, `/messages/*` and the browser
+  mailbox), consolidation, lint, auto-improvement and feedback. Open projects
+  and single-user installs behave as before. (GHSA-4574-3j4v-5v5f)
+
+- Auto-improvement proposals and review runs, and the saved progress of
+  `ai-memory bootstrap`, now pass the configured privacy filter before they
+  are stored, like page and handoff writes. A credential in a proposal's
+  title, rationale, body, evidence or patch, in a run's summary, warnings or
+  rejected suggestions, or in a bootstrap chunk's pages or rationale, is
+  redacted in the pending review, its diff, the approved page and later
+  review prompts. Structured fields are checked key by key, so a
+  `"password": "…"` entry is caught too, in page frontmatter as well.
+  Proposals, runs and bootstrap progress stored before the upgrade keep the
+  text they were stored with (GHSA-6fpm-xh8x-r46x).
+
 ## [3.8.2] - 2026-12-25
 
 ### Fixed

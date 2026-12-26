@@ -10,7 +10,7 @@
 //! command's only job is the part that must run on the operator's machine —
 //! reading the local harness transcripts, which the server never has access
 //! to — and it reuses `backfill`'s own discovery (`collect_local_sessions`)
-//! and the `ai-memory-workstream` transcript reader (`export_transcript`)
+//! and the `ai-memory-workstream` paged transcript reader
 //! rather than re-parsing transcript formats.
 //!
 //! Dry-run by default: the server validates and reports without writing.
@@ -24,9 +24,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use ai_memory_core::SessionId;
-use ai_memory_workstream::{ManagedHarness, build_launch_plan, export_transcript};
+use ai_memory_workstream::{
+    ManagedHarness, build_launch_plan, export_transcript_delta_page, export_transcript_page,
+};
 
-use super::backfill::{SessionRef, collect_local_sessions};
+use super::backfill::{
+    MAX_BACKFILL_PAGES_PER_SESSION, SessionRef, collect_local_sessions, next_transcript_cursor,
+};
 use super::run;
 use super::show::terminal_text;
 use crate::cli::RepairBackfillTimestampsArgs;
@@ -93,7 +97,7 @@ async fn session_time_span(
     session_dir: Option<&Path>,
     session: &SessionRef,
 ) -> Option<(i64, i64)> {
-    let transcript = export_transcript(
+    let mut page = export_transcript_page(
         session.harness,
         home,
         cwd,
@@ -105,17 +109,39 @@ async fn session_time_span(
     .ok()?;
     let mut first_us: Option<i64> = None;
     let mut last_us: Option<i64> = None;
-    for event in &transcript.events {
-        let Some(us) = event
-            .occurred_at
-            .as_deref()
-            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-            .map(jiff::Timestamp::as_microsecond)
-        else {
-            continue;
-        };
-        first_us = Some(first_us.map_or(us, |f: i64| f.min(us)));
-        last_us = Some(last_us.map_or(us, |l: i64| l.max(us)));
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        for event in &page.transcript.events {
+            let Some(us) = event
+                .occurred_at
+                .as_deref()
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                .map(jiff::Timestamp::as_microsecond)
+            else {
+                continue;
+            };
+            first_us = Some(first_us.map_or(us, |f| f.min(us)));
+            last_us = Some(last_us.map_or(us, |l| l.max(us)));
+        }
+        if !page.has_more {
+            break;
+        }
+        // Unlike a partial backfill, a partial timestamp span could make a
+        // healthy session look flattened. Only offer complete transcripts.
+        let cursor = next_transcript_cursor(page.transcript.source_cursor, &mut seen).ok()?;
+        if seen.len() >= MAX_BACKFILL_PAGES_PER_SESSION {
+            return None;
+        }
+        page = export_transcript_delta_page(
+            session.harness,
+            home,
+            cwd,
+            session_dir,
+            &session.native_session_id,
+            &cursor,
+        )
+        .await
+        .ok()?;
     }
     Some((first_us?, last_us?))
 }
@@ -349,6 +375,45 @@ mod tests {
         let back: RepairSessionTimesResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(back.repaired[0].new_started_at_us, 0);
         assert_eq!(back.skipped[0].reason, "not_flattened");
+    }
+
+    #[tokio::test]
+    async fn repair_uses_all_transcript_pages_or_skips_the_session() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = home
+            .path()
+            .join(".claude/projects")
+            .join(ai_memory_workstream::claude_project_dir_name(cwd.path()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "11111111-2222-4333-8444-555555555555";
+        let path = dir.join(format!("{id}.jsonl"));
+        let session = SessionRef {
+            harness: ManagedHarness::Claude,
+            native_session_id: id.to_owned(),
+            updated_at: std::time::UNIX_EPOCH,
+        };
+        let record = |blocks, timestamp| {
+            serde_json::json!({
+                "sessionId": id, "cwd": cwd.path(), "type": "user", "timestamp": timestamp,
+                "message": {"role": "user", "content": vec!["text"; blocks]},
+            })
+        };
+        let first = record(4_096, "2020-01-01T00:05:00Z");
+        // The earliest event may be on the second page.
+        let last = record(1, "2020-01-01T00:00:00Z");
+        std::fs::write(&path, format!("{first}\n{last}\n")).unwrap();
+        let span = session_time_span(home.path(), cwd.path(), None, &session).await;
+        assert_eq!(span, Some((1_577_836_800_000_000, 1_577_837_100_000_000)));
+
+        // A single record cannot be split across pages. Never repair from
+        // just the first page if the next record cannot fit on its own.
+        let oversized = record(4_097, "2020-01-01T00:10:00Z");
+        std::fs::write(&path, format!("{first}\n{oversized}\n")).unwrap();
+        assert_eq!(
+            session_time_span(home.path(), cwd.path(), None, &session).await,
+            None
+        );
     }
 
     /// End-to-end proof that this command's own candidate-building reads a
