@@ -23,7 +23,7 @@ version in [`docs/changelog/`](docs/changelog/):
   formats. Text stored before the upgrade is not changed. (#3279)
 
 - Fixed passwords that the sanitizer stored in clear: a JSON or dict password
-  under 8 characters or with spaces, `*_PASS` and `*_PWD` variables, an unquoted
+  under 8 characters or with spaces, `*_PASS` and `*_PWD` assignments, an unquoted
   `passphrase` or `pwd` value with a digit or symbol, and the `Pwd=` of a
   connection string. Booleans, placeholders, code types and `pwd` paths are
   kept. A quoted `password` value that is ordinary text, such as a validation
