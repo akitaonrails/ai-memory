@@ -180,20 +180,20 @@ long-term, cross-session memory over MCP and lifecycle hooks.
 
 ## Read before you touch
 
-| Working on | Read first |
-|------------|------------|
-| Data flow, schema, crate internals, retrieval | `docs/ARCHITECTURE.md` |
-| Any isolation, auth, scope or sanitizer guard | `docs/security-boundaries.md` |
-| Purge, rename, backup, restore, reset, reindex, restore-page | `docs/lifecycle-ops.md` |
-| Auto-improvement review, pending proposals, approval flows, learning-review prompt routing | `docs/auto-improvement-loop.md` |
-| CLI or web text | `docs/localization.md` |
-| Web templates, styles, management console | `docs/development.md#web-ui-assets` |
-| Anything under `companions/`, or project resolution, `/api/v1` or MCP schemas they port | `docs/development.md#companions` |
-| Desktop capture, tray or installer | `docs/desktop/` |
-| Slow builds, disk use, Windows or macOS toolchain | `docs/development.md#platform-notes` |
-| CI workflows, PR labels, shell checks, `#[cfg(windows)]` code | `docs/development.md#shell-checks-and-ci-workflows` |
-| Releases, branches, PR evaluation, competitor claims | `docs/releasing.md` |
-| Anything else | `docs/development.md#documentation-map` |
+| Working on | Read first (in `docs/`) |
+|---|---|
+| Data flow, schema, crate internals, retrieval | `ARCHITECTURE.md` |
+| Isolation, auth, scope or sanitizer guards | `security-boundaries.md` |
+| Purge, rename, backup, restore(-page), reset, reindex | `lifecycle-ops.md` |
+| Auto-improvement review, proposals, approvals, prompt routing | `auto-improvement-loop.md` |
+| CLI or web text | `localization.md` |
+| Web templates, styles, management console | `development.md#web-ui-assets` |
+| `companions/`, or project resolution, `/api/v1` or MCP schemas they port | `development.md#companions` |
+| Desktop capture, tray, installer | `desktop/` |
+| Slow builds, disk use, Windows/macOS toolchains | `development.md#platform-notes` |
+| CI workflows, PR labels, shell checks, `#[cfg(windows)]` code | `development.md#shell-checks-and-ci-workflows` |
+| Releases, branches, PR evaluation, competitor claims | `releasing.md` |
+| Anything else | `development.md#documentation-map` |
 
 ## Repository layout
 
@@ -244,9 +244,9 @@ run it too when you touch doc-comment code blocks.
 - **Adding an integration test.** Put the file in the crate's `tests/suite/`
   and declare it with `mod name;` in the entry file there. For every crate
   but the CLI the entry is `mod.rs`, included from `src/lib.rs` under
-  `#[cfg(test)]`; the CLI's is `main.rs`. Never add another test binary: a
-  repo-layout test fails on an undeclared file, a stray top-level
-  `tests/*.rs`, or a `mod.rs` that `lib.rs` never includes.
+  `#[cfg(test)]`; the CLI's is `main.rs`. Each crate gets at most one test
+  binary (the CLI two). A repo-layout test fails on an undeclared file, a
+  stray top-level `tests/*.rs`, or a `mod.rs` that `lib.rs` never includes.
 - **Shared test helpers** live in `crates/ai-memory-test-support`
   (dev-dependency only, no workspace dependencies, no test binary of its own).
 - **Companions** need their own checks, listed in
@@ -499,7 +499,8 @@ Additional boundary rules:
   unchanged, and a rewrite that adds or drops a fact is a defect. Without the
   skill, leave the pass to review. Never rewrite released CHANGELOG sections.
 - **No version bumps or release tags without explicit user approval.**
-  Do not bump crate/package versions automatically.
+  Do not bump crate/package versions automatically, nor publish the Hermes
+  plugin to PyPI.
 - **Non-negotiable quality bar.** No malicious or obfuscated code, no
   regressions (add tests when unsure), no stale docs, no security or quality
   degradation. Any one blocks a merge regardless of approval; when in doubt,
@@ -514,12 +515,16 @@ Additional boundary rules:
   targets the standing `release/X.Y` branch (currently `release/3.9`), and a
   fix to code that exists only there targets it too. A fix lands on `main`
   first; forward-merge `main` into `release/X.Y` after every fix, never the
-  reverse. Ship fixes promptly as patches; never let one wait on feature work.
-  Patch = fixes, minor = additive, major = breaking.
+  reverse. `main`'s `[Unreleased]` holds only `### Fixed`. `ci.yml` skips
+  pushes to `release/*`: dispatch `ci` (and `windows` if platform paths
+  changed) after pushing there. Ship fixes promptly as patches; never let one
+  wait on feature work. Patch = fixes, minor = additive, major = breaking.
 - **Releases.** Never tag a SHA without a green full CI matrix. Every release
   has mandatory pre- and post-release steps (ai-jail check, retrieval
   benchmark, Homebrew tap, Scoop bucket, `cargo clean`): follow
   [`docs/releasing.md`](docs/releasing.md).
+- Add the `windows` label to a PR touching path handling, file locking or git
+  plumbing.
 - **PR evaluation:** audit each PR (pros, cons, recommended fix) and carry
   approved tickets through yourself, resolving soft blockers as maintainer
   commits; ask the author only about a hard blocker
