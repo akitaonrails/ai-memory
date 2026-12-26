@@ -846,6 +846,8 @@ diagram, crate breakdown, schema notes, and invariants.
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Operational summary: data flow, crate layout, cross-cutting invariants, schema. |
 | [`docs/design-decisions.md`](docs/design-decisions.md) | The full v1 spec. |
+| [`docs/development.md`](docs/development.md) | Contributor reference: stack, companion builds, platform setup, CI workflows, documentation map. |
+| [`docs/releasing.md`](docs/releasing.md) | Maintainer reference: branches, release gates and post-release steps, PR evaluation, competitor research. |
 | [`docs/managed-harness-contributions.md`](docs/managed-harness-contributions.md) | Protocol and acceptance bar for adding managed resume, transcript import, and startup context delivery to another harness. |
 | [`docs/companion-crates.md`](docs/companion-crates.md) | Optional companion projects: the [capture-privacy client](companions/ai-memory-client), [importer](companions/ai-memory-importer), [external lifecycle relay](companions/ai-memory-relay), [team-wiki sync](companions/ai-memory-wikisync), [macOS menu bar app](companions/ai-memory-macos), [TypeScript client SDK](companions/ai-memory-ts), and [desktop installer](companions/ai-memory-desktop) (unsigned preview). |
 | [`docs/external-lifecycle.md`](docs/external-lifecycle.md) | External lifecycle producers: per-execution native capture suppression, preserved handoffs, batch ingestion and stable retry identity. |
