@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Preserved `--project-strategy repo-root` when reinstalling or refreshing
   DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
-  upgrade also keeps the server URL from the generated `dsh/hooks.json`.
+  upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)
 
 ## [3.8.2] - 2026-12-25
 
