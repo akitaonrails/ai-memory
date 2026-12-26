@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
+  and distance constraints when spaces surrounded the colon.
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

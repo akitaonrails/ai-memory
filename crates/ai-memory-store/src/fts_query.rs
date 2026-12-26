@@ -226,7 +226,7 @@ fn prepare_near_query(raw: &str) -> Option<String> {
     // sibling of the NEAR group. Leave unfamiliar column syntax to the
     // normal quoting path. Colons inside a phrase are literal text.
     let mut query = String::new();
-    for token in fts5_query_tokens(raw) {
+    for token in fts5_column_query_tokens(raw) {
         if !query.is_empty() {
             query.push(' ');
         }
@@ -301,10 +301,15 @@ fn fts5_column_query_tokens(raw: &str) -> impl Iterator<Item = Cow<'_, str>> {
         } else {
             return Some(Cow::Borrowed(token));
         };
-        // An operator or missing operand must keep the existing fallback.
+        // NEAR followed by '(' starts a group even with a space between them.
+        // Keep the existing fallback for lone operators and missing operands.
         if content_column_set(column.trim_start_matches('(')).is_some()
             && !term.is_empty()
-            && !matches!(term, "OR" | "AND" | "NOT" | "NEAR")
+            && !matches!(term, "OR" | "AND" | "NOT")
+            && (term != "NEAR"
+                || tokens
+                    .get(index + consumed)
+                    .is_some_and(|next| next.starts_with('(')))
         {
             index += consumed;
             Some(Cow::Owned(format!("{column}:{term}")))
@@ -1019,6 +1024,22 @@ mod tests {
         assert_eq!(
             prepare_fts5_query("(title:gateway OR body:NEAR(\"alpha beta\" gamma, 3))"),
             "({title title_parts}:gateway OR {body body_parts}:NEAR(\"alpha beta\" gamma, 3))"
+        );
+        for query in [
+            "title :NEAR(alpha beta, 0)",
+            "title : NEAR(alpha beta, 0)",
+            "title : NEAR (alpha beta, 0)",
+        ] {
+            assert_eq!(
+                prepare_fts5_query(query),
+                prepare_fts5_query(&query.replace("title :", "title:")),
+                "{query}"
+            );
+            assert_eq!(prepare_cjk_fts5_query(query), None);
+        }
+        assert_eq!(
+            prepare_fts5_query("title : alpha OR body : NEAR(alpha beta, 0)"),
+            "{title title_parts}:alpha OR {body body_parts}:NEAR(alpha beta, 0)"
         );
         assert!(super::prepare_near_query("BODY:NEAR(alpha beta)").is_none());
         assert_eq!(

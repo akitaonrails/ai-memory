@@ -418,6 +418,9 @@ async fn near_groups_require_both_terms_within_the_requested_distance() {
         ("NEAR(東京 大阪, 0)", vec!["near.md"]),
         ("NEAR(東京 大阪)", vec!["far.md", "near.md"]),
         ("title:NEAR(payment gateway, 0)", vec!["one.md"]),
+        ("title : NEAR(payment gateway, 0)", vec!["one.md"]),
+        ("body :NEAR(東京 大阪, 0)", vec!["near.md"]),
+        ("title : NEAR (東京 大阪, 0)", vec![]),
         (
             "title:gateway OR NEAR(東京 大阪, 0)",
             vec!["near.md", "one.md"],
