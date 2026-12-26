@@ -402,6 +402,21 @@ impl Wiki {
         self
     }
 
+    /// This wiki with its store writes re-checked against `caller`'s project
+    /// access as each one runs; see [`WriterHandle::for_caller`]. Shares every
+    /// lock and cache with `self`, so it is cheap to make per request.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: ai_memory_store::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> Self {
+        Self {
+            writer: self.writer.for_caller(caller, checks),
+            ..self.clone()
+        }
+    }
+
     /// Opt into the watcher reconcile pass's tombstone-on-missing-file safety
     /// net (`[maintenance] reconcile_tombstones_deleted_pages`, #929). `false`
     /// (the default from [`Wiki::new`]) leaves reconcile's behavior exactly
