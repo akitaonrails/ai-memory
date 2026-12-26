@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed project and session usage filters selecting the wrong calls or
+  rejecting valid ranges when timestamps included fractions of a microsecond.
+  Dashboard links now keep that precision when you change the sort order.
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

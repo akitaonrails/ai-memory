@@ -1199,7 +1199,10 @@ timestamp fallbacks, filtered totals and capture prerequisites.
 If a dashboard link specifies fractional seconds in `calls_from` or
 `calls_until`, the corresponding field shows UTC text such as
 `2026-10-01T12:00:00.123456Z`. Keep the `Z` when editing a fractional time.
-Whole-second times use the browser's date and time picker.
+Whole-second times use the browser's date and time picker. The dashboard
+and usage API include calls at `calls_from` and exclude calls at `calls_until`.
+Calls are stored to the microsecond, so a valid range between two consecutive
+microseconds can return no calls.
 
 Open a project under `/web` and select the Token usage tab. Updated native Claude Code and
 Codex hooks send measured response usage on `post-tool-use`, `stop`,
