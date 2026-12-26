@@ -6223,6 +6223,7 @@ impl AiMemoryServer {
             .writer_for(&parts, &write_checks)
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: self.sanitizer.clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: Some(session_id),
@@ -34515,6 +34516,7 @@ mod tests {
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,

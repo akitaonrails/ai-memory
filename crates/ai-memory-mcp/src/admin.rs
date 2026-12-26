@@ -3419,6 +3419,7 @@ async fn stage_auto_improve_report(
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(session_id),
@@ -3561,6 +3562,7 @@ async fn handle_auto_improve_report(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -3687,6 +3689,7 @@ async fn handle_curator(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: state.wiki.sanitizer().clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -14195,6 +14198,7 @@ mod tests {
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -15595,6 +15599,7 @@ mod tests {
             let staged = store
                 .writer
                 .stage_auto_improve_run(StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,

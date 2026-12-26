@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{PagePath, ProjectId, Tier, WorkspaceId};
+use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, LlmSubject, LlmWorkload, Role,
     complete_structured_with_operation_id,
@@ -597,6 +597,11 @@ impl Bootstrap {
                 BOOTSTRAP_CHUNK_RETRY_DELAY,
             )
             .await?;
+            // Durable progress is a store write of model text, so it passes the
+            // same privacy strip the page write applies (GHSA-6fpm-xh8x-r46x).
+            // Scrub the fields, not the serialized JSON, so the record stays
+            // parseable for a resumed run.
+            let batch = scrub_bootstrap_batch(batch, self.wiki.sanitizer());
 
             let pages_json = serde_json::to_string(&batch.pages).unwrap_or_else(|_| "[]".into());
             self.writer
@@ -1713,6 +1718,20 @@ fn parse_decision_serial(path: &str) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Scrub every free-text field of a chunk's output. The path is left as the
+/// model wrote it: the page write keys on it and slugifies it later.
+fn scrub_bootstrap_batch(mut batch: BootstrapBatch, sanitizer: &Sanitizer) -> BootstrapBatch {
+    for page in &mut batch.pages {
+        page.title = sanitizer.scrub(&page.title);
+        page.body_markdown = sanitizer.scrub(&page.body_markdown);
+        for tag in &mut page.tags {
+            *tag = sanitizer.scrub(tag);
+        }
+    }
+    batch.rationale = sanitizer.scrub(&batch.rationale);
+    batch
 }
 
 fn insert_bootstrap_page(
@@ -3148,6 +3167,92 @@ mod tests {
                 .pages_written
                 .contains(&"concepts/stale.md".to_string()),
             "the stale chunk-2 page across the gap must not be adopted"
+        );
+    }
+
+    /// GHSA-6fpm-xh8x-r46x: a completed chunk's `pages_json` and `rationale`
+    /// pass the wiki's sanitizer before they are recorded, so durable
+    /// progress never holds a credential the page write would redact. The
+    /// recorded JSON must still parse, ordinary text (quotes included) must
+    /// survive, and a resumed run must still write the seeded page.
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_is_scrubbed_and_still_resumes() {
+        let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        let control = r#"keep "quoted" text, a \ backslash and {braces}"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        assert_eq!(planned.len(), 2, "fixture must produce exactly two chunks");
+
+        let first_llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [{
+                    "path": "concepts/leaky.md",
+                    "title": format!("title {secret}"),
+                    "body_markdown": format!("token {secret}\n\n{control}"),
+                    "tags": [format!("tag-{secret}"), "ordinary-tag"],
+                }],
+                "rationale": format!("rationale {secret} / {control}"),
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), first_llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources.clone())
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+
+        let fingerprint = bootstrap_fingerprint(ws, proj, chunk_budget, &planned);
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(fingerprint)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        let record = &recorded[0];
+        for stored in [&record.pages_json, &record.rationale] {
+            assert!(
+                !stored.contains(secret),
+                "recorded chunk leaks a credential: {stored}"
+            );
+            assert!(
+                stored.contains("[REDACTED:"),
+                "expected a redaction: {stored}"
+            );
+        }
+        assert!(
+            record.rationale.contains(control),
+            "control text must survive"
+        );
+        let pages: Vec<BootstrapPage> =
+            serde_json::from_str(&record.pages_json).expect("recorded pages_json stays valid");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].path, "concepts/leaky.md");
+        assert!(pages[0].body_markdown.contains(control));
+        assert!(pages[0].tags.contains(&"ordinary-tag".to_string()));
+
+        let second_llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![page_response("concepts/b.md", "chunk1")],
+            fail_at: None,
+        });
+        let resumed = Bootstrap {
+            reader: store.reader.clone(),
+            wiki: bootstrap.wiki.clone(),
+            llm: second_llm.clone(),
+            writer: store.writer.clone(),
+        };
+        let outcome = resumed
+            .process_sources(&resume_test_config(ws, proj, true), sources)
+            .await
+            .expect("resume completes from the scrubbed record");
+        assert_eq!(second_llm.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            outcome
+                .pages_written
+                .contains(&"concepts/leaky.md".to_string())
         );
     }
 

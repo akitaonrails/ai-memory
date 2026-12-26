@@ -10,6 +10,7 @@ use ai_memory_core::{ActorContext, IdentityKey, NewPage, PagePath, ProjectId, Ti
 use ai_memory_store::{
     AutoImproveProposalOperation, NewAutoImproveProposal, StageAutoImproveRun, Store,
 };
+use sha2::Digest as _;
 
 fn proposal(path: &str, title: &str) -> NewAutoImproveProposal {
     NewAutoImproveProposal {
@@ -64,6 +65,7 @@ fn run(
     proposals: Vec<NewAutoImproveProposal>,
 ) -> StageAutoImproveRun {
     StageAutoImproveRun {
+        sanitizer: ai_memory_core::Sanitizer::builtin(),
         workspace_id: ws,
         project_id: proj,
         session_id: None,
@@ -514,4 +516,85 @@ async fn an_update_on_a_missing_page_is_skipped_not_fatal() {
         .unwrap();
     assert_eq!(staged.len(), 1, "only the fresh proposal is persisted");
     assert_eq!(staged[0].target_path.as_str(), "_rules/fresh.md");
+}
+
+/// GHSA-6fpm-xh8x-r46x: proposal text is model output and reaches `/admin`
+/// pending detail, the diff and approval straight from the stored row, so the
+/// store scrubs it with the caller's sanitizer before the insert. Stage a
+/// fake credential in every text field, read it back through the real
+/// reader, and prove it is redacted while ordinary text survives untouched.
+#[tokio::test]
+async fn staged_proposal_text_is_scrubbed_before_it_is_stored() {
+    let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+
+    let leaky = NewAutoImproveProposal {
+        title: format!("title {secret}"),
+        rationale: format!("rationale {secret}"),
+        body_markdown: format!("# Leaky\n\ntoken {secret}\n"),
+        evidence_json: serde_json::json!([{ "excerpt": format!("seen {secret}") }]),
+        patch_json: Some(serde_json::json!([{
+            "op": "replace_section",
+            "content": format!("patched {secret}"),
+            "nested": { "list": [format!("deep {secret}"), 7, null] },
+        }])),
+        ..proposal("_rules/leaky.md", "unused")
+    };
+    let control = proposal("_rules/control.md", "Ordinary \"quoted\" title");
+    let staged = store
+        .writer
+        .stage_auto_improve_run(run(ws, proj, vec![leaky, control.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(staged.proposal_ids.len(), 2);
+
+    let detail = store
+        .reader
+        .auto_improve_proposal_detail(ws, proj, staged.proposal_ids[0])
+        .await
+        .unwrap()
+        .expect("staged proposal is readable");
+    let patch = detail.patch_json.clone().expect("patch_json kept");
+    let stored = [
+        detail.summary.title.clone(),
+        detail.rationale.clone(),
+        detail.body_markdown.clone(),
+        detail.evidence_json.to_string(),
+        patch.to_string(),
+    ];
+    for text in &stored {
+        assert!(!text.contains(secret), "stored proposal leaks: {text}");
+        assert!(text.contains("[REDACTED:"), "expected a redaction: {text}");
+    }
+    // The patch stays structured JSON with its non-string values intact.
+    assert_eq!(patch[0]["op"], "replace_section");
+    assert_eq!(patch[0]["nested"]["list"][1], 7);
+    assert!(patch[0]["nested"]["list"][2].is_null());
+    // Approval checks the stored hash against the stored body: they must agree.
+    let digest: [u8; 32] = sha2::Sha256::digest(detail.body_markdown.as_bytes()).into();
+    assert_eq!(detail.body_sha256, digest);
+
+    let ordinary = store
+        .reader
+        .auto_improve_proposal_detail(ws, proj, staged.proposal_ids[1])
+        .await
+        .unwrap()
+        .expect("control proposal is readable");
+    assert_eq!(ordinary.summary.title, control.title);
+    assert_eq!(ordinary.rationale, control.rationale);
+    assert_eq!(ordinary.body_markdown, control.body_markdown);
+
+    let pending = store
+        .reader
+        .list_pending_auto_improve_reviews(Some((ws, proj)), 10)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    for review in &pending {
+        assert!(!review.rationale.contains(secret));
+        assert!(!review.body_markdown.contains(secret));
+        assert!(!review.summary.title.contains(secret));
+    }
 }
