@@ -42,6 +42,25 @@ fn write_report(mut output: impl Write, args: Arguments<'_>) -> io::Result<()> {
     }
 }
 
+/// Writes output that is the only copy of something the server already did,
+/// such as a claimed message or a newly minted token (#3292). A reader that
+/// closed stdout did not get it, so unlike [`write_stdout`] this reports the
+/// closed pipe as `Ok(false)` and the caller says what was not delivered.
+pub(crate) fn deliver_stdout(text: &str) -> io::Result<bool> {
+    deliver(io::stdout().lock(), text)
+}
+
+fn deliver(mut output: impl Write, text: &str) -> io::Result<bool> {
+    match output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush())
+    {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) struct Terminal {
     color: bool,
     columns: usize,
@@ -192,6 +211,13 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+
+        assert!(!deliver(FailingWriter(ErrorKind::BrokenPipe), "body").unwrap());
+        let error = deliver(FailingWriter(ErrorKind::PermissionDenied), "body").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let mut delivered = Vec::new();
+        assert!(deliver(&mut delivered, "body").unwrap());
+        assert_eq!(delivered, b"body");
     }
 
     #[test]

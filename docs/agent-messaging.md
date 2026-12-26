@@ -479,6 +479,11 @@ secret scrubbing.
 `message pop` rejects an empty or whitespace-only `--agent` before claiming
 mail. Omit the flag to pop without specifying an agent.
 
+If stdout is closed when `message pop` claims a message, for example because
+the reading end of a pipe has exited, the CLI writes the message to stderr and
+exits with status 1 and the message id. The server has already claimed it, so
+that output is the only copy.
+
 `ai-memory message list` shows 50 pending messages by default and up to
 200 with `--limit`. To read the next page from the shell, use
 `ai-memory call` with the same workspace and project. Replace `<last-id>`
