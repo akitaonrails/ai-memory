@@ -10015,7 +10015,13 @@ mod tests {
                 };
                 let mut buf = [0_u8; 8192];
                 let read = stream.read(&mut buf).await.unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                // Another local process may probe any fresh loopback port with
+                // `GET /`; no hook request targets the root, so it is not one
+                // of ours and must not count as traffic.
+                if !request.starts_with("GET / ") {
+                    let _ = tx.send(request);
+                }
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
