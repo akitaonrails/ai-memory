@@ -327,6 +327,145 @@ async fn self_service_keys_refuse_blank_and_overlong_labels() {
     assert!(labels.contains(&"laptop".to_string()));
 }
 
+async fn rename(h: &Harness, who: &Browser, id: &str, label: &str) -> (StatusCode, Value) {
+    let path = format!("{KEYS}/{id}");
+    call(
+        h,
+        Some(who),
+        "PATCH",
+        &path,
+        json!({ "label": label }),
+        true,
+    )
+    .await
+}
+
+async fn stored(h: &Harness, id: &str) -> ai_memory_core::ApiCredential {
+    h.store
+        .reader
+        .find_api_credential(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn self_service_keys_rename_changes_only_the_label() {
+    let h = harness().await;
+    let issued = issue(&h, &h.alice, "before").await.1;
+    let id = issued["id"].as_str().unwrap();
+    let mut expected = stored(&h, id).await;
+
+    let (status, body) = rename(&h, &h.alice, id, "  after  ").await;
+    assert_eq!(status, StatusCode::OK);
+    // Exact body: no token, hash or preview comes back.
+    assert_eq!(body, json!({"id": id, "label": "after"}));
+    expected.label = "after".into();
+    assert_eq!(stored(&h, id).await, expected);
+
+    let token = issued["token"].as_str().unwrap();
+    let hash = ai_memory_store::hash_token(token, &TokenPepper::new("test-pepper"));
+    let user = h.store.reader.find_active_user_by_token_hash(hash).await;
+    assert!(user.unwrap().is_some(), "the key still authenticates");
+}
+
+#[tokio::test]
+async fn self_service_keys_rename_refuses_foreign_unknown_and_revoked_ids_alike() {
+    let h = harness().await;
+    let alice = issue(&h, &h.alice, "alice").await.1;
+    let alice_id = alice["id"].as_str().unwrap();
+    let bob = issue(&h, &h.bob, "bob").await.1;
+    let bob_id = bob["id"].as_str().unwrap();
+    let revoked = issue(&h, &h.alice, "revoked").await.1;
+    let revoked_id = revoked["id"].as_str().unwrap();
+    let revoke = format!("{KEYS}/{revoked_id}/revoke");
+    let done = call(&h, Some(&h.alice), "POST", &revoke, json!({}), true).await;
+    assert_eq!(done.0, StatusCode::OK);
+
+    let unknown = ai_memory_core::ApiCredentialId::new().to_string();
+    // An Admin's browser session gets no wider reach on this route.
+    for (who, id) in [
+        (&h.alice, bob_id),
+        (&h.alice, unknown.as_str()),
+        (&h.alice, revoked_id),
+        (&h.bob, revoked_id),
+        (&h.root, alice_id),
+    ] {
+        let (status, body) = rename(&h, who, id, "taken").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        assert_eq!(body, json!({"error": "credential not found"}));
+    }
+
+    // No session, a machine bearer, a missing CSRF token and a pending
+    // password change are refused before the id is looked at.
+    let path = format!("{KEYS}/{alice_id}");
+    let label = json!({"label": "taken"});
+    let anonymous = call(&h, None, "PATCH", &path, label.clone(), false).await;
+    assert_eq!(anonymous.0, StatusCode::UNAUTHORIZED);
+    let no_csrf = call(&h, Some(&h.alice), "PATCH", &path, label.clone(), false).await;
+    assert_eq!(no_csrf.0, StatusCode::FORBIDDEN);
+    let pending = browser(&h.store, "pending", UserRole::User, true).await;
+    assert_eq!(
+        rename(&h, &pending, alice_id, "taken").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let machine = Request::builder()
+        .method("PATCH")
+        .uri(&path)
+        .header("content-type", "application/json")
+        .header(
+            "authorization",
+            format!("Bearer {}", alice["token"].as_str().unwrap()),
+        )
+        .body(Body::from(label.to_string()))
+        .unwrap();
+    let machine = h.router.clone().oneshot(machine).await.unwrap();
+    assert_eq!(machine.status(), StatusCode::UNAUTHORIZED);
+
+    for (id, label) in [
+        (alice_id, "alice"),
+        (bob_id, "bob"),
+        (revoked_id, "revoked"),
+    ] {
+        assert_eq!(stored(&h, id).await.label, label);
+    }
+    // Control: the owner renames the same key.
+    assert_eq!(
+        rename(&h, &h.alice, alice_id, "mine").await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn self_service_keys_rename_has_the_label_limits_of_creation() {
+    let h = harness().await;
+    let issued = issue(&h, &h.alice, "before").await.1;
+    let id = issued["id"].as_str().unwrap();
+    for (label, status) in [
+        (String::new(), StatusCode::BAD_REQUEST),
+        (" \t\r\n ".into(), StatusCode::BAD_REQUEST),
+        ("x".repeat(129), StatusCode::BAD_REQUEST),
+        ("é".repeat(129), StatusCode::BAD_REQUEST),
+        ("é".repeat(128), StatusCode::OK),
+        // Control characters are stored as sent; displays neutralize them.
+        ("a\u{1b}[31m\nb".into(), StatusCode::OK),
+    ] {
+        let before = stored(&h, id).await.label;
+        assert_eq!(issue(&h, &h.bob, &label).await.0, status, "{label:?}");
+        let (renamed, body) = rename(&h, &h.alice, id, &label).await;
+        assert_eq!(renamed, status, "{label:?}");
+        if status == StatusCode::OK {
+            assert_eq!(stored(&h, id).await.label, label);
+        } else {
+            assert_eq!(
+                body,
+                json!({"error": "label must be 1 to 128 characters after trimming"})
+            );
+            assert_eq!(stored(&h, id).await.label, before);
+        }
+    }
+}
+
 #[tokio::test]
 async fn self_service_keys_cap_active_keys_per_user() {
     let h = harness().await;
@@ -381,6 +520,11 @@ async fn self_service_keys_refuse_a_disabled_user() {
         issue(&h, &h.alice, "after").await.0,
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(
+        rename(&h, &h.alice, &id.to_string(), "after").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(stored(&h, &id.to_string()).await.label, "before");
     let revoke = format!("{KEYS}/{id}/revoke");
     assert_eq!(
         call(&h, Some(&h.alice), "POST", &revoke, json!({}), true)

@@ -451,6 +451,10 @@ pub async fn run_lint(
 
     let mut llm_pass = None;
     if use_llm && let Some(provider) = llm {
+        // Not worth a model call for a caller whose grant has gone since the
+        // request was authorized; the report write is re-checked as it runs
+        // (GHSA-4574-3j4v-5v5f).
+        wiki.writer().recheck_access().await?;
         match contradiction_pass(
             provider.clone(),
             wiki,

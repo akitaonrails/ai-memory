@@ -171,6 +171,172 @@ fn setup_plan_json_prints_the_plan_and_changes_nothing() {
     assert_eq!(sandbox.snapshot(), before, "a refused setup wrote");
 }
 
+/// The plan names the model download whenever the server it leads to will make
+/// one, on the terminal and in the JSON the web page renders, and stays quiet
+/// otherwise. Only `--plan` runs here, so nothing is downloaded.
+#[test]
+fn setup_announces_the_model_download_only_when_it_will_happen() {
+    let sandbox = Sandbox::new();
+    let data_dir = sandbox.data_dir();
+    let port = crate::e2e_support::free_port();
+    let plan = |shell_provider: Option<&str>, args: &[&str]| -> Option<serde_json::Value> {
+        let mut cmd = sandbox.cmd(Some(port));
+        match shell_provider {
+            Some(value) => cmd.env("AI_MEMORY_EMBEDDING_PROVIDER", value),
+            None => cmd.env_remove("AI_MEMORY_EMBEDDING_PROVIDER"),
+        };
+        let out = cmd
+            .args(["setup", "--plan", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON plan");
+        let download = plan["model_download"].clone();
+        (!download.is_null()).then_some(download)
+    };
+
+    for args in [&[][..], &["--no-service"][..]] {
+        let download = plan(None, args).unwrap_or_else(|| panic!("{args:?}: no notice"));
+        assert_eq!(download["model"], "all-MiniLM-L6-v2", "{download}");
+        assert_eq!(download["approx_mb"], 87, "{download}");
+        assert_eq!(
+            download["url"], "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
+            "{download}"
+        );
+    }
+    // The shell's variable reaches a server started by hand and the Windows
+    // host `setup` launches itself, but not a systemd or launchd service.
+    assert_eq!(plan(Some("none"), &["--no-service"]), None);
+    assert_eq!(plan(Some("none"), &[]).is_some(), !cfg!(windows));
+
+    // The terminal plan carries the same sentence, and asks nothing new.
+    let mut cmd = sandbox.cmd(Some(port));
+    let out = cmd
+        .env_remove("AI_MEMORY_EMBEDDING_PROVIDER")
+        .args(["setup", "--plan"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let notice = plan(None, &[]).unwrap()["notice"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        stdout.contains(&format!("  - {notice}\n")),
+        "{}",
+        text(&out)
+    );
+
+    // Every documented way to avoid the download silences it.
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let config = data_dir.join("config.toml");
+    std::fs::write(&config, "embedding_provider = \"none\"\n").unwrap();
+    for args in [&[][..], &["--no-service"][..]] {
+        assert_eq!(plan(None, args), None, "{args:?}");
+    }
+    std::fs::write(&config, "embedding_provider = \"local\"\n").unwrap();
+    assert!(plan(None, &[]).is_some());
+    let model = data_dir.join("models/all-MiniLM-L6-v2");
+    std::fs::create_dir_all(&model).unwrap();
+    for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+        std::fs::write(model.join(name), b"x").unwrap();
+    }
+    assert_eq!(plan(None, &[]), None);
+}
+
+/// With a server already answering and no service step, no start follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_announces_no_download_beside_a_running_server() {
+    let sandbox = Sandbox::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().route(
+        "/healthz",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({ "status": "ok" })) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for args in [&[][..], &["--no-service"][..]] {
+        let out = sandbox
+            .cmd(Some(port))
+            .env_remove("AI_MEMORY_EMBEDDING_PROVIDER")
+            .args(["setup", "--plan", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON plan");
+        assert!(plan["model_download"].is_null(), "{args:?}: {plan}");
+    }
+    server.abort();
+}
+
+/// `init` says it when it writes the config, the last step before a server
+/// started by hand or by a packaged service, and not again afterwards.
+#[test]
+fn init_announces_the_model_download_once() {
+    let sandbox = Sandbox::new();
+    let init = |provider: Option<&str>| {
+        let mut cmd = sandbox.cmd(None);
+        match provider {
+            Some(value) => cmd.env("AI_MEMORY_EMBEDDING_PROVIDER", value),
+            None => cmd.env_remove("AI_MEMORY_EMBEDDING_PROVIDER"),
+        };
+        let out = cmd.arg("init").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8_lossy(&out.stdout).contains("huggingface.co")
+    };
+    assert!(!init(Some("none")));
+    std::fs::remove_file(sandbox.data_dir().join("config.toml")).unwrap();
+    assert!(init(None));
+    assert!(!init(None));
+}
+
+#[test]
+fn init_force_announces_the_model_from_the_replacement_config() {
+    let sandbox = Sandbox::new();
+    let data = sandbox.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let run = |old: &str, overrides: &[(&str, &str)]| {
+        std::fs::write(data.join("config.toml"), old).unwrap();
+        let mut cmd = sandbox.cmd(None);
+        for key in [
+            "AI_MEMORY_EMBEDDING_PROVIDER",
+            "AI_MEMORY_EMBEDDING_MODEL",
+            "AI_MEMORY_EMBEDDING_DIM",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.envs(overrides.iter().copied());
+        let out = cmd.args(["init", "--force"]).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for old in [
+        "embedding_provider = \"none\"\n",
+        "embedding_model = \"multilingual-e5-small\"\n",
+    ] {
+        let notice = run(old, &[]);
+        assert!(notice.contains("all-MiniLM-L6-v2"), "{notice}");
+        assert!(!notice.contains("multilingual-e5-small"), "{notice}");
+    }
+    // Even when the old file and the shell agreed, the shell still wins.
+    let disabled = "embedding_provider = \"none\"\n";
+    for key in [
+        "AI_MEMORY_EMBEDDING_PROVIDER",
+        "AI_MEMORY_embedding_provider",
+    ] {
+        let quiet = run(disabled, &[(key, "none")]);
+        assert!(!quiet.contains("huggingface.co"), "{key}: {quiet}");
+    }
+    let notice = run(
+        disabled,
+        &[("AI_MEMORY_EMBEDDING_MODEL", "multilingual-e5-small")],
+    );
+    assert!(notice.contains("multilingual-e5-small"), "{notice}");
+}
+
 /// An SPA can answer every unknown route with HTML and HTTP 200. It is not
 /// an existing ai-memory install, and its MCP/admin errors are not useful
 /// setup diagnostics.
@@ -344,15 +510,31 @@ fn setup_without_an_opencode_to_probe_writes_no_opencode_wiring() {
 /// and the wizard exits non-zero after Finish.
 #[test]
 fn setup_web_serves_the_plan_and_applies_the_picked_agent() {
+    apply_web_plan(false);
+}
+
+#[test]
+fn setup_web_forwards_absolute_paths_to_the_installed_hooks() {
+    apply_web_plan(true);
+}
+
+fn apply_web_plan(absolute_paths: bool) {
     use std::io::{BufRead as _, Read as _, Write as _};
     use std::net::TcpStream;
 
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.home.join(".claude/projects")).unwrap();
+    // Keep HOME and the data dir under the same physical path even when
+    // the temporary directory is a symlink (e.g. /var on macOS).
+    let home = sandbox.home.canonicalize().unwrap();
+    let data_dir = home.join("wizard-data");
     let port = crate::e2e_support::free_port();
     let mut child = sandbox
         .cmd(Some(port))
+        .env("HOME", &home)
+        .env("AI_MEMORY_DATA_DIR", &data_dir)
         .args(["setup", "--web", "--no-open", "--no-service"])
+        .args(absolute_paths.then_some("--absolute-paths"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -437,10 +619,18 @@ fn setup_web_serves_the_plan_and_applies_the_picked_agent() {
     };
     let lines = progress["lines"].to_string();
     assert!(lines.contains("== claude-code"), "{lines}");
-    assert!(
-        sandbox.home.join(".claude/settings.json").is_file(),
-        "{lines}"
-    );
+    let path = sandbox.home.join(".claude/settings.json");
+    assert!(path.is_file(), "{lines}");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .expect("installed SessionStart command");
+    if absolute_paths {
+        assert!(command.contains(data_dir.to_str().unwrap()), "{command}");
+    } else {
+        assert!(command.contains("\"$HOME/wizard-data\""), "{command}");
+    }
 
     let finished = request("POST", "finish", &authority, &headers, "{}");
     assert!(finished.starts_with("HTTP/1.1 204"), "{finished}");

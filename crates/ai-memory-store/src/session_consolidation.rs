@@ -1,6 +1,6 @@
 //! Durable queue state for SessionEnd and open-session checkpoint LLM work.
 
-use ai_memory_core::{ProjectId, SessionId, WorkspaceId};
+use ai_memory_core::{NewObservation, ObservationId, ProjectId, SessionId, WorkspaceId};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
@@ -31,8 +31,10 @@ pub struct SessionConsolidationJob {
     project_id: ProjectId,
     generation: u64,
     attempts: u32,
-    claim_id: Uuid,
+    pub(crate) claim_id: Uuid,
     attempt_spent: bool,
+    /// Request covered by the worker's observation read, not its earlier claim.
+    pub(crate) snapshot_request: Option<i64>,
 }
 
 impl SessionConsolidationJob {
@@ -235,6 +237,90 @@ fn enqueue_eligible_in_tx(
     Ok(inserted == 1)
 }
 
+/// A late answer changes the input to an existing end job, not the end
+/// itself. Pending work (including backoff) will read it anyway. A running
+/// lease must settle on its own, and a failure stays terminal.
+pub(crate) fn refresh_late_reply(
+    tx: &Transaction<'_>,
+    obs: &NewObservation,
+    id: ObservationId,
+    ended_count: u64,
+    now: i64,
+) -> StoreResult<()> {
+    if crate::reader::session_has_substantive_work_after_watermark(tx, obs.session_id, ended_count)?
+    {
+        return Ok(());
+    }
+    // A retry can carry a fresh ingest key. Compare only stored, sanitized
+    // replies from this turn, in insertion order even for backdated events.
+    // Advance strictly even when two deliveries share a clock tick.
+    let changed = tx.execute(
+        &format!(
+            "UPDATE session_consolidation_jobs AS job \
+             SET requested_at = MAX(?4, requested_at + 1) \
+             WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+               AND generation = ?5 AND state IN ('running', 'completed') \
+               AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs newer \
+                   WHERE newer.session_id = ?1 AND newer.generation > job.generation) \
+               AND NOT EXISTS (SELECT 1 FROM observations INDEXED BY idx_observations_session \
+                   WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                     AND kind = 'stop' AND id <> ?6 AND body = ?7 \
+                     AND rowid > COALESCE((SELECT MAX(rowid) FROM observations \
+                         WHERE session_id = ?1 AND {}), 0))",
+            crate::reader::SUBSTANTIVE_OBSERVATION_KIND_SQL
+        ),
+        params![
+            obs.session_id.as_bytes(),
+            obs.workspace_id.as_bytes(),
+            obs.project_id.as_bytes(),
+            now,
+            ended_count,
+            id.as_bytes(),
+            obs.body
+        ],
+    )?;
+    if changed == 1 {
+        reopen_completed(tx, obs.session_id, ended_count, now)?;
+    }
+    Ok(())
+}
+
+/// Only a successful pass can hand a missed request a fresh retry budget.
+/// A newer end or checkpoint owns its own queue entry and covers the reply.
+fn reopen_completed(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    generation: u64,
+    now: i64,
+) -> StoreResult<()> {
+    tx.execute(
+        &format!(
+            "UPDATE session_consolidation_jobs AS job \
+             SET state = 'pending', next_attempt_at = ?3, started_at = NULL, \
+                 completed_at = NULL, attempts = 0 \
+             WHERE session_id = ?1 AND generation = ?2 AND state = 'completed' \
+               AND EXISTS (SELECT 1 FROM sessions \
+                   WHERE id = ?1 AND ended_at IS NOT NULL AND ended_observation_count = ?2 \
+                     AND workspace_id = job.workspace_id AND project_id = job.project_id) \
+               AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs newer \
+                   WHERE newer.session_id = ?1 AND newer.generation > ?2) \
+               AND (job.workspace_id, job.project_id) = ({}) \
+               AND NOT EXISTS (SELECT 1 FROM pages \
+                   WHERE workspace_id = job.workspace_id AND project_id = job.project_id \
+                     AND path = ?4 AND is_latest = 1 \
+                     AND json_extract(frontmatter_json, '$.consolidated_by') = 'agent')",
+            crate::reader::SESSION_SCOPE_FROM_OBSERVATIONS_SQL,
+        ),
+        params![
+            session_id.as_bytes(),
+            generation,
+            now,
+            format!("sessions/{session_id}.md")
+        ],
+    )?;
+    Ok(())
+}
+
 /// Claim the next due job in fair per-`(workspace_id, project_id)` round-robin
 /// order, including a running job whose lease expired.
 pub fn claim_next(
@@ -248,12 +334,16 @@ pub fn claim_next(
     // Ordering alternates across projects by each project's latest `started_at`
     // (0 when never started), breaking same-microsecond ties by per-project
     // started count, then intra-project FIFO (`requested_at ASC, generation ASC`).
+    // A deferred job, the only pending one with a `started_at`, counts as
+    // requested when it is due again, so it goes behind the work it held up.
     // Materialize the ordering keys for each eligible project so the writer
     // scans that project's history once even when it has many due jobs.
     let row = tx
         .query_row(
             "WITH due_jobs AS MATERIALIZED ( \
-                 SELECT session_id, workspace_id, project_id, generation, attempts, state, requested_at \
+                 SELECT session_id, workspace_id, project_id, generation, attempts, state, \
+                        CASE WHEN state = 'pending' AND started_at IS NOT NULL \
+                             THEN next_attempt_at ELSE requested_at END AS requested_at \
                  FROM session_consolidation_jobs \
                  WHERE (state = 'pending' AND next_attempt_at <= ?2 \
                         AND (attempts < ?1 OR (attempts = ?1 AND last_error IS NULL))) \
@@ -357,25 +447,43 @@ pub fn claim_next(
         attempts: claimed_attempts,
         claim_id,
         attempt_spent,
+        snapshot_request: None,
     }))
 }
 
 /// Mark a claimed job complete. A stale claim cannot complete a newer lease.
 pub fn complete(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreResult<()> {
     let now = Timestamp::now().as_microsecond();
-    let changed = conn.execute(
-        "UPDATE session_consolidation_jobs \
-         SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
-         WHERE session_id = ?2 AND generation = ?3 \
-           AND state = 'running' AND claim_id = ?4",
-        params![
-            now,
-            job.session_id.as_bytes(),
-            generation_i64(job),
-            job.claim_id.as_bytes(),
-        ],
-    )?;
-    require_claim_update(changed)
+    let tx = conn.transaction()?;
+    let requested = tx
+        .query_row(
+            "UPDATE session_consolidation_jobs \
+             SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
+             WHERE session_id = ?2 AND generation = ?3 \
+               AND state = 'running' AND claim_id = ?4 RETURNING requested_at",
+            params![
+                now,
+                job.session_id.as_bytes(),
+                generation_i64(job),
+                job.claim_id.as_bytes(),
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or_else(stale_claim)?;
+    // A new turn can also start between the late reply and this commit.
+    // Let its checkpoint or end cover both rather than running mid-turn.
+    if job.snapshot_request.is_some_and(|seen| requested > seen)
+        && !crate::reader::session_has_substantive_work_after_watermark(
+            &tx,
+            job.session_id,
+            job.generation,
+        )?
+    {
+        reopen_completed(&tx, job.session_id, job.generation, now)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Record a provider failure and either schedule another attempt or terminate.
@@ -431,23 +539,30 @@ pub fn fail(
     }
 }
 
-/// Release an in-flight claim during graceful shutdown without spending an
-/// attempt. The next server process can claim it immediately.
-pub fn release(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreResult<()> {
+/// Release an in-flight claim without spending an attempt: at once during
+/// graceful shutdown, or no earlier than `defer_until`. A deferred job keeps
+/// its `started_at`, which sends it and its project to the back of the queue.
+pub fn release(
+    conn: &mut Connection,
+    job: &SessionConsolidationJob,
+    defer_until: Option<i64>,
+) -> StoreResult<()> {
     let now = Timestamp::now().as_microsecond();
     let changed = conn.execute(
         "UPDATE session_consolidation_jobs \
-         SET state = 'pending', next_attempt_at = ?1, started_at = NULL, \
+         SET state = 'pending', next_attempt_at = ?1, \
+             started_at = CASE WHEN ?6 THEN started_at END, \
              attempts = CASE WHEN ?2 = 1 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
              claim_id = NULL \
          WHERE session_id = ?3 AND generation = ?4 \
            AND state = 'running' AND claim_id = ?5",
         params![
-            now,
+            defer_until.unwrap_or(now),
             i64::from(job.attempt_spent),
             job.session_id.as_bytes(),
             generation_i64(job),
             job.claim_id.as_bytes(),
+            defer_until.is_some(),
         ],
     )?;
     require_claim_update(changed)
@@ -561,13 +676,15 @@ pub fn requeue_transport_failed(
     Ok(requeued)
 }
 
+fn stale_claim() -> StoreError {
+    StoreError::InvalidState("session consolidation claim is no longer active".into())
+}
+
 fn require_claim_update(changed: usize) -> StoreResult<()> {
     if changed == 1 {
         Ok(())
     } else {
-        Err(StoreError::InvalidState(
-            "session consolidation claim is no longer active".into(),
-        ))
+        Err(stale_claim())
     }
 }
 
@@ -666,6 +783,39 @@ mod tests {
             ))
             .await
             .unwrap();
+    }
+
+    /// The duplicate-reply probe runs on hook ingest. Left to the planner it
+    /// walks the project index from the session's last prompt or tool call,
+    /// which is every newer row of the project when the reply comes late.
+    #[tokio::test]
+    async fn late_reply_probe_names_the_session_index() {
+        let (_tmp, store, workspace_id, project_id, session_id) = ended_session().await;
+        let mut conn = Connection::open(store.db_path()).unwrap();
+        conn.execute_batch("DROP INDEX idx_observations_session;")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        let reply = NewObservation {
+            occurred_at: None,
+            session_id,
+            workspace_id,
+            project_id,
+            kind: ObservationKind::Stop,
+            extension: None,
+            source_event: None,
+            title: "stop".into(),
+            body: "late answer".into(),
+            importance: 5,
+            file_path: None,
+            trust_class: None,
+        };
+        let error = refresh_late_reply(&tx, &reply, ObservationId::new(), 1, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no such index: idx_observations_session"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1736,6 +1886,58 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    /// Two deferred jobs must not take turns ahead of a third one, whether they
+    /// share its project or live in projects that never finished any work.
+    #[tokio::test]
+    async fn a_deferred_job_goes_behind_the_other_due_jobs() {
+        for projects in [[0, 0, 0], [0, 1, 2]] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let writer = &store.writer;
+            let workspace = writer.get_or_create_workspace("default").await.unwrap();
+            let mut ids = Vec::new();
+            for name in ["a", "b", "c"] {
+                let project = writer.get_or_create_project(workspace, name, None).await;
+                ids.push(project.unwrap());
+            }
+            let claim = async |now| {
+                let job = writer.claim_session_consolidation(now, 0).await.unwrap();
+                job.expect("a due job")
+            };
+            // The waiting job's project already has a finished one.
+            enqueue_ended_session_at(&store, workspace, ids[projects[2]], 1).await;
+            let done = claim(1).await;
+            writer.complete_session_consolidation(done).await.unwrap();
+
+            let mut sessions = Vec::new();
+            for (project, requested_at) in projects.into_iter().zip(2..) {
+                let project = ids[project];
+                sessions
+                    .push(enqueue_ended_session_at(&store, workspace, project, requested_at).await);
+            }
+            for (session, now) in [(0, 10), (1, 20)] {
+                let job = claim(now).await;
+                assert_eq!(job.session_id(), sessions[session], "{projects:?}");
+                writer
+                    .defer_session_consolidation(job, now + 5)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                job_state_and_attempts(&store, sessions[0]),
+                ("pending".to_owned(), 0, 15)
+            );
+            // All three are due. The one never tried goes first, then the
+            // others in the order they came back.
+            for session in [2, 0, 1] {
+                let job = claim(30).await;
+                assert_eq!(job.session_id(), sessions[session], "{projects:?}");
+                assert_eq!(job.attempts(), 1);
+                writer.complete_session_consolidation(job).await.unwrap();
+            }
         }
     }
 }

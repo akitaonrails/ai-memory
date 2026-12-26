@@ -67,6 +67,19 @@ pub struct QueryOutcome {
     pub vector_stream_active: Option<bool>,
 }
 
+impl QueryOutcome {
+    /// Estimate the context of the first five displayed hits in rank order.
+    pub fn top_five_context_tokens(&self) -> usize {
+        let chars = self
+            .contexts
+            .iter()
+            .take(5)
+            .map(|hit| hit.title.chars().count() + hit.snippet.chars().count())
+            .sum();
+        estimate_tokens(chars)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct QueryResponse {
     #[serde(default)]
@@ -358,6 +371,34 @@ mod tests {
         assert_eq!(contexts[0].title, "abcd");
         assert_eq!(contexts[0].snippet, "efgh");
         assert_eq!(contexts[1].snippet, "mnop");
+    }
+
+    #[test]
+    fn top_five_context_counts_the_ranked_prefix_directly() {
+        let mut outcome = QueryOutcome {
+            retrieved: Vec::new(),
+            contexts: (0..10)
+                .map(|rank| HitContext {
+                    title: "á".repeat(4),
+                    snippet: if rank < 5 {
+                        "界".repeat(36)
+                    } else {
+                        String::new()
+                    },
+                })
+                .collect(),
+            answer: None,
+            latency: Duration::ZERO,
+            context_tokens: 55,
+            raw_hits: 0,
+            vector_stream_active: None,
+        };
+
+        assert_eq!(outcome.top_five_context_tokens(), 50);
+        outcome.contexts.truncate(2);
+        assert_eq!(outcome.top_five_context_tokens(), 20);
+        outcome.contexts.clear();
+        assert_eq!(outcome.top_five_context_tokens(), 0);
     }
 
     #[test]

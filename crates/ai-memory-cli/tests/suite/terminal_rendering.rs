@@ -5,7 +5,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use axum::routing::any;
+use axum::routing::{any, patch};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
@@ -151,6 +151,10 @@ fn assert_human(output: &Output, success: bool, replacements: usize) {
     &["api-key", "add", "--username", "user", "--label", "label"],
     "/admin/api-credentials", json!({"credential": {"id": TEXT, "user_id": "user",
         "label": TEXT, "created_at": 0}, "token": TEXT}), 3)]
+#[case::api_key_rename(
+    &["api-key", "rename", "key", "--label", "label"], "/admin/api-credentials/key",
+    json!({"credential": {"id": TEXT, "user_id": "user", "label": TEXT,
+        "created_at": 0}}), 2)]
 #[case::api_key_rotate(
     &["api-key", "rotate", "key", "--yes"], "/admin/api-credentials/key/rotate",
     json!({"credential": {"id": TEXT, "user_id": "user", "label": TEXT,
@@ -293,6 +297,29 @@ async fn human_server_fields_are_inert(
 }
 
 #[tokio::test]
+async fn api_key_rename_patches_only_the_trimmed_label() {
+    let fixture = Fixture::start(|_| {
+        Router::new().route(
+            "/admin/api-credentials/key",
+            patch(|Json(request): Json<Value>| async move {
+                assert_eq!(request, json!({ "label": "laptop" }));
+                Json(json!({"credential": {"id": "key", "user_id": "user",
+                    "label": "laptop", "created_at": 0}}))
+            }),
+        )
+    })
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let output = cli(
+        root.path(),
+        &fixture.url,
+        &["api-key", "rename", "key", "--label", " laptop "],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[tokio::test]
 async fn workstreams_labels_an_explicit_project_id_instead_of_the_checkout_project() {
     let root = tempfile::tempdir().unwrap();
     git2::Repository::init(root.path()).unwrap();
@@ -323,6 +350,37 @@ async fn workstreams_labels_an_explicit_project_id_instead_of_the_checkout_proje
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains(&format!("team/{ID}:")), "{stdout}");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("other-project"));
+}
+
+#[tokio::test]
+async fn workstream_search_refuses_a_page_that_ignores_before_sequence() {
+    let root = tempfile::tempdir().unwrap();
+    // A pre-3.7 server always sends the newest page for an empty query.
+    let fixture = Fixture::json(
+        &format!("/workstream/{ID}/events"),
+        json!([{"sequence": 42, "event_id": "event", "agent": "codex",
+            "native_session_id": "native", "kind": "message", "content": "latest"}]),
+    )
+    .await;
+    for (cursor, valid) in [("42", false), ("41", false), ("43", true)] {
+        let args = [
+            "workstream-search",
+            "--workstream-id",
+            ID,
+            "--before-sequence",
+            cursor,
+            "--json",
+        ];
+        let output = cli(root.path(), &fixture.url, &args).await;
+        assert_eq!(output.status.success(), valid, "{output:?}");
+        if valid {
+            let events: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(events[0]["sequence"], 42);
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--before-sequence"));
+        }
+    }
 }
 
 #[rstest::rstest]
@@ -485,27 +543,27 @@ async fn multiline_content(
     );
 }
 
+#[rstest::rstest]
+#[case::path_only(&[])]
+#[case::path_takes_precedence_over_blank_query(&[" \t "])]
 #[tokio::test]
-async fn json_keeps_server_text() {
+async fn read_page_json_keeps_server_text(#[case] positional: &[&str]) {
     let body = json!({"path": TEXT, "workspace": "ws", "project": "proj", "title": TEXT,
         "body": "first\n\u{1b}[31m\r\u{202e}\u{2066}\u{2028}\u{2029}\nlast", "frontmatter": {}});
     let fixture = Fixture::json("/admin/read-page", body.clone()).await;
     let root = tempfile::tempdir().unwrap();
-    let output = cli(
-        root.path(),
-        &fixture.url,
-        &[
-            "read-page",
-            "--workspace",
-            "ws",
-            "--project",
-            "proj",
-            "--path",
-            "notes/a.md",
-            "--json",
-        ],
-    )
-    .await;
+    let mut args = vec![
+        "read-page",
+        "--workspace",
+        "ws",
+        "--project",
+        "proj",
+        "--path",
+        "notes/a.md",
+        "--json",
+    ];
+    args.extend_from_slice(positional);
+    let output = cli(root.path(), &fixture.url, &args).await;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
@@ -876,6 +934,30 @@ async fn history_reports_accept_a_closed_stdout(
 #[case::handoffs_expire_all(
     &["handoffs", "--workspace", "ws", "--project", "proj", "--expire-all", "--confirm"],
     vec![("/admin/handoffs/expire", json!({"expired": 2}))])]
+#[case::message_send(
+    &["message", "send", "--to-workspace", "ws", "--to-project", "proj", "body"],
+    vec![("/admin/messages/send", json!({"message_id": ID}))])]
+#[case::message_send_json(
+    &["message", "send", "--to-workspace", "ws", "--to-project", "proj", "--json", "body"],
+    vec![("/admin/messages/send", json!({"message_id": ID}))])]
+#[case::message_pop_empty(
+    &["message", "pop", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/messages/pop", json!({"message": null}))])]
+#[case::message_pop_empty_json(
+    &["message", "pop", "--workspace", "ws", "--project", "proj", "--json"],
+    vec![("/admin/messages/pop", json!({"message": null}))])]
+#[case::message_cancel(
+    &["message", "cancel", "--workspace", "ws", "--project", "proj", "--all"],
+    vec![("/admin/messages/cancel", json!({"cancelled": 1}))])]
+#[case::message_cancel_json(
+    &["message", "cancel", "--workspace", "ws", "--project", "proj", "--all", "--json"],
+    vec![("/admin/messages/cancel", json!({"cancelled": 1}))])]
+#[case::message_purge(
+    &["message", "purge", "--older-than-days", "30"],
+    vec![("/admin/messages/purge", json!({"dry_run": true, "removed": 0, "projects": []}))])]
+#[case::message_purge_json(
+    &["message", "purge", "--older-than-days", "30", "--json"],
+    vec![("/admin/messages/purge", json!({"dry_run": true, "removed": 0, "projects": []}))])]
 #[tokio::test]
 async fn read_only_reports_accept_a_closed_stdout(
     #[case] args: &[&str],
@@ -892,6 +974,94 @@ async fn read_only_reports_accept_a_closed_stdout(
     let output = run_with_closed_stdout(&fixture.url, args).await;
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn check_diff_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
+    let repo = tempfile::tempdir().unwrap();
+    git2::Repository::init(repo.path()).unwrap();
+    let fixture = Fixture::json("/api/v1/source-files", json!([])).await;
+    let mut args = vec![
+        "check-diff",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--workspace",
+        "ws",
+        "--project",
+        "proj",
+    ];
+    args.extend_from_slice(output_flags);
+
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+/// A popped message is already claimed and there is no unclaim, so a closed
+/// stdout must neither panic (exit 101) nor pass for success: the output goes
+/// to stderr and the command fails naming the claimed id (#3292).
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn message_pop_keeps_the_claimed_message_when_stdout_is_closed(
+    #[case] output_flags: &[&str],
+) {
+    let mut message = message();
+    message["id"] = json!(ID);
+    message["body"] = json!("the only copy of this body");
+    let fixture = Fixture::json("/admin/messages/pop", json!({"message": message})).await;
+    let mut args = vec!["message", "pop", "--workspace", "ws", "--project", "proj"];
+    args.extend_from_slice(output_flags);
+
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the only copy of this body"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Message {ID} was claimed from ws/proj's inbox")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// A token or temporary password is shown once. When stdout is closed the
+/// command fails with the command that issues a new one, and never moves the
+/// secret to stderr (#3292).
+#[rstest::rstest]
+#[case::api_key_add(
+    &["api-key", "add", "--username", "user", "--label", "label"], "/admin/api-credentials",
+    json!({"credential": {"id": "key-1", "user_id": "user", "label": "label", "created_at": 0},
+        "token": "aim_fixture_secret"}),
+    "aim_fixture_secret", "ai-memory api-key rotate key-1")]
+#[case::user_add(
+    &["user", "add-human", "--username", "user"], "/admin/human-users",
+    json!({"user": {"id": "user", "username": "user", "created_at": 0},
+        "temporary_password": "fixture-temporary-secret"}),
+    "fixture-temporary-secret", "ai-memory user reset-password user")]
+#[tokio::test]
+async fn one_time_secrets_fail_when_stdout_is_closed(
+    #[case] args: &[&str],
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] secret: &str,
+    #[case] remedy: &str,
+    #[values(false, true)] json: bool,
+) {
+    let fixture = Fixture::json(path, body).await;
+    let mut args = args.to_vec();
+    if json {
+        args.push("--json");
+    }
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(remedy), "{stderr}");
+    assert!(!stderr.contains(secret), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
 async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
@@ -1338,6 +1508,33 @@ async fn provider_response(#[case] error: bool) {
             "{output:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn handoffs_expire_all_emits_json_when_requested() {
+    let report = json!({"expired": 2, "workspace": "ws", "project": "proj"});
+    let fixture = Fixture::json("/admin/handoffs/expire", report.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let output = cli(
+        root.path(),
+        &fixture.url,
+        &[
+            "handoffs",
+            "--workspace",
+            "ws",
+            "--project",
+            "proj",
+            "--expire-all",
+            "--confirm",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        report
+    );
 }
 
 #[tokio::test]

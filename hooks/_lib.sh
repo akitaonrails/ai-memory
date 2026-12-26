@@ -263,12 +263,6 @@ ai_memory_find_settings_marker() {
     done
 }
 
-# Extract the first cwd-like path from a JSON payload on stdin or in $1.
-# Returns the value or nothing. This is intentionally a tiny shell fallback,
-# not a JSON parser; taking the first match preserves the top-level cwd when
-# tool payloads contain nested `cwd` fields later in the object. Antigravity
-# CLI sends `workspacePaths: ["/repo", ...]` instead of `cwd`; Cursor sends
-# `workspace_roots: ["/repo", ...]`.
 # Undo the JSON string escapes that can appear in a path value: \\ -> \
 # and \/ -> /. Windows payloads carry cwd as "C:\\dev\\proj"; without this
 # the doubled backslashes leak into the query string (#188).
@@ -287,53 +281,55 @@ ai_memory_after_key() {
         END { exit !found }'
 }
 
+# Read only paths declared on the event itself, independent of key order.
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
     # Antigravity documents `cwd` as the agent's default working directory
     # for commands and `workspacePaths` as the mounted workspaces
     # (https://antigravity.google/docs/hooks). A tool call on a file outside
     # the repository moves `cwd` there, so `workspacePaths[0]` wins and `cwd`
-    # is the fallback when it is missing or empty (#2888).
-    _am_workspace_keys=workspacePaths
+    # is the fallback when it is missing or empty (#2888). Only the payload's
+    # own key outranks `cwd`, as in the native hook: a tool argument or result
+    # with that name must not move the event to another project.
     # Cursor stamps `cursor_version` on every hook payload (including when
     # running `~/.claude/settings.json` hooks). Its tool events send a
     # per-command `cwd` alongside `workspace_roots`, so prefer
     # `workspace_roots[0]` over `cwd` for Cursor payloads and fall back to
     # `cwd` only when `workspace_roots` is missing or empty (#2546).
-    if ai_memory_payload_has_top_level_key "$payload" "cursor_version"; then
-        _am_workspace_keys="workspace_roots workspacePaths"
-    fi
-    for key in $_am_workspace_keys; do
-        rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
-            return 0
-        fi
-    done
-    if rest=$(printf '%s' "$payload" | ai_memory_after_key cwd); then
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
-            return 0
-        fi
-    fi
-    # Older Cursor payloads omit `cwd` on `sessionStart` / `sessionEnd` and
-    # send `cwd: ""` on tool events, so an empty match above falls through.
-    for key in workspace_roots; do
-        rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
-            return 0
-        fi
-    done
+    # Skip string contents when counting nesting. Mask escape pairs with
+    # two bytes so quoted tool output cannot split a string and the offsets
+    # still index the original payload. Scan all four fields in one pass.
+    raw=$(printf '%s' "$payload" | LC_ALL=C awk '
+        { buf = buf $0 "\n" }
+        END {
+            masked = buf
+            gsub(/\\./, "  ", masked)
+            n = split(masked, part, /"/)
+            for (i = 1; i < n; i += 2) {
+                # Only the text between strings can open or close a container.
+                gap = part[i]
+                key = part[i + 1]
+                pos += length(gap) + length(key) + 2
+                depth += gsub(/\[|\{/, "", gap)
+                depth -= gsub(/\]|\}/, "", gap)
+                if (depth != 1 || key !~ /^(cwd|cursor_version|workspacePaths|workspace_roots)$/) continue
+                sep = part[i + 2]
+                if (sep !~ /^[[:space:]]*:/ || seen[key]++) continue
+                if (key == "workspacePaths" || key == "workspace_roots") {
+                    if (sep !~ /:[[:space:]]*\[[[:space:]]*$/) continue
+                } else if (sep !~ /:[[:space:]]*$/) continue
+                # Read the first string or array element with escapes intact.
+                value[key] = substr(buf, pos + length(sep) + 2, length(part[i + 3]))
+            }
+            cursor = value["cursor_version"]
+            gsub(/\\[nrt]/, "", cursor)
+            if (cursor ~ /[^[:space:]]/ && value["workspace_roots"] != "")
+                print value["workspace_roots"]
+            else if (value["workspacePaths"] != "") print value["workspacePaths"]
+            else if (value["cwd"] != "") print value["cwd"]
+            else print value["workspace_roots"]
+        }')
+    ai_memory_json_unescape_path "$raw"
 }
 
 # The cwd a Codex tool event routes by. Codex 0.166+ reports a tool call's
@@ -493,9 +489,22 @@ ai_memory_antigravity_is_initial_invocation() {
 # Invocation-scoped context: the managed run, and the per-execution
 # `AI_MEMORY_AUTO_HANDOFF=off` opt-out of the automatic handoff (#1951), which
 # is forwarded only for an explicit falsy value, as the native hook does.
+#
+# "$1" is the event's cwd. The run recorded its symlink-free directory while a
+# harness may report $PWD, so a differing resolved spelling travels beside the
+# run id. Only the run boundary reads it: routing and capture exclusions keep
+# the reported path (#671).
 ai_memory_managed_qs() {
     if [ -n "${AI_MEMORY_RUN_ID:-}" ]; then
         printf '&managed_run=%s' "$(ai_memory_url_encode "$AI_MEMORY_RUN_ID")"
+        # A Windows spelling (C:\repo under Git Bash) is what the run recorded.
+        case "${1:-}" in
+            /*) _ammq_cwd=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || _ammq_cwd="" ;;
+            *) _ammq_cwd="" ;;
+        esac
+        if [ -n "$_ammq_cwd" ] && [ "$_ammq_cwd" != "$1" ]; then
+            printf '&managed_cwd=%s' "$(ai_memory_url_encode "$_ammq_cwd")"
+        fi
     fi
     # How a launcher started this session (#2180): forwarded only for the
     # recognised `automation` token, so the server can stamp the session and
@@ -1017,7 +1026,7 @@ ai_memory_marker_qs() {
     [ -n "$xs_set" ] && qs="${qs}&extra_scopes=$(ai_memory_url_encode "$xs")"
     [ -n "$hoff" ] && qs="${qs}&handoff=$hoff"
     [ -n "$roff" ] && qs="${qs}&recovery=$roff"
-    qs="${qs}$(ai_memory_managed_qs)"
+    qs="${qs}$(ai_memory_managed_qs "$cwd")"
     printf '%s' "$qs"
 }
 
@@ -1194,22 +1203,31 @@ ai_memory_auth_header_file() {
 # `auth-header` above, derived from the environment instead, so the bearer
 # never reaches curl's argv where `ps` can read it (#552). The per-process
 # name keeps concurrent hooks from clobbering each other; the caller removes
-# the file once the POST is done. A missing or read-only data dir stages the
-# file through `mktemp` (created 0600) instead: the bearer still stays out of
-# argv and the event still authenticates (#2933).
+# the file once the POST is done. A data dir that is missing or cannot take the
+# file stages it through `mktemp` (created 0600) instead: the bearer still stays
+# out of argv and the event still authenticates (#2933).
 ai_memory_env_token_header_file() {
     _ametd=$(ai_memory_state_dir) || _ametd=''
-    _ametf=''
-    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ]; then
-        _ametf="$_ametd/auth-header.$$"
-    else
-        _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    # `-w` asks about permission bits only: a sandbox, a full disk or a stale
+    # entry can still refuse the write, so TMPDIR is tried on any failure.
+    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ] &&
+        ai_memory_write_env_token_header "$_ametd/auth-header.$$"; then
+        printf '%s' "$_ametd/auth-header.$$"
+        return 0
     fi
-    if (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null; then
+    _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    if ai_memory_write_env_token_header "$_ametf"; then
         printf '%s' "$_ametf"
-    else
-        rm -f "$_ametf" 2>/dev/null
     fi
+    return 0
+}
+
+# Write the env-token header to the owner-only file "$1", or fail and leave
+# nothing behind.
+ai_memory_write_env_token_header() {
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$1") 2>/dev/null && return 0
+    rm -f "$1" 2>/dev/null
+    return 1
 }
 
 # Mint the key before the first POST so an ambiguous delivery and its spool
@@ -1334,11 +1352,13 @@ ai_memory_get_handoff() {
         fi
     fi
     if [ -n "$_amhdr" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
+        _amhandoff_rc=0
+        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || _amhandoff_rc=$?
+        [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
+        [ "$_amhandoff_rc" -eq 0 ] || return "$_amhandoff_rc"
     else
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
-    [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
     # Appending the status preserves the body's final newlines in the command
     # substitution. Redirect and error bodies must never become agent context.
     _amhandoff_code=${_amhandoff##*'

@@ -56,6 +56,13 @@ project I meant" (#1642). An explicitly empty flag is already refused: `--projec
 ""` used to pass the "was it named" check and then resolve as if it had not been
 passed, which is how an unset variable in a script reached a real delete.
 
+After a successful `purge-project --confirm`, the CLI removes this client's
+bindings to the purged project ID and their matching checkout links. A later
+`ai-memory run` in that checkout can resolve the project by name again.
+Previews and failed purges leave the registry unchanged. Older servers omit
+`project_id` from the report, so the CLI only clears bindings with those
+servers if you supplied `--project-id`.
+
 State-touching commands route through the HTTP admin API except `reset`,
 `restore`, and `reindex`, which are direct-disk lifecycle operations that
 fundamentally cannot run while another process holds the SQLite WAL writer. See
@@ -432,7 +439,9 @@ session locator. See [managed workstream rename
 behavior](managed-workstreams.md#project-and-directory-renames) before
 physically renaming a checkout that has native sessions.
 After a successful CLI rename, the client also rekeys its local `show` checkout
-link. A direct `/admin/rename-project` request cannot update other machines'
+link and points this client's saved project bindings at the new name. A
+checkout renamed before this release recovers after one `ai-memory run` in it.
+A direct `/admin/rename-project` request cannot update other machines'
 client registries; the next successful managed `run` from a checkout refreshes
 its link.
 
@@ -657,8 +666,9 @@ cannot be moved across workspaces: `POST /admin/move-project` refuses both
 `ai_memory_store::ops::move_project_workspace` refuses both with
 `StoreError::InvalidProjectName`. `POST /admin/merge-workspace` checks every
 source project first and refuses with `422` before moving anything when the
-source workspace holds either. A workspace `_profile` remains movable with its
-workspace.
+source workspace holds either; it also refuses `from` when it is `default`
+(#3074), while merging another workspace into `default` remains allowed. A
+workspace `_profile` remains movable with its workspace.
 
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:
@@ -702,10 +712,17 @@ a low-level re-stamp:
    same-project edges and workspace-qualified edges that name another project
    are unaffected.
 
-After a successful CLI true move, or a completed copy-purge move, the client
-rekeys its local `show` checkout link. Existing destination links win during a
-merge. Direct admin API callers leave client-local registries untouched; a
-later successful managed `run` repairs the relevant link.
+After a true move or a completed copy-purge, the CLI updates its local
+`show` checkout link. A true move also returns `moved_scope` with the
+destination workspace and the preserved project ID. The CLI moves its
+saved checkout bindings for that ID along with the link. For example, if
+you renamed the project but kept the directory name, `run` still finds
+the renamed project after you update the workspace in `.ai-memory.toml`.
+An existing destination link or checkout choice takes precedence.
+
+Direct admin API calls leave client registries untouched. Older servers
+omit `moved_scope`, so only the link moves. Use `run --project-id <id>`
+in the destination workspace to restore a missing binding.
 
 Ordering is **rename-FIRST, SQL-commit-LAST**, so the **DB is never ahead of
 disk**: a rename failure touches nothing; a crash between the two steps leaves
@@ -1171,6 +1188,10 @@ candidate `(session_id, started_at, ended_at)` list to
 `POST /admin/repair-session-times`, chunked at up to 2,000 candidates per
 request (one transaction each) when the local batch is larger. The server is
 the only part that validates and writes.
+
+The CLI reads up to 16 pages of at most 4,096 events per transcript. If
+the reader cannot reach the end within that limit, the CLI skips the session
+so a partial time range cannot overwrite the stored dates.
 
 **Request.** `POST /admin/repair-session-times` takes `{"workspace",
 "project", "sessions": [{"session_id", "started_at_us", "ended_at_us"?}, ...],
@@ -1745,7 +1766,11 @@ blocks, fences inside blockquotes and inline code spans that cross a line break
 as links, and those rows showed up as extra backlinks and graph edges.
 Before #3070 it kept character references in a Markdown link destination
 verbatim, so `[R&D](notes/r&amp;d.md)` pointed at `notes/r&amp;d.md` while the
-web page opened `notes/r&d.md`.
+web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
+a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
+Version 4 also recovers links with escaped punctuation in a Markdown
+destination, such as `[plan](notes/plan\(draft\).md)`, which the web UI
+already opened as `notes/plan(draft).md`.
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and

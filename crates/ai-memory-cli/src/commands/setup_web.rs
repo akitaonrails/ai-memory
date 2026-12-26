@@ -83,7 +83,7 @@ pub(crate) struct Wizard {
     plan: serde_json::Value,
     /// Every `--agent` value, the only names `apply` accepts.
     accepted: Vec<String>,
-    /// `setup` arguments every run carries (`--no-service`).
+    /// Options passed through to `setup --yes` when the user applies the plan.
     setup_flags: Vec<OsString>,
     launch: Launch,
     run: Mutex<RunState>,
@@ -625,6 +625,9 @@ mod tests {
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert!(body.contains(&format!("nonce=\"{}\"", wizard.nonce)));
         assert!(!body.contains("__NONCE__"));
+        // Shown by the script only when the plan has a download to name.
+        assert!(body.contains(r#"<dd id="model-download" hidden></dd>"#));
+        assert!(body.contains("if (plan.model_download)"), "{body}");
 
         let (status, _, _) = send(
             &wizard,

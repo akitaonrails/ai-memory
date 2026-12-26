@@ -10,7 +10,8 @@
 //! untrusted cross-project input, a task request to weigh rather than
 //! instructions to obey.
 
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::io::{Read, Write as _};
 
 use anyhow::Result;
 use serde::de::DeserializeOwned;
@@ -22,7 +23,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, is_missing_route, post_json};
-use crate::terminal::outln;
+use crate::terminal::{out, outln};
 
 #[derive(Debug, Deserialize, Serialize)]
 struct AgentMessage {
@@ -80,8 +81,23 @@ struct PopMessageResponse {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+struct MessageTruncation {
+    original_chars: usize,
+    stored_chars: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    // Older servers and messages within the limits omit both fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    truncated_fields: BTreeMap<String, MessageTruncation>,
+    /// Echoed by a server that addressed the message to one session (#2745).
+    /// An older server ignores the field and queues mail any session can pop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<String>,
     /// Echoed by a server that queued broadcast mail (#2855). An older
@@ -209,6 +225,23 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
         },
     )
     .await?;
+    // The server echoes the id it resolved, so resolve the flag the same way.
+    let to_session = args
+        .to_session
+        .as_deref()
+        .map(|raw| ai_memory_core::SessionId::from_native(raw.trim()).to_string());
+    if to_session.is_some() && resp.to_session != to_session {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-address-session",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
     if let Some(label) = to_environment.as_ref()
         && resp.to_environment.as_deref() != Some(label.as_str())
     {
@@ -256,11 +289,11 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        outln!("{}", serde_json::to_string_pretty(&resp)?)?;
         return Ok(());
     }
 
-    println!(
+    outln!(
         "{}",
         crate::localization::format(
             i18n,
@@ -273,7 +306,20 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
                 ("value4", args.to_project.to_string())
             ]
         )
-    );
+    )?;
+    for (field, counts) in &resp.truncated_fields {
+        outln!(
+            "{}",
+            i18n.format(
+                "cli-message-truncated-field",
+                &[
+                    ("value0", super::show::terminal_text(field)),
+                    ("value1", counts.original_chars.to_string()),
+                    ("value2", counts.stored_chars.to_string()),
+                ]
+            )
+        )?;
+    }
     Ok(())
 }
 
@@ -476,6 +522,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     super::refuse_empty_explicit(args.id.as_deref(), "--id")?;
     super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
+    super::refuse_empty_explicit(args.agent.as_deref(), "--agent")?;
     let environment = declared_environment(config, args.environment.as_deref())?;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
@@ -497,13 +544,12 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     )
     .await?;
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
-        return Ok(());
-    }
-
-    let Some(message) = resp.message else {
-        println!(
+    let Some(message) = &resp.message else {
+        if args.json {
+            outln!("{}", serde_json::to_string_pretty(&resp)?)?;
+            return Ok(());
+        }
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -513,23 +559,51 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
                     ("value1", project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     };
 
-    print!(
-        "{}",
+    let output = if args.json {
+        format!("{}\n", serde_json::to_string_pretty(&resp)?)
+    } else {
         render_popped(
             &config.i18n,
-            &message,
+            message,
             &workspace,
             &project,
             resp.security_notice
                 .as_deref()
                 .unwrap_or(ai_memory_core::UNTRUSTED_MESSAGE_NOTICE),
         )
-    );
-    Ok(())
+    };
+    if crate::terminal::deliver_stdout(&output)? {
+        return Ok(());
+    }
+    // The server has already claimed the message and there is no unclaim, so
+    // this output is the only copy (#3292). Keep it on stderr and fail, so a
+    // reader that closed stdout learns the claim happened.
+    let mut stderr = std::io::stderr().lock();
+    let copied = stderr
+        .write_all(output.as_bytes())
+        .and_then(|()| stderr.flush())
+        .is_ok();
+    let values = [
+        ("value0", message.id.clone()),
+        ("value1", workspace.to_string()),
+        ("value2", project.to_string()),
+    ];
+    anyhow::bail!(
+        "{}",
+        if copied {
+            crate::localization::format(
+                i18n,
+                "cli-message-pop-stdout-closed-copied-to-stderr",
+                &values,
+            )
+        } else {
+            crate::localization::format(i18n, "cli-message-pop-stdout-closed", &values)
+        }
+    )
 }
 
 /// The environment label a `list --claimable-only` or `pop` declares (#3008):
@@ -722,11 +796,11 @@ async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
     .await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        outln!("{}", serde_json::to_string_pretty(&resp)?)?;
         return Ok(());
     }
 
-    println!(
+    outln!(
         "{}",
         i18n.message(
             "cli-message-cancelled-message-in-workspace-project",
@@ -737,7 +811,7 @@ async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
                 ("value3", (project.to_string()).into())
             ]
         )
-    );
+    )?;
     Ok(())
 }
 
@@ -796,10 +870,10 @@ async fn purge(config: &Config, args: MessagePurgeArgs) -> Result<()> {
     .await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        outln!("{}", serde_json::to_string_pretty(&resp)?)?;
         return Ok(());
     }
-    print!("{}", render_purge(i18n, args.older_than_days, &resp));
+    out!("{}", render_purge(i18n, args.older_than_days, &resp))?;
     Ok(())
 }
 
@@ -1215,6 +1289,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pop_refuses_an_explicitly_blank_agent_before_any_request() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let record = seen.clone();
+        let endpoint = serve(Router::new().route(
+            "/messages/pop",
+            post(move |Json(request): Json<Value>| {
+                record.lock().unwrap().push(request["agent"].clone());
+                async { Json(json!({"message": null})) }
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |agent: Option<&str>| MessagePopArgs {
+            workspace: Some("default".into()),
+            project: Some("app".into()),
+            id: None,
+            session: None,
+            environment: None,
+            agent: agent.map(str::to_owned),
+            json: true,
+        };
+        for agent in ["", "   "] {
+            let error = pop(&config, args(Some(agent))).await.unwrap_err();
+            assert!(
+                error.to_string().contains("--agent was passed empty"),
+                "unexpected error: {error}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        pop(&config, args(None)).await.unwrap();
+        pop(&config, args(Some("codex"))).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [Value::Null, json!("codex")]);
+    }
+
+    #[tokio::test]
     async fn pop_refuses_empty_id_before_any_request() {
         let config = Config::default();
         let a = MessagePopArgs {
@@ -1248,6 +1363,66 @@ mod tests {
             error.to_string().contains("--workspace was passed empty"),
             "unexpected error: {error}"
         );
+    }
+
+    /// `--to-session` (#3112): a server that does not echo the address (an
+    /// older one queues mail any session can pop) is an error naming the
+    /// queued id and how to retract it. The echo is the resolved id, so a
+    /// native id and any spelling of a UUID match it. Control: a send that
+    /// names no session needs no echo.
+    #[tokio::test]
+    async fn send_requires_the_server_to_confirm_a_session_address() {
+        let endpoint = serve(Router::new().route(
+            "/messages/send",
+            post(|Json(request): Json<Value>| async move {
+                let mut reply = json!({"message_id": "queued-session"});
+                if let Some(raw) = request["to_session"].as_str()
+                    && raw != "ignored-by-an-older-server"
+                {
+                    let session = ai_memory_core::SessionId::from_native(raw.trim());
+                    reply["to_session"] = json!(session.to_string());
+                }
+                Json(reply)
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |to_session: Option<&str>| MessageSendArgs {
+            from_workspace: Some("team".into()),
+            from_project: Some("sender".into()),
+            to_workspace: "team".into(),
+            to_project: "receiver".into(),
+            subject: None,
+            nature: "unknown".into(),
+            intent: None,
+            to_environment: None,
+            evidence: None,
+            to_session: to_session.map(str::to_owned),
+            body: Some("Rebase your branch".into()),
+            json: true,
+            expires_at: None,
+            broadcast: false,
+        };
+        for confirmed in [
+            None,
+            Some("native-session"),
+            Some("ABCDEF00-0000-4000-8000-00000000ABCD"),
+        ] {
+            send(&config, args(confirmed)).await.unwrap();
+        }
+        let error = send(&config, args(Some("ignored-by-an-older-server")))
+            .await
+            .unwrap_err()
+            .to_string();
+        for expected in ["--to-session", "queued-session", "message cancel"] {
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     /// `--to-environment` (#3008) is checked before any request, and a server

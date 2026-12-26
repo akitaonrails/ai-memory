@@ -60,7 +60,7 @@ Padrões recomendados:
 | `vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini via Vertex AI, faturados em um projeto do Google Cloud (créditos do Cloud são aceitos). Usa Application Default Credentials do `gcloud`; sem chave de API. |
 | `bedrock` | `global.openai.gpt-6-luna` | Qualquer modelo de chat do Bedrock pela Converse API, faturado em uma conta AWS (créditos da AWS são aceitos). Usa uma chave de API do Bedrock em `AWS_BEARER_TOKEN_BEDROCK` e `AWS_REGION`; sem AWS SDK. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
-| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Infer, Nodecode, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
+| `openai-compat` | sem padrão | OpenRouter, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` armazena um token de atualização (refresh token) em `<data_dir>/auth.json` e comunica-se com
@@ -133,6 +133,12 @@ servidor de metadados do GCE não são aceitos. O projeto precisa da API Vertex 
 ativada (`gcloud services enable aiplatform.googleapis.com`), e a conta precisa
 do papel `roles/aiplatform.user`. Embeddings não mudam: `vertex` cobre apenas o
 provedor de chat.
+
+O wrapper Docker (`bin/ai-memory`, `bin/ai-memory.ps1`) repassa essas quatro
+variáveis ao container auxiliar. Ele monta só o seu diretório home, então o
+arquivo de chave e o diretório do `gcloud` precisam ficar dentro dele. No
+Windows, defina `CLOUDSDK_CONFIG` como `%APPDATA%\gcloud` ao usar um login do
+`gcloud`: sem isso, o auxiliar Linux procura em `~/.config/gcloud/`.
 
 ```bash
 gcloud auth application-default login
@@ -269,8 +275,7 @@ ai-memory llm-test --provider opencode --model claude-sonnet-5-5 --prompt "Reply
 
 <a id="openrouter"></a>
 O [OpenRouter](https://openrouter.ai) é usado através do provedor genérico `openai-compat`,
-a mesma estrutura usada por Atlas Cloud, OrcaRouter, Ollama, vLLM e LM
-Studio. Não há um nome de provedor dedicado `openrouter`, e definir
+a mesma estrutura usada por Ollama, vLLM e LM Studio. Não há um nome de provedor dedicado `openrouter`, e definir
 `AI_MEMORY_LLM_PROVIDER=openrouter` falha na inicialização com
 `AI_MEMORY_LLM_PROVIDER=openrouter is not one of anthropic|openai|gemini|openai-compat|...`.
 Selecione-o apontando a URL base do compat para o OpenRouter e fornecendo sua
@@ -552,6 +557,10 @@ parâmetros de amostragem não padrão. O `llm-test` envia o mesmo valor represe
 que o pipeline normal antes que o provedor aplique essa regra de
 compatibilidade.
 
+`llm_temperature` (`AI_MEMORY_LLM_TEMPERATURE`) substitui esses valores por carga de trabalho
+para todos os provedores, `llm-test` incluído, quando um endpoint aceita apenas
+sua temperatura padrão. A regra do Claude acima ainda a descarta.
+
 **⚠️ Não oficial e contrário às políticas de uso da Anthropic. Use por sua conta e risco;
 isso pode fazer com que sua conta sofra limitação de taxa (rate-limit) ou seja banida. Veja
 [o aviso em `docs/install.md`](install.md#anthropic-via-claude-subscription-oauth).**
@@ -735,9 +744,7 @@ o embedder e é verificado antes de `OPENAI_API_KEY` e `LLM_API_KEY`, de modo qu
 embeddings podem rodar em um provedor diferente do LLM. Como os dois
 endpoints são independentes, `AI_MEMORY_LLM_BASE_URL` redireciona apenas o LLM;
 defina `AI_MEMORY_EMBEDDING_BASE_URL` também ou o tráfego de embeddings continuará indo
-para o endpoint padrão do provedor de embeddings. O endpoint de embeddings do
-AssetFeed também funciona com `openai-compat`; consulte
-[`docs/install.md`](install.md#níveis-de-provedor-llm) para a configuração. Tanto o caminho exclusivo por FTS
+para o endpoint padrão do provedor de embeddings. Tanto o caminho exclusivo por FTS
 quanto o híbrido aplicam o mesmo ajuste delimitado de autoridade de página após a geração
 de candidatos; os embeddings melhoram o recall de relevância, mas não decidem qual fonte
 é canônica.
@@ -819,7 +826,6 @@ revocação em inglês; todos 384-dim), com o modelo baixado uma vez em
 [`docs/local-embeddings.md`](local-embeddings.md).
 
 Consulte [`docs/install.md#llm-provider-tiers`](install.md#níveis-de-provedor-llm)
-para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse/Infer/Nodecode,
-e
+para variáveis de ambiente e exemplos de Ollama e OpenRouter, e
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 para a comparação empírica de modelos.

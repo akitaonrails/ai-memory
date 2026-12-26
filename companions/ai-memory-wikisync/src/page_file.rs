@@ -27,8 +27,11 @@ pub struct PageMeta {
 
 impl PageMeta {
     /// Metadata of a server page, normalised so a default tier and an empty
-    /// title are omitted rather than written.
-    pub fn from_server(title: &str, tier: &str, pinned: bool, frontmatter: &Value) -> Self {
+    /// title are omitted rather than written. The title comes from the
+    /// frontmatter only: a title the server derived from the body's first
+    /// heading or the path would become an explicit one on the next import
+    /// and stop following the heading.
+    pub fn from_server(tier: &str, pinned: bool, frontmatter: &Value) -> Self {
         let tags = frontmatter
             .get("tags")
             .and_then(Value::as_array)
@@ -40,7 +43,11 @@ impl PageMeta {
             })
             .unwrap_or_default();
         Self {
-            title: (!title.is_empty()).then(|| title.to_owned()),
+            title: frontmatter
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .map(str::to_owned),
             tags,
             pinned,
             tier: (!tier.is_empty() && tier != DEFAULT_TIER).then(|| tier.to_owned()),
@@ -220,9 +227,15 @@ mod tests {
             ..PageMeta::default()
         };
         assert_eq!(render(&plain, "# T\n"), "---\ntitle: \"T\"\n---\n# T\n");
-        let server = PageMeta::from_server("T", DEFAULT_TIER, false, &json!({"tier": "semantic"}));
+        let server = PageMeta::from_server(
+            DEFAULT_TIER,
+            false,
+            &json!({"title": "T", "tier": "semantic"}),
+        );
         assert_eq!(server, plain);
-        let tagged = PageMeta::from_server("T", "episodic", true, &json!({"tags": ["a", 1, "b"]}));
+        let derived = PageMeta::from_server(DEFAULT_TIER, false, &json!({"tier": "semantic"}));
+        assert_eq!(derived.title, None, "a derived title is not written back");
+        let tagged = PageMeta::from_server("episodic", true, &json!({"tags": ["a", 1, "b"]}));
         assert_eq!(tagged.tags, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(tagged.tier.as_deref(), Some("episodic"));
     }

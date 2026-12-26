@@ -61,6 +61,12 @@ class ScorerParityTest(unittest.TestCase):
         body = "# Testes\n\nSempre rode a suíte completa antes de publicar.\n"
         self.assert_verdict(proposal("_rules/testes.md", body), True)
 
+    def test_issue_references_and_hashtags_count_as_rule_text(self) -> None:
+        for line in ("#123 tracks the migration.", "#release requires a review."):
+            self.assert_verdict(proposal("_rules/review.md", "# Review\n\n" + line), True)
+        for line in ("## Next steps", "   ######\tNotes", "###"):
+            self.assert_verdict(proposal("_rules/review.md", "# Review\n\n" + line), False)
+
     def test_rule_length_counts_characters_not_bytes(self) -> None:
         body = "# Regra\n\n" + "ação " * 470 + "\n"
         self.assertEqual(

@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-cli"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -54,6 +54,7 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "dirs",
+ "embed-resource",
  "figment",
  "flate2",
  "fs2",
@@ -86,7 +87,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml_edit 0.22.27",
+ "toml_edit 0.25.21+spec-1.1.0",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -101,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-consolidate"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -128,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-core"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -147,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-eval"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -179,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-hooks"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -209,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-llm"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -240,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-mcp"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -257,12 +258,14 @@ dependencies = [
  "getrandom 0.4.4",
  "http",
  "jiff",
+ "reqwest 0.12.28",
  "rmcp",
  "rusqlite",
  "schemars",
  "secrecy",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2",
  "subtle",
  "tar",
@@ -277,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-store"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -305,14 +308,14 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-test-support"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "socket2",
 ]
 
 [[package]]
 name = "ai-memory-web"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -340,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-wiki"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -373,10 +376,11 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-workstream"
-version = "3.7.5"
+version = "3.8.3"
 dependencies = [
  "ai-memory-core",
  "anyhow",
+ "git2",
  "jiff",
  "libc",
  "rusqlite",
@@ -386,6 +390,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1355,6 +1360,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "embed-resource"
+version = "3.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6168487b5e7eb2673e6efe1200b1848016e436a6ca0b8031bf04bd9d493a249f"
+dependencies = [
+ "cc",
+ "memchr",
+ "rustc_version",
+ "toml 1.2.3+spec-1.1.0",
+ "vswhom",
+ "winreg",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1857,14 +1876,13 @@ dependencies = [
 
 [[package]]
 name = "git2"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddddbf932745a6be37109b6112d3ee09696106f848449069d3a57bba937ab82e"
+checksum = "c497be5cd0f0d090cea6eb2dfc4a241900a884379509ab78d7cca2a30f5b8150"
 dependencies = [
  "bitflags",
  "libc",
  "libgit2-sys",
- "log",
 ]
 
 [[package]]
@@ -2464,9 +2482,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.8+1.9.7"
+version = "0.19.0+2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50"
+checksum = "0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750"
 dependencies = [
  "cc",
  "libc",
@@ -2726,9 +2744,9 @@ dependencies = [
 
 [[package]]
 name = "notify"
-version = "8.2.2"
+version = "9.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c41a04a5f59df9322cc657286dd2d79f90816119b22c5f847607c850110205ab"
+checksum = "e881f5cf1b314c98756a76a7e169f7108228ab74654c749b1c7bcf9127ce257f"
 dependencies = [
  "bitflags",
  "inotify",
@@ -2740,7 +2758,8 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-services",
  "walkdir",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3535,9 +3554,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.13.0"
+version = "3.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
+checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3559,6 +3578,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "sse-stream",
  "thiserror 2.0.21",
@@ -3574,9 +3594,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.13.0"
+version = "3.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03d22c4a0b99627a9517664b6d23ca9f641cc0c1aa25a3a48d100056592874fb"
+checksum = "9a56cadc8545b7f9a7e68a544a35da53bbed24a8c23a36720a3fbbe128292c4f"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -4550,6 +4570,7 @@ dependencies = [
  "indexmap",
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 
@@ -4933,6 +4954,26 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vswhom"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be979b7f07507105799e854203b470ff7c78a1639e330a58f183b5fea574608b"
+dependencies = [
+ "libc",
+ "vswhom-sys",
+]
+
+[[package]]
+name = "vswhom-sys"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
+dependencies = [
+ "cc",
+ "libc",
+]
 
 [[package]]
 name = "walkdir"
@@ -5373,6 +5414,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "winreg"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "wiremock"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5422,6 +5473,12 @@ dependencies = [
  "libc",
  "rustix",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yansi"

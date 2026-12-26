@@ -79,6 +79,23 @@ Warp, Kilo Code, Goose and OpenHuman have no
 > metadata, both served without a session; clients that send the older
 > `initialize` handshake keep working.
 
+> **Re-applying keeps what you added.** `install-mcp --apply`, and the
+> `ai-memory run` auto-wire that repeats it after each upgrade, rebuilds only
+> the keys ai-memory sets on its own server entry: the transport, the URL or
+> bridge command, its `Authorization` header and the defaults it writes.
+> Every other key you put on that entry stays, with its comments, such as
+> Codex's `startup_timeout_sec`, `tool_timeout_sec`, `enabled_tools` and
+> `[oauth]`, Grok's timeouts, or Cline's `autoApprove`. Other headers stay
+> next to `Authorization`. If you switched the entry off (`enabled = false`,
+> or `"disabled": true` in Cline), it stays off and the installer warns that
+> the client will not load ai-memory until you turn it back on.
+> For Gemini CLI, Qwen Code and Antigravity CLI, the installer sets `timeout`
+> to 5000 ms only if missing. Your timeout also survives a switch between
+> HTTP and the stdio bridge.
+> For Codex and Grok, `--apply` requires TOML 1.0. If your `config.toml` uses
+> TOML 1.1 syntax such as a multiline inline table, the installer leaves it
+> untouched. Run without `--apply` to print the entry for manual insertion.
+
 This page documents how to register ai-memory as an MCP server with
 agent CLIs beyond the README quick start. For OpenCode, the generic
 `install-mcp --client opencode` command probes `opencode --version` and writes
@@ -170,7 +187,7 @@ the next primary-session turn, including after a native resume),
 it after every turn) and `on_session_finalize` (the session end). Hermes gates
 user hooks behind its own acceptance prompt (`hooks_auto_accept`). Approve
 the hooks in Hermes after installing them. [install.md](install.md#hermes-agent-nous-research)
-has the event table, the `TERMINAL_CWD` routing, the per-profile marker for a
+has the event table, how gateway sessions reach their project, the per-profile marker for a
 multiplexing gateway's bots and both ways to close idle gateway sessions
 (`finalize-session` or the server-wide idle sweep).
 
@@ -184,6 +201,12 @@ name already has a different entry, `--apply` leaves it alone and asks you
 to merge it by hand. Hermes does not read MCP server instructions, so the routing rules
 reach the model only through the skills in the Hermes home's `skills/` and the
 handoff in the next primary-session turn.
+
+When Hermes runs in a container without the `ai-memory` binary, use the
+first-party [memory-provider plugin](../companions/ai-memory-hermes/README.md)
+instead of these hooks. It needs only HTTP access to the server, and is
+installed from this repository until its first PyPI release. Run one of the two,
+because together they capture each prompt twice.
 
 The community-maintained
 [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
@@ -330,6 +353,16 @@ or switch identities behind Claude Code.
 
 `--session-aware` is Claude-Code-only. Other clients keep their documented
 native HTTP or generated bridge paths.
+
+**Remote server with OAuth.** When the server runs with `--enable-oauth`,
+Claude Code can sign in by itself instead of carrying a static key:
+
+```bash
+claude mcp add --transport http ai-memory https://memory.example.com/mcp
+```
+
+It finds the sign-in from the 401 on `/mcp` and opens a browser page. The setup
+and the limits are in [oauth.md](oauth.md).
 
 **Marketplace plugin.** The ai-memory Claude Code plugin
 (`claude plugin install ai-memory@ai-memory`, see
@@ -795,8 +828,35 @@ instead of dropping it (#2952). An event that this direct attempt cannot
 deliver (server down or saturated) is lost, because there is no spool to retry
 it from, and the hook prints `ai-memory hook warning: failed to spool
 lifecycle event; capture for this event was skipped` to stderr while still
-exiting 0. For durable capture, run the DSH deployment with a sandbox policy
-that lets hooks write the ai-memory data directory.
+exiting 0.
+
+On Linux and macOS, durable capture is available: add the ai-memory data
+directory, as a physical absolute path, to
+[`additionalWritableRoots`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/sandbox/sandbox-policy/README.md)
+in the deployment's sandbox policy. On Windows, DSH ignores that setting for
+subprocesses, hook commands included, so delivery there is direct only. The
+Windows sandbox
+[restricts writes and deletes, not network access](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/sandbox/sandbox-windows-acl/README.md),
+so the direct attempt can reach the server. Do not switch the whole deployment
+to `danger-full-access` for this: it also turns off approvals.
+
+### Check that DSH runs the hooks
+
+If MCP works and no DSH session is captured, check two things in this order:
+
+1. Both packages are in the profile, at the version of DSH you run. The bridge
+   imports `@deepseek-ai/dsh-hook-protocol` when it loads, and DSH bundles do
+   not include it. Without it the bridge never starts and no hook runs.
+2. DSH's session log has `hook/invoked` and `hook/result` entries. The result
+   carries the exit code and the start of the hook's stderr, where the
+   ai-memory warning above appears. DSH compresses that log with Zstandard by
+   default.
+
+A hook that writes a marker file outside the workspace is not a valid test:
+the sandbox refuses the write, so the file is missing even when the hook ran.
+Use a `UserPromptSubmit` command that exits with code 2 instead, and restart
+DSH, which reads the hook config once at startup. DSH blocks the prompt if the
+hook runs. Remove the command and restart again afterwards.
 
 ---
 
@@ -914,6 +974,10 @@ stdio shim. Requires Node.js installed on the same machine.
   to install local MCP servers. The ai-memory CLI manages the local
   JSON-config path because it works with localhost/LAN servers and does
   not require publishing an HTTPS connector.
+- To use a remote server with OAuth sign-in, add it as a custom connector with
+  the URL `<issuer>/mcp` instead of the JSON config. On Team and Enterprise
+  the organization Owner adds it once and each member connects. See
+  [oauth.md](oauth.md).
 - Servers in `claude_desktop_config.json` also reach the Code tab's local
   sessions, alongside `~/.claude.json` and `.mcp.json`; when both define a
   server with the same name, the Code tab uses the
@@ -1589,7 +1653,9 @@ Authorization = "Bearer <token>"
 
 **Schema notes (do not confuse with Codex):**
 - Grok uses `[mcp_servers.<name>.headers]`; Codex uses `http_headers`.
-- `enabled = true` is the documented per-server toggle.
+- `enabled` is the per-server toggle that Grok's MCP panel flips. Grok's MCP
+  page does not list it. ai-memory writes `enabled = true` on a new entry and
+  keeps your `enabled = false` on a re-apply.
 - String fields support `${VAR}` expansion, so you can write
   `Authorization = "Bearer ${AI_MEMORY_AUTH_TOKEN}"` instead of embedding
   the token.

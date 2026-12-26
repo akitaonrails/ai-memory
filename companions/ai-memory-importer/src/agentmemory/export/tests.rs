@@ -303,6 +303,25 @@ fn text_is_redacted_before_the_plan_exists() {
     assert!(all.contains("REDACTED"));
 }
 
+/// A title is one short line, so a secret in it is flattened and cut. It has
+/// to be redacted before that, while its rule can still match it.
+#[test]
+fn a_secret_cut_by_the_title_limit_is_redacted() {
+    let key = "Ab3".repeat(120);
+    let pem = format!("-----BEGIN PRIVATE KEY-----\n{key}\n-----END PRIVATE KEY-----");
+    let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+    let cut = format!("{} {token}", "x".repeat(MAX_TITLE_CHARS - 10));
+    for content in [pem, cut] {
+        let mut export = fixture_export();
+        export["memories"][0]["title"] = json!("");
+        export["memories"][0]["content"] = json!(content);
+        let plan = plan_fixture(&export, &fixture_mapping(), true);
+        let pages = format!("{:?}", plan.pages);
+        assert!(!pages.contains("Ab3Ab3"), "{pages}");
+        assert!(!pages.contains("sk-123"), "{pages}");
+    }
+}
+
 #[test]
 fn malformed_inputs_are_refused_before_planning() {
     let files = fixture_files(&fixture_export(), &json!({"projects": {}, "surprise": 1}));

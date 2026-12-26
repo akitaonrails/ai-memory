@@ -1,5 +1,5 @@
 {
-  "_comment": "Shared by every client that normalises a git remote and parses local marker aliases: the Rust core/native client, hooks/_lib.sh, hooks/lib/ai-memory-hook.ps1 and generated TypeScript plugins. Alias cases define the deliberately limited portable grammar: one root-level, one-line JSON-compatible string array; no escapes, duplicate declarations, table placement, multiline arrays, trailing commas, comments, or trailing junk. A case added here is checked against all four, so they cannot drift apart. (#1033)",
+  "_comment": "Shared by every client that normalises a git remote and parses local marker aliases: the Rust core/native client, hooks/_lib.sh, hooks/lib/ai-memory-hook.ps1, generated TypeScript plugins and the Hermes plugin (companions/ai-memory-hermes). Alias cases define the deliberately limited portable grammar: one root-level, one-line JSON-compatible string array; no escapes, duplicate declarations, table placement, multiline arrays, trailing commas, comments, or trailing junk. A case added here is checked against all of them, so they cannot drift apart. (#1033)",
   "normalize": [
     { "url": "git@github.com:Acme/API.git", "identity": "github.com/acme/api" },
     { "url": "git@github.com:acme/api", "identity": "github.com/acme/api" },

@@ -1542,6 +1542,7 @@ async fn purge_project_dry_run_reports_the_same_counts_the_confirmed_purge_will(
     assert_eq!(preview.status(), StatusCode::OK, "a preview must succeed");
     let preview_body = body_json(preview).await;
     assert_eq!(preview_body["dry_run"], true);
+    assert_eq!(preview_body["project_id"], doomed.to_string());
     assert_eq!(preview_body["pages_deleted"], 1);
     assert_eq!(preview_body["sessions_deleted"], 1);
     assert_eq!(preview_body["observations_deleted"], 3);
@@ -1582,6 +1583,7 @@ async fn purge_project_dry_run_reports_the_same_counts_the_confirmed_purge_will(
     .await;
     assert_eq!(confirmed.status(), StatusCode::OK);
     let confirmed_body = body_json(confirmed).await;
+    assert_eq!(confirmed_body["project_id"], doomed.to_string());
     assert_eq!(
         confirmed_body.get("dry_run"),
         None,

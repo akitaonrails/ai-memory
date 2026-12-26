@@ -48,6 +48,20 @@ const UNRESOLVED_FALLBACK_KEY: &str = "unresolved-llm-fallback-credential";
 /// Default MCP endpoint URL rendered for client integrations.
 pub const DEFAULT_MCP_URL: &str = "http://127.0.0.1:49374/mcp";
 
+/// Check the same TOML syntax the runtime loader accepts, without merging
+/// defaults or the environment. The editor also accepts TOML 1.1.
+pub(crate) fn validate_toml_syntax(text: &str) -> Result<()> {
+    Toml::from_str::<serde::de::IgnoredAny>(text)?;
+    Ok(())
+}
+
+/// Preserve the TOML 1.0 boundary for markers shared with the script readers
+/// and for edits that convert inline tables, which lose 1.1 inline comments.
+pub(crate) fn parse_toml_1_0(text: &str) -> Result<toml_edit::DocumentMut> {
+    validate_toml_syntax(text)?;
+    Ok(text.parse()?)
+}
+
 /// Default confidence floor for staged auto-improvement proposals.
 pub const DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE: f32 =
     ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE;
@@ -469,6 +483,12 @@ pub struct Config {
     /// make installers overwrite an intentional default URL (#1269 follow-up).
     #[serde(skip)]
     pub server_url_explicit: bool,
+    /// The embedding keys the config file itself names, without the process
+    /// environment. A user service starts from that file and not from the
+    /// shell `setup` runs in, so `setup` reads these to say what the service
+    /// will download (#2772).
+    #[serde(skip)]
+    pub(crate) embedding_in_file: EmbeddingInFile,
     /// Optional override for the GitHub Releases base URL used by
     /// `ai-memory upgrade` (archive + `.sha256` download). Empty/unset
     /// means `https://github.com/akitaonrails/ai-memory/releases`. Set via
@@ -567,6 +587,13 @@ pub struct Config {
     /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
     /// `generationConfig.thinkingConfig`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
+    /// Optional temperature pinned on every LLM chat request, replacing the
+    /// value each workload picks (consolidation and bootstrap use `0.2`, the
+    /// auto-improvement loop `0.1`). Providers that accept only their
+    /// default sampling temperature need this set, usually to `1.0`. Omitted when unset so each workload's
+    /// own value applies. Must be between `0.0` and `2.0`.
+    /// Set with `AI_MEMORY_LLM_TEMPERATURE`.
+    pub llm_temperature: Option<f32>,
     /// OpenAI-compat only: read the API key from this file instead of
     /// `LLM_API_KEY`, for gateways whose bearer token rotates under a running
     /// server (a login CLI or secrets agent rewriting the file). The file is
@@ -1487,6 +1514,29 @@ pub struct AuthSettings {
     /// `AI_MEMORY_AUTH__TRUSTED_PROXY_CIDRS`.
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub trusted_proxy_cidrs: Vec<String>,
+    /// OAuth sign-in for `/mcp`, read only by `serve --enable-oauth`.
+    #[serde(default)]
+    pub oauth: OAuthConfigSettings,
+}
+
+/// `[auth] oauth.*`: OAuth sign-in for `/mcp` (#2950).
+///
+/// Written as dotted keys inside `[auth]`, never under an `[auth.oauth]`
+/// header: `ai-memory init` appends bare `[auth]` keys at the end of the file,
+/// and a table after `[auth]` would capture them. `serve` validates both keys
+/// at startup, and only when `--enable-oauth` is on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuthConfigSettings {
+    /// The public URL clients use to reach this server, including any base
+    /// path. The server cannot learn it from requests behind a proxy.
+    pub issuer: Option<String>,
+    /// Origins whose client metadata documents may be fetched. No default:
+    /// the operator names the clients the server trusts. Like the other
+    /// origin lists, the env form takes one value, a comma-separated list or
+    /// an array.
+    #[serde(deserialize_with = "deserialize_string_or_vec")]
+    pub client_origins: Vec<String>,
 }
 
 impl std::fmt::Debug for AuthSettings {
@@ -1521,6 +1571,7 @@ impl std::fmt::Debug for AuthSettings {
                 &self.recovery_token.as_ref().map(|_| "<redacted>"),
             )
             .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .field("oauth", &self.oauth)
             .finish()
     }
 }
@@ -1902,6 +1953,7 @@ impl Default for Config {
             tcp_keepalive_secs: DEFAULT_TCP_KEEPALIVE_SECS,
             server_url: DEFAULT_SERVER_URL.into(),
             server_url_derived_from_bind: false,
+            embedding_in_file: EmbeddingInFile::default(),
             server_url_explicit: false,
             release_base_url: None,
             base_path: String::new(),
@@ -1919,6 +1971,7 @@ impl Default for Config {
             llm_max_concurrent: ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT,
             llm_max_background_per_project: ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT,
             llm_reasoning_effort: None,
+            llm_temperature: None,
             llm_api_key_file: None,
             llm_headers: Vec::new(),
             llm_fallbacks: Vec::new(),
@@ -2141,6 +2194,13 @@ pub struct ConsolidationSettings {
     /// identifiers, file paths, and raw session history always stay verbatim in
     /// their original language. (#2185)
     pub output_language: Option<String>,
+    /// First pause of the session consolidation queue when no provider can
+    /// answer and at least one is out of service; it doubles with each further
+    /// outage in a row. `0` turns the pause off.
+    pub outage_pause_initial_secs: u64,
+    /// Longest such pause, provider retry hints included. `0` turns the pause
+    /// off.
+    pub outage_pause_max_secs: u64,
 }
 
 impl Default for ConsolidationSettings {
@@ -2153,6 +2213,8 @@ impl Default for ConsolidationSettings {
             input_token_safety_margin:
                 ai_memory_consolidate::DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN,
             output_language: None,
+            outage_pause_initial_secs: 60,
+            outage_pause_max_secs: 600,
         }
     }
 }
@@ -3071,6 +3133,13 @@ fn apply_run_require_server_env(config: &mut Config, raw: Option<&str>) {
     }
 }
 
+/// See [`Config::embedding_in_file`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EmbeddingInFile {
+    pub(crate) provider: Option<String>,
+    pub(crate) model: Option<String>,
+}
+
 /// Configured post-fusion reranking backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RerankerBackend {
@@ -3159,6 +3228,14 @@ impl Config {
                     .find_value("server_url")
                     .is_ok());
         config.server_url_explicit = explicit_server_url;
+        if resolved_config_path.exists() {
+            let file = Figment::from(Toml::file(&resolved_config_path));
+            let named = |key: &str| file.extract_inner::<String>(key).ok();
+            config.embedding_in_file = EmbeddingInFile {
+                provider: named("embedding_provider"),
+                model: named("embedding_model"),
+            };
+        }
         if let Some(server_url) = runtime_env.server_url.clone() {
             config.server_url = server_url;
         }
@@ -3604,6 +3681,16 @@ impl Config {
                 config.llm_timeout_secs
             );
         }
+        // A provider 400 on the first consolidation is worse than a startup
+        // error: reject values no provider accepts.
+        if let Some(temperature) = config.llm_temperature
+            && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+        {
+            anyhow::bail!(
+                "llm_temperature must be between 0.0 and 2.0 (got {temperature}); \
+                 AI_MEMORY_LLM_TEMPERATURE"
+            );
+        }
         // Zero would admit no bootstrap run at all: every request would
         // wait forever for a slot.
         if config.bootstrap_max_concurrent == 0 {
@@ -3855,6 +3942,7 @@ impl Config {
             compat_stream: self.llm_compat_stream,
             request_timeout_secs: self.llm_timeout_secs,
             reasoning_effort: self.llm_reasoning_effort,
+            temperature: self.llm_temperature,
             extra_headers: self.llm_extra_headers()?,
             request_metadata_headers: self.llm_request_metadata_headers,
         })
@@ -5086,6 +5174,9 @@ fn validate_auth_settings(auth: &AuthSettings) -> Result<()> {
         if v.starts_with(ai_memory_core::SESSION_SECRET_PREFIX)
             || v.starts_with(ai_memory_core::NATIVE_API_KEY_PREFIX)
             || v.starts_with(ai_memory_core::EXTERNAL_API_KEY_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_CODE_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_ACCESS_TOKEN_PREFIX)
+            || v.starts_with(ai_memory_core::OAUTH_REFRESH_TOKEN_PREFIX)
         {
             anyhow::bail!("[auth].recovery_token must not use a reserved credential prefix");
         }
@@ -5225,7 +5316,9 @@ pub fn read_hook_auth_token(data_dir: &Path) -> Option<String> {
 /// missing, unreadable, or blank file is `None` — never an empty bearer.
 pub(crate) fn read_trimmed_secret(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
+    // Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM, which `trim`
+    // keeps because it is not whitespace.
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
@@ -5705,6 +5798,9 @@ mod tests {
             ai_memory_core::SESSION_SECRET_PREFIX,
             ai_memory_core::NATIVE_API_KEY_PREFIX,
             ai_memory_core::EXTERNAL_API_KEY_PREFIX,
+            ai_memory_core::OAUTH_CODE_PREFIX,
+            ai_memory_core::OAUTH_ACCESS_TOKEN_PREFIX,
+            ai_memory_core::OAUTH_REFRESH_TOKEN_PREFIX,
         ] {
             let auth = AuthSettings {
                 recovery_token: Some(SecretString::from(format!(
@@ -5948,6 +6044,96 @@ mod tests {
         assert_eq!(cfg.ingest.drop_tool_use_id_prefixes, ["toolu_plugin_"]);
         assert_eq!(cfg.ingest.drop_tool_names, ["mcp__noisy__poll"]);
         assert!(cfg.capture.antigravity_transcript_roots.is_empty());
+    }
+
+    /// The OAuth examples inside `[auth]` are indented (`#   `), so the test
+    /// above leaves them commented. Uncommented at the end of the file, where
+    /// `init` appends its own `[auth]` keys, they must land in `auth.oauth`.
+    #[test]
+    fn the_shipped_oauth_example_parses_into_auth_oauth() {
+        const TEMPLATE: &str = include_str!("../templates/config.default.toml");
+        let examples: Vec<&str> = TEMPLATE
+            .lines()
+            .filter(|line| line.starts_with("#   oauth."))
+            .filter_map(|line| line.strip_prefix("#   "))
+            .collect();
+        assert_eq!(examples.len(), 2, "{examples:?}");
+        let appended = format!("{TEMPLATE}{}\n", examples.join("\n"));
+        let cfg = load_with_toml(&appended).expect("the appended OAuth examples must load");
+        assert_eq!(
+            cfg.auth.oauth.issuer.as_deref(),
+            Some("https://memory.example.com")
+        );
+        assert_eq!(cfg.auth.oauth.client_origins, ["https://claude.ai"]);
+    }
+
+    /// `[auth] oauth.*` are dotted keys inside `[auth]` (#2950), and the
+    /// environment overrides them through the usual `__` split, the list in
+    /// array form. Figment reads the process environment itself, so the
+    /// override runs in a child process (`std::env::set_var` is unsafe here).
+    #[test]
+    fn auth_oauth_reads_dotted_keys_and_env() {
+        const CHILD: &str = "AI_MEMORY_TEST_AUTH_OAUTH_ENV_CHILD";
+        const EXPECTED: &str = "AI_MEMORY_TEST_AUTH_OAUTH_ENV_EXPECTED";
+        const TOML: &str = "[auth]\noauth.issuer = \"https://m.example\"\noauth.client_origins = [\"https://claude.ai\"]\n";
+        if std::env::var_os(CHILD).is_some() {
+            let cfg = load_with_toml(TOML).unwrap();
+            assert_eq!(
+                cfg.auth.oauth.issuer.as_deref(),
+                Some("https://env.example/memory")
+            );
+            let expected = std::env::var(EXPECTED).unwrap();
+            assert_eq!(
+                cfg.auth.oauth.client_origins,
+                expected.split('|').collect::<Vec<_>>()
+            );
+            println!("auth-oauth-env-applied");
+            return;
+        }
+
+        let cfg = load_with_toml(TOML).unwrap();
+        assert_eq!(cfg.auth.oauth.issuer.as_deref(), Some("https://m.example"));
+        assert_eq!(cfg.auth.oauth.client_origins, ["https://claude.ai"]);
+        // Nothing by default: the flag turns OAuth on, and it then requires both.
+        let cfg = load_with_toml("").unwrap();
+        assert_eq!(cfg.auth.oauth.issuer, None);
+        assert!(cfg.auth.oauth.client_origins.is_empty());
+
+        // The array form, a plain value (the obvious Docker form, which used
+        // to fail `Config::load` for every command) and a comma list.
+        for (value, expected) in [
+            (
+                "[\"https://a.example\", \"http://127.0.0.1:8123\"]",
+                "https://a.example|http://127.0.0.1:8123",
+            ),
+            ("https://claude.ai", "https://claude.ai"),
+            (
+                "https://a.example, http://127.0.0.1:8123",
+                "https://a.example|http://127.0.0.1:8123",
+            ),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("config::tests::auth_oauth_reads_dotted_keys_and_env")
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .env(EXPECTED, expected)
+                .env(
+                    "AI_MEMORY_AUTH__OAUTH__ISSUER",
+                    "https://env.example/memory",
+                )
+                .env("AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS", value)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("auth-oauth-env-applied"),
+                "child test failed for {value}:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -6737,6 +6923,27 @@ mod tests {
         );
         let config = load_auth(tmp.path(), &toml, None).unwrap();
         assert_eq!(config.auth.bearer_token.as_deref(), Some("abs-token"));
+    }
+
+    /// A token file written by Notepad or Windows PowerShell 5.1 starts with a
+    /// UTF-8 BOM. It is not part of the bearer, and `trim` alone keeps it.
+    #[test]
+    fn a_bearer_token_file_saved_with_a_bom_reads_the_bare_token() {
+        let tmp = TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("secret");
+        std::fs::write(&elsewhere, "\u{feff}bom-token\r\n").unwrap();
+        let toml = format!(
+            "[auth]\nbearer_token_file = {}\n",
+            toml_edit::Value::from(elsewhere.to_string_lossy().as_ref())
+        );
+        let config = load_auth(tmp.path(), &toml, None).unwrap();
+        assert_eq!(config.auth.bearer_token.as_deref(), Some("bom-token"));
+
+        std::fs::write(&elsewhere, "\u{feff}\r\n").unwrap();
+        assert!(
+            read_trimmed_secret(&elsewhere).is_none(),
+            "a lone BOM is blank"
+        );
     }
 
     /// A configured file that is missing or blank yields no bearer, never an
@@ -7727,6 +7934,31 @@ max_input_tokens = {tokens}
     }
 
     #[test]
+    fn outage_pause_defaults_load_and_round_trip() {
+        let load = |keys: &str| {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("config.toml");
+            std::fs::write(&path, format!("[consolidation]\n{keys}")).unwrap();
+            let settings = Config::load(Some(&path), Some(tmp.path().to_path_buf()))
+                .unwrap()
+                .consolidation;
+            let written = serde_json::to_value(&settings).unwrap();
+            let settings: ConsolidationSettings = serde_json::from_value(written).unwrap();
+            (
+                settings.outage_pause_initial_secs,
+                settings.outage_pause_max_secs,
+            )
+        };
+        assert_eq!(load(""), (60, 600));
+        assert_eq!(
+            load("outage_pause_initial_secs = 5\noutage_pause_max_secs = 1800\n"),
+            (5, 1_800)
+        );
+        assert_eq!(load("outage_pause_initial_secs = 0\n"), (0, 600));
+        assert_eq!(load("outage_pause_max_secs = 0\n"), (60, 0));
+    }
+
+    #[test]
     fn verbatim_residue_is_opt_in_and_loads_from_consolidation_settings() {
         assert!(!ConsolidationSettings::default().verbatim_residue);
         let tmp = TempDir::new().unwrap();
@@ -8393,6 +8625,30 @@ input_token_safety_margin = {margin}
         assert!(
             rendered.contains("llm_reasoning_effort") && rendered.contains("unknown variant"),
             "unexpected error: {rendered}"
+        );
+    }
+
+    fn load_temperature(raw: &str) -> anyhow::Result<Config> {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, format!("llm_temperature = {raw}\n")).unwrap();
+        Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+    }
+
+    #[test]
+    fn load_accepts_temperature() {
+        assert_eq!(load_temperature("1.0").unwrap().llm_temperature, Some(1.0));
+    }
+
+    #[rstest]
+    #[case::too_high("2.5")]
+    #[case::negative("-0.1")]
+    #[case::nan("nan")]
+    fn load_rejects_invalid_temperature(#[case] raw: &str) {
+        let error = load_temperature(raw).expect_err("invalid temperature must fail closed");
+        assert!(
+            format!("{error:#}").contains("llm_temperature"),
+            "unexpected error: {error:#}"
         );
     }
 

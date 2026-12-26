@@ -218,8 +218,13 @@ pub fn discover_assets(
     // 1. Claude Code / Desktop
     if filter_agent(AgentKind::ClaudeCode) {
         if want_global {
-            let claude_dir = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
-                .unwrap_or_else(|| home.join(".claude"));
+            let claude_override = claude_config_dir(env.var_os("CLAUDE_CONFIG_DIR"));
+            // Without an override, .claude.json sits beside the .claude directory.
+            let claude_mcp = claude_override
+                .as_deref()
+                .unwrap_or(home)
+                .join(".claude.json");
+            let claude_dir = claude_override.unwrap_or_else(|| home.join(".claude"));
             // Global MCP / Settings
             push_if_file(
                 &mut assets,
@@ -235,7 +240,7 @@ pub fn discover_assets(
                 AgentKind::ClaudeCode,
                 AgentAssetKind::McpConfig,
                 AgentAssetScope::Global,
-                home.join(".claude.json"),
+                claude_mcp,
                 ".claude.json",
                 "claude/mcp/claude.json",
             );
@@ -729,6 +734,23 @@ pub fn discover_assets(
             )?;
         }
         if want_project {
+            // Leave the shared file with its existing owner in mixed backups.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+                && !filter_agent(AgentKind::OpenCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::Junie,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/AGENTS.md",
+                );
+            }
             push_if_file(
                 &mut assets,
                 AgentKind::Junie,
@@ -877,6 +899,23 @@ pub fn discover_assets(
                 "opencode.jsonc",
                 "project/opencode/opencode.jsonc",
             );
+            // Keep the existing owner of AGENTS.md in mixed archives so
+            // restore never sees two entries for the same project file.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::OpenCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/opencode/AGENTS.md",
+                );
+            }
         }
     }
 
@@ -1113,7 +1152,7 @@ pub fn discover_assets(
     }
 
     // 13. VS Code / Copilot
-    if want_project {
+    if want_project && filter_agent(AgentKind::Other) {
         push_if_file(
             &mut assets,
             AgentKind::Other,
@@ -1165,43 +1204,59 @@ fn collect_dir_assets(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
         if file_type.is_dir() {
-            let dir_name = entry.file_name();
-            let dir_name_str = dir_name.to_string_lossy();
             // A plugin's manifest directory is the one dot-directory a
             // restored plugin or marketplace cannot load without.
-            if (dir_name_str.starts_with('.')
-                && dir_name_str != ".claude-plugin"
-                && dir_name_str != ".codex-plugin")
-                || dir_name_str == "cache"
-                || dir_name_str == "node_modules"
-                || dir_name_str == "target"
-                || dir_name_str == "venv"
-                || dir_name_str == "__pycache__"
-                || dir_name_str == "site-packages"
+            if (bytes.starts_with(b".") && name != ".claude-plugin" && name != ".codex-plugin")
+                || name == "cache"
+                || name == "node_modules"
+                || name == "target"
+                || name == "venv"
+                || name == "__pycache__"
+                || name == "site-packages"
             {
                 continue;
             }
-            let sub_target = format!("{target_prefix}/{dir_name_str}");
-            let sub_archive = format!("{archive_prefix}/{dir_name_str}");
-            collect_dir_assets(assets, agent, kind, scope, &path, &sub_target, &sub_archive)?;
-        } else if file_type.is_file() {
-            let file_name = entry.file_name();
-            let file_name_str = file_name.to_string_lossy();
-            if file_name_str == ".DS_Store"
-                || file_name_str.ends_with(".pyc")
-                || file_name_str.ends_with(".pyo")
-            {
-                continue;
-            }
-            let target_rel = format!("{target_prefix}/{file_name_str}");
-            let archive_path = format!("{archive_prefix}/{file_name_str}");
+        } else if !file_type.is_file()
+            || name == ".DS_Store"
+            || bytes.ends_with(b".pyc")
+            || bytes.ends_with(b".pyo")
+        {
+            continue;
+        }
+
+        // Lossy conversion can merge distinct filenames. Restore also rejects
+        // literal backslashes even on hosts where they are legal in a name.
+        let name = name
+            .to_str()
+            .filter(|name| !name.contains('\\'))
+            .with_context(|| {
+                format!(
+                    "cannot archive {:?}. Use UTF-8 names without backslashes.",
+                    path
+                )
+            })?;
+        let target_relative = format!("{target_prefix}/{name}");
+        let archive_path = format!("{archive_prefix}/{name}");
+        if file_type.is_dir() {
+            collect_dir_assets(
+                assets,
+                agent,
+                kind,
+                scope,
+                &path,
+                &target_relative,
+                &archive_path,
+            )?;
+        } else {
             assets.push(DiscoveredAsset {
                 agent,
                 kind,
                 scope,
                 source_path: path,
-                target_relative: target_rel,
+                target_relative,
                 archive_path,
             });
         }
@@ -1516,10 +1571,10 @@ fn scrub_toml_value(key: Option<&str>, val: &mut toml_edit::Value, sanitizer: &S
             }
         }
         toml_edit::Value::InlineTable(inline) => {
-            if let Some(raw) = inline.preamble().as_str()
+            if let Some(raw) = inline.trailing().as_str()
                 && let Some(scrubbed) = scrub_toml_comments(raw, sanitizer)
             {
-                inline.set_preamble(scrubbed);
+                inline.set_trailing(scrubbed);
                 changed = true;
             }
             for (mut k, v) in inline.iter_mut() {
@@ -1921,6 +1976,18 @@ mod tests {
             scrub_mcp_config(Path::new("config.toml"), &scrubbed, &sc).unwrap();
         assert!(!changed_again);
         assert_eq!(second, scrubbed);
+    }
+
+    #[test]
+    fn scrub_toml_keeps_the_comment_after_an_inline_table_trailing_comma() {
+        let secret = "fixture-only-abcdef00112233445566778899";
+        let input =
+            format!("headers = {{ mode = 'local',\n# example: X-API-Key = \"{secret}\"\n}}\n");
+        let (scrubbed, changed) =
+            scrub_mcp_config(Path::new("config.toml"), &input, &test_sanitizer()).unwrap();
+        assert!(changed);
+        assert!(!scrubbed.contains(secret));
+        assert!(scrubbed.contains("mode = 'local',\n# example:"));
     }
 
     #[test]

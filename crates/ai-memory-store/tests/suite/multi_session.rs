@@ -22,9 +22,9 @@ use ai_memory_core::{
     UserRole, WorkspaceId, owner_stamp,
 };
 use ai_memory_store::{
-    ConditionalUpsert, DecayParams, LinkOrAdoptManagedRunSession, ManagedRunSessionLink,
-    ManagedSessionBoundary, PagePrecondition, PrepareWorkstreamRun, Store, StoreError,
-    WorkstreamSelection,
+    ConditionalUpsert, DecayParams, LinkOrAdoptManagedRunSession, ManagedRunHookIdentity,
+    ManagedRunSessionLink, ManagedSessionBoundary, PagePrecondition, PrepareWorkstreamRun, Store,
+    StoreError, WorkstreamSelection,
 };
 
 fn operator(name: &str) -> String {
@@ -2900,6 +2900,149 @@ async fn a_session_linked_by_one_managed_run_is_not_another_runs() {
     );
 }
 
+/// An Antigravity `/clear` names the conversation it closed. A nested `agy -p`
+/// inherits the same run id and also starts a fresh conversation, so the run
+/// moves only when it still holds the named one.
+#[tokio::test]
+async fn managed_antigravity_clear_moves_only_the_run_holding_the_replaced_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other_proj = store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: "agy-repo".into(),
+                worktree_fingerprint: "agy-tree".into(),
+                cwd: "/repo".into(),
+                agent: AgentKind::AntigravityCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "agy-test".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    let input = |native: &str| LinkOrAdoptManagedRunSession {
+        supplied_run_id: run.run_id,
+        workspace_id: ws,
+        project_id: proj,
+        cwd: "/repo".into(),
+        resolved_cwd: None,
+        agent: AgentKind::AntigravityCli,
+        native_session_id: native.into(),
+        owner_user: Some(alice.clone()),
+    };
+    let boundary = |source: &str| {
+        ManagedSessionBoundary::from_session_start(AgentKind::AntigravityCli, true, Some(source))
+    };
+    let relink = |input, source: &str| {
+        let boundary = boundary(source);
+        let writer = store.writer.clone();
+        async move {
+            writer
+                .relink_managed_session(input, boundary)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        store
+            .writer
+            .link_or_adopt_managed_run_session(input("first"))
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::Exact(run.run_id)
+    );
+    store
+        .writer
+        .accept_managed_run_context(run.run_id)
+        .await
+        .unwrap();
+
+    let hook = |native: &str, source: &str| ManagedRunHookIdentity {
+        run_id: run.run_id,
+        agent: AgentKind::AntigravityCli,
+        cwd: Some("/repo".into()),
+        resolved_cwd: None,
+        native_session_id: native.into(),
+        owner_user: Some(alice.clone()),
+        session_start: true,
+        session_boundary: boundary(source),
+    };
+    for source in ["clear", "clear:", "clear:unrelated", "startup", "resume"] {
+        assert!(
+            matches!(
+                store
+                    .reader
+                    .managed_run_pinned_scope(hook("nested", source))
+                    .await,
+                Err(StoreError::ManagedRunBoundaryRefused)
+            ),
+            "{source}"
+        );
+        assert_eq!(
+            relink(input("nested"), source).await,
+            ManagedRunSessionLink::Refused,
+            "{source}"
+        );
+    }
+    for case in ["project", "owner", "cwd", "agent"] {
+        let mut rejected = input("second");
+        match case {
+            "project" => rejected.project_id = other_proj,
+            "owner" => rejected.owner_user = Some(operator("bob")),
+            "cwd" => rejected.cwd = "/other-checkout".into(),
+            "agent" => rejected.agent = AgentKind::ClaudeCode,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            relink(rejected, "clear:first").await,
+            ManagedRunSessionLink::Refused,
+            "{case}"
+        );
+    }
+
+    assert_eq!(
+        store
+            .reader
+            .managed_run_pinned_scope(hook("second", "clear:first"))
+            .await
+            .unwrap(),
+        Some((ws, proj))
+    );
+    assert_eq!(
+        relink(input("second"), "clear:first").await,
+        ManagedRunSessionLink::Exact(run.run_id)
+    );
+    // The run left `first`: its delayed replay and a sibling naming it are late.
+    for (native, source) in [("sibling", "clear:first"), ("first", "clear:second")] {
+        assert_eq!(
+            relink(input(native), source).await,
+            ManagedRunSessionLink::Refused,
+            "{native}"
+        );
+    }
+    let status = store
+        .reader
+        .managed_run_status(run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.native_session_id.as_deref(), Some("second"));
+}
+
 /// The clear transition rechecks authority in its writer transaction, even
 /// when the caller has already passed a read-side scope check.
 #[tokio::test]
@@ -2943,6 +3086,7 @@ async fn managed_claude_clear_rechecks_scope_owner_checkout_and_lease() {
         workspace_id: ws,
         project_id: proj,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::ClaudeCode,
         native_session_id: native.into(),
         owner_user: Some(alice.clone()),
@@ -3099,6 +3243,7 @@ async fn managed_claude_resume_relinks_only_to_a_session_its_workstream_held() {
         workspace_id: ws,
         project_id: proj,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::ClaudeCode,
         native_session_id: native.into(),
         owner_user: Some(owner.to_owned()),
@@ -3330,6 +3475,7 @@ async fn managed_codex_relink_rechecks_scope_owner_checkout_lease_and_parallel_r
         workspace_id: ws,
         project_id: proj,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::Codex,
         native_session_id: native.into(),
         owner_user: Some(alice.clone()),
@@ -3691,6 +3837,7 @@ async fn stale_codex_run_recovery_cannot_cross_project_owner_or_session_boundari
                 workspace_id: ws,
                 project_id,
                 cwd: format!("/repo/{project_id}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: native.into(),
                 owner_user: owner,
@@ -3708,7 +3855,8 @@ async fn stale_codex_run_recovery_cannot_cross_project_owner_or_session_boundari
                 supplied_run_id: stale.run_id,
                 workspace_id: ws,
                 project_id: proj,
-                cwd: "/repo/a-different-worktree".into(),
+                cwd: "/link/a-different-worktree".into(),
+                resolved_cwd: Some("/repo/a-different-worktree".into()),
                 agent: AgentKind::Codex,
                 native_session_id: "native-other-worktree".into(),
                 owner_user: Some(alice.clone()),
@@ -3719,11 +3867,23 @@ async fn stale_codex_run_recovery_cannot_cross_project_owner_or_session_boundari
         "a run in another checkout cwd must not be adopted"
     );
     assert_eq!(
-        recover(other_proj, Some(alice.clone()), "native-foreign")
+        store
+            .writer
+            .link_or_adopt_managed_run_session(LinkOrAdoptManagedRunSession {
+                supplied_run_id: stale.run_id,
+                workspace_id: ws,
+                project_id: other_proj,
+                cwd: "/link/checkout".into(),
+                resolved_cwd: Some(format!("/repo/{other_proj}")),
+                agent: AgentKind::Codex,
+                native_session_id: "native-foreign".into(),
+                owner_user: Some(alice.clone()),
+            })
             .await
             .unwrap(),
         ManagedRunSessionLink::Adopted(foreign.run_id),
-        "the same owner may recover only the candidate in the named project"
+        "the same owner may recover only the candidate in the named project, \
+         also when the hook reports the checkout through a symlink"
     );
     assert_eq!(
         recover(proj, Some(alice.clone()), "native-alice")
@@ -3895,6 +4055,7 @@ async fn stale_codex_run_recovery_fails_closed_on_ambiguity_and_active_mismatch(
                 workspace_id: ws,
                 project_id: proj,
                 cwd: format!("/repo/{proj}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: "native-ambiguous".into(),
                 owner_user: Some(owner.clone()),
@@ -3911,6 +4072,7 @@ async fn stale_codex_run_recovery_fails_closed_on_ambiguity_and_active_mismatch(
                 workspace_id: ws,
                 project_id: other_proj,
                 cwd: format!("/repo/{other_proj}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: "native-cross-project".into(),
                 owner_user: Some(owner.clone()),
@@ -3928,6 +4090,7 @@ async fn stale_codex_run_recovery_fails_closed_on_ambiguity_and_active_mismatch(
                 workspace_id: ws,
                 project_id: other_proj,
                 cwd: format!("/repo/{other_proj}"),
+                resolved_cwd: None,
                 agent: AgentKind::Codex,
                 native_session_id: "native-control".into(),
                 owner_user: Some(owner),
@@ -5096,6 +5259,7 @@ async fn native_identity_store_adoption_refuses_before_link() {
         workspace_id: f.ws,
         project_id: f.project,
         cwd: "/repo".into(),
+        resolved_cwd: None,
         agent: AgentKind::Codex,
         native_session_id: id.into(),
         owner_user: Some(operator("alice")),
@@ -5679,6 +5843,55 @@ async fn observation_excerpts_follow_the_session_owner_while_the_vote_stays_shar
         .find(|(hit, _)| hit.path.as_str() == a_path)
         .unwrap();
     assert!(hit.snippet.contains("quasar"), "{}", hit.snippet);
+}
+
+#[tokio::test]
+async fn observation_refill_keeps_the_scope_and_withholds_another_owners_evidence() {
+    use super::retrieval_observation_stream::{observe, session_page};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let busy = owned_session(&store, ws, proj, None).await;
+    let quiet = owned_session(&store, ws, proj, Some(operator("alice"))).await;
+    session_page(&store, ws, proj, busy, "Diagnostics").await;
+    session_page(&store, ws, proj, quiet, "Decision").await;
+    for i in 0..160 {
+        observe(&store, ws, proj, busy, &format!("zircon zircon {i}")).await;
+    }
+    // A same-path page here cannot inherit a foreign vote, even inside
+    // the project's rowid span and after exhausting its ordinary window.
+    let (other_ws, other_proj) =
+        super::retrieval_observation_stream::scope(&store, "other", "app").await;
+    let foreign = owned_session(&store, other_ws, other_proj, None).await;
+    session_page(&store, ws, proj, foreign, "Local copy").await;
+    session_page(&store, other_ws, other_proj, foreign, "Foreign copy").await;
+    observe(&store, other_ws, other_proj, foreign, "zircon launch plan").await;
+    let id = observe(
+        &store,
+        ws,
+        proj,
+        quiet,
+        "zircon was postponed until Thursday",
+    )
+    .await;
+
+    for name in ["bob", "alice"] {
+        let owner = OwnerFilter::User(operator(name));
+        let hits = explained_search_as(&store, ws, proj, "zircon", &owner).await;
+        assert_eq!(hits.len(), 2);
+        let (hit, details) = &hits[1];
+        assert_eq!(hit.path.as_str(), format!("sessions/{quiet}.md"));
+        assert_eq!(details.observation_rank, Some(2));
+        if name == "alice" {
+            assert_eq!(details.observation_ids, vec![id]);
+            assert!(hit.snippet.contains("Thursday"));
+        } else {
+            assert!(details.observation_ids.is_empty());
+            assert!(hit.snippet.contains("Decision"));
+            assert!(!hit.snippet.contains("Thursday"));
+        }
+    }
 }
 
 /// The self-service purge checks exact ownership in the writer transaction,
@@ -7323,7 +7536,7 @@ async fn an_explicit_handoff_from_a_live_session_is_delivered_and_claimed_once()
 
     let explicit = store
         .writer
-        .insert_manual_handoff(baton("explicit"))
+        .insert_manual_handoff(baton("explicit"), false)
         .await
         .unwrap();
     let offered = startup().await.unwrap().expect("the explicit handoff");
@@ -7977,6 +8190,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: run.run_id,
                 agent: AgentKind::KiroCli,
                 cwd: Some("/repo/main".into()),
+                resolved_cwd: None,
                 native_session_id: bad_id.into(),
                 owner_user: Some(alice.clone()),
                 session_start: true,
@@ -8041,6 +8255,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: gemini_run.run_id,
                 agent: AgentKind::GeminiCli,
                 cwd: Some("/repo/gemini".into()),
+                resolved_cwd: None,
                 native_session_id: migrated_a.clone(),
                 owner_user: Some(alice.clone()),
                 session_start: false,
@@ -8187,6 +8402,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: run.run_id,
                 agent: AgentKind::KiroCli,
                 cwd: Some("/repo/main".into()),
+                resolved_cwd: None,
                 native_session_id: migrated_a.clone(),
                 owner_user: Some(alice.clone()),
                 session_start: true,
@@ -8253,6 +8469,7 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
                 run_id: run.run_id,
                 agent: AgentKind::KiroCli,
                 cwd: Some("/repo/main".into()),
+                resolved_cwd: None,
                 native_session_id: uuid_a.into(),
                 owner_user: Some(alice.clone()),
                 session_start: false,
@@ -8421,4 +8638,165 @@ async fn cancel_runs_by_lease_owner_expires_only_matching_active_run_in_scope_an
     assert_eq!(state_of(foreign_owner_run.run_id).await, "active");
     assert_eq!(state_of(foreign_proj_run.run_id).await, "active");
     assert_eq!(state_of(attach_run.run_id).await, "active");
+}
+
+/// A native session finds the launch scope of its own live managed run and of
+/// nothing else (#2620). Each refused row differs from the control in one
+/// column, so each names the guard that refuses it.
+#[tokio::test]
+async fn a_native_session_finds_only_its_own_live_managed_launch() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+    let api = store
+        .writer
+        .get_or_create_project(ws, "api", None)
+        .await
+        .unwrap();
+    let web = store
+        .writer
+        .get_or_create_project(ws, "web", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let launch = |project, tree: &'static str, native: &'static str| {
+        let (store, alice) = (&store, alice.clone());
+        async move {
+            let run = store
+                .writer
+                .prepare_workstream_run_owned(
+                    PrepareWorkstreamRun {
+                        scope_by_id: false,
+                        workspace_id: ws,
+                        project_id: project,
+                        repo_fingerprint: "repo".into(),
+                        worktree_fingerprint: tree.into(),
+                        cwd: "/work/api".into(),
+                        agent: AgentKind::Codex,
+                        automatic_harness: false,
+                        available_agents: Vec::new(),
+                        selection: WorkstreamSelection::Current,
+                        lease_owner: "host:1".into(),
+                    },
+                    Some(alice),
+                )
+                .await
+                .unwrap()
+                .run_id;
+            assert!(
+                store
+                    .writer
+                    .link_managed_run_session(run, AgentKind::Codex, native)
+                    .await
+                    .unwrap()
+            );
+            run
+        }
+    };
+    let found = |native: &'static str, owner: Option<String>| {
+        let store = &store;
+        async move {
+            store
+                .reader
+                .managed_launch_scope(native.into(), owner)
+                .await
+                .unwrap()
+                .map(|scope| scope.project_id)
+        }
+    };
+    let run = launch(api, "tree-a", "thread-a").await;
+    let scope = store
+        .reader
+        .managed_launch_scope("thread-a".into(), Some(alice.clone()))
+        .await
+        .unwrap()
+        .expect("the live run binds its own session");
+    assert_eq!(
+        (scope.workspace.as_str(), scope.project.as_str()),
+        ("acme", "api")
+    );
+    assert!(scope.covers("/work/api/src") && !scope.covers("/work/api-v2"));
+
+    assert_eq!(found("thread-a", Some(operator("bob"))).await, None);
+    assert_eq!(found("thread-a", None).await, None);
+    assert_eq!(found("thread-b", Some(alice.clone())).await, None);
+
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    for (label, change, undo) in [
+        (
+            "lapsed lease",
+            "lease_expires_at = 1",
+            "lease_expires_at = 9000000000000000",
+        ),
+        (
+            "attached by the hooks",
+            "lease_owner = 'hook-attach:x'",
+            "lease_owner = 'host:1'",
+        ),
+        (
+            "never linked",
+            "native_session_linked_at = NULL",
+            "native_session_linked_at = 1",
+        ),
+    ] {
+        let set = |columns: &str| {
+            conn.execute(
+                &format!("UPDATE managed_runs SET {columns} WHERE id = ?1"),
+                [run.as_bytes()],
+            )
+            .unwrap();
+        };
+        set(change);
+        assert_eq!(
+            found("thread-a", Some(alice.clone())).await,
+            None,
+            "{label}"
+        );
+        set(undo);
+        assert_eq!(
+            found("thread-a", Some(alice.clone())).await,
+            Some(api),
+            "{label}: control"
+        );
+    }
+
+    // Two live runs of different projects claiming one session: no guess.
+    let rival = launch(web, "tree-b", "thread-a").await;
+    assert_eq!(found("thread-a", Some(alice.clone())).await, None);
+    store.writer.cancel_managed_run(rival).await.unwrap();
+    assert_eq!(found("thread-a", Some(alice.clone())).await, Some(api));
+
+    // Capture records the session in another project (`run --project NAME`):
+    // recall must not split from it, unless the run pins capture by id.
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::from_native("thread-a"),
+            workspace_id: ws,
+            project_id: web,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: Some(alice.clone()),
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(found("thread-a", Some(alice.clone())).await, None);
+    conn.execute(
+        "UPDATE managed_runs SET scope_by_id = 1 WHERE id = ?1",
+        [run.as_bytes()],
+    )
+    .unwrap();
+    assert_eq!(found("thread-a", Some(alice.clone())).await, Some(api));
+
+    // A finished run stays finished even if its lease reads as live.
+    store.writer.cancel_managed_run(run).await.unwrap();
+    conn.execute(
+        "UPDATE managed_runs SET lease_expires_at = 9000000000000000 WHERE id = ?1",
+        [run.as_bytes()],
+    )
+    .unwrap();
+    assert_eq!(found("thread-a", Some(alice)).await, None);
 }

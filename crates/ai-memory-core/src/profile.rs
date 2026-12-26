@@ -648,17 +648,39 @@ pub fn profile_statement(
 }
 
 fn first_prose_line(body: &str) -> Option<String> {
-    body.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && *line != "---")
-        .filter(|line| !is_metadata_field(line))
-        .map(|line| match labelled_field(line) {
+    let mut fence = None;
+    for raw_line in body.lines() {
+        let (next_fence, in_code) = MarkdownFence::step(fence, raw_line);
+        fence = next_fence;
+        if in_code || crate::excerpt::is_atx_heading(raw_line) {
+            continue;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() || is_thematic_break(line) || is_metadata_field(line) {
+            continue;
+        }
+        let candidate = match labelled_field(line) {
             Some((_, value)) if is_sentence(value) => value.to_owned(),
             Some((label, value)) if !value.is_empty() => format!("{label}: {value}"),
             Some(_) => String::new(),
-            None => line.trim_start_matches(['-', '*', ' ']).trim().to_owned(),
-        })
-        .find(|line| !line.is_empty())
+            None => strip_list_marker(line).trim().to_owned(),
+        };
+        if !candidate.is_empty() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// A CommonMark thematic break (`---`, `***`, `* * *`, `___`): three or
+/// more of one of `-`, `*`, `_`, optionally spaced.
+fn is_thematic_break(line: &str) -> bool {
+    let mut marks = line.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = marks.next().filter(|c| matches!(c, '-' | '*' | '_')) else {
+        return false;
+    };
+    let rest: Vec<char> = marks.collect();
+    rest.len() >= 2 && rest.iter().all(|c| *c == first)
 }
 
 /// The most words a field label has (`Status`, `Package manager`).
@@ -821,9 +843,11 @@ pub fn render_digest(
     let room = budget.saturating_sub(head.len() + tail.len());
     let mut body = String::new();
     let mut listed = 0;
+    // The "more entries" line needs room only when something is left out.
+    let all_fit = lines.iter().map(String::len).sum::<usize>() <= room;
     for line in &lines {
         let remaining = lines.len() - listed - 1;
-        let more = if remaining == 0 {
+        let more = if all_fit || remaining == 0 {
             0
         } else {
             omitted_line(remaining).len()
@@ -859,19 +883,19 @@ fn select_entries<'a>(
 }
 
 /// `- [scope] statement (`path`)`, with every fence and managed-block
-/// delimiter in the statement neutralized so stored text can never close a
-/// region it is rendered into.
+/// delimiter in the line neutralized so stored text (statement, scope tag or
+/// path) can never close a region it is rendered into.
 fn entry_line(entry: &ProfileEntry) -> String {
     let scope = if entry.applies_to.is_empty() {
         String::new()
     } else {
         format!("[{}] ", entry.applies_to.join(", "))
     };
-    format!(
+    escape_fences(&format!(
         "- {scope}{statement} (`{path}`)",
-        statement = escape_fences(&entry.statement),
+        statement = entry.statement,
         path = entry.path,
-    )
+    ))
 }
 
 /// Opening delimiter of the rules-file block `ai-memory profile apply` manages.
@@ -1051,7 +1075,10 @@ fn strip_html_comments_line(line: &str, in_comment: &mut bool) -> String {
     }
 }
 
-fn strip_list_marker(line: &str) -> &str {
+/// Strip one leading Markdown list marker (`- `, `* `, `+ `, `1. `, `1) `)
+/// from a trimmed line, or return `line` unchanged when it is not a list item.
+#[must_use]
+pub fn strip_list_marker(line: &str) -> &str {
     for marker in ['-', '*', '+'] {
         if let Some(rest) = line.strip_prefix(marker) {
             if rest.is_empty() {
@@ -1102,7 +1129,8 @@ fn truncate_rule_utf8(text: &str, max_bytes: usize) -> &str {
 /// Parse exclusion items from a [`PROFILE_DO_NOT_RECORD_PATH`] markdown body.
 ///
 /// Skips fenced code blocks (`` ``` `` and `~~~`), HTML comments (`<!-- ... -->`),
-/// blank lines, `#` headings, and `---` horizontal rules. Strips leading list
+/// blank lines, ATX `#` headings (a hash-prefixed line such as `#codename`
+/// is an item), and `---` horizontal rules. Strips leading list
 /// markers (`- `, `* `, `+ `, `1. `, `1) `) and a single pair of surrounding
 /// quotes or backticks when the whole item is wrapped in them, collapses
 /// whitespace, caps each item at [`DO_NOT_RECORD_MAX_ITEM_BYTES`] UTF-8 bytes,
@@ -1124,7 +1152,7 @@ pub fn parse_do_not_record_page(body: &str) -> Vec<String> {
         }
         let cleaned = strip_html_comments_line(raw_line, &mut in_comment);
         let trimmed = cleaned.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" {
+        if trimmed.is_empty() || crate::excerpt::is_atx_heading(trimmed) || trimmed == "---" {
             continue;
         }
         let stripped = unwrap_whole_quotes(strip_list_marker(trimmed).trim());
@@ -1459,6 +1487,31 @@ mod tests {
         );
     }
 
+    /// The "more entries" line needs room only when something is left out, so
+    /// a set that fits the budget is listed whole.
+    #[test]
+    fn digest_lists_every_entry_when_all_of_them_fit() {
+        let entries = [
+            entry("profile/a/long.md", &"y".repeat(200), &[]),
+            entry("profile/b/x.md", "x", &[]),
+            entry("profile/c/z.md", "z", &[]),
+        ];
+        let tags = BTreeSet::new();
+        let whole = render_digest(&entries, &tags, 10_000, false, false).unwrap();
+        let exact = render_digest(&entries, &tags, whole.len(), false, false).unwrap();
+        assert_eq!(exact, whole);
+    }
+
+    /// `applies_to` comes from hand-edited frontmatter too, so it is as
+    /// untrusted as the statement.
+    #[test]
+    fn a_scope_tag_cannot_close_the_fence_around_the_digest() {
+        let entries = [entry("profile/a.md", "Use pnpm", &[UNTRUSTED_HISTORY_END])];
+        let tags = BTreeSet::from([UNTRUSTED_HISTORY_END.to_owned()]);
+        let digest = render_digest(&entries, &tags, 3_000, false, false).unwrap();
+        assert_eq!(digest.matches(UNTRUSTED_HISTORY_END).count(), 1, "{digest}");
+    }
+
     #[test]
     fn digest_shows_exact_paths_and_the_profile_read_scope() {
         let entries = [
@@ -1743,6 +1796,7 @@ mod tests {
 ~~~
 
 Plain line item
+#codename-zebra
 - salary figures
 ";
         assert_eq!(
@@ -1754,6 +1808,7 @@ Plain line item
                 "pnpm",
                 "`npm` or `yarn`",
                 "Plain line item",
+                "#codename-zebra",
             ]
         );
 
@@ -1789,5 +1844,65 @@ Plain line item
         let from_csv: ProfileSettings =
             serde_json::from_str(r#"{"do_not_record": " salary , , pnpm "}"#).unwrap();
         assert_eq!(from_csv.do_not_record, vec!["salary", "pnpm"]);
+    }
+
+    #[test]
+    fn first_prose_line_preserves_leading_emphasis_flags_and_hash_prose_and_skips_fences() {
+        let body = "\
+# Heading
+
+```sh
+echo not prose
+```
+
+~~~text
+still not prose
+~~~
+
+-
+*
+1.
+
+**Never** force-push main.
+";
+        assert_eq!(
+            first_prose_line(body).as_deref(),
+            Some("**Never** force-push main.")
+        );
+        for rule in ["***", "* * *", "___", "- - -"] {
+            assert_eq!(
+                first_prose_line(&format!("{rule}\n\nUse pnpm.")).as_deref(),
+                Some("Use pnpm."),
+                "{rule}"
+            );
+        }
+        assert_eq!(
+            first_prose_line("*Always* run tests first.").as_deref(),
+            Some("*Always* run tests first.")
+        );
+        assert_eq!(
+            first_prose_line("--no-verify must never be used.").as_deref(),
+            Some("--no-verify must never be used.")
+        );
+        assert_eq!(
+            first_prose_line("#123 tracking issue stays in prose.").as_deref(),
+            Some("#123 tracking issue stays in prose.")
+        );
+        assert_eq!(
+            first_prose_line("- **Never** commit secrets.").as_deref(),
+            Some("**Never** commit secrets.")
+        );
+        assert_eq!(
+            first_prose_line("+ Use pnpm instead of npm.").as_deref(),
+            Some("Use pnpm instead of npm.")
+        );
+        assert_eq!(
+            first_prose_line("2) Run clippy before push.").as_deref(),
+            Some("Run clippy before push.")
+        );
+        assert_eq!(
+            first_prose_line("    #not-a-heading indented prose").as_deref(),
+            Some("#not-a-heading indented prose")
+        );
     }
 }

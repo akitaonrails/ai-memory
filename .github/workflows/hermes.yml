@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - 'companions/ai-memory-hermes/**'
+      # The plugin ports the native clients' project resolution, and its tests
+      # read their shared cases.
+      - 'crates/ai-memory-core/fixtures/**'
       - '.github/workflows/hermes.yml'
   workflow_dispatch:
 

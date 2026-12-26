@@ -570,12 +570,15 @@ async fn project_coordinate_report(
     explicit_workspace: Option<&str>,
     explicit_project: Option<&str>,
 ) -> ProjectCoordinateReport {
-    let inspection = super::hook_capture::inspect_repository_coordinate(
+    let mut inspection = super::hook_capture::inspect_repository_coordinate(
         identity_cwd,
         marker,
         explicit_workspace,
         explicit_project,
     );
+    if let Some(message) = dropped_remote_message(&inspection, workspace, project) {
+        inspection.evidence.messages.push(message);
+    }
     let mut query = vec![("workspace", workspace), ("project", project)];
     if let Some(repository) = inspection.repository.as_ref() {
         query.push(("identity", repository.identity.as_str()));
@@ -602,6 +605,27 @@ async fn project_coordinate_report(
             server_problem: Some(ai_memory_core::Sanitizer::builtin().scrub(&error.to_string())),
         },
     }
+}
+
+/// Upgrade note for a checkout whose git remote the server rejects (#3147).
+/// Capture always routed it by folder name, but CLI commands before the fix
+/// named it from the remote, so pages, messages or runs they wrote can sit in
+/// a second project. `merge-project` joins the two losslessly.
+fn dropped_remote_message(
+    inspection: &super::hook_capture::RepositoryCoordinateInspection,
+    workspace: &str,
+    project: &str,
+) -> Option<String> {
+    let old = inspection
+        .dropped_remote_name
+        .as_deref()
+        .filter(|old| *old != project)?;
+    Some(format!(
+        "the git remote is not an identity the server accepts, so capture routes this \
+         checkout by name; earlier CLI versions used project {old} instead. If it \
+         exists, join it losslessly: ai-memory merge-project --workspace {workspace} \
+         --from {old} --into {project} --confirm"
+    ))
 }
 
 /// Run the capture-coverage doctor.
@@ -852,7 +876,7 @@ struct MuseReport {
 /// [`MuseReport`] for the settings file at `path`; `None` when it does not
 /// exist or is not a JSON object.
 fn muse_report(path: &Path) -> Option<MuseReport> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = super::apply_shared::read_config(path).ok()?;
     let root: serde_json::Value = serde_json::from_str(&text).ok()?;
     let root = root.as_object()?;
     let mcp_entry = ["mcpServers", "mcp_servers"].into_iter().find(|key| {
@@ -957,7 +981,7 @@ async fn plugin_reports(
                     .is_ok_and(|text| text.contains("ai-memory") && text.contains(" hook --event "))
                     .then_some(hooks);
                 let config = codex.join("config.toml");
-                report.settings_mcp = std::fs::read_to_string(&config)
+                report.settings_mcp = super::apply_shared::read_config(&config)
                     .ok()
                     .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
                     .is_some_and(|doc| {
@@ -995,20 +1019,16 @@ fn managed_skill_installed(skills: &Path) -> bool {
 
 /// Whether the JSON MCP config at `path` registers an `ai-memory` server.
 fn json_mcp_entry(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|doc| {
-            doc.get("mcpServers")
-                .and_then(|s| s.get("ai-memory"))
-                .is_some()
-        })
+    super::agent_plugins::read_json(path).is_some_and(|doc| {
+        doc.get("mcpServers")
+            .and_then(|s| s.get("ai-memory"))
+            .is_some()
+    })
 }
 
 /// The Claude Code user setting that keeps plugin hooks from running.
 fn claude_hooks_disabled_by(settings: &Path) -> Option<&'static str> {
-    let doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(settings).ok()?).ok()?;
+    let doc = super::agent_plugins::read_json(settings)?;
     let set = |key: &str| doc.get(key).and_then(serde_json::Value::as_bool) == Some(true);
     if set("disableAllHooks") {
         Some("disableAllHooks")
@@ -1027,10 +1047,7 @@ fn claude_hooks_disabled_by(settings: &Path) -> Option<&'static str> {
 /// Empty when the file is unreadable, holds no ai-memory hooks, or every
 /// handler is already bounded.
 fn claude_events_without_timeout(path: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Some(doc) = super::agent_plugins::read_json(path) else {
         return Vec::new();
     };
     let Some(hooks) = doc.get("hooks").and_then(serde_json::Value::as_object) else {
@@ -1471,6 +1488,13 @@ mod tests {
         )
         .unwrap();
         let wired = muse_report(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        assert_eq!(
+            muse_report(&path).as_ref(),
+            Some(&wired),
+            "saved with a BOM"
+        );
         assert!(wired.hooks_wired);
         assert_eq!(wired.mcp_entry, Some("mcp_servers"));
         assert!(!wired.conflicting_server_maps);
@@ -1513,6 +1537,28 @@ mod tests {
             vec!["PreToolUse".to_string()]
         );
         assert!(claude_events_without_timeout(&tmp.path().join("missing.json")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn claude_settings_with_bom_keep_hook_diagnostics() {
+        use crate::commands::agent_plugins::test_support::install_claude_plugin;
+        let home = tempfile::tempdir().unwrap();
+        install_claude_plugin(home.path(), env!("CARGO_PKG_VERSION"), true);
+        let path = home.path().join(".claude/settings.json");
+        let settings = serde_json::json!({
+            "enabledPlugins": {"ai-memory@ai-memory": true},
+            "disableAllHooks": true,
+            "hooks": {"Stop": [{"hooks": [{"type": "command",
+                "command": "/bin/ai-memory hook --event stop --agent claude-code --server-url http://h"}]}]}
+        });
+        std::fs::write(&path, format!("\u{feff}{settings}")).unwrap();
+        let mcp = home.path().join(".claude.json");
+        std::fs::write(&mcp, "\u{feff}{\"mcpServers\":{\"ai-memory\":{}}}").unwrap();
+        let reports = plugin_reports(home.path(), home.path(), &|_| None).await;
+        assert_eq!(reports[0].hooks_disabled_by, Some("disableAllHooks"));
+        assert_eq!(reports[0].settings_hooks.as_deref(), Some(path.as_path()));
+        assert_eq!(reports[0].hooks_without_timeout, ["Stop"]);
+        assert_eq!(reports[0].settings_mcp.as_deref(), Some(mcp.as_path()));
     }
 
     /// Doctor reports the plugin and every way the same harness is wired
@@ -1871,6 +1917,62 @@ mod tests {
             !serde_json::to_string(&invalid)
                 .unwrap()
                 .contains("top-secret")
+        );
+    }
+
+    /// `/admin/project-coordinate` answers 400 for an identity it does not
+    /// accept, and capture routes such a checkout by name, so the doctor must
+    /// neither send it nor offer a path-style candidate built from it (#3147).
+    #[test]
+    fn coordinate_inspection_drops_a_remote_the_server_rejects() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("wiki");
+        std::fs::create_dir_all(&repo).unwrap();
+        if !std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        assert!(
+            std::process::Command::new("git")
+                .args(["remote", "add", "origin", "git@git.test:acme/my repo.git"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join(".ai-memory.toml"), "identity_style = \"path\"\n").unwrap();
+        let marker = crate::marker::inspect_scope(
+            &repo.to_string_lossy(),
+            &crate::config::RuntimeEnv::default(),
+        );
+        let inspection = super::super::hook_capture::inspect_repository_coordinate(
+            &repo.to_string_lossy(),
+            &marker,
+            Some("default"),
+            Some("wiki"),
+        );
+        assert!(inspection.repository.is_none());
+        assert_eq!(inspection.evidence.identity_source, None);
+        assert_eq!(inspection.evidence.canonical_candidate, None);
+        assert_eq!(inspection.evidence.legacy_candidate, None);
+        assert_eq!(
+            inspection.dropped_remote_name.as_deref(),
+            Some("acme-my-repo")
+        );
+        let message = super::dropped_remote_message(&inspection, "default", "wiki").unwrap();
+        assert!(
+            message.contains(
+                "ai-memory merge-project --workspace default --from acme-my-repo --into wiki --confirm"
+            ),
+            "{message}"
+        );
+        assert_eq!(
+            super::dropped_remote_message(&inspection, "default", "acme-my-repo"),
+            None
         );
     }
 

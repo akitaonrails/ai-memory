@@ -278,6 +278,11 @@ async fn move_project_true_move_into_fresh_dest() {
         dst_proj_check, src_proj,
         "true move keeps the same project_id"
     );
+    assert_eq!(
+        body["moved_scope"],
+        json!({"workspace": "dst", "workspace_id": dst_ws_check,
+               "project": "proj", "project_id": src_proj})
+    );
     assert!(
         store
             .reader
@@ -598,6 +603,7 @@ async fn move_project_merges_into_existing_dest() {
     // project_ids into one).
     assert_eq!(body["moved_via"], "copy-purge", "{body}");
     assert_eq!(body["source_purged"], true, "{body}");
+    assert!(body.get("moved_scope").is_none());
 
     // Destination holds BOTH the pre-existing and the moved page.
     let mut dst_paths: Vec<String> = store

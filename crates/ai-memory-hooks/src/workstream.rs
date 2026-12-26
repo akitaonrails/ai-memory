@@ -3580,6 +3580,7 @@ mod tests {
                     workspace_id,
                     project_id,
                     cwd: "/repo".into(),
+                    resolved_cwd: None,
                     agent: AgentKind::Codex,
                     native_session_id: "native-bob".into(),
                     owner_user: Some(
@@ -3598,6 +3599,7 @@ mod tests {
                     workspace_id,
                     project_id,
                     cwd: "/repo".into(),
+                    resolved_cwd: None,
                     agent: AgentKind::Codex,
                     native_session_id: "native-alice".into(),
                     owner_user: Some(

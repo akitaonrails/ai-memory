@@ -2025,11 +2025,17 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         );
     }
     for action in ["edit", "save", "release"] {
+        let response = app.clone().oneshot(as_user(action)).await.unwrap();
         assert_eq!(
-            app.clone().oneshot(as_user(action)).await.unwrap().status(),
+            response.status(),
             StatusCode::FORBIDDEN,
             "{action}: mailbox write access cannot rewrite a sender with only read access"
         );
+        // The up-front scope check refuses it; the writer's re-check is only
+        // the backstop. Every backstop answer (edit/release and save word it
+        // differently) says "Check project access"; no up-front refusal does.
+        let body = text(response).await;
+        assert!(!body.contains("Check project access"), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),
@@ -2046,11 +2052,17 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         .await
         .unwrap();
     for action in ["edit", "save", "release"] {
+        let response = app.clone().oneshot(as_user(action)).await.unwrap();
         assert_eq!(
-            app.clone().oneshot(as_user(action)).await.unwrap().status(),
+            response.status(),
             StatusCode::FORBIDDEN,
             "{action}: sender write access cannot rewrite a read-only mailbox"
         );
+        // The up-front scope check refuses it; the writer's re-check is only
+        // the backstop. Every backstop answer (edit/release and save word it
+        // differently) says "Check project access"; no up-front refusal does.
+        let body = text(response).await;
+        assert!(!body.contains("Check project access"), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),
@@ -2403,4 +2415,112 @@ async fn operations_edit_keeps_a_trusted_proxy_user_out_of_private_and_reserved_
         StatusCode::OK,
         "root holds restricted mail without a grant"
     );
+}
+
+#[tokio::test]
+async fn operations_inbox_and_outbox_tabs_keep_their_default_state_until_filtered() {
+    let (_tmp, store, wiki, ws, project, sid) = fixture().await;
+    let app = router(store.reader.clone(), wiki);
+
+    let send_subject = |subject: &str| {
+        let mut payload = body();
+        payload["subject"] = json!(subject);
+        let req = send().body(Body::from(payload.to_string())).unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let created: Value = serde_json::from_str(&text(response).await).unwrap();
+            created["message_id"]
+                .as_str()
+                .unwrap()
+                .parse::<ai_memory_core::MessageId>()
+                .unwrap()
+        }
+    };
+
+    let _pending_id = send_subject("Pending mailbox item").await;
+    let claimed_id = send_subject("Claimed mailbox item").await;
+    store
+        .writer
+        .pop_message(
+            ai_memory_core::MessageClaim {
+                workspace_id: ws,
+                project_id: project,
+                claiming_agent: AgentKind::Codex,
+                claiming_session: Some(sid),
+                claiming_user: None,
+                claiming_environment: None,
+            },
+            Some(claimed_id),
+        )
+        .await
+        .unwrap()
+        .expect("claimed message");
+
+    let tab_href = |html: &str, label: &str| -> String {
+        let nav = html
+            .split("<nav class=\"segmented-tabs\"")
+            .nth(1)
+            .unwrap()
+            .split("</nav>")
+            .next()
+            .unwrap();
+        let before_label = nav.split(&format!(">{label}</a>")).next().unwrap();
+        before_label
+            .rsplit("href=\"")
+            .next()
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .replace("&amp;", "&")
+    };
+    let fetch = |uri: &str| {
+        let app = app.clone();
+        let uri = uri.to_owned();
+        async move {
+            let response = app
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            text(response).await
+        }
+    };
+
+    // Unfiltered inbox shows pending only and links to unfiltered outbox.
+    let inbox_html = fetch("/inbox?workspace=team&project=app").await;
+    assert!(inbox_html.contains("Pending mailbox item"));
+    assert!(!inbox_html.contains("Claimed mailbox item"));
+    let outbox_href = tab_href(&inbox_html, "Sent");
+    assert!(!outbox_href.contains("state="), "{outbox_href}");
+    assert!(outbox_href.contains("box=outbox"), "{outbox_href}");
+
+    // Following the Sent tab shows both claimed and pending sent messages,
+    // and links back to unfiltered inbox without `&state=`.
+    let outbox_html = fetch(&format!("/{outbox_href}")).await;
+    assert!(outbox_html.contains("Pending mailbox item"));
+    assert!(outbox_html.contains("Claimed mailbox item"));
+    let inbox_href = tab_href(&outbox_html, "Received");
+    assert!(!inbox_href.contains("state="), "{inbox_href}");
+
+    // Following the Received tab back restores the pending-only default.
+    let back_inbox_html = fetch(&format!("/{inbox_href}")).await;
+    assert!(back_inbox_html.contains("Pending mailbox item"));
+    assert!(!back_inbox_html.contains("Claimed mailbox item"));
+
+    // Explicit `?state=claimed` stays sticky on both tabs.
+    let claimed_html = fetch("/inbox?workspace=team&project=app&state=claimed").await;
+    assert!(!claimed_html.contains("Pending mailbox item"));
+    assert!(claimed_html.contains("Claimed mailbox item"));
+    assert!(tab_href(&claimed_html, "Received").contains("&state=claimed"));
+    assert!(tab_href(&claimed_html, "Sent").contains("&state=claimed"));
+
+    // Explicit `?state=` (all states) stays sticky on both tabs.
+    let all_html = fetch("/inbox?workspace=team&project=app&state=").await;
+    assert!(all_html.contains("Pending mailbox item"));
+    assert!(all_html.contains("Claimed mailbox item"));
+    assert!(tab_href(&all_html, "Received").ends_with("&state="));
+    assert!(tab_href(&all_html, "Sent").ends_with("&state="));
 }

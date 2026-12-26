@@ -111,8 +111,14 @@ from hook paths.
    later SessionEnd re-runs the path only when that generation advances, so
    resumed sessions are captured while duplicate delivery and clock skew
    converge. Existing ended sessions are baselined at migration instead of
-   becoming historical catch-up work. Auto-commits the wiki. Clients
-   without a reliable true session-end hook need an explicit ending action:
+   becoming historical catch-up work. Auto-commits the wiki.
+   If a captured assistant reply arrives after the end, the writer can
+   refresh that end's existing consolidation job without changing the
+   handoff or end count. The worker reads the job's request time in the
+   same snapshot as the observations. A new reply after that read needs
+   one more pass. Pending work already covers it, and a failed job keeps
+   its retry policy. A new prompt or tool call waits for the next end.
+   Clients without a reliable session-end hook need an explicit ending action.
    `ai-memory finalize-session --agent antigravity-cli` for Antigravity CLI
    (Codex has a native `SessionEnd` since CLI 0.145.0; `finalize-session
    --agent codex` is only the fallback on older Codex). OpenCode 2 and
@@ -178,6 +184,12 @@ from hook paths.
    `[consolidation] chunk_input_tokens` is positive, sessions whose projection
    would omit or truncate evidence run through checkpointed, grounded map-reduce
    stages instead of a lossy single prompt (`#2550`, `#2558`, `#2565`).
+   When consolidation or auto-improve samples observations, the latest
+   nonblank stored `Stop` excerpt takes priority, even if lifecycle events
+   follow it. The first and last observations stay when space permits.
+   The projection budgets the omission or compaction footer before adding
+   optional text. Capture filters and per-body limits still apply. If the
+   excerpt alone exceeds the available space, the projection marks the cut.
 5. When an LLM provider is configured, the auto-improvement scheduler reviews
    newly completed sessions across all projects outside hook latency. It records validated
    `concepts/`, `decisions/`, `gotchas/`, `procedures/`, and `_rules/` proposals
@@ -400,6 +412,20 @@ session. For that agent the budget is also capped at 9,800 characters, under
 the 10,000-character hook context limit. A server without the route answers
 404 and the hook prints `{}` as before; it never falls back to `/handoff`.
 
+**Capture scope lookup:** `GET /scope` takes `/handoff`'s query and returns
+`{workspace, project, workspace_id, project_id}` for the project a capture
+with the same parameters is stored in (#3144). It runs the capture resolver in
+a lookup mode: a repository identity routes through the same plan
+`resolve_project_by_identity` executes (`IdentityPlan`), a subdirectory through
+the stored `repo_path` prefix, a name through the same exact-then-compatible
+lookup, and a project the capture would claim or promote is reported under the
+name it will carry. It creates, claims, renames, caches and publishes nothing,
+so a scope no capture has opened is a `404`. The caller needs Read on the
+project; a refusal is a `403` that names no project. A `managed_run` query is
+a `400`. The Hermes plugin, which reads through the name-keyed `/api/v1`
+routes, asks it after its session-start capture and keeps its local guess
+when the answer is not a `200`.
+
 **Cross-project profile:** after the project brief, SessionStart appends a
 fenced, byte-budgeted, byte-stable digest of the user's usual choices from other
 projects (`docs/cross-project-profile.md`), filtered by the stack the project's
@@ -463,6 +489,9 @@ the single-use claim commits. With server-wide
 `[handoff].claim_on_session_start = false`, SessionStart instead emits a
 metadata-only notice naming the exact handoff id and leaves the row open for
 an explicit `memory_handoff_accept`; the managed event range is still claimed.
+A managed start does the same for a manual handoff of uncertain origin (#2620),
+and a managed session's unscoped MCP calls stay in its launch project; see
+[`design-managed-launch-binding.md`](design-managed-launch-binding.md).
 The non-destructive offer-mode rationale is recorded in
 [`design-handoff-offer-not-claim.md`](design-handoff-offer-not-claim.md).
 With server-wide `[handoff].create_on_session_end = false`, session end writes
@@ -567,7 +596,14 @@ apply. Relative, mixed-project, unsupported, and non-project targets keep the
 harness cwd. Session identity and compiled-session ownership do not move; only
 the raw observations are attributed to the touched project (#932; #1199:
 Hermes reports its process cwd and locates each tool by `workdir`/`path`).
-For Hermes the native hook first replaces that process cwd with
+For Hermes the native hook first replaces that process cwd. In a gateway
+(`_HERMES_GATEWAY=1`), whose process cwd and `TERMINAL_CWD` are the same for
+every session, `commands/hermes_session.rs` reads `sessions.cwd` for the exact
+session id from the `state.db` of the profile that fired. The read is
+read-only, stays inside the Hermes home and is bounded at 100 ms. Any miss, an
+unknown schema included, falls through to the rules below. So does a recorded
+directory that names no project: the user's home, the Hermes home or the
+filesystem root (#2827). Without a recorded directory the replacement is
 `TERMINAL_CWD`, the variable Hermes exports `terminal.cwd` through, when it
 names an existing absolute directory; a gateway's process cwd is wherever the
 gateway started. A multiplexing gateway exports only the default profile's
@@ -746,7 +782,7 @@ prunable rather than only after it ages in place.
 | `workstreams`, `managed_runs`, `workstream_native_sessions` | Optional lease state plus per-harness native source and delivery cursors for `ai-memory run`. |
 | `workstream_events`, `workstream_events_fts` | Append-only normalized visible transcript events and full-text search; immutable sanitized source batches also live under `raw/workstreams/`. |
 | `links` | Wikilink / markdown cross-references. `to_page_id` (a global PageId) is nullable for unresolved forward links. `to_workspace` / `to_project` carry a cross-project scope (NULL = the source page's own project). A bare Markdown link on a nested page stores the root or the sibling page it resolves to; when a page appears or disappears, the writer re-extracts the links of the same-project pages that depend on it in that transaction (`relink.rs`, #2954). |
-| `handoffs` | Typed cross-agent handoff records (open / accepted / expired). V101 `manual` marks a `memory_handoff_begin` handoff, which may now carry the caller's own session (#2014); a row with `manual = 1` or no `from_session_id` is manual: project-wide for cwd matching, preferred at delivery, and never refreshed or swept as an automatic baton. |
+| `handoffs` | Typed cross-agent handoff records (open / accepted / expired). V101 `manual` marks a `memory_handoff_begin` handoff, which may now carry the caller's own session (#2014); a row with `manual = 1` or no `from_session_id` is manual: project-wide for cwd matching, preferred at delivery, and never refreshed or swept as an automatic baton. V129 `scope_inferred` records whether the project of a manual handoff was guessed (1) or named, matched or taken from the caller's session (0); NULL means not recorded (#2620). |
 | `page_embeddings` | Optional vector rows for latest pages, with `(provider, model, dim)` denormalised so hybrid search can ignore stale vectors after an embedding config change and report missing-embedding diagnostics. |
 | `page_feedback` | Append-only `memory_feedback` signals (`helpful` / `not_helpful` / `stale` / `wrong`) keyed by page *version*, with an optional sanitized reason and `salience_after`. Source of truth for the derived `pages.salience`; the lint pass reads unresolved stale/wrong rows joined against `is_latest = 1`, so a rewrite retires the finding. |
 | `query_page_signals` | Opt-in (`[retrieval] query_signal_weight > 0`) query-scoped ranking associations (V98): one row per `(workspace, project, normalized-query hash, page version)` with the sanitized query text (≤256 chars), a distinct-session `signal_count` and the last writing session. Written only for write-authorized, session-aware callers after a read or `helpful` of the preceding query's hit; `not_helpful` deletes the row, `purge_session` deletes rows the session wrote last, and the project and page FKs cascade. |
@@ -759,12 +795,15 @@ prunable rather than only after it ages in place.
 | `session_usage` | V91 one row per session: cumulative input/output/cache-write/cache-read tokens reported at `stop` or `session-end` (Claude Code transcript + `<session>/subagents/`, Codex, OpenCode 2 `_ai_memory_usage_calls`, Antigravity CLI `statusLine` observer or validated transcript fallback `_ai_memory_usage`, and Pi session totals, `#2486`), plus the last-seen model name. Written client-side (`ai-memory-cli`'s `session_usage` module or generated plugin; `hook.rs` splices `_ai_memory_usage` / `_ai_memory_usage_calls`; the writer upserts with `MAX(existing, reported)` per column). Cascades with its session on purge/delete. Surfaced on the /web project page's Tokens stat and Sessions table; `None` (not zero) for a session whose harness never reported usage. |
 | `token_calls` | V92 per-session native response identities (Claude Code, Codex, and OpenCode 2 `_ai_memory_usage_calls`) with content-free input, output and cache counters. Live hooks merge partial/replayed responses with column-wise maxima in one writer transaction, then refresh cumulative session usage. Project reads authorize the project and apply session ownership before counting or ranking. V92 also converts historical Codex input totals to fresh input, excluding cache reads. |
 | `agent_messages.to_agent` | V93 optional registered harness recipient; NULL keeps the shared project inbox. Both claim guards enforce addressed delivery. |
+| `agent_messages.cancelled_at` | V119 (#2694): when a message was cancelled; `message purge` ages cancelled mail from it. Rows cancelled before V119 keep NULL and age from `created_at`. |
+| `agent_messages` history indexes | V131 (#3249): `(to\|from workspace, project, created_at, id, state)`, one per side of the mailbox, so the web history lists newest first in any state without sorting. Listing pending mail stays on the partial `idx_agent_messages_inbox` and `idx_agent_messages_outbox`. |
 | `agent_messages.to_session_id` | V120 optional session recipient (#2745), checked at send to be a session visible to the sender in the recipient project; NULL lets any session claim. Both claim guards enforce it, and the inbox notices count with it. No foreign key, so a deleted session never turns its mail into shared mail. |
 | `agent_messages.expires_at` | V124 optional expiry (#2857), microseconds like `pages.expires_at`. From that instant the message is left out of listings and counts, every claim guard refuses it, and the recipient project's forget sweep deletes it while it is pending. NULL never expires. |
 | `agent_messages.broadcast` | V125 (#2855): 1 marks mail every session of the recipient project (of `to_agent`, when set) claims once. Claiming leaves it `pending`; the claim predicate admits a session only while it has no receipt for the message. Never combined with `to_session`. |
 | `agent_messages.intent` | V127 (#2986): what the sender says it expects, `action_requested` or `information`; NULL when it did not say, which includes every message queued before V127. Stored and returned, never inferred and never used to route or claim. |
 | `agent_messages.to_environment` | V128 (#3008): optional environment label (`[a-z0-9][a-z0-9._-]{0,63}`, also a CHECK). The claim predicate admits the message only for a claim declaring the same label, so every claim guard, `claimable_only` and the notice counts (which declare none) follow it. Routing inside an authorized project, never identity. NULL lets any environment claim. |
 | `agent_message_receipts` | V125 (#2855): one row per (broadcast message, claiming session), the primary key that makes a second claim by the same session a no-op. Cascades from its message and from its session; carries no project coordinate, since it is only read joined to its message. |
+| `oauth_grants`, `oauth_codes`, `oauth_tokens` | V130 (#2950, `docs/oauth.md`): OAuth sign-in for `/mcp`. A grant is one connection of one client to one user and records the sign-in method (`password` or `api_key`, with the `api_credentials` row for a key). A code is single use and keeps its `grant_id` after exchange so a replay can revoke that grant. A token row holds the access or refresh token. Every secret is stored as an unpeppered SHA-256. Each row cascades from its user, credential or grant; the revocation hooks live in `users.rs` and `api_credentials.rs`. The migration only adds empty tables, so an install that never sets `--enable-oauth` is unchanged. |
 | `token_calls` context and `token_call_tools` | V94 nullable native turn/response coordinates and response time, plus bounded tool references keyed by session/response. One writer transaction persists counters, provenance and session totals; tools cascade with their response. Missing context stays unknown. Server-side UTC/model/harness/session/turn/tool filters run after scope/owner checks and before pagination. |
 | `agent_messages.state` `editing` | V95 lets a sender hold a pending message out of the queue while editing it. The claim path selects only `pending`, so a held message cannot be popped by order or by id. The row keeps its id and `created_at`, and `edited_at` records the last text change. `ops::begin_message_edit` and `finish_message_edit` are single `UPDATE`s scoped to the recipient coordinate and the expected state, so a collected, cancelled or foreign message is left alone. Saving goes through the sanitizer and `message_send` admission. |
 | `observations.file_path` | V99 nullable checkout-relative path of the one file a kept file-tool PostToolUse named, set only with `[ingest] index_file_paths` on (off by default) and only from the `_ai_memory_file` field of the native hook client and the generated TypeScript integrations. `Sanitized::<NewObservation>::new` clears a rooted, `..`, over-long or scrub-altered path. The partial index `idx_observations_file_path` covers `(workspace_id, project_id, file_path, created_at)`. The column travels with its row through prune, purge, move and merge. `ReaderPool::observations_for_file` reads one project, applies the session owner rule before its limit, and has no `global` or `scopes` path ([design](design-file-path-index.md)). |
@@ -916,7 +955,7 @@ Each crate has a single responsibility and exposes a typed API. No
 circular deps. Inter-crate boundaries enforce the cross-cutting
 invariants below.
 
-The MCP transport is rmcp 3.13 and serves both protocol lifecycles: MCP
+The MCP transport is rmcp 3.16 and serves both protocol lifecycles: MCP
 2026-07-28 clients start with `server/discover` and carry version metadata
 per request, while older clients still complete the `initialize`
 handshake. HTTP requests remain stateless by default; `--http-stateful`
@@ -1067,7 +1106,7 @@ The bridge connects upstream before it serves stdio, so a refused credential
 
 ## HTTP authentication classes
 
-The process separates four active credential classes from one transitional
+The process separates five active credential classes from one transitional
 browser compatibility path:
 
 | Class | Wire | Authorizes |
@@ -1076,6 +1115,7 @@ browser compatibility path:
 | Web session | `ai_memory_session` cookie + CSRF | `/auth/me`, `/admin/*`, `/api/v1/*` by `AuthLevel`; never `/mcp` or hooks |
 | Recovery | `POST /auth/recovery` body | Root password reset; no session |
 | API key | `Authorization: Bearer` (`aim_`, the root bearer from `AI_MEMORY_AUTH_TOKEN`, `[auth].bearer_token` or `[auth].bearer_token_file`, or external `amk_`) | Machine APIs; never a web session |
+| OAuth access token (`amo_`) | `Authorization: Bearer`, only with `serve --enable-oauth` (`docs/oauth.md`) | `/mcp` only, always as `AuthLevel::User`; accepted by `require_mcp_bearer` alone, so every other machine route and `/admin/*` refuse it |
 | Browser token sign-in (no human accounts yet) | HTTP Basic with the root bearer as the password, resent by the browser on each request (no cookie is set; an `ai_memory_auth` cookie an older build set is still accepted) | GET-only browser routes until any human password or completed bootstrap exists; never machine routes. A fresh install has no human accounts, so this is how a browser reaches `/web` there: the 401 carries a Basic challenge, which the HTML login redirect lets through |
 
 The deprecated Basic/cookie path stops immediately when human auth becomes
@@ -1574,6 +1614,9 @@ input_token_safety_margin = 0.8    # scales the char budget, (0.0, 1.0]; the
                                    # 0.8 default buys pt-BR/code headroom
 # chunk_input_tokens = 0           # > 0 enables checkpointed map-reduce stages for
                                    # oversized sessions instead of single-call clipping (#2550)
+outage_pause_initial_secs = 60     # first queue pause when no provider can answer and
+                                   # one is out of service; doubles with each outage in a row
+outage_pause_max_secs = 600        # longest such pause; 0 in either key turns it off
 
 [auto_improve]                     # default-available learning reviewer
 require_approval = false           # true leaves proposals pending for review

@@ -150,6 +150,69 @@ async fn a_declared_contradiction_is_a_lint_finding_without_an_llm() {
 }
 
 #[tokio::test]
+async fn contradiction_findings_keep_the_scope_of_same_named_targets() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other = store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+    for project in [proj, other] {
+        wiki.write_page(req(
+            ws,
+            project,
+            "notes/policy.md",
+            "old policy",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    }
+
+    // Only the target in the other workspace is missing.
+    let missing = "team/other:notes/policy.md";
+    let targets = ["notes/policy.md", "other:notes/policy.md", missing];
+    wiki.write_page(req(
+        ws,
+        proj,
+        "notes/update.md",
+        "new policy",
+        serde_json::json!({"relations": {"contradicts": targets}}),
+    ))
+    .await
+    .unwrap();
+
+    let report = run_lint(
+        &store.reader,
+        &wiki,
+        None,
+        ws,
+        proj,
+        LintOptions {
+            dry_run: true,
+            use_llm: false,
+            ..LintOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut findings = report.findings.iter().filter(|f| f.kind == "contradiction");
+    for target in targets {
+        let finding = findings.next().expect("one finding per declared target");
+        assert_eq!(finding.pages, ["notes/update.md", target]);
+        assert!(finding.message.contains(target), "{}", finding.message);
+        assert_eq!(
+            finding.message.contains("does not resolve"),
+            target == missing
+        );
+    }
+    assert!(findings.next().is_none());
+}
+
+#[tokio::test]
 async fn a_contradiction_to_a_deleted_page_reports_the_stale_declaration() {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();

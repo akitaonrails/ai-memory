@@ -22,13 +22,14 @@ import json
 import re
 import sys
 
+ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 LIST_ITEM = re.compile(r"^[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+\S", re.MULTILINE)
 PLACEHOLDER = re.compile(r"(?<![A-Za-z0-9_])(?:TODO|TBD)(?![A-Za-z0-9_])")
 
 
 def has_text_beyond_headings(body: str) -> bool:
     return any(
-        line.strip(" \t") and not line.lstrip(" \t").startswith("#")
+        line.strip(" \t") and not ATX_HEADING.match(line)
         for line in body.split("\n")
     )
 

@@ -659,7 +659,9 @@ recusa ambos (por nome ou `project_id`) com `422`, e
 `ai_memory_store::ops::move_project_workspace` recusa ambos com
 `StoreError::InvalidProjectName`. `POST /admin/merge-workspace` verifica todos
 os projetos de origem antes e recusa com `422`, sem mover nada, quando o espaço
-de trabalho de origem contém algum deles. Um `_profile` de espaço de trabalho
+de trabalho de origem contém algum deles; também recusa `from` quando é
+`default` (#3074), enquanto mesclar outro espaço de trabalho em `default`
+continua permitido. Um `_profile` de espaço de trabalho
 continua podendo ser movido com seu espaço de trabalho.
 
 O destino decide qual das duas estratégias é executada, relatada como
@@ -1724,7 +1726,9 @@ blocos cercados dentro de citações e de trechos de código inline que cruzam u
 quebra de linha, e essas linhas apareciam como backlinks e arestas do grafo a
 mais. Antes do #3070, ele mantinha literais as referências de caractere no
 destino de um link Markdown, então `[R&D](notes/r&amp;d.md)` apontava para
-`notes/r&amp;d.md` enquanto a página web abria `notes/r&d.md`.
+`notes/r&amp;d.md` enquanto a página web abria `notes/r&d.md`. Antes do #3204,
+ele ignorava um wikilink com rótulo em uma célula de tabela, onde o separador é
+escapado (`[[decisions/wal\|WAL mode]]`).
 
 O `serve` corrige isso uma vez por versão do leitor, em segundo plano, logo
 depois da inicialização. Ele percorre a versão mais recente de cada página em

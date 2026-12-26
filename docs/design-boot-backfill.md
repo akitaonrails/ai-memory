@@ -34,7 +34,9 @@ The automatic path runs detached and silent; the
 `📼 imported N session(s)` summary is shown on a **manual** `ai-memory backfill` only.
 `backfill --session <id>` looks up that exact native session, including one older
 than the newest 200 sessions enumerated per harness. It retains the adapter's
-checkout and top-level-session checks. The automatic scan and `--max-sessions`
+checkout and top-level-session checks. For Gemini CLI, the first eight UUID
+characters in the filename help locate the transcript. The header must still
+match the full session ID and checkout. The automatic scan and `--max-sessions`
 limit still apply to the normal newest-session listing.
 Failed imports are always written to stderr (the detached worker's
 `logs/backfill.log`), including with `--quiet`. Any failed session makes the
@@ -180,6 +182,13 @@ Bound everything, defaults chosen to protect boot and the single-writer actor:
 - Ingest in the existing size-bounded batches; never one unbounded POST.
 - On hitting a cap: import what fits (newest-first), record the truncation in `losses`,
   print it in the notice. Never silently drop without a trace.
+
+As built (#3212): one session is read in transcript pages, at most 16 pages,
+50,000 events and 128 MiB of buffered hook payload, and never more events than
+remain of the run's 50,000-event total. A session that reaches a cap imports the
+events that fit, oldest first, and prints the cap on stderr. A rerun does not
+continue past the cap; ingest keys make the repeated prefix a no-op. A pagination
+cursor that does not advance fails the session before anything is posted.
 
 ### 6. Security
 

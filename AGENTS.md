@@ -213,7 +213,7 @@ or prompt routing for learning review.
   workspace resolver 3. The authoritative workspace version is
   `workspace.package.version` in `Cargo.toml`.
 - **Async runtime:** `tokio` (full features).
-- **MCP/HTTP:** `rmcp` 3.13 (server SDK; MCP 2026-07-28 plus the legacy
+- **MCP/HTTP:** `rmcp` 3.16 (server SDK; MCP 2026-07-28 plus the legacy
   initialize handshake) + `axum` 0.8 for MCP HTTP, hooks,
   admin, `/api/v1`, and the built-in `/web` UI; `tower` / `tower-http`.
 - **Store:** `rusqlite` (bundled SQLite, backup API), `refinery`
@@ -379,12 +379,18 @@ covers the same tests, slower, no tiers.
   `companions/ai-memory-hermes`: `ruff check .` and `pytest` (unit tests over a
   stubbed `httpx` transport, no binary needed), plus
   `AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration` against a
-  real server. `.github/workflows/hermes.yml` runs `ruff check .` and the unit
-  `pytest` suite on a pull request that touches it, with the tool versions
+  real server. Its `scope.py` ports the native clients' project resolution, so a
+  change to marker walking, home routes, remote normalization or naming changes
+  it too; the shared fixtures and the integration tests fail until it does.
+  `.github/workflows/hermes.yml` runs `ruff check .` and the unit `pytest` suite
+  on a pull request that touches it or `crates/ai-memory-core/fixtures/`, and
+  the `test` job in `ci.yml` runs the integration tests, with the tool versions
   pinned by the committed `uv.lock` (`uv run --locked --extra dev ...`; refresh
   it with `uv lock --upgrade`). It is Python with one
   dependency (`httpx`); nothing in the core workspace or the server
-  distribution depends on it.
+  distribution depends on it. It has its own version and is published to PyPI
+  separately, by dispatching `.github/workflows/hermes-publish.yml` from `main`
+  (steps in the plugin's README; publishing needs the user's explicit approval).
 
 ### Platform notes
 
@@ -868,7 +874,7 @@ Additional boundary rules:
 - **Branch model.** `main` is the patch line: it takes fixes and docs only
   (`[Unreleased]` holds only `### Fixed`), and patch tags are cut from it.
   Additive work targets the standing `release/X.Y` branch for the next
-  minor or major (currently `release/3.8`). Keep `main` an
+  minor or major (currently `release/3.9`). Keep `main` an
   ancestor of it by forward-merging
   `main` into it after every fix lands, never the reverse; when a patch
   release ships, rebuild the branch's `[Unreleased]` as only its own entries

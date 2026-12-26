@@ -57,6 +57,7 @@ async fn captured_request(headers: ExtraHeaders) -> Request {
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: headers,
         request_metadata_headers: false,
     })
@@ -161,6 +162,7 @@ async fn openrouter_app_headers_reach_the_provider_request() {
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })
@@ -210,6 +212,7 @@ async fn an_operator_base_url_redirects_the_opencode_provider() {
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })
@@ -270,6 +273,7 @@ async fn factory_opencode_chat_completions_sends_structured_response_format() {
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })
@@ -325,6 +329,7 @@ async fn an_operator_base_url_redirects_the_anthropic_provider() {
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })
@@ -365,6 +370,7 @@ async fn an_operator_base_url_redirects_the_openai_provider() {
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })
@@ -408,6 +414,7 @@ async fn an_operator_session_header_beats_the_per_operation_default() {
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::parse([
             "x-opencode-session: homelab-01",
             "user-agent: ai-memory-fork/9",
@@ -464,6 +471,7 @@ async fn requests_with_metadata_on(
         compat_stream: None,
         request_timeout_secs: 30,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: true,
     })

@@ -111,6 +111,8 @@ sessão para que só ela possa reivindicar a mensagem:
   session you can see in the recipient project`), e nada entra na fila. A
   recusa não diz qual dos casos foi, então `to_session` não serve para
   descobrir quais ids de sessão existem.
+- Um `to_session` vazio ou só com espaços também é recusado, e nada entra na
+  fila. Omita o campo (ou envie `null`) para correio compartilhado.
 - Com `to_agent` também, a sessão precisa ser daquele harness.
 - Só essa sessão pode retirar a mensagem, pela fila ou por `message_id`. Um
   cliente com sessão retira como a própria sessão sem passar nada, e nomear um
@@ -128,6 +130,11 @@ Mensagens enviadas antes da 3.8 não têm sessão de destino e são reivindicada
 exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
 apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
 ela nunca vira mensagem compartilhada.
+
+`/messages/send` devolve em `to_session` o endereço que gravou, e a CLI o
+confere. Um servidor antigo ignora o campo e enfileira uma mensagem que
+qualquer sessão pode retirar, então a CLI sai com um erro que nomeia a
+mensagem enfileirada e o comando `message cancel` que a cancela.
 
 ### Endereçando um ambiente
 

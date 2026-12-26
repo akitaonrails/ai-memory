@@ -57,6 +57,8 @@ struct SavedReport {
     mode: String,
     dataset_sha256: Option<String>,
     ingest: Option<SavedIngest>,
+    #[serde(default)]
+    embedding_cache: bool,
     per_question: Vec<SavedQuestion>,
 }
 
@@ -185,8 +187,9 @@ fn label(report: &SavedReport) -> String {
         .as_ref()
         .and_then(|ingest| ingest.concurrency)
         .map_or_else(String::new, |value| format!(" concurrency={value}"));
+    let cache = super::report::cache_label(report.embedding_cache);
     format!(
-        "{}{concurrency} ({}) at {commit}",
+        "{}{cache}{concurrency} ({}) at {commit}",
         report.config, report.mode
     )
 }
@@ -648,6 +651,25 @@ mod tests {
     }
 
     #[test]
+    fn saved_comparison_marks_the_cached_side() {
+        let legacy = report("same", vec![]);
+        let cached = serde_json::from_value(serde_json::json!({
+            "commit": "same",
+            "config": "embeddings=local",
+            "mode": "server",
+            "embedding_cache": true,
+            "per_question": [],
+        }))
+        .unwrap();
+        let markdown = to_markdown(&compare(&legacy, &cached, None).unwrap());
+        assert!(markdown.contains("- baseline: embeddings=local (server) at same"));
+        assert!(
+            markdown
+                .contains("- candidate: embeddings=local embedding_cache=true (server) at same")
+        );
+    }
+
+    #[test]
     fn comparison_labels_include_recorded_concurrency() {
         let saved = |ingest: serde_json::Value| -> SavedReport {
             serde_json::from_value(serde_json::json!({
@@ -872,6 +894,19 @@ mod tests {
                 .paired,
             1
         );
+    }
+
+    #[test]
+    fn reports_with_and_without_top_five_tokens_compare_in_either_order() {
+        let mut measured = question("q", "multi-session", Some(1));
+        measured["top_five_context_tokens"] = serde_json::json!(250);
+        let older = report("older", vec![question("q", "multi-session", Some(1))]);
+        let newer = report("newer", vec![measured]);
+        for (baseline, candidate) in [(&older, &newer), (&newer, &older)] {
+            let comparison = compare(baseline, candidate, None).unwrap();
+            assert_eq!(comparison.paired, 1);
+            assert!(comparison.moved.is_empty());
+        }
     }
 
     #[test]

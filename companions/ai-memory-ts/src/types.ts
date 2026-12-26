@@ -410,15 +410,8 @@ export interface UpdatePageOptions extends ScopedArgs {}
 // Query, recent, status
 // ---------------------------------------------------------------------------
 
-interface QueryBase {
-  /** FTS5 query expression, for example `"retry policy"` or `retry OR backoff`. */
-  query: string;
-  /** Maximum hits (server default 10, clamped to 100). */
-  limit?: number;
-  /** Also return pages whose TTL has passed. */
-  includeExpired?: boolean;
-  /** Attach score provenance to hits (diagnostics). */
-  explain?: boolean;
+/** Page metadata to match before ranking in `query` and scoped HTTP searches. */
+export interface PageFilters {
   /** Keep only pages of this kind (ASCII case-insensitive; custom kinds allowed). */
   kind?: string;
   /** Keep only pages in this memory tier. */
@@ -427,6 +420,17 @@ interface QueryBase {
   pathPrefix?: string;
   /** Keep only pages whose frontmatter `tags` contain this exact tag (ASCII case-insensitive). */
   tag?: string;
+}
+
+interface QueryBase extends PageFilters {
+  /** FTS5 query expression, for example `"retry policy"` or `retry OR backoff`. */
+  query: string;
+  /** Maximum hits (server default 10, clamped to 100). */
+  limit?: number;
+  /** Also return pages whose TTL has passed. */
+  includeExpired?: boolean;
+  /** Attach score provenance to hits (diagnostics). */
+  explain?: boolean;
 }
 
 /** Search one project: the call's `scope` or the client default. */
@@ -1420,13 +1424,14 @@ export interface ApiSearchBase {
 /** Arguments of {@link ApiNamespace.search}. */
 export type ApiSearchArgs =
   | (ApiSearchBase &
+      PageFilters &
       ScopedArgs & {
         /** Not allowed together with `scope`. */
         scopes?: never;
         /** Not global. */
         global?: false;
       })
-  | (ApiSearchBase & {
+  | (ApiSearchBase & PageFilters & {
       /** Up to 25 projects. */
       scopes: readonly Scope[];
       /** Not allowed together with `scopes`. */
@@ -1434,7 +1439,7 @@ export type ApiSearchArgs =
       /** Not global. */
       global?: false;
     })
-  | (ApiSearchBase & {
+  | (ApiSearchBase & { [K in keyof PageFilters]?: never } & {
       /** Search every readable project. */
       global: true;
       /** Not allowed: a global search takes no scope. */

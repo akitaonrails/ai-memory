@@ -867,6 +867,10 @@ pub fn admin_router_with_token_tool_retention(
             get(handle_list_api_credentials).post(handle_create_api_credential),
         )
         .route(
+            "/admin/api-credentials/{id}",
+            patch(handle_rename_api_credential),
+        )
+        .route(
             "/admin/api-credentials/{id}/rotate",
             post(handle_rotate_api_credential),
         )
@@ -3419,6 +3423,7 @@ async fn stage_auto_improve_report(
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(session_id),
@@ -3561,6 +3566,7 @@ async fn handle_auto_improve_report(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -3687,6 +3693,7 @@ async fn handle_curator(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: state.wiki.sanitizer().clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -5795,6 +5802,8 @@ struct PurgeProjectRequest {
 pub struct PurgeProjectReport {
     /// Human-readable `workspace/project` label.
     pub label: String,
+    /// Stable id resolved for the purge, so the client can forget its binding.
+    pub project_id: String,
     /// Number of `pages` rows deleted (all versions).
     pub pages_deleted: u64,
     /// Number of `sessions` rows deleted.
@@ -6054,6 +6063,7 @@ async fn handle_purge_project(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -6155,6 +6165,7 @@ async fn purge_project_preview(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -6873,6 +6884,9 @@ pub struct RenameProjectSummary {
     pub from: String,
     /// New project name.
     pub to: String,
+    /// Stable id of the renamed project, so a client can rewrite the local
+    /// state keyed by it without re-resolving the old name.
+    pub project_id: String,
     /// Number of `is_latest=1` pages now under the renamed project.
     /// No files move — this is purely an informational count.
     pub pages: u64,
@@ -6980,6 +6994,7 @@ async fn handle_rename_project(
         workspace: req.workspace.clone(),
         from: project_name.clone(),
         to: req.to.clone(),
+        project_id: proj_id.to_string(),
         pages,
         checkpoint,
         manifest_warning,
@@ -7458,6 +7473,9 @@ pub struct MoveProjectReport {
     pub from: String,
     /// `to_workspace/project` label.
     pub to: String,
+    /// Only a true move keeps the managed project's identity and history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_scope: Option<ai_memory_core::ManagedProjectScope>,
     /// `true` when the destination workspace already held a same-named
     /// project — the copy MERGED into it rather than creating a fresh one.
     pub merged_into_existing: bool,
@@ -7644,6 +7662,12 @@ async fn true_move_project(
     let report = MoveProjectReport {
         from: format!("{}/{}", req.from_workspace, project_name),
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: Some(ai_memory_core::ManagedProjectScope {
+            workspace_id: dst_ws,
+            project_id: src_proj,
+            workspace: req.to_workspace.clone(),
+            project: project_name.to_owned(),
+        }),
         merged_into_existing: false,
         moved_via: "true-move",
         pages_copied: summary.pages_moved,
@@ -9276,6 +9300,7 @@ async fn copy_purge_merge(
         let report = MoveProjectReport {
             from: format!("{}/{}", req.from_workspace, project_name),
             to: format!("{}/{}", req.to_workspace, project_name),
+            moved_scope: None,
             // copy_purge_merge is only reached from the merge branch
             // of handle_move_project; the destination project pre-existed.
             merged_into_existing: true,
@@ -9409,6 +9434,7 @@ async fn copy_purge_merge(
     let report = MoveProjectReport {
         from: label,
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: None,
         // copy_purge_merge is only reached from the merge branch.
         merged_into_existing: true,
         moved_via: "copy-purge",
@@ -9501,6 +9527,15 @@ async fn handle_merge_workspace(
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({
                 "error": "from and to are identical; nothing to merge"
+            })),
+        );
+    }
+    if req.from.trim() == DEFAULT_WORKSPACE_NAME {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "the default workspace cannot be merged away: hook capture, \
+                          global preferences and profiles find it by that name"
             })),
         );
     }
@@ -10076,11 +10111,21 @@ struct CreateUserRequest {
     role: Option<ai_memory_core::UserRole>,
 }
 
+/// Distinguish an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) so PATCH requests can clear optional user fields.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchUserRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     email: Option<Option<String>>,
     #[serde(default)]
     role: Option<ai_memory_core::UserRole>,
@@ -10089,6 +10134,11 @@ struct PatchUserRequest {
 #[derive(Debug, Deserialize)]
 struct CreateApiCredentialRequest {
     username: String,
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameApiCredentialRequest {
     label: String,
 }
 
@@ -10262,10 +10312,17 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    // Same rules as creating a user; `Some(None)` is an explicit clear.
+    let name = req.name.map(ai_memory_core::normalize_user_name);
+    let email = req
+        .email
+        .map(ai_memory_core::normalize_user_email)
+        .transpose()
+        .map_err(|e| validation_error(e.to_string()))?;
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
-        .patch_user(user.id, req.name, req.email, req.role)
+        .patch_user(user.id, name, email, req.role)
         .await
         .map_err(map_user_store_err)?;
     let user = state
@@ -10369,6 +10426,7 @@ async fn handle_create_api_credential(
     Json(req): Json<CreateApiCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
     let pepper = require_pepper(&state)?;
     let user = lookup_user_by_username(&state, &req.username).await?;
     let token = ai_memory_store::generate_api_key().map_err(|e| internal_err(e.to_string()))?;
@@ -10379,7 +10437,7 @@ async fn handle_create_api_credential(
         .create_api_credential(
             ai_memory_core::ApiCredentialId::new(),
             user.id,
-            req.label,
+            label.to_owned(),
             token_hash,
             Some(preview),
         )
@@ -10452,6 +10510,46 @@ async fn handle_rotate_api_credential(
             serde_json::to_value(ApiCredentialWithTokenResponse { credential, token })
                 .unwrap_or_default(),
         ),
+    ))
+}
+
+async fn handle_rename_api_credential(
+    State(state): State<Arc<AdminState>>,
+    axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<RenameApiCredentialRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    require_root(level)?;
+    let id: ai_memory_core::ApiCredentialId = id
+        .parse()
+        .map_err(|e: ai_memory_core::MemoryError| validation_error(e.to_string()))?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
+    let renamed = state
+        .writer
+        .rename_api_credential(id, None, label.to_owned())
+        .await
+        .map_err(map_user_store_err)?;
+    let credential = state
+        .reader
+        .find_api_credential(id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no such credential" })),
+            )
+        })?;
+    // The credential exists, so an update that matched nothing means revoked.
+    if !renamed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "credential is revoked" })),
+        ));
+    }
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "credential": credential })),
     ))
 }
 
@@ -14149,6 +14247,7 @@ mod tests {
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -15549,6 +15648,7 @@ mod tests {
             let staged = store
                 .writer
                 .stage_auto_improve_run(StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -17242,6 +17342,125 @@ mod tests {
         }
     }
 
+    /// `merge-workspace` refuses `from=default` (even before `default` exists
+    /// or when it holds no pinned project) while still allowing `to=default`
+    /// (#3074).
+    #[tokio::test]
+    async fn merge_workspace_refuses_default_source_and_allows_default_target() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let state = admin_state_for_store(&tmp, &store, wiki);
+        let router = admin_router(state);
+
+        // Before `default` exists, and again once it holds an ordinary project
+        // with no `_global` or private profile.
+        for exists in [false, true] {
+            if exists {
+                post_write_page(&router, "default", "alpha", "notes/a.md", "alpha body").await;
+            }
+            for from in ["default", " default "] {
+                let resp = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/admin/merge-workspace")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "from": from,
+                                    "to": "team",
+                                    "confirm": true,
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{from}");
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let error = json["error"].as_str().unwrap_or_default();
+                assert!(
+                    error.contains("default workspace cannot be merged away"),
+                    "{error}"
+                );
+            }
+            assert_eq!(
+                store
+                    .reader
+                    .find_workspace("default".to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                exists
+            );
+            assert!(
+                store
+                    .reader
+                    .find_workspace("team".to_string())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Control: merging another workspace into `default` remains allowed.
+        post_write_page(&router, "src", "beta", "notes/b.md", "beta body").await;
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/merge-workspace")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "from": "src",
+                            "to": "default",
+                            "confirm": true,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["source_workspace_deleted"], true);
+        assert!(
+            store
+                .reader
+                .find_workspace("src".to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let default_ws = store
+            .reader
+            .find_workspace("default".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        for project in ["alpha", "beta"] {
+            assert!(
+                store
+                    .reader
+                    .find_project(default_ws, project.to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "default/{project} must exist after merging src into default"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn merge_workspace_requires_confirm() {
         let tmp = TempDir::new().unwrap();
@@ -18373,6 +18592,11 @@ mod tests {
             ),
             ("POST", "/admin/users/alice/enable", serde_json::Value::Null),
             ("GET", "/admin/api-credentials", serde_json::Value::Null),
+            (
+                "PATCH",
+                "/admin/api-credentials/some-id",
+                serde_json::json!({"label": "renamed"}),
+            ),
         ]
     }
 
@@ -20018,6 +20242,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_api_credential_validates_and_trims_label() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        let resp = post_create_human_user(&router, "root-token", user).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let uri = "/admin/api-credentials";
+        for label in ["", " \t ", &"x".repeat(129), &"é".repeat(129)] {
+            let req = serde_json::json!({"username": "alice", "label": label});
+            let (status, res) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                res["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+            assert!(res.get("token").is_none());
+        }
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["credentials"].as_array().unwrap().is_empty());
+
+        let req = serde_json::json!({"username": "alice", "label": "  laptop  "});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], "laptop");
+        assert!(created["token"].as_str().unwrap().starts_with("aim_"));
+
+        let max_label = "é".repeat(128);
+        let req = serde_json::json!({"username": "alice", "label": max_label.as_str()});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], max_label);
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let labels: Vec<&str> = listed["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"laptop"));
+        assert!(labels.contains(&max_label.as_str()));
+    }
+
+    #[tokio::test]
     async fn rotate_api_credential_issues_a_distinct_secret() {
         let (_tmp, router) = user_admin_test_router("root-token");
         let _ = post_create_human_user(
@@ -20069,6 +20341,92 @@ mod tests {
         let new_token = json["token"].as_str().unwrap();
         assert!(new_token.starts_with("aim_"));
         assert_ne!(new_token, original_token, "rotate must change the secret");
+    }
+
+    /// Before any user exists the multi-user gate lets every tier through, so
+    /// the handler's own root check is what refuses anonymous and User-level
+    /// callers. Control: root reaches the lookup and gets 404.
+    #[tokio::test]
+    async fn rename_api_credential_requires_root_before_any_user_exists() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let uri = format!(
+            "/admin/api-credentials/{}",
+            ai_memory_core::ApiCredentialId::new()
+        );
+        let body = serde_json::json!({"label": "renamed"});
+        let anonymous = Request::builder()
+            .method("PATCH")
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let anonymous = router.clone().oneshot(anonymous).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        for (token, status) in [
+            ("user-token", StatusCode::FORBIDDEN),
+            ("root-token", StatusCode::NOT_FOUND),
+        ] {
+            let (got, _) = admin_call(&router, "PATCH", &uri, token, Some(body.clone())).await;
+            assert_eq!(got, status, "{token}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_api_credential_renames_any_active_key_for_root_only() {
+        let (_tmp, _store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        post_create_human_user(&router, "root-token", user).await;
+        let body = serde_json::json!({"username": "alice", "label": "before"});
+        let uri = "/admin/api-credentials";
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = created["token"].as_str().unwrap();
+        let uri = format!("{uri}/{}", created["credential"]["id"].as_str().unwrap());
+        let rename = async |uri: &str, bearer: &str, label: &str| {
+            let body = serde_json::json!({ "label": label });
+            admin_call(&router, "PATCH", uri, bearer, Some(body)).await
+        };
+
+        for label in ["", " \t ", &"x".repeat(129)] {
+            let (status, body) = rename(&uri, "root-token", label).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                body["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+        }
+
+        let (status, renamed) = rename(&uri, "root-token", " after ").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut expected = created["credential"].clone();
+        expected["label"] = "after".into();
+        // Exact body: only the label changed, and no token comes back.
+        assert_eq!(renamed, serde_json::json!({ "credential": expected }));
+        assert_eq!(
+            user_token_admin_status(&router, token).await,
+            StatusCode::FORBIDDEN,
+            "the key still authenticates"
+        );
+        // Its bearer is User-level, so it cannot rename any key here.
+        assert_eq!(rename(&uri, token, "self").await.0, StatusCode::FORBIDDEN);
+
+        let unknown = format!(
+            "/admin/api-credentials/{}",
+            ai_memory_core::ApiCredentialId::new()
+        );
+        let (status, body) = rename(&unknown, "root-token", "x").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, serde_json::json!({"error": "no such credential"}));
+
+        let revoke = format!("{uri}/revoke");
+        let (status, _) = admin_call(&router, "POST", &revoke, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = rename(&uri, "root-token", "x").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, serde_json::json!({"error": "credential is revoked"}));
+        let (_, listed) =
+            admin_call(&router, "GET", "/admin/api-credentials", "root-token", None).await;
+        assert_eq!(listed["credentials"][0]["label"], "after");
     }
 
     #[tokio::test]
@@ -20183,6 +20541,97 @@ mod tests {
                 .contains("last recoverable root"),
             "409 body must surface the store InvalidState mapping; got {json:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_user_clears_null_fields_and_validates_name_and_email() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let send_patch = async |user: &str, body: serde_json::Value| {
+            let resp = patch_user(&router, "root-token", user, body).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        };
+        for user in [
+            serde_json::json!({
+                "username": "alice",
+                "name": "Alice Smith",
+                "email": "alice@example.com"
+            }),
+            serde_json::json!({
+                "username": "bob",
+                "email": "bob@example.com"
+            }),
+        ] {
+            let created = post_create_human_user(&router, "root-token", user).await;
+            assert_eq!(created.status(), StatusCode::OK);
+        }
+
+        // Omitting name and email keeps the stored values intact.
+        let body = serde_json::json!({"role": "root"});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice Smith");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+        assert_eq!(json["user"]["role"], "root");
+
+        // Explicit JSON nulls clear the fields as `user patch --name ""` expects.
+        let body = serde_json::json!({"name": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        let body = serde_json::json!({"email": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Non-empty strings are trimmed, and emails are lowercased.
+        let body = serde_json::json!({
+            "name": "  Alice  ",
+            "email": "  Alice@Example.COM  "
+        });
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        // Blank strings normalize to NULL so multiple users do not collide on "".
+        let body = serde_json::json!({"name": "   ", "email": "   "});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert!(json["user"]["email"].is_null());
+
+        let body = serde_json::json!({"email": ""});
+        let (status, json) = send_patch("bob", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Invalid emails are rejected with 400 and leave the stored value intact.
+        let body = serde_json::json!({"email": "alice@example.com"});
+        let (status, _) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in [
+            "not-an-email",
+            "a@b@c",
+            "a b@example.com",
+            "alice\n@example.com",
+            too_long.as_str(),
+        ] {
+            let body = serde_json::json!({"email": bad});
+            let (status, _) = send_patch("alice", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        let body = serde_json::json!({});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["email"], "alice@example.com");
     }
 
     #[tokio::test]

@@ -53,6 +53,14 @@ registra isso na trilha de auditoria e avança além da sessão em vez de repeti
 mesma configuração inviável. Após elevar o orçamento de entrada, execute novamente
 com um ID de sessão explícito para revisar aquela sessão.
 
+Se o provedor encerrar uma revisão com `finish_reason=length`, verifique o
+limite de saída. Alguns modelos gastam parte dele com raciocínio antes de produzir
+o JSON da proposta. Defina `[auto_improve] max_output_tokens` no servidor
+e reinicie-o para alterar o limite das revisões de sessão agendadas, da CLI e do MCP.
+O padrão é 16.000 tokens. Escolha um valor positivo que caiba na janela de contexto
+do modelo junto com a entrada. Um limite maior pode
+aumentar a latência e o custo, e um modelo que entra em loop ainda pode truncar.
+
 O restante desta página contém a pesquisa de design original acrescida das
 notas de implementação, mantidas para aprofundamento.
 
@@ -420,6 +428,7 @@ min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
 max_input_tokens = 24000
+max_output_tokens = 16000
 max_proposals_per_run = 5
 max_patchable_pages = 8
 patchable_page_prefixes = ["_rules/", "procedures/"]
@@ -644,8 +653,9 @@ pode notar que já existe e, portanto, o que ele pode repropor de forma redundan
   correção permanecem limitadas a `_rules/` e `procedures/` de qualquer maneira.
 - **A lista de "páginas recentes" é ordenada por recência, uma linha por página** (caminho,
   título, tipo, data de atualização), extraída do briefing do projeto. Com
-  `include_global_titles` ligado, uma segunda lista no mesmo formato traz até 100 páginas do
-  escopo reservado `_global`. Por ser uma lista plana
+  `include_global_titles` ligado, uma segunda lista no mesmo formato traz as 100 páginas
+  atualizadas mais recentemente do escopo reservado `_global`, sem contar as de `sessions/`,
+  que saem antes do corte. Por ser uma lista plana
   delimitada, um projeto com muitas páginas exibe ao revisor apenas as atualizadas mais
   recentemente. Para manter esses slots para o conhecimento durável, o revisor
   de autoaprimoramento exclui páginas de `sessions/` do *seu* contexto de páginas recentes

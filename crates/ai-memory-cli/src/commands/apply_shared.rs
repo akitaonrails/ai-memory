@@ -137,9 +137,12 @@ where
         String::new()
     };
 
-    let new_content = mutator(&original)?;
+    // Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM. It is not part
+    // of the text, and serde_json refuses it.
+    let text = without_bom(&original);
+    let new_content = mutator(text)?;
 
-    if existed && new_content == original {
+    if existed && new_content == text {
         return Ok(ApplyOutcome::NoOp);
     }
 
@@ -180,6 +183,16 @@ where
     } else {
         ApplyOutcome::Created
     })
+}
+
+/// Read an agent config as text without the UTF-8 BOM Notepad and Windows
+/// PowerShell 5.1 save, which the JSON parser refuses.
+pub(crate) fn read_config(path: impl AsRef<Path>) -> std::io::Result<String> {
+    fs::read_to_string(path).map(|text| without_bom(&text).to_owned())
+}
+
+pub(crate) fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// Follow final-component symlinks to the path that an atomic rename should
@@ -354,8 +367,8 @@ where
     let mut doc: toml_edit::DocumentMut = if original.trim().is_empty() {
         toml_edit::DocumentMut::new()
     } else {
-        original.parse().with_context(|| {
-            "existing file isn't valid TOML; refusing to overwrite. Inspect by hand, \
+        crate::config::parse_toml_1_0(original).with_context(|| {
+            "existing file isn't valid TOML 1.0; refusing to overwrite. Inspect by hand, \
              rename it, or delete it before re-running --apply."
         })?
     };
@@ -402,6 +415,25 @@ mod tests {
             ApplyOutcome::NoOp
         );
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+    }
+
+    /// Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM, and the JSON
+    /// parsers behind the mutators refuse one.
+    #[test]
+    fn a_leading_bom_is_not_part_of_the_config_text() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("settings.json");
+        fs::write(&path, "\u{feff}{}").unwrap();
+        let unchanged = apply_atomic(&path, |text| {
+            assert_eq!(text, "{}");
+            Ok(text.into())
+        });
+        assert_eq!(unchanged.unwrap(), ApplyOutcome::NoOp);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}{}");
+
+        let updated = apply_atomic(&path, |_| Ok(r#"{"hooks":{}}"#.into()));
+        assert_eq!(updated.unwrap(), ApplyOutcome::Updated);
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"hooks":{}}"#);
     }
 
     #[test]

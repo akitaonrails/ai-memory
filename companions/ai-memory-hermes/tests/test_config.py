@@ -14,8 +14,7 @@ def test_schema_declares_required_server_url_and_secret_token():
 def test_config_value_wins_over_env():
     settings = resolve_settings(
         {"server_url": "http://cfg:49374", "workspace": "ws", "project": "proj"},
-        env={"AI_MEMORY_SERVER_URL": "http://env:1"},
-        cwd="/work/ignored",
+        env={"AI_MEMORY_SERVER_URL": "http://env:1", "AI_MEMORY_PROJECT": "env-project"},
     )
     assert settings.server_url == "http://cfg:49374"
     assert settings.workspace == "ws"
@@ -26,13 +25,12 @@ def test_config_value_wins_over_env():
 def test_env_fallback_and_trailing_slash_stripped():
     settings = resolve_settings(
         {},
-        env={"AI_MEMORY_SERVER_URL": "http://env:49374/"},
-        cwd="/work/myrepo",
+        env={"AI_MEMORY_SERVER_URL": "http://env:49374/", "AI_MEMORY_PROJECT": "env-project"},
     )
     assert settings.server_url == "http://env:49374"
-    assert settings.workspace == "default"
-    # Project defaults to the session directory name, matching the server.
-    assert settings.project == "myrepo"
+    assert settings.project == "env-project"
+    # An unset name is not a default yet: the session's directory decides it.
+    assert settings.workspace is None
 
 
 def test_token_read_only_from_env():

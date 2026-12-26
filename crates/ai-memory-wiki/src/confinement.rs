@@ -17,10 +17,7 @@ pub(crate) fn initialize_root(root: &Path) -> WikiResult<()> {
     // lgtm [rust/path-injection] — these are the confinement probes themselves
     match std::fs::symlink_metadata(root) {
         Ok(metadata) => require_directory(root, &metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(root)?; // lgtm [rust/path-injection]
-            inspect_created_directory(root)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_directory(root),
         Err(error) => Err(error.into()),
     }
 }
@@ -81,8 +78,7 @@ pub(crate) fn tree_path(root: &Path, relative: &Path, prepare: Prepare) -> WikiR
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing = true;
                 if create {
-                    std::fs::create_dir(&current)?; // lgtm [rust/path-injection]
-                    inspect_created_directory(&current)?;
+                    create_directory(&current)?;
                 }
             }
             Err(error) => return Err(error.into()),
@@ -339,6 +335,18 @@ fn inspect_final(path: &Path) -> WikiResult<()> {
     }
 }
 
+/// Create one directory, accepting one a concurrent writer created first.
+///
+/// The entry is inspected whoever created it, so a link or a file that won the
+/// race is still refused.
+fn create_directory(path: &Path) -> WikiResult<()> {
+    // lgtm [rust/path-injection]
+    match std::fs::create_dir(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error.into()),
+        _ => inspect_created_directory(path),
+    }
+}
+
 fn inspect_created_directory(path: &Path) -> WikiResult<()> {
     let metadata = std::fs::symlink_metadata(path)?; // lgtm [rust/path-injection]
     require_directory(path, &metadata)
@@ -527,6 +535,56 @@ mod tests {
                     Err(WikiError::Confinement { .. })
                 ));
             }
+        }
+    }
+
+    /// Two sessions can both find a directory missing and then both create it.
+    /// The loser must carry on when a directory won, and must still refuse a
+    /// link or a file that did.
+    #[test]
+    fn create_directory_accepts_a_lost_race_only_to_a_real_directory() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let directory = temp.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        create_directory(&directory).unwrap();
+
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(matches!(
+            create_directory(&file),
+            Err(WikiError::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory
+        ));
+
+        #[cfg(any(unix, windows))]
+        {
+            let link = temp.path().join("link");
+            if link_directory(&directory, &link) {
+                assert!(matches!(
+                    create_directory(&link),
+                    Err(WikiError::Confinement { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_can_create_the_same_missing_parents() {
+        const WRITERS: usize = 8;
+        let temp = tempfile::tempdir().unwrap();
+        for round in 0..50 {
+            let root = temp.path().join(format!("wiki-{round}"));
+            std::fs::create_dir(&root).unwrap();
+            let start = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                for _ in 0..WRITERS {
+                    scope.spawn(|| {
+                        start.wait();
+                        tree_path(&root, Path::new("ws/proj/notes/page.md"), Prepare::Parents)
+                            .unwrap();
+                    });
+                }
+            });
         }
     }
 }

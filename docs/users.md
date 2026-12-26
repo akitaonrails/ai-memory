@@ -67,10 +67,12 @@ Every HTTP request is resolved to one of four authentication tiers:
 | **1 — Root** | Bearer matches the root bearer (`AI_MEMORY_AUTH_TOKEN`, `[auth].bearer_token`, or the token in `[auth].bearer_token_file`). | Allowed as **root**. When `[auth].root_username` is set, writes attribute to that name; otherwise attribution stays anonymous. |
 | **1b — Proxy-asserted user** | Bearer matches the distinct `[auth].actor_proxy_bearer_token`. | Identity is taken from trusted `X-Memory-Actor-*` headers. The request is a **user** unless its OIDC issuer/subject pair exactly matches the configured root pair. Missing or malformed identity is rejected. |
 | **2 — DB user** | Bearer doesn't match root, matches an active `api_credentials.token_hash` (SHA-256 of the secret + `[auth].token_pepper`). Native keys use the `aim_` prefix. | Allowed as **that user** for normal read/write APIs. Native keys always resolve as `AuthLevel::User`, even when the owning identity is `role=root`. All `/admin/*` endpoints are root-only in multi-user mode. The audit log records the username/email/name. |
+| **2b — OAuth user** | Only on `/mcp`, only with `serve --enable-oauth`: the bearer is an `amo_` access token issued by the server's own OAuth sign-in ([oauth.md](oauth.md)). | Allowed as **that user**, always `AuthLevel::User`, even when the owning identity is `role=root`. Every other route refuses the token. |
 | **3 — 401** | Bearer present but matches nothing. | Rejected. This closes the bypass: unknown bearers can't slip through as anonymous. |
 
-The rungs are sticky: a request is matched at the first credential that
-applies, never escalates. Startup rejects equal root and proxy credentials;
+Rung 2b is a variant of rung 2 that exists only on `/mcp`. The rungs are
+sticky: a request is matched at the first credential that applies, never
+escalates. Startup rejects equal root and proxy credentials;
 root and proxy credentials take precedence over any accidental DB-token
 collision.
 
@@ -276,10 +278,12 @@ the ownership stamped on handoffs and sessions all ask this same question.
 ## MCP client activity
 
 `GET /admin/activity/by-client` reports server-wide MCP tool calls rather than
-lifecycle sessions or project-owned data. Stateful HTTP and stdio use the
-sanitized MCP `clientInfo.name`; stateless requests fall back to an
-authenticated proxy's actor-agent label and then `unknown`. Results have the
-stable shape
+lifecycle sessions or project-owned data. A 2026-07-28 request is labelled by
+the client info in its `_meta`; stateful HTTP and stdio sessions use the
+`clientInfo.name` from their `initialize` handshake. Both names are sanitized.
+A request with neither (a stateless legacy call, or a 2026-07-28 call without
+the optional client info) falls back to an authenticated proxy's actor-agent
+label and then `unknown`. Results have the stable shape
 `{"by_client":[{"client":"claude-code","reads":12,"writes":3}]}` and are
 ordered by total calls, then client name.
 
@@ -515,7 +519,7 @@ Pass `--yes` to skip the prompt (CI / scripts). Re-enable with
 `ai-memory user enable alice`. The last enabled root with a password
 cannot be disabled or demoted.
 
-### 5. Issue, rotate, or revoke a native API key
+### 5. Issue, rename, rotate, or revoke a native API key
 
 Machine clients use `aim_` credentials, not passwords:
 
@@ -529,6 +533,7 @@ aim_mYi3pq...<secret>
 ```
 
 ```console
+$ ai-memory api-key rename <id> --label codex-desktop
 $ ai-memory api-key rotate <id>
 $ ai-memory api-key revoke <id>
 ```
@@ -538,6 +543,12 @@ not come back; issue a new key instead. Native keys authenticate as
 `AuthLevel::User` even when attached to a `role=root` identity;
 root automation still uses `[auth].bearer_token`. External `amk_` keys
 stay in `mcp-auth`; they are not listed here.
+
+`api-key rename` changes a key's label. Over HTTP, send
+`PATCH /admin/api-credentials/{id}` with a `{"label": "..."}` body and the root
+bearer. The label is trimmed and must be 1
+to 128 characters (400 otherwise). The secret does not change. An unknown id
+answers 404 and a revoked key 409.
 
 #### Where the token is stored
 
@@ -719,7 +730,7 @@ hashes whatever bearer it gets, so it authenticates like any other key.
 |---|---|
 | Auth middleware injects `Extension<ActorContext>` on every request | ✓ P1.3 |
 | All `/admin/*` routes gate on `Extension<AuthLevel>::Root` in multi-user mode | ✓ P1.4 |
-| `ai-memory user add-human/list/reset-password/disable/enable/patch` and `ai-memory api-key add/list/rotate/revoke` | ✓ |
+| `ai-memory user add-human/list/reset-password/disable/enable/patch` and `ai-memory api-key add/list/rename/rotate/revoke` | ✓ |
 | `pages.author_id` populated, frontmatter `last_modified_by` block | ✓ P1.6 |
 | `/api/v1` page responses include `author: { username, name?, email? }` | ✓ P1.7 |
 | ETag invalidation on author change (so caches refresh attribution) | ✓ P1.7 |
@@ -893,12 +904,14 @@ ones who should keep access; nothing is granted automatically.
 
 ### Opt-in browser surfaces
 
-Two HTTP surfaces reuse the browser sign-in and are off unless `serve` is
-started with their runtime flag. Both need `--transport http`; machine bearers
-and sessions that still owe a password change are refused, and every mutation
-needs the CSRF cookie/header pair.
+Three optional HTTP surfaces are off unless `serve` is started with their
+runtime flag, and all of them need `--transport http`. The first two reuse the
+browser sign-in: machine bearers and sessions that still owe a password change
+are refused, and every mutation needs the CSRF cookie/header pair. The third,
+OAuth, sets no session cookie and is covered in [oauth.md](oauth.md).
 
 | Flag | Environment variable | What it serves |
 |---|---|---|
 | `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Session inspection and purging of sessions the user owns. See [session-management.md](session-management.md). |
-| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Each user issues, lists and revokes their own `aim_` keys, up to 20 active keys, labels of 1 to 128 characters. See [self-service-keys.md](self-service-keys.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Each user issues, lists, renames and revokes their own `aim_` keys, up to 20 active keys, labels of 1 to 128 characters. See [self-service-keys.md](self-service-keys.md). |
+| `--enable-oauth` | `AI_MEMORY_ENABLE_OAUTH=true` | OAuth sign-in on `/mcp`, so hosted clients such as claude.ai connect each member as their own user. Needs `[auth] oauth.issuer` and `oauth.client_origins`. See [oauth.md](oauth.md). |

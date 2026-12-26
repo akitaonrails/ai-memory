@@ -179,7 +179,7 @@ describe("api listings and search", () => {
     assert.equal(observed.total, 1);
   });
 
-  it("search uses GET for one project or global and POST for scopes", async () => {
+  it("short searches use GET for one project or global and POST for scopes", async () => {
     const { server, memory } = setup();
     const hit = {
       workspace: "demo",
@@ -209,6 +209,66 @@ describe("api listings and search", () => {
     assert.equal(last?.method, "POST");
     assert.deepEqual(last?.body, { q: "retry", scopes });
     assert.equal(hits[0]?.workspace, "demo");
+  });
+
+  it("sends all page filters in the query string and the JSON body", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const filters = { kind: "decision", tier: "working", tag: "R&D" } as const;
+    const args = { query: "retry", ...filters, pathPrefix: "reports/weekly " };
+    const expected = { q: args.query, ...filters, path_prefix: args.pathPrefix };
+    const scope = { workspace: "demo", project: "app" };
+    await memory.api.search(args);
+    assert.deepEqual(Object.fromEntries(server.requests[0]?.query ?? []), { ...scope, ...expected });
+    await memory.api.searchExplain({ ...args, scopes: [scope] });
+    assert.deepEqual(server.requests[1]?.body, { scopes: [scope], ...expected });
+  });
+
+  it("omits null filters and limits from JavaScript callers on every HTTP search path", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const scope = { workspace: "demo", project: "app" };
+    const args = { query: "retry", kind: null, tier: null, pathPrefix: null, tag: null, limit: null };
+    // @ts-expect-error JavaScript callers can supply null for optional filters.
+    await memory.api.search(args);
+    assert.deepEqual(Object.fromEntries(server.requests[0]?.query ?? []), { ...scope, q: "retry" });
+    // @ts-expect-error A real filter must survive alongside null fields.
+    await memory.api.searchExplain({ ...args, scopes: [scope], tag: "null" });
+    assert.deepEqual(server.requests[1]?.body, { scopes: [scope], q: "retry", tag: "null" });
+    // @ts-expect-error No active filter remains to conflict with global search.
+    await memory.api.search({ ...args, global: true });
+    assert.deepEqual(Object.fromEntries(server.requests[2]?.query ?? []), { q: "retry" });
+  });
+
+  it("rejects global page filters before fetch, even through a variable", async () => {
+    const { server, memory } = setup();
+    const args = { query: "retry", global: true, tag: "adr" } as const;
+    // @ts-expect-error Only scoped HTTP searches accept page filters.
+    await assert.rejects(memory.api.search(args), ScopeError);
+    // @ts-expect-error The explain route has the same scope requirement.
+    await assert.rejects(memory.api.searchExplain(args), ScopeError);
+    assert.equal(server.requests.length, 0);
+  });
+
+  it("posts large encoded searches without changing scope or limit", async () => {
+    const { server, memory } = setup();
+    server.routes.set("POST /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const query = "本".repeat(1_000);
+    const scope = { workspace: "other", project: "docs" };
+    await memory.api.search({ query, scope, limit: 3 });
+    await memory.api.searchExplain({ query, global: true, limit: 7 });
+    const tag = "本".repeat(150);
+    const shorter = "x".repeat(7_000);
+    await memory.api.search({ query: shorter, scope, tag });
+    assert.deepEqual(server.requests.map((r) => r.body), [
+      { q: query, ...scope, limit: 3 },
+      { q: query, limit: 7 },
+      { q: shorter, ...scope, tag },
+    ]);
+    assert.ok(server.requests.every((r) => r.query.size === 0));
   });
 
   it("raises ProtocolError on invalid JSON", async () => {

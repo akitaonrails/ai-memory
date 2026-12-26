@@ -266,6 +266,26 @@ async fn global_titles_reach_the_reviewer_only_when_enabled_and_never_a_sibling(
     }
 }
 
+/// Session pages are never listed, so a busy `_global` must not let them
+/// use up the listing's cap and push the standing rules out.
+#[tokio::test]
+async fn recent_global_sessions_do_not_hide_standing_rules() {
+    let fx = fixture().await;
+    let (reviewed, global) = three_scopes(&fx).await;
+    for _ in 0..100 {
+        let path = format!("sessions/{}.md", SessionId::new());
+        write(&fx, global.project_id, &path, "Session").await;
+    }
+
+    let (report, prompt) = review(&fx, reviewed, true).await;
+    assert!(prompt.contains(GLOBAL_TITLE));
+    assert!(!prompt.contains("sessions/"));
+    assert_eq!(
+        rejection(&report, "_rules/git-attribution.md").as_deref(),
+        Some("duplicate_global_path")
+    );
+}
+
 #[tokio::test]
 async fn reviewing_global_itself_adds_no_global_section() {
     let fx = fixture().await;

@@ -440,6 +440,7 @@ async fn factory_built_vertex_sends_thinking_level_on_the_wire() {
         compat_stream: None,
         request_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
         reasoning_effort: Some(ReasoningEffort::XHigh),
+        temperature: None,
         extra_headers: ExtraHeaders::default(),
         request_metadata_headers: false,
     })

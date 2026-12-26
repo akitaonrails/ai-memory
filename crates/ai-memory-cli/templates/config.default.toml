@@ -69,7 +69,7 @@ log_level = "info"
 # hook_rate_burst = 0.0
 
 # Server-side half of the assistant/Stop capture opt-in (#196). When true, the
-# server persists a Claude Code, Codex, OpenCode 2, Antigravity CLI, or Pi Stop
+# server persists a Claude Code, Codex, OpenCode 2, Antigravity CLI, Junie, OMP, or Pi Stop
 # event's final assistant turn (sanitized and capped by
 # `assistant_excerpt_max_bytes`, 2 KB by default) as the Stop body. OFF by
 # default: assistant text is privacy-sensitive — it can quote code, secrets, or
@@ -236,6 +236,14 @@ log_level = "info"
 # maps the value to its own request field. Env equivalent:
 # `AI_MEMORY_LLM_REASONING_EFFORT`.
 #   llm_reasoning_effort = "medium"
+
+# Temperature pinned on every LLM chat request, replacing the value each
+# workload picks (consolidation and bootstrap use 0.2, auto-improvement 0.1).
+# Providers that accept only their default sampling temperature need this set,
+# usually to 1.0. Must be between 0.0 and 2.0.
+# Unset keeps each workload's own value. Env equivalent:
+# `AI_MEMORY_LLM_TEMPERATURE`.
+#   llm_temperature = 1.0
 
 # openai-compat only: read the API key from this file instead of `LLM_API_KEY`,
 # for a gateway whose bearer token rotates while the server runs (a login CLI or
@@ -701,6 +709,14 @@ max_output_tokens = 32000
 # dominant language of the input. Evidence quotes, code, identifiers and paths
 # always stay verbatim. A short single-line language name, at most 40 characters.
 # output_language = "English"
+#
+# When no provider can answer and at least one is out of service (refused
+# connection, or a gateway's 503 with Retry-After and the error type
+# llm_unavailable), queued session consolidation pauses for this long. The pause doubles with each
+# further outage in a row, up to the maximum, which also caps the provider's
+# retry hint. 0 in either key turns the pause off.
+# outage_pause_initial_secs = 60
+# outage_pause_max_secs = 600
 
 # Auto-improvement reviewer.
 #
@@ -1227,3 +1243,10 @@ secure_cookie = false
 # address counts as /32 or /128. The environment variable above takes a comma
 # separated list.
 #   trusted_proxy_cidrs = ["10.0.0.0/8"]
+
+# OAuth sign-in for /mcp (`serve --enable-oauth`): the public URL clients use,
+# including any base path, and the origins whose client metadata documents may
+# be fetched. Write them as dotted keys here; never add an [auth.oauth] header
+# below, because init appends [auth] keys at the end of this file.
+#   oauth.issuer = "https://memory.example.com"
+#   oauth.client_origins = ["https://claude.ai"]

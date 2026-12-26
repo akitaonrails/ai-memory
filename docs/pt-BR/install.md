@@ -195,6 +195,13 @@ executa, em ordem, os comandos que uma instalação nativa de outra forma precis
    `config.toml` indicado e execute o setup novamente; atualize também um `server_url` explícito.
    O serviço em segundo plano do OpenCode também tem como padrão a porta 49374 e pode ser movido
    com `opencode service set port <free-port>`.
+   Quando esse servidor for baixar o modelo local de embedding na próxima
+   inicialização, o plano avisa: o modelo, o tamanho aproximado, de onde vem e para
+   onde vai, e que definir `embedding_provider = "none"` desativa o download. A linha
+   não aparece quando os embeddings estão desativados, outro provedor está
+   configurado, os arquivos já existem ou nenhuma inicialização do servidor ocorre em
+   seguida (um já responde, ou está em outra máquina). `ai-memory init` imprime o
+   mesmo aviso quando grava uma nova configuração.
 3. Para cada agente: `install-mcp --apply`, `install-hooks --apply` e
    `install-skills --scope global`. Sem `--agent`, o `setup` configura cada
    harness cujo armazenamento de sessões ou configuração MCP exista sob sua home, usando os
@@ -371,7 +378,10 @@ configure ai-memory@ai-memory`:
   Code adiciona o evento, e rodá-lo na versão antiga remove uma entrada `Interrupt` que
   uma instalação anterior gravou (um hook seu para esse evento continua). Quando não
   consegue executar o `claude` (dentro do contêiner do wrapper Docker, por exemplo),
-  ele grava o evento. O arquivo de hooks do plugin sempre o lista.
+  ele grava o evento. O arquivo de hooks do plugin sempre o lista, porque um só
+  arquivo atende todas as versões do Claude Code; por isso o plugin do marketplace
+  ainda mostra esse aviso em um Claude Code anterior à 2.1.335: atualize o Claude Code
+  ou use o `install-hooks` no lugar do plugin.
 - O Factory Droid pode instalar este plugin por meio do seu fallback
   do marketplace do Claude. Seus eventos são gravados como `droid`, e quando os hooks de
   `install-hooks --agent droid` entregam o mesmo evento (`~/.factory/hooks.json`, ou
@@ -401,6 +411,69 @@ configure ai-memory@ai-memory`:
   nele; as ferramentas de memória ainda funcionam.
 - Remova-o com `claude plugin uninstall ai-memory@ai-memory`;
   o `ai-memory uninstall` também faz isso.
+
+#### Threads do Claude Projects na nuvem
+
+Uma [thread do Claude Projects na nuvem](https://code.claude.com/docs/en/claude-projects#what-threads-pick-up-from-your-repositories)
+lê o `CLAUDE.md` e pode carregar as skills do repositório. Ela ignora os
+hooks e o `env` do `.claude/settings.json` do repositório e os servidores
+do `.mcp.json`. Ative os plugins e conectores MCP na conta do claude.ai
+usada no projeto. Instalar o plugin só no seu computador não basta.
+
+**Confira o ambiente de execução.** Os hooks do ZIP da release precisam
+do executável `ai-memory` no ambiente em que rodam. Instale-o pelo script
+de configuração do ambiente na nuvem e execute `ai-memory --version` em
+uma nova thread. Revise as exclusões de captura antes de ativar o plugin.
+Use [um servidor remoto](#servidor-em-uma-máquina-diferente) com armazenamento
+persistente e teste o acesso autenticado via HTTPS na própria thread.
+Restrinja o acesso do ambiente ao projeto de teste. Mantenha as credenciais
+fora do ZIP, do repositório, dos prompts e dos logs. Se o ambiente não
+puder ter acesso à chave do servidor, use um proxy de confiança que a
+inclua nas requisições e limite as operações e o projeto.
+
+**Teste o carregamento do hook isoladamente.** Deixe a captura desativada.
+Em um diretório vazio, crie `.claude-plugin/plugin.json` e `hooks/hooks.json`
+com os conteúdos abaixo, nessa ordem. O teste ignora a entrada padrão, não
+imprime nada e não faz requisições de rede. Ele cria um diretório vazio
+quando as duas variáveis têm os valores esperados.
+
+```json
+{
+  "name": "memory-stop-probe",
+  "version": "1.0.0",
+  "description": "Check whether a Stop hook ran.",
+  "author": {"name": "Example"}
+}
+```
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "if [ \"$CLAUDE_CODE_REMOTE\" = true ] && [ \"$MEMORY_PROBE\" = 1 ] && [ -n \"$HOME\" ]; then umask 077; mkdir \"$HOME/.ai-memory-stop-seen\" 2>/dev/null || :; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Execute `zip -r probe.zip .claude-plugin hooks` e [envie o plugin](https://claude.com/docs/plugins/overview#upload-a-plugin-file)
+para a sua conta de teste. O plugin pode ser sincronizado com outros clientes.
+Defina `MEMORY_PROBE=1` apenas em um ambiente descartável na nuvem.
+Deixe o Claude definir `CLAUDE_CODE_REMOTE`. Em uma nova thread, execute
+`test ! -e "$HOME/.ai-memory-stop-seen"` antes da primeira resposta.
+Na interação seguinte, na mesma máquina, execute
+`test -d "$HOME/.ai-memory-stop-seen"`. Se ambos passarem, o hook rodou.
+Se o diretório não aparecer, confira se o plugin foi carregado, se as duas
+variáveis estão corretas, se a máquina mudou e se há permissão de escrita
+em `$HOME`. Remova o plugin e a variável de teste e descarte o ambiente.
 
 ### Codex
 
@@ -489,7 +562,7 @@ os navegadores reterão corretamente o cookie da sessão nesse caso.
 > agora, instale primeiro o cliente. No Windows, siga [docs/windows.md](windows.md) e
 > escolha o Cenário B, C ou D conforme use Docker Desktop, binário pré-compilado ou
 > compilação a partir do código-fonte. Nos demais sistemas, consulte
-> [Executando o ai-memory sem docker](#executando-o-ai-memory-sem-docker);
+> [Executando o ai-memory sem docker](#execução-do-ai-memory-sem-o-docker);
 > `mise use -g github:akitaonrails/ai-memory` cobre a maioria dos ambientes. Confirme
 > com `ai-memory --version` antes de continuar; se exibir "command not found", abra um
 > novo terminal para que a atualização do `PATH` entre em vigor.
@@ -1180,6 +1253,7 @@ dupla**: ative primeiro no servidor e depois no cliente:
    ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
+   ai-memory install-hooks --agent omp --capture-assistant --apply
    ```
 
 O cliente higieniza (padrões embutidos) e trunca o trecho antes que ele
@@ -1189,8 +1263,8 @@ permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` pr
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
 --apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
 nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
-sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`) e Pi
-(`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
+sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`), Junie,
+OMP (`--agent omp`) e Pi (`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
 compatibilidade. O Pi e o Antigravity CLI obtêm a resposta de forma diferente dos demais —
 o Pi não tem um campo bruto do assistente, então sua extensão lê a mensagem final
 `role: "assistant"` da sessão salva e a envia via pipe pelo binário nativo `ai-memory hook`
@@ -2507,8 +2581,12 @@ ai-memory finalize-session --agent hermes --session-id <id>
 ```
 
 O Hermes relata o diretório do seu próprio processo como o `cwd` da carga útil; para um gateway,
-isso é onde quer que o gateway tenha iniciado. O hook roteia por `TERMINAL_CWD`
-em vez disso, a variável pela qual o Hermes exporta `terminal.cwd`, quando ela indica um
+isso é onde quer que o gateway tenha iniciado. Dentro de um gateway, o hook lê
+(somente leitura, até 100 ms) o diretório que o Hermes registrou para aquela sessão
+no `state.db` do perfil e roteia por ele. Se não houver um diretório registrado que
+exista nesta máquina, se ele for só o home do usuário, o home do Hermes ou a raiz do
+sistema de arquivos, ou se o banco tiver outro formato, o hook roteia por `TERMINAL_CWD`,
+a variável pela qual o Hermes exporta `terminal.cwd`, quando ela indica um
 diretório absoluto existente. Um gateway multiplexador atende a todos os perfis a partir
 do processo do perfil padrão e exporta apenas o `terminal.cwd` do perfil
 padrão, de modo que dentro de um gateway a variável é usada apenas para eventos que o
@@ -2532,6 +2610,12 @@ de arquivo ou o `path` de `search_files`. Sem nenhum dos dois, um evento permane
 diretório do processo e, sob `capture_mode = allowlist`, é capturado apenas se
 esse diretório contiver um marcador. Consulte [marker-file.md](marker-file.md) para as
 regras de roteamento.
+
+Quando o Hermes roda em um contêiner sem o binário `ai-memory`, use o
+[plugin provedor de memória](../../companions/ai-memory-hermes/README.md) do próprio
+projeto em vez destes hooks. Ele precisa apenas de acesso HTTP ao servidor e é instalado
+a partir deste repositório até a primeira versão no PyPI. Use um dos dois, porque juntos
+eles capturam cada prompt duas vezes.
 
 O provedor de memória da comunidade [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 também envia prompts e encerramentos de sessão e assume o handoff.
@@ -2802,6 +2886,16 @@ Reinicie o OMP após instalar ou alterar a extensão; extensões são
 carregadas na inicialização. A CLI do ai-memory aceita `--client omp` (ou
 `--client oh-my-pi`) para MCP e `--agent omp` (ou `--agent oh-my-pi`)
 para hooks; ambos visam a superfície nativa de integração `.omp` do OMP.
+
+Para capturar um trecho higienizado da resposta final do agente principal,
+ative `capture_assistant = true` no servidor, reinicie-o, execute
+`ai-memory install-hooks --agent omp --capture-assistant --apply` e reinicie o
+OMP. A extensão usa apenas o texto visível de um `message_end` novo e
+concluído, nunca o histórico repetido em `agent_end.messages`. Ela envia esse
+texto ao hook nativo, que o higieniza antes do spool ou da transmissão. Sem a
+opção, sem uma resposta elegível ou sem o executável nativo, a extensão envia
+apenas os metadados do Stop. Veja acima a dupla opção e as notas de
+privacidade.
 
 O OMP executa subagentes (a ferramenta task, eval `agent()`, clones `/tan`) dentro do seu
 próprio processo e carrega a extensão em cada um. A extensão lê o
@@ -3425,7 +3519,8 @@ O subcomando `serve` também aceita:
 | `--web-ui-dir <path>` | `AI_MEMORY_WEB_UI_DIR` | Serve uma SPA personalizada de `<path>` em vez do navegador integrado. O ai-memory injeta `<base href>` e `<meta name="ai-memory-base-path">` para que a SPA possa construir URLs relativas e chamadas de API sob o prefixo configurado. |
 | `--cors-allow-origin <origin>` | `AI_MEMORY_CORS_ALLOW_ORIGINS` (CSV) | Permite que as origens listadas chamem `/api/v1`. A camada é delimitada apenas a essa rota; `/mcp`, `/hook`, `/admin` e `/web` permanecem bloqueados por origem. |
 | `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Serve as rotas `/management/v1` de inspeção de sessões e de purga de sessões próprias a usuários autenticados no navegador. Desativado por padrão; exige `--transport http`. Consulte [`docs/session-management.md`](session-management.md). |
-| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Permite que usuários autenticados no navegador emitam e revoguem suas próprias chaves de API `aim_` em `/management/v1/credentials`. Desativado por padrão; exige `--transport http`. Consulte [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Permite que usuários autenticados no navegador emitam, renomeiem e revoguem suas próprias chaves de API `aim_` em `/management/v1/credentials`. Desativado por padrão; exige `--transport http`. Consulte [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-oauth` | `AI_MEMORY_ENABLE_OAUTH=true` | Permite que clientes MCP hospedados, como o claude.ai, entrem no `/mcp` com OAuth, cada membro como seu próprio usuário. Exige `[auth] oauth.issuer` e `oauth.client_origins`. Desativado por padrão; exige `--transport http`. Consulte [`docs/oauth.md`](../oauth.md). |
 | `--enable-management-ui` | `AI_MEMORY_ENABLE_MANAGEMENT_UI=true` | Serve o console de gerenciamento renderizado no servidor em `/manage`. Precisa de um build com a feature `management-ui`, então a flag não existe em um build padrão. Consulte [`docs/management-ui.md`](management-ui.md). |
 | `--allow-insecure-no-auth` | _(somente flag)_ | PERIGOSO: permite HTTP sem autenticação em um bind fora do loopback. Prefira `AI_MEMORY_AUTH_TOKEN` ou um bind de loopback. Consulte [Operando sem autenticação](#operando-sem-autenticação). |
 | `--allow-insecure-human-auth` | `AI_MEMORY_ALLOW_INSECURE_HUMAN_AUTH=true` | PERIGOSO: permite login humano por HTTP puro em um bind fora do loopback, então senhas, credenciais Bearer e de API, cookies de sessão e dados de memória podem ser interceptados no caminho. Consulte [Bootstrap e recuperação de senha humana](#bootstrap-e-recuperação-de-senha-humana). |
@@ -3485,6 +3580,8 @@ O ai-memory opera em três níveis de intensidade:
 | **+ Reutilização de credenciais Codex** | Os mesmos recursos de LLM usando o login pertencente à CLI do Codex sem copiar ou deter seu token de atualização | `AI_MEMORY_LLM_PROVIDER=codex` + uma CLI do Codex autenticada | Usa sua assinatura do ChatGPT |
 | **+ GitHub Copilot** | Os mesmos recursos de LLM usando uma assinatura do GitHub Copilot | `AI_MEMORY_LLM_PROVIDER=copilot` + `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN` | Usa sua assinatura do Copilot |
 | **+ Assinatura Cursor** | Os mesmos recursos de LLM usando a CLI do Cursor Agent conectada. Somente leitura `--mode ask`; não passa `--yolo` | `AI_MEMORY_LLM_PROVIDER=cursor` + `agent` no `PATH` (ou `AI_MEMORY_CURSOR_AGENT`) | Usa sua assinatura do Cursor |
+| **+ Créditos Google Cloud** | Os mesmos recursos de LLM com Gemini pelo Vertex AI, cobrados em um projeto do Google Cloud para que os créditos do Cloud o paguem | `AI_MEMORY_LLM_PROVIDER=vertex` + `gcloud auth application-default login` (ou `GOOGLE_APPLICATION_CREDENTIALS`) + `GOOGLE_CLOUD_PROJECT` | Cobrado no seu projeto do Google Cloud |
+| **+ Créditos AWS** | Os mesmos recursos de LLM com qualquer modelo de chat do Bedrock (Claude, Nova, Llama, Mistral, …), cobrados em uma conta AWS para que os créditos da AWS o paguem | `AI_MEMORY_LLM_PROVIDER=bedrock` + `AWS_BEARER_TOKEN_BEDROCK` (uma chave de API do Bedrock) + `AWS_REGION` | Cobrado na sua conta AWS |
 | **+ Reranking por LLM** | No máximo uma passada de relevância sobre até 30 candidatos delimitados de busca de projeto/escopos; a ordem normal é preservada em respostas inválidas, falhas, com tempo limite esgotado ou saturação de concorrência | `AI_MEMORY_RERANKER=llm` + qualquer provedor LLM configurado | Uma chamada de LLM por consulta elegível, no máximo quatro simultaneamente |
 | **+ Recuperação híbrida** | Adiciona similaridade de cosseno vetorial ao RRF de FTS5 + entidade + grafo. Melhor recall em consultas parafraseadas | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `OPENAI_API_KEY` (ou `EMBEDDING_API_KEY`) | ~$0.0001 / página no backfill |
 
@@ -3502,10 +3599,11 @@ Se você definir apenas o provedor, o ai-memory escolhe um padrão sensato:
 | `AI_MEMORY_LLM_PROVIDER=copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat. O ai-memory armazena um token de usuário do GitHub em `<data_dir>/auth.json`, troca-o por um token de API de curta duração do Copilot e o renova antes de expirar. |
 | `AI_MEMORY_LLM_PROVIDER=cursor` | `cursor-grok-4.6-high` | Assinatura Cursor via `agent --print --mode ask --trust`. Sem chave de API e sem `--yolo`. Este id é "Grok 4.6" em `agent --list-models`. Substitua o binário com `AI_MEMORY_CURSOR_AGENT`. Qualquer outro id dessa lista funciona como `AI_MEMORY_LLM_MODEL`. |
 | `AI_MEMORY_LLM_PROVIDER=gemini` | `gemini-3.5-flash` | Opção hospedada do Google com um nível gratuito generoso. O ai-memory desativa o raciocínio dinâmico padrão do Gemini 3.5 Flash para que tokens de pensamento ocultos não truncem JSON estrito. Defina `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`). |
+| `AI_MEMORY_LLM_PROVIDER=vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini pelo Vertex AI, cobrados em um projeto do Google Cloud (os créditos do Cloud se aplicam; não cobrem o AI Studio). Autentica com `gcloud auth application-default login` ou uma chave de conta de serviço em `GOOGLE_APPLICATION_CREDENTIALS`. `GOOGLE_CLOUD_PROJECT` escolhe o projeto e `GOOGLE_CLOUD_LOCATION` a região (padrão `global`). Veja [Provedores de LLM](llm-providers.md). |
+| `AI_MEMORY_LLM_PROVIDER=bedrock` | `global.openai.gpt-6-luna` | Amazon Bedrock pela API Converse, cobrado em uma conta AWS. O GPT-6 Luna por seu perfil de inferência global é o padrão de baixo custo; qualquer modelo Converse ou perfil de inferência funciona como `AI_MEMORY_LLM_MODEL`, como `global.anthropic.claude-haiku-5-5`. Autentica com uma chave de API do Bedrock em `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` escolhe a região. Veja [Provedores de LLM](llm-providers.md). |
 | `AI_MEMORY_LLM_PROVIDER=opencode` | `mimo-v2.6-flash` | API em nuvem do [OpenCode](https://opencode.ai). O padrão é o endpoint **Go**, `opencode.ai/zen/go/v1`, um subconjunto de modelos otimizado para custos. Modelos Responses publicados, incluindo GPT-5.6 Luna e GPT-6 Luna, usam `/responses`; modelos Claude e Qwen Messages compatíveis usam `/messages`. MiniMax M3/M2.7 e Qwen3.8 Max usam Messages no Go e Chat Completions no Zen; modelos Go Muse Contributor usam Responses. Alterar a URL base seleciona novamente o transporte e preserva as configurações da requisição. Consulte as tabelas de endpoints do [Go](https://opencode.ai/docs/go/#endpoints) e [Zen](https://opencode.ai/docs/zen/#endpoints). Para o catálogo completo do **Zen**, defina `AI_MEMORY_LLM_BASE_URL=https://opencode.ai/zen/v1` mais um `AI_MEMORY_LLM_MODEL` dele, como `claude-sonnet-5-5`; o id do modelo padrão é o do Go. As requisições identificam o ai-memory por versão e reutilizam um cabeçalho de sessão em tentativas relacionadas. Ambos os endpoints aceitam `OPENCODE_API_KEY` (chave de `opencode.ai/auth`). Alias: `opencode-zen` (histórico); ele seleciona o Go como os outros, e o endpoint é escolhido pela URL base, não pelo alias, sem troca automática de produto de faturamento. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` | `text-embedding-3-small` (1536-dim) | 5× mais econômico do que `-3-large` com perda marginal de recall. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://openrouter.ai/api/v1` | `openai/text-embedding-3-small` via [OpenRouter](https://openrouter.ai) | Usa `EMBEDDING_API_KEY`, caso contrário reutiliza `LLM_API_KEY` ou `OPENAI_API_KEY`, com o cliente de embedding compatível com a OpenAI. |
-| `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://api.orcarouter.ai/v1` | `openai/text-embedding-3-small` via [OrcaRouter](https://www.orcarouter.ai) | Usa `EMBEDDING_API_KEY`, caso contrário reutiliza `LLM_API_KEY`, com o cliente de embedding compatível com a OpenAI. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=voyage` | `voyage-3` (1024-dim) | Recomendação atual de uso geral da Voyage. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=google` / `gemini` | `gemini-embedding-001` (768-dim) | Embeddings hospedados pelo Google via `embedContent`. Defina `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`). |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai-compat` | sem padrão; defina o modelo, dimensão e base URL explicitamente | Mecanismos auto-hospedados (Ollama, LM Studio, vLLM). Sem chave por padrão; `EMBEDDING_API_KEY`, ou `LLM_API_KEY`, é enviada como um token bearer quando presente (gateways). Exemplo: `AI_MEMORY_EMBEDDING_BASE_URL=http://localhost:11434/v1`, `AI_MEMORY_EMBEDDING_MODEL=nomic-embed-text`, `AI_MEMORY_EMBEDDING_DIM=768`. Mudar uma configuração existente de `openai`+base-URL para `openai-compat` altera a tripla `{provider, model, dim}` armazenada, portanto execute `ai-memory embed --force` para recriar os embeddings. Modelos assimétricos exigem `AI_MEMORY_EMBEDDING_QUERY_PREFIX` / `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX`, por exemplo, `nvidia/Nemotron-3-Embed-1B-BF16` espera `query: ` / `passage: `. Consulte [`docs/llm-providers.md`](llm-providers.md) para isso e para Qwen3-Embedding/E5 com ajuste de instruções, que necessitam de um formato diferente (somente consulta). |
@@ -3758,195 +3856,14 @@ modelos Gemini 2.5 (`0` para `none` em Flash/Flash-Lite, `1024`/`8192`/`24576`
 nos demais casos); deixá-la indefinida mantém `thinkingBudget: 0` em 2.5/3.5/3.8
 Flash não-lite e omite `thinkingConfig` nos demais. Copilot e Cursor ignoram a chave.
 
-[Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) usa o
-mesmo provedor; nenhum provedor de ai-memory específico do Atlas é necessário. Passe sua chave de API
-por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.atlascloud.ai/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.5-flash
--e LLM_API_KEY="$ATLASCLOUD_API_KEY"
-```
-
-Substitua o modelo por outro id de modelo atual do Atlas quando necessário. O ai-memory
-não seleciona um padrão para endpoints de compatibilidade hospedados.
-
-[OrcaRouter](https://www.orcarouter.ai) usa o mesmo provedor; nenhum
-provedor de ai-memory específico do OrcaRouter é necessário. Passe sua chave de API por meio da
-credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.orcarouter.ai/v1
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o
--e LLM_API_KEY=sk-orca-...
-```
-
-Substitua o modelo por outro id de modelo atual do OrcaRouter (mesmo
-formato `provider/model` do OpenRouter, por exemplo `anthropic/claude-sonnet-4.6` ou
-`deepseek/deepseek-v4-flash`) quando necessário.
-
-[Cheaper Inference](https://cheaperinference.com) é um gateway de LLM compatível
-com a OpenAI que anuncia modelos abaixo da tabela de preços de cada laboratório. Ele usa
-o mesmo provedor; nenhum provedor dedicado do ai-memory é necessário.
-Passe sua chave de API por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.cheaperinference.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.4-mini
--e LLM_API_KEY=ci_live_...
-```
-
-Ids de modelo são simples, sem um prefixo `provider/`. Substitua o modelo por
-outro id de modelo atual do Cheaper Inference (por exemplo `claude-haiku-4.5` ou
-`deepseek-v4-flash`) quando necessário. O Cheaper Inference serve apenas modelos de chat
-e não possui endpoint de embeddings; configure embeddings separadamente.
-
-O [API Route](https://www.api-route.com/) também usa o provedor `openai-compat`
-existente. Forneça uma chave do API Route e um ID de modelo do seu
-[catálogo atual](https://www.api-route.com/pricing):
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://global.api-route.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.5
--e LLM_API_KEY="$API_ROUTE_API_KEY"
-```
-
-Substitua `gpt-5.5` pelo ID exato do modelo que você pretende usar. Como em outros
-endpoints de compatibilidade hospedados, nenhum provedor dedicado do ai-memory é necessário.
-Configure embeddings separadamente se o modelo escolhido do API Route não
-fornecer um endpoint de embeddings compatível com a OpenAI.
-
-O [FutureInfra](https://futureinfra.ai/ai/) é um roteador de API de IA compatível
-com a OpenAI e usa o mesmo provedor; nenhum provedor dedicado do ai-memory é necessário.
-Sua base compatível com a OpenAI é `https://futureinfra.ai/v1/ai`. Esse caminho não
-termina em um segmento de versão, portanto passe a URL completa do Chat Completions (o ai-memory
-usa uma URL base que já termina em `/chat/completions` como está). Passe sua chave
-de API por meio da credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://futureinfra.ai/v1/ai/chat/completions
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o-mini
--e LLM_API_KEY="$FUTUREINFRA_API_KEY"
-```
-
-Ids de modelo usam o formato `provider/model`, por exemplo `anthropic/claude-sonnet-4` ou
-`deepseek/deepseek-chat`; `GET https://futureinfra.ai/v1/ai/models` lista os
-ids atuais. Chaves são criadas no
-[console do FutureInfra](https://futureinfra.ai/console/?screen=ai-router). Este
-exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [Standard Compute](https://standardcompute.com) é um gateway de LLM compatível
-com a OpenAI e também usa o provedor `openai-compat` existente. Informe uma
-chave de API do Standard Compute:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
--e AI_MEMORY_LLM_MODEL=standardcompute
--e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
-```
-
-O id de modelo `standardcompute` é roteado: cada requisição segue para um modelo
-capaz dentre os que você habilitou. Para fixar um modelo específico, use um id de
-`GET https://api.stdcmpt.com/v1/models`. Consulte a
-[documentação do Standard Compute](https://docs.standardcompute.com) para detalhes.
-Este exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [LLMTR](https://llmtr.com) é um gateway pré-pago de LLM compatível com a OpenAI
-e também usa o provedor `openai-compat` existente. Crie uma chave em
-https://llmtr.com/dashboard/keys e passe-a pela credencial genérica de
-compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
--e LLM_API_KEY="$LLMTR_API_KEY"
-```
-
-Ids de modelo usam o formato `vendor/model`, por exemplo `qwen/qwen3.8-flash` ou
-`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` é público e lista
-os ids atuais. Alguns modelos dessa listagem suportam apenas a API Responses,
-portanto escolha um cujo `supported_endpoints` inclua `/v1/chat/completions`.
-Este exemplo configura apenas o LLM; configure embeddings separadamente.
-
-O [Morse](https://trymorse.ai/inference) é um gateway de LLM compatível com a
-OpenAI e também usa o provedor `openai-compat` existente. Crie uma chave em
-https://console.trymorse.ai e passe-a pela credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
--e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
--e LLM_API_KEY="$MORSE_API_KEY"
-```
-
-Ids de modelo usam o formato `vendor/model`, por exemplo `z-ai/glm-5.3` ou
-`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` é público e
-lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/inference/docs)
-para detalhes. Este exemplo configura apenas o LLM; configure embeddings
-separadamente.
-
-O [Infer](https://infer.flow7.org) é uma API pré-paga compatível com a OpenAI
-para modelos GPT, Claude, Gemini e Grok e também usa o provedor `openai-compat`
-existente. Crie uma chave em https://infer.flow7.org/app#/keys e passe-a pela
-credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
--e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
--e LLM_API_KEY="$INFER_API_KEY"
-```
-
-Ids de modelo usam o formato `infer/model:route`, por exemplo
-`infer/claude-opus-5-5:low-cost` ou `infer/grok-4.7:official`. O sufixo seleciona
-a rota (`:low-cost`, `:balanced`, `:stable` ou `:official`);
-https://infer.flow7.org/models lista os IDs de modelo atuais. Consulte a
-[documentação do Infer](https://infer.flow7.org/docs) para detalhes. Este exemplo
-configura apenas o LLM; configure embeddings separadamente.
-
-O [Nodecode](https://nodecode.ai) expõe um endpoint de chat compatível com a
-OpenAI e também usa o provedor `openai-compat` existente. Passe sua chave
-`sk-nc-...` pela credencial genérica de compatibilidade:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
--e AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
--e LLM_API_KEY="$NODECODE_API_KEY"
-```
-
-Se a saída de raciocínio ocupar o orçamento de tokens em chamadas estruturadas
-de consolidação em JSON, defina `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`.
-Consulte a [documentação do Nodecode](https://nodecode.ai/docs/cyber) para
-detalhes. Este exemplo configura apenas o LLM; configure embeddings
-separadamente.
-
-O [AssetFeed](https://assetfeed.com/models/embeddings) fornece um endpoint de
-embeddings no formato da OpenAI e funciona com o embedder `openai-compat`. Crie
-uma chave em https://assetfeed.com/api-keys e passe-a por `EMBEDDING_API_KEY`.
-A URL base é o endpoint completo, pois o ai-memory usa uma URL base que já
-termina em `/embeddings` sem modificá-la:
-
-```bash
--e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
--e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
--e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
--e AI_MEMORY_EMBEDDING_DIM=768
--e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
-```
-
-Mantenha `AI_MEMORY_EMBEDDING_DIM=768` (a dimensão padrão de vetor do endpoint;
-o ai-memory não envia um parâmetro de substituição `dimensions`). Consulte a
-[documentação do AssetFeed](https://assetfeed.com/models/embeddings/api) para
-detalhes. Este exemplo configura apenas os embeddings; configure o LLM
-separadamente.
+Qualquer outro serviço compatível com OpenAI, hospedado ou seu, usa as mesmas
+quatro configurações: o provedor, a URL base, um id de modelo do catálogo dele e a
+chave em `LLM_API_KEY`. O ai-memory acrescenta `/chat/completions` a uma URL base
+que termina em um segmento de versão, como `/v1`, e `/v1/chat/completions` a
+qualquer outra. Se o serviço usa um caminho diferente, defina a URL completa
+terminada em `/chat/completions`, que é usada como está. O provedor escolhido
+recebe o conteúdo das sessões que o ai-memory consolida, então escolha um em que
+você confie.
 
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
@@ -4105,7 +4022,7 @@ docker run --rm akitaonrails/ai-memory:latest --help     # full subcommand tree
 | `reset --confirm` | `docker exec` | Limpa dados (recusa enquanto processos irmãos estiverem ativos) |
 | `generate-auth-token` | `docker run --rm` | Imprime um token bearer hexadecimal aleatório |
 | `user add-human` / `list` / `reset-password` / `disable` / `enable` / `patch` | `docker exec` ou binário nativo | Identidades humanas e senhas temporárias; nunca emite uma chave de API |
-| `api-key add` / `list` / `rotate` / `revoke` | `docker exec` ou binário nativo | Credenciais de máquina nativas `aim_`, mais as chaves `legacy-user-token` deixadas pelo `user add` do 1.x (removido no 3.0) |
+| `api-key add` / `list` / `rename` / `rotate` / `revoke` | `docker exec` ou binário nativo | Credenciais de máquina nativas `aim_`, mais as chaves `legacy-user-token` deixadas pelo `user add` do 1.x (removido no 3.0) |
 | `auth login openai-oauth` | mesmo volume de dados que o servidor | Armazena um token de atualização OAuth do ChatGPT/Codex para o provedor LLM opcional `openai-oauth` |
 | `auth login copilot` | mesmo volume de dados que o servidor | Armazena um token do GitHub para o provedor LLM opcional `copilot` |
 | `auth login oidc-device` | mesmo diretório de dados de desenvolvedor que os hooks nativos e comandos CLI de cliente leve | Armazena um token de dispositivo OIDC por desenvolvedor para autenticação de hook nativo e autenticação de fallback de CLI HTTP |
@@ -4368,7 +4285,8 @@ ambiente, portanto remova-o para manter o texto puro fora do ambiente do process
 
 ```bash
 # At least 12 characters. Must not equal the root bearer, actor-proxy bearer,
-# or recovery token, and must not use an `ams_`/`aim_`/`amk_` prefix.
+# or recovery token, and must not use an `ams_`/`aim_`/`amk_`/`amc_`/`amo_`/`amr_`
+# prefix.
 export AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD='choose-a-long-password'
 docker compose up -d   # or: ai-memory serve
 unset AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD

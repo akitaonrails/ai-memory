@@ -22,6 +22,7 @@ mod document;
 mod mcp;
 #[cfg(test)]
 mod test_http;
+mod xlsx_dates;
 
 const IMPORT_VERSION: &str = "omc-wiki-v1";
 const CONVERSATION_IMPORT_VERSION: &str = "external-conversation-v1";
@@ -1481,8 +1482,7 @@ fn plan_omc_wiki(
         bail!("--dir must be a directory");
     }
     let manifest = manifest_out.and_then(|path| path.canonicalize().ok());
-    let mut planned = Vec::new();
-    let mut destinations: HashMap<String, String> = HashMap::new();
+    let mut planned: Vec<PlannedPage> = Vec::new();
     for entry in WalkDir::new(&root)
         .min_depth(1)
         .max_depth(1)
@@ -1516,11 +1516,10 @@ fn plan_omc_wiki(
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow!("invalid filename"))?;
-        let dest = format!("omc/{}.md", slugify(stem));
+        // Redact before slugging, as document import does, so a credential
+        // in a note's file name never reaches the wiki path or git history.
+        let dest = format!("omc/{}.md", slugify(&sanitize_external_text(stem)));
         validate_destination_path(&dest)?;
-        if let Some(other) = destinations.insert(dest.clone(), rel.clone()) {
-            bail!("duplicate destination path collision: {other} and {rel} both map to {dest}");
-        }
         planned.push(PlannedPage {
             source_path: rel,
             source_sha256,
@@ -1538,7 +1537,40 @@ fn plan_omc_wiki(
             },
         });
     }
+    separate_shared_destinations(&mut planned)?;
     Ok(planned)
+}
+
+/// Give each page its own destination.
+///
+/// `slugify` keeps only ASCII letters and digits, so names such as `会議.md`
+/// and `設計.md` share one slug. Those get a digest of the file name, and only
+/// when they collide, so a page that has its slug to itself keeps the path an
+/// earlier import wrote. Names that differ only in ASCII case or punctuation
+/// are still refused.
+fn separate_shared_destinations(planned: &mut [PlannedPage]) -> Result<()> {
+    let mut sharing: HashMap<String, usize> = HashMap::new();
+    for page in planned.iter() {
+        *sharing.entry(page.destination_path.clone()).or_default() += 1;
+    }
+    let mut destinations: HashMap<String, String> = HashMap::new();
+    for page in planned.iter_mut() {
+        let lost_letters = page
+            .source_path
+            .chars()
+            .any(|c| c.is_alphanumeric() && !c.is_ascii());
+        if lost_letters && sharing[&page.destination_path] > 1 {
+            let digest = sha256_hex(page.source_path.as_bytes());
+            let slug = page.destination_path.trim_end_matches(".md");
+            page.destination_path = format!("{slug}-{}.md", &digest[..8]);
+            page.request.path.clone_from(&page.destination_path);
+        }
+        let (dest, rel) = (&page.destination_path, &page.source_path);
+        if let Some(other) = destinations.insert(dest.clone(), rel.clone()) {
+            bail!("duplicate destination path collision: {other} and {rel} both map to {dest}");
+        }
+    }
+    Ok(())
 }
 
 fn normalize_tier(tier: Option<&str>) -> Result<String> {
@@ -1650,13 +1682,10 @@ fn yaml_tags(map: &YamlMap) -> Vec<String> {
     }
 }
 fn first_h1(body: &str) -> Option<String> {
-    first_h1_line(body)
-        .map(str::trim)
-        .map(str::to_owned)
-        .filter(|s| !s.is_empty())
+    first_h1_line(body).map(str::to_owned)
 }
 
-/// The text after `# ` on the first H1 line outside fenced code. Inside a
+/// The text of the first H1 line outside fenced code. Inside a
 /// fence a `# ` line is a shell or Python comment; fences follow CommonMark
 /// as the server's `derive_title` reads them (a run of 3+ backticks or
 /// tildes indented at most 3 spaces, closed by a bare run of the same glyph
@@ -1689,12 +1718,41 @@ fn first_h1_line(body: &str) -> Option<&str> {
             }
         }
         if fence.is_none()
-            && let Some(rest) = line.strip_prefix("# ")
+            && let Some(title) = atx_h1_title(line)
         {
-            return Some(rest);
+            return Some(title);
         }
     }
     None
+}
+
+/// Extract the text of a CommonMark §4.2 ATX H1 heading line.
+///
+/// Accepts 0–3 leading ASCII spaces, a single `#` followed by a space or tab,
+/// and strips an optional closing `#` sequence preceded by a space or tab.
+/// Mirrors the server's `ai_memory_wiki::atx_h1_title`, so an imported page
+/// gets the title the server would derive.
+fn atx_h1_title(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let after_hash = line[leading_spaces..].strip_prefix('#')?;
+    let after_delim = after_hash
+        .strip_prefix(' ')
+        .or_else(|| after_hash.strip_prefix('\t'))?;
+    let content = after_delim.trim();
+    let without_closing = content.trim_end_matches('#');
+    let title = if without_closing.len() == content.len() {
+        content
+    } else if without_closing.is_empty() {
+        return None;
+    } else if without_closing.ends_with([' ', '\t']) {
+        without_closing.trim_end()
+    } else {
+        content
+    };
+    (!title.is_empty()).then_some(title)
 }
 
 fn validate_source_rel(rel: &str) -> Result<()> {
@@ -2290,6 +2348,26 @@ mod tests {
         assert_eq!(inline.title.as_deref(), Some("After"));
     }
 
+    /// The same H1 forms the server's `derive_title` accepts (#3073).
+    #[test]
+    fn title_follows_commonmark_atx_h1_rules() {
+        for (body, expected) in [
+            ("   # Indented H1\n", Some("Indented H1")),
+            ("#\tTab After Hash\n", Some("Tab After Hash")),
+            ("# Title with Closing ###   \n", Some("Title with Closing")),
+            ("# C#\n", Some("C#")),
+            ("# ###\n# Real Title\n", Some("Real Title")),
+            ("    # Indented code\n", None),
+            ("#hashtag\n", None),
+        ] {
+            assert_eq!(
+                parse_markdown(body).unwrap().title.as_deref(),
+                expected,
+                "{body:?}"
+            );
+        }
+    }
+
     /// A frontmatter-only page whose closing fence ends the file with no
     /// final newline, which the server's parser has accepted since #1402.
     #[test]
@@ -2398,6 +2476,22 @@ mod tests {
         assert_eq!(pages[0].destination_path, "omc/note.md");
     }
 
+    /// A credential in a note's file name stays out of the wiki path, as it
+    /// does for document import (#3269); an ordinary name keeps its slug.
+    #[test]
+    fn omc_destination_paths_redact_file_name_credentials() {
+        let td = tempdir().unwrap();
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        write(td.path(), &format!("notes-{token}.md"), "# Leaky");
+        write(td.path(), "plain note.md", "# Plain");
+        let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
+        let mut paths: Vec<_> = pages.iter().map(|p| p.destination_path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[1], "omc/plain-note.md");
+        assert!(!paths[0].contains("1234567890"), "{}", paths[0]);
+    }
+
     #[test]
     fn path_traversal_rejected() {
         assert!(validate_source_rel("../x.md").is_err());
@@ -2468,6 +2562,31 @@ mod tests {
                 .to_string()
                 .contains("collision")
         );
+    }
+
+    #[test]
+    fn names_that_differ_only_in_non_ascii_letters_import_apart() {
+        let plan = |names: &[&str]| {
+            let td = tempdir().unwrap();
+            for name in names {
+                write(td.path(), name, "# T");
+            }
+            let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
+            for page in &pages {
+                assert_eq!(page.destination_path, page.request.path);
+            }
+            pages
+                .into_iter()
+                .map(|page| (page.source_path, page.destination_path))
+                .collect::<HashMap<_, _>>()
+        };
+        let pages = plan(&["会議.md", "設計.md", "acme 会議.md", "acme.md"]);
+        let distinct: std::collections::HashSet<_> = pages.values().collect();
+        assert_eq!(distinct.len(), 4, "{pages:?}");
+        assert_eq!(pages["acme.md"], "omc/acme.md");
+        assert!(pages["会議.md"].starts_with("omc/page-"), "{pages:?}");
+        // Alone, a name keeps the path earlier imports wrote.
+        assert_eq!(plan(&["会議.md"])["会議.md"], "omc/page.md");
     }
 
     #[test]

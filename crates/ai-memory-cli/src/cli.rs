@@ -824,7 +824,7 @@ pub struct HandoffsArgs {
     /// Maximum handoffs to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=500))]
     pub limit: u16,
-    /// Emit JSON instead of the human listing.
+    /// Emit the handoff list or expiration report as JSON.
     #[arg(long)]
     pub json: bool,
     /// Expire every open handoff in the scope instead of listing them.
@@ -1462,6 +1462,8 @@ pub enum ApiKeyCommand {
     Add(ApiKeyAddArgs),
     /// List native API credentials (metadata only; secrets are never shown).
     List(ApiKeyListArgs),
+    /// Change a credential's label. The secret does not change.
+    Rename(ApiKeyRenameArgs),
     /// Replace the secret. The previous plaintext 401s immediately.
     Rotate(ApiKeyRotateArgs),
     /// Revoke the credential. Idempotent.
@@ -1486,6 +1488,19 @@ pub struct ApiKeyAddArgs {
 #[derive(Debug, Args)]
 pub struct ApiKeyListArgs {
     /// Emit the response as JSON instead of a human-readable table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `api-key rename`.
+#[derive(Debug, Args)]
+pub struct ApiKeyRenameArgs {
+    /// Credential id to rename.
+    pub id: String,
+    /// New label, 1 to 128 characters.
+    #[arg(long)]
+    pub label: String,
+    /// Emit the response as JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
 }
@@ -3852,7 +3867,7 @@ pub struct InstallHooksArgs {
     pub project_strategy: Option<ProjectStrategyArg>,
     /// Capture a sanitized excerpt of the assistant's final turn through the
     /// native Stop hook. Supported for Claude Code, Codex, OpenCode 2,
-    /// Antigravity CLI, Junie, and Pi on a native platform. The server must also set
+    /// Antigravity CLI, Junie, OMP, and Pi on a native platform. The server must also set
     /// `capture_assistant = true`. A bare re-apply preserves an existing
     /// opt-in. Default off.
     #[arg(long)]
@@ -4038,11 +4053,17 @@ pub struct ServeArgs {
     #[arg(long, env = "AI_MEMORY_ENABLE_SESSION_MANAGEMENT")]
     pub enable_session_management: bool,
 
-    /// Let signed-in browser users issue and revoke their own `aim_` API keys
-    /// under `/management/v1/credentials`. Off by default; requires
+    /// Let signed-in browser users issue, rename and revoke their own `aim_`
+    /// API keys under `/management/v1/credentials`. Off by default; requires
     /// `--transport http`.
     #[arg(long, env = "AI_MEMORY_ENABLE_SELF_SERVICE_KEYS")]
     pub enable_self_service_keys: bool,
+
+    /// Let MCP clients sign in to `/mcp` with OAuth, using
+    /// `[auth] oauth.issuer` and `oauth.client_origins`. Off by default;
+    /// requires `--transport http`.
+    #[arg(long, env = "AI_MEMORY_ENABLE_OAUTH")]
+    pub enable_oauth: bool,
 
     /// Transport to expose the MCP server on.
     #[arg(long, value_enum, default_value_t = TransportKind::Stdio)]
@@ -4314,6 +4335,26 @@ mod tests {
             panic!("serve")
         };
         assert!(args.enable_self_service_keys);
+    }
+    #[test]
+    fn oauth_is_runtime_opt_in() {
+        let parsed = Cli::try_parse_from(["ai-memory", "serve"]).unwrap();
+        let Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        assert!(!args.enable_oauth);
+        let parsed = Cli::try_parse_from([
+            "ai-memory",
+            "serve",
+            "--transport",
+            "http",
+            "--enable-oauth",
+        ])
+        .unwrap();
+        let Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        assert!(args.enable_oauth);
     }
     use super::*;
     use clap::{CommandFactory, Parser};

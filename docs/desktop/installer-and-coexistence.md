@@ -61,7 +61,7 @@ here.
 | OS | Formats | Notes |
 | --- | --- | --- |
 | macOS | `.dmg` (drag-install), `.pkg`, Homebrew cask | Gatekeeper: Developer ID + hardened runtime + notarize/staple (RFC #878 cost analysis stands); Swift companion currently ships un-notarized |
-| Windows | NSIS or MSI (WiX) via Tauri; winget | MSIX optional; AppContainer path quirks for Claude Desktop config already handled by `install-mcp`; Authenticode signing (RFC #878: SignPath Foundation free for OSS) |
+| Windows | NSIS or MSI (WiX) via Tauri; winget | MSIX optional; AppContainer path quirks for Claude Desktop config already handled by `install-mcp`; Authenticode signing (RFC #878: SignPath Foundation free for OSS; the [CI design](../design-windows-code-signing.md) covers the release exe first) |
 | Linux | `.deb`, `.rpm`, AppImage; AUR (we already ship AUR assets in `packaging/aur/`); Flatpak is **problematic** (sandbox vs loopback server + hook execution into arbitrary agent configs; needs portal work, so defer) | systemd user unit from `packaging/systemd/`; sysusers/tmpfiles assets exist |
 
 ## 3. Coexistence with the existing CLI (the hard constraints)

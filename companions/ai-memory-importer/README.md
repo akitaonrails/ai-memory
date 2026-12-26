@@ -20,7 +20,8 @@ only on platforms without a prebuilt asset.
 The original importer supports oh-my-claudecode / OMC flat Markdown wiki
 directories. It reads only top-level `*.md` files, skips `index.md` and
 `session-log-*` by default, and writes deterministic destination paths under
-`omc/<slug>.md`.
+`omc/<slug>.md`. File names that share a slug because it drops their non-ASCII
+letters get a digest suffix, `omc/<slug>-<hash>.md`.
 
 ### Generic external conversations
 
@@ -168,11 +169,17 @@ stubs for them.
 
 ### claude-mem SQLite
 
-`claude-mem --mapping <mapping.json>` reads claude-mem's local SQLite database
-(`~/.claude-mem/claude-mem.db`, or `--database <path>`). It imports only the
-model-produced observations and session summaries. Raw tool calls and event
-payloads are never read. Observation types `sensitive` and `security_alert`
-are skipped and counted without copying their bodies into the manifest;
+`claude-mem --mapping <mapping.json>` reads the SQLite file named by
+`--database <path>`. Without that flag, it looks for `claude-mem.db` where
+claude-mem keeps it: in `CLAUDE_MEM_DATA_DIR`, else in the
+`CLAUDE_MEM_DATA_DIR` that `~/.claude-mem/settings.json` names, else in
+`~/.claude-mem`. A leading `~/` expands to the home directory
+(`%USERPROFILE%` on Windows). Only that one value is read from the settings
+file, which also holds claude-mem's API keys.
+It imports only the model-produced observations and
+session summaries. Raw tool calls and event payloads are never read.
+Observation types `sensitive` and `security_alert` are skipped and counted
+without copying their bodies into the manifest;
 `security_note` is retained as an ai-memory `gotcha`.
 
 The mapping format follows `agentmemory-export`: `projects` maps claude-mem's
@@ -231,6 +238,15 @@ stored page, read through `memory_read_page`, which returns at most 64,000
 characters of a body; a page longer than that cannot be compared, so its
 rerun fails with that reason instead of being reported as present.
 
+A rerun also stops when the page is an import of the same file whose text
+differs from what the run would write. This happens when the server redacted
+something in the text, when an older importer release redacted differently, when
+`--title` changed, or when someone edited the page. Nothing is replaced and
+nothing is lost: the document is already imported, and you can leave the page
+as it is. To write it again, delete the page with the `ai-memory delete-page`
+command the error prints and rerun the import. A document the server redacts
+stops every later rerun this way.
+
 This is text extraction, not a media pipeline. Image-only PDFs need OCR before
 import. Images, raw audio/video, and proprietary media transcription are not
 supported; provide a completed VTT or SRT transcript instead. The original
@@ -244,10 +260,18 @@ DOCX carriage returns and formatted PPTX breaks. Both ordinary and
 positional DOCX tabs become tab characters. Paired XML start/end tags and
 self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
+In DOCX and PPTX tables, a blank cell keeps its tab separator before
+the next value, including when the cell itself is self-closing or the
+cell contains an empty paragraph. Paragraphs and line breaks within
+cells containing text are preserved.
+PPTX speaker notes omit automatically generated slide numbers.
 When a DOCX or PPTX file stores several versions of a text box in
 `mc:AlternateContent`, the importer keeps the first version with text.
 This avoids duplicate paragraphs and preserves the fallback text when
 the first version is a picture.
+
+For DOCX text with ruby annotations, the importer keeps the base text and
+omits the pronunciation guides so words remain searchable.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
 A blank cell that the workbook omitted stays in its column when the gap is
@@ -257,21 +281,34 @@ Cells without an explicit address occupy the next column, starting at A in
 each row.
 An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
+A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
+A date or time cell reads as `2026-12-25`, `2026-12-25 14:30:00` or `14:30:00`,
+whatever date format the sheet uses. Durations count past 24 hours. Dates before
+March 1900 stay the numbers the file stores, because spreadsheet applications
+disagree about them.
+A shared-string cell with no value stays blank in its column. A nonempty
+index must still point to an entry in the shared-string table.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
 part alongside numbered worksheet parts.
 
 XLSX worksheet and PPTX slide relationship IDs accept any prefix bound to the
 Office relationship namespace, including the Transitional and Strict variants.
 PPTX imports follow the presentation's slide order when the deck contains
-PowerPoint sections.
+PowerPoint sections. They accept the Open XML SDK's unnumbered
+`ppt/slides/slide.xml` and `ppt/notesSlides/notesSlide.xml` alongside numbered
+slide and notes parts.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
 between cues. WebVTT skips comments, styles, and regions. When the next line
 contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
 and the importer keeps the spoken text.
+For WebVTT ruby annotations, the importer keeps the base text and skips
+the pronunciation in `<rt>` so words remain searchable.
 WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
+SRT position and style blocks that start with `{\`, such as `{\an8}` and
+`{\i1}`, are dropped; other text in braces stays in the transcript.
 
 ## Safety contract
 
@@ -339,9 +376,14 @@ character references retain their original spelling.
   ordinary 30-day key TTL. A timer may rerun the same source indefinitely:
   unchanged events stay deduplicated and only new messages are written. Keys
   written by an older importer are upgraded to retained in place on the first
-  re-import, so upgrading does not re-duplicate the transcript. New messages
-  rotate the terminal `session-end` key so the server runs `ReEnd` to refresh
-  the session summary and supersede any prior unclaimed auto-handoff.
+  re-import, so upgrading does not re-duplicate the transcript. The key also changes
+  when an importer release redacts a message differently. Importing a
+  conversation again that 3.7.5 or older imported stores a second copy of each
+  message holding a credential shape that release missed, such as
+  `DB_PASSWORD=…`; its other messages are recognized. The second copy is
+  redacted like the first, and later reruns are recognized. New messages rotate
+  the terminal `session-end` key so the server runs `ReEnd` to refresh the
+  session summary and supersede any prior unclaimed auto-handoff.
 - A live conversation import delivers ordered `/hook/batch` chunks of up to 256
   events with `session-end` last (`--no-handoff` appends `auto_handoff=0` when
   automatic handoffs are unwanted). If the server accepts only a prefix, the

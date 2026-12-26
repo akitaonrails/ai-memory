@@ -109,6 +109,8 @@ session the only one that can claim the message:
   registered session you can see in the recipient project`), and nothing is
   queued. The refusal does not tell you which of those it was, so `to_session`
   cannot be used to find out what session ids exist.
+- An empty or whitespace-only `to_session` is refused too, and nothing is
+  queued. Omit the field (or send `null`) for shared mail.
 - With `to_agent` as well, the session must be of that harness.
 - Only that session can pop the message, by queue or by `message_id`. A
   session-aware client pops as its own session without passing anything, and
@@ -126,6 +128,11 @@ Messages sent before 3.8 have no session address and are claimed exactly as
 before. A message addressed to a session that is later deleted stays queued
 and unclaimable until its sender cancels it; it never falls back to shared
 mail.
+
+`/messages/send` returns the address it stored as `to_session`, and the CLI
+checks it. An older server ignores the field and queues mail any session can
+pop, so the CLI then exits with an error naming the queued message and the
+`message cancel` command that retracts it.
 
 ### Addressing an environment
 
@@ -258,10 +265,10 @@ operator cannot read your receipt even by naming your session.
 Many messages are status notices that go stale within hours ("main is now
 `<sha>`", "the review finished"). Set `expires_at` on `memory_message_send`
 (CLI `--expires-at`, `/messages/send` `expires_at`) to end delivery at a given
-instant. It takes the same values as a page's `expires_at`: an RFC 3339
-instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. The value
-must be in the future; a past or unparseable one is refused and nothing is
-queued.
+instant. Like a page, it accepts an RFC 3339
+instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. Include
+`Z` or a numeric offset whenever you give a time, for example
+`2030-06-30T12:00:00-03:00`. A past or invalid expiry queues nothing.
 
 From that instant the message:
 
@@ -466,8 +473,24 @@ scheduled empty-project cleanup. The command uses the root-only
 `POST /admin/messages/purge` route.
 
 The CLI resolves the current project as the sender/reader scope, the same way
-`ai-memory handoffs` does. Its message text caps count Unicode characters after
-secret scrubbing.
+`ai-memory handoffs` does. The server caps the body at 8,000 Unicode
+characters, the subject at 200 and evidence at 1,000 after secret scrubbing.
+When a field is cut, `message send` still queues the message and reports its
+original and stored lengths. The stored count includes the trailing ellipsis.
+Send any missing text separately.
+
+Only when a field was cut, `message send --json` and `POST /messages/send`
+include `truncated: true` and a `truncated_fields` entry for each affected
+field with `original_chars` and `stored_chars`. Older servers omit these
+fields even when they truncate the message.
+
+`message pop` rejects an empty or whitespace-only `--agent` before claiming
+mail. Omit the flag to pop without specifying an agent.
+
+If stdout is closed when `message pop` claims a message, for example because
+the reading end of a pipe has exited, the CLI writes the message to stderr and
+exits with status 1 and the message id. The server has already claimed it, so
+that output is the only copy.
 
 `ai-memory message list` shows 50 pending messages by default and up to
 200 with `--limit`. To read the next page from the shell, use
@@ -684,6 +707,11 @@ that one message. It goes only in the request header and is cleared whether the
 send succeeds or fails. It is never saved in a cookie, a URL or browser
 storage. Existing human sessions use their normal CSRF authentication and do
 not show the field.
+
+The composer and the inline editor accept up to 200 Unicode code points in
+the subject and 8,000 in the body. A character such as 📬 counts once. If
+you paste more than the limit, the field keeps the entire draft and the
+browser blocks sending or saving until you shorten it.
 
 The destination harness is stored as `to_agent`. A matching agent claims the
 message with `memory_message_pop`, passing `agent: "codex"` for example when

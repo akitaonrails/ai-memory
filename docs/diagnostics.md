@@ -16,3 +16,8 @@ and `wiki_format` fields. Queue depth shows whether writes are falling
 behind; wiki format includes migration state and any pre-migration backup
 still on disk. These fields are omitted when an older server does not
 report them.
+
+When the server reports file path indexing outcomes, `status --json` keeps
+all twelve `ingest.file_path_*` counters, including zeros. Compare snapshots
+with the same `ingest.started_ms` value to measure changes within one server
+process. Older servers can omit these fields.

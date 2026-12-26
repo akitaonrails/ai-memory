@@ -1,5 +1,5 @@
 {
-  "_comment": "Portable home-route grammar and selector contract shared by native Rust, POSIX shell, PowerShell, generated TypeScript, and OpenClaw runtime tests. Tokens {{HOME}} and {{LONG_513}} are expanded by each test harness. Generated cases describe bounded expansions without storing oversized fixtures.",
+  "_comment": "Portable home-route grammar and selector contract shared by native Rust, POSIX shell, PowerShell, generated TypeScript, OpenClaw and Hermes plugin runtime tests. Tokens {{HOME}} and {{LONG_513}} are expanded by each test harness. Generated cases describe bounded expansions without storing oversized fixtures.",
   "cases": [
     {
       "name": "identity_precedes_path",

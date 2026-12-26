@@ -178,6 +178,7 @@ impl TranscriptCapture {
     /// one. A record the exporter skipped as oversized could have been one of
     /// the turn's calls, so its marker counts as an orphan call there and an
     /// id-less result of that turn fails closed with it.
+    #[cfg(test)]
     pub(crate) fn decide(&self, events: &[NewWorkstreamEvent]) -> Vec<EventCapture> {
         let mut state = self.session_state();
         self.decide_stateful(&mut state, events)

@@ -132,6 +132,7 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | macOS | Supported |
 | Windows via WSL2 | Supported |
 | Native Windows | Experimental |
+| Android (Termux) | Experimental |
 | Claude Code | Supported |
 | Codex | Supported |
 | Command Code | Supported |
@@ -420,7 +421,7 @@ docker run -d --name ai-memory \
 # 3. Wire your agent CLI in two commands. The wrapper takes care of
 #    mounts and each client's config-path detection. Re-run with
 #    `--agent codex`, `--agent command-code`, `--agent devin`, `--agent opencode`, `--agent gemini-cli`,
-#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent mcode`, `--agent omp`,
+#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent mcode`, `--agent junie`, `--agent omp`,
 #    `--agent oh-my-pi`, `--client cursor`,
 #    `--client gemini-cli`, `--client grok`, `--client kiro-cli`,
 #    `--client cline`, `--client freebuff`, etc.
@@ -534,7 +535,7 @@ cap the matching results. Workstreams from other repositories or worktrees
 are left out unless you pass `--all`, which lists every linked checkout (the
 current one first); `continue` still resumes the newest linked checkout from
 anywhere. Listing reads Git identity only; it does not scan the working tree
-with `git status` before showing the picker. Full checkpoints are still captured
+before showing the picker. Full checkpoints are still captured
 when launching the selected workstream.
 
 Auto-wiring is on by default; opt out with `ai-memory run --no-autowire` or
@@ -711,8 +712,8 @@ Two opt-in HTTP surfaces build on the same browser sign-in, and both are off
 by default. `serve --enable-session-management` lets signed-in users inspect
 sessions and purge the ones they own
 ([`docs/session-management.md`](docs/session-management.md)).
-`serve --enable-self-service-keys` lets them issue and revoke their own `aim_`
-API keys ([`docs/self-service-keys.md`](docs/self-service-keys.md)).
+`serve --enable-self-service-keys` lets them issue, rename and revoke their
+own `aim_` API keys ([`docs/self-service-keys.md`](docs/self-service-keys.md)).
 
 ## Security
 
@@ -745,6 +746,12 @@ The full model is in [`docs/security.md`](docs/security.md),
 identity/SSO, and offline-install questions specifically, see
 [`DATA_HANDLING.md`](DATA_HANDLING.md), [`docs/sso.md`](docs/sso.md), and
 [`docs/airgapped-install.md`](docs/airgapped-install.md).
+
+### Code signing policy
+
+Releases are not code signed yet. The plan for Windows, who approves a signed
+release, and the privacy policy are in
+[`docs/code-signing-policy.md`](docs/code-signing-policy.md).
 
 ## LLM providers
 
@@ -811,6 +818,7 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/auto-scope.md`](docs/auto-scope.md) | `[auto_scope]` modes for shared servers: the default `per_actor` isolation, session-aware `per_session` isolation, and the pre-v1.39 `single` slot. |
 | [`docs/macos.md`](docs/macos.md) | macOS install paths: menu bar app, native release tarball, source build, Docker wrapper, launchd, and current limitations. |
 | [`docs/windows.md`](docs/windows.md) | Windows install modes: full WSL2, native Windows with Docker Desktop, prebuilt native release zip, native source builds, and caveats. |
+| [`docs/code-signing-policy.md`](docs/code-signing-policy.md) | Code signing policy: current status (unsigned), roles, privacy policy, system changes and uninstall. |
 | [`docs/mcp-install.md`](docs/mcp-install.md) | Per-client MCP and lifecycle notes, handoff-injection limits, and community bridge guidance. |
 | [`docs/programmatic-memory.md`](docs/programmatic-memory.md) | Use ai-memory from any tool: MCP write/query/handoff calls, scope rules and incremental reads. |
 | [`docs/deploy.md`](docs/deploy.md) | Homelab deploy: bin/deploy, bearer-token auth, pointers to the TLS guide. |
@@ -824,8 +832,9 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/security.md`](docs/security.md) | The full security model. |
 | [`docs/support-matrix.md`](docs/support-matrix.md) | The full agent/platform matrix with notes. |
 | [`docs/use-cases.md`](docs/use-cases.md) | Scenario walkthroughs. |
-| [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the two opt-in external paths, and how deletion/retention work. |
+| [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the opt-in external paths, and how deletion/retention work. |
 | [`docs/sso.md`](docs/sso.md) | Enterprise identity: the OIDC device-auth flow, its scope, and how to front the server with an OIDC-aware gateway. |
+| [`docs/oauth.md`](docs/oauth.md) | OAuth sign-in for the remote `/mcp` endpoint: enabling it, Claude Team/Enterprise and Claude Code setup, the two sign-in methods, revocation and proxy requirements. |
 | [`docs/airgapped-install.md`](docs/airgapped-install.md) | Offline/air-gapped install: self-contained build, checksum-verified release binaries, and offline local embedding models. |
 | [`docs/upgrading-to-3.0.md`](docs/upgrading-to-3.0.md) | Upgrading a 2.x install to 3.0: what changed, the removed token commands and their replacements, upgrade steps, and rollback. |
 | [`docs/MIGRATION-2.0.md`](docs/MIGRATION-2.0.md) | Upgrading an existing store to 2.0: the backup-gated automatic migration and how to restore. |

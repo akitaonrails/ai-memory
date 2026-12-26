@@ -196,6 +196,13 @@ runs, in order, the commands a native install otherwise needs one by one:
    `config.toml` and re-run setup; update an explicit `server_url` too.
    OpenCode's background service also defaults to port 49374 and can be moved
    with `opencode service set port <free-port>`.
+   When that server will download the local embedding model on its next start,
+   the plan says so: the model, its approximate size, where it comes from and
+   goes to, and that setting `embedding_provider = "none"` turns it off. The
+   line is absent when embeddings are off, another provider is configured, the
+   files are already in place, or no server start follows (one already answers,
+   or it is on another machine). `ai-memory init` prints the same notice when it
+   writes a new config.
 3. For each agent: `install-mcp --apply`, `install-hooks --apply` and
    `install-skills --scope global`. With no `--agent`, `setup` wires every
    harness whose session store or MCP config exists under your home, using the
@@ -336,6 +343,8 @@ configure ai-memory@ai-memory`:
   marketplace update ai-memory` and `claude plugin update ai-memory@ai-memory`
   after replacing the binary; with a package-managed binary (Homebrew, AUR,
   RPM) run those two commands yourself after the package upgrade.
+- Plugin detection and `ai-memory doctor` accept a UTF-8 byte order mark
+  at the start of Claude Code's `settings.json` and `.claude.json`.
 - If `install-hooks` already put ai-memory hooks in
   `~/.claude/settings.json` or a checkout's `.claude/settings.local.json`,
   those win: the plugin skips every event they deliver, so nothing is
@@ -378,7 +387,9 @@ configure ai-memory@ai-memory`:
   `Interrupt` entry an earlier install wrote (a hook of your own for that
   event stays). When it cannot run `claude` (inside the Docker wrapper's
   container, say), it wires the event. The plugin's hook file always lists
-  it.
+  it, because one file serves every Claude Code version, so the marketplace
+  plugin still shows that warning on a Claude Code older than 2.1.335: update
+  Claude Code, or use `install-hooks` in place of the plugin.
 - Factory Droid can install this plugin through its Claude marketplace
   fallback. Its events are recorded as `droid`, and when `install-hooks
   --agent droid` hooks deliver the same event (`~/.factory/hooks.json`, or
@@ -408,6 +419,66 @@ configure ai-memory@ai-memory`:
   there; the memory tools still work.
 - Remove it with `claude plugin uninstall ai-memory@ai-memory`;
   `ai-memory uninstall` does it too.
+
+#### Cloud threads in Claude Projects
+
+A [Project cloud thread](https://code.claude.com/docs/en/claude-projects#what-threads-pick-up-from-your-repositories)
+reads `CLAUDE.md` and can load repository skills. It skips hooks and
+`env` in the repository's `.claude/settings.json` and servers in
+`.mcp.json`. Enable plugins and MCP connectors on the claude.ai account
+that runs the Project. A plugin installed only on your computer stays there.
+
+**Check the worker.** The release ZIP needs a separate `ai-memory`
+executable where the hooks run. Install it in the cloud environment's
+setup script and check `ai-memory --version` inside a new thread. Review
+capture exclusions before enabling the plugin. Use [a remote server](#server-on-a-different-machine)
+with durable storage and check authenticated access over HTTPS from the
+running thread. Give the worker access only to the test project. Keep
+credentials out of the archive, repository, prompts and logs. If the worker
+must never see a server key, have a trusted proxy supply it and restrict
+both operations and project.
+
+**Test hook loading in isolation.** Leave capture disabled. In an empty
+directory, create `.claude-plugin/plugin.json` and `hooks/hooks.json` as
+shown below, in that order. The probe ignores stdin, prints nothing and
+makes no network requests. It creates an empty directory when both flags
+match.
+
+```json
+{
+  "name": "memory-stop-probe",
+  "version": "1.0.0",
+  "description": "Check whether a Stop hook ran.",
+  "author": {"name": "Example"}
+}
+```
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "if [ \"$CLAUDE_CODE_REMOTE\" = true ] && [ \"$MEMORY_PROBE\" = 1 ] && [ -n \"$HOME\" ]; then umask 077; mkdir \"$HOME/.ai-memory-stop-seen\" 2>/dev/null || :; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Run `zip -r probe.zip .claude-plugin hooks` and [upload the plugin](https://claude.com/docs/plugins/overview#upload-a-plugin-file)
+to your test account. Plugins can sync to other clients. Set `MEMORY_PROBE=1` only
+in a disposable cloud environment. Let Claude set `CLAUDE_CODE_REMOTE`.
+In a new thread, run `test ! -e "$HOME/.ai-memory-stop-seen"` before the
+first reply, then `test -d "$HOME/.ai-memory-stop-seen"` on the next turn
+in the same worker. If both pass, the hook ran. If the marker is missing,
+check plugin loading, both flags, worker changes and write access to
+`$HOME`. Remove the plugin and flag, then discard the worker.
 
 ### Codex
 
@@ -645,6 +716,11 @@ Project instructions setting, or a developer's own `CLAUDE.local.md`) miss the
 installed block at session start. See
 [Claude Code memory](https://code.claude.com/docs/en/memory#agents-md).
 
+If the importing file is in a parent directory, use a path relative to that
+file. Escape each space with a backslash, as in `@mobile\ app/AGENTS.md`,
+and separate folders with forward slashes, Windows included.
+You can copy the import printed by `install-instructions` directly.
+
 ---
 
 ## Configuring the CLI URL and auth
@@ -710,6 +786,11 @@ per-repo `.ai-memory.toml` marker's own `project_strategy` / `project` still
 take precedence; see
 [the marker-file reference](marker-file.md#install-wide-default-no-marker).
 
+DeepSeek Harness (DSH) stores this choice in the generated `dsh/hooks.json`
+that its Cordis patch points to. If you set `AI_MEMORY_HOOKS_HOST_ROOT` during
+installation, keep it set to the same directory when refreshing hooks so
+`upgrade` can recover both the project strategy and the server URL.
+
 ---
 
 ## Android (Termux, experimental)
@@ -759,7 +840,7 @@ the binary, hook sources, system and user systemd units, and system service
 configuration. On a single-user machine, run `ai-memory setup`, as in the
 [one-step native install](#one-step-native-install-installsh--ai-memory-setup).
 For the manual route, follow the [user-level service](#user-level-service) or
-[system service](#system-service) steps below.
+[system service](#system-level-service) steps below.
 
 ## Arch Linux native packages (AUR)
 
@@ -1224,6 +1305,7 @@ opt-in**: enable the server first, then the client:
    ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
+   ai-memory install-hooks --agent omp --capture-assistant --apply
    ```
 
 The client sanitizes (built-in patterns) and truncates the excerpt before it
@@ -1234,7 +1316,8 @@ an existing opt-in. To remove it, run `ai-memory uninstall --only hooks
 --apply --yes`, then reinstall without the flag. `--capture-assistant` supports
 Claude Code, Codex, OpenCode 2 (`--agent opencode`, or `--agent opencode2`
 without probing), Antigravity CLI (`--agent antigravity-cli`, alias `antigravity`),
-and Pi (`--agent pi`) on native hook platforms. The installer rejects the flag for
+Junie, OMP (`--agent omp`), and Pi (`--agent pi`) on native hook platforms.
+The installer rejects the flag for
 other agents or when using the compatibility scripts. Pi and Antigravity CLI reach
 the reply differently from Claude Code and Codex — Pi has no raw assistant field, so its extension reads the final
 `role: "assistant"` message from the saved session and pipes it through the native `ai-memory hook`
@@ -1296,6 +1379,13 @@ On Unix, the helper uses a trusted `setsid` launcher when available and falls
 back to a separate process group otherwise; Windows uses detached/breakaway
 process flags. The spool is capped, so a permanently undrained backlog is
 eventually pruned rather than unbounded, but old undelivered events can be lost.
+At the 10,000-file cap the native hook queues no new event. It makes one direct
+delivery attempt, bounded at 200 ms, and when that fails it leaves the
+transcript data the event carried (token usage, Antigravity prompts and
+replies) unread, so a later event sends it once the spool has room. An
+Antigravity reply comes back only with a later `Stop` of the same turn, and a
+`Stop` whose prompts the full spool also refused skips the direct attempt, so
+that reply is neither sent twice nor ahead of its prompt.
 
 Native hook drains drop an event after 8 failed passes by default, including
 passes when the server is unreachable. Set `max_attempts = 0` under
@@ -1654,7 +1744,10 @@ out of the conversation are refused. One hook reads at most 8 MiB under a
 100 ms filesystem deadline; a timeout leaves the cursor untouched so the next
 hook retries. The bounded cursor under
 `<data_dir>/hook-state/antigravity-transcripts/` resumes where the previous
-read stopped. Steps a hook injected are skipped, the text inside
+read stopped. If a tool output line exceeds 8 MiB, successive hooks skip it
+in chunks. With assistant capture enabled, a checkpoint `Stop` can resume
+that skip after a prompt-only hook and pick up the reply that follows.
+Steps a hook injected are skipped, the text inside
 the CLI's `<USER_REQUEST>` wrapper is kept, and each prompt is capped and
 scrubbed like any other before the server sanitizes it again. Its ingest key
 comes from the conversation and step, so a repeated read stores it once. The
@@ -2582,8 +2675,10 @@ sweep skips sessions owned by active managed runs and creates no handoff.
 The [default threshold](config-properties.md#sessions) is `0` (off).
 
 Hermes reports its own process directory as the payload `cwd`; for a gateway
-that is wherever the gateway started. The hook routes by `TERMINAL_CWD`
-instead, the variable Hermes exports `terminal.cwd` through, when it names an
+that is wherever the gateway started. Inside a gateway the hook looks up the
+directory Hermes recorded for that session and routes by it (see
+[below](#hermes-gateway-sessions)). Otherwise it routes by `TERMINAL_CWD`,
+the variable Hermes exports `terminal.cwd` through, when it names an
 existing absolute directory. A multiplexing gateway serves every profile from
 the default profile's process and exports only the default profile's
 `terminal.cwd`, so inside a gateway the variable is used only for events the
@@ -2608,12 +2703,30 @@ process directory and, under `capture_mode = allowlist`, is captured only if
 that directory carries a marker. See [marker-file.md](marker-file.md) for the
 routing rules.
 
-On [Hermes 1.0.1](https://github.com/akitaonrails/ai-memory/issues/2827),
-two sessions in the default profile can share the [gateway's directory](https://github.com/NousResearch/hermes-agent/issues/146570)
-in both `cwd` and `TERMINAL_CWD`. If a wrapper already knows the session's
-project directory, set `TERMINAL_CWD` to that absolute path **only for the
-hook subprocess**. A valid inherited `TERMINAL_CWD` takes precedence over
-a rewritten JSON `cwd`.
+<a id="hermes-gateway-sessions"></a>
+Hermes 1.0 runs TUI, desktop and one-shot sessions in one resident gateway,
+and up to 1.0.8 its hooks report the [gateway's directory](https://github.com/NousResearch/hermes-agent/issues/146570)
+in both `cwd` and `TERMINAL_CWD`. The payload does carry the session id, so
+the hook reads that session's `cwd` from the `state.db` in the home of the
+profile that fired the event. The read is read-only and limited to 100 ms.
+
+Hermes documents that database but may change it. The hook ignores the lookup
+and routes as described above when the store is missing, locked, linked from
+outside the Hermes home or shaped differently, when the session has no
+recorded directory, and when the directory does not exist on this machine or
+is only the user's home, the Hermes home or the filesystem root.
+
+Messaging chats (Telegram, Discord and the like) have no recorded directory.
+They use the default profile's `terminal.cwd` or the named profile's marker.
+If a wrapper knows a better directory for such a session, set `TERMINAL_CWD`
+to that absolute path **only for the hook subprocess**. It takes precedence
+over a rewritten JSON `cwd`, but not over a directory Hermes recorded.
+
+When Hermes runs in a container without the `ai-memory` binary, use the
+first-party [memory-provider plugin](../companions/ai-memory-hermes/README.md)
+instead of these hooks. It needs only HTTP access to the server, and is
+installed from this repository until its first PyPI release. Run one of the two,
+because together they capture each prompt twice.
 
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.
@@ -2884,6 +2997,15 @@ Restart OMP after installing or changing the extension; extensions are
 loaded at startup. The ai-memory CLI accepts `--client omp` (or
 `--client oh-my-pi`) for MCP and `--agent omp` (or `--agent oh-my-pi`)
 for hooks; both target OMP's native `.omp` integration surface.
+
+To capture a sanitized excerpt of the main agent's final reply, enable
+`capture_assistant = true` on the server, restart it, then run
+`ai-memory install-hooks --agent omp --capture-assistant --apply` and restart
+OMP. The extension consumes only visible text from a fresh, completed
+`message_end`, not the history replayed in `agent_end.messages`. It pipes
+that text to the native hook for sanitization before spooling or transmission.
+Without the opt-in, an eligible reply, or the native executable, the extension
+sends only Stop metadata. See the double opt-in and privacy notes above.
 
 OMP runs subagents (the task tool, eval `agent()`, `/tan` clones) inside its
 own process and loads the extension into each one. The extension reads the
@@ -3207,10 +3329,15 @@ The MCP writer reads `CLINE_MCP_SETTINGS_PATH` or defaults to
 `~/.cline/data/settings/cline_mcp_settings.json`; it writes top-level `type`,
 `url`, and optional `headers` fields and explicitly selects `streamableHttp`
 rather than Cline's legacy SSE default. The hook writer targets the CLI's `~/.cline/hooks` files;
-use `--scope project` for `.cline/hooks` in one checkout. Restart Cline after
+use `--scope project` for `.cline/hooks` in one checkout (the installer warns
+until git ignores it; add `**/.cline/hooks/` to `.gitignore`). Restart Cline after
 installation. Yolo mode disables Cline hooks, and task-start hooks are
 detached, so recover pending handoffs through MCP. The VS Code extension's
 separate `~/Documents/Cline/Hooks` convention is not modified.
+
+Each Cline event has its own script. Running `install-hooks --agent cline
+--apply` again preserves the project strategy in each generated script.
+Pass `--project-strategy basename` to reset all nine scripts at once.
 
 FreeBuff is MCP-only:
 
@@ -3507,7 +3634,8 @@ The `serve` subcommand also accepts:
 | `--web-ui-dir <path>` | `AI_MEMORY_WEB_UI_DIR` | Serve a custom SPA from `<path>` instead of the built-in browser. ai-memory injects `<base href>` and `<meta name="ai-memory-base-path">` so the SPA can build relative URLs and API calls under the configured prefix. |
 | `--cors-allow-origin <origin>` | `AI_MEMORY_CORS_ALLOW_ORIGINS` (CSV) | Allow listed origins to call `/api/v1`. The layer is scoped only to that route; `/mcp`, `/hook`, `/admin`, and `/web` remain origin-locked. |
 | `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Serve the `/management/v1` session-inspection and owned-purge routes to signed-in browser users. Off by default; requires `--transport http`. See [`docs/session-management.md`](session-management.md). |
-| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Let signed-in browser users issue and revoke their own `aim_` API keys under `/management/v1/credentials`. Off by default; requires `--transport http`. See [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Let signed-in browser users issue, rename and revoke their own `aim_` API keys under `/management/v1/credentials`. Off by default; requires `--transport http`. See [`docs/self-service-keys.md`](self-service-keys.md). |
+| `--enable-oauth` | `AI_MEMORY_ENABLE_OAUTH=true` | Let hosted MCP clients such as claude.ai sign in to `/mcp` with OAuth, each member as their own user. Needs `[auth] oauth.issuer` and `oauth.client_origins`. Off by default; requires `--transport http`. See [`docs/oauth.md`](oauth.md). |
 | `--enable-management-ui` | `AI_MEMORY_ENABLE_MANAGEMENT_UI=true` | Serve the server-rendered management console at `/manage`. Needs a build with the `management-ui` feature, so the flag does not exist in a default build. See [`docs/management-ui.md`](management-ui.md). |
 | `--allow-insecure-no-auth` | _(flag only)_ | DANGEROUS: allow unauthenticated plain HTTP on a non-loopback bind. Prefer `AI_MEMORY_AUTH_TOKEN` or a loopback bind. See [Operating without auth](#operating-without-auth). |
 | `--allow-insecure-human-auth` | `AI_MEMORY_ALLOW_INSECURE_HUMAN_AUTH=true` | DANGEROUS: allow human login over plain HTTP on a non-loopback bind, so passwords, Bearer and API credentials, session cookies and memory data can be intercepted on the path. See [Human password bootstrap and recovery](#human-password-bootstrap-and-recovery). |
@@ -3579,7 +3707,6 @@ If you set only the provider, ai-memory picks a sensible default:
 | `AI_MEMORY_LLM_PROVIDER=opencode` | `mimo-v2.6-flash` | [OpenCode](https://opencode.ai) cloud API. Defaults to the **Go** endpoint, `opencode.ai/zen/go/v1`, a cost-optimised model subset. Published Responses models, including GPT-5.6 Luna and GPT-6 Luna, use `/responses`; supported Claude and Qwen Messages models use `/messages`. MiniMax M3/M2.7 and Qwen3.8 Max use Messages on Go and Chat Completions on Zen; Go Muse Contributor models use Responses. Changing the base URL reselects the transport and preserves request settings. See the [Go](https://opencode.ai/docs/go/#endpoints) and [Zen](https://opencode.ai/docs/zen/#endpoints) endpoint tables. For **Zen**'s full catalogue, set `AI_MEMORY_LLM_BASE_URL=https://opencode.ai/zen/v1` plus an `AI_MEMORY_LLM_MODEL` from it, such as `claude-sonnet-5-5`; the default model id is Go's. Requests identify ai-memory by version and reuse one session header across related attempts. Both endpoints take `OPENCODE_API_KEY` (key from `opencode.ai/auth`). Alias: `opencode-zen` (historical); it selects Go like the others, and the endpoint is chosen by the base URL, not the alias, with no automatic billing-product switch. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` | `text-embedding-3-small` (1536-dim) | 5× cheaper than `-3-large` with marginal recall loss. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://openrouter.ai/api/v1` | `openai/text-embedding-3-small` via [OpenRouter](https://openrouter.ai) | Uses `EMBEDDING_API_KEY`, else reuses `LLM_API_KEY` or `OPENAI_API_KEY`, with the OpenAI-compatible embedding client. |
-| `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `AI_MEMORY_EMBEDDING_BASE_URL=https://api.orcarouter.ai/v1` | `openai/text-embedding-3-small` via [OrcaRouter](https://www.orcarouter.ai) | Uses `EMBEDDING_API_KEY`, else reuses `LLM_API_KEY`, with the OpenAI-compatible embedding client. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=voyage` | `voyage-3` (1024-dim) | Voyage's current general-purpose recommendation. |
 | `AI_MEMORY_EMBEDDING_PROVIDER=google` / `gemini` | `gemini-embedding-001` (768-dim) | Google-hosted embeddings via `embedContent`. Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`). |
 | `AI_MEMORY_EMBEDDING_PROVIDER=openai-compat` | no default; set model, dim, and base URL explicitly | Self-hosted engines (Ollama, LM Studio, vLLM). Keyless by default; `EMBEDDING_API_KEY`, else `LLM_API_KEY`, is sent as a bearer token when present (gateways). Example: `AI_MEMORY_EMBEDDING_BASE_URL=http://localhost:11434/v1`, `AI_MEMORY_EMBEDDING_MODEL=nomic-embed-text`, `AI_MEMORY_EMBEDDING_DIM=768`. Switching an existing `openai`+base-URL setup to `openai-compat` changes the stored `{provider, model, dim}` triple, so run `ai-memory embed --force` to re-embed. Asymmetric models need `AI_MEMORY_EMBEDDING_QUERY_PREFIX` / `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX`, e.g. `nvidia/Nemotron-3-Embed-1B-BF16` wants `query: ` / `passage: `. See [`docs/llm-providers.md`](llm-providers.md) for that and for Qwen3-Embedding/instruction-tuned E5, which need a different (query-only) format. |
@@ -3832,213 +3959,13 @@ Gemini 2.5 models (`0` for `none` on Flash/Flash-Lite, `1024`/`8192`/`24576`
 otherwise); leaving it unset preserves `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
 non-lite and omits `thinkingConfig` elsewhere. Copilot and Cursor ignore the key.
 
-[Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) uses the
-same provider; no Atlas-specific ai-memory provider is needed. Pass its API key
-through the generic compatibility credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.atlascloud.ai/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.5-flash
--e LLM_API_KEY="$ATLASCLOUD_API_KEY"
-```
-
-Replace the model with another current Atlas model id when needed. ai-memory
-does not select a default for hosted compatibility endpoints.
-
-[OrcaRouter](https://www.orcarouter.ai) uses the same provider; no
-OrcaRouter-specific ai-memory provider is needed. Pass its API key through the
-generic compatibility credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.orcarouter.ai/v1
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o
--e LLM_API_KEY=sk-orca-...
-```
-
-Replace the model with another current OrcaRouter model id (same
-`provider/model` format as OpenRouter, e.g. `anthropic/claude-sonnet-4.6` or
-`deepseek/deepseek-v4-flash`) when needed.
-
-[Cheaper Inference](https://cheaperinference.com) is an OpenAI-compatible LLM
-gateway that advertises models below each lab's list price. It uses
-the same provider; no dedicated ai-memory provider is needed.
-Pass its API key through the generic compatibility credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.cheaperinference.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.4-mini
--e LLM_API_KEY=ci_live_...
-```
-
-Model ids are bare, without a `provider/` prefix. Replace the model with
-another current Cheaper Inference model id (e.g. `claude-haiku-4.5` or
-`deepseek-v4-flash`) when needed. Cheaper Inference serves chat models only
-and has no embeddings endpoint; configure embeddings separately.
-
-[API Route](https://www.api-route.com/) also uses the existing
-`openai-compat` provider. Supply an API Route key and a model ID from its
-[current catalog](https://www.api-route.com/pricing):
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://global.api-route.com/v1
--e AI_MEMORY_LLM_MODEL=gpt-5.5
--e LLM_API_KEY="$API_ROUTE_API_KEY"
-```
-
-Replace `gpt-5.5` with the exact model ID you intend to use. As with other
-hosted compatibility endpoints, no dedicated ai-memory provider is required.
-Configure embeddings separately if your chosen API Route model does not
-provide an OpenAI-compatible embeddings endpoint.
-
-[FutureInfra](https://futureinfra.ai/ai/) is an OpenAI-compatible AI API
-router and uses the same provider; no dedicated ai-memory provider is needed.
-Its OpenAI-compatible base is `https://futureinfra.ai/v1/ai`. That path does
-not end in a version segment, so pass the full Chat Completions URL (ai-memory
-uses a base URL that already ends in `/chat/completions` as-is). Pass its API
-key through the generic compatibility credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://futureinfra.ai/v1/ai/chat/completions
--e AI_MEMORY_LLM_MODEL=openai/gpt-4o-mini
--e LLM_API_KEY="$FUTUREINFRA_API_KEY"
-```
-
-Model ids use the `provider/model` format, e.g. `anthropic/claude-sonnet-4` or
-`deepseek/deepseek-chat`; `GET https://futureinfra.ai/v1/ai/models` lists the
-current ids. Keys are created in the
-[FutureInfra console](https://futureinfra.ai/console/?screen=ai-router). This
-example configures the LLM only; configure embeddings separately.
-
-[Standard Compute](https://standardcompute.com) is an OpenAI-compatible LLM
-gateway and also uses the existing `openai-compat` provider. Supply a
-Standard Compute API key:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
--e AI_MEMORY_LLM_MODEL=standardcompute
--e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
-```
-
-The `standardcompute` model id is routed: each request goes to a capable model
-from those you've enabled. To pin a specific model instead, use an id from
-`GET https://api.stdcmpt.com/v1/models`. See the
-[Standard Compute docs](https://docs.standardcompute.com) for details. This
-example configures the LLM only; configure embeddings separately.
-
-[LLMTR](https://llmtr.com) is a prepaid OpenAI-compatible LLM gateway and also
-uses the existing `openai-compat` provider. Create a key at
-https://llmtr.com/dashboard/keys and pass it through the generic compatibility
-credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
--e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
--e LLM_API_KEY="$LLMTR_API_KEY"
-```
-
-Model ids use the `vendor/model` format, e.g. `qwen/qwen3.8-flash` or
-`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` is public and
-lists the current ids. Some models in that listing only support the Responses
-API, so pick one whose `supported_endpoints` includes `/v1/chat/completions`.
-This example configures the LLM only; configure embeddings separately.
-
-[Morse](https://trymorse.ai/inference) is an OpenAI-compatible LLM gateway and
-also uses the existing `openai-compat` provider. Create a key at
-https://console.trymorse.ai and pass it through the generic compatibility
-credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
--e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
--e LLM_API_KEY="$MORSE_API_KEY"
-```
-
-Model ids use the `vendor/model` format, e.g. `z-ai/glm-5.3` or
-`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` is public and
-lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
-for details. This example configures the LLM only; configure embeddings
-separately.
-
-[Infer](https://infer.flow7.org) is a prepaid OpenAI-compatible API for GPT,
-Claude, Gemini and Grok models and also uses the existing `openai-compat`
-provider. Create a key at https://infer.flow7.org/app#/keys and pass it
-through the generic compatibility credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
--e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
--e LLM_API_KEY="$INFER_API_KEY"
-```
-
-Model ids use the `infer/model:route` format, e.g.
-`infer/claude-opus-5-5:low-cost` or `infer/grok-4.7:official`. The suffix
-selects the route (`:low-cost`, `:balanced`, `:stable`, or `:official`);
-https://infer.flow7.org/models lists the current model IDs. See the
-[Infer docs](https://infer.flow7.org/docs) for details. This example configures
-the LLM only; configure embeddings separately.
-
-[Nodecode](https://nodecode.ai) exposes an OpenAI-compatible chat endpoint and
-also uses the existing `openai-compat` provider. Pass its `sk-nc-...` key
-through the generic compatibility credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
--e AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
--e LLM_API_KEY="$NODECODE_API_KEY"
-```
-
-If reasoning output crowds the token budget on structured JSON consolidation
-calls, set `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`. See the
-[Nodecode docs](https://nodecode.ai/docs/cyber) for details. This example
-configures the LLM only; configure embeddings separately.
-
-[Atlara](https://atlara.ai) serves an OpenAI-compatible API and also uses the
-existing `openai-compat` provider. Create a key at https://cloud.atlara.ai and
-pass it through the generic compatibility credential:
-
-```bash
--e AI_MEMORY_LLM_PROVIDER=openai-compat
--e AI_MEMORY_LLM_BASE_URL=https://api.atlara.ai/v1
--e AI_MEMORY_LLM_MODEL=DeepSeek-V4.1-Flash
--e LLM_API_KEY="$ATLARA_API_KEY"
-```
-
-Model ids are case-sensitive, e.g. `DeepSeek-V4.1-Flash`, `GLM-5.3` or
-`claude-haiku-5.5`; `GET https://api.atlara.ai/v1/models` lists the ids your
-key can use. These models accept the default strict `json_schema` structured
-calls. See the [Atlara API docs](https://cloud.atlara.ai/docs) for details.
-This example configures the LLM only; configure embeddings separately.
-
-[AssetFeed](https://assetfeed.com/models/embeddings)
-serves an OpenAI-format embeddings endpoint and works with the
-`openai-compat` embedder. Create a key at
-https://assetfeed.com/api-keys
-and pass it through `EMBEDDING_API_KEY`. The base URL is the full endpoint,
-since ai-memory uses a base URL that already ends in `/embeddings` as-is:
-
-```bash
--e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
--e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
--e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
--e AI_MEMORY_EMBEDDING_DIM=768
--e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
-```
-
-Keep `AI_MEMORY_EMBEDDING_DIM=768` (the endpoint's default vector width;
-ai-memory does not send a `dimensions` override parameter). See the
-[AssetFeed docs](https://assetfeed.com/models/embeddings/api)
-for details. This example configures embeddings only; configure the LLM
-separately.
+Any other OpenAI-compatible service, hosted or your own, takes the same four
+settings: the provider, its base URL, a model id from its catalog, and its key in
+`LLM_API_KEY`. ai-memory appends `/chat/completions` to a base URL that ends in a
+version segment such as `/v1`, and `/v1/chat/completions` to any other. If the
+service uses a different path, set the full URL ending in `/chat/completions`,
+which is used as-is. The provider you choose receives the session content that
+ai-memory consolidates, so pick one you trust with it.
 
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
@@ -4197,7 +4124,7 @@ docker run --rm akitaonrails/ai-memory:latest --help     # full subcommand tree
 | `reset --confirm` | `docker exec` | Wipe data (refuses while siblings alive) |
 | `generate-auth-token` | `docker run --rm` | Print a random hex bearer token |
 | `user add-human` / `list` / `reset-password` / `disable` / `enable` / `patch` | `docker exec` or native binary | Human identities and temporary passwords; never issues an API key |
-| `api-key add` / `list` / `rotate` / `revoke` | `docker exec` or native binary | Native `aim_` machine credentials, plus the `legacy-user-token` keys left by the 1.x `user add` (removed in 3.0) |
+| `api-key add` / `list` / `rename` / `rotate` / `revoke` | `docker exec` or native binary | Native `aim_` machine credentials, plus the `legacy-user-token` keys left by the 1.x `user add` (removed in 3.0) |
 | `auth login openai-oauth` | same data volume as the server | Store a ChatGPT/Codex OAuth refresh token for the optional `openai-oauth` LLM provider |
 | `auth login copilot` | same data volume as the server | Store a GitHub token for the optional `copilot` LLM provider |
 | `auth login oidc-device` | same developer data dir as native hooks and thin-client CLI commands | Store a per-developer OIDC device token for native hook authentication and HTTP CLI fallback auth |
@@ -4461,7 +4388,8 @@ environment, so unset it to keep the plaintext out of the process env.
 
 ```bash
 # At least 12 characters. Must not equal the root bearer, actor-proxy bearer,
-# or recovery token, and must not use an `ams_`/`aim_`/`amk_` prefix.
+# or recovery token, and must not use an `ams_`/`aim_`/`amk_`/`amc_`/`amo_`/`amr_`
+# prefix.
 export AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD='choose-a-long-password'
 docker compose up -d   # or: ai-memory serve
 unset AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD

@@ -378,7 +378,7 @@ fn build_plan(
             if !path.exists() {
                 continue;
             }
-            let content = std::fs::read_to_string(&path)
+            let content = super::apply_shared::read_config(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let removal = match shape {
                 HookConfigShape::NestedHooksKey => strip_ai_memory_hooks(&content)?,
@@ -401,7 +401,7 @@ fn build_plan(
         kiro_configs.sort();
         kiro_configs.dedup();
         for path in kiro_configs {
-            let content = std::fs::read_to_string(&path)
+            let content = super::apply_shared::read_config(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let removal = strip_kiro_cli_v2_hooks(&content)?;
             push_rewrite(
@@ -424,7 +424,7 @@ fn build_plan(
                 push_generated_delete(&mut plan, path, DeleteKind::KiroCliV3Hooks);
                 continue;
             }
-            let content = std::fs::read_to_string(&path)
+            let content = super::apply_shared::read_config(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let removal = strip_kiro_cli_v3_hooks(&content)?;
             push_rewrite(
@@ -437,7 +437,7 @@ fn build_plan(
 
         let antigravity = install_hooks::antigravity_hooks_path()?;
         if antigravity.exists() {
-            let content = std::fs::read_to_string(&antigravity)
+            let content = super::apply_shared::read_config(&antigravity)
                 .with_context(|| format!("reading {}", antigravity.display()))?;
             let removal = strip_antigravity_hooks(&content)?;
             push_rewrite(
@@ -450,7 +450,7 @@ fn build_plan(
 
         let antigravity_settings = install_hooks::antigravity_settings_path()?;
         if antigravity_settings.exists() {
-            let content = std::fs::read_to_string(&antigravity_settings)
+            let content = super::apply_shared::read_config(&antigravity_settings)
                 .with_context(|| format!("reading {}", antigravity_settings.display()))?;
             let removal = strip_antigravity_statusline(&content)?;
             push_rewrite(
@@ -463,7 +463,7 @@ fn build_plan(
 
         let zero = install_hooks::zero_hooks_path()?;
         if zero.exists() {
-            let content = std::fs::read_to_string(&zero)
+            let content = super::apply_shared::read_config(&zero)
                 .with_context(|| format!("reading {}", zero.display()))?;
             let removal = strip_zero_hooks(&content)?;
             push_rewrite(
@@ -480,7 +480,7 @@ fn build_plan(
         // (GHSA-qmg7-f7fg-rg4x).
         let zcode = install_hooks::zcode_config_path()?;
         if zcode.exists() {
-            let content = std::fs::read_to_string(&zcode)
+            let content = super::apply_shared::read_config(&zcode)
                 .with_context(|| format!("reading {}", zcode.display()))?;
             let removal = strip_zcode_hooks(&content)?;
             push_rewrite(
@@ -493,7 +493,7 @@ fn build_plan(
 
         let kimi_code = install_hooks::kimi_code_config_path()?;
         if kimi_code.exists() {
-            let content = std::fs::read_to_string(&kimi_code)
+            let content = super::apply_shared::read_config(&kimi_code)
                 .with_context(|| format!("reading {}", kimi_code.display()))?;
             let removal = strip_kimi_code_hooks(&content)?;
             push_rewrite(
@@ -642,7 +642,7 @@ fn build_plan(
                 if !path.exists() {
                     continue;
                 }
-                let content = std::fs::read_to_string(&path)
+                let content = super::apply_shared::read_config(&path)
                     .with_context(|| format!("reading {}", path.display()))?;
                 let (_new, removed) = if matches!(client, Codex | Grok) {
                     strip_mcp_toml_client(&content, client, name, url)?
@@ -668,7 +668,7 @@ fn build_plan(
             if !path.exists() {
                 continue;
             }
-            let content = std::fs::read_to_string(&path)
+            let content = super::apply_shared::read_config(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let (_new, found) = strip_instructions_block(&content);
             if found {
@@ -2738,6 +2738,48 @@ mod tests {
                 }
                 _ => true,
             }),
+            "{plan:?}"
+        );
+    }
+
+    /// Notepad and Windows PowerShell 5.1 save JSON with a BOM. One such file
+    /// made the whole uninstall stop with a parse error.
+    #[test]
+    fn mcp_plan_reads_a_config_saved_with_a_bom() {
+        let home = tempfile::tempdir().unwrap();
+        let mcp_path = home.path().join(".workbuddy").join("mcp.json");
+        std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mcp_path,
+            "\u{feff}{\"mcpServers\":{\"ai-memory\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:49374/mcp\"}}}",
+        )
+        .unwrap();
+        let env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )]);
+        let args = UninstallArgs {
+            apply: false,
+            purge_data: false,
+            only: Some(crate::cli::UninstallOnly::Mcp),
+            mcp_name: None,
+            mcp_url: crate::config::DEFAULT_MCP_URL.to_string(),
+            yes: false,
+            profile: None,
+        };
+        let data = tempfile::tempdir().unwrap();
+        let plan = build_plan(
+            &ai_memory_core::i18n::Localizer::default(),
+            &args,
+            data.path(),
+            &env,
+        )
+        .unwrap();
+        assert!(
+            plan.iter().any(|change| matches!(
+                change,
+                PlannedChange::Rewrite { path, .. } if *path == mcp_path
+            )),
             "{plan:?}"
         );
     }

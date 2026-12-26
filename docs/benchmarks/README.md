@@ -13,6 +13,16 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 
 | date | dataset | mode | overall hit@5 | file |
 |---|---|---|---|---|
+| **2026-12-24** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.2 release)** | **0.953** | [longmemeval-s-3.8.2-release.md](longmemeval-s-3.8.2-release.md) |
+| **2026-12-24** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.2 release)** | **0.940** | [longmemeval-s-3.8.2-release.md](longmemeval-s-3.8.2-release.md) |
+| **2026-12-23** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.1 release)** | **0.953** | [longmemeval-s-3.8.1-release.md](longmemeval-s-3.8.1-release.md) |
+| **2026-12-23** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.1 release)** | **0.943** | [longmemeval-s-3.8.1-release.md](longmemeval-s-3.8.1-release.md) |
+| **2026-12-22** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.0 release)** | **0.953** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
+| **2026-12-22** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.0 release)** | **0.943** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.7 release)** | **0.953** | [longmemeval-s-3.7.7-release.md](longmemeval-s-3.7.7-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.7 release)** | **0.940** | [longmemeval-s-3.7.7-release.md](longmemeval-s-3.7.7-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.6 release)** | **0.953** | [longmemeval-s-3.7.6-release.md](longmemeval-s-3.7.6-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.6 release)** | **0.940** | [longmemeval-s-3.7.6-release.md](longmemeval-s-3.7.6-release.md) |
 | **2026-12-12** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.5 release)** | **0.953** | [longmemeval-s-3.7.5-release.md](longmemeval-s-3.7.5-release.md) |
 | **2026-12-12** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.5 release)** | **0.943** | [longmemeval-s-3.7.5-release.md](longmemeval-s-3.7.5-release.md) |
 | **2026-12-02** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.0 release)** | **0.953** | [longmemeval-s-3.7.0-release.md](longmemeval-s-3.7.0-release.md) |
@@ -52,6 +62,21 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 | 2026-09-01 | LongMemEval-S (v1) | local embeddings (2.0 default, prior) | 0.823 | [longmemeval-s-2026-09-01-local.md](longmemeval-s-2026-09-01-local.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm, stopword-filtered FTS (prior) | 0.668 | [longmemeval-s-2026-09-01-fts.md](longmemeval-s-2026-09-01-fts.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm (pre-2.0 FTS) | 0.617 | [longmemeval-s-2026-09-01.md](longmemeval-s-2026-09-01.md) |
+
+The 3.8.0 minor-release run matched 3.7.7's FTS numbers in every slice. Local
+`hit@5` moved from 0.940 to 0.943 and local `hit@1` from 0.755 to 0.766; local
+query p95 rose from 312 to 354 ms, tracked for 3.9 in #3143. See the
+[3.8.0 release report](longmemeval-s-3.8.0-release.md).
+
+The 3.7.7 patch-release run matched 3.7.6's FTS numbers in every slice. Local
+`hit@5` stayed at 0.940 and local `hit@1` moved from 0.757 to 0.755, within
+run-to-run variance. See the
+[3.7.7 release report](longmemeval-s-3.7.7-release.md).
+
+The 3.7.6 patch-release run matched 3.7.5's FTS numbers in every slice. Local
+`hit@5` moved from 0.943 to 0.940 and local `hit@1` from 0.753 to 0.757, both
+within run-to-run variance. See the
+[3.7.6 release report](longmemeval-s-3.7.6-release.md).
 
 The 3.7.5 patch-release run matched 3.7.0's FTS numbers in every slice. Local
 `hit@5` moved from 0.945 to 0.943 within its run-to-run variance, and local
@@ -144,7 +169,8 @@ release-candidate code, comparing the stream off and on with the same build
 0.662 → 0.951 (hit@1 0.511 → 0.857, hit@10 0.687 → 0.972; 139 questions
 gained, 3 lost) and local embeddings 0.800 → 0.945 (hit@1 0.543 → 0.766; 72
 gained, 4 lost). Context tokens for the top five hits rose 3.8% (FTS) and
-17.0% (local). Against the last published release numbers (2.4/2.6: 0.666 FTS,
+17.0% (local); these were prorated from the all-hits total, while reports from
+3.8 on measure the first five hits directly. Against the last published release numbers (2.4/2.6: 0.666 FTS,
 0.815 local), that is +0.285 and +0.130, and every slice improved. The
 stream-off local baseline (0.800 against 0.815) is tracked in
 [#1263](https://github.com/akitaonrails/ai-memory/issues/1263). These numbers come from
@@ -313,17 +339,19 @@ the dataset's own dates included, is a miss and embeds live. Only document
 embeddings are cached: query embeddings, ranking and fusion run live, so a
 cached run still measures the code under test.
 
-The harness turns the cache on for every local-embeddings server it starts,
-through the eval-only server variable `AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR`.
+The harness enables the cache by default for local embeddings through the
+eval-only server variable `AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR`.
 Like the checkpoint variable above, no product path sets it, the server reads
 it once at startup, and it is absent from `config.toml`. Zero-LLM runs have no
-embedder and never use it. A report whose document vectors came from the cache
-says so on a `document embeddings: eval cache` line and in `embedding_cache`
-in `report.json`.
+embedder and never use it. The report's `embedding_cache` field in
+`report.json` records whether the cache was enabled, even on a first run
+with no hits.
 
-Pass `--no-embedding-cache` for a fully cold run, and delete
-`evals/.cache/embeddings/` (or run cold) after a change to the embedding code
-itself: the key names the model, not the code that turns text into a vector.
+Pass `--no-embedding-cache` for a fully cold run. This disables the cache
+even when `--server-env` or `--candidate-server-env` sets a cache directory.
+After a change to the embedding code, run cold or delete the cache directory
+(default `evals/.cache/embeddings/`). The key identifies the model and
+cannot detect changes to the code that turns text into a vector.
 
 Measured on `--stratify 40 --embeddings local` (230 questions, checkpoints
 skipped), on the 32-thread benchmark box while other builds kept its load

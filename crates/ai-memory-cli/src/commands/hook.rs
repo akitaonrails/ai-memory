@@ -1262,12 +1262,40 @@ fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-fn managed_run_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<String>) -> String {
+fn managed_run_query_suffix_with(
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
+    cwd: Option<&str>,
+) -> String {
     env_lookup(MANAGED_RUN_ENV)
         .filter(|value| value.parse::<ManagedRunId>().is_ok())
         .map_or_else(String::new, |value| {
-            format!("&managed_run={}", url_encode(&value))
+            let resolved = cwd
+                .and_then(resolved_checkout)
+                .map_or_else(String::new, |resolved| {
+                    format!("&managed_cwd={}", url_encode(&resolved))
+                });
+            format!("&managed_run={}{resolved}", url_encode(&value))
         })
+}
+
+/// The symlink-free spelling of `cwd`, when it differs from the reported one.
+///
+/// `ai-memory run` records `getcwd`, which resolves symlinks, but a harness
+/// that trusts `$PWD` reports the shell's logical path, and the server cannot
+/// tell that the two name one directory. This goes only to the managed-run
+/// boundary check: marker lookup, routing and capture exclusions compare the
+/// reported path lexically and must never see a canonicalized one (#671).
+/// Windows keeps the path a process was started in, so it has no such split.
+#[cfg(unix)]
+fn resolved_checkout(cwd: &str) -> Option<String> {
+    let resolved = std::fs::canonicalize(cwd).ok()?;
+    let resolved = resolved.to_str()?;
+    (resolved != cwd).then(|| resolved.to_owned())
+}
+
+#[cfg(not(unix))]
+fn resolved_checkout(_cwd: &str) -> Option<String> {
+    None
 }
 
 /// `&session_origin=<token>` when the launcher declared a recognised origin via
@@ -1388,22 +1416,44 @@ fn should_process_hook_event(agent: AgentKind, event: &str, raw: &serde_json::Va
     antigravity_boundary(agent, event, raw) != AntigravityBoundary::LaterInvocation
 }
 
+/// The SessionStart `source` of an Antigravity conversation that an in-app
+/// `/clear` opened: `clear:<replaced conversation id>`. Its hook payload does
+/// not say how a conversation started, and a nested `agy -p` looks the same,
+/// so the server checks the replaced id against the run before moving it.
+fn antigravity_clear_source(home: Option<&Path>, raw: &serde_json::Value) -> Option<String> {
+    let conversation = raw.get("conversationId")?.as_str()?;
+    let workspace = raw
+        .get("workspacePaths")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|path| !path.trim().is_empty())?;
+    ai_memory_workstream::antigravity_cleared_from(home?, Path::new(workspace), None, conversation)
+        .ok()
+        .flatten()
+        .map(|(replaced, _)| format!("clear:{replaced}"))
+}
+
 /// `<data_dir>/briefed/agy-start-<conversationId>`, which records that an
 /// Antigravity conversation already started; `None` without a conversation id.
+/// A managed run that resumes the conversation starts it again, or it would
+/// never receive what the other harnesses did in between.
 fn antigravity_conversation_start_marker(
     data_dir: &Path,
     raw: &serde_json::Value,
+    managed_run: Option<&str>,
 ) -> Option<PathBuf> {
     let conversation = raw
         .get("conversationId")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
-    Some(
-        data_dir
-            .join("briefed")
-            .join(format!("agy-start-{}", sanitize_briefed_key(conversation))),
-    )
+    let mut name = format!("agy-start-{}", sanitize_briefed_key(conversation));
+    if let Some(run) = managed_run.map(str::trim).filter(|run| !run.is_empty()) {
+        name.push('@');
+        name.push_str(&sanitize_briefed_key(run));
+    }
+    Some(data_dir.join("briefed").join(name))
 }
 
 /// Claims an Antigravity conversation's start atomically. `create_new` lets
@@ -1610,6 +1660,7 @@ struct AntigravityPromptEvents {
 struct PendingStopCursor {
     cursor_path: PathBuf,
     full_cursor: ai_memory_hooks::TranscriptCursor,
+    reply_step: Option<u64>,
     prior_reply_step: Option<u64>,
     prior_reply_offset: Option<u64>,
     reply_line_offset: u64,
@@ -2107,7 +2158,7 @@ const HERMES_TERMINAL_CWD_ENV: &str = "TERMINAL_CWD";
 const HERMES_GATEWAY_ENV: &str = "_HERMES_GATEWAY";
 
 /// The profile a multiplexing Hermes gateway runs as (`profiles_to_serve`).
-const HERMES_GATEWAY_HOST_PROFILE: &str = "default";
+pub(crate) const HERMES_GATEWAY_HOST_PROFILE: &str = "default";
 
 /// The Hermes session's working directory, when the hook process carries one
 /// that exists here. A container backend can export a path that exists only
@@ -2164,20 +2215,28 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
         runtime_env,
         runtime_env.home_dir().map(Path::new),
     )?;
-    let standalone = hermes_home.file_name() == Some(std::ffi::OsStr::new(profile))
-        && hermes_home
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|parent| parent == "profiles");
-    let dir = if standalone {
-        hermes_home
-    } else {
-        hermes_home.join("profiles").join(profile)
-    };
+    let dir = super::hermes_session::named_profile_dir(hermes_home, profile);
     if !dir.is_absolute() || !dir.join(".ai-memory.toml").is_file() {
         return None;
     }
     dir.to_str().map(str::to_owned)
+}
+
+/// The directory a Hermes gateway session was opened in, as Hermes recorded
+/// it. Inside a gateway neither the payload nor the environment names it (see
+/// `hermes_session`); outside one the hook's own environment is the session's.
+/// Read from the shaped body, so a gateway `/new` asks about the session that
+/// is ending.
+fn hermes_recorded_cwd(
+    runtime_env: &RuntimeEnv,
+    profile: Option<&str>,
+    json: &serde_json::Value,
+) -> Option<String> {
+    if !hermes_in_gateway(runtime_env) {
+        return None;
+    }
+    let session_id = json.get("session_id").and_then(serde_json::Value::as_str)?;
+    super::hermes_session::recorded_cwd(runtime_env, profile, session_id)
 }
 
 /// Run a single hook end-to-end. Always returns Ok and always writes a JSON
@@ -2188,7 +2247,7 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
 pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()> {
     if AgentKind::from_wire(&args.agent) == AgentKind::AntigravityCli && args.event == "statusline"
     {
-        let stdin_bytes = read_capped_stdin(std::io::stdin());
+        let stdin_bytes = read_capped_stdin(std::io::stdin(), MAX_HOOK_STDIN_BYTES);
         let runtime_env = RuntimeEnv::from_process();
         let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
         let code = run_antigravity_statusline(
@@ -2203,7 +2262,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         }
         return Ok(());
     }
-    let payload = read_capped_stdin_string(std::io::stdin());
+    let payload = read_capped_stdin_string(std::io::stdin(), MAX_HOOK_STDIN_BYTES);
     let mut stdout = std::io::stdout();
     run_with_payload(
         data_dir,
@@ -2215,26 +2274,33 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
     .await
 }
 
-/// Cap on hook stdin. It matches the spool entry cap, because a payload past
-/// that size can be written to the spool but never read back, so the front
-/// door refuses to allocate for it instead of reading it whole and failing
-/// later.
-const MAX_HOOK_STDIN_BYTES: u64 = super::hook_spool::MAX_SPOOL_ENTRY_BYTES;
+/// Bound on hook stdin, so a runaway payload cannot exhaust memory.
+///
+/// Deliberately far above the spool entry cap: an event is parsed and then
+/// compacted before it is spooled, so a tool result carrying a base64 image or
+/// PDF of tens of MiB still leaves a spool entry of a few hundred bytes, and
+/// the turn-ending `Stop` and the prompt are capped the same way. The largest
+/// request the Anthropic Messages API accepts is 128 MB
+/// (<https://platform.claude.com/docs/en/api/overview#request-size-limits>),
+/// so any one result a model can be shown fits. A longer payload is cut here,
+/// no longer parses as JSON, and is skipped with the usual warning: its missing
+/// tail could hold the subagent marker or the paths `ignore_paths` judges, so
+/// capturing the readable part would not be safe.
+const MAX_HOOK_STDIN_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Read hook stdin as bytes, bounded by [`MAX_HOOK_STDIN_BYTES`].
-fn read_capped_stdin<R: std::io::Read>(reader: R) -> Vec<u8> {
+/// Read at most `max` bytes of hook stdin. Anything past that is read and
+/// discarded, so the harness writing it does not take an EPIPE.
+fn read_capped_stdin<R: std::io::Read>(mut reader: R, max: u64) -> Vec<u8> {
     let mut buf = Vec::new();
-    let _ = reader.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf);
+    if reader.by_ref().take(max).read_to_end(&mut buf).is_ok() {
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    }
     buf
 }
 
-/// Read hook stdin as a string, bounded by [`MAX_HOOK_STDIN_BYTES`].
-fn read_capped_stdin_string<R: std::io::Read>(reader: R) -> String {
-    let mut payload = String::new();
-    let _ = reader
-        .take(MAX_HOOK_STDIN_BYTES)
-        .read_to_string(&mut payload);
-    payload
+/// [`read_capped_stdin`] as text; invalid UTF-8 yields an empty payload.
+fn read_capped_stdin_string<R: std::io::Read>(reader: R, max: u64) -> String {
+    String::from_utf8(read_capped_stdin(reader, max)).unwrap_or_default()
 }
 
 /// Observe an Antigravity CLI `statusLine` payload on stdin, update the
@@ -2510,6 +2576,7 @@ where
         let marker = antigravity_conversation_start_marker(
             &resolve_data_dir_with(data_dir.as_deref(), &runtime_env),
             &json,
+            runtime_lookup("AI_MEMORY_RUN_ID").as_deref(),
         );
         let started = match &marker {
             Some(marker) => !claim_conversation_start(marker),
@@ -2562,6 +2629,17 @@ where
     {
         payload = serde_json::to_string(&json)?;
     }
+    let antigravity_clear = (agent_kind == AgentKind::AntigravityCli
+        && hook_event == HookEvent::SessionStart
+        && runtime_lookup(MANAGED_RUN_ENV).is_some())
+    .then(|| antigravity_clear_source(home.as_deref(), &json))
+    .flatten();
+    if let Some(source) = &antigravity_clear
+        && let Some(body) = json.as_object_mut()
+    {
+        body.insert("source".into(), source.as_str().into());
+        payload = serde_json::to_string(&json)?;
+    }
     // The Codex hook supplies the label from the local index, never from stdin.
     if agent_kind == AgentKind::Codex
         && json
@@ -2574,14 +2652,16 @@ where
     let (payload_cwd, canonical_session_id) = hook_context(&args.agent, &json);
     let reported_cwd = reported_command_cwd(agent_kind, &json);
     // Hermes reports its own process cwd on every event, which for a gateway
-    // is wherever the gateway started. The session's working directory is
-    // `terminal.cwd`, which Hermes exports to hooks as `TERMINAL_CWD`, so that
-    // replaces the reported cwd; a gateway's other profiles route by a marker
-    // in their own Hermes home instead. A tool event can still move to
+    // is wherever the gateway started. In a gateway the directory Hermes
+    // recorded for the session replaces it. Without one, the session's
+    // directory is `terminal.cwd`, which Hermes exports to hooks as
+    // `TERMINAL_CWD`; a gateway's other profiles route by a marker in their
+    // own Hermes home instead. A tool event can still move to
     // another checkout its own absolute locations prove (below).
     let payload_cwd = match (agent_kind == AgentKind::Hermes)
         .then(|| {
-            hermes_terminal_cwd(&runtime_env, hermes_profile.as_deref())
+            hermes_recorded_cwd(&runtime_env, hermes_profile.as_deref(), &json)
+                .or_else(|| hermes_terminal_cwd(&runtime_env, hermes_profile.as_deref()))
                 .or_else(|| hermes_profile_marker_cwd(&runtime_env, hermes_profile.as_deref()))
         })
         .flatten()
@@ -2939,7 +3019,7 @@ where
     // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
     let managed_qs = format!(
         "{}{}",
-        managed_run_query_suffix_with(runtime_lookup),
+        managed_run_query_suffix_with(runtime_lookup, policy_cwd.as_deref()),
         lineage_query_suffix_with(runtime_lookup, &mut std::io::stderr()),
     );
     let session_origin_qs = session_origin_query_suffix_with(runtime_lookup);
@@ -3030,7 +3110,7 @@ where
             && let Some(prompts) = antigravity_prompts.as_mut()
             && let Some(reply) = prompts.reply.take()
         {
-            let reply_line_offset = reply.line_offset;
+            let (reply_step, reply_line_offset) = (reply.step_index, reply.line_offset);
             if let Some(object) = json.as_object_mut() {
                 object.insert("last_assistant_message".into(), reply.text.into());
             }
@@ -3044,6 +3124,7 @@ where
                 pending_stop_cursor = Some(PendingStopCursor {
                     cursor_path: prompts.cursor_path.clone(),
                     full_cursor: prompts.cursor.clone(),
+                    reply_step,
                     prior_reply_step: prompts.prior_last_reply_step,
                     prior_reply_offset: prompts.prior_reply_offset,
                     reply_line_offset,
@@ -3062,8 +3143,15 @@ where
                 );
                 let entry = hook_spool::entry_for(url, body, effective_token, oidc_present)
                     .routed_to(profile_name);
-                spooled &=
-                    hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_ok();
+                if let Err(error) =
+                    hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
+                {
+                    spooled = false;
+                    // The rest would be refused too, each after a synced write.
+                    if hook_spool::is_at_capacity(&error) {
+                        break;
+                    }
+                }
             }
             if !spooled {
                 eprintln!(
@@ -3117,11 +3205,26 @@ where
             let entry =
                 hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
                     .routed_to(profile_name);
-            // A spool the hook may not write (a sandboxed harness, #2952)
-            // still gets the event delivered once, directly.
-            let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
-                .is_ok()
-                || hook_spool::deliver_unspooled(&entry, &dd, UNSPOOLED_DELIVERY_TIMEOUT).await;
+            // A spool that is full, or that the hook may not write (a
+            // sandboxed harness, #2952), still gets the event delivered once,
+            // directly. The exception is a `Stop` carrying an Antigravity reply
+            // whose prompts the full spool also refused: no cursor is stored
+            // then, so a later `Stop` sends the prompts and this reply again,
+            // and a reply sent now would arrive twice and ahead of its prompt.
+            let queued = match hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
+            {
+                Ok(()) => true,
+                Err(error)
+                    if !stop_prompts_spooled
+                        && pending_stop_cursor.is_some()
+                        && hook_spool::is_at_capacity(&error) =>
+                {
+                    false
+                }
+                Err(_) => {
+                    hook_spool::deliver_unspooled(&entry, &dd, UNSPOOLED_DELIVERY_TIMEOUT).await
+                }
+            };
             if !queued {
                 eprintln!(
                     "{}",
@@ -3131,7 +3234,13 @@ where
                 );
                 if stop_prompts_spooled && let Some(pending) = pending_stop_cursor.take() {
                     let mut rollback_cursor = pending.full_cursor;
-                    rollback_cursor.last_reply_step = pending.prior_reply_step;
+                    // The reader returns only replies past the last step, so one
+                    // at or below it means the transcript was rewritten or
+                    // switched, and the old step could hide this reply and the
+                    // next ones.
+                    rollback_cursor.last_reply_step = pending
+                        .prior_reply_step
+                        .filter(|last| pending.reply_step.is_none_or(|step| step > *last));
                     rollback_cursor.reply_offset = Some(
                         pending
                             .prior_reply_offset
@@ -3281,10 +3390,14 @@ where
             }
             let client = build_client();
             let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
-            let native_session_qs = canonical_session_id.as_deref().map_or_else(
+            let mut native_session_qs = canonical_session_id.as_deref().map_or_else(
                 || session_qs.clone(),
                 |session_id| format!("&session_id={}", url_encode(session_id)),
             );
+            if let Some(source) = &antigravity_clear {
+                native_session_qs.push_str("&source=");
+                native_session_qs.push_str(&url_encode(source));
+            }
             // Hook-driven workstream attach (#2113) is Claude-only for now and
             // needs the host-computed repository fingerprints the server cannot
             // derive. Compute them only here, on the once-per-session SessionStart
@@ -4644,31 +4757,21 @@ mod tests {
     }
 
     #[test]
-    fn read_capped_stdin_stops_at_the_cap() {
-        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
-        let read = read_capped_stdin(std::io::Cursor::new(oversized));
-        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
-    }
-
-    #[test]
-    fn read_capped_stdin_keeps_a_normal_payload_intact() {
-        let payload = br#"{"agent":"claude-code","event":"user-prompt-submit"}"#.to_vec();
-        let read = read_capped_stdin(std::io::Cursor::new(payload.clone()));
-        assert_eq!(read, payload);
+    fn read_capped_stdin_stops_at_the_cap_and_drains_the_rest() {
+        for len in [7_usize, 8, 9, 100_000] {
+            let mut stdin = std::io::Cursor::new(vec![b'x'; len]);
+            assert_eq!(read_capped_stdin(&mut stdin, 8).len(), len.min(8));
+            assert_eq!(stdin.position(), len as u64, "the writer must not block");
+        }
+        // The cut can land inside a character; the payload is then unusable.
+        assert_eq!(read_capped_stdin_string("abc\u{e9}".as_bytes(), 4), "");
     }
 
     #[test]
     fn read_capped_stdin_string_keeps_a_normal_payload_intact() {
         let payload = r#"{"agent":"claude-code","event":"session-end"}"#;
-        let read = read_capped_stdin_string(std::io::Cursor::new(payload.as_bytes()));
+        let read = read_capped_stdin_string(payload.as_bytes(), MAX_HOOK_STDIN_BYTES);
         assert_eq!(read, payload);
-    }
-
-    #[test]
-    fn read_capped_stdin_string_stops_at_the_cap() {
-        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
-        let read = read_capped_stdin_string(std::io::Cursor::new(oversized));
-        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
     }
 
     #[test]
@@ -6371,6 +6474,119 @@ mod tests {
                 );
                 assert!(request.contains("cargo test"), "{request}");
             }
+        }
+    }
+
+    /// A full spool is writable but takes nothing more, so the event gets the
+    /// same single direct attempt as with an unwritable one.
+    #[tokio::test]
+    async fn a_full_spool_delivers_the_event_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let spool = hook_spool::spool_dir(&data_dir);
+        std::fs::create_dir_all(&spool).unwrap();
+        for index in 0..3 {
+            std::fs::write(spool.join(format!("{index}.json")), b"{}").unwrap();
+        }
+        let (base, mut requests) = serve_requests("202 Accepted", "").await;
+        let mut args = devin_hook_args("pre-tool-use");
+        args.agent = "dsh".into();
+        args.server_url = base;
+        run_with_payload(
+            Some(data_dir),
+            args,
+            serde_json::json!({
+                "session_id": "dsh-1",
+                "cwd": tmp.path(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let request = first_request(&mut requests).await.unwrap();
+        assert!(
+            request.starts_with("POST /hook?event=pre-tool-use&agent=dsh"),
+            "{request}"
+        );
+        assert!(requests.try_recv().is_err(), "one attempt only");
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 3);
+    }
+
+    /// Direct delivery with an OIDC login never refreshes: the data directory
+    /// that refused the spool also refuses the rotated token, and the provider
+    /// has already retired the stored one (#2952). An expired token sends
+    /// nothing; one still valid, even inside the refresh margin, is used as
+    /// stored. The provider here accepts connections and never answers, so a
+    /// refresh would also hold the hook.
+    #[tokio::test]
+    async fn direct_delivery_never_refreshes_an_oidc_token() {
+        let now_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap();
+        for (expires_at_ms, delivered) in [(1_000, false), (now_ms + 30_000, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::write(hook_spool::spool_dir(&data_dir), b"").unwrap();
+            let idp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let idp_url = format!("http://{}", idp.local_addr().unwrap());
+            let auth_path = data_dir.join("auth.json");
+            OidcToken {
+                access: "stored-access".to_string().into(),
+                refresh: "stored-refresh".to_string().into(),
+                expires_at_ms,
+                extra: ai_memory_llm::OidcExtras {
+                    issuer: idp_url.clone(),
+                    client_id: "cli".into(),
+                    token_endpoint: format!("{idp_url}/token"),
+                },
+            }
+            .save(&auth_path)
+            .unwrap();
+            let before = std::fs::read(&auth_path).unwrap();
+            let (base, mut requests) = serve_requests("202 Accepted", "").await;
+            let mut args = devin_hook_args("post-tool-use");
+            args.agent = "dsh".into();
+            args.server_url = base;
+            let payload = serde_json::json!({
+                "session_id": "dsh-1",
+                "cwd": tmp.path(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": "ok",
+            })
+            .to_string();
+            let mut stdout = Vec::new();
+            let hook = run_with_payload(
+                Some(data_dir.clone()),
+                args,
+                payload,
+                &mut stdout,
+                |_, _| Ok(()),
+            );
+            tokio::time::timeout(Duration::from_secs(5), hook)
+                .await
+                .expect("the hook must not wait on the identity provider")
+                .unwrap();
+            let request = first_request(&mut requests).await;
+            assert_eq!(request.is_some(), delivered, "{request:?}");
+            if let Some(request) = request {
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer stored-access"),
+                    "{request}"
+                );
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), idp.accept())
+                    .await
+                    .is_err(),
+                "the hook contacted the identity provider"
+            );
+            assert_eq!(std::fs::read(&auth_path).unwrap(), before);
         }
     }
 
@@ -9799,7 +10015,13 @@ mod tests {
                 };
                 let mut buf = [0_u8; 8192];
                 let read = stream.read(&mut buf).await.unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                // Another local process may probe any fresh loopback port with
+                // `GET /`; no hook request targets the root, so it is not one
+                // of ours and must not count as traffic.
+                if !request.starts_with("GET / ") {
+                    let _ = tx.send(request);
+                }
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -9974,9 +10196,18 @@ mod tests {
         assert_eq!(
             antigravity_conversation_start_marker(
                 dir,
-                &serde_json::json!({"conversationId": "a/b"})
+                &serde_json::json!({"conversationId": "a/b"}),
+                None
             ),
             Some(dir.join("briefed").join("agy-start-a_b"))
+        );
+        assert_eq!(
+            antigravity_conversation_start_marker(
+                dir,
+                &serde_json::json!({"conversationId": "a/b"}),
+                Some("run/1")
+            ),
+            Some(dir.join("briefed").join("agy-start-a_b@run_1"))
         );
         for raw in [
             serde_json::json!({}),
@@ -9984,7 +10215,7 @@ mod tests {
             serde_json::json!({"conversationId": 7}),
         ] {
             assert!(
-                antigravity_conversation_start_marker(dir, &raw).is_none(),
+                antigravity_conversation_start_marker(dir, &raw, Some("run")).is_none(),
                 "{raw}"
             );
         }
@@ -10241,6 +10472,63 @@ mod tests {
 
     fn spooled_events(data_dir: &Path) -> Vec<(String, Option<String>)> {
         event_names(&read_spooled_entries(&hook_spool::spool_dir(data_dir)))
+    }
+
+    /// A prompt the spool refused at capacity stays unread, so the next turn
+    /// start, with room in the spool, still sends it (#3256).
+    #[tokio::test]
+    async fn antigravity_prompt_refused_at_spool_capacity_is_sent_by_the_next_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, home, workspace) = (
+            tmp.path().join("data"),
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+        );
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conversation = "6f0e1d2c-3b4a-4596-8a7b-1c2d3e4f5a6b";
+        let transcript = agy_transcript(&home, conversation);
+        let payload = |extra: serde_json::Value| {
+            agy_event_payload(conversation, &workspace, &transcript, extra)
+        };
+        run_agy_hook(
+            &data_dir,
+            &home,
+            "session-start",
+            payload(serde_json::json!({})),
+        )
+        .await;
+        take_spooled_entries(&data_dir);
+        append_user_input(&transcript, 1, "Prompt the full spool refused");
+
+        // The test build caps the spool at three entries.
+        let spool = hook_spool::spool_dir(&data_dir);
+        let placeholders: Vec<_> = (0..3)
+            .map(|n| spool.join(format!("placeholder-{n}.json")))
+            .collect();
+        for path in &placeholders {
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let turn = payload(serde_json::json!({"invocationNum": 0}));
+        run_agy_hook(
+            &data_dir,
+            &home,
+            ANTIGRAVITY_PRE_INVOCATION_EVENT,
+            turn.clone(),
+        )
+        .await;
+        assert_eq!(hook_spool::spool_len(&spool), 3, "nothing was queued");
+
+        for path in &placeholders {
+            std::fs::remove_file(path).unwrap();
+        }
+        run_agy_hook(&data_dir, &home, ANTIGRAVITY_PRE_INVOCATION_EVENT, turn).await;
+        assert_eq!(
+            spooled_events(&data_dir),
+            [(
+                "user-prompt".to_owned(),
+                Some("Prompt the full spool refused".to_owned())
+            )]
+        );
     }
 
     /// No Antigravity event carries the prompt; the transcript does. Each is
@@ -12762,6 +13050,192 @@ mod tests {
         }
     }
 
+    /// Record sessions in a Hermes home's `state.db`, as its gateway does.
+    fn record_hermes_sessions(home: &Path, sessions: &[(&str, Option<&Path>)]) {
+        std::fs::create_dir_all(home).unwrap();
+        let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT)")
+            .unwrap();
+        for (id, cwd) in sessions {
+            db.execute(
+                "INSERT INTO sessions VALUES (?1, ?2)",
+                rusqlite::params![id, cwd.map(|cwd| cwd.to_str().unwrap())],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Sessions of one gateway share its process cwd and its `TERMINAL_CWD`.
+    /// Each routes by the directory Hermes recorded for it; one with none (a
+    /// messaging chat) or one Hermes does not know keeps the old route, and
+    /// outside a gateway the store is not read (#2827).
+    #[tokio::test]
+    async fn hermes_gateway_sessions_route_by_their_recorded_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let repo =
+            |name: &str| repo_with_marker(tmp.path(), name, &format!("project = \"{name}\"\n"));
+        let (alpha, beta, fallback) = (repo("alpha"), repo("beta"), repo("fallback"));
+        record_hermes_sessions(
+            &hermes_home,
+            &[
+                ("in-alpha", Some(&alpha)),
+                ("in-beta", Some(&beta)),
+                ("chat", None),
+            ],
+        );
+        record_hermes_sessions(
+            &hermes_home.join("profiles").join("work"),
+            &[("work-session", Some(&beta))],
+        );
+        let env = |gateway: &str| {
+            RuntimeEnv::with_process_env_for_tests(&[
+                ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                ("TERMINAL_CWD", fallback.to_str().unwrap()),
+                ("_HERMES_GATEWAY", gateway),
+            ])
+        };
+        for (session, profile, gateway, project) in [
+            ("in-alpha", "default", "1", "alpha"),
+            ("in-beta", "default", "1", "beta"),
+            ("chat", "default", "1", "fallback"),
+            ("unknown", "default", "1", "fallback"),
+            // Another profile's session is not looked up in this one's store.
+            ("work-session", "default", "1", "fallback"),
+            ("work-session", "work", "1", "beta"),
+            ("in-alpha", "default", "0", "fallback"),
+        ] {
+            let name = format!("{session}-{profile}-{gateway}");
+            let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+                "pre_llm_call",
+                &hermes_home,
+                pre_llm_call_extra(false),
+            ))
+            .unwrap();
+            payload["session_id"] = session.into();
+            payload["profile"] = profile.into();
+            let data_dir = tmp.path().join(format!("data-{name}"));
+            run_hermes(
+                &data_dir,
+                hermes_args("user-prompt-submit", &dead_server_url()),
+                payload.to_string(),
+                env(gateway),
+            )
+            .await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(
+                query_param(&entries[0].url, "project"),
+                Some(project),
+                "{name}"
+            );
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            assert_eq!(
+                body["cwd"],
+                tmp.path().join(project).to_str().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A gateway `/new` names both sessions; the end belongs to the old one,
+    /// so it routes to the old one's project.
+    #[tokio::test]
+    async fn hermes_gateway_reset_ends_the_old_session_in_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let old = repo_with_marker(tmp.path(), "old-repo", "project = \"old-repo\"\n");
+        let new = repo_with_marker(tmp.path(), "new-repo", "project = \"new-repo\"\n");
+        record_hermes_sessions(
+            &hermes_home,
+            &[("old-session", Some(&old)), ("new-session", Some(&new))],
+        );
+        let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+            "on_session_finalize",
+            &hermes_home,
+            serde_json::json!({
+                "old_session_id": "old-session",
+                "new_session_id": "new-session",
+                "reason": "new_session",
+                "platform": "telegram"
+            }),
+        ))
+        .unwrap();
+        payload["session_id"] = "new-session".into();
+        let data_dir = tmp.path().join("data");
+        run_hermes(
+            &data_dir,
+            hermes_args("session-end", &dead_server_url()),
+            payload.to_string(),
+            RuntimeEnv::with_process_env_for_tests(&[
+                ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                ("_HERMES_GATEWAY", "1"),
+            ]),
+        )
+        .await;
+        let entries = spooled_entries(&data_dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(query_param(&entries[0].url, "project"), Some("old-repo"));
+    }
+
+    /// Adversarial: the recorded directory selects a checkout, so that
+    /// checkout's exclusions, allowlist marker and server profile govern the
+    /// event exactly as if the session had reported it.
+    #[tokio::test]
+    async fn hermes_recorded_directory_applies_the_selected_checkout_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hermes_home = tmp.path().join("hermes-home");
+        let guarded = repo_with_marker(
+            tmp.path(),
+            "guarded",
+            "project = \"guarded\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        );
+        let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
+        let unmarked = tmp.path().join("unmarked");
+        std::fs::create_dir_all(&unmarked).unwrap();
+        record_hermes_sessions(
+            &hermes_home,
+            &[
+                ("guarded", Some(&guarded)),
+                ("routed", Some(&routed_away)),
+                ("unmarked", Some(&unmarked)),
+            ],
+        );
+        // The route a refused session must not fall back to.
+        let open = repo_with_marker(tmp.path(), "open", "project = \"open\"\n");
+        for (name, session, path, spooled) in [
+            ("excluded read", "guarded", "secret/token.txt", 0),
+            ("public read", "guarded", "README.md", 1),
+            ("refused profile", "routed", "README.md", 0),
+            ("no marker under allowlist", "unmarked", "README.md", 0),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let mut args = hermes_args("post-tool-use", &dead_server_url());
+            args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+            run_hermes(
+                &data_dir,
+                args,
+                serde_json::json!({
+                    "hook_event_name": "post_tool_call",
+                    "tool_name": "read_file",
+                    "tool_input": {"path": path},
+                    "session_id": session,
+                    "cwd": hermes_home,
+                    "profile": "default",
+                    "extra": {"tool_call_id": "call-1", "status": "ok", "result": "SENTINEL"}
+                })
+                .to_string(),
+                RuntimeEnv::with_process_env_for_tests(&[
+                    ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                    ("TERMINAL_CWD", open.to_str().unwrap()),
+                    ("_HERMES_GATEWAY", "1"),
+                ]),
+            )
+            .await;
+            assert_eq!(spooled_entries(&data_dir).len(), spooled, "{name}");
+        }
+    }
+
     /// A Hermes home with one named profile carrying its own marker.
     fn hermes_root_with_profile_marker(parent: &Path, profile: &str, marker: &str) -> PathBuf {
         let root = parent.join("hermes-root");
@@ -14798,6 +15272,17 @@ mod tests {
             "[capture] ignore_paths must strip excluded tool calls and results before upload: {all_content}"
         );
 
+        // The launcher recorded the checkout as the harness spells it, while the
+        // hook also resolves it: every macOS temp dir (`/var`) is such a link.
+        #[cfg(unix)]
+        let codex_cwd = {
+            let link = tmp.path().join("repo-link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let codex_cwd = repo.clone();
+
         // Expire the desktop run and prepare a Codex run on the same workstream.
         let codex_prep = store
             .writer
@@ -14808,7 +15293,7 @@ mod tests {
                     project_id: proj,
                     repo_fingerprint: fps.repo_fingerprint.clone(),
                     worktree_fingerprint: fps.worktree_fingerprint.clone(),
-                    cwd: repo.to_string_lossy().into_owned(),
+                    cwd: codex_cwd.to_string_lossy().into_owned(),
                     agent: AgentKind::Codex,
                     automatic_harness: false,
                     available_agents: Vec::new(),
@@ -14834,7 +15319,7 @@ mod tests {
             codex_args,
             serde_json::json!({
                 "session_id": "codex-session-1",
-                "cwd": repo,
+                "cwd": codex_cwd,
             })
             .to_string(),
             &mut codex_out,
@@ -15257,6 +15742,138 @@ mod tests {
             captured_stop.trust_class,
             ai_memory_core::TrustClass::ModelGenerated
         );
+    }
+
+    /// Two queued events leave one slot, so the prompt fits and `Stop` does
+    /// not; three fill the test build's spool. A refused `Stop` whose prompt
+    /// was queued goes out directly, like any refused event; one whose prompt
+    /// was refused too waits for the next `Stop`, which sends both. Either way
+    /// each arrives exactly once.
+    #[tokio::test]
+    async fn antigravity_full_spool_keeps_prompt_and_reply_for_the_next_stop() {
+        for (queued, server_up) in [(2, false), (3, false), (2, true), (3, true)] {
+            let (live, mut requests) = serve_requests("202 Accepted", "").await;
+            let server = if server_up { live } else { dead_server_url() };
+            let tmp = tempfile::tempdir().unwrap();
+            let (home, workspace) = (tmp.path().join("home"), tmp.path().join("repo"));
+            std::fs::create_dir_all(&workspace).unwrap();
+            let transcript = agy_transcript(&home, "agy-full");
+            append_user_input(&transcript, 0, "kept prompt");
+            let reply = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"kept reply"}"#;
+            let prompt_row = std::fs::read_to_string(&transcript).unwrap();
+            std::fs::write(&transcript, format!("{prompt_row}{reply}\n")).unwrap();
+
+            let data_dir = tmp.path().join("data");
+            let spool = hook_spool::spool_dir(&data_dir);
+            std::fs::create_dir_all(&spool).unwrap();
+            let backlog: Vec<_> = (0..queued)
+                .map(|index| spool.join(format!("{index}.json")))
+                .collect();
+            for path in &backlog {
+                std::fs::write(path, b"{}").unwrap();
+            }
+
+            let mut spooled = String::new();
+            for _ in 0..3 {
+                let mut args = antigravity_hook_args("stop", &server);
+                args.capture_assistant = true;
+                let stop =
+                    serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+                run_with_payload_in_home(
+                    Some(data_dir.clone()),
+                    args,
+                    agy_event_payload("agy-full", &workspace, &transcript, stop),
+                    &mut Vec::new(),
+                    |_, _| Ok(()),
+                    Some(home.clone()),
+                    RuntimeEnv::from_process(),
+                )
+                .await
+                .unwrap();
+                for path in &backlog {
+                    let _ = std::fs::remove_file(path);
+                }
+                for entry in take_spooled_entries(&data_dir) {
+                    spooled.push_str(&entry.body);
+                }
+            }
+            let mut direct_stops = 0;
+            while let Ok(request) = requests.try_recv() {
+                assert!(request.contains("event=stop"), "{request}");
+                direct_stops += 1;
+            }
+            let case = format!("{queued} queued, server up {server_up}");
+            // Only the `Stop` that found room for its prompt is sent directly,
+            // and only a live server acknowledges it.
+            let delivered_directly = usize::from(queued == 2 && server_up);
+            assert_eq!(direct_stops, delivered_directly, "{case}");
+            assert_eq!(
+                spooled.matches("kept prompt").count(),
+                1,
+                "{case}: {spooled}"
+            );
+            assert_eq!(
+                spooled.matches("kept reply").count() + delivered_directly,
+                1,
+                "{case}: the reply must arrive exactly once: {spooled}"
+            );
+        }
+    }
+
+    /// A `Stop` refused right after a rewind must not bring back the reply step
+    /// of the old transcript, which would hide every reply below it.
+    #[tokio::test]
+    async fn antigravity_full_spool_after_a_rewind_keeps_the_new_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, workspace) = (tmp.path().join("home"), tmp.path().join("repo"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let transcript = agy_transcript(&home, "agy-rewind");
+        let data_dir = tmp.path().join("data");
+        let spool = hook_spool::spool_dir(&data_dir);
+        std::fs::create_dir_all(&spool).unwrap();
+        let backlog = [spool.join("0.json"), spool.join("1.json")];
+
+        let mut bodies = Vec::new();
+        for (prompt, step, reply, full) in [
+            ("old prompt", 9, "old reply", false),
+            ("new prompt", 1, "new reply", true),
+            ("new prompt", 1, "new reply", false),
+        ] {
+            std::fs::write(&transcript, "").unwrap();
+            append_user_input(&transcript, 0, prompt);
+            let row = serde_json::json!({"step_index": step, "source": "MODEL",
+                "type": "PLANNER_RESPONSE", "status": "DONE", "content": reply});
+            let prompt_row = std::fs::read_to_string(&transcript).unwrap();
+            std::fs::write(&transcript, format!("{prompt_row}{row}\n")).unwrap();
+            if full {
+                // One slot left: the prompt takes it and `Stop` is refused.
+                for path in &backlog {
+                    std::fs::write(path, b"{}").unwrap();
+                }
+            }
+            let mut args = antigravity_hook_args("stop", &dead_server_url());
+            args.capture_assistant = true;
+            let stop = serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                args,
+                agy_event_payload("agy-rewind", &workspace, &transcript, stop),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                Some(home.clone()),
+                RuntimeEnv::from_process(),
+            )
+            .await
+            .unwrap();
+            for path in &backlog {
+                let _ = std::fs::remove_file(path);
+            }
+            let spooled = take_spooled_entries(&data_dir);
+            bodies.push(spooled.into_iter().map(|e| e.body).collect::<String>());
+        }
+        assert!(bodies[0].contains("old reply"), "{bodies:?}");
+        assert!(!bodies[1].contains("new reply"), "{bodies:?}");
+        assert!(bodies[2].contains("new reply"), "{bodies:?}");
     }
 
     #[tokio::test]
@@ -15961,6 +16578,36 @@ mod tests {
             spool_metrics.snapshot().file_paths(),
             direct_metrics.snapshot().file_paths(),
             "file-path indexing outcomes must match direct /hook"
+        );
+    }
+
+    /// The run boundary gets the symlink-free checkout beside the run id, and
+    /// only when the reported spelling differs.
+    #[cfg(unix)]
+    #[test]
+    fn managed_run_suffix_adds_the_resolved_checkout_only_when_it_differs() {
+        const RUN_ID: &str = "0190d3b8-7c1a-7000-8000-000000000001";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real");
+        let link = real.with_file_name("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.to_str().unwrap();
+        let suffix = |run: Option<&str>, cwd: Option<&str>| {
+            managed_run_query_suffix_with(|_| run.map(str::to_owned), cwd)
+        };
+        let plain = format!("&managed_run={RUN_ID}");
+        assert_eq!(
+            suffix(Some(RUN_ID), link.to_str()),
+            format!("{plain}&managed_cwd={}", url_encode(real))
+        );
+        for unchanged in [Some(real), Some("/no/such/checkout"), None] {
+            assert_eq!(suffix(Some(RUN_ID), unchanged), plain, "{unchanged:?}");
+        }
+        assert_eq!(
+            suffix(None, link.to_str()),
+            "",
+            "a direct launch sends neither"
         );
     }
 

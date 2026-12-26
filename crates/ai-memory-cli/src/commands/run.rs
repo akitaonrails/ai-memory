@@ -18,21 +18,22 @@ use ai_memory_workstream::{
     JailChecklistItem, JailHostFacts, JailRefusal, JailRisk, JailSupport, JailToggleChoice,
     JailToggleKind, LaunchMode, LaunchPlan, LaunchRoots, ManagedHarness, NativeSessionCandidate,
     ServerReach, ai_jail_contract, ai_jail_harness_name, ai_jail_support,
-    allows_native_session_adoption, antigravity_requests_continue, apply_jail_process_isolation,
-    apply_yolo, build_ai_jail_invocation, build_launch_plan, build_launch_plan_with_env_lookup,
-    checklist_reason, claude_continued_session, claude_continued_sessions,
-    claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
-    contract_invocation, contract_status_invocation, crush_global_config_path,
-    discover_native_session, export_transcript, export_transcript_page,
-    find_kiro_v3_migrated_session, harness_env_names, has_native_session_selector,
-    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation,
-    is_kiro_v3_session_id, jail_checklist, jail_spec, jail_toggle, kiro_explicit_session_id,
-    kiro_harness_from_source_cursor, kiro_selects_non_default_engine, kiro_selects_v2_engine,
-    kiro_selects_v3_engine, kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store,
-    kiro_yolo_engine_is_unverified, list_native_sessions, marked_choices, native_session_exists,
-    native_session_in_checkout, native_store_root, omp_profile_flag, omp_profile_flag_env,
-    parse_jail_toggles, parse_status, rewrite_antigravity_continue, server_reach, status_refusal,
-    store_override_vars, transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
+    allows_native_session_adoption, antigravity_cleared_from, antigravity_requests_continue,
+    apply_opencode_private_server, apply_yolo, build_ai_jail_invocation, build_launch_plan,
+    build_launch_plan_with_env_lookup, checklist_reason, claude_continued_session,
+    claude_continued_sessions, claude_live_background_attach_id, claude_session_ran_in_background,
+    clean_path, codex_no_daemon_position, contract_flags, contract_invocation,
+    contract_status_invocation, crush_global_config_path, discover_native_session,
+    export_transcript, export_transcript_page, find_kiro_v3_migrated_session, harness_env_names,
+    has_native_session_selector, inside_ai_jail_here, inspect_repository,
+    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
+    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
+    kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
+    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
+    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
+    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
+    rewrite_antigravity_continue, server_reach, status_refusal, store_override_vars,
+    transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
     wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -75,6 +76,8 @@ const MAX_EXPORT_PAGES_PER_RUN: usize = 16;
 const ADOPTION_CANDIDATE_LIMIT: usize = 8;
 /// Bound on `claude agents --json`, which only reads the daemon's session list.
 const CLAUDE_AGENTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on `codex --help`, which only prints.
+const CODEX_HELP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default)]
 pub(crate) struct EffectiveChildEnv {
@@ -671,7 +674,9 @@ async fn run_once_with_wiring(
         yolo: false,
         no_autowire: args.no_autowire,
         workspace: args.workspace.clone(),
-        project: args.project.clone(),
+        // `--project` would override the ID in the repeated command; inside
+        // the checkout its binding selects the same project again.
+        project: args.project.clone().filter(|_| args.project_id.is_none()),
         profile: args.profile.clone(),
         env_file: args.env_file.clone(),
         had_env: !args.env.is_empty(),
@@ -811,6 +816,10 @@ async fn run_once_with_wiring(
     )?;
     next_run.yolo = yolo_requested;
     next_run.no_autowire = no_autowire;
+    // The jail's private home is not the harness's real config home. The
+    // `--jail` re-exec already gets `AI_MEMORY_RUN_AUTOWIRE=false`; a jail the
+    // user started by hand must not re-wire hooks there either.
+    let no_autowire = no_autowire || jailed;
     // Inside the jail the folders are already mounted; the forwarded flags
     // only describe them.
     let jail_inputs = JailInputs {
@@ -872,6 +881,28 @@ async fn run_once_with_wiring(
                 return Err(anyhow!("aborted: --yolo not confirmed"));
             }
         }
+        if config.run_autowire
+            && !no_autowire
+            && requested_harness.is_some()
+            && super::run_autowire::wiring_pending_on_host(
+                config,
+                provisional_harness,
+                &repository.cwd,
+            )
+        {
+            eprintln!(
+                "{}",
+                crate::localization::diagnostic(
+                    &config.i18n,
+                    format!(
+                        "ai-memory: a jailed launch does not wire {0}; run `ai-memory run {0}` \
+                         once without --jail (or `ai-memory setup`) so its hooks and MCP entry \
+                         are current.",
+                        provisional_harness.as_str()
+                    )
+                )
+            );
+        }
         let exit_code = exec_under_ai_jail(
             ai_jail,
             config,
@@ -924,7 +955,7 @@ async fn run_once_with_wiring(
             return Err(augment_connect_error(probe_error, &endpoint, &url)
                 .context("opening managed workstream; the agent was not started"));
         }
-        if jailed && apply_jail_process_isolation(provisional_harness, &mut native_args) {
+        if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
             eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
         }
         return run_degraded_offline(
@@ -1177,8 +1208,15 @@ async fn run_once_with_wiring(
         } else {
             (resolved_harness, prepared.native_session_id.clone())
         };
-    if jailed && apply_jail_process_isolation(harness, &mut native_args) {
-        eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
+    if apply_opencode_private_server(harness, &mut native_args) {
+        let notice = if jailed {
+            config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail")
+        } else {
+            config.i18n.diagnostic(
+                "ai-memory: OpenCode is running --standalone so its plugin reports to this run",
+            )
+        };
+        eprintln!("{notice}");
     }
     if automatic_harness
         && matches!(
@@ -1406,6 +1444,18 @@ async fn run_once_with_wiring(
                 )
             ),
         }
+    }
+    // Adopting an existing session above can replace the initial launch plan.
+    if let Some(position) = codex_no_daemon_position(harness, &plan.args)
+        && codex_knows_no_daemon(&plan.program, &child_env, executable_search).await
+    {
+        plan.args.insert(position, OsString::from("--no-daemon"));
+        eprintln!(
+            "{}",
+            config.i18n.diagnostic(
+                "ai-memory: Codex is running --no-daemon so its hooks report to this run"
+            )
+        );
     }
     if yolo_requested {
         // Kiro's v2 and v3 engines take `--trust-all-tools`; an engine no
@@ -1859,7 +1909,7 @@ async fn run_once_with_wiring(
     let left_behind_session_ids = if let (Some(own), Some(followed)) =
         (own_session_id.as_deref(), native_session_id.as_deref())
     {
-        match claude_left_behind_session_ids(
+        match left_behind_session_ids(
             harness,
             &home,
             &repository.cwd,
@@ -1875,7 +1925,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: could not enumerate Claude sessions left behind by continuation ({error:#}); only the followed session will be imported"
+                            "ai-memory: could not enumerate sessions left behind by continuation ({error:#}); only the followed session will be imported"
                         )
                     )
                 );
@@ -1943,7 +1993,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: offline recovery records only the followed session; verify the left-behind Claude session(s) {} after the server returns",
+                            "ai-memory: offline recovery records only the followed session; verify the left-behind session(s) {} after the server returns",
                             left_behind_session_ids
                                 .iter()
                                 .map(|id| display_session_id(id))
@@ -2007,15 +2057,18 @@ async fn run_once_with_wiring(
         )
     );
     interrupt_task.abort();
-    if let Some((session, finalized)) = finalize_hookless_session(
-        config,
-        harness,
-        own_session_id.as_deref(),
-        &workspace,
-        &project,
-    )
-    .await
-    {
+    // `agy` ends no conversation its `/clear` closes; the last one goes last so
+    // its handoff is the newest.
+    let replaced = left_behind_session_ids
+        .iter()
+        .filter(|_| harness == ManagedHarness::Antigravity)
+        .map(String::as_str);
+    for own in replaced.chain(own_session_id.as_deref()) {
+        let Some((session, finalized)) =
+            finalize_hookless_session(config, harness, Some(own), &workspace, &project).await
+        else {
+            continue;
+        };
         let agent = harness.agent_kind().as_str();
         let session = display_session_id(&session.to_string());
         match finalized {
@@ -4254,6 +4307,14 @@ async fn exec_under_ai_jail(
     let jail_lease_owner = mint_jail_lease_owner();
     let mut resolved = jail_resolved_env(config);
     resolved.push((JAIL_LEASE_OWNER_ENV, jail_lease_owner.clone()));
+    // ai-jail's ephemeral private home hides `config.toml`, `bearer_token_file`,
+    // and `<data_dir>/autowire-state/` while `--agent-state` mounts the host's
+    // harness configs read-write. Running auto-wire inside that re-exec would
+    // re-fire on every jailed launch with `AI_MEMORY_SERVER_URL` and the jailed
+    // `AI_MEMORY_AUTH_TOKEN`, overwriting host configs (for example replacing a
+    // token-free `mcp-bridge` entry with a static HTTP entry carrying the jail
+    // token). Wiring belongs on the host outside `--jail`.
+    resolved.push(("AI_MEMORY_RUN_AUTOWIRE", "false".to_owned()));
     if let Some(command) = next_run {
         resolved.push((NEXT_RUN_ENV, command));
     }
@@ -4548,9 +4609,23 @@ fn own_native_session(
         return Ok(None);
     }
     if let Some(native_session_id) = &plan.expected_session_id {
-        return Ok(Some(
-            NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string(),
-        ));
+        let expected = NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string();
+        if harness == ManagedHarness::Antigravity
+            && let Some(linked) = server_status
+                .filter(|status| status.native_session_linked)
+                .and_then(|status| status.native_session_id.as_deref())
+            && linked != expected
+            // An unreadable history only means no `/clear` can be proven, so
+            // the run keeps the session it launched, as it did before.
+            && antigravity_replaced_sessions(home, cwd, plan.session_dir.as_deref(), linked, None)
+                .unwrap_or_default()
+                .contains(&expected)
+        {
+            return Ok(Some(
+                NativeSessionIdentity::parse(linked, sanitizer)?.into_string(),
+            ));
+        }
+        return Ok(Some(expected));
     }
     let Some(linked) = server_status
         .filter(|status| status.native_session_linked)
@@ -4616,6 +4691,66 @@ fn follow_claude_continued_session(
             own
         }
     }
+}
+
+/// Sessions this run worked in before the one it ended in, oldest first.
+#[allow(clippy::too_many_arguments)]
+fn left_behind_session_ids(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    own_session_id: &str,
+    followed_session_id: &str,
+    started_at: SystemTime,
+) -> Result<Vec<String>> {
+    if harness == ManagedHarness::Antigravity {
+        antigravity_replaced_sessions(
+            home,
+            cwd,
+            session_dir,
+            followed_session_id,
+            Some(started_at),
+        )
+    } else {
+        claude_left_behind_session_ids(
+            harness,
+            home,
+            cwd,
+            session_dir,
+            own_session_id,
+            followed_session_id,
+            started_at,
+        )
+    }
+}
+
+/// The Antigravity conversations that in-app `/clear`s typed `since` then
+/// replaced on the way to `session`, oldest first. The hooks move the run past
+/// each one, so the conversation it is linked to is the last.
+fn antigravity_replaced_sessions(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    since: Option<SystemTime>,
+) -> Result<Vec<String>> {
+    let mut sessions = Vec::new();
+    let mut current = session.to_owned();
+    while let Some((replaced, typed_at)) =
+        antigravity_cleared_from(home, cwd, session_dir, &current)?
+    {
+        if since.is_some_and(|since| typed_at < since)
+            || replaced == session
+            || sessions.contains(&replaced)
+        {
+            break;
+        }
+        sessions.push(replaced.clone());
+        current = replaced;
+    }
+    sessions.reverse();
+    Ok(sessions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5492,6 +5627,28 @@ async fn claude_background_attach_id(
     claude_live_background_attach_id(&output.stdout, native_session_id, cwd)
 }
 
+/// Whether this Codex has `--no-daemon`: a release from before the shared
+/// daemon rejects the option. A failed probe leaves the launch unchanged, and
+/// the server's stale-run recovery still covers it.
+async fn codex_knows_no_daemon(
+    program: &OsStr,
+    env: &EffectiveChildEnv,
+    search: ExecutableSearch<'_>,
+) -> bool {
+    let program = resolve_program(program, search).unwrap_or_else(|| program.into());
+    let mut command = Command::new(&program);
+    env.apply_to_tokio(&mut command);
+    command
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(CODEX_HELP_TIMEOUT, command.output()).await,
+        Ok(Ok(output)) if String::from_utf8_lossy(&output.stdout).contains("--no-daemon")
+    )
+}
+
 /// Resolve `program` to a concrete path the OS can actually start, or `None`
 /// when nothing launchable matches.
 ///
@@ -6329,7 +6486,7 @@ async fn import_managed_run_transcripts(
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: {loss}",
+                                "session {} was left behind before continuation: {loss}",
                                 display_session_id(session_id)
                             ),
                         );
@@ -6339,7 +6496,7 @@ async fn import_managed_run_transcripts(
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: native transcript import reached the per-run window limit",
+                                "session {} was left behind before continuation: native transcript import reached the per-run window limit",
                                 display_session_id(session_id)
                             ),
                         );
@@ -6391,7 +6548,7 @@ async fn import_managed_run_transcripts(
                     push_unique_loss(
                         &mut losses,
                         format!(
-                            "Claude session {} was left behind before continuation: native transcript import failed: {error}",
+                            "session {} was left behind before continuation: native transcript import failed: {error}",
                             display_session_id(session_id)
                         ),
                     );
@@ -6401,9 +6558,7 @@ async fn import_managed_run_transcripts(
         }
     }
 
-    if mode != LaunchMode::Session
-        || harness.transcript_capability() != ai_memory_workstream::TranscriptCapability::Export
-    {
+    if mode != LaunchMode::Session {
         let transcript = ExportedTranscript {
             native_session_id: followed_session_id.unwrap_or_default().to_owned(),
             losses,
@@ -13885,7 +14040,9 @@ mod tests {
         confirms.store(false, Ordering::SeqCst);
         args.project = None;
         args.project_id = Some(scope.project_id);
-        let error = run_from(&config, args, repo.path()).await.unwrap_err();
+        let error = run_from(&config, args.clone(), repo.path())
+            .await
+            .unwrap_err();
         assert!(
             error.to_string().contains("did not confirm project-ID"),
             "{error:#}"
@@ -13896,9 +14053,33 @@ mod tests {
             "old-server response must not start the child"
         );
         assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        // A launcher outside the checkout (show, continue, resume) passes the
+        // checkout's own name with the ID. The ID still selects the project,
+        // and the binding answers that name afterwards (#3239).
+        confirms.store(true, Ordering::SeqCst);
+        args.project = Some("checkout-name".into());
+        args.project_id = Some(scope.project_id);
+        assert_eq!(
+            run_from(&config, args.clone(), repo.path()).await.unwrap(),
+            0
+        );
+        let endpoint = ServerEndpoint::for_checkout_at(&config, repo.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            super::super::project_registry::project_binding(
+                &config,
+                &endpoint,
+                "ws",
+                "checkout-name",
+                repo.path(),
+            )
+            .unwrap(),
+            Some(scope.clone())
+        );
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        for index in [0, 1, 3] {
+        assert_eq!(requests.len(), 5);
+        for index in [0, 1, 3, 4] {
             assert_eq!(requests[index].project_id, Some(scope.project_id));
             assert!(
                 requests[index].project.is_empty(),
@@ -15375,6 +15556,41 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn antigravity_resume_keeps_its_session_when_the_clear_history_cannot_be_read() {
+        // A `/clear` can only move a resumed run when the history proves it. A
+        // checkout that no longer resolves must leave the launched session.
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join("agy");
+        std::fs::create_dir_all(store.join("conversations")).unwrap();
+        std::fs::write(store.join("history.jsonl"), "{}\n").unwrap();
+        let mut plan =
+            build_launch_plan(ManagedHarness::Antigravity, None, Vec::new(), None).unwrap();
+        plan.session_dir = Some(store.join("conversations"));
+        let expected = "0b8f6c2e-5d1a-4c3e-9f7a-1e2d3c4b5a69";
+        plan.expected_session_id = Some(expected.into());
+        let status = ManagedRunStatus {
+            run_id: ManagedRunId::new(),
+            workstream_id: WorkstreamId::new(),
+            agent: AgentKind::AntigravityCli,
+            native_session_id: Some("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f".into()),
+            native_session_linked: true,
+            context_delivered: false,
+            state: "active".into(),
+        };
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig::default()).unwrap();
+        let own = own_native_session(
+            &plan,
+            ManagedHarness::Antigravity,
+            home.path(),
+            &home.path().join("removed-checkout"),
+            Some(&status),
+            &sanitizer,
+        )
+        .unwrap();
+        assert_eq!(own.as_deref(), Some(expected));
+    }
+
     #[tokio::test]
     async fn native_identity_run_status_and_expected_refuse_before_discovery() {
         let home = tempfile::tempdir().unwrap();
@@ -15997,6 +16213,81 @@ mod tests {
             "untrusted harness child must never inherit AI_MEMORY_JAIL_LEASE_OWNER"
         );
         server.abort();
+    }
+
+    /// The jailed re-exec runs inside ai-jail's ephemeral private home where
+    /// `config.toml`, `bearer_token_file`, and `<data_dir>/autowire-state/` are
+    /// hidden while `--agent-state` mounts the host's harness configs. Forwarding
+    /// `AI_MEMORY_RUN_AUTOWIRE=false` into the jailed child keeps that re-exec
+    /// from overwriting host MCP/hook configs on every jailed launch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_under_ai_jail_disables_autowire_in_the_jailed_reexec() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let argv_file = tmp.path().join("jail-argv.txt");
+        let autowire_file = tmp.path().join("jail-autowire.txt");
+        let fake_jail = tmp.path().join("ai-jail");
+        std::fs::write(
+            &fake_jail,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 printf '%s' \"${{AI_MEMORY_RUN_AUTOWIRE-unset}}\" > '{}'\n",
+                argv_file.display(),
+                autowire_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = Config::default();
+        config.server_url = "https://memory.example.invalid".into();
+        config.runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[
+            ("AI_MEMORY_AUTH_TOKEN", "aim_jail_token"),
+            ("AI_MEMORY_RUN_AUTOWIRE", "true"),
+        ]);
+
+        let support = JailSupport::default();
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &config,
+            JailSupervisorScope {
+                cwd: tmp.path(),
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: None,
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--env", "AI_MEMORY_RUN_AUTOWIRE"]),
+            "ai-jail must forward AI_MEMORY_RUN_AUTOWIRE into the jailed re-exec: {argv:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&autowire_file).unwrap(),
+            "false",
+            "jailed re-exec must receive AI_MEMORY_RUN_AUTOWIRE=false even if host env set true"
+        );
     }
 
     #[cfg(unix)]

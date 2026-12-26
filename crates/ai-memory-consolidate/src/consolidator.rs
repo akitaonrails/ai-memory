@@ -16,7 +16,9 @@ use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, Role,
     complete_structured_with_operation_id,
 };
-use ai_memory_store::{PagePrecondition, ReaderPool, StoreError, WriterHandle};
+use ai_memory_store::{
+    PagePrecondition, ReaderPool, SessionConsolidationJob, StoreError, WriterHandle,
+};
 use ai_memory_wiki::{AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WritePageRequest};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -275,6 +277,7 @@ where
     T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
 {
     let mut attempt = 1;
+    let mut maybe_received = None;
     loop {
         match complete_structured_with_operation_id::<T>(llm, request.clone(), operation_id.clone())
             .await
@@ -295,8 +298,19 @@ where
                 );
                 tokio::time::sleep(wait).await;
                 attempt += 1;
+                if maybe_received.is_none() && !e.refused_before_model() {
+                    maybe_received = Some(e);
+                }
             }
-            Err(e) => return Err(e),
+            // An outage tells the queue that repeating the request is free.
+            // That is not so when an earlier try may have reached the model,
+            // and even brought it down: report that failure instead.
+            Err(e) => {
+                return Err(match maybe_received {
+                    Some(first) if e.provider_outage().is_some() => first,
+                    _ => e,
+                });
+            }
         }
     }
 }
@@ -304,6 +318,7 @@ where
 /// Karpathy-style single-page consolidator. Holds handles to the
 /// store, wiki, and LLM provider so it can be reused across many
 /// `consolidate_session` calls.
+#[derive(Clone)]
 pub struct Consolidator {
     reader: ReaderPool,
     writer: WriterHandle,
@@ -325,6 +340,24 @@ pub struct Consolidator {
 }
 
 impl Consolidator {
+    /// This consolidator with every store write it makes re-checked against
+    /// `caller`'s project access as the write runs, and with
+    /// [`ai_memory_store::WriterHandle::recheck_access`] gating the work
+    /// before it reads observations (GHSA-4574-3j4v-5v5f). Cheap: every
+    /// handle it holds is shared.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: ai_memory_store::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> Self {
+        Self {
+            writer: self.writer.for_caller(caller, checks),
+            wiki: self.wiki.for_caller(caller, checks),
+            ..self.clone()
+        }
+    }
+
     /// Construct a consolidator. Caller is responsible for selecting
     /// the LLM provider via the `ai-memory-llm` factory.
     #[must_use]
@@ -477,6 +510,7 @@ impl Consolidator {
                 dry_run,
                 &actor,
                 instructions,
+                None,
             )
             .await?
         {
@@ -519,6 +553,29 @@ impl Consolidator {
         session_id: SessionId,
         actor: ai_memory_core::ActorContext,
     ) -> ConsolidatorResult<SessionPageConsolidation> {
+        self.consolidate_keeping_agent_page(session_id, actor, None)
+            .await
+    }
+
+    /// Consolidate a leased job, recording which request the observation read covered.
+    ///
+    /// # Errors
+    /// As [`Self::consolidate_session_keeping_agent_page`].
+    pub async fn consolidate_claimed_session(
+        &self,
+        job: &mut SessionConsolidationJob,
+        actor: ai_memory_core::ActorContext,
+    ) -> ConsolidatorResult<SessionPageConsolidation> {
+        self.consolidate_keeping_agent_page(job.session_id(), actor, Some(job))
+            .await
+    }
+
+    async fn consolidate_keeping_agent_page(
+        &self,
+        session_id: SessionId,
+        actor: ai_memory_core::ActorContext,
+        job: Option<&mut SessionConsolidationJob>,
+    ) -> ConsolidatorResult<SessionPageConsolidation> {
         let (ws, proj) = self.resolve_target(session_id).await?;
         // The version first, the agent check second: an agent write landing
         // between the two reads is either seen by the check or changes the
@@ -555,7 +612,7 @@ impl Consolidator {
             ),
         }
         let prepared = match self
-            .prepare_session_page(ws, proj, session_id, false, &actor, None)
+            .prepare_session_page(ws, proj, session_id, false, &actor, None, job)
             .await?
         {
             SessionPagePlan::DryRun(outcome) | SessionPagePlan::NoWrite(outcome) => {
@@ -601,6 +658,7 @@ impl Consolidator {
 
     /// Everything [`Self::consolidate_session_in_scope`] does before the page
     /// write: the gates, the completion and the link guard.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_session_page(
         &self,
         workspace_id: WorkspaceId,
@@ -609,6 +667,7 @@ impl Consolidator {
         dry_run: bool,
         actor: &ai_memory_core::ActorContext,
         instructions: Option<&str>,
+        job: Option<&mut SessionConsolidationJob>,
     ) -> ConsolidatorResult<SessionPagePlan> {
         let (ws, proj) = (workspace_id, project_id);
 
@@ -640,6 +699,10 @@ impl Consolidator {
         self.wiki
             .preflight_admission(ws, proj, &path, AdmissionOp::Consolidate, actor.clone())
             .await?;
+        // The admission chain may have kept us waiting: stop here, before
+        // the observations are read or a model is asked, if the caller's
+        // grant went meanwhile (GHSA-4574-3j4v-5v5f).
+        self.writer.recheck_access().await?;
 
         // A dry run is a cheap plan: the preflight above already confirmed
         // admission (a rejected scope errored out), and reporting where the
@@ -678,10 +741,32 @@ impl Consolidator {
             &existing_titles.prompt,
         );
         let cfg = single_projection_cfg(plan.observation_chars, self.verbatim_residue);
-        let projected = self
+        let mut claim = job.as_deref().cloned();
+        let chunking = self.chunking.is_some();
+        let (projected, chunk_rows, observed) = self
             .reader
             .read_session_observations_in_scope(ws, proj, session_id, move |snap| {
-                Ok(project_session_observations(snap, &cfg)?.map(|(projected, _stats)| projected))
+                if let Some(job) = &mut claim {
+                    snap.record_consolidation_request(job)?;
+                }
+                let projected = project_session_observations(snap, &cfg)?.map(|(p, _)| p);
+                // If map-reduce is needed it must see the same rows as the
+                // projection, including when planning falls back to it.
+                let rows = if chunking
+                    && projected
+                        .as_ref()
+                        .is_some_and(|p| p.omitted_count > 0 || p.truncated_bodies > 0)
+                {
+                    let mut rows = Vec::new();
+                    snap.each_row_with_rowid(|_, obs| {
+                        rows.push(obs.clone());
+                        true
+                    })?;
+                    Some(rows)
+                } else {
+                    None
+                };
+                Ok((projected, rows, claim))
             })
             .await
             .map_err(|e| match e {
@@ -693,6 +778,9 @@ impl Consolidator {
         let Some(projected) = projected else {
             return Err(ConsolidatorError::EmptySession(session_id));
         };
+        if let (Some(job), Some(observed)) = (job, observed) {
+            *job = observed;
+        }
         // One LLM operation, one identity: this fresh id (never the agent's
         // session id) is shared by every attempt of this invocation; a
         // re-entry after a crash or a new queue claim is a NEW operation
@@ -704,17 +792,7 @@ impl Consolidator {
         // full, scope-bound load and extra calls. With the key at 0 — or
         // when the session fits — the request below is the untouched
         // single-prompt request.
-        if self.chunking.is_some()
-            && (projected.omitted_count > 0 || projected.truncated_bodies > 0)
-        {
-            let observations = self
-                .reader
-                .observations_for_session_in_scope(ws, proj, session_id)
-                .await
-                .map_err(|e| match e {
-                    StoreError::SessionCollision => ConsolidatorError::EmptySession(session_id),
-                    other => other.into(),
-                })?;
+        if let Some(observations) = chunk_rows {
             match self
                 .consolidate_session_chunked(
                     session_id,
@@ -1315,6 +1393,8 @@ impl Consolidator {
         self.wiki
             .preflight_admission(ws, proj, &anchor, AdmissionOp::Consolidate, actor.clone())
             .await?;
+        // As in `prepare_session_page` (GHSA-4574-3j4v-5v5f).
+        self.writer.recheck_access().await?;
 
         // A dry run is a cheap plan (see `consolidate_session`): admission is
         // already confirmed and the concrete page set is only knowable after a
@@ -3704,6 +3784,8 @@ fn resolve_rule_path_collisions(
         .iter()
         .map(|r| r.path.as_str().to_owned())
         .collect();
+    // (contested path, title key) -> the name its first claimant took.
+    let mut assigned: HashMap<(PagePath, String), PagePath> = HashMap::new();
     for (req, outcome) in requests.iter_mut().zip(outcomes.iter_mut()) {
         if !contested.contains(req.path.as_str()) {
             continue;
@@ -3711,6 +3793,12 @@ fn resolve_rule_path_collisions(
         let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
             continue;
         };
+        let claim = (req.path.clone(), title_collision_key(title));
+        if let Some(path) = assigned.get(&claim) {
+            req.path = path.clone();
+            outcome.path = path.clone();
+            continue;
+        }
         let Some(hex) = crate::slug_digest::title_digest_key(title)
             .as_deref()
             .map(crate::slug_digest::digest_hex8)
@@ -3736,6 +3824,7 @@ fn resolve_rule_path_collisions(
             continue;
         };
         taken.insert(candidate);
+        assigned.insert(claim, path.clone());
         req.path = path.clone();
         outcome.path = path;
     }
@@ -4512,7 +4601,7 @@ fn usable_summary(raw: Option<&str>, title: &str) -> Option<String> {
     if text.is_empty() || text.contains('\n') {
         return None;
     }
-    if text.starts_with('#')
+    if ai_memory_core::excerpt::is_atx_heading(text)
         || text.starts_with("---")
         || text.starts_with("___")
         || text.starts_with("***")
@@ -4785,10 +4874,8 @@ pub(crate) fn title_collision_key(title: &str) -> String {
         .to_lowercase()
 }
 
-/// Deterministic disambiguation for a session page title that collided
-/// with another latest page. The suffix carries the session's short id,
-/// unique per page, so one application always breaks the tie and
-/// re-consolidation of the same session is stable.
+/// First candidate for a colliding session title. UUIDv7 sessions started
+/// close together can share this eight-character timestamp prefix.
 fn disambiguated_session_title(title: &str, session_id: SessionId) -> String {
     format!(
         "{} (session {})",
@@ -4803,7 +4890,7 @@ fn disambiguated_session_title(title: &str, session_id: SessionId) -> String {
 fn retitle_leading_h1(body: &str, old: &str, new: &str) -> String {
     let heading = format!("# {old}");
     match body.strip_prefix(&heading) {
-        Some(after) if after.is_empty() || after.starts_with('\n') => {
+        Some(after) if after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n") => {
             format!("# {new}{after}")
         }
         _ => body.to_string(),
@@ -4996,8 +5083,9 @@ async fn briefing_page_titles(
 /// single-page and batch consolidations, and `memory_write_page` with a
 /// `session_id`.
 /// When `title` already names another latest page (case-insensitive,
-/// whitespace-collapsed — the M8 grouping), suffix the session short
-/// id and retitle a matching leading H1. `None` when the title is free.
+/// whitespace-collapsed — the M8 grouping), try the short session id,
+/// then the full id, and retitle a matching leading H1. `None` when the
+/// title is free.
 pub fn disambiguate_colliding_session_title(
     title: &str,
     body: &str,
@@ -5011,7 +5099,17 @@ pub fn disambiguate_colliding_session_title(
     if !taken.contains(&title_collision_key(title)) {
         return None;
     }
-    let new_title = disambiguated_session_title(title, session_id);
+    let mut new_title = disambiguated_session_title(title, session_id);
+    if taken.contains(&title_collision_key(&new_title)) {
+        let full = format!("{} (session {session_id})", title.trim());
+        new_title.clone_from(&full);
+        // An explicitly named page can occupy even the full-id title.
+        let mut n = 2;
+        while taken.contains(&title_collision_key(&new_title)) {
+            new_title = format!("{full} ({n})");
+            n += 1;
+        }
+    }
     warn!(
         session = %session_id,
         old = %title,
@@ -5184,6 +5282,16 @@ mod tests {
         assert!(prompt.contains("id:"));
         assert!(prompt.contains("created_at:"));
         assert!(prompt.contains("importance:"));
+    }
+
+    #[test]
+    fn retitle_leading_h1_accepts_crlf_and_still_needs_the_whole_line() {
+        assert_eq!(
+            retitle_leading_h1("# Old\r\n\r\nBody.\r\n", "Old", "New"),
+            "# New\r\n\r\nBody.\r\n"
+        );
+        let longer = "# Older\r\n\r\nBody.\r\n";
+        assert_eq!(retitle_leading_h1(longer, "Old", "New"), longer);
     }
 
     #[test]
@@ -5974,6 +6082,35 @@ mod tests {
             .is_none(),
             "a free title is left verbatim"
         );
+    }
+
+    #[test]
+    fn session_title_retries_when_uuidv7_prefix_is_taken() {
+        // UUIDv7 sessions started a millisecond apart can share a short id.
+        let first: SessionId = "0193e7a1-0000-7000-8000-000000000001".parse().unwrap();
+        let next: SessionId = "0193e7a1-0001-7000-8000-000000000002".parse().unwrap();
+        let resolve = |sid, taken: &[String]| {
+            disambiguate_colliding_session_title(
+                "Weekly audit",
+                "# Weekly audit\r\n\r\nNotes",
+                taken,
+                sid,
+            )
+            .expect("collision")
+        };
+        let mut taken = vec!["Weekly audit".to_string()];
+        let (short, _) = resolve(first, &taken);
+        assert_eq!(short, "Weekly audit (session 0193e7a1)");
+        taken.push(short.to_uppercase().replace(' ', "  "));
+
+        let full = format!("Weekly audit (session {next})");
+        for suffix in ["", " (2)"] {
+            let (title, body) = resolve(next, &taken);
+            assert_eq!(title, format!("{full}{suffix}"));
+            assert_eq!(body, format!("# {title}\r\n\r\nNotes"));
+            assert_eq!(resolve(next, &taken).0, title, "stable on retry");
+            taken.push(title);
+        }
     }
 
     #[test]
@@ -6776,6 +6913,38 @@ mod tests {
         assert!(!a.contains(|c: char| !c.is_ascii()), "{a}");
     }
 
+    /// A title restated in the same batch must land on the page its first
+    /// copy was renamed to, not on a numbered fork of it.
+    #[test]
+    fn a_restated_title_reuses_its_renamed_rule_path() {
+        let prefix = "always gate deploys on the checklist that ships with the repository";
+        let (mut requests, mut outcomes): (Vec<_>, Vec<_>) = ["alpha", "beta", "alpha"]
+            .into_iter()
+            .map(|word| {
+                let mut update = update_with_summary(None);
+                update.path = "_rules/placeholder.md".into();
+                update.kind = crate::types::PageKind::Rule;
+                update.title = format!("{prefix} {word}");
+                build_update(
+                    WorkspaceId::new(),
+                    ProjectId::new(),
+                    &update,
+                    true,
+                    &ai_memory_core::ActorContext::default(),
+                    None,
+                )
+                .expect("build_update")
+            })
+            .unzip();
+        assert_eq!(requests[0].path, requests[1].path, "the slugs must collide");
+
+        resolve_rule_path_collisions(&mut requests, &mut outcomes);
+
+        assert_ne!(requests[0].path, requests[1].path);
+        assert_eq!(requests[0].path, requests[2].path);
+        assert_eq!(outcomes[2].path, requests[2].path);
+    }
+
     fn update_with_summary(summary: Option<&str>) -> crate::types::ConsolidatedPageUpdate {
         crate::types::ConsolidatedPageUpdate {
             path: "concepts/queue.md".into(),
@@ -6836,6 +7005,15 @@ mod tests {
             );
         }
         assert!(frontmatter_for(None).get("summary").is_none());
+    }
+
+    /// The reader keeps a line that opens with an issue reference or hashtag,
+    /// so this filter must too.
+    #[test]
+    fn a_summary_that_opens_with_an_issue_reference_is_written() {
+        for good in ["#123 fixes the stale status.", "#regression in the sweep"] {
+            assert_eq!(frontmatter_for(Some(good))["summary"], good);
+        }
     }
 
     #[test]
@@ -7708,6 +7886,147 @@ mod tests {
             CONSOLIDATION_LLM_MAX_ATTEMPTS as usize,
             "must stop at the attempt budget, not retry forever"
         );
+    }
+
+    /// Fails with each scripted error in turn.
+    struct FailingLlm(std::sync::Mutex<std::collections::VecDeque<LlmError>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingLlm {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+        fn model(&self) -> &str {
+            "test"
+        }
+        async fn complete(
+            &self,
+            _request: ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            unreachable!("consolidation uses structured output")
+        }
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            Err(self.0.lock().unwrap().pop_front().expect("at most 3 calls"))
+        }
+    }
+
+    /// The retries must not hide a try that may have reached the model behind
+    /// the outage that followed it.
+    #[tokio::test]
+    async fn an_outage_does_not_hide_a_try_that_may_have_been_received() {
+        #[derive(Clone, Copy, Debug)]
+        enum Try {
+            Status(u16),
+            NoBackend,
+            Refused,
+            Timeout,
+        }
+        use Try::{NoBackend, Refused, Status, Timeout};
+
+        // Accepts connections in its backlog and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        let fail = async |step: Try| match step {
+            Status(status) => LlmError::Provider {
+                status,
+                body: String::new(),
+                retry_after: None,
+            },
+            NoBackend => LlmError::Provider {
+                status: 503,
+                body: r#"{"error":{"type":"llm_unavailable"}}"#.into(),
+                retry_after: Some(Duration::ZERO),
+            },
+            Refused | Timeout => {
+                let url = match step {
+                    // Nothing can listen on port 0, so the connect itself fails.
+                    Refused => "http://127.0.0.1:0".to_owned(),
+                    _ => silent_url.clone(),
+                };
+                ai_memory_llm::OpenAiCompatProvider::new(url, None, "test")
+                    .unwrap()
+                    .with_timeout_secs(1)
+                    .complete(ChatRequest::user_prompt("hi"))
+                    .await
+                    .unwrap_err()
+            }
+        };
+        for (tries, status, class, outage) in [
+            (
+                [Status(502), NoBackend, NoBackend],
+                Some(502),
+                "provider",
+                false,
+            ),
+            (
+                [Status(502), Refused, Refused],
+                Some(502),
+                "provider",
+                false,
+            ),
+            ([Timeout, Refused, Refused], None, "http", false),
+            (
+                [Status(502), Status(500), NoBackend],
+                Some(502),
+                "provider",
+                false,
+            ),
+            // The other way round, and with the outage in between.
+            (
+                [NoBackend, Status(502), NoBackend],
+                Some(502),
+                "provider",
+                false,
+            ),
+            (
+                [NoBackend, Refused, Status(502)],
+                Some(502),
+                "provider",
+                false,
+            ),
+            // Without a final outage the last failure is reported, as before.
+            (
+                [Status(502), NoBackend, Status(500)],
+                Some(500),
+                "provider",
+                false,
+            ),
+            // Nothing reached a model: the outage itself is reported.
+            ([NoBackend, Refused, Refused], None, "http", true),
+            ([Refused, NoBackend, NoBackend], Some(503), "provider", true),
+            (
+                [Status(429), NoBackend, NoBackend],
+                Some(503),
+                "provider",
+                true,
+            ),
+        ] {
+            let mut errors = std::collections::VecDeque::new();
+            for step in tries {
+                errors.push_back(fail(step).await);
+            }
+            let error = complete_structured_with_retry::<ConsolidatedPage>(
+                &FailingLlm(std::sync::Mutex::new(errors)),
+                ChatRequest::user_prompt("consolidate"),
+                ai_memory_llm::LlmOperationId::default(),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (
+                    error.http_status(),
+                    error.class(),
+                    error.provider_outage().is_some()
+                ),
+                (status, class, outage),
+                "{tries:?}"
+            );
+        }
     }
 
     /// A provider hint replaces the fixed delay, clamped to the same ceiling

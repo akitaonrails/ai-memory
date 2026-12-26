@@ -222,7 +222,9 @@ modo que o erro diz por que um candidato não foi tentado.
 Quando todos os candidatos falham na camada de transporte HTTP ou permanecem em um
 circuito aberto por essa falha, a fila durável de SessionEnd usa o mesmo recuo
 delimitado de indisponibilidade e recuperação passiva de um provedor direto
-inacessível. A cadeia continua retornando imediatamente para chamadores que não
+inacessível. Isso vale quando todas as falhas foram estouro de tempo depois de
+conectar, ou com a pausa da fila desligada; nos demais casos a fila
+[pausa inteira](#quando-nenhum-provedor-pode-responder). A cadeia continua retornando imediatamente para chamadores que não
 usam a fila durável.
 
 ## Exaustão de crédito e cota
@@ -313,6 +315,48 @@ api_key_env = "OPENAI_API_KEY"
 
 `ANTHROPIC_API_KEY` e `OPENAI_API_KEY` precisam estar ambos no ambiente do
 servidor.
+
+### Quando nenhum provedor pode responder
+
+Um provedor conta como fora do ar quando a conexão não pode ser aberta ou quando
+um gateway responde `503` com `Retry-After` e o tipo de erro `llm_unavailable`:
+
+```json
+{"error": {"type": "llm_unavailable", "message": "no backend is ready"}}
+```
+
+Com um fallback configurado, o mesmo pedido passa ao próximo candidato na hora,
+como em qualquer falha transitória. A dica de espera só define por quanto tempo o
+circuito do candidato fica aberto.
+
+Quando nenhum candidato pode responder e pelo menos um deles está fora do ar, a
+fila de consolidação pausa inteira. A primeira pausa dura
+`[consolidation] outage_pause_initial_secs` (padrão 60) e cada nova queda seguida
+a dobra, até `outage_pause_max_secs` (padrão 600). Uma dica maior do provedor, ou
+um circuito aberto, estende a pausa até o mesmo máximo. `0` em qualquer das duas
+chaves desliga a pausa.
+
+Depois de cada pausa, o worker tenta uma tarefa vencida. Só a primeira queda de
+uma sequência gasta uma tentativa da sessão, então uma queda longa não esgota o
+limite de tentativas da fila. Um limite de taxa ou uma cota esgotada em outro
+candidato não muda isso, porque também recusa o pedido antes de qualquer modelo.
+Há uma exceção: quando uma tentativa estourou o tempo ou falhou de outra forma
+que deixa em dúvida se um modelo recebeu o pedido, ela é cobrada todas as vezes.
+Com um provedor só, uma falha dessas seguida de queda não pausa a fila: a sessão
+cumpre o próprio recuo e as outras seguem. Um gateway que responde
+`llm_unavailable` ao próprio pedido que derrubou o modelo não se distingue de um
+sem nenhum modelo pronto, então essa sessão também não é cobrada.
+
+Uma sessão devolvida sem cobrança vence cerca de um segundo depois do fim da
+pausa e vai para trás das outras sessões vencidas, então um pedido sempre
+recusado não bloqueia a fila. Uma sessão que entra depois ainda pode esperar as
+que já foram devolvidas, uma pausa para cada. Uma página escrita ou uma resposta
+definitiva, como um pedido rejeitado, encerra a sequência. A pausa fica só na
+memória, então um servidor reiniciado tenta na hora, mas uma sessão devolvida
+assim mantém o próprio vencimento.
+
+Um `503` sem esse tipo de erro é uma sobrecarga passageira e mantém o
+comportamento descrito acima para falhas transitórias.
 
 ## Fallback de chave de API dos embeddings
 

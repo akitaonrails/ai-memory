@@ -27,10 +27,10 @@
 //!
 //! Stopping is cooperative: [`stop`] writes `<data_dir>/service-host.stop`,
 //! and the supervisor, which polls for it, kills the server through the
-//! `Child` it owns and exits. Endpoint protection counts an unsigned program
-//! running `taskkill` against a process it found by pid as one more malicious
-//! signal (#1280), and a handle the supervisor holds cannot reach a process
-//! that reused a recorded pid. Only a supervisor that does not answer within
+//! `Child` it owns and exits. A handle the supervisor holds cannot reach a
+//! process that reused a recorded pid, and no `taskkill` child process is
+//! needed; endpoint protection may flag an unsigned program that runs one
+//! against a pid (#1280). Only a supervisor that does not answer within
 //! [`STOP_TIMEOUT`] (one started by an older binary, or a hung one), or a
 //! server whose supervisor already died, still gets `taskkill`.
 
@@ -282,7 +282,7 @@ fn sleep_unless_stopped(delay: Duration, stop_requested: &dyn Fn() -> bool) {
 /// The global arguments that point a child at this install. Paths are passed
 /// in their plain spelling, the one the logon entry uses: the data dir is
 /// canonical, and its `\\?\` prefix otherwise reaches the command lines of
-/// the supervisor and the server, where an EDR trace showed it (#1280).
+/// the supervisor and the server (seen in the process trace of #1280).
 pub(crate) fn install_args(config: &Config, config_path: Option<&Path>) -> Vec<std::ffi::OsString> {
     let mut args = vec!["--data-dir".into(), plain_arg(&config.data_dir)];
     if let Some(path) = config_path {

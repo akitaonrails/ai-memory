@@ -80,6 +80,7 @@ fn telemetry_stage_input(
     proj: ai_memory_core::ProjectId,
 ) -> StageAutoImproveRun {
     StageAutoImproveRun {
+        sanitizer: ai_memory_core::Sanitizer::builtin(),
         workspace_id: ws,
         project_id: proj,
         session_id: None,

@@ -30,6 +30,7 @@ fn provider(server: &MockServer, model: &str) -> std::sync::Arc<dyn LlmProvider>
         compat_stream: None,
         request_timeout_secs: 5,
         reasoning_effort: None,
+        temperature: None,
         extra_headers: ExtraHeaders::parse(["x-gateway: on"]).expect("valid"),
         request_metadata_headers: false,
     })

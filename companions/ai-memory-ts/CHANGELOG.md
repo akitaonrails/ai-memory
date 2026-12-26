@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `api.search` and `api.searchExplain` accept `kind`, `tier`, `pathPrefix`
+  and `tag` on scoped searches. The server filters pages before ranking. (#3209)
 - `briefing` accepts `includeLeaseState`; each recent session then
   carries `leaseState` (`current`, `expired`, `finished` or `unknown`) read
   against the briefing's `observedAt`. (#3013)
@@ -60,6 +62,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `api.search` and `api.searchExplain` treating
+  `null` filters and limits as the string `"null"` on GET requests. JavaScript
+  callers can now omit these values with `null` on every search path. (#3278)
+
+- `pages.update` now refuses to drop a supported metadata field whose value
+  has an incompatible type. A body edit could erase every tag when a YAML
+  list included a number. The caller can replace or clear the field explicitly. (#3228)
+
+- Checked pending calls against the refreshed tool list when
+  `capabilities({ refresh: true })` replaced the session before dispatch.
+  A conditional write could previously reach a server that ignored its guard. (#3185)
+
 - Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
   to drop the historical cutoff and return current results. (#1519)
 
@@ -68,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Waited for the active MCP handshake during a capability refresh so a
   superseded response cannot send a call without a stateful session ID. (#2047)
+
+- Fixed HTTP 414 errors in `api.search` and `api.searchExplain` by sending
+  long project and global searches in a JSON request body. (#3186)
 
 - `pages.update` preserves profile stack filters and enforcement metadata on
   a body edit. `pages.write` and `pages.update` accept `appliesTo` and

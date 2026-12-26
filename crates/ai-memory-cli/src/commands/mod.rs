@@ -63,6 +63,7 @@ pub mod grant;
 pub mod handoffs;
 pub mod healthcheck;
 mod hermes_config;
+mod hermes_session;
 pub mod hook;
 pub mod hook_capture;
 pub mod hook_drain_process;
@@ -81,6 +82,7 @@ mod managed_project;
 pub mod mcp_bridge;
 pub mod merge_project;
 pub mod message;
+pub(crate) mod model_download;
 pub mod move_project;
 pub mod move_session;
 pub mod openclaw_plugin;
@@ -648,6 +650,51 @@ mod tests {
             resolve_project_name(&config, None).unwrap(),
             "acme-group-api"
         );
+    }
+
+    /// A remote the server's `accept_wire_identity` drops routes capture by
+    /// folder name, so the thin CLI must name the project the same way rather
+    /// than from the remote's path (#3147). The server never falls through to
+    /// `origin` after rejecting `upstream`, so neither does the CLI.
+    #[test]
+    fn resolve_project_name_uses_the_folder_when_the_server_rejects_the_remote() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let long_path = format!("git@git.test:acme/{}.git", "a".repeat(520));
+        let cases: [(&str, &[(&str, &str)]); 3] = [
+            ("space", &[("origin", "git@git.test:acme/my repo.git")]),
+            ("over-512-bytes", &[("origin", long_path.as_str())]),
+            (
+                "rejected-upstream-valid-origin",
+                &[
+                    ("upstream", "git@git.test:acme/my repo.git"),
+                    ("origin", "git@github.com:acme/api.git"),
+                ],
+            ),
+        ];
+        for (name, remotes) in cases {
+            let repo = tmp.path().join(name).join("wiki");
+            std::fs::create_dir_all(&repo).unwrap();
+            if !git(&["init", "-q"], &repo) {
+                return;
+            }
+            for (remote, url) in remotes {
+                assert!(git(&["remote", "add", remote, url], &repo), "{name}");
+            }
+            let config = Config {
+                runtime_env: RuntimeEnv::with_host_cwd_for_tests(repo.to_str().unwrap()),
+                ..Config::default()
+            };
+            assert_eq!(
+                resolve_project_name(&config, None).unwrap(),
+                "wiki",
+                "{name}"
+            );
+            assert_eq!(
+                resolve_scope(&config, None, None).unwrap(),
+                ("default".into(), "wiki".into()),
+                "{name}"
+            );
+        }
     }
 
     #[test]

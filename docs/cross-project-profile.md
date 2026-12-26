@@ -332,9 +332,10 @@ The profile chain does not include the global `[[llm_fallbacks]]`. Add
 
 ### Correcting a wrong entry
 
-- **Remove it:** `ai-memory profile forget <path>`. The harvester remembers the
-  entries it wrote, so a removed one is not recreated from the same evidence;
-  it comes back only if you state it again later.
+- **Remove it:** `ai-memory profile forget <path>`. If an older harvest left
+  numbered copies of a preference, you can remove the extras and keep one
+  entry up to date. Once you remove the last copy, the preference stays out
+  until you state it again.
 - **Exclude a topic permanently:** write `profile/_do_not_record.md` in that
   profile scope (with `memory_write_page` at `scope: "profile", path: "_do_not_record.md"`,
   or `ai-memory write-page`), one topic or phrase per bullet, or set

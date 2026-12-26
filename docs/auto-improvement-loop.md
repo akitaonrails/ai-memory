@@ -654,8 +654,9 @@ can notice already exists, and therefore what it may redundantly re-propose:
   proposals stay limited to `_rules/` and `procedures/` either way.
 - **The "recent pages" list is recency-ordered, one line per page** (path,
   title, kind, updated_at), drawn from the project briefing. With
-  `include_global_titles` on, a second list of the same shape carries up to 100
-  pages from the reserved `_global` scope. Because it is a flat
+  `include_global_titles` on, a second list of the same shape carries the 100
+  most recently updated pages of the reserved `_global` scope, `sessions/`
+  pages left out before the cut. Because it is a flat
   bounded list, a project with many pages only shows the reviewer the most
   recently updated ones. To keep those slots for durable knowledge, the
   auto-improve reviewer excludes `sessions/` pages from *its* recent-page context

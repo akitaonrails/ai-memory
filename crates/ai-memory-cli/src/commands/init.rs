@@ -153,7 +153,40 @@ pub(crate) struct InitOutcome {
 /// Returns an error if directories cannot be created or the config file
 /// cannot be written.
 pub fn run(config: &Config, args: InitArgs, config_path: Option<&Path>) -> Result<()> {
-    initialize(config, &args, config_path).map(|_| ())
+    let outcome = initialize(config, &args, config_path)?;
+    // `setup` puts this in its plan. Here the server is started by hand or by
+    // a packaged service, so a new config is the last place to say it.
+    if !outcome.config_written {
+        return Ok(());
+    }
+    let mut server = config.clone();
+    if args.force {
+        // The template leaves these keys unset. Only overrides from the
+        // captured environment survive replacing the old file. Figment
+        // matches environment keys case-insensitively.
+        let overridden = |name: &str| {
+            config
+                .runtime_env
+                .process_env()
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(name))
+        };
+        if !overridden("AI_MEMORY_EMBEDDING_PROVIDER") {
+            server.embedding_provider = None;
+        }
+        if !overridden("AI_MEMORY_EMBEDDING_MODEL") {
+            server.embedding_model = None;
+        }
+        if !overridden("AI_MEMORY_EMBEDDING_DIM") {
+            server.embedding_dim = None;
+        }
+    }
+    if let Some(download) =
+        super::model_download::pending(&config.i18n, &server, &outcome.config_path)
+    {
+        println!("{}", download.notice);
+    }
+    Ok(())
 }
 
 /// [`run`], reporting what it did.

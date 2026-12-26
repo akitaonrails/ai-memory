@@ -1375,6 +1375,9 @@ fn commit_all_fallback(
 #[cfg(windows)]
 fn commit_count_fallback_checked(root: &Path) -> WikiResult<usize> {
     validate_cli_fallback_root(root)?;
+    if head_is_unborn(root)? {
+        return Ok(0);
+    }
     let out = git_output(root, ["rev-list", "--count", "HEAD"])?;
     String::from_utf8_lossy(&out.stdout)
         .trim()
@@ -1386,6 +1389,17 @@ fn commit_count_fallback_checked(root: &Path) -> WikiResult<usize> {
         })
 }
 
+/// Whether HEAD names a branch with no commit yet. A failed lookup alone could
+/// also mean a broken ref, which must stay an error.
+#[cfg(windows)]
+fn head_is_unborn(root: &Path) -> WikiResult<bool> {
+    let code = |args: &[&str]| -> WikiResult<Option<i32>> {
+        Ok(git_command(root).args(args).output()?.status.code())
+    };
+    Ok(code(&["symbolic-ref", "--quiet", "HEAD"])? == Some(0)
+        && code(&["rev-parse", "--verify", "--quiet", "HEAD"])? == Some(1))
+}
+
 #[cfg(windows)]
 fn recent_checkpoints_fallback(
     root: &Path,
@@ -1394,6 +1408,9 @@ fn recent_checkpoints_fallback(
 ) -> WikiResult<Vec<Checkpoint>> {
     validate_cli_fallback_root(root)?;
     warn!(error = %original, root = %root.display(), "libgit2 log failed; trying git CLI fallback");
+    if head_is_unborn(root)? {
+        return Ok(Vec::new());
+    }
     let limit = limit.to_string();
     let out = git_output(root, ["log", "-n", &limit, "--format=%H%x1f%s%x1f%ct"])?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1518,8 +1535,10 @@ fn run_git<const N: usize>(root: &Path, args: [&str; N]) -> WikiResult<()> {
     }
 }
 
-/// `git add -A` for the CLI fallback, leaving the hook event ledgers out the
-/// way [`stage_working_tree`] does for libgit2.
+/// `git add -A` for the CLI fallback, leaving the hook event ledgers and
+/// half-written pages ([`is_in_flight_write`]) out the way
+/// [`stage_working_tree`] does for libgit2. Half-written pages are excluded by
+/// pattern because one can appear at any moment.
 ///
 /// Ledgers a past version committed are dropped from the index first, then
 /// everything else is added with the ledgers as `exclude` pathspecs, so git
@@ -1530,9 +1549,6 @@ fn run_git<const N: usize>(root: &Path, args: [&str; N]) -> WikiResult<()> {
 fn stage_all_except_ledgers_cli(root: &Path) -> WikiResult<()> {
     let mut ledgers = Vec::new();
     collect_ledger_files(root, root, &mut ledgers)?;
-    if ledgers.is_empty() {
-        return run_git(root, ["add", "-A"]);
-    }
     let pathspecs = |prefix: &str, first: &str| -> Vec<u8> {
         let mut input = first.as_bytes().to_vec();
         for ledger in &ledgers {
@@ -1542,28 +1558,33 @@ fn stage_all_except_ledgers_cli(root: &Path) -> WikiResult<()> {
         }
         input
     };
-    run_git_with_stdin(
-        root,
-        [
-            "rm",
-            "--cached",
-            // Without `--force` git refuses an entry whose staged content
-            // matches neither HEAD nor the file (an old version staged an
-            // append and never committed it), and that refusal would abort
-            // the whole checkpoint. Only paths already validated as ledgers
-            // are listed, and only their index entries go.
-            "--force",
-            "-q",
-            "--ignore-unmatch",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ],
-        &pathspecs(":(literal)", ""),
-    )?;
+    if !ledgers.is_empty() {
+        run_git_with_stdin(
+            root,
+            [
+                "rm",
+                "--cached",
+                // Without `--force` git refuses an entry whose staged content
+                // matches neither HEAD nor the file (an old version staged an
+                // append and never committed it), and that refusal would abort
+                // the whole checkpoint. Only paths already validated as ledgers
+                // are listed, and only their index entries go.
+                "--force",
+                "-q",
+                "--ignore-unmatch",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &pathspecs(":(literal)", ""),
+        )?;
+    }
     run_git_with_stdin(
         root,
         ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        &pathspecs(":(exclude,literal)", ".\0"),
+        &pathspecs(
+            ":(exclude,literal)",
+            ".\0:(exclude,glob)**/.ai-memory-tmp.*\0:(exclude,glob)**/.ai-memory-delete.*\0",
+        ),
     )
 }
 
@@ -2804,6 +2825,54 @@ mod tests {
             "git read the new ledger into a blob"
         );
         drop(adapter);
+    }
+
+    /// The libgit2 path never versions a half-written page; neither may the
+    /// CLI fallback, with or without a ledger in the wiki.
+    #[cfg(windows)]
+    #[test]
+    fn cli_fallback_commit_leaves_in_flight_writes_out() {
+        for with_ledger in [false, true] {
+            let tmp = tempdir();
+            let root = tmp.path().join("wiki");
+            let _adapter = GitAdapter::open_or_init(&root).unwrap();
+            let repo = Repository::open(&root).unwrap();
+            repo.config()
+                .unwrap()
+                .set_bool("commit.gpgsign", false)
+                .unwrap();
+            if with_ledger {
+                write(&root, "p/log-2026-07.md", LEDGER_BODY);
+            }
+            write(&root, "p/page.md", "page\n");
+            write(&root, "p/.ai-memory-tmp.aB3x9Q", "partial");
+            write(&root, "p/.ai-memory-delete.b.md", "parked");
+
+            let oid = commit_all_fallback(&root, "fallback", git2::Error::from_str("forced"))
+                .unwrap()
+                .expect("the page is new");
+
+            let tree = repo.find_commit(oid).unwrap().tree().unwrap();
+            assert!(tree.get_path(Path::new("p/page.md")).is_ok());
+            assert!(tree.get_path(Path::new("p/.ai-memory-tmp.aB3x9Q")).is_err());
+            assert!(
+                tree.get_path(Path::new("p/.ai-memory-delete.b.md"))
+                    .is_err()
+            );
+        }
+    }
+
+    /// A wiki with no commit yet has no history; that is not an error.
+    #[cfg(windows)]
+    #[test]
+    fn cli_fallback_reads_a_repository_without_commits() {
+        let tmp = tempdir();
+        let root = tmp.path().join("wiki");
+        std::fs::create_dir_all(&root).unwrap();
+        Repository::init(&root).unwrap();
+        assert_eq!(commit_count_fallback_checked(&root).unwrap(), 0);
+        let recent = recent_checkpoints_fallback(&root, 5, git2::Error::from_str("forced"));
+        assert!(recent.unwrap().is_empty());
     }
 
     /// The state an older version could leave behind: it staged an append to a

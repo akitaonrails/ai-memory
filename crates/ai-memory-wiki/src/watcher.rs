@@ -958,10 +958,6 @@ async fn reconcile_missing_pages(
     streaks: &mut MissingStreaks,
     stats: &mut ReconcileStats,
 ) {
-    if pre_walk_snapshot.is_empty() {
-        return;
-    }
-
     // A page found on disk this pass can never contribute to a future
     // tombstone from an earlier streak — clear it regardless of what happens
     // to the rest of this scope below. This runs even on a partial walk
@@ -969,9 +965,12 @@ async fn reconcile_missing_pages(
     // suspect (design item #3, below) — presence evidence a partial walk DID
     // manage to observe is exactly as trustworthy as any other pass's, and
     // losing it would needlessly re-arm a streak the page had already
-    // cleared.
-    for (_, path) in pre_walk_snapshot.iter().filter(|(_, p)| walked.contains(p)) {
-        streaks.remove(&(ws, proj, path.clone()));
+    // cleared. The same holds when the snapshot is empty because its store
+    // read failed, so this comes before that early return.
+    streaks.retain(|(w, p, path), _| !(*w == ws && *p == proj && walked.contains(path)));
+
+    if pre_walk_snapshot.is_empty() {
+        return;
     }
 
     if walk_partial {
@@ -4001,6 +4000,34 @@ mod tests {
         // the clearing loop back inside the `if walk_partial { return; }`
         // branch (the pre-S1 shape) makes this assertion fail, since the
         // seeded streak survives untouched.
+    }
+
+    /// The snapshot is empty when the store read for it failed. The walk still
+    /// saw the page on disk, so its streak must not survive the pass.
+    #[tokio::test]
+    async fn reconcile_delete_empty_snapshot_still_clears_streaks_for_walked_pages() {
+        let (tmp, _store, wiki, ws, proj) = setup_reconcile_delete().await;
+        let present = PagePath::new("present.md").unwrap();
+        let absent = PagePath::new("absent.md").unwrap();
+        let id = write_and_index(&wiki, &tmp, ws, proj, present.as_str(), "here").await;
+        let mut streaks = MissingStreaks::new();
+        streaks.insert((ws, proj, present.clone()), (id, 1));
+        streaks.insert((ws, proj, absent.clone()), (id, 1));
+
+        reconcile_missing_pages(
+            &wiki,
+            ws,
+            proj,
+            &[],
+            &HashSet::from([present.clone()]),
+            false,
+            &mut streaks,
+            &mut ReconcileStats::default(),
+        )
+        .await;
+
+        assert!(!streaks.contains_key(&(ws, proj, present)));
+        assert_eq!(streaks.get(&(ws, proj, absent)), Some(&(id, 1)));
     }
 
     /// Cross-project isolation (the same adversarial shape #929's rejected

@@ -44,7 +44,12 @@ nearest checkout root (`.git` file or directory); outside a checkout, only cwd
 itself is checked. Closer markers override outer ones. When a marker is found,
 hook scripts also forward the current `cwd` and normalized remote identity so
 workspace-only markers resolve the canonical repository-path project, with
-`basename(cwd)` retained only when no valid remote exists.
+`basename(cwd)` retained only when no valid remote exists. A remote is valid
+when it normalizes and the server accepts the result: whitespace or an empty
+segment in the path, or more than 512 bytes, makes the server ignore it, and
+hook capture and the CLI commands then both use the folder name. Only the
+first remote that normalizes counts; a rejected `upstream` does not fall
+back to `origin`.
 
 A marker whose only content is a `[capture]` section (see
 [Capture exclusions](#capture-exclusions) below) is **transparent** to this
@@ -1421,8 +1426,11 @@ only the structured `workdir` field counts. This changes raw observation
 attribution only; the session row and its compiled session page remain in the
 project where the session began.
 
-Before that lookup, a Hermes event takes `TERMINAL_CWD` (the session's
-`terminal.cwd`) in place of the process directory. A multiplexing Hermes
+Before that lookup, a Hermes gateway event takes the directory Hermes recorded
+for its session, when there is one
+(see [install.md](install.md#hermes-gateway-sessions)). Any other Hermes event
+takes `TERMINAL_CWD` (the session's `terminal.cwd`) in place of the process
+directory. A multiplexing Hermes
 gateway exports only its default profile's `terminal.cwd`, so a gateway event
 of a named profile routes instead by a marker in that profile's own Hermes
 home, `<Hermes home>/profiles/<name>/.ai-memory.toml` (under the gateway's
@@ -1497,6 +1505,11 @@ Both entry points, as of v1.20:
   `write-page`, `lint`, `check-diff`, `curator`, `embed`, `pending-writes`,
   `forget-sweep`, `auto-improve`, `purge-project`, `rename-project`,
   `move-project`, `merge-project` and `move-session --from-project` (source side), and friends.
+
+The [Hermes memory-provider plugin](companion-crates.md#ai-memory-hermes-hermes-memory-provider-plugin)
+reads the marker's routing fields as the hooks do, plus home routes. It ignores
+the `[capture]` section, because it sends prompts and session events but no tool
+events, and it stores nothing for a repository whose marker sets `server`.
 
 Before v1.20 only the hooks read it. A checkout declaring
 `workspace = "acme"` therefore had its captures land in `acme` while every

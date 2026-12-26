@@ -111,6 +111,7 @@ pub mod rerank_api;
 pub mod reranker;
 pub mod routes;
 pub mod scheduler;
+pub mod temperature;
 pub mod types;
 
 mod api_key_file;
@@ -147,7 +148,7 @@ pub use embedding::{
 };
 pub use embedding_capacity::{EmbeddingCapacity, local_capacity};
 pub use embedding_key_fallback::EmbeddingKeyFallback;
-pub use error::{FailoverClass, LlmError, LlmResult};
+pub use error::{FailoverClass, LlmError, LlmResult, ProviderOutage};
 pub use factory::{
     EmbedderChoice, EmbedderConfig, ProviderChoice, ProviderConfig, build_embedder,
     build_embedder_with_key_fallbacks, build_provider, default_embedding_dim,

@@ -235,8 +235,21 @@ pub fn render_page(page: &ApiPage) -> Result<String> {
             page.body_markdown.len()
         );
     }
-    let meta = PageMeta::from_server(&page.title, &page.tier, page.pinned, &page.frontmatter);
+    let meta = PageMeta::from_server(&page.tier, page.pinned, &page.frontmatter);
     Ok(page_file::render(&meta, &page.body_markdown))
+}
+
+/// The file a build before #3173 exported for `page`: today's rendering
+/// plus the server's derived title as `title:`. Such a file holds nothing
+/// the server does not, so rewriting it is lossless. `None` when the page
+/// sets its own title (or has none), because both builds render it alike.
+pub fn derived_title_export(page: &ApiPage) -> Option<String> {
+    if page.frontmatter.get("title").is_some() || page.title.is_empty() {
+        return None;
+    }
+    let mut meta = PageMeta::from_server(&page.tier, page.pinned, &page.frontmatter);
+    meta.title = Some(page.title.clone());
+    Some(page_file::render(&meta, &page.body_markdown))
 }
 
 /// Bounded, printable diff summary for a divergent file: sizes, line counts
@@ -251,36 +264,42 @@ pub fn diff_summary(disk: Option<&[u8]>, server: Option<&[u8]>) -> String {
     };
     let local_lines = line_count(disk);
     let server_lines = line_count(server);
-    // Compare the first missing line too, even when the shared prefix is identical.
-    let first_difference = disk
+    let counts = format!(
+        "local {} bytes/{local_lines} lines vs server {} bytes/{server_lines} lines",
+        disk.len(),
+        server.len()
+    );
+    // Cap the split at the real line count to exclude the empty slice after EOF.
+    let mut differences = disk
         .split(|byte| *byte == b'\n')
+        .take(local_lines)
         .map(Some)
         .chain(std::iter::once(None))
         .zip(
             server
                 .split(|byte| *byte == b'\n')
+                .take(server_lines)
                 .map(Some)
                 .chain(std::iter::once(None)),
         )
-        .position(|(local, remote)| local != remote)
-        .map_or(0, |index| index + 1);
-    let local_line = disk
-        .split(|byte| *byte == b'\n')
-        .nth(first_difference.saturating_sub(1));
-    let server_line = server
-        .split(|byte| *byte == b'\n')
-        .nth(first_difference.saturating_sub(1));
-    format!(
-        "local {} bytes/{} lines vs server {} bytes/{} lines; first difference at line \
-         {}: local {} vs server {}",
-        disk.len(),
-        local_lines,
-        server.len(),
-        server_lines,
-        first_difference,
-        preview(local_line),
-        preview(server_line),
-    )
+        .enumerate();
+    if let Some((index, (local, remote))) = differences.find(|(_, (local, remote))| local != remote)
+    {
+        return format!(
+            "{counts}; first difference at line {}: local {} vs server {}",
+            index + 1,
+            preview(local),
+            preview(remote),
+        );
+    }
+
+    // Line content can match even when the final newline differs.
+    let suffix = match (disk.ends_with(b"\n"), server.ends_with(b"\n")) {
+        (true, false) => "only the local file has a final newline",
+        (false, true) => "only the server file has a final newline",
+        _ => "the file contents are identical",
+    };
+    format!("{counts}; {suffix}")
 }
 
 /// Lines in a file's bytes. Content not ending in a newline still has a
@@ -437,6 +456,14 @@ async fn run_batch(
             base,
             body.as_deref().map(|b: &str| b.as_bytes()),
         );
+        if decision == Classification::Divergent(DivergentReason::UnknownFile)
+            && let (Some(page), Some(disk)) = (&read.page, &disk)
+            && derived_title_export(page).is_some_and(|old| old.as_bytes() == disk.as_slice())
+        {
+            // A fresh checkout of an earlier build's export: drop the title
+            // line instead of refusing the file.
+            decision = Classification::Write(WriteKind::Update);
+        }
         if matches!(decision, Classification::Divergent(_)) && args.force && body.is_none() {
             // A 304 proves the server is unchanged, but --force still needs
             // the bytes to overwrite the divergent file.
@@ -779,14 +806,13 @@ mod tests {
         let cases: &[Case<'_>] = &[
             (b"one", b"one\nextra", 2, "<end of file>", "\"extra\""),
             (b"one\nextra", b"one", 2, "\"extra\"", "<end of file>"),
-            (b"one\n", b"one\nextra\n", 2, "\"\"", "\"extra\""),
-            (b"one\nextra\n", b"one\n", 2, "\"extra\"", "\"\""),
-            (b"", b"extra", 1, "\"\"", "\"extra\""),
-            (b"extra", b"", 1, "\"extra\"", "\"\""),
-            (b"one", b"one\n", 2, "<end of file>", "\"\""),
-            (b"one\n", b"one", 2, "\"\"", "<end of file>"),
-            (b"", b"\n", 2, "<end of file>", "\"\""),
-            (b"\n", b"", 2, "\"\"", "<end of file>"),
+            (b"one\n", b"one\nextra\n", 2, "<end of file>", "\"extra\""),
+            (b"one\nextra\n", b"one\n", 2, "\"extra\"", "<end of file>"),
+            (b"", b"extra", 1, "<end of file>", "\"extra\""),
+            (b"extra", b"", 1, "\"extra\"", "<end of file>"),
+            (b"", b"\n", 1, "<end of file>", "\"\""),
+            (b"\n", b"", 1, "\"\"", "<end of file>"),
+            (b"one\n\n", b"one\n", 2, "\"\"", "<end of file>"),
             (
                 b"one",
                 b"one\n<end of file>",
@@ -802,6 +828,20 @@ mod tests {
             );
             assert!(summary.ends_with(&expected), "{summary}");
         }
+    }
+
+    #[test]
+    fn diff_summary_reports_a_final_newline_change_separately() {
+        let added = diff_summary(Some(b"one"), Some(b"one\n"));
+        assert!(
+            added.ends_with("; only the server file has a final newline"),
+            "{added}"
+        );
+        let removed = diff_summary(Some(b"one\n"), Some(b"one"));
+        assert!(
+            removed.ends_with("; only the local file has a final newline"),
+            "{removed}"
+        );
     }
 
     #[test]

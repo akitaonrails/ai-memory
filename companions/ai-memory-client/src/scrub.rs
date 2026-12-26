@@ -12,7 +12,20 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// Which release's rule table a scrub applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleSet {
+    Current,
+    /// The table 3.7.5 shipped. It misses credentials the current one redacts,
+    /// so its output is only ever hashed and compared, never stored or sent.
+    V3_7_5,
+}
+
 pub fn sanitize_external_text(input: &str) -> String {
+    sanitize_text_with(input, RuleSet::Current)
+}
+
+pub(crate) fn sanitize_text_with(input: &str, rules: RuleSet) -> String {
     let mut offset = 0;
     let mut out = String::with_capacity(input.len());
     while let Some(ch) = input[offset..].chars().next() {
@@ -54,7 +67,10 @@ pub fn sanitize_external_text(input: &str) -> String {
     // spans before rewriting once so an inner match never splits an outer
     // credential or bearer token.
     let mut tier2_spans = Vec::new();
-    for rule in credential_patterns() {
+    for rule in credential_patterns()
+        .iter()
+        .filter(|rule| rules == RuleSet::Current || !rule.added_after_3_7_5)
+    {
         let spans = collect_rule_spans(&out, shadows.as_ref(), &rule.rule);
         tier2_spans.extend(
             spans
@@ -74,7 +90,7 @@ pub fn sanitize_external_text(input: &str) -> String {
     // rules. An env-style name ending in `_KEY` must be uppercase: the relay
     // and importer run this scrub over their own request URLs, whose
     // `ingest_key=<sha256>` idempotency hash is not a secret.
-    let kv_spans = collect_key_value_spans(&out, shadows.as_ref(), key_value_pattern());
+    let kv_spans = collect_key_value_spans(&out, shadows.as_ref(), key_value_pattern(rules));
     if !kv_spans.is_empty() {
         out = replace_spans(&out, kv_spans, "[REDACTED]");
     }
@@ -235,10 +251,18 @@ fn spans_on_view(text: &str, shadow: Option<&Shadow>, rule: &SpanRule) -> Vec<(u
         Some(shadow) => shadow.original_span(text, start, end),
         None => (start, end),
     };
-    if rule.secret_group {
+    if rule.captures {
         rule.regex
             .captures_iter(view)
-            .filter_map(|caps| caps.name("secret").or_else(|| caps.get(0)))
+            .filter_map(|caps| {
+                let whole = caps.get(0)?;
+                if let Some(value) = caps.name("value")
+                    && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
+                {
+                    return None;
+                }
+                Some(caps.name("secret").unwrap_or(whole))
+            })
             .map(|m| map_span(m.start(), m.end()))
             .collect()
     } else {
@@ -407,25 +431,78 @@ fn emoji_tag_run_len(rest: &str) -> usize {
     0
 }
 
+/// Mirrors the server: whether the `value` group of a password rule holds no password: a boolean or
+/// null, a variable or placeholder, a type, an environment lookup, or the
+/// directory under a `pwd` key. `key` is the match up to the value.
+///
+/// The `regex` crate has no lookahead, so the rules match and this rejects.
+fn is_placeholder_value(key: &str, raw: &str) -> bool {
+    let value = raw
+        .trim_start_matches(['\\', '"', '\''])
+        .trim_end_matches(['\\', '"', '\'', ',', ';']);
+    const WORDS: [&str; 11] = [
+        "true",
+        "false",
+        "yes",
+        "no",
+        "null",
+        "none",
+        "nil",
+        "str",
+        "string",
+        "secretstring",
+        "securestring",
+    ];
+    const PREFIXES: [&str; 5] = ["Option<", "&str", "process.env", "os.environ", "os.getenv"];
+    if value.is_empty()
+        || value.starts_with(['$', '<', '{', '[', '%'])
+        || value.chars().all(|c| matches!(c, '*' | '.' | '…'))
+        || WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+        || PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+    {
+        return true;
+    }
+    let is_path = value.starts_with(['/', '~', '.'])
+        || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    (is_path && key.to_ascii_lowercase().contains("pwd")) || is_pass_call(key, raw)
+}
+
+/// Whether an unquoted `*_PASS`/`*_PWD` value is a function call
+/// (`SHADOW_PASS = createPass(gl)`, `FIRST_PASS = auto()`): code, not a
+/// credential. Scoped to that rule's key, so a password rule elsewhere still
+/// redacts a value with parentheses.
+fn is_pass_call(key: &str, raw: &str) -> bool {
+    let key = key.trim_end_matches([' ', '\t', '=', '>', ':', '"', '\'', '\\']);
+    let value = raw.trim_end_matches([',', ';']);
+    (key.ends_with("_PASS") || key.ends_with("_PWD"))
+        && value.ends_with(')')
+        && value.split_once('(').is_some_and(|(callee, _)| {
+            callee.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && callee
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+        })
+}
+
 struct SpanRule {
     regex: Regex,
-    secret_group: bool,
+    captures: bool,
 }
 
 impl SpanRule {
     fn new(pattern: &str) -> Self {
         let regex = Regex::new(pattern).unwrap();
-        let secret_group = regex.capture_names().any(|name| name == Some("secret"));
-        Self {
-            regex,
-            secret_group,
-        }
+        let captures = regex
+            .capture_names()
+            .any(|name| matches!(name, Some("secret" | "value")));
+        Self { regex, captures }
     }
 }
 
 struct CredentialRule {
     rule: SpanRule,
     is_credential: bool,
+    added_after_3_7_5: bool,
 }
 
 fn private_key_patterns() -> &'static [SpanRule] {
@@ -454,6 +531,14 @@ fn credential_patterns() -> &'static [CredentialRule] {
             CredentialRule {
                 rule: SpanRule::new(r"(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,})"),
                 is_credential: true,
+                added_after_3_7_5: false,
+            },
+            // Short-term Amazon Bedrock API keys: `bedrock-api-key-` and a
+            // base64 presigned URL.
+            CredentialRule {
+                rule: SpanRule::new(r"bedrock-api-key-[A-Za-z0-9+/=]{32,}(?:&Version=[0-9]+)?"),
+                is_credential: true,
+                added_after_3_7_5: true,
             },
             // GitLab documented token prefixes (excluding `glimt-` so word
             // slugs such as `bodo-glimt-…` survive), including GitLab 17.4+
@@ -463,16 +548,19 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"gl(?:pat|dt|rtr?|cbt|ptt|ft|agent|wt|oas|soat|ffct)-[0-9A-Za-z_\-]{20,}(?:\.[0-9A-Za-z_\-]+)*",
                 ),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             // npm (`npm_` + 36+ base62) and PyPI (`pypi-AgE` + 50+ base64url
             // macaroon) publish tokens.
             CredentialRule {
                 rule: SpanRule::new(r"npm_[A-Za-z0-9]{36,}"),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             CredentialRule {
                 rule: SpanRule::new(r"pypi-AgE[A-Za-z0-9_\-]{50,}"),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             // AWS access-key IDs, anchored like the server's `aws_key` rule:
             // a boundary or a percent-encoded byte before the exact 20-char
@@ -484,6 +572,7 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"(?:\b|%[0-9A-Fa-f]{2})(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b",
                 ),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
             // Vendor `sk-` keys, anchored like the server's `api_key` rule: a
             // letter right before the prefix means it ends a word (`task-…`),
@@ -494,8 +583,9 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>sk-[A-Za-z0-9_-]{16,})",
                 ),
                 is_credential: true,
+                added_after_3_7_5: false,
             },
-            // ai-memory's own keys: native `aim_`, web-session `ams_`, and
+            // ai-memory's own keys: native `aim_`, web-session `ams_` and
             // external mcp-auth `amk_`. Left-unanchored, like the server's
             // `ai_memory_key` rule: a 256-bit base64url tail after the prefix
             // makes a false positive negligible, so matching the prefix even
@@ -504,6 +594,16 @@ fn credential_patterns() -> &'static [CredentialRule] {
             CredentialRule {
                 rule: SpanRule::new(r"(?:aim|ams|amk)_[A-Za-z0-9_-]{40,}"),
                 is_credential: true,
+                added_after_3_7_5: false,
+            },
+            // The OAuth codes `amc_`, access tokens `amo_` and refresh tokens
+            // `amr_` (#2950), anchored like the rule above. A rule of their
+            // own because 3.7.5 left them in clear: the relay recognizes a
+            // queue that release wrote by its output, which must not move.
+            CredentialRule {
+                rule: SpanRule::new(r"(?:amc|amo|amr)_[A-Za-z0-9_-]{40,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
             },
             // Stripe secret and restricted keys, anchored like the `sk-`
             // rule so `task_live_…` stays intact.
@@ -512,24 +612,29 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>(?:sk|rk)_live_[A-Za-z0-9_\-]{16,})",
                 ),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             // Google / Gemini API keys (`AIza…` and the `AQ.Ab…` auth keys),
             // Google OAuth refresh tokens and Meta Graph API tokens.
             CredentialRule {
                 rule: SpanRule::new(r"AIza[A-Za-z0-9_\-]{30,}"),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             CredentialRule {
                 rule: SpanRule::new(r"AQ\.Ab[A-Za-z0-9_\-]{30,}"),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             CredentialRule {
                 rule: SpanRule::new(r"1//[0-9A-Za-z_\-]{20,}"),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             CredentialRule {
                 rule: SpanRule::new(r"EAA[A-Za-z0-9]{20,}"),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             // Telegram bot tokens, in the issued `AA…` shape and the
             // length-anchored shape Telegram's docs publish.
@@ -538,6 +643,7 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"\b\d{6,10}:(?:AA[A-Za-z0-9_\-]{30,}|[A-Za-z0-9_\-]{34,35})\b",
                 ),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             // GoHighLevel private integration tokens: `pit-` plus a UUID, so
             // `pit-stop-…` prose survives.
@@ -546,15 +652,18 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"pit-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
                 ),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             // Slack bot, user, admin, refresh and app-level tokens.
             CredentialRule {
                 rule: SpanRule::new(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             CredentialRule {
                 rule: SpanRule::new(r"xapp-[A-Za-z0-9\-]{10,}"),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             // JWTs, and dotless base64 JSON objects such as Cloudflare tunnel
             // tokens.
@@ -563,15 +672,150 @@ fn credential_patterns() -> &'static [CredentialRule] {
                     r"eyJ[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}",
                 ),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             CredentialRule {
                 rule: SpanRule::new(r"eyJ[A-Za-z0-9_\-+/]{40,}={0,2}"),
                 is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // The next rules mirror the server's one for one; the reasons for
+            // each shape are documented there.
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hf_[A-Za-z0-9]{30,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"whsec_[A-Za-z0-9+/=]{24,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>(?:sk|rk)_test_[A-Za-z0-9]{16,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{32,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hv[sbr]\.[A-Za-z0-9_\-]{24,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"do[opr]_v1_[a-f0-9]{64}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>dapi[a-f0-9]{32}(?:-[0-9]+)?)"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"ya29\.(?:[A-Za-z0-9]{1,4}\.)*[A-Za-z0-9_\-]{20,}(?:\.+[A-Za-z0-9_\-]+)*"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"GOCSPX-[A-Za-z0-9_\-]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"shp(?:at|ca|pa|ss|ua)_[0-9a-fA-F]{32}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"ATATT3[A-Za-z0-9_=\-]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"AGE-SECRET-KEY-1[0-9A-Z]{40,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:https?://)?hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/_\-]{20,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?:https?://)?(?:[a-z]+\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{40,}"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"(?i)[?&;](?:sig|signature|x-(?:amz|goog)-signature)=(?P<secret>[A-Za-z0-9%+/=_~\-]{24,})"),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"[a-zA-Z][a-zA-Z0-9+\-.]*://:[^@\s/"'\\<>`${\[][^@\s/"'\\<>`]*@[^\s"'\\<>`]+"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r"\bcurl(?:\.exe)?\b(?:&[^\s|;&\\]|[^\r\n|;&\\]|\\[^nr\r\n]|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
+                    r#""[^":\\<\[\r\n]*:(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*""#,
+                    r"|'[^':<\[\r\n]*:[^'\r\n$<{\[][^'\r\n]*'",
+                    r#"|[^\s"'\\:<\[|;&]*:(?:"(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'|(?:[^\s"'\\|;&<>()`${\[/]|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*))"#,
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r#"(?:^|[\s"'`(\[])--(?:[a-z0-9]+-)*password(?:=|[ \t]+)(?P<secret>"#,
+                    r#""(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'"#,
+                    r#"|(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*(?:[0-9!@#%^*+=~]|\\[^\sA-Za-z0-9"'\\])|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*)"#,
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // Password and assignment rules, mirroring the server's.
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\[^"\r\n])*?[ \t](?:[^"\\\r\n]|\\[^"\r\n])*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*'(?P<secret>(?P<value>[^\s'\\\[\]{}$<%][^\s'\\]{0,6}|[^\s'\\\[\]{}$<%][^'\\\r\n]*?[ \t][^'\\\r\n]*?))'(?:[ \t\r\n,;:)}\]&|\\.]|$)"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r#"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?P<secret>(?P<value>"#,
+                    r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
+                    r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
+                    r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,}))"#,
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r#"(?i)(?:passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<secret>(?P<value>(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*[0-9!@#%^*+=~])[^\s"'\\|;&<>()`]*))"#),
+                is_credential: true,
+                added_after_3_7_5: true,
             },
             // URL-embedded credentials: `scheme://user:pass@host`.
             CredentialRule {
                 rule: SpanRule::new(r"[a-zA-Z][a-zA-Z0-9+\-.]*://[^:/\s]+:[^@\s]+@[^\s]+"),
                 is_credential: true,
+                added_after_3_7_5: true,
             },
             // Bearer tokens: keep `Bearer ` outside `secret` so merged spans
             // emit `Bearer [REDACTED CREDENTIAL]` when overlapping a typed key
@@ -579,12 +823,22 @@ fn credential_patterns() -> &'static [CredentialRule] {
             CredentialRule {
                 rule: SpanRule::new(r"(?i)\bbearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"),
                 is_credential: false,
+                added_after_3_7_5: false,
             },
         ]
     })
 }
 
-fn key_value_pattern() -> &'static Regex {
+fn key_value_pattern(rules: RuleSet) -> &'static Regex {
+    if rules == RuleSet::V3_7_5 {
+        static RULE_V3_7_5: OnceLock<Regex> = OnceLock::new();
+        return RULE_V3_7_5.get_or_init(|| {
+            Regex::new(
+                r#"(?i)\b(secret_key_base|secret[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\b((?:\\*"|')?\s*(?:=>|[:=])\s*)(?P<value>\\*"[^"\\\r\n]{6,}\\*"|'[^'\r\n]{6,}'|(?:\[REDACTED(?: CREDENTIAL| PRIVATE KEY)?\]|[^\s,;])+)"#,
+            )
+            .unwrap()
+        });
+    }
     static RULE: OnceLock<Regex> = OnceLock::new();
     RULE.get_or_init(|| {
         Regex::new(

@@ -65,6 +65,12 @@ field to `null` in the change to clear it. For profile entries, this includes
 `appliesTo` and `enforcedBy`. Use the explicit profile scope, for example
 `{ workspace: "default", project: "_global" }` for a single-operator profile.
 
+Hand-edited YAML can contain values a write cannot represent. For example,
+`tags: [rust, 2026]` contains a number, and `pages.write` takes only strings
+as tags. In this case `update` raises `ProtocolError` before writing. Return
+`{ tags: ["rust", "2026"] }` to repair the list, `{ tags: null }` to clear it,
+or use `pages.patch` to edit the body and keep the original tags.
+
 If the first read is truncated and the reported size is at most 64,000
 characters, `update` reads the page once more with that cap and uses the
 version from the second read. If the body cannot be read in full, `update`
@@ -121,6 +127,17 @@ unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,
 `pathPrefix`, and `tag` narrow every page stream before ranking. Single-project queries
 also return `globalScopeHits`: standing preferences from the reserved
 `_global` scope.
+
+The read-only HTTP methods `api.search` and `api.searchExplain` accept the
+same four page filters for a single project or `scopes`. For example,
+`api.search({ query: "deploy", tag: "infra", limit: 1 })` returns the best
+match within that tag. A nonblank `pathPrefix` keeps its spaces. A global
+HTTP search with an active filter raises `ScopeError`. For JavaScript callers,
+a `null` filter or limit is equivalent to omitting it. The string `"null"`
+still selects a literal value, such as a tag named `null`.
+
+These methods send a JSON POST when you pass `scopes` or the encoded URL
+would exceed 8,000 bytes. Otherwise they use GET.
 
 `recent` (with optional `pathPrefix`), `briefing` and `explore` give a project overview without a search.
 `explore` writes prose only when the server has an LLM provider; otherwise it

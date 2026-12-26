@@ -2739,6 +2739,19 @@ impl AiMemoryServer {
         }
     }
 
+    /// The writer for this request's writes: each command it sends is
+    /// re-checked against the caller's access to every `(workspace, project,
+    /// need)` in `checks` as it runs, not only up front, so a grant revoked
+    /// mid-request stops the write (GHSA-4574-3j4v-5v5f).
+    fn writer_for(
+        &self,
+        parts: &axum::http::request::Parts,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> WriterHandle {
+        self.writer
+            .for_caller(Self::caller_from_parts(Some(parts)), checks)
+    }
+
     /// Derive the scope authorization caller from HTTP request parts.
     fn caller_from_parts(
         parts: Option<&axum::http::request::Parts>,
@@ -2768,6 +2781,28 @@ impl AiMemoryServer {
             McpError::invalid_params(err.to_string(), None)
         } else {
             McpError::internal_error(err.to_string(), None)
+        }
+    }
+
+    /// The error for a failed gated write: a grant the writer found revoked
+    /// as the command ran is a refusal, the same code [`Self::scope_error`]
+    /// gives the up-front one, not a server fault.
+    fn write_error(error: impl std::error::Error + 'static) -> McpError {
+        match forbidden_reason(&error) {
+            Some(reason) => McpError::invalid_params(reason, None),
+            None => McpError::internal_error(error.to_string(), None),
+        }
+    }
+
+    /// [`Self::write_error`] for consolidation, whose other failures are
+    /// redacted because their detail can quote captured text.
+    fn consolidation_error(error: ai_memory_consolidate::ConsolidatorError) -> McpError {
+        match forbidden_reason(&error) {
+            Some(reason) => McpError::invalid_params(reason, None),
+            None => McpError::internal_error(
+                ai_memory_consolidate::redacted_error_summary(&error),
+                None,
+            ),
         }
     }
 
@@ -3046,6 +3081,19 @@ impl AiMemoryServer {
     pub fn with_active_project(mut self, active_project: ActiveProject) -> Self {
         self.active_project = active_project;
         self
+    }
+
+    /// Flush buffered client-activity counts now instead of after the
+    /// one-minute interval, so transport tests can read them back through
+    /// `/admin/activity/by-client`.
+    #[cfg(test)]
+    pub(crate) async fn flush_client_activity_now(&self) {
+        flush_client_activity_loop(
+            self.client_activity.clone(),
+            self.writer.clone(),
+            Duration::ZERO,
+        )
+        .await;
     }
 
     /// Build the [`ActorKey`] for a tool call from the request's stored
@@ -3806,12 +3854,16 @@ impl AiMemoryServer {
     }
 
     /// Resolve `memory_message_send`'s `to_session` (#2745): `None` when it is
-    /// absent or blank, else the session it names, which must be visible in
+    /// omitted or `null`, else the session it names, which must be visible in
     /// the recipient project under the sender's owner filter. A session that
     /// does not exist and one the sender may not see get the same refusal, so
     /// the parameter cannot probe for session ids in a scope or of another
     /// operator. With `to_agent`, the session must be of that harness, or
     /// the message could never be claimed.
+    ///
+    /// An explicit blank is refused rather than read as shared delivery
+    /// (#3108): a sender interpolating an unset session id would otherwise
+    /// queue mail any session could claim.
     async fn addressed_session(
         &self,
         to_ws: WorkspaceId,
@@ -3820,9 +3872,15 @@ impl AiMemoryServer {
         to_agent: Option<AgentKind>,
         sender: &ai_memory_core::ActorContext,
     ) -> Result<Option<SessionId>, McpError> {
-        let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        let Some(raw) = raw.map(str::trim) else {
             return Ok(None);
         };
+        if raw.is_empty() {
+            return Err(McpError::invalid_params(
+                "to_session is blank: name one session, or omit it for shared mail",
+                None,
+            ));
+        }
         let session = SessionId::from_native(raw);
         let Some(summary) = self
             .caller_session_in_scope(to_ws, to_proj, Some(session), sender)
@@ -5122,7 +5180,7 @@ impl AiMemoryServer {
         let reason = sanitize_feedback_reason(&self.sanitizer, args.reason.as_deref());
         let author_id = crate::actor::author_id_from_parts(&parts);
         let recorded = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .record_page_feedback(
                 ws,
                 proj,
@@ -5133,7 +5191,7 @@ impl AiMemoryServer {
                 self.decay_params,
             )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         match recorded {
             Some((page_id, salience)) => {
                 // `helpful` confirms the preceding query's hit; `not_helpful`
@@ -5234,6 +5292,37 @@ impl AiMemoryServer {
         self.reader
             .distinguishes_operators(self.trusted_proxy_identity)
             .await
+    }
+
+    /// Whether a new handoff's project was a guess: not named, not matched by
+    /// `cwd`, and not the caller's own published session (#2620).
+    async fn handoff_scope_is_inferred(
+        &self,
+        args: &HandoffBeginArgs,
+        scope: ai_memory_store::ResolvedScope,
+        actor: &ai_memory_core::ActorKey,
+        parts: &http::request::Parts,
+    ) -> bool {
+        // Without a session id the pointer answers with the operator's latest
+        // project, whichever session published it, so that is a guess too.
+        if named_scope_args_present(args.workspace.as_deref(), args.project.as_deref())
+            || (actor.session_id.is_some()
+                && matches!(
+                    self.active_project.read_pointer(actor),
+                    ai_memory_core::ReadPointer::Session(..)
+                ))
+        {
+            return false;
+        }
+        let Some(cwd) = args.cwd.as_deref() else {
+            return true;
+        };
+        !matches!(
+            self.scope_resolver_as(Self::caller_from_parts(Some(parts)))
+                .resolve_write_scope_from_cwd_only(cwd, actor)
+                .await,
+            Ok(Some(matched)) if matched == scope
+        )
     }
 
     /// Where the cross-project profile lives on this deployment, if it is on.
@@ -5583,7 +5672,10 @@ impl AiMemoryServer {
             .await?;
         let report = run_lint(
             &self.reader,
-            wiki,
+            &wiki.for_caller(
+                Self::caller_from_parts(Some(&parts)),
+                &[(ws, proj, ai_memory_store::ProjectAccess::Write)],
+            ),
             self.llm_providers.get(LlmWorkload::Lint),
             ws,
             proj,
@@ -5610,7 +5702,7 @@ impl AiMemoryServer {
             },
         )
         .await
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        .map_err(Self::write_error)?;
         ok_json(&report)
     }
 
@@ -5734,6 +5826,20 @@ impl AiMemoryServer {
             .await
             .map_err(Self::scope_error)?;
         }
+        // The grant checked above is checked again as the consolidation runs:
+        // after admission, before the observations are read, and at every
+        // write (GHSA-4574-3j4v-5v5f).
+        let consolidator = &match target {
+            Some((workspace_id, project_id)) => consolidator.for_caller(
+                caller,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            ),
+            None => Consolidator::clone(consolidator),
+        };
         // Carry the request's authenticated identity into the write so the
         // consolidated page is attributed to the real operator and any
         // admission webhook authorizes by that actor (rather than the previous
@@ -5769,9 +5875,7 @@ impl AiMemoryServer {
                         .await
                 }
             }
-            .map_err(|e| {
-                McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
-            })?;
+            .map_err(Self::consolidation_error)?;
             if !dry {
                 self.reconcile_consolidation_job(session_id).await;
             }
@@ -5797,9 +5901,7 @@ impl AiMemoryServer {
                         .await
                 }
             }
-            .map_err(|e| {
-                McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
-            })?;
+            .map_err(Self::consolidation_error)?;
             if !dry {
                 self.reconcile_consolidation_job(session_id).await;
             }
@@ -5984,6 +6086,11 @@ impl AiMemoryServer {
                 None,
             ));
         };
+        // Every store write below, after the review's model call, is
+        // re-checked against the caller's grant as it runs
+        // (GHSA-4574-3j4v-5v5f).
+        let write_checks = [(ws, proj, ai_memory_store::ProjectAccess::Write)];
+        let wiki = &wiki.for_caller(Self::caller_from_parts(Some(&parts)), &write_checks);
         // Blank means omitted, as in `memory_consolidate`.
         let session_id = match args
             .session_id
@@ -6113,9 +6220,10 @@ impl AiMemoryServer {
             });
         }
         let staged = self
-            .writer
+            .writer_for(&parts, &write_checks)
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: self.sanitizer.clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: Some(session_id),
@@ -6156,13 +6264,13 @@ impl AiMemoryServer {
                 staging_owner,
             )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let mut sidecar_paths = Vec::with_capacity(staged.proposal_ids.len());
         for id in &staged.proposal_ids {
             let path = wiki
                 .write_auto_improve_sidecar(ws, proj, *id)
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                .map_err(Self::write_error)?;
             sidecar_paths.push(path.display().to_string());
         }
         let mut outcomes = Vec::with_capacity(staged.proposal_ids.len());
@@ -6216,7 +6324,7 @@ impl AiMemoryServer {
                     }),
                 )
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map_err(Self::write_error)?
             {
                 ai_memory_store::ApproveAutoImproveProposalResult::Approved { page_id } => {
                     outcomes.push(serde_json::json!({
@@ -6508,10 +6616,12 @@ impl AiMemoryServer {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            && ai_memory_core::parse_expires_at_instant(expires_at).is_none()
+            && ai_memory_core::page::parse_expires_at_input(expires_at).is_none()
         {
             return Err(McpError::invalid_params(
-                format!("invalid expires_at (want RFC3339 or YYYY-MM-DD): {expires_at}"),
+                format!(
+                    "invalid expires_at (want RFC3339 with Z or an offset, or YYYY-MM-DD): {expires_at}"
+                ),
                 None,
             ));
         }
@@ -6795,6 +6905,9 @@ impl AiMemoryServer {
                     .then_some(ai_memory_core::TrustClass::OperatorAuthored)
             }),
         };
+        // Re-check the caller's grant as the write runs, not only up front
+        // (GHSA-4574-3j4v-5v5f).
+        let wiki = &wiki.for_caller(viewer, &[(ws, proj, ai_memory_store::ProjectAccess::Write)]);
         let written = match (
             session_id.is_none() && trust_override.is_none(),
             precondition,
@@ -6814,10 +6927,7 @@ impl AiMemoryServer {
             (false, Some(precondition)) => wiki.write_page_if(request, precondition).await,
         }
         .map_err(|e| {
-            Self::with_manifest_warning(
-                McpError::internal_error(e.to_string(), None),
-                manifest_warning.as_ref(),
-            )
+            Self::with_manifest_warning(Self::write_error(e), manifest_warning.as_ref())
         })?;
         let page_id = match written {
             ai_memory_wiki::ConditionalWrite::Written(page_id) => page_id,
@@ -7066,10 +7176,10 @@ impl AiMemoryServer {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                if ai_memory_core::parse_expires_at_instant(expires_at).is_none() {
+                if ai_memory_core::page::parse_expires_at_input(expires_at).is_none() {
                     return Err(McpError::invalid_params(
                         format!(
-                            "invalid pages[{index}].expires_at (want RFC3339 or YYYY-MM-DD): {expires_at}"
+                            "invalid pages[{index}].expires_at (want RFC3339 with Z or an offset, or YYYY-MM-DD): {expires_at}"
                         ),
                         None,
                     ));
@@ -7118,9 +7228,17 @@ impl AiMemoryServer {
         }
 
         let written = wiki
+            .for_caller(
+                viewer,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            )
             .apply_batch_if_non_escalating(requests)
             .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let ids = match written {
             ai_memory_wiki::ConditionalBatchWrite::Written(ids) => ids,
             ai_memory_wiki::ConditionalBatchWrite::Mismatch { index, current } => {
@@ -7343,6 +7461,14 @@ impl AiMemoryServer {
             None
         };
         let result = wiki
+            .for_caller(
+                viewer,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            )
             .write_page_if(
                 WritePageRequest {
                     workspace_id,
@@ -7365,7 +7491,7 @@ impl AiMemoryServer {
                 ai_memory_store::PagePrecondition::Latest(expected),
             )
             .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let page_id = match result {
             ai_memory_wiki::ConditionalWrite::Written(page_id) => page_id,
             ai_memory_wiki::ConditionalWrite::Mismatch { current } => {
@@ -8350,19 +8476,24 @@ impl AiMemoryServer {
             checkpoint_or_mcp(wiki, format!("pre-memory_delete_page: {}", path.as_str())).await?;
 
         let author_id = crate::actor::author_id_from_parts(&parts);
+        let gated = wiki.for_caller(
+            Self::caller_from_parts(Some(&parts)),
+            &[(ws, proj, ai_memory_store::ProjectAccess::Write)],
+        );
         match expected {
             None => {
-                wiki.delete_page(ws, proj, &path, admission_ctx, author_id)
+                gated
+                    .delete_page(ws, proj, &path, admission_ctx, author_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
             }
             Some(expected) => {
                 // The authority: re-checked under the exclusive mutation lock
                 // and in the delete transaction.
-                let deleted = wiki
+                let deleted = gated
                     .delete_page_if_latest(ws, proj, &path, expected, admission_ctx, author_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
                 if !deleted {
                     let current = self.latest_page_id(ws, proj, &path).await?;
                     return Err(precondition_failed(
@@ -8458,6 +8589,9 @@ impl AiMemoryServer {
             )
             .await?;
         let (ws, proj) = resolved_scope.scope.as_tuple();
+        let scope_inferred = self
+            .handoff_scope_is_inferred(&args, resolved_scope.scope, &aps_actor, &parts)
+            .await;
         let manifest_warning = self.refresh_promoted_scope(&resolved_scope).await;
         let scrub_all = |items: &[String]| items.iter().map(|item| s.scrub(item)).collect();
         let raw_open_questions: Vec<String> = scrub_all(&args.open_questions);
@@ -8580,14 +8714,11 @@ impl AiMemoryServer {
             .await
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
         let id = self
-            .writer
-            .insert_manual_handoff(handoff)
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
+            .insert_manual_handoff(handoff, scope_inferred)
             .await
             .map_err(|e| {
-                Self::with_manifest_warning(
-                    McpError::internal_error(e.to_string(), None),
-                    manifest_warning.as_ref(),
-                )
+                Self::with_manifest_warning(Self::write_error(e), manifest_warning.as_ref())
             })?;
         self.notify_operation_observers(admission.as_ref());
         let mut result = serde_json::json!({ "handoff_id": id.to_string() });
@@ -8936,7 +9067,7 @@ impl AiMemoryServer {
                     .await?
                     .unwrap_or(AgentKind::Other);
                 let claimed = self
-                    .writer
+                    .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
                     .accept_handoff(ai_memory_core::HandoffAcceptance {
                         handoff_id: h.scope.id,
                         workspace_id: ws,
@@ -8948,7 +9079,7 @@ impl AiMemoryServer {
                         receiving_cwd,
                     })
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
                 if claimed {
                     self.notify_operation_observers(admission.as_ref());
                     // Return the row as the claim left it, not the open row read
@@ -9099,10 +9230,10 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::HandoffCancel, &parts)
             .await?;
         let cancelled = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_handoff(handoff_id, ws, proj, cancel_owner_filter)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if cancelled {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -9365,10 +9496,16 @@ impl AiMemoryServer {
             .await?;
         let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
         let id = self
-            .writer
+            .writer_for(
+                &parts,
+                &[
+                    (from_ws, from_proj, ai_memory_store::ProjectAccess::Read),
+                    (to_ws, to_proj, ai_memory_store::ProjectAccess::Write),
+                ],
+            )
             .insert_message(message)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if let (Some(wiki), Some(ctx)) = (self.wiki.as_ref(), admission.as_mut()) {
             wiki.describe_queued_message(
                 ctx,
@@ -9654,7 +9791,7 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::MessagePop, &parts)
             .await?;
         let popped = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .pop_message(
                 ai_memory_core::MessageClaim {
                     workspace_id: ws,
@@ -9672,7 +9809,7 @@ impl AiMemoryServer {
                 ai_memory_store::StoreError::InvalidState(reason) => {
                     McpError::invalid_params(reason, None)
                 }
-                other => McpError::internal_error(other.to_string(), None),
+                other => Self::write_error(other),
             })?;
         match popped {
             None => ok_json(&serde_json::json!({ "message": null })),
@@ -9739,10 +9876,10 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::MessageCancel, &parts)
             .await?;
         let cancelled = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_messages(ws, proj, specific_id)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if cancelled > 0 {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -10250,6 +10387,7 @@ impl ServerHandler for AiMemoryServer {
         }
         // rmcp moves params._meta into RequestContext before dispatch.
         attach_native_session(&mut context.extensions, &context.meta);
+        let request = self.bind_to_managed_launch(request, &mut context).await;
         let request = self.fill_launch_scope_on_pointer_miss(request, &context);
         self.record_client_activity(&request.name, &context);
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
@@ -10431,6 +10569,129 @@ impl AiMemoryServer {
             .tool_profile
             .max(parse_request_tool_profile(query)?.unwrap_or_default()))
     }
+    /// Keep a managed session's unscoped calls in the project its
+    /// `ai-memory run` launch resolved (#2620).
+    ///
+    /// The run is found from the native session id the client already sends
+    /// ([`Self::caller_hook_session_id`], or Codex's per-call metadata) and the
+    /// caller's own identity, never from a run id. Nothing here grants access:
+    /// the filled scope is an ordinary explicit argument, authorized like one.
+    /// Without a live run of this operator the call is left as it was, so an
+    /// unmanaged client resolves exactly as before.
+    ///
+    /// Codex's id is attached only when it names such a run or a session the
+    /// hooks published. An unknown id would otherwise turn a hook-less Codex's
+    /// working calls into pointer mismatches (#564, #678).
+    async fn bind_to_managed_launch(
+        &self,
+        mut request: rmcp::model::CallToolRequestParams,
+        context: &mut rmcp::service::RequestContext<RoleServer>,
+    ) -> rmcp::model::CallToolRequestParams {
+        use crate::launch_scope::{fill, names_a_scope, takes_workspace_and_project};
+        use ai_memory_core::ReadPointer;
+        let OptionalParts(parts) = OptionalParts::from_extensions(&context.extensions);
+        let known = Self::caller_hook_session_id(&parts);
+        let from_codex = known.is_none();
+        let candidates = known.map_or_else(|| codex_session_ids(&context.meta), |id| vec![id]);
+        if candidates.is_empty() {
+            return request;
+        }
+        let owner = match self.deployment_distinguishes_operators().await {
+            Ok(distinguishes) => ai_memory_core::owner_stamp(
+                crate::actor::actor_from_parts(&parts)
+                    .identity_key()
+                    .as_ref(),
+                distinguishes,
+            ),
+            Err(error) => {
+                tracing::warn!(error = %error, "managed launch lookup skipped");
+                return request;
+            }
+        };
+        let user = Self::actor_key_from_parts(Some(&parts)).user;
+        for session in candidates {
+            let launch = match self
+                .reader
+                .managed_launch_scope(session.clone(), owner.clone())
+                .await
+            {
+                Ok(launch) => launch,
+                Err(error) => {
+                    tracing::warn!(error = %error, "managed launch lookup failed");
+                    None
+                }
+            };
+            let actor = ai_memory_core::ActorKey {
+                user: user.clone(),
+                session_id: Some(session.clone()),
+            };
+            let pointer = self.active_project.read_pointer(&actor);
+            if launch.is_none() && !matches!(pointer, ReadPointer::Session(..)) {
+                continue;
+            }
+            if from_codex {
+                let mut parts = parts.clone();
+                parts.extensions.insert(NativeSessionId(session));
+                context.extensions.insert(parts);
+            }
+            let Some(launch) = launch else {
+                return request;
+            };
+            // A pointer that already agrees keeps its own route, and with it
+            // the project's `[recall] default_global` preference.
+            let launch_ids = (launch.workspace_id, launch.project_id);
+            if let ReadPointer::Session(ws, proj) | ReadPointer::SharedSlot(ws, proj) = pointer
+                && (ws, proj) == launch_ids
+            {
+                return request;
+            }
+            let arguments = request.arguments.take().unwrap_or_default();
+            let eligible = !names_a_scope(&arguments)
+                && self
+                    .tool_router
+                    .get(&request.name)
+                    .is_some_and(takes_workspace_and_project)
+                && self
+                    .launch_covers_cwd(&launch, &arguments, &actor, &parts)
+                    .await;
+            request.arguments = Some(if eligible {
+                fill(arguments, &launch.workspace, &launch.project)
+            } else {
+                arguments
+            });
+            return request;
+        }
+        request
+    }
+
+    /// Whether the launch scope answers for a call's `cwd` argument. A `cwd`
+    /// that belongs to a registered checkout, or lies outside the launch
+    /// directory, is a destination the caller stated and keeps its own
+    /// resolution (#2680).
+    async fn launch_covers_cwd(
+        &self,
+        launch: &ai_memory_store::ManagedLaunchScope,
+        arguments: &rmcp::model::JsonObject,
+        actor: &ai_memory_core::ActorKey,
+        parts: &http::request::Parts,
+    ) -> bool {
+        let Some(cwd) = arguments
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        else {
+            return true;
+        };
+        launch.covers(cwd)
+            && matches!(
+                self.scope_resolver_as(Self::caller_from_parts(Some(parts)))
+                    .resolve_write_scope_from_cwd_only(cwd, actor)
+                    .await,
+                Ok(None)
+            )
+    }
+
     /// Fill a session-aware bridge's launch-directory scope into an unscoped
     /// call when the caller's own keyed active-project pointer does not
     /// resolve (#2005; see [`crate::launch_scope`]). A pointer the hooks
@@ -10976,20 +11237,32 @@ impl AiMemoryServer {
     }
 
     /// Record one MCP tool call against its client and start the shared
-    /// background flusher when needed. Client identity
-    /// prefers the MCP `clientInfo.name` from the initialize handshake
-    /// (present in stateful HTTP / stdio); a stateless transport carries
-    /// no handshake, so the `X-Memory-Actor-Agent` overlay is the
-    /// fallback, then the literal `unknown`.
+    /// background flusher when needed. Client identity prefers the
+    /// per-request `_meta` client info a 2026-07-28 call carries, then the
+    /// MCP `clientInfo.name` from the initialize handshake (stateful HTTP /
+    /// stdio). A stateless legacy call carries neither, so the
+    /// `X-Memory-Actor-Agent` overlay is the fallback, then the literal
+    /// `unknown`.
+    ///
+    /// rmcp serves a stateless request with a stand-in `peer_info` whose
+    /// `clientInfo` is the SDK's own build identity; it is skipped so those
+    /// calls are not all booked to `rmcp` (#3153).
     fn record_client_activity(
         &self,
         tool: &str,
         context: &rmcp::service::RequestContext<RoleServer>,
     ) {
         let client = context
-            .peer
-            .peer_info()
-            .and_then(|init| sanitize_client_name(&init.client_info.name))
+            .meta
+            .client_info()
+            .and_then(|info| sanitize_client_name(&info.name))
+            .or_else(|| {
+                context
+                    .peer
+                    .peer_info()
+                    .filter(|init| init.client_info != rmcp::model::Implementation::default())
+                    .and_then(|init| sanitize_client_name(&init.client_info.name))
+            })
             .or_else(|| {
                 context
                     .extensions
@@ -11192,7 +11465,14 @@ impl AiMemoryServer {
         if authorized.is_err() {
             return;
         }
-        let writer = self.writer.clone();
+        let writer = self.writer.for_caller(
+            caller,
+            &[(
+                workspace_id,
+                project_id,
+                ai_memory_store::ProjectAccess::Write,
+            )],
+        );
         tokio::spawn(async move {
             let result = if positive {
                 writer
@@ -11216,6 +11496,34 @@ impl AiMemoryServer {
             }
         });
     }
+}
+
+/// The reason when `error` is the writer refusing a gated command
+/// ([`StoreError::Forbidden`]). The wrappers are matched by variant because
+/// `#[error(transparent)]` forwards `source()` past the error it wraps.
+///
+/// [`StoreError::Forbidden`]: ai_memory_store::StoreError::Forbidden
+fn forbidden_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use ai_memory_consolidate::{ConsolidatorError, LintError};
+    use ai_memory_store::StoreError;
+
+    if let Some(StoreError::Forbidden(reason)) = error.downcast_ref() {
+        return Some(reason);
+    }
+    if let Some(WikiError::Store(inner)) = error.downcast_ref() {
+        return forbidden_reason(inner);
+    }
+    match error.downcast_ref() {
+        Some(LintError::Store(inner)) => return forbidden_reason(inner),
+        Some(LintError::Wiki(inner)) => return forbidden_reason(inner),
+        _ => {}
+    }
+    match error.downcast_ref() {
+        Some(ConsolidatorError::Store(inner)) => return forbidden_reason(inner),
+        Some(ConsolidatorError::Wiki(inner)) => return forbidden_reason(inner),
+        _ => {}
+    }
+    forbidden_reason(error.source()?)
 }
 
 /// True when the caller explicitly scoped the read by name — a non-empty
@@ -11296,25 +11604,30 @@ fn similarity_seed_for_new_page(
     let mut fence = None;
     let mut first_h1: Option<&str> = None;
     let mut first_prose: Option<&str> = None;
+    let mut in_comment = false;
     for line in body.lines() {
+        if fence.is_none() {
+            let (next, is_comment) = ai_memory_wiki::html_comment_step(in_comment, line);
+            in_comment = next;
+            if is_comment {
+                continue;
+            }
+        }
         let (next, in_code) = step_markdown_fence(fence, line);
         fence = next;
         if in_code {
             continue;
         }
         if first_h1.is_none()
-            && let Some(rest) = line.strip_prefix("# ")
+            && let Some(title) = ai_memory_wiki::atx_h1_title(line)
         {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                first_h1 = Some(trimmed);
-                continue;
-            }
+            first_h1 = Some(title);
+            continue;
         }
         if first_prose.is_none() {
             let trimmed = line.trim();
             if !trimmed.is_empty()
-                && !trimmed.starts_with('#')
+                && !ai_memory_core::excerpt::is_atx_heading(trimmed)
                 && !trimmed.starts_with("---")
                 && !trimmed.starts_with("***")
                 && !trimmed.starts_with("___")
@@ -12091,6 +12404,33 @@ fn attach_native_session(
     extensions.insert(parts);
 }
 
+/// The native session ids Codex names on a `tools/call`, most specific to the
+/// hooks first. Codex sends them in `_meta` on every call and never on
+/// `initialize` (observed on 0.179.0; the lifecycle hooks report the same
+/// `session_id`). They only name a session, so callers must match them against
+/// recorded state before using them.
+fn codex_session_ids(meta: &rmcp::model::RequestMetaObject) -> Vec<String> {
+    let Some(turn) = meta
+        .get("x-codex-turn-metadata")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for key in ["session_id", "thread_id"] {
+        if let Some(id) = turn
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
+}
+
 /// Tool-handler extractor for the request `Parts`. Unlike rmcp's
 /// `Extension<Parts>` — which fails every `tools/call` with "missing extension
 /// http::request::Parts" when the extension is absent — this yields the real
@@ -12142,6 +12482,44 @@ fn test_parts_with_session(session: &str) -> OptionalParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An issue reference or hashtag opening the first prose line is prose,
+    /// and still seeds the duplicate-page check.
+    #[test]
+    fn similarity_seed_keeps_prose_that_opens_with_a_hash() {
+        let path = PagePath::new("notes/fallback.md").unwrap();
+        let null = serde_json::Value::Null;
+        assert_eq!(
+            similarity_seed_for_new_page(
+                None,
+                &null,
+                "# Retry\n\n#123 fixes webhook retries\n",
+                &path
+            ),
+            "Retry #123 fixes webhook retries"
+        );
+    }
+
+    /// The duplicate-page check seeds from the title the page will get, so it
+    /// reads headings as `derive_title` does (#3073).
+    #[test]
+    fn similarity_seed_reads_the_same_h1_as_derive_title() {
+        let path = PagePath::new("notes/fallback.md").unwrap();
+        let null = serde_json::Value::Null;
+        for body in [
+            "   # Webhook retry policy\n",
+            "#\tWebhook retry policy\n",
+            "# Webhook retry policy ###\n",
+            "# ###\n# Webhook retry policy\n",
+            "<!--\n# Template\n-->\n# Webhook retry policy\n",
+        ] {
+            assert_eq!(
+                similarity_seed_for_new_page(None, &null, body, &path),
+                similarity_seed_for_new_page(None, &null, "# Webhook retry policy\n", &path),
+                "{body:?}"
+            );
+        }
+    }
     use ai_memory_core::{Sanitized, Sanitizer};
     use std::collections::BTreeSet;
 
@@ -24145,6 +24523,39 @@ mod tests {
         assert!(duplicate.message.contains("duplicate batch path"));
     }
 
+    #[tokio::test]
+    async fn memory_write_pages_batch_rejects_expiry_without_an_offset() {
+        let (tmp, store, server, ws, project) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
+        let first = batch_entry("imported/a.md", "# A", true, None);
+        let mut second = batch_entry("imported/b.md", "# B", true, None);
+        second.expires_at = Some("2099-07-01T08:00:00".into());
+        let err = server
+            .memory_write_pages_batch(
+                Parameters(BatchWritePagesArgs {
+                    cwd: None,
+                    workspace: Some("default".into()),
+                    project: None,
+                    project_id: Some(project.to_string()),
+                    pages: vec![first, second],
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("pages[1].expires_at"), "{err:?}");
+        assert!(err.message.contains("offset"), "{err:?}");
+        assert!(
+            store
+                .reader
+                .existing_latest_paths(ws, project, vec!["imported/a.md".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// A batch entry whose `expected_page_id` is blank is refused for that
     /// reason, the way a single write is, and nothing is written.
     #[tokio::test]
@@ -24253,6 +24664,7 @@ mod tests {
             })).unwrap()), OptionalParts(test_parts_default()),
         ).await.unwrap();
         for metadata in [
+            serde_json::json!({"expires_at": "2099-06-30T12:00:00"}),
             serde_json::json!({"entities": ["x".repeat(65)]}),
             serde_json::json!({"entities": [format!("{}      ", "x".repeat(60))]}),
             serde_json::json!({"entities": vec!["entity"; 11]}),
@@ -34140,6 +34552,7 @@ mod tests {
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,

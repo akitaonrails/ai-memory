@@ -408,8 +408,11 @@ pub async fn create_explicit_scope(
 /// Run a resolved scope through the per-project choke point (#708).
 ///
 /// A read is decided on the read pool; a write on the writer actor's own
-/// connection when a writer is given, so the check cannot race a concurrent
-/// grant change against the write it guards.
+/// connection when a writer is given. Either way this is the up-front check
+/// only: the write it guards is a later writer command, so a grant change can
+/// land in between. Write paths send the write through
+/// [`WriterHandle::for_caller`], which re-checks as the write runs
+/// (GHSA-4574-3j4v-5v5f).
 async fn decide_scope(
     reader: &ReaderPool,
     writer: Option<&WriterHandle>,
@@ -499,10 +502,8 @@ pub async fn authorize_scope_for_caller(
     caller: ScopeCaller,
     need: ProjectAccess,
 ) -> Result<ResolvedScope, ScopeResolutionError> {
-    let principal = match caller {
-        ScopeCaller::Unrestricted => return Ok(scope),
-        ScopeCaller::User(viewer) => ProjectPrincipal::user(viewer),
-        ScopeCaller::ProxyUser => ProjectPrincipal::proxy_user(),
+    let Some(principal) = caller.project_principal() else {
+        return Ok(scope);
     };
     decide_scope(reader, writer, scope, &principal, true, need).await?;
     Ok(scope)
@@ -1148,8 +1149,8 @@ impl<'a> ScopeResolver<'a> {
     ///
     /// Once attached, every scope this resolver returns is run through
     /// `authorize_project`: reads through the read pool, writes through the
-    /// writer actor (defense in depth) when a writer is attached. In slice 2
-    /// every project is `open`, so this is a behaviour-preserving pass-through.
+    /// writer actor when a writer is attached. That is the up-front check; the
+    /// write itself is re-checked through [`WriterHandle::for_caller`].
     #[must_use]
     pub fn with_project_authz(
         mut self,
@@ -1176,9 +1177,8 @@ impl<'a> ScopeResolver<'a> {
     /// Run the resolved scope through the authorization choke point (#708).
     ///
     /// A no-op when no principal is attached. A read is decided on the read
-    /// pool; a write is decided on the writer actor's own connection when a
-    /// writer is attached, so the check cannot race a concurrent grant change
-    /// against the write it guards.
+    /// pool; a write on the writer actor's own connection when a writer is
+    /// attached. This is the up-front check only; see [`decide_scope`].
     async fn authorize_scope(
         &self,
         scope: ResolvedScope,

@@ -1335,7 +1335,7 @@ fn claude_user_level_install_absent() -> Option<PathBuf> {
 }
 
 fn claude_user_level_install_absent_at(path: PathBuf) -> Option<PathBuf> {
-    let content = match fs::read_to_string(&path) {
+    let content = match super::apply_shared::read_config(&path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(path),
         Err(_) => return None,

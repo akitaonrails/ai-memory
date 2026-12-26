@@ -351,7 +351,11 @@ Rules:
   `memory_recent`: `reports/weekly ` keeps its trailing space. An empty or
   all-blank value of any of them means no filter.
 - `snippet` contains FTS5 HTML markers (`<mark>…</mark>`) around the
-  matched terms.
+  matched terms. For long prompts (more than 12 words in the normalized
+  query, excluding Boolean operators), the excerpt starts near the first
+  body match or at the beginning of the body for a title-only hit.
+  FTS5 still matches and ranks the full query. An optional reranker that
+  reads snippets may see a different passage.
 - A **global** search (no scope) is FTS5 over every project the caller may
   read, like `memory_query(global=true)`; `rank` is the FTS5 rank.
 - A **scoped** search (`workspace`+`project`, or `scopes`) runs the hybrid

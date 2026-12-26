@@ -55,6 +55,31 @@ public enum FirstRun {
         !fileManager.fileExists(atPath: dataDir.appending(path: "config.toml").path)
     }
 
+    /// What the menu says next to "Install & Start Server" about the embedding
+    /// model a default install downloads on its first start; empty when the
+    /// files are already there. With an existing `config.toml` that file
+    /// decides, and the `init` or `setup` that wrote it already said so. A test
+    /// in `ai-memory-cli` compares these lines with the model the server uses.
+    public static func modelDownloadNotice(
+        dataDir: URL,
+        fileManager: FileManager = .default
+    ) -> [String] {
+        guard needsInit(dataDir: dataDir, fileManager: fileManager) else {
+            return []
+        }
+        let model = dataDir.appending(path: "models/all-MiniLM-L6-v2")
+        let files = ["model.safetensors", "tokenizer.json", "config.json"]
+        if files.allSatisfy({ fileManager.fileExists(atPath: model.appending(path: $0).path) }) {
+            return []
+        }
+        return [
+            "The first start downloads all-MiniLM-L6-v2 (about 87 MB) from huggingface.co.",
+            "It sends none of your data; Hugging Face sees your IP address and the time.",
+            "To turn it off, first run the bundled `ai-memory init`",
+            "and set embedding_provider = \"none\" in config.toml.",
+        ]
+    }
+
     public static func defaultDataDir(fileManager: FileManager = .default) -> URL {
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory())

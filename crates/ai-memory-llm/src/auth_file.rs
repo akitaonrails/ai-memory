@@ -23,6 +23,11 @@ pub(crate) enum CappedReadError {
     TooLarge,
 }
 
+/// Read a credential file of at most [`MAX_CREDENTIAL_FILE_BYTES`].
+///
+/// Drops a leading UTF-8 byte-order mark, which `serde_json` rejects:
+/// Notepad and Windows PowerShell 5.1 save UTF-8 with one, and every caller
+/// parses the bytes as JSON.
 pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
     use std::io::Read as _;
 
@@ -34,6 +39,9 @@ pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
         .map_err(CappedReadError::Io)?;
     if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
         return Err(CappedReadError::TooLarge);
+    }
+    if buf.starts_with(b"\xEF\xBB\xBF") {
+        buf.drain(..3);
     }
     Ok(buf)
 }
@@ -250,6 +258,11 @@ mod tests {
 
         let missing = dir.path().join("missing.json");
         assert!(matches!(read_capped(&missing), Err(CappedReadError::Io(_))));
+
+        // Codex's auth.json and Google credentials are read here too.
+        let bom = dir.path().join("bom.json");
+        std::fs::write(&bom, b"\xEF\xBB\xBF{}").unwrap();
+        assert_eq!(read_capped(&bom).unwrap(), b"{}");
     }
 
     #[test]
@@ -259,6 +272,24 @@ mod tests {
         save_entry(&path, "test", Some(sample_entry())).unwrap();
         let loaded = load_entry::<TestEntry>(&path, "test").unwrap();
         assert_eq!(loaded, Some(sample_entry()));
+    }
+
+    /// Windows editors and PowerShell 5.1 save UTF-8 with a byte-order mark.
+    #[test]
+    fn a_leading_utf8_bom_is_ignored_on_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        save_entry(&path, "test", Some(sample_entry())).unwrap();
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(std::fs::read(&path).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+
+        let loaded = load_entry::<TestEntry>(&path, "test").unwrap();
+        assert_eq!(loaded, Some(sample_entry()));
+
+        save_entry(&path, "other", Some(sample_entry())).unwrap();
+        let kept = load_entry::<TestEntry>(&path, "test").unwrap();
+        assert_eq!(kept, Some(sample_entry()));
     }
 
     #[test]

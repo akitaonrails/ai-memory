@@ -427,6 +427,15 @@ fn release_yml_staged_top_levels_are_upgrade_allowlisted() {
         staged.contains("hooks") && staged.contains("docs") && staged.contains("crates"),
         "sanity: release.yml must still stage shared top-levels; got {staged:?}"
     );
+    // The Windows zip is staged in the reusable workflow release.yml calls.
+    let windows = read_repo(".github/workflows/windows-release.yml");
+    let windows_staged = release_yml_staged_top_levels(&windows);
+    assert!(
+        windows_staged.contains("ai-memory.exe") && windows_staged.contains("README.md"),
+        "sanity: windows-release.yml must still stage the Windows zip; got {windows_staged:?}"
+    );
+    let staged: std::collections::BTreeSet<String> =
+        staged.into_iter().chain(windows_staged).collect();
 
     let upgrade = read_repo("crates/ai-memory-cli/src/commands/upgrade.rs");
     let dirs = const_str_slice_body(&upgrade, "RELEASE_SUPPORT_DIRS");
@@ -1007,6 +1016,14 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "AI_MEMORY_LLM_API_KEY_FILE",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    // Vertex AI (#3122).
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUDSDK_CONFIG",
 ];
 
 #[test]
@@ -1049,6 +1066,8 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
     for key in [
         "AI_MEMORY_COPILOT_CLIENT_ID",
         "AI_MEMORY_WORKSTREAM_ID",
+        "AI_MEMORY_MESSAGING__ENVIRONMENT",
+        "AI_MEMORY_LANGUAGE",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "COPILOT_HOME",
@@ -1062,6 +1081,8 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1092,7 +1113,13 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "PI_CODING_AGENT_DIR",
+        // Not agent roots, but host paths the Linux helper must see as
+        // /host-home/... all the same (#3122).
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
     ];
     let expected_name_only_relocation_vars = [
         "HERMES_DATA_DIR_SUFFIX",
@@ -1114,6 +1141,8 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "MINIMAX_DATA_DIR",
+        "QWEN_HOME",
+        "QWEN_RUNTIME_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -1350,6 +1379,22 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     );
     assert!(snap.metadata().unwrap().len() > 0);
 
+    // A locale before the command must not send the archive to the disposable
+    // container filesystem or bypass verification on the host.
+    let localized = ext_tmp.path().join("localized.tar.gz");
+    let (out, recorded) = run_case(
+        &[
+            "--language=es-AR",
+            "backup",
+            "--to",
+            &localized.to_string_lossy(),
+        ],
+        "write",
+    );
+    assert!(out.status.success());
+    assert!(recorded.contains("--language=es-AR\nbackup\n--to\n/host-archive/localized.tar.gz"));
+    assert!(localized.metadata().unwrap().len() > 0);
+
     let okf = ext_tmp.path().join("okf.tar.gz");
     let (out, recorded) = run_case(
         &[
@@ -1518,6 +1563,98 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         assert!(
             !recorded.starts_with("run\n"),
             "bad archive target {bad} must not invoke docker run; got {recorded}"
+        );
+    }
+}
+
+/// `$HOME` can carry an 8.3 short name (`C:\Users\RUNNER~1`) while the working
+/// directory, archive and agent home paths use another spelling; all of them
+/// are under home.
+#[cfg(windows)]
+#[test]
+fn powershell_wrapper_recognizes_paths_under_an_8_3_short_home() {
+    use std::os::windows::process::CommandExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let long_root = root.path().join("root with a long name");
+    let long_home = long_root.join("home with a long name");
+    let project = long_home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let short_path = |path: &Path| {
+        let short = Command::new("cmd")
+            .raw_arg(format!(
+                r#"/d /s /c "for %I in ("{}") do @echo %~sI""#,
+                path.display()
+            ))
+            .output()
+            .unwrap();
+        String::from_utf8(short.stdout).unwrap().trim().to_owned()
+    };
+    let short_home = short_path(&long_home);
+    if !short_home.rsplit('\\').next().unwrap().contains('~') {
+        return; // The volume does not create short names.
+    }
+
+    let args_file = root.path().join("docker-args.txt");
+    let docker = root.path().join("docker.cmd");
+    std::fs::write(
+        &docker,
+        "@echo off\r\n>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("snapshot.tar.gz"), b"backup fixture").unwrap();
+
+    // A path can also mix spellings: a short `TEMP` with long names below it.
+    let mixed_home = Path::new(&short_path(&long_root)).join("home with a long name");
+    // The working directory can arrive in either spelling too.
+    let short_project = PathBuf::from(short_path(&project));
+    let cases = [long_home.as_path(), Path::new(&short_home), &mixed_home]
+        .into_iter()
+        .map(|home| (home, project.as_path()))
+        .chain([(long_home.as_path(), short_project.as_path())]);
+    for (home, cwd) in cases {
+        let archive = home.join("project").join("snapshot.tar.gz");
+        let out = Command::new(ai_memory_test_support::powershell_exe())
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive"])
+            .args(["-ExecutionPolicy", "Bypass", "-File"])
+            .arg(repo_root().join("bin/ai-memory.ps1"))
+            .args(["backup", "--to"])
+            .arg(&archive)
+            .current_dir(cwd)
+            .env("HOME", &short_home)
+            .env("USERPROFILE", &short_home)
+            .env("HOMEDRIVE", &short_home[..2])
+            .env("HOMEPATH", &short_home[2..])
+            .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_TEST_DOCKER_ARGS", &args_file)
+            .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join("pending").join("claude"))
+            .env_remove("AI_MEMORY_DATA_DIR")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert!(
+            recorded.contains("CODEX_HOME=/host-home/.codex"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("CLAUDE_CONFIG_DIR=/host-home/pending/claude"),
+            "{recorded}"
+        );
+        assert!(!long_home.join(".codex").exists());
+        assert!(!long_home.join("pending").exists());
+        assert!(
+            recorded.contains("/host-home/project/snapshot.tar.gz"),
+            "{}: {recorded}",
+            archive.display()
+        );
+        assert!(!recorded.contains("/host-archive"), "{recorded}");
+        assert!(
+            recorded.contains("AI_MEMORY_SCOPE_CWD=/host-home/project"),
+            "{}: {recorded}",
+            cwd.display()
         );
     }
 }
@@ -1818,6 +1955,53 @@ fn wrapper_updates_and_install_docs_use_verified_release_assets() {
     assert!(!hook_installer.contains("raw.githubusercontent.com"));
 }
 
+/// The mawk in Debian 12 and Ubuntu 22.04 (1.3.4 20200120) reads `{N}` in an
+/// awk regex as literal text, so `[a-f0-9]{64}` never matched a real digest and
+/// the checksum gates refused every valid release (#3141). CI's mawk is newer
+/// and cannot see the break, so keep interval expressions out of these scripts
+/// entirely: their checksum checks use `length()` instead.
+#[test]
+fn checksum_scripts_avoid_awk_interval_expressions() {
+    for path in ["bin/ai-memory", "scripts/install-hooks.sh"] {
+        let source = read_repo(path);
+        for (index, line) in source.lines().enumerate() {
+            assert!(
+                interval_expression(line).is_none(),
+                "{path}:{} uses an interval expression, which Debian 12 mawk reads literally: {line}",
+                index + 1
+            );
+        }
+    }
+}
+
+/// Finds a `{N}`, `{N,}` or `{N,M}` quantifier that is not a shell `${N}`.
+fn interval_expression(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    (0..bytes.len()).find(|&start| {
+        if bytes[start] != b'{' || (start > 0 && bytes[start - 1] == b'$') {
+            return false;
+        }
+        let rest = &line[start + 1..];
+        let Some(end) = rest.find('}') else {
+            return false;
+        };
+        let body = &rest[..end];
+        let (low, high) = body.split_once(',').unwrap_or((body, ""));
+        !low.is_empty()
+            && low.bytes().all(|b| b.is_ascii_digit())
+            && high.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+#[test]
+fn interval_expression_scanner_flags_quantifiers_only() {
+    assert!(interval_expression("awk '/sha256:[a-f0-9]{64}/'").is_some());
+    assert!(interval_expression("grep -E '^[0-9]{1,3}$'").is_some());
+    assert!(interval_expression("x{2,}").is_some());
+    assert!(interval_expression("echo \"${10}\" { print $1 }").is_none());
+    assert!(interval_expression("length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/").is_none());
+}
+
 /// `install.ps1` runs only on Windows CI; these source checks keep its safety
 /// properties visible to every platform's gate: the checksum is compared
 /// before anything is unpacked, archive entries escaping the install dir are
@@ -1870,22 +2054,381 @@ fn install_ps1_keeps_its_safety_checks() {
     );
 }
 
+/// Every workflow GitHub would run, as `.github/workflows/<name>`. Local
+/// composite actions and reusable workflows need no separate scan: the pin
+/// test below refuses any `uses:` without an `@commit`.
+fn workflow_paths() -> Vec<String> {
+    let mut paths: Vec<String> = std::fs::read_dir(repo_root().join(".github/workflows"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("yml" | "yaml")
+            )
+        })
+        .map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            format!(".github/workflows/{name}")
+        })
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    paths
+}
+
+fn parse_workflow(path: &str, text: &str) -> serde_json::Value {
+    serde_saphyr::from_str(text).unwrap_or_else(|e| panic!("{path} is not valid YAML: {e}"))
+}
+
+/// `(workflow, job, why)` for a job that has to push with the token
+/// `actions/checkout` stores in `.git/config`. Empty on purpose: the publishing
+/// jobs authenticate each push themselves (an SSH key for the AUR,
+/// `GIT_ASKPASS` for the Scoop bucket, `gh` with `GH_TOKEN` for releases).
+const JOBS_PUSHING_WITH_THE_CHECKOUT_TOKEN: &[(&str, &str, &str)] = &[];
+
+/// `(workflow, line, why)` for a line that spells out a piped installer
+/// without running it. The whole line has to match.
+const PRINTED_INSTALL_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        ".github/workflows/release.yml",
+        r#"echo "curl -fsSL https://github.com/akitaonrails/ai-memory/releases/download/${GITHUB_REF_NAME}/install.sh | AI_MEMORY_VERSION=${{ needs.validate-version.outputs.version }} sh" >> body.md"#,
+        "release notes: the Linux/macOS install command, written to a file",
+    ),
+    (
+        ".github/workflows/release.yml",
+        r#"echo "\$env:AI_MEMORY_VERSION='${{ needs.validate-version.outputs.version }}'; irm https://github.com/akitaonrails/ai-memory/releases/download/${GITHUB_REF_NAME}/install.ps1 | iex" >> body.md"#,
+        "release notes: the Windows install command, written to a file",
+    ),
+];
+
+/// Checkouts that leave the job token in `.git/config`, where every later step
+/// of the job can read it, plus allowlist entries that no longer apply.
+fn stored_checkout_tokens(
+    workflows: &[(String, String)],
+    allowed: &[(&str, &str, &str)],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut used = vec![false; allowed.len()];
+    for (path, text) in workflows {
+        let workflow = parse_workflow(path, text);
+        let Some(jobs) = workflow["jobs"].as_object() else {
+            problems.push(format!("{path} has no jobs mapping"));
+            continue;
+        };
+        for (job, body) in jobs {
+            let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+            let stores_token = steps.iter().any(|step| {
+                let checkout = step["uses"].as_str().is_some_and(|uses| {
+                    uses.trim()
+                        .to_ascii_lowercase()
+                        .starts_with("actions/checkout@")
+                });
+                let setting = &step["with"]["persist-credentials"];
+                checkout && *setting != false && *setting != "false"
+            });
+            if !stores_token {
+                continue;
+            }
+            let entry = allowed
+                .iter()
+                .position(|(workflow, allowed_job, _)| workflow == path && allowed_job == job);
+            let Some(entry) = entry else {
+                problems.push(format!(
+                    "{path} job {job}: actions/checkout needs `persist-credentials: false`"
+                ));
+                continue;
+            };
+            used[entry] = true;
+            let pushes = steps
+                .iter()
+                .filter_map(|step| step["run"].as_str())
+                .any(|run| run.contains("git push"));
+            if !pushes {
+                problems.push(format!(
+                    "{path} job {job} is allowlisted to push but never runs `git push`"
+                ));
+            }
+        }
+    }
+    for ((path, job, why), used) in allowed.iter().zip(used) {
+        if why.trim().is_empty() {
+            problems.push(format!("{path} job {job}: the allowlist entry needs a why"));
+        }
+        if !used {
+            problems.push(format!("stale allowlist entry: {path} job {job}"));
+        }
+    }
+    problems
+}
+
+/// Builds the check for whether one logical script line feeds a download to an
+/// interpreter: a pipeline (`curl … | sudo sh`, `irm … | iex`) or a
+/// substitution (`bash <(curl …)`, `sh -c "$(curl …)"`). It reads one line at a
+/// time, so it does not follow a download that is saved first and run by a
+/// later line.
+fn piped_download_check() -> impl Fn(&str) -> bool {
+    const INTERPRETER: &str = r"(?:[\w./-]*/)?(?:sh|bash|dash|zsh|ksh|ash|fish|python[\d.]*|perl|ruby|node|pwsh|powershell|iex|invoke-expression)(?:\.exe)?";
+    const DOWNLOAD: &str =
+        r"\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring)\b";
+    let matcher = |pattern: String| {
+        regex::RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()
+            .unwrap()
+    };
+    let download = matcher(DOWNLOAD.to_owned());
+    let interpreter = matcher(format!("^{INTERPRETER}$"));
+    let wrapper = matcher(r"^(?:[\w./-]*/)?(?:sudo|env|exec|command|nohup|nice|time|timeout|xargs|runuser|su|docker|podman)$".to_owned());
+    let assignment = matcher(r"^\w+=".to_owned());
+    // An interpreter, `eval` or `source`, then a substitution that downloads.
+    let substitution = matcher(format!(
+        r#"(?:^|[\s;&|("'=`])(?:{INTERPRETER}|eval|source|\.)\s.*?[(`].*?{DOWNLOAD}"#
+    ));
+    // `${{ … }}` holds spaces that would split one word into several.
+    let expression = matcher(r"\$\{\{.*?\}\}".to_owned());
+
+    move |line| {
+        let line = expression.replace_all(line, "EXPR");
+        if substitution.is_match(&line) {
+            return true;
+        }
+        // `||` is a fallback, not a pipe; `tee >(sh)` is one.
+        let line = line.replace("||", " ; ").replace(">(", "|");
+        let mut downloaded = false;
+        for stage in line.split('|') {
+            if downloaded {
+                let mut words = stage
+                    .split(|c: char| c.is_whitespace() || "\"'`(){};&".contains(c))
+                    .filter(|word| !word.is_empty() && !assignment.is_match(word));
+                let first = words.next().unwrap_or("");
+                // A wrapper takes its own options, so any later word may be the
+                // interpreter.
+                if interpreter.is_match(first)
+                    || (wrapper.is_match(first) && words.any(|word| interpreter.is_match(word)))
+                {
+                    return true;
+                }
+            }
+            downloaded |= download.is_match(stage);
+        }
+        false
+    }
+}
+
+/// Script lines that pipe a download into an interpreter, plus allowlist
+/// entries that no longer match a line. Every string in the workflow counts as
+/// script, so a command handed to an action's input is read too.
+fn piped_downloads(workflows: &[(String, String)], allowed: &[(&str, &str, &str)]) -> Vec<String> {
+    fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+            _ => {}
+        }
+    }
+
+    let runs_a_piped_download = piped_download_check();
+    // A trailing `\`, PowerShell backtick, `|` or `|&` continues on the next line.
+    let continuation = regex::Regex::new(r"[\\`][ \t]*\n\s*").unwrap();
+    let open_pipe = regex::Regex::new(r"(\|&?)[ \t]*\n\s*").unwrap();
+    let mut problems = Vec::new();
+    let mut used = vec![false; allowed.len()];
+    for (path, text) in workflows {
+        let workflow = parse_workflow(path, text);
+        let mut scripts = Vec::new();
+        strings(&workflow, &mut scripts);
+        for script in scripts {
+            let script: String = script
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let script = continuation.replace_all(&script, " ");
+            let script = open_pipe.replace_all(&script, "$1 ");
+            for line in script.lines().map(str::trim) {
+                if !runs_a_piped_download(line) {
+                    continue;
+                }
+                let entry = allowed
+                    .iter()
+                    .position(|(workflow, printed, _)| workflow == path && *printed == line);
+                match entry {
+                    Some(entry) => used[entry] = true,
+                    None => problems.push(format!(
+                        "{path} pipes a download into an interpreter: {line}"
+                    )),
+                }
+            }
+        }
+    }
+    for ((path, line, why), used) in allowed.iter().zip(used) {
+        if why.trim().is_empty() {
+            problems.push(format!("{path}: the allowlist entry needs a why: {line}"));
+        }
+        if !used {
+            problems.push(format!("stale allowlist entry in {path}: {line}"));
+        }
+    }
+    problems
+}
+
+fn repo_workflows() -> Vec<(String, String)> {
+    workflow_paths()
+        .into_iter()
+        .map(|path| {
+            let text = read_repo(&path);
+            (path, text)
+        })
+        .collect()
+}
+
+#[test]
+fn workflow_checkouts_do_not_store_the_job_token() {
+    let problems = stored_checkout_tokens(&repo_workflows(), JOBS_PUSHING_WITH_THE_CHECKOUT_TOKEN);
+    assert!(
+        problems.is_empty(),
+        "set `persist-credentials: false`, or allowlist a job that pushes with the \
+         checkout token and say why:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn workflows_do_not_pipe_downloads_into_a_shell() {
+    let problems = piped_downloads(&repo_workflows(), PRINTED_INSTALL_COMMANDS);
+    assert!(
+        problems.is_empty(),
+        "download to a file, verify its checksum, then run it:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn checkout_token_check_refuses_every_storing_form_and_honors_the_allowlist() {
+    const PATH: &str = ".github/workflows/sample.yml";
+    let workflow = |checkout: &str, run: &str| {
+        vec![(
+            PATH.to_owned(),
+            format!("on: push\njobs:\n  sync:\n    steps:\n{checkout}      - run: {run}\n"),
+        )]
+    };
+    let with = |setting: &str| {
+        format!("      - uses: actions/checkout@abc\n        with:\n          {setting}\n")
+    };
+
+    for safe in [
+        "persist-credentials: false",
+        "persist-credentials: 'false'",
+        "{ fetch-depth: 0, persist-credentials: false }",
+    ] {
+        let found = stored_checkout_tokens(&workflow(&with(safe), "make"), &[]);
+        assert!(found.is_empty(), "{safe}: {found:?}");
+    }
+    let bare = "      - uses: actions/checkout@abc\n".to_owned();
+    let mixed_case = "      - name: get\n        uses: Actions/Checkout@abc\n".to_owned();
+    let second_checkout = with("persist-credentials: false") + &bare;
+    for stored in [
+        bare.clone(),
+        mixed_case,
+        second_checkout,
+        with("fetch-depth: 0"),
+        with("persist-credentials: true"),
+        with("persist-credentials: ${{ false }}"),
+        with("# persist-credentials: false\n          fetch-depth: 0"),
+    ] {
+        let found = stored_checkout_tokens(&workflow(&stored, "make"), &[]);
+        assert_eq!(found.len(), 1, "{stored}: {found:?}");
+        assert!(found[0].contains("job sync"), "{found:?}");
+    }
+
+    let allowed = [(PATH, "sync", "pushes the generated branch")];
+    assert_eq!(
+        stored_checkout_tokens(&workflow(&bare, "git push origin HEAD"), &allowed),
+        Vec::<String>::new()
+    );
+    let found = stored_checkout_tokens(&workflow(&bare, "make"), &allowed);
+    assert!(found[0].contains("never runs `git push`"), "{found:?}");
+    let safe = workflow(&with("persist-credentials: false"), "git push");
+    let found = stored_checkout_tokens(&safe, &allowed);
+    assert!(found[0].contains("stale"), "{found:?}");
+    let other_job = [(PATH, "other", "pushes the generated branch")];
+    let found = stored_checkout_tokens(&workflow(&bare, "git push"), &other_job);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let no_reason = [(PATH, "sync", " ")];
+    let found = stored_checkout_tokens(&workflow(&bare, "git push"), &no_reason);
+    assert!(found[0].contains("needs a why"), "{found:?}");
+}
+
+#[test]
+fn piped_download_check_refuses_every_form_and_allows_plain_downloads() {
+    const PATH: &str = ".github/workflows/sample.yml";
+    let workflow = |script: &str| {
+        let body = serde_json::json!({"jobs": {"build": {"steps": [{"run": script}]}}});
+        vec![(PATH.to_owned(), body.to_string())]
+    };
+
+    for piped in [
+        "curl -fsSL https://x.test/i.sh | sh",
+        "curl -fsSL https://x.test/i.sh|bash -s -- --yes",
+        "wget -qO- https://x.test/i.sh | sudo -E bash -",
+        "curl https://x.test/i.sh | sudo -u builder /bin/sh",
+        "curl https://x.test/i.sh | VERSION=${{ inputs.version }} sh",
+        "curl https://x.test/i.sh | /usr/bin/env bash",
+        "curl https://x.test/i.gz | gunzip | sh",
+        "curl https://x.test/i.sh | tee log | bash",
+        "curl https://x.test/i.sh | tee >(bash)",
+        "curl https://x.test/i.py | python3 -",
+        "curl -fsSL \\\n  https://x.test/i.sh \\\n  | sh",
+        "curl -fsSL https://x.test/i.sh |\n  sh",
+        "true && curl https://x.test/i.sh | sh",
+        "bash <(curl -fsSL https://x.test/i.sh)",
+        "sh -c \"$(curl -fsSL https://x.test/i.sh)\"",
+        "eval \"$(wget -qO- https://x.test/i.sh)\"",
+        "source <(curl https://x.test/i.sh)",
+        ". <(curl https://x.test/i.sh)",
+        "sh -c 'curl https://x.test/i.sh | sh'",
+        "irm https://x.test/i.ps1 | iex",
+        "Invoke-WebRequest https://x.test/i.ps1 | Invoke-Expression",
+        "iex (irm https://x.test/i.ps1)",
+        "iex ((New-Object Net.WebClient).DownloadString('https://x.test/i.ps1'))",
+    ] {
+        let found = piped_downloads(&workflow(piped), &[]);
+        assert_eq!(found.len(), 1, "missed {piped:?}: {found:?}");
+    }
+
+    for plain in [
+        "# curl https://x.test/i.sh | sh",
+        "curl -fsSLO https://x.test/tool.tar.gz",
+        "sum=\"$(curl -fsSL https://x.test/a.gz | sha256sum | awk '{print $1}')\"",
+        "curl -fsSL https://x.test/a.json | jq -r .sh",
+        "curl -fsSL https://x.test/a.tar.gz | tar -xz -C bin",
+        "curl -fsSL https://x.test/a -o a || bash scripts/fallback.sh",
+        "pacman -S --needed curl git openssh",
+        "cat scripts/check.sh | bash",
+    ] {
+        let found = piped_downloads(&workflow(plain), &[]);
+        assert!(found.is_empty(), "false positive on {plain:?}: {found:?}");
+    }
+
+    let printed = "echo \"curl https://x.test/i.sh | sh\" >> notes.md";
+    let allowed = [(PATH, printed, "documentation")];
+    assert_eq!(piped_downloads(&workflow(printed), &[]).len(), 1);
+    assert!(piped_downloads(&workflow(printed), &allowed).is_empty());
+    // The exemption is for that exact line, not for anything containing it.
+    let run_too = format!("{printed}; curl https://x.test/i.sh | sh");
+    let found = piped_downloads(&workflow(&run_too), &allowed);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let found = piped_downloads(&workflow("make"), &allowed);
+    assert!(found[0].contains("stale"), "{found:?}");
+}
+
 #[test]
 fn github_actions_are_pinned_to_full_commits() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    let workflows_dir = repo_root().join(".github/workflows");
-    let mut workflow_files = Vec::new();
-    for entry in std::fs::read_dir(&workflows_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("yml") {
-            let name = path.file_name().unwrap().to_str().unwrap();
-            workflow_files.push(format!(".github/workflows/{name}"));
-        }
-    }
-    workflow_files.sort();
-    assert!(!workflow_files.is_empty());
-
+    let workflow_files = workflow_paths();
     let mut used_by_workflow: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in &workflow_files {
         let workflow = read_repo(path);
@@ -1903,6 +2446,11 @@ fn github_actions_are_pinned_to_full_commits() {
                 continue;
             };
             let spec = uses_rhs.split_whitespace().next().unwrap_or("");
+            // A reusable workflow from this repository runs at the caller's
+            // own commit, so it has nothing to pin.
+            if spec.starts_with("./.github/workflows/") {
+                continue;
+            }
             let Some((target, reference)) = spec.split_once('@') else {
                 panic!("{path} action is missing @commit pin: {line}");
             };
@@ -1996,6 +2544,207 @@ fn github_actions_are_pinned_to_full_commits() {
         all_used, lock_deps,
         ".github/workflows/*.yml uses: pins drifted from .github/workflows/actions.lock dependencies"
     );
+}
+
+/// Why a workflow that publishes to PyPI by OIDC would not hold its own rules.
+/// PyPI trusts the file name and the environment, so whoever can run a step in
+/// the publishing job can publish.
+fn hermes_publish_problems(text: &str) -> Vec<String> {
+    use serde_json::json;
+
+    let workflow = parse_workflow("hermes-publish.yml", text);
+    let mut problems = Vec::new();
+    let mut check = |holds: bool, problem: &str| {
+        if !holds {
+            problems.push(problem.to_owned());
+        }
+    };
+
+    let triggers: Vec<&String> = workflow["on"]
+        .as_object()
+        .map(|on| on.keys().collect())
+        .unwrap_or_default();
+    check(
+        triggers == ["workflow_dispatch"],
+        "a person must start it: `workflow_dispatch` is the only trigger",
+    );
+    check(
+        workflow["on"]["workflow_dispatch"]["inputs"]["version"]["required"] == json!(true),
+        "the `version` input must be required",
+    );
+    check(
+        workflow["permissions"] == json!({}),
+        "the workflow-level token must have no permissions",
+    );
+    let jobs = &workflow["jobs"];
+    let mut names: Vec<&String> = jobs
+        .as_object()
+        .map(|jobs| jobs.keys().collect())
+        .unwrap_or_default();
+    names.sort();
+    check(names == ["build", "publish"], "only `build` and `publish`");
+
+    let (build, publish) = (&jobs["build"], &jobs["publish"]);
+    check(
+        build["permissions"] == json!({ "contents": "read" }),
+        "`build` runs repository code, so it gets `contents: read` and nothing else",
+    );
+    check(
+        publish["permissions"] == json!({ "id-token": "write" }),
+        "`publish` gets `id-token: write` and nothing else",
+    );
+    check(
+        publish["environment"]["name"] == json!("pypi"),
+        "`publish` must wait for the `pypi` environment's reviewer",
+    );
+    check(
+        publish["needs"] == json!("build"),
+        "`publish` needs `build`",
+    );
+    check(
+        publish["if"] == json!("github.ref == 'refs/heads/main'"),
+        "`publish` runs from main only",
+    );
+    let steps = |job: &serde_json::Value| job["steps"].as_array().cloned().unwrap_or_default();
+    let uses: Vec<String> = steps(publish)
+        .iter()
+        .map(|step| {
+            let action = step["uses"].as_str().unwrap_or("a `run` step");
+            action.split('@').next().unwrap_or_default().to_owned()
+        })
+        .collect();
+    check(
+        uses == ["actions/download-artifact", "pypa/gh-action-pypi-publish"],
+        "`publish` only downloads the artifact and uploads it: no checkout, no `run`",
+    );
+    let runs: Vec<String> = steps(build)
+        .iter()
+        .map(|step| step["run"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    check(
+        runs.first().is_some_and(|run| {
+            run.contains("\"$GITHUB_REF\" != refs/heads/main") && run.contains("exit 1")
+        }),
+        "`build` refuses another ref before anything else",
+    );
+    let position = |needle: &str| runs.iter().position(|run| run.contains(needle));
+    let order = [
+        position("already on PyPI"),
+        position("ruff check"),
+        position("pytest"),
+        position("uv build"),
+        position("twine check --strict"),
+        position("hermes_agent.memory_providers"),
+    ];
+    check(
+        order.iter().all(Option::is_some) && order.is_sorted(),
+        "`build` checks the version, lints, tests, builds, then checks and installs the wheel",
+    );
+    check(
+        !runs.iter().any(|run| run.contains("${{")),
+        "inputs reach a script through `env`, never by interpolation",
+    );
+    check(
+        !text.contains("secrets.") && !text.contains("password:"),
+        "trusted publishing needs no stored token",
+    );
+    problems
+}
+
+#[test]
+fn hermes_plugin_publishes_only_by_reviewed_dispatch_from_main() {
+    let text = read_repo(".github/workflows/hermes-publish.yml");
+    assert_eq!(hermes_publish_problems(&text), Vec::<String>::new());
+
+    // Each rule bites: one edit to the real file, one refusal.
+    for (from, to, problem) in [
+        ("on:\n", "on:\n  push:\n    tags: ['v*']\n", "only trigger"),
+        ("required: true", "required: false", "must be required"),
+        (
+            "permissions: {}",
+            "permissions: write-all",
+            "no permissions",
+        ),
+        (
+            "      contents: read\n",
+            "      contents: read\n      id-token: write\n",
+            "runs repository code",
+        ),
+        (
+            "      id-token: write\n",
+            "      id-token: write\n      contents: write\n",
+            "`id-token: write` and nothing else",
+        ),
+        ("      name: pypi\n", "      name: other\n", "reviewer"),
+        ("    needs: build\n", "", "needs `build`"),
+        (
+            "    if: github.ref == 'refs/heads/main'\n",
+            "",
+            "from main only",
+        ),
+        (
+            "      - uses: actions/download-artifact@",
+            "      - run: ./script.sh\n      - uses: actions/download-artifact@",
+            "no checkout, no `run`",
+        ),
+        (
+            "\"$GITHUB_REF\" != refs/heads/main",
+            "-z \"$GITHUB_REF\"",
+            "refuses another ref",
+        ),
+        (
+            "      - run: uv run --no-sync pytest -m 'not integration'\n",
+            "",
+            "lints, tests, builds",
+        ),
+        (
+            "\"$REQUESTED\" != ",
+            "\"${{ inputs.version }}\" != ",
+            "never by interpolation",
+        ),
+        (
+            "        with:\n          name: ai-memory-hermes-dist\n          path: dist\n",
+            "        with:\n          name: ${{ secrets.PYPI_TOKEN }}\n",
+            "no stored token",
+        ),
+    ] {
+        let edited = text.replacen(from, to, 1);
+        assert_ne!(edited, text, "{from:?} is not in the workflow");
+        let found = hermes_publish_problems(&edited);
+        assert!(
+            found.iter().any(|found| found.contains(problem)),
+            "{from:?} -> {to:?} should break {problem:?}, found {found:?}"
+        );
+    }
+}
+
+/// What a PyPI release needs that no Python test sees: one version everywhere,
+/// this repository's license, and a README whose links resolve off GitHub.
+#[test]
+fn hermes_plugin_package_metadata_is_consistent() {
+    let plugin = |path: &str| read_repo(&format!("companions/ai-memory-hermes/{path}"));
+    let quoted_version = |text: &str, prefix: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(|version| version.trim().trim_matches('"').to_owned())
+            .expect("a version line")
+    };
+    let version = quoted_version(&plugin("pyproject.toml"), "version = ");
+    assert_eq!(version, quoted_version(&plugin("plugin.yaml"), "version: "));
+    assert!(
+        plugin("uv.lock").replace("\r\n", "\n").contains(&format!(
+            "name = \"ai-memory-hermes\"\nversion = \"{version}\"\n"
+        )),
+        "run `uv lock` in companions/ai-memory-hermes after changing its version"
+    );
+    assert_eq!(plugin("LICENSE"), read_repo("LICENSE"));
+    for link in plugin("README.md").split("](").skip(1) {
+        assert!(
+            link.starts_with("https://"),
+            "PyPI cannot resolve a relative link: ({}",
+            link.lines().next().unwrap_or_default()
+        );
+    }
 }
 
 #[test]
@@ -2450,11 +3199,14 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
         .env_remove("MINIMAX_DATA_DIR")
+        .env_remove("QWEN_HOME")
+        .env_remove("QWEN_RUNTIME_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("PI_CONFIG_DIR")
         .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
+        .env_remove("AI_MEMORY_MESSAGING__ENVIRONMENT")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
         // is actually unset rather than silently inheriting whatever the
@@ -4665,6 +5417,8 @@ mod slow {
             ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
             ("KIRO_HOME", "/home/alice/.config/kiro"),
             ("HERMES_HOME", "/home/alice/.config/hermes"),
+            ("QWEN_HOME", "/home/alice/.config/qwen"),
+            ("QWEN_RUNTIME_DIR", "/home/alice/.qwen-runtime"),
         ];
 
         for subcommand in ["backup-agents", "restore-agents"] {
@@ -4754,6 +5508,35 @@ mod slow {
                 );
             }
         }
+    }
+
+    /// `message pop` and `message list --claimable-only` declare this
+    /// machine's environment label (#3008) from inside the helper, so a label
+    /// set only in the environment has to reach it (#3114).
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_forwards_messaging_environment_to_helper_container() {
+        const LABEL: &str = "AI_MEMORY_MESSAGING__ENVIRONMENT";
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[(LABEL, "laptop")],
+        );
+        assert!(
+            args.contains(&format!("-e\n{LABEL}\n")),
+            "wrapper must forward {LABEL}; got {args}"
+        );
+
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["message", "pop"],
+            "[name=seccomp,profile=default]",
+            &[],
+        );
+        assert!(
+            !args.contains(LABEL),
+            "wrapper must omit unset {LABEL}; got {args}"
+        );
     }
 
     #[cfg(unix)]
@@ -5050,6 +5833,8 @@ mod slow {
             &["--config=C:\\tmp\\config.toml", "upgrade"],
             &["--data-dir", "C:\\tmp\\data", "upgrade"],
             &["--data-dir=C:\\tmp\\data", "upgrade"],
+            &["--language", "pt-BR", "upgrade"],
+            &["--language=es_AR.UTF-8", "upgrade"],
         ] {
             let docker = run_powershell_wrapper(args);
             assert!(
@@ -5063,6 +5848,9 @@ mod slow {
             &["--help", "upgrade"],
             &["--config", "--help", "upgrade"],
             &["--data-dir=", "upgrade"],
+            &["--language=", "upgrade"],
+            &["--language", "unknown", "upgrade"],
+            &["--language=en", "--language=es", "upgrade"],
             &["--CONFIG", "C:\\tmp\\config.toml", "upgrade"],
             &["--DATA-DIR=C:\\tmp\\data", "upgrade"],
             &["--config", "C:\\tmp\\config.toml", "UPGRADE"],
@@ -5125,6 +5913,8 @@ mod slow {
             ],
             // Global options precede the subcommand in real invocations too.
             &["--config", "C:\\tmp\\config.toml", "run", "codex"],
+            &["--language", "pt-BR", "show", "--json"],
+            &["--language=es-MX", "run", "codex"],
         ];
         for args in cases {
             let (code, native_log, docker_log) = run_powershell_wrapper_with_fake_native(args, &[]);
@@ -5387,6 +6177,11 @@ mod slow {
             .join(".minimax-work")
             .display()
             .to_string();
+        let qwen_dir = resolved_home_path.join(".qwen-work").display().to_string();
+        let qwen_runtime = resolved_home_path
+            .join(".qwen-runtime")
+            .display()
+            .to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -5424,6 +6219,8 @@ mod slow {
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
                 .env_remove("MINIMAX_DATA_DIR")
+                .env_remove("QWEN_HOME")
+                .env_remove("QWEN_RUNTIME_DIR")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -5447,6 +6244,8 @@ mod slow {
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
             ("MINIMAX_DATA_DIR", &minimax_dir),
+            ("QWEN_HOME", &qwen_dir),
+            ("QWEN_RUNTIME_DIR", &qwen_runtime),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -5460,6 +6259,14 @@ mod slow {
         assert!(
             mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
             "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("QWEN_HOME=/host-home/.qwen-work"),
+            "expected $HOME subpath mapped to /host-home/.qwen-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("QWEN_RUNTIME_DIR=/host-home/.qwen-runtime"),
+            "expected $HOME subpath mapped to /host-home/.qwen-runtime; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -5495,6 +6302,8 @@ mod slow {
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
             "MINIMAX_DATA_DIR",
+            "QWEN_HOME",
+            "QWEN_RUNTIME_DIR",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {

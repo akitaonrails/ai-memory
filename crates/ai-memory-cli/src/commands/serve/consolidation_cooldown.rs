@@ -1,13 +1,15 @@
-//! Persistent pause for the HTTP server's session-consolidation worker.
+//! Pauses of the HTTP server's session-consolidation worker: a persistent one
+//! for exhausted quota and an in-memory one for a provider outage.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ai_memory_llm::{LlmError, LlmResult, ProviderConfig};
+use ai_memory_llm::{LlmError, LlmResult, ProviderConfig, ProviderOutage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
-use crate::config::Config;
+use crate::config::{Config, ConsolidationSettings};
 
 const STATE_FILE: &str = "session-consolidation-cooldown.json";
 
@@ -17,16 +19,32 @@ struct State {
     retry_at: i64,
 }
 
+/// Consecutive provider outages and the pause the last one opened. Kept in
+/// memory only: a restarted server contacts the provider at once.
+struct OutagePause {
+    initial: Duration,
+    max: Duration,
+    streak: u32,
+    since: Instant,
+    delay: Duration,
+}
+
 pub(super) struct ConsolidationCooldown {
     path: PathBuf,
     route: [u8; 32],
     retry_at: i64,
     restart_retry_at: i64,
     quota_cooldown: Duration,
+    outage: OutagePause,
 }
 
 impl ConsolidationCooldown {
-    pub(super) fn open(data_dir: &Path, route: [u8; 32], quota_cooldown: Duration) -> Self {
+    pub(super) fn open(
+        data_dir: &Path,
+        route: [u8; 32],
+        quota_cooldown: Duration,
+        settings: &ConsolidationSettings,
+    ) -> Self {
         let path = data_dir.join(STATE_FILE);
         let state = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<State>(&bytes) {
@@ -51,6 +69,13 @@ impl ConsolidationCooldown {
             retry_at: restart_retry_at,
             restart_retry_at,
             quota_cooldown,
+            outage: OutagePause {
+                initial: Duration::from_secs(settings.outage_pause_initial_secs),
+                max: Duration::from_secs(settings.outage_pause_max_secs),
+                streak: 0,
+                since: Instant::now(),
+                delay: Duration::ZERO,
+            },
         }
     }
 
@@ -74,8 +99,38 @@ impl ConsolidationCooldown {
     }
 
     pub(super) fn remaining(&self, now: i64) -> Option<Duration> {
-        let micros = u64::try_from(self.retry_at.checked_sub(now)?).ok()?;
-        (micros != 0).then(|| Duration::from_micros(micros))
+        let quota = u64::try_from(self.retry_at.saturating_sub(now)).unwrap_or(0);
+        let outage = self
+            .outage
+            .delay
+            .saturating_sub(self.outage.since.elapsed());
+        let delay = Duration::from_micros(quota).max(outage);
+        (!delay.is_zero()).then_some(delay)
+    }
+
+    /// Pause the queue for a provider outage and return the pause with the
+    /// number of outages in a row, this one included. The pause doubles with
+    /// each of them, waits for a longer provider hint, and never exceeds the
+    /// configured maximum. `None` when the operator turned the pause off.
+    pub(super) fn pause_for_outage(&mut self, outage: ProviderOutage) -> Option<(Duration, u32)> {
+        let pause = &mut self.outage;
+        if pause.initial.is_zero() || pause.max.is_zero() {
+            return None;
+        }
+        pause.delay = pause
+            .initial
+            .saturating_mul(2_u32.saturating_pow(pause.streak))
+            .max(outage.retry_after.unwrap_or_default())
+            .min(pause.max);
+        pause.since = Instant::now();
+        pause.streak = pause.streak.saturating_add(1);
+        Some((pause.delay, pause.streak))
+    }
+
+    /// The provider answered: the next outage starts a new sequence.
+    pub(super) fn end_outage(&mut self) {
+        self.outage.streak = 0;
+        self.outage.delay = Duration::ZERO;
     }
 
     pub(super) fn pause(&mut self, now: i64, delay: Duration, restart_delay: Duration) {
@@ -179,7 +234,14 @@ mod tests {
     #[test]
     fn restart_honors_the_longest_deadline_until_a_real_success_clears_it() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let open = || {
+            ConsolidationCooldown::open(
+                dir.path(),
+                [0; 32],
+                Duration::from_secs(15),
+                &ConsolidationSettings::default(),
+            )
+        };
         let mut live = open();
         let short = Duration::from_secs(15);
         let long = Duration::from_secs(30);
@@ -198,6 +260,91 @@ mod tests {
 
         live.clear(20_000_000);
         assert_eq!(open().remaining(20_000_000), None);
+    }
+
+    fn outage(retry_after: u64) -> ProviderOutage {
+        ProviderOutage {
+            attempted: 1,
+            refused: true,
+            retry_after: Some(Duration::from_secs(retry_after)),
+        }
+    }
+
+    fn with_outage_pause(dir: &Path, initial: u64, max: u64) -> ConsolidationCooldown {
+        let settings = ConsolidationSettings {
+            outage_pause_initial_secs: initial,
+            outage_pause_max_secs: max,
+            ..ConsolidationSettings::default()
+        };
+        ConsolidationCooldown::open(dir, [0; 32], Duration::from_secs(15), &settings)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outage_pause_doubles_up_to_the_maximum_and_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cooldown = with_outage_pause(dir.path(), 60, 600);
+        for round in 0..2 {
+            for (streak, seconds) in (1..).zip([60, 120, 240, 480, 600, 600]) {
+                let expected = Duration::from_secs(seconds);
+                assert_eq!(
+                    cooldown.pause_for_outage(outage(0)),
+                    Some((expected, streak)),
+                    "round {round}"
+                );
+                assert_eq!(cooldown.remaining(0), Some(expected));
+            }
+            for _ in 0..100 {
+                cooldown.pause_for_outage(outage(0));
+            }
+            assert_eq!(cooldown.remaining(0), Some(Duration::from_secs(600)));
+            tokio::time::advance(Duration::from_secs(599)).await;
+            assert_eq!(cooldown.remaining(0), Some(Duration::from_secs(1)));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(cooldown.remaining(0), None);
+            cooldown.end_outage();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outage_pause_honors_the_retry_hint_up_to_the_maximum() {
+        let dir = tempfile::tempdir().unwrap();
+        for (initial, max, hint, expected) in [
+            (60, 600, 90, 90),
+            (60, 600, 30, 60),
+            (60, 600, 3600, 600),
+            (60, 45, 0, 45),
+            (u64::MAX, u64::MAX, 0, u64::MAX),
+        ] {
+            let mut cooldown = with_outage_pause(dir.path(), initial, max);
+            let expected = Duration::from_secs(expected);
+            assert_eq!(
+                cooldown.pause_for_outage(outage(hint)),
+                Some((expected, 1)),
+                "{initial}..{max}, hint {hint}"
+            );
+        }
+        for (initial, max) in [(0, 600), (60, 0), (0, 0)] {
+            let mut off = with_outage_pause(dir.path(), initial, max);
+            assert_eq!(off.pause_for_outage(outage(90)), None);
+            assert_eq!(off.remaining(0), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outage_and_quota_pauses_overlap_and_only_quota_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cooldown = with_outage_pause(dir.path(), 60, 600);
+        cooldown.pause_for_outage(outage(0));
+        assert_eq!(with_outage_pause(dir.path(), 60, 600).remaining(0), None);
+        let quota = Duration::from_secs(300);
+        cooldown.pause(0, quota, quota);
+        assert_eq!(cooldown.remaining(0), Some(quota));
+        cooldown.end_outage();
+        assert_eq!(cooldown.remaining(0), Some(quota));
+        assert_eq!(
+            with_outage_pause(dir.path(), 60, 600).remaining(0),
+            Some(quota)
+        );
     }
 
     #[test]

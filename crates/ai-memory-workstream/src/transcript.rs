@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ai_memory_core::{
@@ -1010,16 +1011,10 @@ pub async fn discover_native_session(
     if harness == ManagedHarness::Crush {
         return discover_crush(home, cwd, session_dir, started_at, fresh);
     }
-    let mut candidates = collect_session_files(harness, home, session_dir)?;
-    candidates.sort_by(|left, right| {
-        session_modified(harness, right)
-            .cmp(&session_modified(harness, left))
-            .then_with(|| left.cmp(right))
-    });
-    for path in candidates.into_iter().take(512) {
-        if session_modified(harness, &path)
-            .is_some_and(|time| time + Duration::from_secs(2) < started_at)
-        {
+    let candidates = collect_session_files(harness, home, session_dir)?;
+    let candidates = sessions_by_recency(candidates, |path| session_modified(harness, path));
+    for (time, path) in candidates.take(512) {
+        if time.is_some_and(|time| time + Duration::from_secs(2) < started_at) {
             break;
         }
         if let Some((id, record_cwd)) = session_header_for_cwd(harness, &path, cwd)?
@@ -1174,16 +1169,12 @@ pub fn claude_continued_sessions(
     if !valid_native_session_id(native_session_id) {
         return Ok(Vec::new());
     }
-    let mut candidates = collect_session_files(ManagedHarness::Claude, home, session_dir)?;
-    candidates.sort_by(|left, right| {
-        modified(right)
-            .cmp(&modified(left))
-            .then_with(|| left.cmp(right))
-    });
+    let candidates = collect_session_files(ManagedHarness::Claude, home, session_dir)?;
+    let candidates = sessions_by_recency(candidates, modified);
     let attached_marker = format!("\"session_id\":\"{native_session_id}\"");
     let mut continuations = Vec::new();
-    'candidate: for path in candidates.into_iter().take(512) {
-        if modified(&path).is_some_and(|time| time + Duration::from_secs(2) < started_at) {
+    'candidate: for (time, path) in candidates.take(512) {
+        if time.is_some_and(|time| time + Duration::from_secs(2) < started_at) {
             break;
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -1278,16 +1269,12 @@ pub async fn list_native_sessions(
         return list_crush_sessions(home, cwd, session_dir, limit);
     }
 
-    let mut files = collect_session_files(harness, home, session_dir)?;
-    files.sort_by(|left, right| {
-        session_modified(harness, right)
-            .cmp(&session_modified(harness, left))
-            .then_with(|| left.cmp(right))
-    });
+    let files = collect_session_files(harness, home, session_dir)?;
+    let files = sessions_by_recency(files, |path| session_modified(harness, path));
     let mut seen = HashSet::new();
     let mut sessions = Vec::new();
-    for path in files.into_iter().take(2_000) {
-        let Some(updated_at) = session_modified(harness, &path) else {
+    for (updated_at, path) in files.take(2_000) {
+        let Some(updated_at) = updated_at else {
             continue;
         };
         let Ok(Some((native_session_id, recorded_cwd))) =
@@ -1413,13 +1400,9 @@ pub fn native_memory_dir(
     if harness != ManagedHarness::Claude && harness != ManagedHarness::Antigravity {
         return None;
     }
-    let mut files = collect_session_files(harness, home, session_dir).ok()?;
-    files.sort_by(|left, right| {
-        session_modified(harness, right)
-            .cmp(&session_modified(harness, left))
-            .then_with(|| left.cmp(right))
-    });
-    for path in files {
+    let files = collect_session_files(harness, home, session_dir).ok()?;
+    let files = sessions_by_recency(files, |path| session_modified(harness, path));
+    for (_, path) in files {
         let Ok(Some((_, recorded_cwd))) = session_header_for_cwd(harness, &path, cwd) else {
             continue;
         };
@@ -5152,7 +5135,7 @@ fn locate_session_file(
         return Ok(None);
     }
     let files = collect_session_files(harness, home, session_dir)?;
-    for path in lookup_candidates(files, id) {
+    for path in lookup_candidates(harness, files, id) {
         if session_path_matches(harness, &path, id, cwd)? {
             return Ok(Some(path));
         }
@@ -5169,10 +5152,21 @@ fn locate_session_file(
 /// leave a session only as an atomic-write temp, which a store-wide
 /// temporary-last rule would push past the cap. The rest follow newest
 /// first, as discovery and listing do.
-fn lookup_candidates(mut files: Vec<PathBuf>, id: &str) -> Vec<PathBuf> {
+fn lookup_candidates(harness: ManagedHarness, mut files: Vec<PathBuf>, id: &str) -> Vec<PathBuf> {
+    // Gemini CLI ends the filename with the first eight UUID characters,
+    // even when it adds a collision counter. Only session_path_matches can
+    // confirm the full UUID and the checkout.
+    let gemini_suffix = (harness == ManagedHarness::Gemini)
+        .then(|| format!("-{}.jsonl", id.get(..8).unwrap_or(id)));
     files.sort_by_cached_key(|path| {
+        let named = names_session(path, id)
+            || gemini_suffix.as_ref().is_some_and(|suffix| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(suffix))
+            });
         (
-            !names_session(path, id),
+            !named,
             temporary_transcript(path),
             Reverse(modified(path)),
             path.clone(),
@@ -7833,6 +7827,85 @@ fn antigravity_history_entry(value: &Value) -> Result<AntigravityHistoryEntry<'_
     })
 }
 
+/// Newest part of `history.jsonl` searched for an in-app `/clear`.
+const MAX_ANTIGRAVITY_CLEAR_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The conversation an in-app `/clear` (or its alias `/new`) in this checkout
+/// closed right before `session` started, and when it was typed.
+///
+/// `agy` files the command under the conversation it closes and announces the
+/// next one only by its first hook. A conversation used again after its
+/// `/clear` was not replaced by `session`. Another window's `/clear` can still
+/// be the newest one, so callers must check that the closed conversation is
+/// theirs.
+pub fn antigravity_cleared_from(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+) -> Result<Option<(String, SystemTime)>> {
+    let root = session_root(ManagedHarness::Antigravity, home, session_dir);
+    let Some(history) = root.parent().map(|dir| dir.join("history.jsonl")) else {
+        return Ok(None);
+    };
+    if !history.exists() {
+        return Ok(None);
+    }
+    let mut file = open_regular_transcript(&history)?;
+    let skipped = file
+        .metadata()?
+        .len()
+        .saturating_sub(MAX_ANTIGRAVITY_CLEAR_SCAN_BYTES);
+    file.seek(SeekFrom::Start(skipped))?;
+    let checkout = cwd.canonicalize()?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut line = Vec::new();
+    let mut cleared: Option<(String, i64)> = None;
+    loop {
+        match read_bounded_line(
+            &mut reader,
+            MAX_ANTIGRAVITY_HISTORY_LINE_BYTES,
+            b"",
+            &mut line,
+            &mut hasher,
+        )? {
+            BoundedLine::Eof | BoundedLine::Partial => break,
+            BoundedLine::Oversized { .. } => continue,
+            BoundedLine::Line(_) => {}
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Ok(entry) = antigravity_history_entry(&value) else {
+            continue;
+        };
+        let Some(conversation) = entry.conversation else {
+            continue;
+        };
+        if conversation == session {
+            break;
+        }
+        if entry.kind == AntigravityHistoryKind::SlashCommand
+            && matches!(
+                entry.display.split_whitespace().next(),
+                Some("/clear" | "/new")
+            )
+            && Path::new(entry.workspace)
+                .canonicalize()
+                .is_ok_and(|workspace| workspace == checkout)
+        {
+            cleared = Some((conversation.to_owned(), entry.millis));
+        } else if cleared.as_ref().is_some_and(|(id, _)| id == conversation) {
+            cleared = None;
+        }
+    }
+    Ok(cleared.and_then(|(id, millis)| {
+        let typed = UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).ok()?);
+        Some((id, typed))
+    }))
+}
+
 #[derive(Debug, PartialEq)]
 struct HistoryPrompt {
     offset: u64,
@@ -8447,7 +8520,7 @@ fn opencode_directories(cwd: &Path) -> (String, String) {
 /// `content[]` with `text` / `tool` / `reasoning` parts. Reasoning content
 /// is encrypted and excluded like v1's hidden reasoning; anything else
 /// unrecognized becomes a bounded loss, never a guess — the beta schema is
-/// still changing.
+/// still changing. Newer stores keep those parts in [`Opencode2Parts`] rows.
 #[cfg(test)]
 fn export_opencode2(
     home: &Path,
@@ -8458,10 +8531,102 @@ fn export_opencode2(
     Ok(export_opencode2_range(home, session_dir, session, source_cursor, None, false)?.transcript)
 }
 
+/// Reader for assistant parts stored one per `session_part` row.
+///
+/// OpenCode's `20261029002625_session_part` migration moved an assistant
+/// message's `content[]` there, leaving `content: []` in `session_message`.
+/// Part shapes and order are unchanged, and `experimental.part_rows = false`
+/// still writes them inline, so both layouts can share one store.
+/// <https://github.com/anomalyco/opencode/blob/dev/packages/core/src/database/migration/20261029002625_session_part.ts>
+struct Opencode2Parts<'c> {
+    /// `None` for a store that predates the table.
+    statements: Option<(rusqlite::Statement<'c>, rusqlite::Statement<'c>)>,
+}
+
+impl<'c> Opencode2Parts<'c> {
+    fn open(connection: &'c Connection) -> Result<Self> {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name = 'session_part')",
+            [],
+            |row| row.get(0),
+        )?;
+        let statements = if exists {
+            Some((
+                connection.prepare(
+                    "SELECT COALESCE(SUM(length(data)), 0) FROM session_part \
+                     WHERE message_id = ?1",
+                )?,
+                connection.prepare(
+                    "SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal",
+                )?,
+            ))
+        } else {
+            None
+        };
+        Ok(Self { statements })
+    }
+
+    /// Stored size of a message's parts, so bounds apply before they are read.
+    fn size(&mut self, message_id: &str) -> Result<usize> {
+        match &mut self.statements {
+            Some((size, _)) => Ok(size.query_row([message_id], |row| row.get(0))?),
+            None => Ok(0),
+        }
+    }
+
+    fn load(&mut self, message_id: &str) -> rusqlite::Result<Vec<String>> {
+        match &mut self.statements {
+            Some((_, load)) => load.query_map([message_id], |row| row.get(0))?.collect(),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Put part rows back where the inline layout keeps them.
+fn opencode2_restore_content(
+    data: &mut Value,
+    parts: &[String],
+    id: &str,
+    losses: &mut Vec<String>,
+) {
+    let inline = data
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|content| !content.is_empty());
+    let Some(message) = data
+        .as_object_mut()
+        .filter(|_| !parts.is_empty() && !inline)
+    else {
+        return;
+    };
+    // A malformed row keeps its position: event ids derive from it.
+    let content = parts
+        .iter()
+        .map(|part| {
+            serde_json::from_str(part).unwrap_or_else(|_| {
+                losses.push(format!("malformed OpenCode 2 part in message {id}"));
+                Value::Null
+            })
+        })
+        .collect();
+    message.insert("content".into(), Value::Array(content));
+}
+
 /// Fingerprint one OpenCode 2 message so a same-millisecond in-place revision is
-/// distinguishable from the record the cursor already acknowledged.
-fn opencode2_revision(id: &str, message_type: &str, data: &str) -> RecordRevision {
-    let seed = format!("{id}\0{message_type}\0{data}");
+/// distinguishable from the record the cursor already acknowledged. Part rows
+/// change without touching the message's own `data`, so they are included.
+fn opencode2_revision(
+    id: &str,
+    message_type: &str,
+    data: &str,
+    parts: &[String],
+) -> RecordRevision {
+    let mut seed = format!("{id}\0{message_type}\0{data}");
+    for part in parts {
+        seed.push('\0');
+        seed.push_str(part);
+    }
     RecordRevision {
         id: id.to_owned(),
         digest: lower_hex(Sha256::digest(seed.as_bytes())),
@@ -8492,14 +8657,17 @@ fn opencode2_cursor(connection: &Connection, session: &str) -> Result<SqlCursor>
         "SELECT id, type, data FROM session_message \
          WHERE session_id = ?1 AND time_updated = ?2 ORDER BY id LIMIT ?3",
     )?;
+    let mut parts = Opencode2Parts::open(connection)?;
     let boundary = statement
         .query_map(
             params![session, updated, (MAX_SOURCE_RECORDS + 1) as i64],
             |row| {
+                let id = row.get::<_, String>(0)?;
                 Ok(opencode2_revision(
-                    &row.get::<_, String>(0)?,
+                    &id,
                     &row.get::<_, String>(1)?,
                     &row.get::<_, String>(2)?,
+                    &parts.load(&id)?,
                 ))
             },
         )?
@@ -8573,6 +8741,7 @@ fn export_opencode2_range(
         upper.updated,
         query_limit as i64
     ])?;
+    let mut part_rows = Opencode2Parts::open(&connection)?;
     let mut events = Vec::new();
     let mut losses = Vec::new();
     let mut source_bytes = 0_usize;
@@ -8586,7 +8755,8 @@ fn export_opencode2_range(
     );
     let mut has_more = false;
     while let Some(row) = rows.next()? {
-        let data_len = row.get::<_, usize>(3)?;
+        let id = row.get::<_, String>(0)?;
+        let data_len = row.get::<_, usize>(3)?.saturating_add(part_rows.size(&id)?);
         if data_len > MAX_SOURCE_BYTES {
             if allow_partial_page && mid_cursor.committed_new_rows > 0 {
                 has_more = true;
@@ -8596,11 +8766,11 @@ fn export_opencode2_range(
                 "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
             ));
         }
-        let id = row.get::<_, String>(0)?;
         let updated = row.get::<_, i64>(1)?;
         let message_type = row.get::<_, String>(2)?;
         let data_raw = row.get::<_, String>(4)?;
-        let revision = opencode2_revision(&id, &message_type, &data_raw);
+        let parts = part_rows.load(&id)?;
+        let revision = opencode2_revision(&id, &message_type, &data_raw, &parts);
         if updated == cursor.updated
             && boundary_acknowledges(&cursor.boundary, &cursor.id, &revision)
         {
@@ -8630,7 +8800,7 @@ fn export_opencode2_range(
             source_bytes = source_bytes.saturating_add(data_len);
             continue;
         }
-        let Ok(data) = serde_json::from_str::<Value>(&data_raw) else {
+        let Ok(mut data) = serde_json::from_str::<Value>(&data_raw) else {
             records += 1;
             source_bytes = source_bytes.saturating_add(data_len);
             losses.push(format!("malformed OpenCode 2 message {id}"));
@@ -8639,6 +8809,7 @@ fn export_opencode2_range(
         };
         let first_event = events.len();
         let first_loss = losses.len();
+        opencode2_restore_content(&mut data, &parts, &id, &mut losses);
         parse_opencode2(&message_type, &data, session, &id, &mut events, &mut losses);
         let next_event_bytes = match check_staged_events(&events, first_event, event_bytes)? {
             StagedEventBounds::Fits(bytes) => bytes,
@@ -8713,6 +8884,9 @@ fn parse_opencode2(
                 return;
             };
             for (index, part) in parts.iter().enumerate() {
+                if part.is_null() {
+                    continue;
+                }
                 let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
                 // One message holds many parts; the block namespaces each
                 // part's events deterministically (call before its result).
@@ -9032,6 +9206,22 @@ fn session_roots(
     roots
 }
 
+fn sessions_by_recency(
+    files: Vec<PathBuf>,
+    mut modified_at: impl FnMut(&Path) -> Option<SystemTime>,
+) -> impl Iterator<Item = (Option<SystemTime>, PathBuf)> {
+    // A running agent can change the file (or its WAL) between comparisons.
+    // Use the same timestamp for ordering, the cutoff and the reported time.
+    let mut sessions: Vec<_> = files
+        .into_iter()
+        .map(|path| (Reverse(modified_at(&path)), path))
+        .collect();
+    sessions.sort_unstable();
+    sessions
+        .into_iter()
+        .map(|(Reverse(time), path)| (time, path))
+}
+
 fn collect_session_files(
     harness: ManagedHarness,
     home: &Path,
@@ -9224,7 +9414,9 @@ fn session_modified(harness: ManagedHarness, path: &Path) -> Option<SystemTime> 
 }
 
 fn valid_native_session_id(value: &str) -> bool {
-    NativeSessionIdentity::parse(value, &Sanitizer::builtin()).is_ok()
+    // A scan can validate thousands of IDs with the same built-in patterns.
+    static BUILTIN: LazyLock<Sanitizer> = LazyLock::new(Sanitizer::builtin);
+    NativeSessionIdentity::parse(value, &BUILTIN).is_ok()
         && !value.starts_with('-')
         && value != "."
         && value != ".."
@@ -11528,6 +11720,32 @@ mod tests {
         assert_eq!(locate(), Some(shortened.join(format!("{id}.jsonl"))));
     }
 
+    #[test]
+    fn session_order_samples_each_timestamp_once() {
+        let files = ["b", "missing", "a", "newest"].map(PathBuf::from);
+        let mut seen = HashSet::new();
+        let older = SystemTime::UNIX_EPOCH;
+        let newer = older + Duration::from_secs(1);
+        let ordered: Vec<_> = sessions_by_recency(files.into(), |path| {
+            assert!(seen.insert(path.to_owned()), "read {path:?} twice");
+            match path.to_str().unwrap() {
+                "missing" => None,
+                "newest" => Some(newer),
+                _ => Some(older),
+            }
+        })
+        .collect();
+        assert_eq!(
+            ordered,
+            [
+                (Some(newer), PathBuf::from("newest")),
+                (Some(older), PathBuf::from("a")),
+                (Some(older), PathBuf::from("b")),
+                (None, PathBuf::from("missing")),
+            ]
+        );
+    }
+
     /// A store can hold more transcripts than a lookup reads, and the walk
     /// lists them in no useful order. The transcript named after the session
     /// id is read first wherever the walk put it, and temporary copies last.
@@ -11540,26 +11758,48 @@ mod tests {
         let named = root.join(format!("rollout-2500-{id}.jsonl"));
         let mut files = (0..2_500).map(&decoy).collect::<Vec<_>>();
         files.push(named.clone());
-        let candidates = lookup_candidates(files, id);
+        let candidates = lookup_candidates(ManagedHarness::Codex, files, id);
         assert_eq!(candidates.len(), 2_000);
         assert_eq!(candidates.first(), Some(&named));
 
         // Grok keeps each session in a directory named after it.
         let grok = root.join(id).join("chat_history.jsonl");
-        let candidates = lookup_candidates(vec![decoy(1), decoy(2), grok.clone()], id);
+        let candidates = lookup_candidates(
+            ManagedHarness::Grok,
+            vec![decoy(1), decoy(2), grok.clone()],
+            id,
+        );
         assert_eq!(candidates.first(), Some(&grok));
 
         // The real transcript still wins over its own temporary copy, but a
         // temporary copy that names the id outranks every unrelated
         // transcript: OMP can leave a session only as an atomic-write temp.
         let temporary = root.join(format!("{id}.jsonl.1a2b.tmp"));
-        let candidates = lookup_candidates(vec![temporary.clone(), decoy(1), named.clone()], id);
+        let candidates = lookup_candidates(
+            ManagedHarness::Omp,
+            vec![temporary.clone(), decoy(1), named.clone()],
+            id,
+        );
         assert_eq!(candidates, [named, temporary.clone(), decoy(1)]);
 
         let mut files = (0..2_500).map(&decoy).collect::<Vec<_>>();
         files.push(temporary.clone());
-        let candidates = lookup_candidates(files, id);
+        let candidates = lookup_candidates(ManagedHarness::Omp, files, id);
         assert_eq!(candidates.first(), Some(&temporary));
+    }
+
+    #[test]
+    fn gemini_lookup_ranks_the_short_filename_before_the_scan_cap() {
+        let id = "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d";
+        let root = Path::new("/store/project/chats");
+        let target = root.join("session-2026-11-23T13-00-1-4c1ea47e.jsonl");
+        let mut files: Vec<_> = (0..2_000)
+            .map(|n| root.join(format!("session-2026-11-22T13-00-{n:08x}.jsonl")))
+            .collect();
+        files.push(target.clone());
+        let candidates = lookup_candidates(ManagedHarness::Gemini, files, id);
+        assert_eq!(candidates.len(), 2_000);
+        assert_eq!(candidates.first(), Some(&target));
     }
 
     fn codex_rollout(store: &Path, id: &str, cwd: &Path, texts: &[&str]) -> PathBuf {
@@ -13144,6 +13384,122 @@ mod tests {
         assert!(second.losses.is_empty());
     }
 
+    /// Move the fixture's embedded parts into `session_part`, as OpenCode's
+    /// `20261029002625_session_part` migration and its part-row writes do: the
+    /// message row keeps an empty `content` envelope.
+    fn opencode2_split_parts(home: &Path) -> Connection {
+        let connection = Connection::open(opencode_db(home, None)).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_part(message_id TEXT NOT NULL, session_id TEXT NOT NULL, \
+                     ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, \
+                     time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, \
+                     data TEXT NOT NULL, PRIMARY KEY(message_id, ordinal));\
+                 INSERT INTO session_part \
+                     SELECT m.id, m.session_id, part.key, json_extract(part.value, '$.type'), \
+                            NULL, m.time_updated, m.time_updated, part.value \
+                     FROM session_message m, json_each(m.data, '$.content') part \
+                     WHERE m.type = 'assistant' ORDER BY part.key DESC;\
+                 UPDATE session_message SET data = json_set(data, '$.content', json('[]')) \
+                     WHERE type = 'assistant';",
+            )
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn opencode2_part_rows_import_like_embedded_parts() {
+        let home = tempfile::tempdir().unwrap();
+        opencode2_fixture(home.path());
+        let embedded = export_opencode2(home.path(), None, "s2", None).unwrap();
+
+        drop(opencode2_split_parts(home.path()));
+        let split = export_opencode2(home.path(), None, "s2", None).unwrap();
+
+        // Same ids too, so a session exported before the migration dedupes.
+        let identity = |transcript: &ExportedTranscript| {
+            transcript
+                .events
+                .iter()
+                .map(|event| (event.event_id.clone(), event.kind, event.content.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(identity(&split), identity(&embedded));
+        assert_eq!(split.losses, embedded.losses);
+
+        let again =
+            export_opencode2(home.path(), None, "s2", split.source_cursor.as_deref()).unwrap();
+        assert!(again.events.is_empty(), "{:?}", again.events);
+    }
+
+    #[test]
+    fn opencode2_part_revision_in_the_same_millisecond_is_exported() {
+        let home = tempfile::tempdir().unwrap();
+        opencode2_fixture(home.path());
+        let connection = opencode2_split_parts(home.path());
+        let first = export_opencode2(home.path(), None, "s2", None).unwrap();
+
+        // The envelope row stays byte-identical; only the new part differs.
+        connection
+            .execute(
+                "INSERT INTO session_part VALUES ('m2', 's2', 3, 'text', NULL, 2, 2, ?1)",
+                [json!({"type": "text", "text": "all done"}).to_string()],
+            )
+            .unwrap();
+        let next =
+            export_opencode2(home.path(), None, "s2", first.source_cursor.as_deref()).unwrap();
+        assert!(
+            next.events.iter().any(|event| event.content == "all done"),
+            "{:?}",
+            next.events
+        );
+    }
+
+    #[test]
+    fn opencode2_part_rows_count_toward_page_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        opencode2_fixture(home.path());
+        let connection = opencode2_split_parts(home.path());
+        connection
+            .execute(
+                "UPDATE session_part SET data = json_set(data, '$.pad', \
+                     printf('%.*c', ?1, 'x')) WHERE message_id = 'm2' AND ordinal = 1",
+                [MAX_SOURCE_BYTES as i64],
+            )
+            .unwrap();
+        drop(connection);
+        let error = export_opencode2(home.path(), None, "s2", None).unwrap_err();
+        assert!(error.to_string().contains("source-byte limit"), "{error}");
+    }
+
+    #[test]
+    fn opencode2_malformed_part_row_is_a_named_loss() {
+        let home = tempfile::tempdir().unwrap();
+        opencode2_fixture(home.path());
+        opencode2_split_parts(home.path())
+            .execute(
+                "UPDATE session_part SET data = '{' WHERE message_id = 'm2' AND ordinal = 1",
+                [],
+            )
+            .unwrap();
+        let transcript = export_opencode2(home.path(), None, "s2", None).unwrap();
+        assert!(
+            transcript
+                .losses
+                .iter()
+                .any(|loss| loss == "malformed OpenCode 2 part in message m2"),
+            "{:?}",
+            transcript.losses
+        );
+        assert!(
+            transcript
+                .events
+                .iter()
+                .any(|event| event.content == "file bytes"),
+            "the parts beside it still import"
+        );
+    }
+
     #[test]
     fn opencode2_failed_tool_results_keep_the_visible_error() {
         let home = tempfile::tempdir().unwrap();
@@ -14556,6 +14912,20 @@ mod tests {
         assert_eq!(control.events.len(), 1);
         assert_eq!(control.events[0].content, "hello from repo");
         assert_eq!(control.events[0].agent, AgentKind::GeminiCli);
+
+        // A matching filename prefix must never substitute for the full UUID.
+        let same_prefix = "4c1ea47e-c245-4fef-b4e2-328b6e6d5f6e";
+        assert!(
+            find_native_session(
+                ManagedHarness::Gemini,
+                temp.path(),
+                &cwd,
+                Some(&root),
+                same_prefix
+            )
+            .unwrap()
+            .is_none()
+        );
 
         // Foreign checkout session cannot be located or exported from `cwd`.
         assert!(
@@ -16264,6 +16634,76 @@ mod tests {
                 event.content.as_str()
             })
             .collect()
+    }
+
+    #[test]
+    fn antigravity_clear_names_the_conversation_it_closed() {
+        const NEXT: &str = "e1b0c1de-3f0c-4c55-8b61-0f2f5f3f9c42";
+        let fixture = antigravity_fixture();
+        let command = |id: &str, workspace: &Path, text: &str| {
+            let mut line: Value =
+                serde_json::from_str(&history_line(Some(id), workspace, text, AG_PAST)).unwrap();
+            line["type"] = json!("slash_command");
+            line.to_string()
+        };
+        let typed = |id: &str, text: &str| history_line(Some(id), &fixture.cwd, text, AG_PAST);
+        let cleared_from = |lines: &[String]| {
+            write_antigravity_history(&fixture.root, lines);
+            antigravity_cleared_from(fixture.temp.path(), &fixture.cwd, None, NEXT)
+                .unwrap()
+                .map(|(id, typed)| {
+                    assert_eq!(
+                        typed,
+                        UNIX_EPOCH + Duration::from_millis(AG_PAST.unsigned_abs())
+                    );
+                    id
+                })
+        };
+        let clear = command(AG_MINE, &fixture.cwd, "/clear");
+        let mine = Some(AG_MINE.to_owned());
+        let opener = history_line(None, &fixture.cwd, "next task", AG_PAST);
+
+        assert_eq!(
+            antigravity_cleared_from(fixture.temp.path(), &fixture.cwd, None, NEXT).unwrap(),
+            None,
+            "no history file"
+        );
+        assert_eq!(cleared_from(&[typed(AG_MINE, "task"), clear.clone()]), mine);
+        assert_eq!(
+            cleared_from(&[command(AG_MINE, &fixture.cwd, "/new")]),
+            mine
+        );
+        // Asked again after the run: the conversation's own lines follow.
+        assert_eq!(
+            cleared_from(&[clear.clone(), opener, typed(NEXT, "next task")]),
+            mine
+        );
+        assert_eq!(
+            cleared_from(&[
+                clear.clone(),
+                typed(NEXT, "next task"),
+                command(NEXT, &fixture.cwd, "/clear"),
+                command(AG_THEIRS, &fixture.cwd, "/clear"),
+            ]),
+            mine,
+            "later clears closed other conversations"
+        );
+
+        assert_eq!(
+            cleared_from(&[clear.clone(), typed(AG_MINE, "resumed")]),
+            None,
+            "the cleared conversation went on"
+        );
+        assert_eq!(cleared_from(&[typed(AG_MINE, "/clear is a command")]), None);
+        assert_eq!(
+            cleared_from(&[command(AG_MINE, &fixture.cwd, "/clearance")]),
+            None
+        );
+        assert_eq!(
+            cleared_from(&[command(AG_MINE, &fixture.other, "/clear")]),
+            None,
+            "another workspace"
+        );
     }
 
     /// `history.jsonl` holds every conversation of every workspace. Only this

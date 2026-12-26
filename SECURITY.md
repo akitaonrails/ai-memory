@@ -102,8 +102,12 @@ what the project is and is not designed to defend against.
   `[auth].actor_proxy_bearer_token` plus trusted `X-Memory-Actor-*` headers,
   which is root only on an exact `root_issuer` + `root_subject` match), and
   database-user `aim_` tokens, which attribute writes but never grant admin
-  access; an unknown bearer gets 401. The server itself does not validate
-  OIDC tokens. `ai-memory auth login oidc-device` stores a per-developer
+  access; an unknown bearer gets 401. With `serve --enable-oauth`, `/mcp`
+  also accepts the `amo_` access tokens the server itself issues after a
+  member signs in (`docs/oauth.md`). They are user level, valid on `/mcp`
+  only, stored as hashes, and end with the credential they came from. The
+  server still does not validate OIDC tokens from a third party.
+  `ai-memory auth login oidc-device` stores a per-developer
   token for an external OIDC-aware gateway or bridge in front of the server,
   which must translate it into one of the rungs above (`docs/sso.md`). The
   first database user (or a configured proxy bearer) makes every `/admin/*`

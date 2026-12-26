@@ -26,6 +26,11 @@ a link to a page in the same directory or below starts with `./` and any
 other climbs with `../`, so it names the same page whether a reader resolves
 it from the concept's directory or from the bundle root.
 
+A page link preceded by an exclamation mark, such as `![[notes/setup|Setup]]`,
+stays clickable in both the web UI and the exported Markdown. The export
+escapes the `!` so Markdown readers keep the punctuation and follow the link.
+Ordinary images such as `![map](map.png)` keep their image syntax.
+
 Backup and OKF export downloads replace their output only after the whole
 response arrives and its first bytes match the gzip signature. An interrupted
 download or a response without that signature keeps the previous archive intact.
@@ -92,7 +97,10 @@ resolving it, and both resolve it the same way. A path starting with `./` or
 `../` is read from the linking page's directory. A bare path such as `b.md`
 or `concepts/b.md` on a nested page names the bundle-root page when it
 exists, else the page in the linking page's directory when that exists, and
-otherwise the bundle-root page (#2839). A literal percent sequence in a filename uses `%25` in a
+otherwise the bundle-root page (#2839). For an extensionless link such as
+`[setup](guide#setup)`, the web UI opens the matching `guide.md` page if
+it exists. A trailing slash such as `guide/` still opens the directory.
+A literal percent sequence in a filename uses `%25` in a
 Markdown URL, while `[[wikilinks]]` continue to name literal page paths.
 Exported wikilink destinations also encode `&` as `%26`, so a filename such
 as `notes/a&copy;.md` keeps its literal spelling when a Markdown reader

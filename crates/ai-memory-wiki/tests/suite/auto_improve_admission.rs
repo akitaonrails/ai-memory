@@ -76,6 +76,7 @@ async fn stage_one(fx: &Fixture) -> ai_memory_core::AutoImproveProposalId {
     fx.store
         .writer
         .stage_auto_improve_run(StageAutoImproveRun {
+            sanitizer: ai_memory_core::Sanitizer::builtin(),
             workspace_id: fx.ws,
             project_id: fx.proj,
             session_id: None,

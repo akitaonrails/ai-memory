@@ -44,7 +44,12 @@ raiz do checkout mais próxima (arquivo ou diretório `.git`); fora de um checko
 é verificado. Marcadores mais próximos sobrepõem os mais externos. Quando um marcador é encontrado,
 scripts de hook também encaminham o `cwd` atual e a identidade remota normalizada para que
 marcadores contendo apenas o espaço de trabalho resolvam o projeto canônico pelo caminho do repositório, com
-`basename(cwd)` retido apenas quando nenhum remoto válido existir.
+`basename(cwd)` retido apenas quando nenhum remoto válido existir. Um remoto é
+válido quando é normalizado e o servidor aceita o resultado: espaço em branco
+ou um segmento vazio no caminho, ou mais de 512 bytes, fazem o servidor
+ignorá-lo, e então a captura dos hooks e os comandos da CLI usam o nome da
+pasta. Só conta o primeiro remoto que é normalizado; um `upstream` rejeitado
+não recorre ao `origin`.
 
 Um marcador cujo único conteúdo seja uma seção `[capture]` (veja
 [Exclusões de captura](#exclusões-de-captura) abaixo) é **transparente** para essa
@@ -1414,7 +1419,8 @@ apenas o campo estruturado `workdir` conta. Isso altera apenas a atribuição da
 observação bruta; a linha da sessão e sua página compilada de sessão permanecem no
 projeto onde a sessão começou.
 
-Antes dessa consulta, um evento do Hermes adota `TERMINAL_CWD` (o `terminal.cwd`
+Antes dessa consulta, um evento de um gateway do Hermes adota o diretório que o
+Hermes registrou para a sessão, quando houver um. Os demais adotam `TERMINAL_CWD` (o `terminal.cwd`
 da sessão) no lugar do diretório do processo. Um gateway Hermes multiplexador
 exporta apenas o `terminal.cwd` de seu perfil padrão, de modo que um evento de gateway
 de um perfil nomeado roteia, em vez disso, por um marcador na própria home Hermes daquele perfil,

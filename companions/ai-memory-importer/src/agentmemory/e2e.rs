@@ -4,10 +4,10 @@
 //! without it they report a skip and pass, so the companion's own
 //! `cargo test` stays independent of the root build.
 
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -33,6 +33,37 @@ impl Drop for Server {
     }
 }
 
+// As in the TypeScript SDK tests, only the child's complete ready line
+// identifies its listener. A partial write can end halfway through the port.
+fn ready_address(log: &str) -> Option<SocketAddrV4> {
+    let (complete, _) = log.rsplit_once('\n')?;
+    complete
+        .lines()
+        .filter(|line| line.contains("MCP HTTP server ready"))
+        .flat_map(str::split_whitespace)
+        .find_map(|field| {
+            let addr: SocketAddrV4 = field.strip_prefix("local_addr=")?.parse().ok()?;
+            (*addr.ip() == Ipv4Addr::LOCALHOST && addr.port() != 0).then_some(addr)
+        })
+}
+
+#[test]
+fn ready_address_requires_a_complete_bound_loopback_listener() {
+    let line = "INFO MCP HTTP server ready (POST /mcp) local_addr=127.0.0.1:54321";
+    assert_eq!(ready_address(line), None);
+    assert_eq!(ready_address("other local_addr=127.0.0.1:54321\n"), None);
+    for addr in ["127.0.0.1:0", "127.0.0.1:65536", "0.0.0.0:12345"] {
+        assert_eq!(
+            ready_address(&format!("MCP HTTP server ready local_addr={addr}\n")),
+            None
+        );
+    }
+    assert_eq!(
+        ready_address(&format!("starting\n{line} auth=false\r\n")),
+        Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54321))
+    );
+}
+
 /// Start an isolated server, or `None` when no binary is configured.
 pub(crate) async fn start() -> Option<Server> {
     let Some(bin) = std::env::var_os(BIN_ENV).map(PathBuf::from) else {
@@ -45,16 +76,14 @@ pub(crate) async fn start() -> Option<Server> {
     std::fs::create_dir_all(&home).unwrap();
     let gitconfig = root.path().join("gitconfig");
     std::fs::write(&gitconfig, "").unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Releasing a reserved port before spawn lets another test's server
+    // answer our probe and take our writes until its own guard drops.
+    let log = root.path().join("serve.log");
     let child = Command::new(&bin)
         .arg("--data-dir")
         .arg(&data)
         .args(["serve", "--transport", "http", "--bind"])
-        .arg(format!("127.0.0.1:{port}"))
+        .arg("127.0.0.1:0")
         .arg("--no-watcher")
         .current_dir(root.path())
         .env_clear()
@@ -70,26 +99,36 @@ pub(crate) async fn start() -> Option<Server> {
         .env("AI_MEMORY_BACKFILL_ON_START", "false")
         .env("AI_MEMORY_CONSOLIDATE_ON_SESSION_END", "false")
         .env("AI_MEMORY_AUTO_IMPROVE__SCHEDULER__ENABLED", "false")
-        .env("RUST_LOG", "off")
+        .env("RUST_LOG", "off,ai_memory_cli::commands::serve=info")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .expect("spawn ai-memory serve");
-    let server = Server {
+    let mut server = Server {
         child,
-        url: format!("http://127.0.0.1:{port}"),
+        url: String::new(),
         _root: root,
     };
-    let client = ImportClient::new(&server.url).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while client.ensure_conditional_writes().await.is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "ai-memory serve never became ready"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let output = || std::fs::read_to_string(&log).unwrap_or_default();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                panic!("ai-memory serve exited ({status}):\n{}", output());
+            }
+            if let Some(addr) = ready_address(&output()) {
+                server.url = format!("http://{addr}");
+                let client = ImportClient::new(&server.url).unwrap();
+                if client.ensure_conditional_writes().await.is_ok() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("ai-memory serve never became ready:\n{}", output()));
     Some(server)
 }
 

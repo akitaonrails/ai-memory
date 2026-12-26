@@ -23,6 +23,13 @@ pub async fn run(config: &Config, args: WorkstreamSearchArgs) -> Result<()> {
         query.push(("before_sequence", before.as_str()));
     }
     let mut events: Vec<WorkstreamEvent> = get_json(&endpoint, &path, &query).await?;
+    // Older servers ignore the cursor and return the newest page again.
+    // Printing it would make a caller paging by the last sequence loop.
+    if let Some(cursor) = args.before_sequence
+        && events.iter().any(|event| event.sequence >= cursor)
+    {
+        anyhow::bail!("{}", i18n.text("cli-workstream-search-ignored-cursor"));
+    }
     let sanitizer = Sanitizer::new(&config.sanitize)?;
     for event in &mut events {
         event.native_session_id =

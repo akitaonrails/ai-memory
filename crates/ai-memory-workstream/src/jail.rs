@@ -29,6 +29,7 @@ pub const FORWARDED_ENV_NAMES: &[&str] = &[
     "OPENROUTER_API_KEY",
     "AI_MEMORY_JAIL_NEXT_RUN",
     "AI_MEMORY_JAIL_LEASE_OWNER",
+    "AI_MEMORY_RUN_AUTOWIRE",
 ];
 
 /// The ai-jail binary the `--yolo` offer may re-exec under, or `None` when

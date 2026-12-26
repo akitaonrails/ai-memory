@@ -178,6 +178,11 @@ async fn expire(
     )
     .await?;
 
+    if args.json {
+        outln!("{}", serde_json::to_string_pretty(&report)?)?;
+        return Ok(());
+    }
+
     let expired = report["expired"].as_u64().unwrap_or(0);
     outln!("{}", expire_report(i18n, expired, workspace, project))?;
     Ok(())

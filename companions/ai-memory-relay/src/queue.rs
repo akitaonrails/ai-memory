@@ -400,7 +400,10 @@ impl Queue {
                 )
                 .optional()?;
             if let Some(known) = known {
-                if known != event.body_sha256 {
+                // Content recorded under 3.7.5's privacy rules has the digest
+                // those rules left. Matching it proves the same input, so any
+                // other digest is still a collision.
+                if known != event.body_sha256 && Some(&known) != event.body_sha256_v3_7_5.as_ref() {
                     bail!(collision_message(
                         &event.ingest_key,
                         "an item already recorded in this queue"
@@ -650,6 +653,21 @@ impl Queue {
 
     /// Payload-free counters.
     pub fn stats(&self, now_ms: i64) -> Result<Stats> {
+        self.stats_inner(
+            now_ms,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    pub(crate) fn stats_inner(
+        &self,
+        now_ms: i64,
+        #[cfg(test)] after_pending: impl FnOnce(),
+    ) -> Result<Stats> {
+        // A flush can move an event from pending to receipt between SELECTs.
+        // Keep one read snapshot while WAL writers continue to commit.
+        let _snapshot = self.conn.unchecked_transaction()?;
         let cutoff = now_ms.saturating_sub(RETRY_WINDOW_MS);
         let (pending_items, pending_bytes, oldest, max_attempts, attempted_items) =
             self.conn.query_row(
@@ -667,6 +685,8 @@ impl Queue {
                     ))
                 },
             )?;
+        #[cfg(test)]
+        after_pending();
         let pending_sessions: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM (SELECT DISTINCT agent, session_id FROM pending)",
             [],

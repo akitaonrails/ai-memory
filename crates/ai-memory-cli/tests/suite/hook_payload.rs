@@ -266,6 +266,87 @@ fn oversized_native_tool_result_keeps_usage_for_the_next_event() {
 }
 
 #[test]
+fn full_spool_keeps_usage_for_the_next_event() {
+    // The cap counts file names, so empty files stand in for the backlog. They
+    // sit in a recovery quarantine, which counts toward the cap but which the
+    // drainer a hook may start does not deliver. Creating 10,000 files is the
+    // slow part, so both agents share them.
+    let shared = tempfile::tempdir().unwrap();
+    let backlog = shared.path().join("backlog");
+    std::fs::create_dir(&backlog).unwrap();
+    for index in 0..10_000 {
+        std::fs::write(backlog.join(format!("{index}.json")), b"").unwrap();
+    }
+    for agent in ["claude-code", "codex"] {
+        let tmp = tempfile::tempdir_in(shared.path()).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        let row = if agent == "claude-code" {
+            serde_json::json!({"type":"assistant","message":{
+                "id":"response-1","usage":{"input_tokens":100,"output_tokens":20}
+            }})
+        } else {
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":100,"output_tokens":20}
+            }}})
+        };
+        std::fs::write(&transcript, format!("{row}\n")).unwrap();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "session_id": "full-spool", "cwd": tmp.path(),
+            "transcript_path": transcript, "tool_name": "Bash",
+            "tool_input": {"command": "echo test"}, "tool_response": "test",
+        }))
+        .unwrap();
+        let endpoint = ai_memory_test_support::dead_http_endpoint();
+        let hook = || {
+            run_hook_at(
+                tmp.path(),
+                agent,
+                "post-tool-use",
+                &payload,
+                false,
+                &endpoint,
+            )
+        };
+
+        let recovery = tmp.path().join("hook-spool").join(".recovery");
+        std::fs::create_dir_all(&recovery).unwrap();
+        std::fs::rename(&backlog, recovery.join("full")).unwrap();
+        let dropped = hook();
+        assert!(dropped.status.success());
+        assert!(
+            String::from_utf8_lossy(&dropped.stderr).contains("hook-spool at capacity"),
+            "{}",
+            String::from_utf8_lossy(&dropped.stderr)
+        );
+
+        assert!(spool_entries(tmp.path()).is_empty());
+        std::fs::rename(recovery.join("full"), &backlog).unwrap();
+
+        for (expected, reason) in [
+            (
+                1,
+                "the next queued event must carry the dropped event's usage",
+            ),
+            (0, "usage that was queued once must not repeat"),
+        ] {
+            let output = hook();
+            assert!(output.status.success());
+            let body: serde_json::Value = serde_json::from_str(&spooled_body(tmp.path())).unwrap();
+            assert_eq!(
+                body["_ai_memory_usage_calls"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+                expected,
+                "{agent}: {reason}"
+            );
+            for entry in spool_entries(tmp.path()) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn native_hook_reports_live_usage_for_every_supported_event_and_harness() {
     for agent in ["claude-code", "codex"] {
         for event in [
@@ -932,6 +1013,141 @@ fn codex_capture_off_does_not_capture_assistant_message() {
     assert!(body.contains("codex-off"), "session_id was dropped: {body}");
 }
 
+// Drive the generated OMP integration and the real native hook together.
+// Only metadata-only HTTP is intercepted; the native hook spools offline.
+#[test]
+fn omp_assistant_capture_only_spools_fresh_sanitized_replies() {
+    use crate::e2e_support::hermetic;
+
+    if !hermetic("node")
+        .args(["--experimental-strip-types", "--version"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("skipping: node lacks --experimental-strip-types");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let server = ai_memory_test_support::dead_http_endpoint();
+    let install = |file: &str, enabled: bool| {
+        let mut cmd = hermetic(bin());
+        cmd.current_dir(root)
+            .env("AI_MEMORY_HOME", root)
+            .env("AI_MEMORY_DATA_DIR", root)
+            .args([
+                "install-hooks",
+                "--agent",
+                "omp",
+                "--apply",
+                "--config-file",
+            ])
+            .arg(root.join(file))
+            .args(["--server-url", &server]);
+        if enabled {
+            cmd.args(["--capture-assistant", "--project-strategy", "repo-root"]);
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    install("off.ts", false);
+    install("on.ts", true);
+    install("on.ts", false); // A bare re-apply must retain the opt-in.
+    std::fs::write(
+        root.join("drive.ts"),
+        r#"import { readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+const direct: any[] = [];
+const posted: string[] = [];
+globalThis.fetch = async (url: any, init: any) => {
+  const params = new URL(url).searchParams;
+  // A later metadata flush can also drain the native spool. Keep the
+  // sanitized entry offline for the Rust assertions regardless of timing.
+  if (params.has("capture_assistant")) return new Response(null, {status: 503});
+  if (init?.body) posted.push(init.body);
+  if (params.get("event") === "stop") direct.push(JSON.parse(init.body));
+  return new Response(null, {status: 204});
+};
+const ctx = (id: string, kind = "main") => ({
+  sessionManager: {getSessionId: () => id}, cwd: process.cwd(), agent: {kind, id}
+});
+const reply = (text: string, stopReason = "stop") => ({
+  role: "assistant", stopReason, content: [
+    {type: "thinking", text: "PRIVATE", thinking: "PRIVATE"},
+    {type: "text", text},
+    {type: "toolCall", content: "PRIVATE"},
+  ]
+});
+async function load(path: string) {
+  const handlers: Record<string, any> = {};
+  (await import(path)).default({on: (name: string, fn: any) => {
+    const previous = handlers[name];
+    handlers[name] = (...args: any[]) => {
+      previous?.(...args);
+      return fn(...args);
+    };
+  }});
+  return handlers;
+}
+const on = await load("./on.ts");
+const main = ctx("main");
+const sub = ctx("child", "sub");
+on.session_start({}, main);
+on.session_start({}, sub);
+// A cancelled turn may never reach agent_end. A new turn cannot inherit it.
+on.message_end({message: reply("PRIVATE")}, main);
+await on.before_agent_start({prompt: "new turn"}, main);
+on.agent_end({}, main);
+for (const reason of ["aborted", "error", "length", "toolUse"]) {
+  on.message_end({message: reply("PRIVATE", reason)}, main);
+  on.agent_end({}, main);
+}
+on.message_end({message: reply("PRIVATE")}, main);
+on.agent_end({willContinue: true}, main);
+on.message_end({message: reply("VISIBLE " + "AKIA" + "A".repeat(16))}, main);
+on.message_end({message: reply("PRIVATE")}, sub);
+on.agent_end({}, sub);
+on.agent_end({}, main);
+on.agent_end({messages: [reply("PRIVATE")]}, main);
+const off = await load("./off.ts");
+off.message_end?.({message: reply("PRIVATE")}, ctx("off"));
+off.agent_end({}, ctx("off"));
+writeFileSync("missing.ts", readFileSync("on.ts", "utf8").replace(
+  /const NATIVE_HOOK: .*? = .*?;/, 'const NATIVE_HOOK = "./missing-executable";'
+));
+const missing = await load("./missing.ts");
+missing.message_end({message: reply("PRIVATE")}, ctx("missing"));
+missing.agent_end({}, ctx("missing"));
+process.once("beforeExit", () => {
+  assert.doesNotMatch(posted.join(""), /PRIVATE|VISIBLE|last_assistant_message/);
+  assert.equal(direct.filter(p => p.sessionID === "main").length, 7);
+  assert(direct.some(p => p.sessionID === "child" && p.agent_id === "child"));
+  assert(direct.some(p => p.sessionID === "missing"));
+  assert(direct.some(p => p.sessionID === "off"));
+});
+"#,
+    )
+    .unwrap();
+    let out = hermetic("node")
+        .current_dir(root)
+        .env("AI_MEMORY_HOME", root)
+        .env("AI_MEMORY_DATA_DIR", root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .args(["--experimental-strip-types", "--no-warnings", "drive.ts"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let entry = spooled_entry(root);
+    let url = entry["url"].as_str().unwrap();
+    assert!(url.contains("agent=omp") && url.contains("capture_assistant=1"));
+    assert!(url.contains("project_strategy=repo-root"), "{url}");
+    let body = entry["body"].as_str().unwrap();
+    assert!(body.contains("VISIBLE [REDACTED:aws_key]"), "{body}");
+    assert!(!body.contains("PRIVATE") && !body.contains("last_assistant_message"));
+    assert!(!body.contains("AKIA"));
+}
+
 // --- Pi assistant-capture runtime (#2240) ----------------------------------
 //
 // Pi is on the direct-HTTP capture path (no native binary in its own hook
@@ -1126,5 +1342,54 @@ fn malformed_payload_with_a_lone_surrogate_still_warns_without_spooling() {
             "ai-memory hook warning: could not parse event payload as JSON; nothing was captured\n"
         );
         assert!(!tmp.path().join("hook-spool").exists());
+    }
+}
+
+/// A payload past the 10 MiB spool entry cap is compacted before it is
+/// spooled, so its event is captured like a smaller one's (#2858): the tool
+/// result with an embedded image, the prompt and the turn end. The 1 MiB run
+/// is the control and must leave the same body.
+#[test]
+fn a_payload_over_the_spool_entry_cap_is_compacted_and_spooled() {
+    type Payload = fn(&Path, String) -> serde_json::Value;
+    let cases: [(&str, Payload); 3] = [
+        ("post-tool-use", |cwd, filler| {
+            serde_json::json!({
+                "session_id": "s", "cwd": cwd, "tool_name": "Read",
+                "tool_input": {"file_path": "shot.png"},
+                "tool_response": {"type": "image", "file": {"base64": filler}},
+            })
+        }),
+        ("user-prompt-submit", |cwd, filler| {
+            serde_json::json!({
+                "session_id": "s", "cwd": cwd, "prompt": format!("fix the parser {filler}"),
+            })
+        }),
+        ("stop", |cwd, filler| {
+            serde_json::json!({
+                "session_id": "s", "cwd": cwd, "last_assistant_message": filler,
+            })
+        }),
+    ];
+    for (event, payload) in cases {
+        let lengths = [1_usize, 12].map(|mib| {
+            let data_dir = tempfile::tempdir().expect("temp data dir");
+            let body = payload(data_dir.path(), "A".repeat(mib << 20));
+            let output = run_hook_event(data_dir.path(), event, body.to_string().as_bytes());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{event} {mib} MiB: {stderr}");
+            assert!(stderr.is_empty(), "{event} {mib} MiB: {stderr}");
+            let body = spooled_body(data_dir.path());
+            assert!(
+                body.contains("\"session_id\":\"s\""),
+                "{event}: {body:.200}"
+            );
+            assert!(body.len() < 64 * 1024, "{event}: {} bytes", body.len());
+            body.len()
+        });
+        assert!(
+            lengths[0].abs_diff(lengths[1]) < 64,
+            "{event} compacts both sizes alike: {lengths:?}"
+        );
     }
 }

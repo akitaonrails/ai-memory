@@ -12,6 +12,7 @@ description = "Read-only native harness adapters and managed launch planning for
 [dependencies]
 ai-memory-core.workspace = true
 anyhow.workspace = true
+git2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -22,6 +23,7 @@ libc.workspace = true
 rusqlite.workspace = true
 ruzstd.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

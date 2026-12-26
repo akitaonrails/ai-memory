@@ -342,6 +342,22 @@ pub struct TranscriptCursor {
     pub prompts: u64,
 }
 
+impl TranscriptCursor {
+    /// Move past part of a line that cannot be parsed within one read.
+    /// A prompt-only hook can advance both positions if they started together.
+    /// An earlier reply position may still have a complete response to deliver.
+    fn skip_line_chunk(&mut self, start: u64, end: u64, found_newline: bool) {
+        if self.reply_offset.unwrap_or(0) == start {
+            self.reply_offset = Some(end);
+        }
+        // A reply scan can reach the oversized line after a prompt-only scan.
+        // Rejoin the two positions here so resync applies to the same bytes.
+        // Any intervening USER_INPUT would have advanced reply_offset.
+        self.offset = end;
+        self.resync = !found_newline;
+    }
+}
+
 /// One user prompt recovered from a transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptPrompt {
@@ -650,7 +666,7 @@ pub fn read_transcript_turn(
             skip_through_newline(&mut reader, MAX_TRANSCRIPT_SCAN_BYTES).ok()?;
         scanned += consumed;
         pos += consumed;
-        next.offset = next.offset.max(pos);
+        next.skip_line_chunk(scan_start, pos, found);
         if !found {
             return Some(TranscriptTurnRead {
                 prompts,
@@ -659,7 +675,6 @@ pub fn read_transcript_turn(
                 cursor: next,
             });
         }
-        next.resync = false;
     }
     let mut line = Vec::new();
     let mut candidate_reply: Option<ParsedTranscriptReply> = None;
@@ -685,10 +700,9 @@ pub fn read_transcript_turn(
                 scanned += consumed;
                 // A line longer than a whole read is skipped in pieces;
                 // otherwise the next read starts on it with a full budget.
-                if line_offset == scan_start && scan_start == prompt_floor {
+                if line_offset == scan_start {
                     pos += consumed;
-                    next.offset = next.offset.max(pos);
-                    next.resync = true;
+                    next.skip_line_chunk(scan_start, pos, false);
                 }
                 break;
             }
@@ -2287,6 +2301,101 @@ mod tests {
         let second = read_transcript_prompts(&path, &first.cursor).unwrap();
         assert_eq!(texts(&second), ["after the giant line"]);
         assert!(!second.cursor.resync);
+    }
+
+    #[test]
+    fn checkpoint_resumes_after_a_prompt_only_hook_skips_an_oversized_tool_step() {
+        let home = tempdir().unwrap();
+        let budget = usize::try_from(MAX_TRANSCRIPT_SCAN_BYTES).unwrap();
+        let giant = format!(
+            r#"{{"type":"TOOL","content":"{}"}}"#,
+            "x".repeat(budget + 1024)
+        );
+        let reply = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Finished"}"#;
+        let path = write_transcript(
+            home.path(),
+            "antigravity-cli",
+            "conv-1",
+            "transcript_full.jsonl",
+            &[&user_input(0, "check output"), &giant, reply],
+        );
+
+        let start = read_transcript_prompts(&path, &TranscriptCursor::default()).unwrap();
+        assert_eq!(texts(&start), ["check output"]);
+        let prompt_only = read_transcript_prompts(&path, &start.cursor).unwrap();
+        assert!(prompt_only.prompts.is_empty());
+        assert!(prompt_only.cursor.resync);
+        assert_eq!(
+            prompt_only.cursor.offset,
+            start.cursor.offset + MAX_TRANSCRIPT_SCAN_BYTES
+        );
+
+        let stop = read_transcript_turn(&path, &prompt_only.cursor, true).unwrap();
+        assert_eq!(stop.reply.unwrap().text, "Finished");
+        assert!(stop.prompts.is_empty());
+        assert!(!stop.cursor.resync);
+        assert_eq!(stop.cursor.offset, fs::metadata(&path).unwrap().len());
+        let again = read_transcript_turn(&path, &stop.cursor, true).unwrap();
+        assert!(again.reply.is_none());
+        assert!(again.prompts.is_empty());
+
+        // Before both positions moved together, a persisted reply scan could
+        // still be at the start of the oversized line. It must catch up too.
+        let mut behind = prompt_only.cursor;
+        behind.reply_offset = start.cursor.reply_offset;
+        let caught_up = read_transcript_turn(&path, &behind, true).unwrap();
+        assert!(caught_up.reply.is_none());
+        assert_eq!(caught_up.remaining_scan_bytes, 0);
+        assert_eq!(caught_up.cursor.reply_offset, Some(behind.offset));
+        let stop = read_transcript_turn(&path, &caught_up.cursor, true).unwrap();
+        assert_eq!(stop.reply.unwrap().step_index, Some(2));
+        assert!(stop.prompts.is_empty());
+    }
+
+    /// A cursor an older version saved can have the prompt position past the
+    /// oversized line while the reply position still sits at its start. The
+    /// reply scan pulls the prompt position back into the line; that must
+    /// neither repeat a prompt nor lose the reply after it.
+    #[test]
+    fn a_reply_scan_behind_a_finished_prompt_skip_repeats_no_prompt() {
+        let home = tempdir().unwrap();
+        let budget = usize::try_from(MAX_TRANSCRIPT_SCAN_BYTES).unwrap();
+        let giant = format!(
+            r#"{{"type":"TOOL","content":"{}"}}"#,
+            "x".repeat(budget + 1024)
+        );
+        let tool = r#"{"type":"TOOL","content":"small"}"#;
+        let reply = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Finished"}"#;
+        let path = write_transcript(
+            home.path(),
+            "antigravity-cli",
+            "conv-1",
+            "transcript_full.jsonl",
+            &[&user_input(0, "check output"), &giant, tool, reply],
+        );
+        let len = fs::metadata(&path).unwrap().len();
+
+        let start = read_transcript_prompts(&path, &TranscriptCursor::default()).unwrap();
+        assert_eq!(texts(&start), ["check output"]);
+        let first = read_transcript_prompts(&path, &start.cursor).unwrap();
+        let second = read_transcript_prompts(&path, &first.cursor).unwrap();
+        assert!(first.prompts.is_empty() && second.prompts.is_empty());
+        assert_eq!(second.cursor.offset, len);
+        // An older version moved only the prompt position past the line.
+        let mut behind = second.cursor;
+        behind.reply_offset = start.cursor.reply_offset;
+
+        let stop = read_transcript_turn(&path, &behind, true).unwrap();
+        assert!(stop.reply.is_none());
+        assert!(stop.prompts.is_empty());
+        let stop = read_transcript_turn(&path, &stop.cursor, true).unwrap();
+        assert_eq!(stop.reply.unwrap().text, "Finished");
+        assert!(stop.prompts.is_empty());
+        assert_eq!(stop.cursor.offset, len);
+        let after = read_transcript_prompts(&path, &stop.cursor).unwrap();
+        assert!(after.prompts.is_empty());
+        let again = read_transcript_turn(&path, &stop.cursor, true).unwrap();
+        assert!(again.reply.is_none());
     }
 
     #[test]

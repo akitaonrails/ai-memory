@@ -1960,3 +1960,65 @@ async fn interrupted_jail_and_nojail_runs_release_their_lease_immediately_preser
 
     server_handle.abort();
 }
+
+/// A jailed launch without `--no-autowire` still disables auto-wiring inside
+/// the jailed re-exec so the ephemeral private home (which hides `config.toml`
+/// and `<data_dir>/autowire-state/`) never overwrites host harness configs
+/// mounted via `--agent-state`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jail_reexec_disables_autowire_in_the_jailed_child() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new("", true, None).with_contract(STATUS_REVIEWED);
+    let root = fixture.repo.parent().unwrap().to_path_buf();
+    let autowire_seen = root.join("ai-jail-autowire-env.txt");
+    let help = root.join("ai-jail-help.txt");
+    let capabilities = root.join("ai-jail-capabilities.json");
+    let status_file = root.join("ai-jail-status.json");
+    write_script(
+        &fixture.bin.join("ai-jail"),
+        &format!(
+            "if [ \"$1\" = --help ]; then cat '{help}'; exit 0; fi\n\
+             if [ \"$1\" = --dry-run ]; then exit 0; fi\n\
+             if [ \"$1\" = capabilities ]; then cat '{caps}'; exit 0; fi\n\
+             for arg in \"$@\"; do\n\
+             [ \"$arg\" = -- ] && break\n\
+             if [ \"$arg\" = status ]; then cat '{status}'; exit 0; fi\n\
+             done\n\
+             printf '%s\\n' \"$@\" > '{argv}'\n\
+             printf '%s' \"${{AI_MEMORY_RUN_AUTOWIRE-unset}}\" > '{autowire}'\n",
+            help = help.display(),
+            caps = capabilities.display(),
+            status = status_file.display(),
+            argv = fixture.jail_argv.display(),
+            autowire = autowire_seen.display(),
+        ),
+    );
+
+    let (server, _requests, handle) = mock_server().await;
+    let mut cmd = command(&fixture, &server, &["run", "--jail", "claude"]);
+    cmd.env("AI_MEMORY_AUTH_TOKEN", "aim_jail_token");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .expect("ai-memory run finished")
+        .expect("spawn ai-memory");
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail was never exec'd:\n{}", stderr(&output)));
+    let (flags, _wrapped) = split_at_separator(&argv);
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--env", "AI_MEMORY_RUN_AUTOWIRE"]),
+        "ai-jail must forward AI_MEMORY_RUN_AUTOWIRE: {flags:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&autowire_seen).unwrap(),
+        "false",
+        "jailed re-exec must receive AI_MEMORY_RUN_AUTOWIRE=false"
+    );
+    handle.abort();
+}

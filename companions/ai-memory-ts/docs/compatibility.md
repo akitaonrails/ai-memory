@@ -16,6 +16,10 @@ the server's `tools/list` and refuses any call whose tool or argument the
 server does not list, with `UnsupportedServerError`. A development build
 reports what it serves.
 
+If `capabilities({ refresh: true })` opens a new session while a wrapped call
+is waiting to send, the SDK checks that call against the new session's tool
+list. It never resends a call already in flight.
+
 CI runs the integration suite, the schema drift test and every example against
 the server built from the same commit, so the newest tested server is always
 the current branch.
@@ -26,6 +30,10 @@ are covered by the 3.0.0 floor.
 Anchored page patches and section metadata shipped in 3.3.0. On older
 supported servers, `pages.read` returns an empty `sections` list and
 `sectionsTruncated: false`. `pages.patch` still requires the patch tool.
+
+Page filters on `api.search` require server 3.7.0 or newer. Earlier servers
+ignore them. For a literal `pathPrefix` with leading or trailing spaces use
+3.7.6 or newer. The `api.searchExplain` route shipped in 3.8.0.
 
 ## MCP protocol versions
 

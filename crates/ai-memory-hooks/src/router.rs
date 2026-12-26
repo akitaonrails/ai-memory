@@ -17,7 +17,7 @@ use ai_memory_core::{
     ActiveProject, ActorKey, AgentKind, DEFAULT_WORKSPACE_NAME, FilePathOutcome, Handoff,
     IdentityKey, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedRunId, MidSessionRouting, NewHandoff,
     NewObservation, NewSession, NewSessionUsage, ObservationKind, PageId, PagePath, ProjectId,
-    Sanitized, Sanitizer, SessionId, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
+    Sanitized, Sanitizer, SessionId, TokenCall, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
     truncate_utf8_bytes, truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around,
 };
 use ai_memory_store::{
@@ -1640,8 +1640,9 @@ fn admission_skips(
 
 /// Build a router with `POST /hook` (event ingress), `GET /handoff`
 /// (synchronous handoff-fetch for session-start hooks), `GET /brief` (the
-/// read-only project brief for a subagent start) and `GET /recap` (the
-/// read-only compaction recap for a "reload context" prompt).
+/// read-only project brief for a subagent start), `GET /scope` (the read-only
+/// project a capture with the same parameters is stored in) and `GET /recap`
+/// (the read-only compaction recap for a "reload context" prompt).
 pub fn hook_router(state: HookState) -> Router {
     Router::new()
         .route(
@@ -1655,6 +1656,7 @@ pub fn hook_router(state: HookState) -> Router {
         .route("/handoff", get(handle_handoff))
         .route("/hook/attach/poll", post(handle_attach_poll))
         .route("/brief", get(handle_brief))
+        .route("/scope", get(handle_scope))
         .route("/recap", get(crate::recap::handle_recap))
         .with_state(Arc::new(state))
 }
@@ -2352,6 +2354,21 @@ fn inspect_capture_envelope(env: HookEnvelope) -> Option<HookEnvelope> {
     Some(env)
 }
 
+/// Token calls to carry over into a metadata-only body. The client advances its
+/// transcript cursor once the event is spooled, so a call dropped here is never
+/// sent again. Rebuilding each call from its type keeps an undeclared field,
+/// which could hold tool content, out of the replacement.
+fn content_free_usage_calls(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    let calls: Vec<TokenCall> = raw
+        .get("_ai_memory_usage_calls")?
+        .as_array()?
+        .iter()
+        .take(256)
+        .filter_map(|value| TokenCall::deserialize(value).ok())
+        .collect();
+    (!calls.is_empty()).then(|| serde_json::json!(calls))
+}
+
 /// Validate and rebuild a client-stripped metadata body without attempting to
 /// recover its intentionally omitted tool arguments. Invalid stripped shapes
 /// are dropped rather than risking retention of an unallowlisted field.
@@ -2401,6 +2418,9 @@ fn metadata_only_protocol_envelope(
         serde_json::json!(canonical_tool_name(protocol.tool_family())),
     );
     raw.insert("_ai_memory_capture".into(), serde_json::json!(protocol));
+    if let Some(calls) = content_free_usage_calls(&env.raw) {
+        raw.insert("_ai_memory_usage_calls".into(), calls);
+    }
     env.title_hint = Some(canonical_tool_name(protocol.tool_family()).into());
     env.body_excerpt = metadata_summary_with_outcome(
         env.event,
@@ -2500,6 +2520,9 @@ fn metadata_envelope(
             serde_json::json!(canonical_tool_name(protocol.tool_family())),
         );
         object.insert("_ai_memory_capture".into(), serde_json::json!(protocol));
+        if let Some(calls) = content_free_usage_calls(&env.raw) {
+            object.insert("_ai_memory_usage_calls".into(), calls);
+        }
     }
     // These were extracted from the pre-replacement raw body. Clearing them is
     // essential: normal extraction must never retain a removed payload.
@@ -2749,6 +2772,8 @@ pub struct HandoffQuery {
     /// Invocation-scoped managed run. When present, workstream delta delivery
     /// replaces (and never consumes) the legacy single-use handoff.
     pub managed_run: Option<String>,
+    /// Symlink-free spelling of `cwd`, for the managed-run boundary only.
+    pub managed_cwd: Option<String>,
     /// Native session identifier observed in the SessionStart payload.
     pub session_id: Option<String>,
     /// Optional SessionStart `source` (`startup`, `clear`, `resume`, `compact`)
@@ -3249,12 +3274,29 @@ async fn fetch_and_accept_handoff_at_for_caller(
     // it (#2148). Both take the same offer path #959 built for the config.
     let claim_on_start = state.claim_handoff_on_session_start
         && !crate::payload::query_flag_falsy(query.claim.as_deref());
+    // A managed launch is bound to one project, so a baton nothing ties to that
+    // project is offered by id instead of being claimed for it (#2620).
+    let uncertain_origin = match handoff.as_ref() {
+        Some(pending) if claim_on_start && managed.is_some() => {
+            state
+                .reader
+                .handoff_origin_is_uncertain(pending.scope.id, query.cwd.clone())
+                .await?
+        }
+        _ => false,
+    };
+    let claim_on_start = claim_on_start && !uncertain_origin;
     let handoff_notice = if claim_on_start {
         None
     } else {
-        handoff
-            .as_ref()
-            .map(|pending| render_handoff_notice(pending, now))
+        handoff.as_ref().map(|pending| {
+            let notice = render_handoff_notice(pending, now);
+            if uncertain_origin {
+                format!("{notice}{UNCERTAIN_HANDOFF_NOTICE}")
+            } else {
+                notice
+            }
+        })
     };
     let (handoff, admission_ctx) = if !claim_on_start {
         (None, None)
@@ -3341,7 +3383,19 @@ async fn fetch_and_accept_handoff_at_for_caller(
             // delivered, instead of the whole response coming back empty.
             Err(e) => {
                 warn!(error = %e, "startup claim refused; delivering the rest of the session-start context");
-                ai_memory_store::StartupContextAcceptance::default()
+                // The ledger belongs to this run whoever takes the baton. A
+                // harness that resumes its conversation always meets this.
+                match managed.as_ref() {
+                    Some(managed) if handoff.is_some() => state
+                        .writer
+                        .accept_startup_context(None, Some(managed.run_id), None, busy_since)
+                        .await
+                        .unwrap_or_else(|e| {
+                            warn!(error = %e, "ledger-only startup claim failed");
+                            ai_memory_store::StartupContextAcceptance::default()
+                        }),
+                    _ => ai_memory_store::StartupContextAcceptance::default(),
+                }
             }
         }
     } else {
@@ -3362,11 +3416,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
     } else {
         None
     };
-    let managed_md = if acceptance.managed_context_accepted {
-        managed.and_then(|managed| managed.markdown)
-    } else {
-        None
-    };
+    let managed = managed.filter(|_| acceptance.managed_context_accepted);
     // Non-consuming inbox notice (V64): tell a resuming agent it has pending
     // cross-project mail. SECURITY: this carries ONLY a static integer count
     // and the recipient's own server-side names — never any message-controlled
@@ -3395,7 +3445,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
         handoff_md,
         handoff_notice,
         combine_handoff_and_brief(interrupted_md, continuity_notice),
-        managed_md,
+        managed.as_ref(),
         brief_md,
         inbox_notice,
     ))
@@ -3405,6 +3455,7 @@ struct ManagedHookHint<'a> {
     run: Option<&'a str>,
     agent: AgentKind,
     cwd: Option<&'a str>,
+    resolved_cwd: Option<&'a str>,
     native_session: Option<&'a str>,
     session_start: bool,
     session_boundary: ai_memory_store::ManagedSessionBoundary,
@@ -3434,6 +3485,7 @@ async fn pinned_managed_hook_scope(
             run_id,
             agent: hint.agent,
             cwd: hint.cwd.map(str::to_owned),
+            resolved_cwd: hint.resolved_cwd.map(str::to_owned),
             native_session_id: hint.native_session.unwrap_or_default().to_owned(),
             owner_user: owner_user.clone(),
             session_start: hint.session_start,
@@ -3467,6 +3519,7 @@ async fn pinned_managed_hook_scope(
                     workspace_id,
                     project_id,
                     cwd: hint.cwd.unwrap_or_default().to_owned(),
+                    resolved_cwd: hint.resolved_cwd.map(str::to_owned),
                     agent: hint.agent,
                     native_session_id: native.into_string(),
                     owner_user,
@@ -3526,6 +3579,7 @@ async fn resolve_authorized_startup_scope_for_caller(
             run: query.managed_run.as_deref(),
             agent,
             cwd: query.cwd.as_deref(),
+            resolved_cwd: query.managed_cwd.as_deref(),
             native_session: query.session_id.as_deref(),
             session_start: true,
             session_boundary: ai_memory_store::ManagedSessionBoundary::from_session_start(
@@ -3665,6 +3719,125 @@ async fn fetch_brief(
     let ceiling = (agent == AgentKind::ClaudeCode).then_some(CLAUDE_ADDITIONAL_CONTEXT_CHARS);
     render_requested_session_brief(state, query, ws, proj, actor, caller, ceiling).await
 }
+
+/// `GET /scope` answer: the project a capture with the same parameters is
+/// stored in (#3144).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct CaptureScope {
+    /// Workspace name, as `/api/v1` routes take it.
+    pub workspace: String,
+    /// Project name, as `/api/v1` routes take it.
+    pub project: String,
+    /// Workspace id.
+    pub workspace_id: WorkspaceId,
+    /// Project id.
+    pub project_id: ProjectId,
+}
+
+/// `GET /scope`: the project a capture carrying these parameters is stored
+/// in, for a client that reads through the name-keyed `/api/v1` routes and so
+/// must not guess the name (#3144). The server routes a capture by state the
+/// client cannot see: the project that already holds a repository identity,
+/// or the stored repository root a subdirectory sits in.
+///
+/// It takes `/handoff`'s query and resolves with the capture's own rules,
+/// but creates, claims, renames, caches and publishes nothing, so a scope no
+/// capture has opened yet is a `404`. A refusal is a `403` that, unlike
+/// `/brief`'s, names no project. A managed run's scope is fixed by its wrapper, so
+/// a `managed_run` query is a `400`.
+async fn handle_scope(
+    State(state): State<Arc<HookState>>,
+    Query(query): Query<HandoffQuery>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+) -> Response {
+    if query
+        .managed_run
+        .as_deref()
+        .is_some_and(|run| !run.trim().is_empty())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "a managed run's scope is fixed by its wrapper",
+        )
+            .into_response();
+    }
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.map(|axum::Extension(level)| level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
+    match lookup_capture_scope(&state, &query, caller).await {
+        Ok(Some(scope)) => Json(scope).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => match e.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
+            // Unlike `/brief`, the caller may not know the project's name
+            // (it followed an identity), so the refusal does not carry it.
+            Some(refusal) if refusal.is_forbidden() => (
+                StatusCode::FORBIDDEN,
+                "not authorized to read the project this scope routes to",
+            )
+                .into_response(),
+            _ => {
+                warn!(error = %e, "scope lookup failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        },
+    }
+}
+
+async fn lookup_capture_scope(
+    state: &HookState,
+    query: &HandoffQuery,
+    caller: ai_memory_store::ScopeCaller,
+) -> anyhow::Result<Option<CaptureScope>> {
+    let repository = query.repository_identity();
+    let aliases = crate::payload::marker_aliases_from_wire(
+        query.project.as_deref(),
+        ProjectSource::parse(query.project_src.as_deref()),
+        repository.as_ref(),
+        query.aliases.as_deref(),
+    )
+    .map_err(|_| anyhow::anyhow!("invalid marker aliases"))?;
+    let Some(((ws, proj), renamed)) = resolve_project_ids_in_mode(
+        state,
+        query.cwd.as_deref(),
+        query.workspace.as_deref(),
+        query.project.as_deref(),
+        ProjectStrategy::parse(query.project_strategy.as_deref()),
+        repository.as_ref(),
+        query.identity_style(),
+        &aliases,
+        ProjectSource::parse(query.project_src.as_deref()),
+        ProjectResolveMode::Lookup,
+        caller.user_id(),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    crate::grants::authorize_resolved(
+        &state.reader,
+        Some((ws, proj)),
+        caller,
+        ai_memory_store::ProjectAccess::Read,
+    )
+    .await?;
+    let Some(row) = state.reader.scope_row_by_ids(ws, proj).await? else {
+        return Ok(None);
+    };
+    Ok(Some(CaptureScope {
+        workspace: row.workspace_name,
+        project: renamed.unwrap_or(row.project_name),
+        workspace_id: ws,
+        project_id: proj,
+    }))
+}
+
+/// Added to the offer when a managed start left a baton unclaimed because its
+/// origin is uncertain (#2620). Static text: it names nothing the baton holds.
+const UNCERTAIN_HANDOFF_NOTICE: &str = " It was left unclaimed because nothing \
+    recorded with it shows it was written from this project. Ask the user before \
+    accepting it; `memory_handoff_list` shows every open handoff and leaves them open.";
 
 /// Non-consuming notice for a pending handoff left unclaimed by
 /// `claim_handoff_on_session_start = false` (design: #959). Mirrors
@@ -4169,7 +4342,27 @@ fn cap_recovery_item(value: &str) -> String {
 
 struct PendingManagedContext {
     run_id: ManagedRunId,
-    markdown: Option<String>,
+    notice: Option<String>,
+    context: ai_memory_store::ManagedRunContext,
+}
+
+impl PendingManagedContext {
+    /// The packet in at most `max_chars`, newest history first to stay.
+    fn render(&self, max_chars: Option<usize>) -> Option<String> {
+        let notice = self.notice.as_deref();
+        let reserved = notice.map_or(0, |notice| notice.chars().count() + 1);
+        let body = match max_chars {
+            Some(max) => render_managed_context_within(&self.context, max.checked_sub(reserved)?),
+            None => render_managed_context(
+                &self.context.events,
+                &self.context.workstream_name,
+                self.context.workstream_id,
+                self.context.sync_after,
+                self.context.previous_native_session.as_ref(),
+            ),
+        };
+        combine_handoff_and_brief(notice.map(str::to_owned), body)
+    }
 }
 
 /// Outcome of resolving a managed SessionStart's run for `/handoff`.
@@ -4288,6 +4481,7 @@ async fn fetch_managed_context(
             workspace_id,
             project_id,
             cwd: cwd.to_owned(),
+            resolved_cwd: query.managed_cwd.clone(),
             agent,
             native_session_id: native_identity.into_string(),
             owner_user,
@@ -4344,16 +4538,10 @@ async fn fetch_managed_context(
     if context.context_delivered {
         return Ok(ManagedStartup::Absent);
     }
-    let rendered = render_managed_context(
-        &context.events,
-        &context.workstream_name,
-        context.workstream_id,
-        context.sync_after,
-        context.previous_native_session.as_ref(),
-    );
     Ok(ManagedStartup::Resolved(PendingManagedContext {
         run_id: selected_run_id,
-        markdown: rendered,
+        notice: None,
+        context,
     }))
 }
 
@@ -4538,6 +4726,7 @@ async fn fetch_attached_context(
             workspace_id,
             project_id,
             cwd: cwd.to_owned(),
+            resolved_cwd: None,
             agent,
             native_session_id: native_identity.clone(),
             owner_user: owner_user.clone(),
@@ -4625,27 +4814,16 @@ async fn attached_run_packet(
     if context.agent != agent || context.context_delivered {
         return Ok(ManagedStartup::Absent);
     }
-    let rendered = render_managed_context(
-        &context.events,
-        &context.workstream_name,
-        context.workstream_id,
-        context.sync_after,
-        context.previous_native_session.as_ref(),
-    );
     let notice = busy_fallback.then(|| {
         format!(
             "> **ai-memory: managed workstream `{}` opened** — the newest workstream for this checkout is held by another active session, so this session started in its own workstream instead of stealing that lease.\n",
             context.workstream_name,
         )
     });
-    let markdown = match (notice, rendered) {
-        (Some(notice), Some(body)) => Some(format!("{notice}\n{body}")),
-        (Some(notice), None) => Some(notice),
-        (None, body) => body,
-    };
     Ok(ManagedStartup::Resolved(PendingManagedContext {
         run_id,
-        markdown,
+        notice,
+        context,
     }))
 }
 
@@ -5169,6 +5347,10 @@ fn combine_handoff_and_brief(
 const CLAUDE_ADDITIONAL_CONTEXT_CHARS: usize = 9_800;
 const CLAUDE_PROFILE_CHARS: usize = 2_400;
 const CLAUDE_HANDOFF_CHARS: usize = 4_800;
+/// What an undelivered ledger keeps for itself before the profile and the
+/// recovery snapshot are admitted: enough for the last messages of the harness
+/// that stopped.
+const CLAUDE_LEDGER_CHARS: usize = 4_900;
 
 #[allow(clippy::too_many_arguments)]
 fn combine_startup_context(
@@ -5177,10 +5359,11 @@ fn combine_startup_context(
     handoff: Option<String>,
     handoff_notice: Option<String>,
     continuity_notice: Option<String>,
-    managed: Option<String>,
+    managed: Option<&PendingManagedContext>,
     brief: Option<String>,
     inbox: Option<String>,
 ) -> Option<String> {
+    let full_ledger = managed.and_then(|managed| managed.render(None));
     if agent != AgentKind::ClaudeCode {
         return combine_handoff_and_brief(
             profile,
@@ -5190,7 +5373,10 @@ fn combine_startup_context(
                     handoff_notice,
                     combine_handoff_and_brief(
                         continuity_notice,
-                        combine_handoff_and_brief(managed, combine_handoff_and_brief(brief, inbox)),
+                        combine_handoff_and_brief(
+                            full_ledger,
+                            combine_handoff_and_brief(brief, inbox),
+                        ),
                     ),
                 ),
             ),
@@ -5204,12 +5390,24 @@ fn combine_startup_context(
     let mut selected = [false; 5];
     let mut used = 0usize;
     let mut selected_count = 0usize;
+    let reserved = full_ledger.as_ref().map_or(0, |ledger| {
+        (ledger.chars().count() + 1).min(CLAUDE_LEDGER_CHARS)
+    });
     // Continue-work signals outrank the profile when an unusually large
-    // combination approaches Claude Code's fixed hook-response ceiling.
-    for index in [1, 2, 3, 4, 0] {
+    // combination approaches Claude Code's fixed hook-response ceiling. With a
+    // ledger to deliver, the recovery snapshot goes last: it guesses at an
+    // unfinished session, and the ledger says where the work stopped.
+    let order = if reserved > 0 {
+        [1, 2, 4, 0, 3]
+    } else {
+        [1, 2, 3, 4, 0]
+    };
+    for index in order {
         if let Some(section) = sections[index].as_ref() {
             let separator = usize::from(selected_count > 0);
-            if used + separator + section.chars().count() <= CLAUDE_ADDITIONAL_CONTEXT_CHARS {
+            let held = if index == 1 { 0 } else { reserved };
+            if used + separator + section.chars().count() + held <= CLAUDE_ADDITIONAL_CONTEXT_CHARS
+            {
                 used += separator + section.chars().count();
                 selected[index] = true;
                 selected_count += 1;
@@ -5221,9 +5419,18 @@ fn combine_startup_context(
         .enumerate()
         .filter_map(|(index, section)| selected[index].then_some(section).flatten())
         .collect::<Vec<_>>();
+    let room = CLAUDE_ADDITIONAL_CONTEXT_CHARS
+        .saturating_sub(used)
+        .saturating_sub(usize::from(!kept.is_empty()));
+    let ledger = match full_ledger {
+        Some(full) if full.chars().count() > room => managed
+            .and_then(|managed| managed.render(Some(room)))
+            .or(Some(full)),
+        ledger => ledger,
+    };
     for (section, omission_notice) in [
         (
-            managed,
+            ledger,
             Some(
                 "ai-memory: additional managed-workstream history did not fit Claude Code's inline startup limit. Search the complete visible ledger with `ai-memory workstream-search \"<query>\"`; this managed process already carries the workstream id.",
             ),
@@ -5857,8 +6064,78 @@ pub(crate) fn render_managed_context(
     sync_after: i64,
     previous_native_session: Option<&ai_memory_core::ManagedNativeSessionReference>,
 ) -> Option<String> {
-    const MAX_PACKET_CHARS: usize = 30_000;
+    render_managed_packet(
+        events,
+        workstream_name,
+        workstream_id,
+        sync_after,
+        previous_native_session,
+        30_000,
+    )
+}
+
+/// The managed packet for a harness that caps its hook response. The messages
+/// get the room: completed tool steps carry no payload here and import notes
+/// report losses, so both are left out, and a checkpoint, which lists every
+/// changed path, is shortened. `None` when not even one short message fits.
+fn render_managed_context_within(
+    context: &ai_memory_store::ManagedRunContext,
+    max_chars: usize,
+) -> Option<String> {
+    const MIN_PACKET_CHARS: usize = 400;
+    const CHECKPOINT_BYTES: usize = 600;
+    let events = context
+        .events
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event.kind,
+                WorkstreamEventKind::ToolCall
+                    | WorkstreamEventKind::ToolResult
+                    | WorkstreamEventKind::Annotation
+            )
+        })
+        .cloned()
+        .map(|mut event| {
+            if event.kind == WorkstreamEventKind::Checkpoint {
+                event.content =
+                    ai_memory_core::truncate_utf8_bytes(&event.content, CHECKPOINT_BYTES);
+            }
+            event
+        })
+        .collect::<Vec<_>>();
+    let mut packet = max_chars;
+    while packet >= MIN_PACKET_CHARS {
+        let rendered = render_managed_packet(
+            &events,
+            &context.workstream_name,
+            context.workstream_id,
+            context.sync_after,
+            context.previous_native_session.as_ref(),
+            packet,
+        )?;
+        let over = rendered.chars().count().saturating_sub(max_chars);
+        if over == 0 {
+            return Some(rendered);
+        }
+        packet = packet.saturating_sub(over);
+    }
+    None
+}
+
+fn render_managed_packet(
+    events: &[WorkstreamEvent],
+    workstream_name: &str,
+    workstream_id: ai_memory_core::WorkstreamId,
+    sync_after: i64,
+    previous_native_session: Option<&ai_memory_core::ManagedNativeSessionReference>,
+    max_packet_chars: usize,
+) -> Option<String> {
     const MAX_EVENT_CHARS: usize = 6_000;
+    // What a block's heading may take beside its content, and the least of a
+    // cut message still worth showing.
+    const HEADING_CHARS: usize = 100;
+    const MIN_EVENT_CHARS: usize = 200;
     if events.is_empty() && previous_native_session.is_none() {
         return None;
     }
@@ -5872,10 +6149,31 @@ pub(crate) fn render_managed_context(
         out
     }
 
+    /// A long message is cut before its ending, which is where the work stopped.
+    fn keep_ending(value: &str, max: usize) -> String {
+        const CUT: &str = "\n[…]\n";
+        let total = value.chars().count();
+        if total <= max {
+            return value.to_string();
+        }
+        let room = max.saturating_sub(CUT.chars().count());
+        let head = room / 4;
+        let mut out: String = value.chars().take(head).collect();
+        out.push_str(CUT);
+        out.extend(value.chars().skip(total - (room - head)));
+        out
+    }
+
     let mut selected = Vec::new();
     let mut used = 0_usize;
     let mut first_sequence = 0_i64;
     for event in events.iter().rev() {
+        let room = max_packet_chars
+            .saturating_sub(used)
+            .saturating_sub(HEADING_CHARS);
+        if !selected.is_empty() && room < MIN_EVENT_CHARS {
+            break;
+        }
         let role = event.display_label();
         let content = match event.kind {
             WorkstreamEventKind::ToolCall | WorkstreamEventKind::ToolResult => {
@@ -5893,7 +6191,7 @@ pub(crate) fn render_managed_context(
                     event.content.chars().count()
                 )
             }
-            _ => cap_chars(&event.content, MAX_EVENT_CHARS),
+            _ => keep_ending(&event.content, room.min(MAX_EVENT_CHARS)),
         };
         let block = format!(
             "### {} · {} · event {}\n{}\n",
@@ -5903,7 +6201,7 @@ pub(crate) fn render_managed_context(
             content
         );
         let block_chars = block.chars().count();
-        if !selected.is_empty() && used.saturating_add(block_chars) > MAX_PACKET_CHARS {
+        if !selected.is_empty() && used.saturating_add(block_chars) > max_packet_chars {
             break;
         }
         used = used.saturating_add(block_chars);
@@ -6094,13 +6392,71 @@ async fn resolve_project_ids_inner(
     promote_alias: bool,
     creator: Option<ai_memory_core::UserId>,
 ) -> anyhow::Result<(WorkspaceId, ProjectId)> {
+    let mode = if promote_alias {
+        ProjectResolveMode::Capture
+    } else {
+        ProjectResolveMode::Startup
+    };
+    resolve_project_ids_in_mode(
+        state,
+        cwd,
+        workspace_override,
+        project_override,
+        project_strategy,
+        identity,
+        identity_style,
+        aliases,
+        project_source,
+        mode,
+        creator,
+    )
+    .await?
+    .map(|(ids, _)| ids)
+    .ok_or_else(|| anyhow::anyhow!("project resolution produced no scope"))
+}
+
+/// How [`resolve_project_ids_in_mode`] may touch the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectResolveMode {
+    /// A session start or other read path: creates the scope a capture would,
+    /// but never promotes a marker alias.
+    Startup,
+    /// Event capture: may also promote a marker alias or a canonical name.
+    Capture,
+    /// `GET /scope` (#3144): reports the existing project a capture with the
+    /// same parameters routes to, and the name it carries once that capture
+    /// ran, while creating, claiming, renaming and caching nothing. `None`
+    /// when the capture would create the workspace or the project.
+    Lookup,
+}
+
+/// [`resolve_project_ids_inner`] in an explicit [`ProjectResolveMode`]. The
+/// name beside the ids is set only in `Lookup` mode, when the capture would
+/// rename the project it routes to.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_project_ids_in_mode(
+    state: &HookState,
+    cwd: Option<&str>,
+    workspace_override: Option<&str>,
+    project_override: Option<&str>,
+    project_strategy: ProjectStrategy,
+    identity: Option<&ai_memory_core::repository_identity::RepositoryIdentity>,
+    identity_style: ai_memory_core::repository_identity::IdentityStyle,
+    aliases: &ai_memory_core::repository_identity::MarkerAliases,
+    project_source: ProjectSource,
+    mode: ProjectResolveMode,
+    creator: Option<ai_memory_core::UserId>,
+) -> anyhow::Result<Option<((WorkspaceId, ProjectId), Option<String>)>> {
+    let promote_alias = mode == ProjectResolveMode::Capture;
+    let lookup = mode == ProjectResolveMode::Lookup;
+    let server_default = Some(((state.workspace_id, state.project_id), None));
     let cwd_raw = cwd.filter(|s| !s.is_empty());
     let cwd_norm = cwd_raw.map(normalize_project_path_key);
 
     // Without cwd AND without a project override, there's nothing to
     // resolve — fall through to the server defaults.
     if cwd_norm.is_none() && project_override.is_none() {
-        return Ok((state.workspace_id, state.project_id));
+        return Ok(server_default);
     }
 
     // Only the rungs that carry something a name does not route by identity:
@@ -6123,10 +6479,10 @@ async fn resolve_project_ids_inner(
         promote_alias,
     );
 
-    {
+    if !lookup {
         let mut cache = state.project_cache.lock().await;
         if let Some(ids) = cache.get(&cache_key) {
-            return Ok(ids);
+            return Ok(Some((ids, None)));
         }
     }
 
@@ -6209,7 +6565,7 @@ async fn resolve_project_ids_inner(
                     .await?
                 {
                     Some(((name, rp), main_name, canon)) => (name, rp, main_name, canon),
-                    None => return Ok((state.workspace_id, state.project_id)),
+                    None => return Ok(server_default),
                 }
             }
             _ => {
@@ -6219,7 +6575,7 @@ async fn resolve_project_ids_inner(
                 // ever moves or gets refactored. Same effect as
                 // `unreachable!`, but visible at compile time instead of
                 // inside the panic message.
-                return Ok((state.workspace_id, state.project_id));
+                return Ok(server_default);
             }
         };
 
@@ -6236,7 +6592,7 @@ async fn resolve_project_ids_inner(
             "hook router: refusing to attribute event capture to a reserved \
              scope; using the server-default project"
         );
-        return Ok((state.workspace_id, state.project_id));
+        return Ok(server_default);
     }
 
     fn derive_project_from_cwd(
@@ -6342,11 +6698,25 @@ async fn resolve_project_ids_inner(
         strip(cwd) == strip(repo_root)
     }
 
-    let ws = state
-        .writer
-        .get_or_create_workspace(workspace_name)
-        .await
-        .map_err(|e| anyhow::anyhow!("get_or_create_workspace: {e}"))?;
+    let ws = if lookup {
+        match state
+            .reader
+            .find_workspace(workspace_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("find_workspace: {e}"))?
+        {
+            Some(ws) => ws,
+            None => return Ok(None),
+        }
+    } else {
+        state
+            .writer
+            .get_or_create_workspace(workspace_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("get_or_create_workspace: {e}"))?
+    };
+    // The name a `Lookup` reports when the capture would rename its project.
+    let mut predicted_name = None;
 
     // Prefix-match the cwd against any existing project's `repo_path`
     // BEFORE auto-creating a new project. Without this, a tool call
@@ -6376,7 +6746,18 @@ async fn resolve_project_ids_inner(
     } else {
         let identity = identity
             .ok_or_else(|| anyhow::anyhow!("marker aliases require repository identity"))?;
-        let resolved = if promote_alias {
+        let resolved = if lookup {
+            state
+                .reader
+                .predict_alias_capture(ws, project_name.clone(), aliases.clone(), identity.clone())
+                .await
+                .map(|found| {
+                    found.map(|(project, name)| {
+                        predicted_name = Some(name);
+                        project
+                    })
+                })
+        } else if promote_alias {
             let principal = creator.map(ai_memory_store::ProjectPrincipal::user);
             match state
                 .writer
@@ -6449,6 +6830,24 @@ async fn resolve_project_ids_inner(
             }
             (None, _) => None,
         };
+        if lookup {
+            let Some((proj, name)) = state
+                .reader
+                .predict_identity_capture(
+                    ws,
+                    identity.clone(),
+                    identity_style,
+                    project_name.clone(),
+                    candidate,
+                    creator,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("predict_identity_capture: {e}"))?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(((ws, proj), Some(name))));
+        }
         let resolved = if promote_alias {
             state
                 .writer
@@ -6505,6 +6904,16 @@ async fn resolve_project_ids_inner(
              creating fragment"
         );
         (parent_id, true, false)
+    } else if lookup {
+        let Some(found) = state
+            .reader
+            .predict_named_capture(ws, project_name.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("predict_named_capture: {e}"))?
+        else {
+            return Ok(None);
+        };
+        (found, false, false)
     } else {
         // `creator` is the authorized viewer, set only when per-repository
         // authorization is on. A repository this capture opens is granted to
@@ -6519,6 +6928,9 @@ async fn resolve_project_ids_inner(
         (created, false, false)
     };
     let ids = (ws, proj);
+    if lookup {
+        return Ok(Some((ids, predicted_name)));
+    }
     let canon_cache_key = match canon_cache_info.as_ref() {
         Some((canon, canon_name)) if Some(canon.as_str()) != cwd_norm.as_deref() => {
             let allow_canon_cache = if project_override.is_some() || alias_match.is_some() {
@@ -6566,7 +6978,7 @@ async fn resolve_project_ids_inner(
             cache.insert(canon_key, ids);
         }
     }
-    Ok(ids)
+    Ok(Some((ids, None)))
 }
 
 /// Back-compat wrapper used by tests: resolve without the `default_global`
@@ -7153,6 +7565,7 @@ async fn process_authorized(
             run: env.managed_run.as_deref(),
             agent: env.agent,
             cwd: env.cwd.as_deref(),
+            resolved_cwd: env.managed_cwd.as_deref(),
             native_session: env.session_id.as_deref(),
             session_start: env.event == HookEvent::SessionStart,
             // Claude Code documents `clear` and `resume` separately from
@@ -7446,14 +7859,23 @@ async fn process_authorized(
         };
         let result = state
             .writer
-            .admit_hook_session_event_retained(
+            .admit_hook_session_event_with_options(
                 new_session,
                 sanitized,
                 owner_filter.clone(),
                 ingest_key.clone(),
                 moved_from_cwd.clone(),
                 display_name.clone(),
-                env.ingest_retain,
+                ai_memory_store::HookIngestOptions {
+                    retain_ingest_key: env.ingest_retain,
+                    // Only the double opt-in backstop sets this cap. Other
+                    // Stops can carry error details rather than a reply.
+                    refresh_late_reply: env.assistant_excerpt_cap.is_some()
+                        && !env.consolidate_off
+                        && state.consolidate_on_session_end
+                        && state.consolidator.is_some()
+                        && state.session_consolidation_notify.is_some(),
+                },
             )
             .await;
         match result {
@@ -10299,19 +10721,22 @@ pub(crate) mod tests {
         lineage_session(&state, "writer-x", Some("conv-x"), false).await;
         let id = state
             .writer
-            .insert_manual_handoff(ai_memory_core::NewHandoff {
-                workspace_id: state.workspace_id,
-                project_id: state.project_id,
-                from_session_id: Some(SessionId::from_native("writer-x")),
-                from_agent: AgentKind::ClaudeCode,
-                to_agent: None,
-                cwd: None,
-                summary: "MANUAL_WRAP_UP".into(),
-                open_questions: vec![],
-                next_steps: vec![],
-                files_touched: vec![],
-                owner_user: None,
-            })
+            .insert_manual_handoff(
+                ai_memory_core::NewHandoff {
+                    workspace_id: state.workspace_id,
+                    project_id: state.project_id,
+                    from_session_id: Some(SessionId::from_native("writer-x")),
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: None,
+                    summary: "MANUAL_WRAP_UP".into(),
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    files_touched: vec![],
+                    owner_user: None,
+                },
+                false,
+            )
             .await
             .unwrap();
         let body = lineage_start(&state, &cwd, "reader-y", Some("conv-y")).await;
@@ -12780,15 +13205,113 @@ pub(crate) mod tests {
         );
     }
 
+    fn pending_ledger(messages: &[(&str, String)]) -> PendingManagedContext {
+        let events = messages
+            .iter()
+            .zip(1..)
+            .map(|((kind, content), sequence)| WorkstreamEvent {
+                sequence,
+                event_id: format!("event-{sequence}"),
+                agent: AgentKind::Codex,
+                native_session_id: "native".into(),
+                source_record_id: None,
+                metadata: serde_json::Value::Null,
+                kind: match *kind {
+                    "tool" => WorkstreamEventKind::ToolCall,
+                    "checkpoint" => WorkstreamEventKind::Checkpoint,
+                    "note" => WorkstreamEventKind::Annotation,
+                    _ => WorkstreamEventKind::Message,
+                },
+                role: Some("assistant".into()),
+                content: content.clone(),
+                occurred_at: None,
+            })
+            .collect();
+        PendingManagedContext {
+            run_id: ManagedRunId::new(),
+            notice: None,
+            context: ai_memory_store::ManagedRunContext {
+                run_id: ManagedRunId::new(),
+                workstream_id: ai_memory_core::WorkstreamId::new(),
+                workstream_name: "default".into(),
+                agent: AgentKind::ClaudeCode,
+                native_session_id: None,
+                previous_native_session: None,
+                sync_after: 0,
+                sync_through: 0,
+                context_delivered: false,
+                events,
+            },
+        }
+    }
+
+    /// Claude Code caps the hook response, and a real ledger never fits whole.
+    /// The ending of the last answer is the one thing that may not be dropped.
+    #[test]
+    fn claude_startup_context_trims_the_ledger_to_its_newest_words() {
+        let mut messages = vec![("message", "OLDEST ".repeat(700))];
+        messages.push((
+            "message",
+            format!("{}LAST PARAGRAPH", "detail ".repeat(3_000)),
+        ));
+        messages.extend((0..60).map(|_| ("tool", "cargo test".to_owned())));
+        // Every run ends its import with these two, after the last answer.
+        messages.push((
+            "checkpoint",
+            format!("Branch: topic\n{}", "- src/changed.rs\n".repeat(900)),
+        ));
+        messages.push(("note", "extraction losses ".repeat(40)));
+        let ledger = pending_ledger(&messages);
+        for (handoff, recovery) in [
+            (None, Some("RECOVERY".repeat(300))),
+            (Some("HANDOFF".repeat(685)), Some("RECOVERY".repeat(300))),
+        ] {
+            let output = combine_startup_context(
+                AgentKind::ClaudeCode,
+                Some("PROFILE".repeat(340)),
+                handoff.clone(),
+                None,
+                recovery,
+                Some(&ledger),
+                Some("project brief".repeat(2_000)),
+                Some("INBOX NOTICE".into()),
+            )
+            .unwrap();
+            assert!(output.chars().count() <= CLAUDE_ADDITIONAL_CONTEXT_CHARS);
+            assert!(output.contains("LAST PARAGRAPH"), "{output}");
+            assert!(output.contains("Branch: topic"));
+            assert!(output.contains("Older unseen events did not fit"));
+            assert!(output.contains("INBOX NOTICE"));
+            assert_eq!(output.contains("HANDOFF"), handoff.is_some());
+            assert_eq!(output.contains("PROFILE"), handoff.is_none());
+            assert_eq!(output.matches(UNTRUSTED_HISTORY_START).count(), 1);
+            assert_eq!(output.matches(UNTRUSTED_HISTORY_END).count(), 1);
+        }
+        // Every other harness still gets the whole packet.
+        let output = combine_startup_context(
+            AgentKind::Codex,
+            None,
+            None,
+            None,
+            None,
+            Some(&ledger),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(output.contains("OLDEST") && output.contains("LAST PARAGRAPH"));
+    }
+
     #[test]
     fn claude_startup_context_stays_inline_and_keeps_must_see_notices() {
+        let ledger = pending_ledger(&[("message", "short ledger".into())]);
         let output = combine_startup_context(
             AgentKind::ClaudeCode,
             Some("profile".repeat(300)),
             Some("HANDOFF".repeat(500)),
             Some("handoff notice".into()),
             Some("continuity notice".into()),
-            Some("managed ledger".repeat(2_000)),
+            Some(&ledger),
             Some("project brief".repeat(2_000)),
             Some("INBOX NOTICE".into()),
         )
@@ -12798,7 +13321,7 @@ pub(crate) mod tests {
         assert!(output.contains("HANDOFF"));
         assert!(output.contains("continuity notice"));
         assert!(output.contains("INBOX NOTICE"));
-        assert!(!output.contains("managed ledger"));
+        assert!(output.contains("short ledger"));
         assert!(!output.contains("project brief"));
     }
 
@@ -21209,6 +21732,99 @@ pub(crate) mod tests {
         );
     }
 
+    /// A harness that trusts `$PWD` reports the symlinked path of the checkout
+    /// the run recorded symlink-free. Nothing links such a run beforehand, so
+    /// refusing the spelling refused every event of the conversation.
+    #[tokio::test]
+    async fn managed_run_captures_a_conversation_reported_through_a_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(make_state(&tmp).await);
+        let run = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: "symlink-repo".into(),
+                worktree_fingerprint: "symlink-tree".into(),
+                cwd: "/mnt/data/checkout".into(),
+                agent: AgentKind::AntigravityCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "symlink-test".into(),
+            })
+            .await
+            .unwrap();
+        let item = |event: &str, native: &str, cwd: &str, managed_cwd: &str| HookBatchItem {
+            url: format!(
+                "http://h/hook?event={event}&agent=antigravity-cli&managed_run={}{managed_cwd}",
+                run.run_id
+            ),
+            body: serde_json::json!({
+                "conversationId": native,
+                "workspacePaths": [cwd],
+                "prompt": "through the link",
+            }),
+        };
+        let response = handle_hook_batch(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(vec![
+                // Control: the bare link names no directory the run knows.
+                item(
+                    "user-prompt-submit",
+                    "other-conversation",
+                    "/home/me/checkout",
+                    "",
+                ),
+                item(
+                    "session-start",
+                    "new-conversation",
+                    "/home/me/checkout",
+                    "&managed_cwd=%2Fmnt%2Fdata%2Fcheckout",
+                ),
+                item(
+                    "user-prompt-submit",
+                    "new-conversation",
+                    "/home/me/checkout",
+                    "&managed_cwd=%2Fmnt%2Fdata%2Fcheckout",
+                ),
+                // The recorded spelling is enough on its own: a client that
+                // resolves it to another one (macOS `/var`, Git Bash `/c`)
+                // must not lose an event it could always send.
+                item(
+                    "session-start",
+                    "new-conversation",
+                    "/mnt/data/checkout",
+                    "&managed_cwd=%2Fprivate%2Fcheckout",
+                ),
+            ]),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            ack["results"],
+            serde_json::json!([
+                { "index": 0, "outcome": "dropped_invalid" },
+                { "index": 1, "outcome": "stored" },
+                { "index": 2, "outcome": "stored" },
+                { "index": 3, "outcome": "stored" }
+            ])
+        );
+        assert_eq!(
+            run_native_session(&state, run.run_id).await.as_deref(),
+            Some("new-conversation")
+        );
+    }
+
     #[tokio::test]
     async fn managed_project_id_pins_startup_and_capture_without_accepting_foreign_hooks() {
         let tmp = TempDir::new().unwrap();
@@ -21337,6 +21953,24 @@ pub(crate) mod tests {
                 "{case} captured data before refusal"
             );
         }
+        // A resolved spelling outside the checkout admits nothing, and one
+        // inside it never replaces a missing cwd.
+        for (cwd, resolved) in [
+            (Some("/link/scratch"), "/tmp/foreign"),
+            (Some("/link/scratch"), " "),
+            (None, "/tmp/scratch"),
+        ] {
+            let mut rejected = event("resolved-cwd");
+            rejected.cwd = cwd.map(str::to_owned);
+            rejected.managed_cwd = Some(resolved.into());
+            assert!(
+                process(&state, rejected, Some(alice.clone()), Vec::new())
+                    .await
+                    .is_err(),
+                "{cwd:?} / {resolved:?}"
+            );
+        }
+        assert_eq!(run_native_session(&state, run.run_id).await, None);
         let query = HandoffQuery {
             managed_run: Some(run.run_id.to_string()),
             session_id: Some("pinned-native".into()),
@@ -25827,6 +26461,94 @@ pub(crate) mod tests {
         );
     }
 
+    /// A managed start claims a baton tied to its project and only offers one
+    /// that nothing ties there (#2620): a guessed project, or a row written
+    /// before the guess was recorded. The offer names the id and none of the
+    /// text, and accepting is left to the user.
+    #[tokio::test]
+    async fn managed_start_offers_a_handoff_of_uncertain_origin_instead_of_claiming_it() {
+        const TEXT: &str = "STRAY-TASK-2620";
+        // (recorded guess, cwd, claimed)
+        for (inferred, from_cwd, claimed) in [
+            (Some(true), None, false),
+            (None, None, false),
+            (None, Some("/tmp/elsewhere"), false),
+            (Some(false), None, true),
+            (Some(true), Some("/tmp/scratch/src"), true),
+            (None, Some("/tmp/scratch"), true),
+        ] {
+            // Control: an unmanaged start claims even a guessed baton.
+            let starts: &[bool] = if inferred == Some(true) && !claimed {
+                &[true, false]
+            } else {
+                &[true]
+            };
+            for managed in starts.iter().copied() {
+                let case = format!("{inferred:?} {from_cwd:?} managed={managed}");
+                let tmp = TempDir::new().unwrap();
+                let state = make_state(&tmp).await;
+                let handoff = NewHandoff {
+                    workspace_id: state.workspace_id,
+                    project_id: state.project_id,
+                    from_session_id: None,
+                    from_agent: AgentKind::Codex,
+                    to_agent: None,
+                    cwd: from_cwd.map(Into::into),
+                    summary: TEXT.into(),
+                    open_questions: Vec::new(),
+                    next_steps: Vec::new(),
+                    files_touched: Vec::new(),
+                    owner_user: None,
+                };
+                let id = match inferred {
+                    Some(inferred) => state.writer.insert_manual_handoff(handoff, inferred).await,
+                    None => state.writer.insert_handoff(handoff).await,
+                }
+                .unwrap();
+                let run = state
+                    .writer
+                    .prepare_workstream_run(PrepareWorkstreamRun {
+                        scope_by_id: false,
+                        workspace_id: state.workspace_id,
+                        project_id: state.project_id,
+                        repo_fingerprint: "repo".into(),
+                        worktree_fingerprint: "tree".into(),
+                        cwd: "/tmp/scratch".into(),
+                        agent: AgentKind::ClaudeCode,
+                        automatic_harness: false,
+                        available_agents: Vec::new(),
+                        selection: WorkstreamSelection::Current,
+                        lease_owner: "test".into(),
+                    })
+                    .await
+                    .unwrap();
+                let query = HandoffQuery {
+                    managed_run: managed.then(|| run.run_id.to_string()),
+                    session_id: Some("starting".into()),
+                    ..session_start_query("/tmp/scratch")
+                };
+                let body = fetch_and_accept_handoff_at(
+                    &state,
+                    query,
+                    None,
+                    Vec::new(),
+                    None,
+                    Timestamp::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap_or_default();
+                let claimed = claimed || !managed;
+                assert_eq!(!open_handoff_exists(&state).await, claimed, "{case}");
+                assert_eq!(body.contains(TEXT), claimed, "{case}: {body}");
+                if !claimed {
+                    assert!(body.contains(&id.to_string()), "{case}: {body}");
+                    assert!(body.contains("memory_handoff_list"), "{case}: {body}");
+                }
+            }
+        }
+    }
+
     async fn end_direct_codex_session(
         state: &HookState,
         tmp: &TempDir,
@@ -29036,6 +29758,18 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn managed_session_start_delivers_ledger_and_pending_handoff() {
+        managed_startup_beside_a_handoff(false).await;
+    }
+
+    /// Switching back to a harness resumes a conversation whose session has
+    /// ended. That session may not take the baton (#840), which used to cost it
+    /// the ledger of its own run as well.
+    #[tokio::test]
+    async fn a_resumed_ended_session_gets_its_ledger_and_leaves_the_handoff_open() {
+        managed_startup_beside_a_handoff(true).await;
+    }
+
+    async fn managed_startup_beside_a_handoff(receiver_ended: bool) {
         use ai_memory_core::{NewWorkstreamEvent, WorkstreamEventKind};
         use ai_memory_store::{FinishWorkstreamRun, PrepareWorkstreamRun, WorkstreamSelection};
 
@@ -29100,19 +29834,22 @@ pub(crate) mod tests {
 
         state
             .writer
-            .insert_handoff(NewHandoff {
-                workspace_id: state.workspace_id,
-                project_id: state.project_id,
-                from_session_id: None,
-                from_agent: AgentKind::ClaudeCode,
-                to_agent: None,
-                cwd: None,
-                summary: "HANDOFF-MARKER".to_string(),
-                open_questions: Vec::new(),
-                next_steps: vec!["resume the curated thread".to_string()],
-                files_touched: Vec::new(),
-                owner_user: None,
-            })
+            .insert_manual_handoff(
+                NewHandoff {
+                    workspace_id: state.workspace_id,
+                    project_id: state.project_id,
+                    from_session_id: None,
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: None,
+                    summary: "HANDOFF-MARKER".to_string(),
+                    open_questions: Vec::new(),
+                    next_steps: vec!["resume the curated thread".to_string()],
+                    files_touched: Vec::new(),
+                    owner_user: None,
+                },
+                false,
+            )
             .await
             .unwrap();
 
@@ -29146,6 +29883,22 @@ pub(crate) mod tests {
             aliases: None,
             ..Default::default()
         };
+        if receiver_ended {
+            let id = SessionId::from_native("native-2");
+            let session = NewSession {
+                occurred_at: None,
+                id,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            };
+            state.writer.begin_session(session).await.unwrap();
+            state.writer.end_session(id, None).await.unwrap();
+        }
         let rendered = fetch_and_accept_handoff(&state, query.clone(), None, Vec::new(), None)
             .await
             .unwrap();
@@ -29155,8 +29908,9 @@ pub(crate) mod tests {
             rendered.contains("LEDGER-MARKER"),
             "managed SessionStart must still deliver the workstream ledger: {rendered}"
         );
-        assert!(
+        assert_eq!(
             rendered.contains("HANDOFF-MARKER"),
+            !receiver_ended,
             "the managed ledger must not swallow the pending handoff: {rendered}"
         );
         let linked = state
@@ -29166,7 +29920,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(linked.native_session_id.as_deref(), Some("native-2"));
-        assert!(
+        assert_eq!(
             state
                 .reader
                 .latest_open_handoff(
@@ -29177,14 +29931,15 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap()
-                .is_none(),
+                .is_some(),
+            receiver_ended,
             "a handoff delivered on a managed SessionStart must be marked accepted"
         );
         assert!(
-            fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            !fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
                 .await
                 .unwrap()
-                .is_none(),
+                .is_some_and(|again| again.contains("LEDGER-MARKER")),
             "the combined handoff and managed packet must be delivered only once"
         );
     }
@@ -35835,6 +36590,82 @@ pub(crate) mod tests {
         assert!(public.tools[0].name.chars().count() <= 64);
     }
 
+    /// A metadata-only event still carries the token calls the client read
+    /// before it, and the client does not send them again. Both rebuilds keep
+    /// the counts and nothing else (#3261).
+    #[tokio::test]
+    async fn metadata_only_events_keep_token_calls_without_their_undeclared_fields() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let calls = |id: &str| {
+            serde_json::json!([
+                {
+                    "call_id": id, "model": "fixture-model",
+                    "input_tokens": 40, "output_tokens": 10,
+                    "cache_read_tokens": 60, "cache_write_tokens": 0,
+                    "command": "SENTINEL_SECRET",
+                    "context": {
+                        "turn_id": "turn-1", "response_id": id, "recorded_at": null,
+                        "tool_input": "SENTINEL_SECRET",
+                        "tools": [{
+                            "id": "call-1", "name": "Bash", "relation": "turn",
+                            "is_error": null, "arguments": "SENTINEL_SECRET",
+                        }],
+                    },
+                },
+                "SENTINEL_SECRET",
+                {"call_id": "SENTINEL_SECRET"},
+            ])
+        };
+        let client_stripped = serde_json::json!({
+            "session_id": "metadata-usage",
+            "tool_family": "non-file", "tool_name": "non-file", "tool_call_id": "call-1",
+            "tool_input": {"command": "SENTINEL_SECRET"},
+            "_ai_memory_capture": capture_protocol("metadata-only", "active", "non-file", 0, "extracted"),
+            "_ai_memory_usage_calls": calls("resp-client"),
+        });
+        let server_stripped = serde_json::json!({
+            "session_id": "metadata-usage",
+            "tool_name": "Write", "tool_input": {"file_path": "/repo/real.txt"},
+            "tool_response": "SENTINEL_SECRET",
+            "_ai_memory_capture": capture_protocol("keep", "invalid", "file", 1, "extracted"),
+            "_ai_memory_usage_calls": calls("resp-server"),
+        });
+        for body in [client_stripped, server_stripped] {
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "post-tool-use".into(),
+                    agent: Some("codex".into()),
+                    ..Default::default()
+                },
+                body,
+            );
+            let env = inspect_capture_envelope(env).unwrap();
+            assert_eq!(
+                env.raw["_ai_memory_capture"]["disposition"],
+                "metadata-only"
+            );
+            assert!(!env.raw.to_string().contains("SENTINEL_SECRET"));
+            process(&state, env, None, Vec::new()).await.unwrap();
+        }
+        let report = state
+            .reader
+            .token_usage_report(
+                state.workspace_id,
+                state.project_id,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.call_count, report.input, report.output),
+            (2, 80, 20)
+        );
+        let mut ids: Vec<_> = report.calls.iter().map(|c| c.call_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["resp-client", "resp-server"]);
+    }
+
     #[tokio::test]
     async fn live_token_calls_update_open_sessions_without_an_end_event() {
         let tmp = TempDir::new().unwrap();
@@ -37966,3 +38797,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "session_end_equivalence.rs"]
 mod session_end_equivalence;
+
+#[cfg(test)]
+#[path = "late_stop.rs"]
+mod late_stop;

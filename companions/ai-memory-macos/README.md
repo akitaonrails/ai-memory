@@ -43,6 +43,10 @@ Drag the `.app` to `/Applications` for a stable LaunchAgent path. Notarization, 
 
 1. Open the app (menu bar extra; no Dock icon).
 2. **Install & Start Server** runs the bundled `ai-memory init` if `config.toml` is missing, renders the existing launchd template, and `launchctl bootstrap`s `com.github.akitaonrails.ai-memory`.
+   Before a first install the menu says that the first start downloads the local
+   embedding model (about 87 MB from huggingface.co). To turn that off, run
+   `"/Applications/AI Memory.app/Contents/Resources/runtime/ai-memory" init`, set
+   `embedding_provider = "none"` in the `config.toml` it writes, then install.
 3. The status item turns green when `GET /admin/status` succeeds.
 4. **Open Web UI**, **Show Status…** (bundled `ai-memory status`), **Open
    Config**, **Open Data Directory**, **Open Logs**. CLI output and diagnostics

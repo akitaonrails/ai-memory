@@ -55,7 +55,7 @@ const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message", "prompt_re
 /// The raw field that carries the assistant's final message for `(agent, event)`,
 /// or `None` when the pair has no verified assistant-message field.
 ///
-/// Closed table: Claude Code, Codex, OpenCode, Pi, and Antigravity CLI support
+/// Closed table: Claude Code, Codex, OpenCode, Pi, OMP, Junie, and Antigravity CLI support
 /// `Stop` capture. Extend deliberately — a new entry opts an agent/event into
 /// capture and MUST have its field name present in [`ASSISTANT_MESSAGE_FIELDS`]
 /// so the strip covers it (enforced by `closed_table_fields_are_all_stripped`).
@@ -71,6 +71,7 @@ const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message", "prompt_re
 /// through the native `ai-memory hook --agent pi --capture-assistant` under the
 /// same `last_assistant_message` spelling, so the Rust sanitizer boundary runs
 /// before the text reaches the wire (#2240). No new strip field is needed.
+/// OMP uses the same native path for the current turn's visible text (#3128).
 ///
 /// Antigravity CLI (`agy` 1.5+) also carries no reply field on its `Stop`
 /// payload; the native hook reads the turn's final `PLANNER_RESPONSE.content`
@@ -84,6 +85,7 @@ pub fn assistant_message_field(agent: AgentKind, event: HookEvent) -> Option<&'s
             AgentKind::ClaudeCode
             | AgentKind::Codex
             | AgentKind::OpenCode
+            | AgentKind::Omp
             | AgentKind::Pi
             | AgentKind::AntigravityCli
             | AgentKind::Junie,
@@ -282,9 +284,7 @@ pub fn strip_assistant_message_raw(raw: &mut serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
-    /// Only Claude Code, Codex, OpenCode, and Pi Stop are capture candidates;
-    /// every other agent/event pair across the full agent surface must return
-    /// `None`.
+    /// Adding an agent must not implicitly allow other lifecycle events.
     #[test]
     fn only_supported_stop_events_are_capture_candidates() {
         let events = [
@@ -308,6 +308,7 @@ mod tests {
                     AgentKind::ClaudeCode
                         | AgentKind::Codex
                         | AgentKind::OpenCode
+                        | AgentKind::Omp
                         | AgentKind::Pi
                         | AgentKind::AntigravityCli
                         | AgentKind::Junie
@@ -612,6 +613,34 @@ mod tests {
             env.raw.get(ASSISTANT_MARKER_KEY).is_none(),
             "marker persisted"
         );
+    }
+
+    #[test]
+    fn omp_stop_requires_both_opt_ins_and_preserves_the_session() {
+        let mut raw = serde_json::json!({
+            "sessionID": "omp-session",
+            "last_assistant_message": "final answer",
+        });
+        assert!(transform_for_client(&mut raw, AgentKind::Omp, HookEvent::Stop).captured);
+        assert!(raw.get("last_assistant_message").is_none());
+        for (client, server) in [(false, true), (true, false), (true, true)] {
+            let mut env = HookEnvelope::from_query_and_body(
+                crate::payload::HookQuery {
+                    agent: Some("omp".into()),
+                    event: "stop".into(),
+                    capture_assistant: client.then(|| "1".into()),
+                    ..Default::default()
+                },
+                raw.clone(),
+            );
+            apply_assistant_backstop(&mut env, server, ASSISTANT_EXCERPT_MAX_BYTES);
+            assert_eq!(env.raw["sessionID"], "omp-session");
+            assert!(env.raw.get(ASSISTANT_MARKER_KEY).is_none());
+            assert_eq!(
+                env.body_excerpt.as_deref(),
+                (client && server).then_some("final answer")
+            );
+        }
     }
 
     #[test]

@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 128);
+        assert_eq!(version, 131);
         run(&mut conn).unwrap();
     }
 
@@ -525,6 +525,172 @@ mod tests {
             );
             assert_eq!(result.is_ok(), accepted, "{value}");
         }
+    }
+
+    /// V131 lists either side of a mailbox newest first straight from an
+    /// index, whatever the state, and keeps the mail already there. Listing
+    /// pending mail must not move to the new indexes.
+    #[test]
+    fn v131_lists_mailbox_history_without_sorting_it() {
+        use ai_memory_core::MessageBox;
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 130).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'w',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'p',1);",
+        )
+        .unwrap();
+        for (id, state) in [(1_u8, "pending"), (2, "claimed"), (3, "cancelled")] {
+            conn.execute(
+                "INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,\
+                     to_workspace_id,to_project_id,body,state,created_at) \
+                 VALUES(?1,zeroblob(16),zeroblob(16),'codex',zeroblob(16),zeroblob(16),'b',?2,7)",
+                rusqlite::params![[id; 16], state],
+            )
+            .unwrap();
+        }
+        let list = |conn: &Connection, prefix: &str, mailbox| -> (Vec<Vec<u8>>, Vec<String>) {
+            let sql = crate::dashboard::message_history_sql(mailbox);
+            let zero = [0_u8; 16];
+            let binds = rusqlite::params![zero, zero, 50, 0, None::<&str>, None::<i64>];
+            let ids = conn
+                .prepare(&sql)
+                .unwrap()
+                .query_map(binds, |r| r.get("id"))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = conn
+                .prepare(&format!("{prefix} {sql}"))
+                .unwrap()
+                .query_map(binds, |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (ids, plan)
+        };
+        let explain = "EXPLAIN QUERY PLAN";
+        let sorts = |plan: &[String]| plan.iter().any(|step| step.contains("TEMP B-TREE"));
+        let before = list(&conn, explain, MessageBox::Inbox);
+        assert!(sorts(&before.1), "{:?}", before.1);
+        run(&mut conn).unwrap();
+        for (mailbox, index) in [
+            (MessageBox::Inbox, "idx_agent_messages_inbox_history"),
+            (MessageBox::Outbox, "idx_agent_messages_outbox_history"),
+        ] {
+            let (ids, plan) = list(&conn, explain, mailbox);
+            assert_eq!(ids, [vec![3; 16], vec![2; 16], vec![1; 16]]);
+            assert!(!sorts(&plan), "{plan:?}");
+            assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+            // Without the state in the index, a view of one state opens every
+            // message of the project to test it.
+            let last: String = conn
+                .query_row(
+                    "SELECT name FROM pragma_index_info(?1) ORDER BY seqno DESC LIMIT 1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(last, "state", "{index}");
+        }
+        assert_eq!(list(&conn, explain, MessageBox::Inbox).0, before.0);
+        // Pending mail keeps the partial index: the new ones span the history.
+        for (mailbox, index) in [
+            (MessageBox::Inbox, "INDEX idx_agent_messages_inbox ("),
+            (MessageBox::Outbox, "INDEX idx_agent_messages_outbox ("),
+        ] {
+            for (claimable, after) in [(false, false), (false, true), (true, false), (true, true)] {
+                let sql = crate::reader::message_page_sql(mailbox, 50, claimable, after);
+                let mut stmt = conn.prepare(&format!("{explain} {sql}")).unwrap();
+                // The plan needs no values, so every parameter stays unbound.
+                let plan: Vec<String> = stmt
+                    .raw_query()
+                    .mapped(|r| r.get(3))
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+            }
+        }
+    }
+
+    /// V130 adds the empty OAuth tables, and a key-method grant must name its
+    /// credential (and a password grant must not).
+    #[test]
+    fn v130_adds_oauth_tables_over_v129() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 129).unwrap();
+        run(&mut conn).unwrap();
+        for table in ["oauth_codes", "oauth_grants", "oauth_tokens"] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        conn.execute_batch("INSERT INTO users(id,username,created_at) VALUES(zeroblob(16),'u',1);")
+            .unwrap();
+        let grant = |method: &str, credential: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO oauth_grants(id,user_id,client_id,resource,scope,method,\
+                     api_credential_id,created_at) \
+                     VALUES(randomblob(16),zeroblob(16),'c','r','mcp','{method}',{credential},1)"
+                ),
+                [],
+            )
+        };
+        assert!(grant("api_key", "NULL").is_err());
+        assert!(grant("password", "zeroblob(16)").is_err());
+        assert!(grant("password", "NULL").is_ok());
+        // The prune on every issue and the cascade deletes run on the writer
+        // thread; each must use an index, not scan every row ever issued.
+        for statement in [
+            "DELETE FROM oauth_codes WHERE used_at IS NULL AND expires_at < 1",
+            "DELETE FROM oauth_tokens WHERE expires_at < 1",
+            "DELETE FROM oauth_codes WHERE user_id = zeroblob(16) \
+             AND method = 'password' AND used_at IS NULL",
+            "DELETE FROM oauth_codes WHERE api_credential_id = zeroblob(16) AND used_at IS NULL",
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH") && step.contains("INDEX idx_oauth_")),
+                "{statement}: {plan:?}"
+            );
+        }
+    }
+
+    /// V129 leaves every existing baton open with an unrecorded origin: NULL,
+    /// neither "named" nor "guessed", so an upgrade claims nothing (#2620).
+    #[test]
+    fn v129_leaves_existing_handoffs_open_with_an_unrecorded_origin() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 128).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO handoffs(id,workspace_id,project_id,from_agent,summary,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex','old','open',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let row: (String, Option<bool>) = conn
+            .query_row("SELECT state, scope_inferred FROM handoffs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("open".into(), None));
+        assert!(
+            conn.execute("UPDATE handoffs SET scope_inferred = 2", [])
+                .is_err()
+        );
     }
 
     /// V128 adds `to_environment` without addressing existing mail: a message

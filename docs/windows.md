@@ -147,6 +147,9 @@ In this mode, the PowerShell wrapper runs the Linux container but tells
 the CLI to render hook commands for the native Windows agent:
 
 - Config files are written through the mounted Windows home directory.
+- The wrapper maps working directories and agent paths under your home
+  to `/host-home` even when Windows supplies an 8.3 short name. The agent
+  directory (for example, `CODEX_HOME`) can still be missing.
 - Hook scripts are staged under `$HOME\.local\share\ai-memory\hooks\`.
 - Local supported profiles default to host-native commands. Claude Code may use
   its exec form (`command` executable + `args` argv array), while other agents
@@ -345,17 +348,19 @@ E](#scenario-e-keep-the-server-running-native-windows-service).
 
 ### If Smart App Control blocks `ai-memory.exe`
 
-Release binaries are not Authenticode-signed yet (see the code-signing item
-under [the exit criteria](#support-tier-experimental--supported-exit-criteria)).
-Smart App Control decides on an unsigned executable from Microsoft's cloud
+The release pipeline can ship an Authenticode-signed `ai-memory.exe`, with
+SignPath Foundation as the publisher (see the code-signing item under
+[the exit criteria](#support-tier-experimental--supported-exit-criteria)), and
+signed releases start once the Foundation issues its certificate. Releases up
+to and including 3.8.3 are unsigned. Smart App Control decides on an unsigned executable from Microsoft's cloud
 reputation for that file, so it can start blocking a binary that ran the day
 before. The block shows up as Code Integrity events 3033 and 3077 under
 `Microsoft-Windows-CodeIntegrity/Operational` with status `0xC0E90002`. A
 server that is already running keeps serving; every new `ai-memory.exe`
 process (the CLI, native hooks, a scheduled `backup`) fails to start.
 
-There is no publisher to check on an unsigned file. What you can check is
-that the zip is the one the release published:
+A signed file shows its publisher in `Get-AuthenticodeSignature`; an unsigned
+one has none. For any release you can check that the zip is the one the release published:
 
 ```powershell
 $Zip = "$env:TEMP\ai-memory.zip"   # the ai-memory-windows-x86_64.zip you installed from
@@ -368,9 +373,17 @@ $Expected = ((Get-Content "$Zip.sha256" -Raw) -split '\s+')[0]
 
 Smart App Control has no per-app exception. Short of turning it off, run
 ai-memory inside WSL2 ([Scenario A](#scenario-a-everything-inside-wsl2)),
-where the Linux binary is not evaluated by Windows Code Integrity. Signed
-Windows releases are tracked in
-[#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
+where the Linux binary is not evaluated by Windows Code Integrity.
+
+Windows releases will be signed through SignPath Foundation from the first
+release after its certificate is issued. The [code signing policy](code-signing-policy.md) has the details, and
+[#2772](https://github.com/akitaonrails/ai-memory/issues/2772) tracks it. Microsoft
+says Smart App Control lets an app it has no verdict on run when a
+[certificate authority in its Trusted Root Program](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview)
+issued the signing certificate. SmartScreen can still
+[warn about a newly signed file](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+until it builds up reputation. The `build.rs` helper executables Cargo emits
+when you build from source stay unsigned (see Scenario D).
 
 ## Scenario D: Native Windows Source Build
 
@@ -489,16 +502,15 @@ ending in `service-host`) and its `--data-dir` is the data dir being
 uninstalled; a value someone else put under the same name, or the entry of
 another install, is left in place.
 
-`setup` and `uninstall` read and write the value through the registry API
-rather than running `reg.exe`. Endpoint protection that watches for
-persistence (Bitdefender's Advanced Threat Control, for one) treats an
-unsigned program running `reg.exe add` on the `Run` key as malicious and
-quarantines it (#1280).
+`setup` and `uninstall` read and write the value through the registry API;
+they do not run `reg.exe`. Earlier builds ran `reg.exe add` on the `Run` key,
+and Bitdefender's Advanced Threat Control quarantined the unsigned
+`ai-memory.exe` after it (#1280).
 
-Stopping the host avoids `taskkill` for the same reason. `setup` and
-`uninstall` write `<data dir>\service-host.stop`; the host checks for it
-four times a second, kills the server through the process handle it already
-holds, and exits. Only when the host has not exited after ten seconds (a host
+To stop the host, `setup` and `uninstall` write
+`<data dir>\service-host.stop`; the host checks for it four times a second,
+kills the server through the process handle it already holds, and exits, so
+normally no `taskkill` runs. Only when the host has not exited after ten seconds (a host
 started by an older binary, or a hung one), or when the server outlived its
 host, do they fall back to `taskkill /T /F` on the recorded process ids,
 after checking that each id still belongs to the same ai-memory process.
@@ -515,21 +527,25 @@ service through WinSW, below, and pass `--no-service` to `setup`.
 ### Antivirus / EDR
 
 Behaviour-based endpoint protection watches for programs that make
-themselves start at logon, and `ai-memory.exe` is unsigned. Bitdefender's
+themselves start at logon, and `ai-memory.exe` is unsigned in releases up to
+3.8.3. Bitdefender's
 Advanced Threat Control has quarantined it after `setup` wrote the logon
 entry ([#1280](https://github.com/akitaonrails/ai-memory/issues/1280)).
-`setup` avoids the signals known to weigh in that decision:
+If you or your administrator are deciding whether to allow it, this is what
+`setup` does to keep the server running:
 
-- It writes and reads the `Run` value through the registry API. It never
-  runs `reg.exe add` on the `Run` key.
+- It writes and reads one `Run` value, `ai-memory`, through the registry API.
+  It does not run `reg.exe add` on the `Run` key.
 - The value holds plain paths, without the `\\?\` prefix a canonical path
-  carries.
-- Stopping the host is cooperative (#1300): the host stops the server through
-  a request file in the data dir, as described above, and `taskkill` runs
-  only as the fallback for a host that does not answer.
+  carries. It names the `ai-memory.exe` you ran, the data dir and the config
+  file.
+- To stop the host, it writes a request file in the data dir, as described
+  above (#1300). It runs `taskkill` only as the fallback for a host that does
+  not answer.
 
-That lowers the odds but guarantees nothing; a product can still flag an
-unsigned binary on its own rules.
+A security product may still flag the program, because it starts itself at logon
+(and, while releases are unsigned, because it is unsigned), and each product applies its own rules. Pass
+`--no-service` to `setup` if you do not want the logon entry.
 
 **How to tell.** A quarantine removes `ai-memory.exe` and leaves the `Run`
 value behind. The server then never starts at logon, and the hooks keep
@@ -940,16 +956,18 @@ from what the repository actually ships today.
   because each new Windows path-, lock-, or git-touching change is expected to
   add its own `#[cfg(windows)]` regression before promotion.
 
-- **`.exe` code-signing: deferred-pending-policy.** Release binaries and the
-  `build.rs` helper executables Cargo emits are unsigned. On machines enforcing
-  **App Control for Business** or **Smart App Control**, unsigned binaries run
-  from user-writable directories are blocked. This is the `os error 4551`
-  build failure documented in Scenario D, and it can equally block an unsigned
-  released `ai-memory.exe`. Signing needs a code-signing certificate and a
-  decision on how its private material is held as a CI secret (and rotated).
-  Both are maintainer/policy calls, so this item is deferred until that
-  decision is made; it is a blocker for a frictionless Supported experience on
-  Application-Control-enforced fleets.
+- **`.exe` code-signing: ready, waiting on the certificate.** The release
+  pipeline signs `ai-memory.exe` through SignPath Foundation, whose private
+  key stays in SignPath's hardware module, so CI holds only an API token.
+  Signed releases start once the Foundation issues its certificate; releases
+  up to and including 3.8.3 are unsigned. The `build.rs` helper
+  executables Cargo emits when building from source remain unsigned. On
+  machines enforcing **App Control for Business** or **Smart App Control**,
+  unsigned binaries run from user-writable directories are blocked; this is the
+  `os error 4551` build failure documented in Scenario D. SmartScreen may still
+  warn about a newly signed file until reputation builds. The
+  [code signing policy](code-signing-policy.md) and the
+  [CI design](design-windows-code-signing.md) describe the setup.
 
 - **Native `ai-memory upgrade` path: done.** `ai-memory upgrade` upgrades a
   writable native install in place (#801, #802): it verifies the
@@ -959,8 +977,7 @@ from what the repository actually ships today.
   Files) still upgrades through the manual download/extract sequence.
 
 Promotion to Supported is the maintainer's decision once the in-progress items
-are closed and the deferred code-signing policy is resolved (or explicitly
-accepted as out of scope for the tier).
+are closed.
 <!-- END: windows-tier-exit-criteria -->
 
 ## Current Harness Caveats

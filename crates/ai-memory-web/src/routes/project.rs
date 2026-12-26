@@ -26,8 +26,8 @@ const MAILBOX_LIMIT: usize = 5;
 /// Recent sessions listed on the project page.
 const SESSION_LIMIT: usize = 20;
 
-/// Sidebar bucket for pages directly under the wiki root.
-const ROOT_FOLDER: &str = "(root)";
+/// Sidebar label for pages directly under the wiki root.
+const ROOT_FOLDER_LABEL: &str = "(root)";
 
 /// Pages listed per sidebar folder before "View all".
 const FOLDER_PREVIEW: usize = 5;
@@ -197,22 +197,10 @@ async fn render(
     // bundle indexes) than curated knowledge; listing them as peers
     // buried the concepts/decisions/rules a human actually opens this
     // UI for.
-    let mut knowledge_map: BTreeMap<String, Vec<(Option<Timestamp>, PageRow)>> = BTreeMap::new();
-    let mut system_map: BTreeMap<String, Vec<(Option<Timestamp>, PageRow)>> = BTreeMap::new();
+    let mut knowledge_map = BTreeMap::<_, Vec<_>>::new();
+    let mut system_map = BTreeMap::<_, Vec<_>>::new();
     for p in &pages {
-        let folder = p
-            .path
-            .split('/')
-            .next()
-            .and_then(|seg| {
-                // Only treat it as a folder prefix if there's a slash in the path.
-                if p.path.contains('/') {
-                    Some(seg.to_owned())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| ROOT_FOLDER.to_owned());
+        let folder = p.path.split_once('/').map(|(name, _)| name);
         let map = if is_system_page(&p.path) {
             &mut system_map
         } else {
@@ -330,7 +318,7 @@ async fn render(
 /// Turn grouped pages into sidebar folders: newest first, capped at
 /// `FOLDER_PREVIEW`, each linked to its namespace listing.
 fn to_folders(
-    map: BTreeMap<String, Vec<(Option<Timestamp>, PageRow)>>,
+    map: BTreeMap<Option<&str>, Vec<(Option<Timestamp>, PageRow)>>,
     workspace: &str,
     project: &str,
 ) -> Vec<Folder> {
@@ -338,9 +326,8 @@ fn to_folders(
         .map(|(name, mut rows)| {
             rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
             let total = rows.len();
-            // `(root)` has no namespace URL to hold the rest, so it lists all.
-            let href =
-                (name != ROOT_FOLDER).then(|| page_href(workspace, project, &format!("{name}/")));
+            // Top-level pages have no namespace URL to hold the rest.
+            let href = name.map(|name| page_href(workspace, project, &format!("{name}/")));
             let keep = if href.is_some() {
                 FOLDER_PREVIEW
             } else {
@@ -350,7 +337,7 @@ fn to_folders(
                 href,
                 total,
                 pages: rows.into_iter().take(keep).map(|(_, row)| row).collect(),
-                name,
+                name: name.unwrap_or(ROOT_FOLDER_LABEL).to_owned(),
             }
         })
         .collect()

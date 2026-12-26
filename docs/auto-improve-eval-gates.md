@@ -40,7 +40,9 @@ language scores the same):
 - no upper-case `TODO`/`TBD` placeholder — a hard failure, not a deduction; the
   Portuguese word "todo" in prose is not a placeholder;
 - for `procedures/`, a `##` section and a list of steps;
-- for `_rules/`, text beyond the heading, within 2,400 characters.
+- for `_rules/`, text beyond the heading, within 2,400 characters. A line
+  starting with an issue reference (`#123`) or a hashtag (`#release`)
+  counts as text.
 
 A proposal passes at `score_after >= 0.70` and no lower than `score_before`.
 `eval_results` records `checker_name = "builtin:structure"` and an invocation

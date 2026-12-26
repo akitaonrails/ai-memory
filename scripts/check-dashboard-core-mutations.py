@@ -35,8 +35,8 @@ CASES = [
     {
         "name": "advance-usage-before-enqueue", "file": "crates/ai-memory-cli/src/commands/hook.rs",
         "start": "        if !antigravity_turn_only {", "end": "        if let Some(prompts) = antigravity_prompts",
-        "before": "let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))",
-        "after": "let queued = { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }",
+        "before": "let queued = match hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))",
+        "after": "let queued = match { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }",
         "command": ["cargo", "test", "-p", "ai-memory-cli", "--test", "suite", "native_hook_recovers_a_response_backlog_and_does_not_advance_on_spool_failure"],
     },
     {
@@ -60,7 +60,7 @@ CASES = [
     },
     {
         "name": "ignore-message-state-before-pagination", "file": "crates/ai-memory-store/src/dashboard.rs",
-        "start": "pub async fn message_history_filtered(", "end": "/// Read this session",
+        "start": "fn message_history_sql(", "end": "impl ReaderPool {",
         "before": "(?5 IS NULL OR state=?5)", "after": "(?5 IS NULL OR ?5 IS NOT NULL)",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_pending_mail_is_filtered_before_history_pagination"],
     },
@@ -111,8 +111,8 @@ CASES = [
     {
         "name": "edit-mail-with-read-only-sender", "file": "crates/ai-memory-web/src/routes/inbox.rs",
         "start": "async fn editable_message(", "end": "/// Take a queued message",
-        "before": "&origin.project_name,\n        writer.caller,\n        ProjectAccess::Write",
-        "after": "&origin.project_name,\n        writer.caller,\n        ProjectAccess::Read",
+        "before": "message.origin.from_project_id,\n        writer.caller,\n        ProjectAccess::Write",
+        "after": "message.origin.from_project_id,\n        writer.caller,\n        ProjectAccess::Read",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_edit_needs_write_access_to_the_sender_project_too"],
     },
     {

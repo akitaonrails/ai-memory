@@ -483,8 +483,7 @@ async fn stage_then_swap(
         let source = std::fs::read_to_string(staging.join(CONFIG_FILE))
             .context(i18n.text("cli-restore-reading-backup-config"))?;
         // Parser errors can include the input line and its credentials.
-        source
-            .parse::<toml_edit::DocumentMut>()
+        crate::config::validate_toml_syntax(&source)
             .map_err(|_| anyhow::anyhow!(i18n.text("cli-restore-backup-config-invalid-toml")))?;
     }
 
@@ -1660,6 +1659,29 @@ mod tests {
         );
         // The swapped-in store is the migrated one and opens cleanly in place.
         drop(Store::open(data.path()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_toml_1_1_that_the_config_loader_cannot_read() {
+        let data = tempfile::TempDir::new().unwrap();
+        seed_live_data(data.path());
+        let scratch = tempfile::TempDir::new().unwrap();
+        let db = migrated_sqlite_bytes();
+        let from = write_tarball(
+            scratch.path(),
+            "inline-table.tar.gz",
+            &gz_tarball(&[
+                ("wiki/default/project/notes/new.md", b"new page"),
+                ("db/memory.sqlite", db.as_slice()),
+                ("config.toml", b"server = {\n}\n"),
+            ]),
+        );
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        let error = restore_data_dir(&i18n, data.path(), &from, true, true)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("the backup's config.toml is not valid TOML"));
+        assert_live_data_untouched(data.path());
     }
 
     #[tokio::test]

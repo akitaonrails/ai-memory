@@ -39,6 +39,15 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
                 "--concurrency",
                 "1",
                 "--candidate",
+                "--candidate-embeddings",
+                "local",
+                "--candidate-local-reranker",
+                "--candidate-server-env",
+                "AI_MEMORY_RERANKER=",
+                "--candidate-server-env",
+                "AI_MEMORY_EMBEDDING_PROVIDER=local",
+                "--candidate-server-env",
+                "AI_MEMORY_EMBEDDING_PROVIDER=none",
                 "--candidate-server-env",
                 "AI_MEMORY_INGEST__DROP_EVENTS=user-prompt,stop",
             ])
@@ -73,8 +82,16 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
     let report = run(false);
     let baseline = &report["baseline"];
     let candidate = &report["candidate"];
+    assert_eq!(candidate["mode"], "zero-llm");
+    assert!(candidate.get("embedding_cache").is_none());
     assert_eq!(baseline["slices"]["overall"]["hit_at"]["10"], 1.0);
     assert_eq!(candidate["slices"]["overall"]["hit_at"]["10"], 0.0);
+    assert!(
+        candidate["config"]
+            .as_str()
+            .unwrap()
+            .starts_with("embeddings=none reranker=off ")
+    );
     assert!(
         candidate["config"]
             .as_str()
@@ -310,6 +327,8 @@ fn the_harness_scores_a_tiny_sample_end_to_end() {
     // The R2 triple lands next to accuracy.
     assert!(report["slices"]["overall"]["latency_p50_ms"].is_number());
     assert!(report["slices"]["overall"]["context_tokens_mean"].is_number());
+    assert!(report["slices"]["overall"]["top_five_context_tokens_mean"].is_number());
+    assert!(report["per_question"][0]["top_five_context_tokens"].is_number());
     // Provenance that makes a published number auditable.
     assert!(report["commit"].as_str().unwrap().len() >= 7);
     assert!(
@@ -378,6 +397,7 @@ fn the_ab_path_reports_a_zero_delta_for_identical_configs() {
     }
     assert_eq!(delta["context_tokens_mean"], 0.0);
     assert_eq!(delta["context_tokens_median"], 0.0);
+    assert_eq!(delta["top_five_context_tokens_mean"], 0.0);
     assert!(run_dir.join("report.md").exists());
 }
 
@@ -431,4 +451,12 @@ fn coding_corpus_replays_offline_with_identical_ab_results() {
     }
     assert_eq!(report["delta"]["context_tokens_mean"], 0.0);
     assert_eq!(report["delta"]["context_tokens_median"], 0.0);
+    // A missing metric serializes to nothing, so a zero here also proves both
+    // sides measured it.
+    assert_eq!(report["delta"]["top_five_context_tokens_mean"], 0.0);
+    for question in report["baseline"]["per_question"].as_array().unwrap() {
+        let top_five = question["top_five_context_tokens"].as_u64().unwrap();
+        assert!(top_five > 0);
+        assert!(top_five <= question["context_tokens"].as_u64().unwrap());
+    }
 }

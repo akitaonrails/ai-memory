@@ -966,6 +966,22 @@ pub(crate) fn resolve_project_name_for_write(
     })
 }
 
+/// The canonical name a marker-alias match is promoted to on capture, if any.
+/// Shared with the read-only scope lookup (#3144).
+pub(crate) fn alias_promotion_target(
+    matched: &crate::project_coordinates::ProjectCoordinateMatch,
+    canonical: &str,
+    repository: &ai_memory_core::repository_identity::RepositoryIdentity,
+) -> Option<String> {
+    let derived_canonical = ai_memory_core::repository_identity::path_style_name(repository)
+        .as_deref()
+        == Some(canonical);
+    derived_canonical
+        .then(|| crate::project_coordinates::promotion_target(matched, canonical))
+        .flatten()
+        .map(str::to_owned)
+}
+
 pub(crate) fn resolve_project_aliases_for_write(
     conn: &mut Connection,
     workspace_id: &ai_memory_core::WorkspaceId,
@@ -997,13 +1013,7 @@ pub(crate) fn resolve_project_aliases_for_write(
         .authorize(crate::ProjectAccess::Write)
         .map_err(|error| StoreError::Forbidden(error.message()))?;
     }
-    let derived_canonical = ai_memory_core::repository_identity::path_style_name(repository)
-        .as_deref()
-        == Some(canonical);
-    let promote_to = derived_canonical
-        .then(|| crate::project_coordinates::promotion_target(&matched, canonical))
-        .flatten()
-        .map(str::to_owned);
+    let promote_to = alias_promotion_target(&matched, canonical, repository);
     let promoted_from = if let Some(canonical) = promote_to {
         rename_project_in_tx(
             &tx,
@@ -1049,6 +1059,206 @@ fn insert_project_with_identityless_name(
         ],
     )?;
     Ok(id)
+}
+
+/// What [`resolve_project_by_identity`] will do, decided without writing.
+///
+/// The read-only scope lookup (`GET /scope`, #3144) reports the project a
+/// capture would route to from this same plan, so the two cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdentityPlan {
+    /// A project already carries the identity. `rename_to` is the canonical
+    /// name it is promoted to, decided after write authorization.
+    Matched {
+        id: ai_memory_core::ProjectId,
+        current_name: String,
+        rename_to: Option<String>,
+    },
+    /// The candidate carries no identity and the caller may write to it: it
+    /// takes the identity, and `rename_to` is any canonical-name promotion.
+    Claim {
+        id: ai_memory_core::ProjectId,
+        current_name: String,
+        rename_to: Option<String>,
+    },
+    /// The candidate carries no identity and the caller may not write to it.
+    Unclaimed {
+        id: ai_memory_core::ProjectId,
+        current_name: String,
+    },
+    /// Nothing matches: a project named `name` is created.
+    Create { name: String },
+    /// The candidate holds another identity: a project named `name` is created.
+    Split { name: String },
+}
+
+impl IdentityPlan {
+    /// The project and the name it will carry once the plan has run, when the
+    /// plan keeps an existing project; `None` when it would create one.
+    pub(crate) fn existing(self) -> Option<(ai_memory_core::ProjectId, String)> {
+        match self {
+            Self::Matched {
+                id,
+                current_name,
+                rename_to,
+            }
+            | Self::Claim {
+                id,
+                current_name,
+                rename_to,
+            } => Some((id, rename_to.unwrap_or(current_name))),
+            Self::Unclaimed { id, current_name } => Some((id, current_name)),
+            Self::Create { .. } | Self::Split { .. } => None,
+        }
+    }
+}
+
+/// Decide [`resolve_project_by_identity`]'s outcome on `conn` without writing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_identity_resolution(
+    conn: &Connection,
+    workspace_id: &ai_memory_core::WorkspaceId,
+    identity: &ai_memory_core::repository_identity::RepositoryIdentity,
+    style: ai_memory_core::repository_identity::IdentityStyle,
+    promote: bool,
+    name: &str,
+    candidate: Option<ai_memory_core::ProjectId>,
+    creator: Option<ai_memory_core::UserId>,
+) -> StoreResult<IdentityPlan> {
+    let name_is_free = |name: &str| -> StoreResult<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM projects WHERE workspace_id = ?1 AND name = ?2",
+                params![workspace_id.as_bytes(), name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_none())
+    };
+    let canonical_name_available = |name: &str| -> StoreResult<bool> {
+        for (column, index) in [
+            ("name", "sqlite_autoindex_projects_2"),
+            ("canonical_name", "idx_projects_canonical_name"),
+        ] {
+            let sql = format!(
+                "SELECT 1 FROM projects INDEXED BY {index} \
+                 WHERE workspace_id = ?1 AND {column} = ?2 \
+                   AND {column} <> '' AND identity <> ?3 LIMIT 1"
+            );
+            if conn
+                .query_row(
+                    &sql,
+                    params![workspace_id.as_bytes(), name, identity.identity],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // The same decision the choke point makes, on this connection, so a
+    // claim or rename cannot race a grant change.
+    let may_write = |id: ai_memory_core::ProjectId| -> StoreResult<bool> {
+        Ok(match creator {
+            None => true,
+            Some(user) => crate::project_authz::resolve_project_authz(
+                conn,
+                *workspace_id,
+                id,
+                &crate::ProjectPrincipal::user(user),
+                true,
+            )?
+            .authorize(crate::ProjectAccess::Write)
+            .is_ok(),
+        })
+    };
+    let path_name = match style {
+        ai_memory_core::repository_identity::IdentityStyle::Path => {
+            ai_memory_core::repository_identity::path_style_name(identity)
+        }
+        ai_memory_core::repository_identity::IdentityStyle::HostPath => None,
+    };
+    let path_name = match path_name {
+        Some(path_name) if canonical_name_available(&path_name)? => Some(path_name),
+        _ => None,
+    };
+    let promotes = promote && style == ai_memory_core::repository_identity::IdentityStyle::Path;
+
+    let matched = crate::project_coordinates::matches(conn, *workspace_id, name, Some(identity))?
+        .into_iter()
+        .find(|candidate| candidate.provenance.identity);
+    if let Some(matched) = matched {
+        let promote_to = promotes
+            .then(|| crate::project_coordinates::promotion_target(&matched, path_name.as_deref()?))
+            .flatten()
+            .map(str::to_owned);
+        let rename_to = match promote_to {
+            Some(canonical) if may_write(matched.id)? => Some(canonical),
+            _ => None,
+        };
+        return Ok(IdentityPlan::Matched {
+            id: matched.id,
+            current_name: matched.current_name,
+            rename_to,
+        });
+    }
+    let candidate_row: Option<(Vec<u8>, String, String)> = match candidate {
+        Some(candidate) => conn
+            .query_row(
+                "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_bytes(), candidate.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND name = ?2",
+                params![workspace_id.as_bytes(), name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?,
+    };
+    Ok(match candidate_row {
+        None => IdentityPlan::Create {
+            name: path_name.unwrap_or_else(|| name.to_owned()),
+        },
+        Some((bytes, held, current_name)) if held.is_empty() => {
+            let id = ai_memory_core::ProjectId::from_slice(&bytes)?;
+            if may_write(id)? {
+                let rename_to = promotes
+                    .then_some(path_name)
+                    .flatten()
+                    .filter(|canonical| *canonical != current_name);
+                IdentityPlan::Claim {
+                    id,
+                    current_name,
+                    rename_to,
+                }
+            } else {
+                IdentityPlan::Unclaimed { id, current_name }
+            }
+        }
+        Some(_) => {
+            let name = match path_name {
+                Some(path_name) => path_name,
+                None => {
+                    let base =
+                        ai_memory_core::repository_identity::split_name_base(&identity.identity);
+                    let mut split_name = base.clone();
+                    let mut n = 2_u32;
+                    while !name_is_free(&split_name)? {
+                        split_name = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    split_name
+                }
+            };
+            IdentityPlan::Split { name }
+        }
+    })
 }
 
 /// Resolve the project a repository identity routes to, creating it if
@@ -1101,208 +1311,95 @@ pub fn resolve_project_by_identity(
     let repo_path = repo_path.map(normalize_repo_path_key);
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let name_is_free = |tx: &rusqlite::Transaction<'_>, name: &str| -> StoreResult<bool> {
-        Ok(tx
-            .query_row(
-                "SELECT 1 FROM projects WHERE workspace_id = ?1 AND name = ?2",
-                params![workspace_id.as_bytes(), name],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_none())
-    };
-    let canonical_name_available =
-        |tx: &rusqlite::Transaction<'_>, name: &str| -> StoreResult<bool> {
-            for (column, index) in [
-                ("name", "sqlite_autoindex_projects_2"),
-                ("canonical_name", "idx_projects_canonical_name"),
-            ] {
-                let sql = format!(
-                    "SELECT 1 FROM projects INDEXED BY {index} \
-                     WHERE workspace_id = ?1 AND {column} = ?2 \
-                       AND {column} <> '' AND identity <> ?3 LIMIT 1"
-                );
-                if tx
-                    .query_row(
-                        &sql,
-                        params![workspace_id.as_bytes(), name, identity.identity],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some()
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-    let path_name = match style {
-        ai_memory_core::repository_identity::IdentityStyle::Path => {
-            ai_memory_core::repository_identity::path_style_name(identity)
+    let plan = plan_identity_resolution(
+        &tx,
+        workspace_id,
+        identity,
+        style,
+        promote,
+        name,
+        candidate,
+        creator,
+    )?;
+    let (id, resolution) = match plan {
+        IdentityPlan::Matched {
+            id,
+            current_name,
+            rename_to: Some(canonical),
+        } => {
+            rename_project_in_tx(
+                &tx,
+                workspace_id,
+                &id,
+                Some(&current_name),
+                &canonical,
+                creator,
+                "promote_project_name",
+            )?;
+            (id, IdentityResolution::Promoted)
         }
-        ai_memory_core::repository_identity::IdentityStyle::HostPath => None,
-    };
-    let path_name = match path_name {
-        Some(path_name) if canonical_name_available(&tx, &path_name)? => Some(path_name),
-        _ => None,
-    };
-
-    let matched = crate::project_coordinates::matches(&tx, *workspace_id, name, Some(identity))?
-        .into_iter()
-        .find(|candidate| candidate.provenance.identity);
-    let (id, resolution) = if let Some(matched) = matched {
-        let promote_to = (promote
-            && style == ai_memory_core::repository_identity::IdentityStyle::Path)
-            .then(|| crate::project_coordinates::promotion_target(&matched, path_name.as_deref()?))
-            .flatten()
-            .map(str::to_owned);
-        if let Some(canonical) = promote_to {
-            let may_write = match creator {
-                None => true,
-                Some(user) => crate::project_authz::resolve_project_authz(
-                    &tx,
-                    *workspace_id,
-                    matched.id,
-                    &crate::ProjectPrincipal::user(user),
-                    true,
-                )?
-                .authorize(crate::ProjectAccess::Write)
-                .is_ok(),
-            };
-            if may_write {
+        IdentityPlan::Matched { id, .. } => (id, IdentityResolution::Matched),
+        IdentityPlan::Create { name } => {
+            let id = insert_project_with_identity(
+                &tx,
+                workspace_id,
+                &name,
+                repo_path.as_deref(),
+                identity,
+                initial_access_mode(&name, new_project_mode),
+                creator,
+                now,
+            )?;
+            (id, IdentityResolution::Created)
+        }
+        IdentityPlan::Claim {
+            id,
+            current_name,
+            rename_to,
+        } => {
+            let canonical_name =
+                ai_memory_core::repository_identity::path_style_name(identity).unwrap_or_default();
+            let legacy_name = ai_memory_core::repository_identity::legacy_basename_name(identity)
+                .unwrap_or_default();
+            tx.execute(
+                "UPDATE projects SET identity = ?1, identity_source = ?2, \
+                 canonical_name = ?3, legacy_name = ?4 WHERE id = ?5",
+                params![
+                    identity.identity,
+                    identity.source.as_str(),
+                    canonical_name,
+                    legacy_name,
+                    id.as_bytes()
+                ],
+            )?;
+            if let Some(canonical) = rename_to {
                 rename_project_in_tx(
                     &tx,
                     workspace_id,
-                    &matched.id,
-                    Some(&matched.current_name),
+                    &id,
+                    Some(&current_name),
                     &canonical,
                     creator,
                     "promote_project_name",
                 )?;
-                (matched.id, IdentityResolution::Promoted)
+                (id, IdentityResolution::Promoted)
             } else {
-                (matched.id, IdentityResolution::Matched)
+                (id, IdentityResolution::Claimed)
             }
-        } else {
-            (matched.id, IdentityResolution::Matched)
         }
-    } else {
-        let candidate_row: Option<(Vec<u8>, String, String)> = match candidate {
-            Some(candidate) => tx
-                .query_row(
-                    "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND id = ?2",
-                    params![workspace_id.as_bytes(), candidate.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?,
-            None => tx
-                .query_row(
-                    "SELECT id, identity, name FROM projects WHERE workspace_id = ?1 AND name = ?2",
-                    params![workspace_id.as_bytes(), name],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?,
-        };
-        match candidate_row {
-            None => {
-                let name = path_name.as_deref().unwrap_or(name);
-                let id = insert_project_with_identity(
-                    &tx,
-                    workspace_id,
-                    name,
-                    repo_path.as_deref(),
-                    identity,
-                    initial_access_mode(name, new_project_mode),
-                    creator,
-                    now,
-                )?;
-                (id, IdentityResolution::Created)
-            }
-            Some((bytes, held, current_name)) if held.is_empty() => {
-                let id = ai_memory_core::ProjectId::from_slice(&bytes)?;
-                // The same decision the choke point makes, on this
-                // transaction, so the claim cannot race a grant change.
-                let may_write = match creator {
-                    None => true,
-                    Some(user) => crate::project_authz::resolve_project_authz(
-                        &tx,
-                        *workspace_id,
-                        id,
-                        &crate::ProjectPrincipal::user(user),
-                        true,
-                    )?
-                    .authorize(crate::ProjectAccess::Write)
-                    .is_ok(),
-                };
-                if may_write {
-                    let canonical_name =
-                        ai_memory_core::repository_identity::path_style_name(identity)
-                            .unwrap_or_default();
-                    let legacy_name =
-                        ai_memory_core::repository_identity::legacy_basename_name(identity)
-                            .unwrap_or_default();
-                    tx.execute(
-                        "UPDATE projects SET identity = ?1, identity_source = ?2, \
-                         canonical_name = ?3, legacy_name = ?4 WHERE id = ?5",
-                        params![
-                            identity.identity,
-                            identity.source.as_str(),
-                            canonical_name,
-                            legacy_name,
-                            id.as_bytes()
-                        ],
-                    )?;
-                    let promote_to = (promote
-                        && style == ai_memory_core::repository_identity::IdentityStyle::Path)
-                        .then_some(path_name.as_deref())
-                        .flatten()
-                        .filter(|canonical| *canonical != current_name);
-                    if let Some(canonical) = promote_to {
-                        rename_project_in_tx(
-                            &tx,
-                            workspace_id,
-                            &id,
-                            Some(&current_name),
-                            canonical,
-                            creator,
-                            "promote_project_name",
-                        )?;
-                        (id, IdentityResolution::Promoted)
-                    } else {
-                        (id, IdentityResolution::Claimed)
-                    }
-                } else {
-                    (id, IdentityResolution::Unclaimed)
-                }
-            }
-            Some(_) => {
-                let split_name = match path_name {
-                    Some(path_name) => path_name,
-                    None => {
-                        let base = ai_memory_core::repository_identity::split_name_base(
-                            &identity.identity,
-                        );
-                        let mut split_name = base.clone();
-                        let mut n = 2_u32;
-                        while !name_is_free(&tx, &split_name)? {
-                            split_name = format!("{base}-{n}");
-                            n += 1;
-                        }
-                        split_name
-                    }
-                };
-                let id = insert_project_with_identity(
-                    &tx,
-                    workspace_id,
-                    &split_name,
-                    None,
-                    identity,
-                    initial_access_mode(&split_name, new_project_mode),
-                    creator,
-                    now,
-                )?;
-                (id, IdentityResolution::Split)
-            }
+        IdentityPlan::Unclaimed { id, .. } => (id, IdentityResolution::Unclaimed),
+        IdentityPlan::Split { name } => {
+            let id = insert_project_with_identity(
+                &tx,
+                workspace_id,
+                &name,
+                None,
+                identity,
+                initial_access_mode(&name, new_project_mode),
+                creator,
+                now,
+            )?;
+            (id, IdentityResolution::Split)
         }
     };
     if resolution.created() && scheduler_state_table_exists(&tx)? {
@@ -3269,7 +3366,8 @@ fn insert_page_sources_in_tx(
             tx.execute(
                 "INSERT OR IGNORE INTO page_sources \
                      (workspace_id, project_id, page_id, observation_id, created_at) \
-                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 FROM observations o \
+                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 \
+                 FROM observations o INDEXED BY idx_observations_session \
                  WHERE o.session_id = ?3 AND o.workspace_id = ?4 AND o.project_id = ?5",
                 params![
                     page_id.as_bytes(),
@@ -4573,7 +4671,7 @@ pub fn insert_observation_keyed(
 /// row is rebound to this event's scope and cwd in the same transaction.
 ///
 /// The non-retaining shortcut used by the store's own tests; production hook
-/// ingestion goes through [`admit_hook_session_event_retained`] from the
+/// ingestion goes through [`admit_hook_session_event_with_options`] from the
 /// writer so `ingest_retain` is honored.
 #[cfg(test)]
 pub fn admit_hook_session_event(
@@ -4597,12 +4695,7 @@ pub fn admit_hook_session_event(
     )
 }
 
-/// Like [`admit_hook_session_event`], but `retain` marks this event's ingest
-/// key durable: it is kept for the imported session's lifetime rather than
-/// swept on the 30-day ordinary-key TTL, so a periodic external-corpus
-/// re-import stays idempotent indefinitely (#2626). Retained non-recovery keys
-/// still dedup by key string alone, so an unchanged replay is skipped and only
-/// genuinely new events are written.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn admit_hook_session_event_retained(
     conn: &mut Connection,
@@ -4614,6 +4707,35 @@ pub fn admit_hook_session_event_retained(
     display_name: Option<&ai_memory_core::SessionDisplayName>,
     retain: bool,
 ) -> StoreResult<HookSessionAdmission> {
+    admit_hook_session_event_with_options(
+        conn,
+        session,
+        obs,
+        owner_filter,
+        ingest_key,
+        moved_from_cwd,
+        display_name,
+        crate::HookIngestOptions {
+            retain_ingest_key: retain,
+            ..Default::default()
+        },
+    )
+}
+
+/// Retained keys survive the ordinary-key TTL so periodic imports remain
+/// idempotent (#2626). Only new live observations can request a refresh.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_hook_session_event_with_options(
+    conn: &mut Connection,
+    session: &NewSession,
+    obs: &NewObservation,
+    owner_filter: &OwnerFilter,
+    ingest_key: Option<&str>,
+    moved_from_cwd: Option<&str>,
+    display_name: Option<&ai_memory_core::SessionDisplayName>,
+    options: crate::HookIngestOptions,
+) -> StoreResult<HookSessionAdmission> {
+    let retain = options.retain_ingest_key;
     if obs.session_id != session.id
         || obs.workspace_id != session.workspace_id
         || obs.project_id != session.project_id
@@ -4845,6 +4967,16 @@ pub fn admit_hook_session_event_retained(
     } else {
         IngestObservationOutcome::Inserted(insert_observation_row(&tx, obs)?)
     };
+    if options.refresh_late_reply
+        && ended_at.is_some()
+        && obs.kind == ObservationKind::Stop
+        && !obs.body.trim().is_empty()
+        && !retain
+        && !ingest_key.is_some_and(recovery_ingest_key)
+        && let IngestObservationOutcome::Inserted(id) = ingest
+    {
+        crate::session_consolidation::refresh_late_reply(&tx, obs, id, ended_count, now)?;
+    }
     // Compare-and-set on the source cwd so a stale or out-of-order move never
     // rebinds a newer location. Only the first admission of a keyed move may
     // rebind: a redelivery (complete or resumed) already had its chance in the
@@ -4978,7 +5110,7 @@ pub fn end_admitted_session_with_handoff(
     let id = if session_has_open_manual_handoff(&tx, handoff)? {
         None
     } else {
-        Some(insert_handoff_row(&tx, handoff, false)?)
+        Some(insert_handoff_row(&tx, handoff, false, None)?)
     };
     tx.commit()?;
     Ok(id)
@@ -6605,7 +6737,7 @@ pub fn prune_consolidated_observations(
 /// Insert a new handoff in state=open.
 pub fn insert_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<HandoffId> {
     let tx = conn.transaction()?;
-    let id = insert_handoff_row(&tx, h, false)?;
+    let id = insert_handoff_row(&tx, h, false, None)?;
     tx.commit()?;
     Ok(id)
 }
@@ -6619,9 +6751,17 @@ pub fn insert_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<Hand
 /// explicit wrap-up supersedes them, and they would otherwise surface later as
 /// stale pending handoffs (#2012). The caller must have checked that the
 /// session is the caller's own, in this scope.
-pub fn insert_manual_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<HandoffId> {
+///
+/// `scope_inferred` records whether the project was guessed rather than named,
+/// matched or taken from the caller's session (#2620), so a managed start can
+/// offer such a baton instead of claiming it.
+pub fn insert_manual_handoff(
+    conn: &mut Connection,
+    h: &NewHandoff,
+    scope_inferred: bool,
+) -> StoreResult<HandoffId> {
     let tx = conn.transaction()?;
-    let id = insert_handoff_row(&tx, h, true)?;
+    let id = insert_handoff_row(&tx, h, true, Some(scope_inferred))?;
     if let Some(session_id) = h.from_session_id.as_ref() {
         let expired = tx.execute(
             "UPDATE handoffs SET state = 'expired' \
@@ -6714,7 +6854,7 @@ pub fn checkpoint_session_handoff(
             refresh_handoff_row(&tx, &id, handoff)?;
             id
         }
-        None => insert_handoff_row(&tx, handoff, false)?,
+        None => insert_handoff_row(&tx, handoff, false, None)?,
     };
     tx.commit()?;
     Ok(Some(id))
@@ -6761,7 +6901,7 @@ pub fn end_session_with_handoff(
         ));
     }
     end_session_row(&tx, session_id, summary_page_id, None)?;
-    let id = insert_handoff_row(&tx, handoff, false)?;
+    let id = insert_handoff_row(&tx, handoff, false, None)?;
     tx.commit()?;
     Ok(id)
 }
@@ -6920,6 +7060,7 @@ fn insert_handoff_row(
     conn: &Transaction<'_>,
     h: &NewHandoff,
     manual: bool,
+    scope_inferred: Option<bool>,
 ) -> StoreResult<HandoffId> {
     validate_identity_storage_key(h.owner_user.as_deref(), "handoff owner")?;
     let id = HandoffId::new();
@@ -6944,9 +7085,10 @@ fn insert_handoff_row(
         "INSERT INTO handoffs \
          (id, workspace_id, project_id, from_session_id, from_agent, to_agent, cwd, summary, \
           open_questions, next_steps, files_touched, state, created_at, owner_user, manual, \
-          lineage) \
+          lineage, scope_inferred) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13, ?14, \
-                 CASE WHEN ?14 = 0 THEN (SELECT s.lineage FROM sessions s WHERE s.id = ?4) END)",
+                 CASE WHEN ?14 = 0 THEN (SELECT s.lineage FROM sessions s WHERE s.id = ?4) END, \
+                 ?15)",
         params![
             id.as_bytes(),
             h.workspace_id.as_bytes(),
@@ -6964,6 +7106,7 @@ fn insert_handoff_row(
             // actor writes, and what every pre-V39 row already looks like.
             h.owner_user.as_deref(),
             manual,
+            scope_inferred,
         ],
     )?;
     audit(
@@ -9618,7 +9761,7 @@ pub(crate) fn purge_session_with_owner(
         // decides what to delete — via `SELECT`, never a `DELETE` rolled
         // back. Nothing was written, so rolling back here is free.
         let observations_deleted: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM observations \
+            "SELECT COUNT(*) FROM observations INDEXED BY idx_observations_session \
               WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
             rusqlite::params![&sid[..], &wid[..], &pid[..]],
             |row| row.get(0),
@@ -9679,7 +9822,7 @@ pub(crate) fn purge_session_with_owner(
     // makes the text unsearchable, and the tokens stay in the FTS5 segments
     // either way until a `rebuild`. See the scope note on this function.
     let observations_deleted = tx.execute(
-        "DELETE FROM observations \
+        "DELETE FROM observations INDEXED BY idx_observations_session \
           WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
         rusqlite::params![&sid[..], &wid[..], &pid[..]],
     )? as u64;
@@ -15030,6 +15173,7 @@ pub(crate) mod tests {
         let explicit = insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(wrapped.id), "/repo", "explicit"),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -15085,6 +15229,7 @@ pub(crate) mod tests {
         let live_explicit = insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(live.id), "/live", "live explicit"),
+            false,
         )
         .unwrap();
         conn.execute(
@@ -15136,6 +15281,7 @@ pub(crate) mod tests {
         insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(session.id), "/repo", "explicit"),
+            false,
         )
         .unwrap();
 
@@ -15144,7 +15290,12 @@ pub(crate) mod tests {
         assert_eq!(handoff_state(&conn, &elsewhere), "open");
 
         // Without a source session an explicit handoff retires nothing.
-        insert_manual_handoff(&mut conn, &session_baton(ws, proj, None, "/repo", "bare")).unwrap();
+        insert_manual_handoff(
+            &mut conn,
+            &session_baton(ws, proj, None, "/repo", "bare"),
+            false,
+        )
+        .unwrap();
         assert_eq!(handoff_state(&conn, &siblings), "open");
     }
 
@@ -15160,6 +15311,7 @@ pub(crate) mod tests {
         let explicit = insert_manual_handoff(
             &mut conn,
             &session_baton(ws, proj, Some(source.id), "/repo", "explicit"),
+            false,
         )
         .unwrap();
         let control = insert_handoff(

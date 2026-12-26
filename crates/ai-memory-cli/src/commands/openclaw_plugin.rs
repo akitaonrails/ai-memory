@@ -232,7 +232,7 @@ pub(crate) fn manifest_json() -> String {
 /// repository-identity/default-path routing generated for TypeScript clients.
 fn apply_marker_params_ts(default_strategy: Option<&str>) -> String {
     super::install_hooks::ts_apply_marker_params(default_strategy, true).replacen(
-        "  const managedRun = process.env.AI_MEMORY_RUN_ID;\n  if (managedRun) url.searchParams.set(\"managed_run\", managedRun);\n",
+        super::install_hooks::TS_MANAGED_RUN_PARAMS,
         "",
         1,
     )

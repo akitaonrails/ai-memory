@@ -425,6 +425,51 @@ describe("pages", () => {
     });
   });
 
+  it("update refuses to discard metadata it cannot carry to a write", async () => {
+    for (const frontmatter of [
+      { tags: ["rust", 2026] },
+      { entities: ["compiler", false] },
+      { applies_to: ["typescript", 42] },
+      { relations: { fixes: ["notes/a.md"], causes: ["notes/b.md", 7] } },
+      { source_files: [{ path: "deploy.sh", commit: "3f2a9c1" }, { path: "README.md" }] },
+      { relations: ["notes/a.md"] },
+      { pinned: "yes" },
+      { tier: "custom" },
+      { title: 2026 },
+      { kind: ["howto"] },
+      { abstract: false },
+      { expires_at: 2026 },
+      { enforced_by: ["eslint"] },
+    ]) {
+      const { server, memory } = setup();
+      server.tools.set("memory_read_page", () => ({ ...payloads.read, frontmatter }));
+      server.tools.set("memory_write_page", () => payloads.write);
+      await assert.rejects(
+        memory.pages.update("notes/retries.md", () => ({ body: "new body" })),
+        (error: unknown) => error instanceof ProtocolError && error.message.includes("cannot preserve"),
+      );
+      assert.deepEqual(server.toolCalls().map((call) => call.name), ["memory_read_page"]);
+    }
+  });
+
+  it("update can explicitly replace or clear malformed metadata", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_read_page", () => ({
+      ...payloads.read,
+      frontmatter: { tags: ["rust", 2026], entities: ["compiler", false], tier: "working" },
+    }));
+    server.tools.set("memory_write_page", () => payloads.write);
+    await memory.pages.update("notes/retries.md", () => ({ tags: ["rust", "2026"], entities: null }));
+    assert.deepEqual(server.lastArgs(), {
+      ...SCOPE,
+      path: "notes/retries.md",
+      body: payloads.read.body,
+      tags: ["rust", "2026"],
+      tier: "working",
+      expected_page_id: payloads.PAGE_ID,
+    });
+  });
+
   it("update rereads a truncated page and guards on the complete version", async () => {
     const { server, memory } = setup();
     const complete = "x".repeat(12_344) + "!";
@@ -1155,6 +1200,37 @@ describe("capability gating", () => {
       },
     );
     assert.equal(server.toolCalls().length, 0);
+  });
+
+  it("checks a pending write against the session that will receive it", async () => {
+    const { server, memory } = setup();
+    const write = server.schemas["memory_write_page"];
+    assert.ok(write !== undefined);
+    server.tools.set("memory_write_page", () => payloads.write);
+    server.sessionId = "first";
+    await memory.capabilities();
+
+    const args = { path: "notes/retries.md", body: "x", expectedPageId: payloads.PAGE_ID };
+    const properties = structuredClone(write.properties);
+    delete write.properties["expected_page_id"];
+    server.sessionId = "older-server";
+    // Refresh in the same turn, while the write is awaiting its cached schema.
+    const pending = memory.pages.write(args);
+    await Promise.all([
+      assert.rejects(pending, UnsupportedServerError),
+      memory.capabilities({ refresh: true }),
+    ]);
+    assert.equal(server.toolCalls().length, 0);
+
+    write.properties = properties;
+    server.sessionId = "newer-server";
+    await Promise.all([memory.pages.write(args), memory.capabilities({ refresh: true })]);
+    assert.equal(server.toolCalls().length, 1);
+    const call = server.requests.find(
+      (r) => (r.body as { method?: string } | undefined)?.method === "tools/call",
+    );
+    assert.equal(call?.headers["mcp-session-id"], "newer-server");
+    assert.equal(server.lastArgs()["expected_page_id"], payloads.PAGE_ID);
   });
 
   it("a server without a tool refuses its wrapper", async () => {

@@ -469,7 +469,7 @@ fn characters_that_hide_text_or_split_a_credential_are_removed() {
 #[test]
 fn a_key_glued_onto_a_word_by_a_stripped_character_is_still_redacted() {
     let tail = "FAKEfake0123-_xy".repeat(3); // 48 base64url chars, > the 40 floor
-    for prefix in ["aim_", "ams_", "amk_"] {
+    for prefix in ["aim_", "ams_", "amk_", "amc_", "amo_", "amr_"] {
         let key = format!("{prefix}{tail}");
         for glued in [
             format!("title\u{7}{key}"),      // a removed BEL
@@ -632,5 +632,69 @@ fn scrubs_gitlab_npm_and_pypi_tokens_and_leaves_lookalikes_alone() {
     ] {
         assert_eq!(sanitize_external_text(control), control, "{control}");
         assert!(reject_sensitive(&json!(control)).is_ok(), "{control}");
+    }
+}
+
+/// A redacted JSON fragment at the end of a value used to change again on a
+/// second scrub, so `check_body` refused what the scrub had just produced and
+/// the relay and importer rejected the whole input file.
+#[test]
+fn a_scrubbed_body_always_passes_the_delivery_check() {
+    for text in [
+        r#"{"password":"hunter2hunter2"}"#,
+        r#"cfg {"db_password":"hunter2hunter2"}"#,
+        r#"{"a":{"clientSecret":"hunter2hunter2"}}"#,
+        "export DB_PASSWORD='hunter2hunter2'; next",
+    ] {
+        let mut body = json!({"session_id": "s", "cwd": "/w", "prompt": text});
+        assert!(check_body(&body).is_err(), "raw body must be refused");
+        sanitize_external_value(&mut body).unwrap();
+        check_body(&body).unwrap();
+        assert!(!body.to_string().contains("hunter2"), "{body}");
+        assert_eq!(body["session_id"], "s");
+    }
+}
+
+/// Outputs recorded from the 3.7.5 binary. The relay hashes this function's
+/// result to recognize a body that release recorded, so it must not follow
+/// later rule changes.
+#[test]
+fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
+    let url = ["postgres", "://app:pw12345@db/app"].concat();
+    for (raw, recorded) in [
+        ("DB_PASSWORD=hunter2hunter2", "DB_PASSWORD=hunter2hunter2"),
+        (url.as_str(), url.as_str()),
+        ("password=hunter2hunter2 ok", "password=[REDACTED] ok"),
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        ("which test fails?", "which test fails?"),
+    ] {
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": recorded})
+        );
+    }
+    // The current rules redact the first two; that gap is why this exists.
+    for raw in ["DB_PASSWORD=hunter2hunter2", url.as_str()] {
+        assert_ne!(sanitize_external_text(raw), raw);
+    }
+    assert!(sanitize_as_v3_7_5(&json!({"Bearer abcdefghijklmnop": 1})).is_none());
+
+    // The OAuth prefixes came after 3.7.5 (#2950): that release left them in
+    // clear, and only the current rules redact them.
+    let tail = "FAKEfake0123-_xy".repeat(3);
+    for prefix in ["amc_", "amo_", "amr_"] {
+        let raw = format!("token {prefix}{tail} ok");
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": raw}),
+            "{prefix}"
+        );
+        assert!(!sanitize_external_text(&raw).contains(&tail), "{prefix}");
+    }
+    // Control: the native prefixes were already redacted by 3.7.5.
+    for prefix in ["aim_", "ams_", "amk_"] {
+        let raw = format!("token {prefix}{tail} ok");
+        let recorded = sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap();
+        assert!(!recorded.to_string().contains(&tail), "{prefix}");
     }
 }

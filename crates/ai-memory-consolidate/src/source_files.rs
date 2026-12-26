@@ -80,6 +80,15 @@ fn is_valid_commit_hex(commit: &str) -> bool {
     (7..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Diff options that never write refreshed stat data back to the index.
+/// libgit2 2.0 refreshes stale entries by default, which would take
+/// `index.lock` in the user's own checkout during a read-only inspection.
+fn read_only_diff() -> git2::DiffOptions {
+    let mut opts = git2::DiffOptions::new();
+    opts.update_index(false);
+    opts
+}
+
 /// Compute the Git blob OID of `file_path` (`rel_path` inside `repo`) after
 /// applying Git's clean (`GIT_FILTER_TO_ODB`) conversions (`core.autocrlf`,
 /// `.gitattributes` `text` / `eol`, etc.) in memory without mutating the index
@@ -92,10 +101,12 @@ fn workdir_filtered_blob_oid(
 ) -> Option<git2::Oid> {
     let mut opts = git2::DiffOptions::new();
     opts.pathspec(rel_path)
+        .ok()?
         .disable_pathspec_match(true)
         .include_untracked(true)
         .include_ignored(true)
-        .show_binary(true);
+        .show_binary(true)
+        .update_index(false);
     let Ok(diff) = repo.diff_index_to_workdir(index, Some(&mut opts)) else {
         return git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok();
     };
@@ -374,7 +385,10 @@ pub fn changed_files_in_repo(
                 let diff = repo.diff_tree_to_tree(Some(&base_tree), head_tree.as_ref(), None)?;
                 collect_diff_paths(&diff, &mut changed);
             } else {
-                let diff = repo.diff_tree_to_workdir_with_index(Some(&base_tree), None)?;
+                let diff = repo.diff_tree_to_workdir_with_index(
+                    Some(&base_tree),
+                    Some(&mut read_only_diff()),
+                )?;
                 collect_diff_paths(&diff, &mut changed);
             }
         }
@@ -385,7 +399,8 @@ pub fn changed_files_in_repo(
     let head_tree = head_commit.as_ref().and_then(|c| c.tree().ok());
 
     if !repo.is_bare() {
-        let diff = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), None)?;
+        let diff =
+            repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut read_only_diff()))?;
         collect_diff_paths(&diff, &mut changed);
     }
 

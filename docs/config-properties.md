@@ -2,7 +2,7 @@
 
 Every key ai-memory accepts in `config.toml`, one table per section. Each row gives the default as shipped in code, the environment variable that sets the same key, and a one-line purpose. For commented examples and longer explanations, read `crates/ai-memory-cli/templates/config.default.toml`, which `ai-memory init` writes into a new data directory. Per-repository `.ai-memory.toml` marker keys (such as `[workstream] attach_direct_launches`, `[briefing]`, and `[capture] ignore_paths`) live in the repository rather than `config.toml` and are documented in [`marker-file.md`](marker-file.md).
 
-Environment variables use the prefix `AI_MEMORY_`. A top-level key `bind` is `AI_MEMORY_BIND`, and a key inside a section uses a double underscore, so `decay.lambda` is `AI_MEMORY_DECAY__LAMBDA`. A list is set from the environment as an array, for example `["a","b"]`. The keys `allowed_hosts`, `cors_allow_origins`, `ingest.drop_events` and `auth.trusted_proxy_cidrs` also accept a comma separated string. Where a key reads a different variable, the Env column names it. A dash in the Env column means the key has no environment form. Order of precedence: built-in defaults, then `config.toml`, then the environment, then command-line flags.
+Environment variables use the prefix `AI_MEMORY_`. A top-level key `bind` is `AI_MEMORY_BIND`, and a key inside a section uses a double underscore, so `decay.lambda` is `AI_MEMORY_DECAY__LAMBDA`. A list is set from the environment as an array, for example `["a","b"]`. The keys `allowed_hosts`, `cors_allow_origins`, `ingest.drop_events`, `auth.trusted_proxy_cidrs` and `auth.oauth.client_origins` also accept a comma separated string. Where a key reads a different variable, the Env column names it. A dash in the Env column means the key has no environment form. Order of precedence: built-in defaults, then `config.toml`, then the environment, then command-line flags.
 
 Defaults that come from a named constant or from another crate say so in the Default cell. Settings that exist only as environment variables are not keys, so they are not listed.
 
@@ -22,7 +22,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `cors_allow_origins` | `[]` | `AI_MEMORY_CORS_ALLOW_ORIGINS` | Origins allowed to make cross-origin requests to `/api/v1`. Empty means same-origin only. |
 | `hook_rate_per_sec` | `0.0` | `AI_MEMORY_HOOK_RATE_PER_SEC` | Hook ingest tokens per second per actor and session source. 0 disables the limiter. |
 | `hook_rate_burst` | `0.0` (falls back to the rate, minimum one token, when the limiter is on) | `AI_MEMORY_HOOK_RATE_BURST` | Burst size of the hook ingest limiter. |
-| `capture_assistant` | `false` | `AI_MEMORY_CAPTURE_ASSISTANT` | Server side half of the assistant turn capture opt-in on native `Stop` events (Claude Code, Codex, OpenCode 2, Antigravity CLI, and Pi). |
+| `capture_assistant` | `false` | `AI_MEMORY_CAPTURE_ASSISTANT` | Server side half of the assistant turn capture opt-in on native `Stop` events (Claude Code, Codex, OpenCode 2, Antigravity CLI, Junie, Pi, and OMP). |
 | `assistant_excerpt_max_bytes` | `2000` | `AI_MEMORY_ASSISTANT_EXCERPT_MAX_BYTES` | Byte cap on the stored assistant excerpt when `capture_assistant` is on. Clamped to 16 KiB. |
 | `consolidate_on_session_end` | `false` | `AI_MEMORY_CONSOLIDATE_ON_SESSION_END` | Queue LLM consolidation on SessionEnd when an LLM provider is configured. |
 | `backfill_on_start` | `true` | `AI_MEMORY_BACKFILL_ON_START` | Import a project's existing local harness history once, when SessionStart finds its store empty. |
@@ -51,6 +51,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `llm_max_concurrent` | `4` (`ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT`) | `AI_MEMORY_LLM_MAX_CONCURRENT` | Server-wide cap on concurrent LLM calls across all workloads (`0` disables gating). When `>= 2`, one slot stays reserved for foreground interactive calls (`query_answer`, `rerank`) and queued foreground calls wake before background calls. |
 | `llm_max_background_per_project` | `2` (`ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT`) | `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT` | Maximum concurrent background LLM calls for one `(workspace, project)` scope (`consolidation`, `auto_improve`, `bootstrap`, `lint`, `profile`, `dream`, `experience`). Must be at least 1 when `llm_max_concurrent > 0`. |
 | `llm_reasoning_effort` | unset (the model default applies; Gemini/Vertex keep `thinkingBudget: 0` on 2.5/3.5/3.8 Flash non-lite) | `AI_MEMORY_LLM_REASONING_EFFORT` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` or `persistent`. Mapped per provider (including Gemini / Vertex `thinkingLevel` on Gemini 3/4 and `thinkingBudget` on Gemini 2.5). |
+| `llm_temperature` | unset (each workload keeps its own value: 0.2 for consolidation/bootstrap, 0.1 for auto-improvement) | `AI_MEMORY_LLM_TEMPERATURE` | Sampling temperature pinned on every LLM chat request, between `0.0` and `2.0`. For providers that accept only their default temperature (usually `1.0`). Models a provider already sends no temperature to stay that way. |
 | `llm_api_key_file` | unset | `AI_MEMORY_LLM_API_KEY_FILE` | `openai-compat` only: read the API key from this file instead of `LLM_API_KEY`, on first use and once more after a `401`, so a rotated token reaches a running server. Relative paths resolve against the data dir. Wins over an ambient `LLM_API_KEY`. |
 | `llm_headers` | `[]` | `AI_MEMORY_LLM_HEADERS` | Extra HTTP headers on every LLM chat request, as `Name: Value` or `Name=Value` entries. |
 | `llm_quota_cooldown_secs` | `900` (`ai_memory_llm::DEFAULT_QUOTA_COOLDOWN`) | `AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS` | How long a fallback chain (`[[llm_fallbacks]]` or a task's `[[llm.<task>.fallbacks]]`) skips a candidate that reported exhausted credit, quota or billing before the next call tries it again. Accepted range 30 to 86400. |
@@ -260,6 +261,8 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | `chunk_input_tokens` | `0` (off) | `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS` | Per-stage map-reduce packing target in the same approximate token unit as `max_input_tokens`; every call stays under the `max_input_tokens` ceiling, and the pipeline runs only when the projection would lose evidence. |
 | `input_token_safety_margin` | `0.8` (`DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN`) | `AI_MEMORY_CONSOLIDATION__INPUT_TOKEN_SAFETY_MARGIN` | Multiplier on the input budget, above 0 and at most 1. |
 | `output_language` | unset (follows the input's dominant language) | `AI_MEMORY_CONSOLIDATION__OUTPUT_LANGUAGE` | Force the natural language of generated memory prose (for example `English`); evidence, code and paths stay verbatim. At most 40 characters, single line. |
+| `outage_pause_initial_secs` | `60` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_INITIAL_SECS` | First pause of the session consolidation queue when no provider can answer and at least one is out of service; it doubles with each further outage in a row. `0` turns the pause off. |
+| `outage_pause_max_secs` | `600` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_MAX_SECS` | Longest such pause, provider retry hints included. `0` turns the pause off. |
 
 ## `[auto_improve]`
 
@@ -331,7 +334,7 @@ Defined by `EntropyFilterConfig` in `ai-memory-consolidate`. A skipped page is l
 
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
-| `claim_on_session_start` | `true` | `AI_MEMORY_HANDOFF__CLAIM_ON_SESSION_START` | Claim a pending handoff automatically at SessionStart. `false` renders a notice and waits for `memory_handoff_accept`. |
+| `claim_on_session_start` | `true` | `AI_MEMORY_HANDOFF__CLAIM_ON_SESSION_START` | Claim a pending handoff automatically at SessionStart. `false` renders a notice and waits for `memory_handoff_accept`. With `true`, a managed start still offers a manual handoff of uncertain origin instead of claiming it (#2620). |
 | `deliver_on_session_start` | `true` | `AI_MEMORY_HANDOFF__DELIVER_ON_SESSION_START` | Deliver a pending handoff at session start (claiming it when `claim_on_session_start` is on). `false` suppresses delivery; the baton stays open for `memory_handoff_accept`. A project marker's `[handoff] deliver_on_session_start` overrides it. |
 | `create_on_session_end` | `true` | `AI_MEMORY_HANDOFF__CREATE_ON_SESSION_END` | Create an automatic open handoff when an unmanaged session ends. A hook client running with `AI_MEMORY_AUTO_HANDOFF=off` skips it for that execution only, and `AI_MEMORY_LINEAGE` keeps the baton inside one conversation when a folder hosts several (env-only; see `docs/usage.md`). |
 
@@ -369,7 +372,7 @@ Defined by `ProfileSettings` in `ai-memory-core`.
 
 ## `[sanitize]`
 
-Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run.
+Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run. They match known credential formats, so a bare hex string, a password mentioned in prose and an unquoted all-letter `passphrase`, `pwd` or `--password` value are stored as written; add an `extra_patterns` entry for a format of your own.
 
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
@@ -433,3 +436,12 @@ Keys that `ai-memory init` writes or generates are marked in the Purpose column.
 | `initial_root_password` | unset | `AI_MEMORY_AUTH__INITIAL_ROOT_PASSWORD` | One-shot root password consumed on greenfield bootstrap. Set it through the environment. |
 | `recovery_token` | unset | `AI_MEMORY_AUTH__RECOVERY_TOKEN` | Break-glass secret for `POST /auth/recovery`. Set it through the environment. |
 | `trusted_proxy_cidrs` | `[]` | `AI_MEMORY_AUTH__TRUSTED_PROXY_CIDRS` | CIDRs allowed to supply `X-Forwarded-For` for login rate limiting. |
+
+## `[auth.oauth]`
+
+OAuth sign-in for `/mcp`, read only by `serve --enable-oauth`. Write these keys with a dot inside `[auth]` (`oauth.issuer = "…"`), never under an `[auth.oauth]` header: `ai-memory init` appends `[auth]` keys at the end of the file, and a table after `[auth]` would capture them.
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `issuer` | unset | `AI_MEMORY_AUTH__OAUTH__ISSUER` | Public URL of this server for OAuth (`serve --enable-oauth`), including any base path. |
+| `client_origins` | `[]` | `AI_MEMORY_AUTH__OAUTH__CLIENT_ORIGINS` | Origins whose client metadata documents may be fetched. Required with `--enable-oauth`. |

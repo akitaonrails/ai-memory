@@ -24,6 +24,7 @@ mod fts_query;
 mod grants;
 mod maintenance;
 mod migrations;
+pub mod oauth;
 mod ops;
 pub mod password;
 mod profile;
@@ -77,6 +78,10 @@ pub use grants::{
 };
 pub use maintenance::MaintenanceJob;
 pub use migrations::{SchemaStatus, schema_status};
+pub use oauth::{
+    CodeBinding, ExchangeOutcome, NewAuthorizationCode, NewTokenPair, OAuthAccessUser, OAuthSignIn,
+    RefreshOutcome, SignInProof, generate_oauth_secret, pkce_s256_matches,
+};
 pub use ops::{
     AdmittedSession, AdoptedProjectIdentity, BootstrapChunkRecord, CompactSummary, Compaction,
     ConditionalBatchUpsert, ConditionalUpsert, ConsolidationChunkRecord, DateOnlyTtlPage,
@@ -160,14 +165,14 @@ pub use users::{LoginUser, TOKEN_HASH_LEN, TOKEN_RAW_LEN, TokenPepper, hash_toke
 pub use web_sessions::{LiveWebSession, WebSession, hash_session_secret};
 pub use workstream::{
     FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
-    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
-    ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
-    NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession, PrepareWorkstreamRun,
-    PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream, RenewedAttachLease,
-    StoredManagedRunStatus, StoredWorkstreamSummary, WorkstreamOperationalStatus,
-    WorkstreamSelection, WorkstreamSelector,
+    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedLaunchScope,
+    ManagedRunAuthority, ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink,
+    ManagedSessionBoundary, NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession,
+    PrepareWorkstreamRun, PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream,
+    RenewedAttachLease, StoredManagedRunStatus, StoredWorkstreamSummary,
+    WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
 };
-pub use writer::{LinkRepairSummary, StartupContextAcceptance, WriterHandle};
+pub use writer::{HookIngestOptions, LinkRepairSummary, StartupContextAcceptance, WriterHandle};
 
 /// Filename used inside the data dir's `db/` subdirectory.
 pub const DB_FILENAME: &str = "memory.sqlite";
@@ -610,6 +615,77 @@ mod tests {
         );
     }
 
+    /// A read bounded by one session must not depend on planner statistics to
+    /// stay bounded: they can be missing, and the sampled ones estimate a huge
+    /// project below a session. A statement that names the index cannot be
+    /// prepared without it, which checks the statements the methods really run.
+    #[tokio::test]
+    async fn session_scoped_observation_reads_name_the_session_index() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "session-index").await;
+        let session = aged_open_session(&store, ws, proj, 1, 2).await;
+        Connection::open(store.db_path())
+            .unwrap()
+            .execute_batch("DROP INDEX idx_observations_session;")
+            .unwrap();
+
+        let mut results = store
+            .reader
+            .read_session_observations(ws, proj, session, |snapshot| {
+                Ok(vec![
+                    ("kind_summary", snapshot.kind_summary().err()),
+                    ("projection_totals", snapshot.projection_totals().err()),
+                    ("tool_titles", snapshot.tool_titles().err()),
+                    ("least_trusted_class", snapshot.least_trusted_class().err()),
+                ])
+            })
+            .await
+            .unwrap();
+        results.push((
+            "read_session_observations_in_scope",
+            store
+                .reader
+                .read_session_observations_in_scope(ws, proj, session, |_| Ok(()))
+                .await
+                .err(),
+        ));
+        results.push((
+            "observations_for_session_in_scope",
+            store
+                .reader
+                .observations_for_session_in_scope(ws, proj, session)
+                .await
+                .err(),
+        ));
+        results.push((
+            "observations_for_file",
+            store
+                .reader
+                .observations_for_file(ws, proj, OwnerFilter::Any, "src/lib.rs".into(), 5)
+                .await
+                .err(),
+        ));
+        for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+            results.push((
+                "purge_session",
+                store
+                    .writer
+                    .purge_session(ws, proj, session, None, Compaction::Skip, mode)
+                    .await
+                    .err(),
+            ));
+        }
+
+        for (read, error) in results {
+            let error = error.map(|error| error.to_string()).unwrap_or_default();
+            assert!(
+                error.contains("no such index: idx_observations_session"),
+                "{read} left the index to the planner: {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn open_snapshot_migrates_a_snapshot_from_the_first_schema() {
         let tmp = TempDir::new().unwrap();
@@ -755,6 +831,7 @@ mod tests {
         proposals: Vec<NewAutoImproveProposal>,
     ) -> StageAutoImproveRun {
         StageAutoImproveRun {
+            sanitizer: Sanitizer::builtin(),
             workspace_id: ws,
             project_id: proj,
             session_id: None,
@@ -2856,6 +2933,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_fts_queries_keep_late_matches_and_bound_highlighted_excerpts() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let word = "é".repeat(400);
+        let body = format!("{word} needle {word}");
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "late.md", &body))
+            .await
+            .unwrap();
+
+        // Only the last query term occurs. Truncating MATCH would lose the hit.
+        let absent = "aa bb cc dd ee ff gg hh ii jj kk ll";
+        let search = |term: &str| {
+            store
+                .reader
+                .search_pages(format!("{absent} {term}"), 5, None)
+        };
+        let short = store
+            .reader
+            .search_pages("needle".into(), 5, None)
+            .await
+            .unwrap();
+        let hits = search("needle").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, short[0].id);
+        assert_eq!(hits[0].rank.to_bits(), short[0].rank.to_bits());
+        let snippet = &hits[0].snippet;
+        assert!(snippet.chars().count() <= 243);
+        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
+        assert!(highlighted_snippet_html(snippet).contains("<mark>needle</mark>"));
+
+        // A cut inside an oversized match must still close the highlight.
+        let hits = search(&word).await.unwrap();
+        let html = highlighted_snippet_html(&hits[0].snippet);
+        assert!(html.starts_with("<mark>é") && html.ends_with("</mark>…"));
+
+        // A title-only match gets the beginning of the body.
+        let hits = search("test").await.unwrap();
+        assert_eq!(hits[0].snippet, format!("{}…", "é".repeat(240)));
+
+        // The same long query must honor the project scope before selecting excerpts.
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(sample_page(ws, other, "other.md", "needle"))
+            .await
+            .unwrap();
+        assert_eq!(search("needle").await.unwrap().len(), 2);
+        let scoped = store
+            .reader
+            .search_pages_for_project(ws, proj, format!("{absent} needle"), 5, None)
+            .await
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].id, short[0].id);
+        assert_eq!(scoped[0].snippet, *snippet);
+    }
+
+    /// The global `memory_query` path and the `as_of` path bound long-query
+    /// excerpts like `search_pages` does (#3225).
+    #[tokio::test]
+    async fn long_fts_queries_bound_global_and_as_of_excerpts() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let word = "é".repeat(400);
+        store
+            .writer
+            .upsert_page(sample_page(
+                ws,
+                proj,
+                "late.md",
+                &format!("{word} needle {word}"),
+            ))
+            .await
+            .unwrap();
+        let query = "aa bb cc dd ee ff gg hh ii jj kk ll needle";
+        let bounded = |snippet: &str| {
+            let html = highlighted_snippet_html(snippet);
+            assert!(html.contains("<mark>needle</mark>"), "{html}");
+            assert!(snippet.chars().count() <= 24 * 10 + 3, "{html}");
+        };
+
+        let global = store
+            .reader
+            .search_pages_with_meta(query.into(), 5, None, None, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(global.len(), 1);
+        bounded(&global[0].snippet);
+
+        let as_of = jiff::Timestamp::now().as_microsecond();
+        let historical = store
+            .reader
+            .search_pages_for_project_at(ws, proj, query.into(), 5, as_of, false)
+            .await
+            .unwrap();
+        assert_eq!(historical.len(), 1);
+        bounded(&historical[0].0.snippet);
+    }
+
+    #[tokio::test]
     async fn search_finds_inserted_page_and_counts_reflect_supersession() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -4224,6 +4427,16 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, session_id);
         assert!(highlighted_snippet_html(&hits[0].snippet).contains("<mark>zebra</mark>"));
+
+        let long_query = "aa bb cc dd ee ff gg hh ii jj kk ll zebra";
+        let hits = store
+            .reader
+            .search_observations_for_project(ws, proj, long_query.into(), 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, session_id);
+        assert!(highlighted_snippet_html(&hits[0].snippet).contains("<mark>zebra</mark>"));
     }
 
     /// The public writer API only accepts `Sanitized<NewObservation>`, and
@@ -5466,6 +5679,7 @@ mod tests {
         store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(reviewed_after_watermark),
@@ -9131,6 +9345,7 @@ mod tests {
             run_id: run.run_id,
             agent: AgentKind::Codex,
             cwd: Some("/repo".into()),
+            resolved_cwd: None,
             native_session_id: "native-session".into(),
             owner_user: None,
             session_start: true,
@@ -9159,6 +9374,7 @@ mod tests {
                     run_id: run.run_id,
                     agent: AgentKind::Codex,
                     cwd: Some("/repo".into()),
+                    resolved_cwd: None,
                     native_session_id: "native-session".into(),
                     owner_user: None,
                     session_start: true,

@@ -11,10 +11,12 @@ updates:
           - "github/codeql-action*"
   # docker/Dockerfile pins its base images by digest; this keeps the digests
   # (and with them the base OS security fixes) current through reviewed PRs.
+  # Weekly, because Debian security updates reach the image only this way
+  # (#3078).
   - package-ecosystem: docker
     directory: "/docker"
     schedule:
-      interval: monthly
+      interval: weekly
     open-pull-requests-limit: 5
     ignore:
       # The builder's Rust version follows rust-toolchain.toml; bump both

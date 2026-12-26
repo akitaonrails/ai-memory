@@ -1,4 +1,4 @@
-"""Configuration schema and scope resolution for the plugin.
+"""Configuration schema and settings lookup for the plugin.
 
 ``get_config_schema()`` feeds Hermes's ``hermes memory setup`` wizard. The token
 is a secret written to Hermes's ``.env``; everything else is plain config.
@@ -8,14 +8,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 #: Environment variable the server bearer is read from (written by `setup`).
 TOKEN_ENV = "AI_MEMORY_AUTH_TOKEN"
-
-#: ai-memory's default workspace name, matching the server's own fallback.
-DEFAULT_WORKSPACE = "default"
 
 
 def get_config_schema() -> list[dict[str, Any]]:
@@ -38,13 +34,16 @@ def get_config_schema() -> list[dict[str, Any]]:
         {
             "key": "workspace",
             "env_var": "AI_MEMORY_WORKSPACE",
-            "description": "Workspace name (optional; defaults to 'default')",
+            "description": "Workspace name (optional; defaults to .ai-memory.toml, then 'default')",
             "required": False,
         },
         {
             "key": "project",
             "env_var": "AI_MEMORY_PROJECT",
-            "description": "Project name (optional; defaults to the session directory name)",
+            "description": (
+                "Project name (optional; defaults to .ai-memory.toml, then the git remote, "
+                "then the folder name)"
+            ),
             "required": False,
         },
     ]
@@ -52,39 +51,29 @@ def get_config_schema() -> list[dict[str, Any]]:
 
 @dataclass
 class Settings:
-    """Resolved plugin settings for one Hermes session."""
+    """What the operator configured. An unset name is resolved per session."""
 
     server_url: str
     token: str | None
-    workspace: str
-    project: str
+    workspace: str | None
+    project: str | None
 
     @property
     def enabled(self) -> bool:
         return bool(self.server_url)
 
 
-def _derive_project(cwd: str | None) -> str:
-    """The server's own fallback: a project is named for its directory."""
-    if cwd:
-        name = Path(cwd).name
-        if name:
-            return name
-    return DEFAULT_WORKSPACE
-
-
 def resolve_settings(
     config: dict[str, Any] | None = None,
     *,
     env: dict[str, str] | None = None,
-    cwd: str | None = None,
 ) -> Settings:
-    """Resolve settings from saved config, then environment, then fallbacks.
+    """Resolve settings from saved config, then environment.
 
     Precedence for each field is saved config value, then the matching env var.
     The token is read only from the environment (Hermes keeps secrets in
-    ``.env``). ``workspace`` defaults to ``default`` and ``project`` to the
-    session directory's name, matching how the server resolves an unscoped hook.
+    ``.env``). ``workspace`` and ``project`` stay ``None`` when nobody set them;
+    :func:`ai_memory_hermes.scope.resolve_scope` then finds the names.
     """
     config = config or {}
     env = env if env is not None else dict(os.environ)
@@ -98,12 +87,10 @@ def resolve_settings(
 
     server_url = pick("server_url", "AI_MEMORY_SERVER_URL") or ""
     token = env.get(TOKEN_ENV) or (str(config["token"]) if config.get("token") else None)
-    workspace = pick("workspace", "AI_MEMORY_WORKSPACE") or DEFAULT_WORKSPACE
-    project = pick("project", "AI_MEMORY_PROJECT") or _derive_project(cwd)
 
     return Settings(
         server_url=server_url.rstrip("/"),
         token=token,
-        workspace=workspace,
-        project=project,
+        workspace=pick("workspace", "AI_MEMORY_WORKSPACE"),
+        project=pick("project", "AI_MEMORY_PROJECT"),
     )

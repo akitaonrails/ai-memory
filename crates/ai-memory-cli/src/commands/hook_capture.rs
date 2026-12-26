@@ -78,9 +78,8 @@ fn read_capture_config_verbose(marker: &Path) -> Result<CaptureConfig, String> {
     }
     let text =
         String::from_utf8(bytes).map_err(|e| format!("marker file is not valid UTF-8: {e}"))?;
-    let document = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("invalid TOML: {e}"))?;
+    let document =
+        crate::config::parse_toml_1_0(&text).map_err(|e| format!("invalid TOML: {e}"))?;
     let Some(capture) = document.get("capture") else {
         return Ok(CaptureConfig::default());
     };
@@ -549,6 +548,9 @@ pub(crate) struct RepositoryCoordinateEvidence {
 pub(crate) struct RepositoryCoordinateInspection {
     pub(crate) evidence: RepositoryCoordinateEvidence,
     pub(crate) repository: Option<ai_memory_core::repository_identity::RepositoryIdentity>,
+    /// The path-style name built from a git remote the server rejects: what
+    /// CLI commands before #3147 targeted, while capture used the folder name.
+    pub(crate) dropped_remote_name: Option<String>,
 }
 
 const MAX_SCOPE_HINT_BYTES: usize = 512;
@@ -648,13 +650,26 @@ pub(crate) fn inspect_repository_coordinate(
     } else {
         marker.fields.project.as_deref()
     };
-    let repository = marker.route_identity.clone().or_else(|| {
+    let candidate = marker.route_identity.clone().or_else(|| {
         repository_identity(
             identity_cwd,
             marker.fields.identity.as_deref(),
             declared_project,
         )
     });
+    // Report only an identity the server accepts: one it drops routes the
+    // capture by name, and `/admin/project-coordinate` refuses it outright.
+    let repository = candidate.as_ref().and_then(|identity| {
+        ai_memory_core::repository_identity::accept_wire_identity(
+            &identity.identity,
+            identity.source.as_str(),
+        )
+    });
+    // The name CLI commands before #3147 gave a remote the server drops.
+    let dropped_remote_name = candidate
+        .filter(|_| repository.is_none())
+        .as_ref()
+        .and_then(ai_memory_core::repository_identity::path_style_name);
     let identity_style = repository.as_ref().and_then(|identity| {
         (identity.source == ai_memory_core::repository_identity::IdentitySource::GitRemote)
             .then(|| forwarded_identity_style(marker.fields.identity_style.as_deref()).to_owned())
@@ -696,6 +711,7 @@ pub(crate) fn inspect_repository_coordinate(
             },
         },
         repository,
+        dropped_remote_name,
     }
 }
 
@@ -1633,13 +1649,22 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = seen.clone();
         tokio::spawn(async move {
-            for status in statuses {
+            let mut next = 0;
+            while let Some(status) = statuses.get(next) {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut buf = [0_u8; 4096];
-                let _ = stream.read(&mut buf).await;
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                // Another local process may probe any fresh loopback port. Only
+                // a request starting `POST /workstream/` spends a scripted
+                // status and is counted; anything else, an empty read
+                // included, is dropped.
+                if !buf[..read].starts_with(b"POST /workstream/") {
+                    continue;
+                }
+                next += 1;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let response =
                     format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 let _ = stream.write_all(response.as_bytes()).await;
@@ -3688,6 +3713,22 @@ drop_subagent_captures = "true"
             capture_config_problem(tmp.path().to_str().unwrap()).expect("malformed TOML");
         assert_eq!(reported_marker, marker);
         assert!(reason.contains("invalid TOML"), "{reason}");
+    }
+
+    /// The hook scripts read the same marker with TOML 1.0 rules, so the
+    /// native capture path must refuse 1.1-only syntax too (#3211).
+    #[test]
+    fn capture_config_problem_reports_toml_1_1_syntax() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let capture = "[capture]\nignore_paths = [\"**/.env\"]\n";
+        std::fs::write(&marker, format!("extra = {{\n}}\n\n{capture}")).unwrap();
+        let (_, reason) = capture_config_problem(tmp.path().to_str().unwrap())
+            .expect("a TOML 1.1 marker must be reported");
+        assert!(reason.contains("invalid TOML"), "{reason}");
+
+        std::fs::write(&marker, format!("extra = {{}}\n\n{capture}")).unwrap();
+        assert!(capture_config_problem(tmp.path().to_str().unwrap()).is_none());
     }
 
     #[test]
