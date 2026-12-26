@@ -726,6 +726,11 @@ per-repo `.ai-memory.toml` marker's own `project_strategy` / `project` still
 take precedence; see
 [the marker-file reference](marker-file.md#install-wide-default-no-marker).
 
+DeepSeek Harness (DSH) stores this choice in the generated `dsh/hooks.json`
+that its Cordis patch points to. If you set `AI_MEMORY_HOOKS_HOST_ROOT` during
+installation, keep it set to the same directory when refreshing hooks so
+`upgrade` can recover both the project strategy and the server URL.
+
 ---
 
 ## Android (Termux, experimental)
@@ -3268,6 +3273,10 @@ use `--scope project` for `.cline/hooks` in one checkout. Restart Cline after
 installation. Yolo mode disables Cline hooks, and task-start hooks are
 detached, so recover pending handoffs through MCP. The VS Code extension's
 separate `~/Documents/Cline/Hooks` convention is not modified.
+
+Each Cline event has its own script. Running `install-hooks --agent cline
+--apply` again preserves the project strategy in each generated script.
+Pass `--project-strategy basename` to reset all nine scripts at once.
 
 FreeBuff is MCP-only:
 

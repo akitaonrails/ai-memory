@@ -318,6 +318,11 @@ fn replacement_refresh_preserves_other_agents_hook_endpoint_and_auth() -> anyhow
 /// to infer an endpoint from. The refresh must read that generated file.
 #[test]
 fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result<()> {
+    check_dsh_refresh(false)?;
+    check_dsh_refresh(true)
+}
+
+fn check_dsh_refresh(use_host_root: bool) -> anyhow::Result<()> {
     use std::fs;
     use std::path::Path;
 
@@ -330,7 +335,8 @@ fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result
     let fixture = tempfile::tempdir()?;
     let home = fixture.path();
     let data = home.join("data");
-    let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
+    let hooks_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
+    let host_root = home.join("host hooks");
     let command = || {
         let mut cmd = hermetic(BIN);
         cmd.arg("--data-dir")
@@ -344,32 +350,47 @@ fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result
             .env("APPDATA", home.join("AppData/Roaming"))
             .env("LOCALAPPDATA", home.join("AppData/Local"))
             .current_dir(home);
+        if use_host_root {
+            cmd.env("AI_MEMORY_HOOKS_HOST_ROOT", &host_root);
+        }
         cmd
     };
-    let output = command()
-        .args(["install-hooks", "--agent", "dsh"])
-        .args(["--server-url", HOOK_URL, "--auth-token", HOOK_TOKEN])
-        .arg("--hooks-dir")
-        .arg(&hooks)
-        .arg("--apply")
-        .output()?;
-    assert!(
-        output.status.success(),
-        "dsh hook install failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let install = |strategy: Option<&str>| -> anyhow::Result<()> {
+        let mut cmd = command();
+        cmd.args(["install-hooks", "--agent", "dsh"])
+            .args(["--server-url", HOOK_URL, "--auth-token", HOOK_TOKEN])
+            .arg("--hooks-dir")
+            .arg(&hooks_dir)
+            .arg("--apply");
+        if let Some(strategy) = strategy {
+            cmd.args(["--project-strategy", strategy]);
+        }
+        let output = cmd.output()?;
+        assert!(
+            output.status.success(),
+            "dsh hook install failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    install(Some("repo-root"))?;
     // Staged under the data dir, or under the user's data dir when the test
     // itself runs in a container (`hook_staging_root`).
-    let generated = [
-        data.join("hooks/dsh/hooks.json"),
-        home.join(".local/share/ai-memory/hooks/dsh/hooks.json"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .expect("install-hooks --agent dsh generated hooks.json");
+    let generated = if use_host_root {
+        host_root.join("dsh/hooks.json")
+    } else {
+        [
+            data.join("hooks/dsh/hooks.json"),
+            home.join(".local/share/ai-memory/hooks/dsh/hooks.json"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
+        .expect("install-hooks --agent dsh generated hooks.json")
+    };
     let written = fs::read_to_string(&generated)?;
     let installed = written.matches(HOOK_URL).count();
     assert!(installed > 1);
+    assert_eq!(written.matches("repo-root").count(), installed);
     // An older executable shows the refresh re-rendered the file rather than
     // skipping DSH.
     let old_exe = if cfg!(windows) {
@@ -419,8 +440,20 @@ fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result
         installed,
         "{refreshed}"
     );
+    assert_eq!(refreshed.matches("repo-root").count(), installed);
     assert!(!refreshed.contains("127.0.0.1:49374"), "{refreshed}");
     assert_eq!(fs::read(&token_file)?, original_token);
+
+    // A bare reapply must also keep the strategy until an explicit reset.
+    for (strategy, expected) in [(None, installed), (Some("basename"), 0), (None, 0)] {
+        install(strategy)?;
+        let content = fs::read_to_string(&generated)?;
+        assert_eq!(
+            content.matches("repo-root").count(),
+            expected,
+            "{strategy:?}"
+        );
+    }
     Ok(())
 }
 

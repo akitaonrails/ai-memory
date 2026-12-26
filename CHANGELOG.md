@@ -36,6 +36,16 @@ version in [`docs/changelog/`](docs/changelog/):
   one session filled the first results window. Search now checks up to 96
   more matching observations for distinct sessions when it has too few. (#3274)
 
+### Fixed
+
+- Preserved `--project-strategy repo-root` when reinstalling or refreshing
+  DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
+  upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)
+
+- Preserved `--project-strategy repo-root` when reapplying Cline hooks.
+  Each generated event script keeps its own setting until an explicit
+  `--project-strategy` changes it. (#3285)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed
