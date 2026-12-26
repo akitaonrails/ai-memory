@@ -20361,6 +20361,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn patch_user_clears_null_fields_and_validates_name_and_email() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let send_patch = async |user: &str, body: serde_json::Value| {
+            let resp = patch_user(&router, "root-token", user, body).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        };
+        for user in [
+            serde_json::json!({
+                "username": "alice",
+                "name": "Alice Smith",
+                "email": "alice@example.com"
+            }),
+            serde_json::json!({
+                "username": "bob",
+                "email": "bob@example.com"
+            }),
+        ] {
+            let created = post_create_human_user(&router, "root-token", user).await;
+            assert_eq!(created.status(), StatusCode::OK);
+        }
+
+        // Omitting name and email keeps the stored values intact.
+        let body = serde_json::json!({"role": "root"});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice Smith");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+        assert_eq!(json["user"]["role"], "root");
+
+        // Explicit JSON nulls clear the fields as `user patch --name ""` expects.
+        let body = serde_json::json!({"name": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        let body = serde_json::json!({"email": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Non-empty strings are trimmed, and emails are lowercased.
+        let body = serde_json::json!({
+            "name": "  Alice  ",
+            "email": "  Alice@Example.COM  "
+        });
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        // Blank strings normalize to NULL so multiple users do not collide on "".
+        let body = serde_json::json!({"name": "   ", "email": "   "});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert!(json["user"]["email"].is_null());
+
+        let body = serde_json::json!({"email": ""});
+        let (status, json) = send_patch("bob", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Invalid emails are rejected with 400 and leave the stored value intact.
+        let body = serde_json::json!({"email": "alice@example.com"});
+        let (status, _) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in [
+            "not-an-email",
+            "a@b@c",
+            "a b@example.com",
+            "alice\n@example.com",
+            too_long.as_str(),
+        ] {
+            let body = serde_json::json!({"email": bad});
+            let (status, _) = send_patch("alice", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        let body = serde_json::json!({});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["email"], "alice@example.com");
+    }
+
+    #[tokio::test]
     async fn disable_of_last_recoverable_root_returns_409() {
         let (_tmp, router) = user_admin_test_router("root-token");
         let created = post_create_human_user(
