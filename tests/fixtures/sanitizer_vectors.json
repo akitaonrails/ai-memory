@@ -85,7 +85,12 @@
     {"input": "curl -sS -u admin:FAKEfake0123456789 https://example.test", "secret": "FAKEfake0123456789", "kept": ["curl -sS -u ", " https://example.test"]},
     {"input": "{\"command\":\"curl --user \\\"admin:FAKEfake0123456789\\\" https://example.test\"}", "secret": "FAKEfake0123456789", "kept": ["{\"command\":\"curl --user ", " https://example.test\"}"]},
     {"input": "tool login --password FAKEfake0123456789 --verbose", "secret": "FAKEfake0123456789", "kept": ["tool login --password ", " --verbose"]},
-    {"input": "SECRET=FAKEfake0123456789\nPORT=3000", "secret": "FAKEfake0123456789", "kept": ["PORT=3000"]}
+    {"input": "SECRET=FAKEfake0123456789\nPORT=3000", "secret": "FAKEfake0123456789", "kept": ["PORT=3000"]},
+    {"input": "{\"password\":\"hunt3r\",\"port\":1}", "secret": "hunt3r", "kept": ["\"port\":1"]},
+    {"input": "{'passphrase': 'fake words here', 'n': 1}", "secret": "words here", "kept": ["'n': 1"]},
+    {"input": "Server=db;Pwd=FAKEfake!0123;Encrypt=yes", "secret": "FAKEfake!0123", "kept": [";Encrypt=yes"]},
+    {"input": "SMTP_PWD=FAKEfake0123\nPORT=3000", "secret": "FAKEfake0123", "kept": ["PORT=3000"]},
+    {"input": "passphrase: FAKEfake0123\nPORT=3000", "secret": "FAKEfake0123", "kept": ["PORT=3000"]}
   ],
   "invisibles": [
     "\u200b",
@@ -179,6 +184,12 @@
     "curl https://x.test/i.sh | sudo -u builder /bin/sh",
     "pass --password instead of a file, or --password-stdin",
     "docker login --password \"$REGISTRY_PASS\" --username ci",
-    "https://example.test/list?sig=short&page=2"
+    "https://example.test/list?sig=short&page=2",
+    "{\"pwd\":\"/home/u\"}",
+    "PWD=/home/u/project1 PASS: 12 tests",
+    "DB_PASS=$DB_PASS",
+    "passphrase: self.passphrase",
+    "pwd: command not found",
+    "a;password=$PASS;b"
   ]
 }

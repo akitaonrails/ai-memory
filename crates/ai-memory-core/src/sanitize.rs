@@ -64,8 +64,9 @@
 //! is such a string: it is caught under a `token` key (a hook spool entry)
 //! or behind `Bearer`, not printed alone (`cat` of its token file).
 //!
-//! A password in prose ("the db password is …") has no shape to match, and an
-//! unquoted, all-letter value after `--password` reads like prose too.
+//! Passwords are caught under a password-like key. A password in prose
+//! ("the db password is …") has no shape to match, and an unquoted,
+//! all-letter `passphrase` or value after `--password` reads like prose too.
 //!
 //! Look-alike characters (full-width `ｓｋ－…`, other confusables) are not
 //! folded: matching does not apply NFKC normalization.
@@ -517,6 +518,42 @@ macro_rules! env_secret_value {
     };
 }
 
+/// Whether the `value` group of a password rule holds no password: a boolean or
+/// null, a variable or placeholder, a type, an environment lookup, or the
+/// directory under a `pwd` key. `key` is the match up to the value.
+///
+/// The `regex` crate has no lookahead, so the rules match and this rejects.
+fn is_placeholder_value(key: &str, value: &str) -> bool {
+    let value = value
+        .trim_start_matches(['\\', '"', '\''])
+        .trim_end_matches(['\\', '"', '\'', ',', ';']);
+    const WORDS: [&str; 11] = [
+        "true",
+        "false",
+        "yes",
+        "no",
+        "null",
+        "none",
+        "nil",
+        "str",
+        "string",
+        "secretstring",
+        "securestring",
+    ];
+    const PREFIXES: [&str; 5] = ["Option<", "&str", "process.env", "os.environ", "os.getenv"];
+    if value.is_empty()
+        || value.starts_with(['$', '<', '{', '[', '%'])
+        || value.chars().all(|c| matches!(c, '*' | '.' | '…'))
+        || WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+        || PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+    {
+        return true;
+    }
+    let is_path = value.starts_with(['/', '~', '.'])
+        || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    is_path && key.to_ascii_lowercase().contains("pwd")
+}
+
 /// Compile-time list of redaction patterns. Order is intentional:
 /// more-specific patterns first. False positives are acceptable —
 /// better to redact a stray hash than to leak a credential.
@@ -873,6 +910,22 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // keeps its form; unquoted values stay on token68 so `(optional)` or
     // `<token>` prose survives, and serve as the fallback for truncated
     // quotes.
+    // Passwords the rule below misses: under its 8-character floor, or with a
+    // space. It runs first, so a phrase is not left half redacted by the
+    // unquoted branch there. Only the value goes.
+    (
+        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\.)*?[ \t](?:[^"\\\r\n]|\\.)*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
+        "password",
+    ),
+    (
+        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*'(?P<secret>(?P<value>[^\s'\\\[\]{}$<%][^\s'\\]{0,6}|[^\s'\\\[\]{}$<%][^'\\\r\n]*?[ \t][^'\\\r\n]*?))'(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
+        "password",
+    ),
+    // The password of a connection string, `…;Pwd=…;`, up to the next `;`.
+    (
+        r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#,
+        "password",
+    ),
     (
         r#"(?i)\b(?P<secret>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*\\*"(?:(?:basic|bearer|digest|token|apikey)\s+)?(?:[^\s"\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s"\\\[\]{}](?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s"\\\[\]{}]{8,}))\\*""#,
         "auth_header",
@@ -955,6 +1008,22 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         ),
         "env_secret",
     ),
+    // `*_PASS` and `*_PWD`. A prefix is required, so the shell's `PWD` and a
+    // test runner's `PASS:` stay.
+    (
+        concat!(
+            r#"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<value>"#,
+            env_secret_value!(),
+            ")"
+        ),
+        "env_secret",
+    ),
+    // An unquoted `passphrase` or `pwd`. The value needs a digit or a symbol,
+    // which separates it from prose, code references and type names.
+    (
+        r#"(?i)(?:passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<secret>(?P<value>(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*[0-9!@#%^*+=~])[^\s"'\\|;&<>()`]*))"#,
+        "password",
+    ),
     // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
     // and encrypted cookies derive from. `_BASE` is outside every suffix
     // above, and besides the `SECRET_KEY_BASE` environment variable the name
@@ -1016,8 +1085,9 @@ struct Pattern {
     re: Regex,
     label: &'static str,
     /// A built-in rule whose match must include context that is not itself
-    /// secret (a line end) redacts only its `secret` capture group.
-    secret_group: bool,
+    /// secret (a line end) redacts only its `secret` capture group. A `value`
+    /// group is checked by [`is_placeholder_value`].
+    captures: bool,
 }
 
 /// The one label the allowlist never exempts: no project codename belongs
@@ -1179,18 +1249,20 @@ impl Sanitizer {
         let mut patterns = Vec::with_capacity(BUILTIN_PATTERNS.len() + cfg.extra_patterns.len());
         for (p, label) in BUILTIN_PATTERNS {
             let re = Regex::new(p)?;
-            let secret_group = re.capture_names().any(|name| name == Some("secret"));
+            let captures = re
+                .capture_names()
+                .any(|name| matches!(name, Some("secret" | "value")));
             patterns.push(Pattern {
                 re,
                 label,
-                secret_group,
+                captures,
             });
         }
         for p in &cfg.extra_patterns {
             patterns.push(Pattern {
                 re: Regex::new(p)?,
                 label: "custom",
-                secret_group: false,
+                captures: false,
             });
         }
         Ok(Self {
@@ -1543,11 +1615,19 @@ impl Sanitizer {
     /// `text` it covers, else over `text` itself.
     fn spans(&self, text: &str, shadow: Option<&Shadow>, pattern: &Pattern) -> Vec<(usize, usize)> {
         let view = shadow.map_or(text, |shadow| shadow.text.as_str());
-        let matches: Vec<regex::Match<'_>> = if pattern.secret_group {
+        let matches: Vec<regex::Match<'_>> = if pattern.captures {
             pattern
                 .re
                 .captures_iter(view)
-                .filter_map(|caps| caps.name("secret").or_else(|| caps.get(0)))
+                .filter_map(|caps| {
+                    let whole = caps.get(0)?;
+                    if let Some(value) = caps.name("value")
+                        && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
+                    {
+                        return None;
+                    }
+                    Some(caps.name("secret").unwrap_or(whole))
+                })
                 .collect()
         } else {
             pattern.re.find_iter(view).collect()
@@ -2145,6 +2225,107 @@ mod tests {
             let word = format!("word{token}");
             assert_eq!(s().scrub(&word), word);
         }
+    }
+
+    /// Passwords the `auth_header` floor misses: short ones and phrases.
+    #[test]
+    fn scrubs_short_and_spaced_quoted_passwords() {
+        for (input, expected) in [
+            (
+                r#"{"password":"hunter2","port":1}"#,
+                r#"{"password":"[REDACTED:password]","port":1}"#,
+            ),
+            (
+                r#"{"passwd": "correct horse battery staple"}"#,
+                r#"{"passwd": "[REDACTED:password]"}"#,
+            ),
+            (
+                "{'passphrase': 'open sesame', 'n': 1}",
+                "{'passphrase': '[REDACTED:password]', 'n': 1}",
+            ),
+            (
+                r#"{"stdout":"{\"pwd\":\"ab1\"}\n"}"#,
+                r#"{"stdout":"{\"pwd\":\"[REDACTED:password]\"}\n"}"#,
+            ),
+        ] {
+            let out = s().scrub(input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+    }
+
+    /// `*_PASS`/`*_PWD`, unquoted `passphrase`/`pwd`, and connection strings.
+    #[test]
+    fn scrubs_password_assignments() {
+        let value = "FAKEfake0123";
+        for input in [
+            format!("DB_PASS={value}"),
+            format!("export SMTP_PWD='{value} x'"),
+            format!("DB_PASS: {value}"),
+            format!(r#"{{"DB_PASS":"{value}"}}"#),
+            format!("passphrase: {value}"),
+            format!("pwd={value}"),
+            format!("Server=db;Uid=app;Pwd={value};Encrypt=yes"),
+            format!("Server=db;Password={value}!x y;Encrypt=yes"),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(value), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:"), "{input} -> {out}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        assert_eq!(
+            s().scrub("Server=db;Pwd=ab1!;Encrypt=yes"),
+            "Server=db;Pwd=[REDACTED:password];Encrypt=yes"
+        );
+    }
+
+    /// The controls: booleans, templates, code types and references, paths.
+    #[test]
+    fn password_rules_keep_placeholders_types_and_paths() {
+        for keep in [
+            r#"{"password":""}"#,
+            r#"{"password":"true"}"#,
+            r#"{"password":"null"}"#,
+            r#"{"password":"***"}"#,
+            r#"{"password":"…"}"#,
+            r#"{'password': '...'}"#,
+            r#"{"password":"$PASS"}"#,
+            r#"{"password":"${DB}"}"#,
+            r#"{"password":"<yours>"}"#,
+            r#"{"password":"String"}"#,
+            r#"{"pwd":"/home/u"}"#,
+            r#"{"pwd":"~/a b"}"#,
+            r#"{"pwd":"C:\\a b"}"#,
+            "PWD=/home/u/project1",
+            "OLDPWD=/tmp/x1",
+            "SAVED_PWD=/srv/app",
+            "PASS: 12 tests",
+            "DB_PASS=$DB_PASS",
+            "DB_PASS=\"${DB_PASS}\"",
+            "DB_PASS=true",
+            "DB_PASS=\nPORT=3000",
+            "DB_PASS = os.environ[\"X\"]",
+            "DB_PASS: Option<String>",
+            "passphrase: String,",
+            "passphrase: self.passphrase",
+            "enter the passphrase: the one you chose",
+            "pwd: command not found",
+            "a;password=$PASS;b",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// The operator allowlist still wins over the new rules.
+    #[test]
+    fn allowlist_exempts_a_password_rule() {
+        let sanitizer = Sanitizer::new(&SanitizeConfig {
+            allowlist: vec!["demo1".into()],
+            ..SanitizeConfig::default()
+        })
+        .unwrap();
+        let keep = r#"{"password":"demo1"}"#;
+        assert_eq!(sanitizer.scrub(keep), keep);
     }
 
     /// The control: the name with no value assigned stays readable, and so
@@ -4331,8 +4512,6 @@ mod tests {
             r#"{"password": "[redacted]"}"#,
             r#"{"apiKey": "[REDACTED:api_key]"}"#,
             r#"{"token": "[REDACTED:gitlab_token]"}"#,
-            r#"{"password": "Use 8 or more characters"}"#,
-            r#"{"password": "a!b@c#d"}"#,
             r#"{"token": "short!12"}"#,
             "credentials: (optional)",
             "Authorization: <token>",
@@ -4351,7 +4530,11 @@ mod tests {
     fn quoted_value_rules_stay_linear_on_hostile_input() {
         let sanitizer = s();
         type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 14] = [
+        let shapes: [(&str, Shape); 16] = [
+            ("unclosed spaced password", |n| {
+                format!("{{\"password\":\"a {}", "b ".repeat(n / 2))
+            }),
+            ("connection keys without a value", |n| ";pwd=".repeat(n / 5)),
             ("unclosed double quote", |n| {
                 format!("{{\"password\":\"{}", "a!".repeat(n / 2))
             }),
@@ -4577,7 +4760,7 @@ mod tests {
             BUILTIN_PATTERNS[CREDENTIAL_TIER_END - 1].1,
             "url_credentials"
         );
-        assert_eq!(BUILTIN_PATTERNS[CREDENTIAL_TIER_END].1, "auth_header");
+        assert_eq!(BUILTIN_PATTERNS[CREDENTIAL_TIER_END].1, "password");
 
         let s = s();
         let z19 = "Z".repeat(19);
