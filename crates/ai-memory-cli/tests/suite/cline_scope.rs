@@ -13,6 +13,8 @@ fn install_hooks(home: &Path, checkout: &Path, args: &[&str]) -> Output {
     hermetic(env!("CARGO_BIN_EXE_ai-memory"))
         .env("HOME", home)
         .env("USERPROFILE", home)
+        // Keep the contributor's global git excludes out of the ignore check.
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .arg("--data-dir")
         .arg(home.join("data"))
         .arg("install-hooks")
@@ -77,6 +79,41 @@ fn cline_project_scope_previews_and_applies_into_the_checkout_only() {
         !global.exists(),
         "project scope must leave ~/.cline/hooks alone"
     );
+}
+
+/// The checkout's `.cline/hooks` carries machine-specific hook commands, so
+/// project scope warns until git ignores it, as it does for Claude Code's
+/// `.claude/settings.local.json`; the rule it suggests silences the warning.
+#[test]
+fn cline_project_scope_warns_until_the_hook_directory_is_git_ignored() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(checkout.path())
+        .status()
+        .unwrap();
+    assert!(init.success(), "git init failed");
+    let apply = || {
+        install_hooks(
+            home.path(),
+            checkout.path(),
+            &["--agent", "cline", "--scope", "project", "--apply"],
+        )
+    };
+    const WARNING: &str = "is not ignored by git";
+
+    let unignored = apply();
+    let stderr = String::from_utf8_lossy(&unignored.stderr);
+    assert!(unignored.status.success(), "{unignored:?}");
+    assert!(stderr.contains(WARNING), "no ignore rule yet: {stderr}");
+    assert!(stderr.contains("**/.cline/hooks/"), "{stderr}");
+
+    fs::write(checkout.path().join(".gitignore"), "**/.cline/hooks/\n").unwrap();
+    let ignored = apply();
+    let stderr = String::from_utf8_lossy(&ignored.stderr);
+    assert!(ignored.status.success(), "{ignored:?}");
+    assert!(!stderr.contains(WARNING), "{stderr}");
 }
 
 #[test]

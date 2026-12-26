@@ -988,6 +988,15 @@ pub fn run(config: &Config, args: InstallHooksArgs) -> Result<()> {
     run_with_opencode_dialect_and_mcp_path(config, args, None, None)
 }
 
+/// The checkout-relative hook location `--scope project` writes for `agent`,
+/// as named in operator-facing messages.
+fn project_hook_location(agent: AgentChoice) -> &'static str {
+    match agent {
+        AgentChoice::Cline => ".cline/hooks",
+        _ => ".claude/settings.local.json",
+    }
+}
+
 pub(crate) fn run_with_opencode_dialect(
     config: &Config,
     args: InstallHooksArgs,
@@ -1106,10 +1115,11 @@ fn run_with_hook_connection(
             Err(e) if args.scope == HookInstallScope::Project => {
                 return Err(anyhow::Error::new(e).context(format!(
                     "could not persist the hook auth token under {}; refusing to embed it in the \
-                     project-local .claude/settings.local.json instead. Install with a writable \
+                     project-local {} instead. Install with a writable \
                      host data dir (e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for \
                      the docker wrapper) or a native `ai-memory` binary, or use `--scope global`",
-                    config.data_dir.display()
+                    config.data_dir.display(),
+                    project_hook_location(args.agent)
                 )));
             }
             Err(e) if renderable_token.is_none() => {
@@ -3200,17 +3210,26 @@ fn apply_to_claude_code_settings_with_payload(
     // excludes only when it creates the file itself; a file ai-memory created
     // has no such guarantee, and its hook commands carry machine-specific
     // paths nobody wants committed.
-    if args.scope == HookInstallScope::Project
-        && ai_memory_consolidate::path_is_git_ignored(&path) == Some(false)
-    {
-        eprintln!(
-            "[ai-memory] warning: {} is not ignored by git. Add `**/.claude/settings.local.json` \
-             to this repository's .gitignore (or your global excludes) so the machine-specific \
-             hook commands are never committed.",
-            path.display()
-        );
+    if args.scope == HookInstallScope::Project {
+        warn_if_checkout_hooks_not_ignored(&path, &path, "**/.claude/settings.local.json");
     }
     Ok(())
+}
+
+/// Warn when a project-scope hook location inside a checkout is not ignored by
+/// git: its hook commands carry machine-specific paths nobody wants committed.
+/// `probe` is a file git would track (a directory target passes one of its
+/// generated files, so a directory rule like `.cline/` matches too); `shown`
+/// is what the warning names and `rule` the ignore pattern it suggests.
+fn warn_if_checkout_hooks_not_ignored(probe: &Path, shown: &Path, rule: &str) {
+    if ai_memory_consolidate::path_is_git_ignored(probe) == Some(false) {
+        eprintln!(
+            "[ai-memory] warning: {} is not ignored by git. Add `{rule}` to this repository's \
+             .gitignore (or your global excludes) so the machine-specific hook commands are \
+             never committed.",
+            shown.display()
+        );
+    }
 }
 
 /// Mutate `~/.grok/hooks/ai-memory.json` so Grok Build CLI fires the ai-memory
@@ -10892,6 +10911,17 @@ fn apply_to_cline_hooks(
         }
         eprintln!("✓ {} {}", outcome.verb(), path.display());
     }
+    // Same exposure as Claude Code's project file: Cline CLI's workspace
+    // `.cline/hooks` sits in the checkout, and nothing ignores it for us.
+    if args.scope == HookInstallScope::Project
+        && let Some((name, _)) = CLINE_HOOK_EVENTS.first()
+    {
+        warn_if_checkout_hooks_not_ignored(
+            &target.join(format!("{name}.{extension}")),
+            &target,
+            "**/.cline/hooks/",
+        );
+    }
     println!(
         "{}",
         i18n.diagnostic("Restart Cline so it reloads the hook directory.")
@@ -15954,6 +15984,42 @@ model = "gpt-5"
         assert!(format!("{err:#}").contains("refusing to embed"), "{err:#}");
         assert!(!settings.exists(), "no config may be written on refusal");
         assert_eq!(crate::config::read_hook_auth_token(&config.data_dir), None);
+    }
+
+    /// The refusal names the file the agent's project scope would have written:
+    /// Cline's checkout `.cline/hooks`, not Claude Code's settings file, in
+    /// every catalog language.
+    #[test]
+    fn cline_project_scope_refusal_names_the_cline_hook_directory() {
+        use ai_memory_core::i18n::{Language, Localizer};
+        let home = TempDir::new().unwrap();
+        let config = crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        std::fs::create_dir_all(crate::config::hook_auth_token_path_in(&config.data_dir)).unwrap();
+        let hooks = home.path().join("cline-hooks");
+        let args = InstallHooksArgs {
+            absolute_paths: false,
+            agent: AgentChoice::Cline,
+            scope: HookInstallScope::Project,
+            apply: true,
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            auth_token: Some("PROJECT-BEARER".to_string()),
+            // Keeps a regression inside the temp dir, not this checkout.
+            config_file: Some(hooks.clone()),
+            ..default_hook_args()
+        };
+        let error = run(&config, args).unwrap_err();
+        let err = format!("{error:#}");
+        assert!(err.contains("refusing to embed"), "{err}");
+        assert!(err.contains("project-local .cline/hooks instead"), "{err}");
+        assert!(!err.contains(".claude"), "{err}");
+        assert!(!hooks.exists(), "no hook may be written on refusal");
+        for language in [Language::PortugueseBrazil, Language::SpanishArgentina] {
+            let refusal = error.to_string();
+            let localized = Localizer::new(language).diagnostic(&refusal);
+            assert_ne!(localized, refusal, "{language:?} has no matching template");
+            assert!(localized.contains(".cline/hooks"), "{localized}");
+            assert!(!localized.contains(".claude"), "{localized}");
+        }
     }
 
     fn claude_apply_args(

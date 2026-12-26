@@ -50,7 +50,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `install-hooks --agent cline --scope project` exiting with an error
   before previewing or writing anything. It now writes the nine Cline hook
   files to `.cline/hooks` in the current checkout, as `--help` and the install
-  guide describe, and leaves `~/.cline/hooks` untouched. (#3280)
+  guide describe, and leaves `~/.cline/hooks` untouched. Like the Claude Code
+  project file, it warns while git does not ignore `.cline/hooks`. (#3280)
 
 - Fixed `message pop` claiming shared mail when given an empty or
   whitespace-only `--agent`. The CLI now rejects the flag before sending a request. (#3296)
