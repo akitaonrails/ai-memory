@@ -497,6 +497,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     super::refuse_empty_explicit(args.id.as_deref(), "--id")?;
     super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
+    super::refuse_empty_explicit(args.agent.as_deref(), "--agent")?;
     let environment = declared_environment(config, args.environment.as_deref())?;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
@@ -1233,6 +1234,47 @@ mod tests {
             error.to_string().contains("--project was passed empty"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn pop_refuses_an_explicitly_blank_agent_before_any_request() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let record = seen.clone();
+        let endpoint = serve(Router::new().route(
+            "/messages/pop",
+            post(move |Json(request): Json<Value>| {
+                record.lock().unwrap().push(request["agent"].clone());
+                async { Json(json!({"message": null})) }
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |agent: Option<&str>| MessagePopArgs {
+            workspace: Some("default".into()),
+            project: Some("app".into()),
+            id: None,
+            session: None,
+            environment: None,
+            agent: agent.map(str::to_owned),
+            json: true,
+        };
+        for agent in ["", "   "] {
+            let error = pop(&config, args(Some(agent))).await.unwrap_err();
+            assert!(
+                error.to_string().contains("--agent was passed empty"),
+                "unexpected error: {error}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        pop(&config, args(None)).await.unwrap();
+        pop(&config, args(Some("codex"))).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [Value::Null, json!("codex")]);
     }
 
     #[tokio::test]
