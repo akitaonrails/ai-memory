@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `message pop` claiming shared mail when given an empty or
-  whitespace-only `--agent`. The CLI now rejects the flag before sending a request.
+  whitespace-only `--agent`. The CLI now rejects the flag before sending a request. (#3296)
 
 ## [3.8.3] - 2026-12-26
 
