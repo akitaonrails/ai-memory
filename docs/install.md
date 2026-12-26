@@ -3274,6 +3274,10 @@ installation. Yolo mode disables Cline hooks, and task-start hooks are
 detached, so recover pending handoffs through MCP. The VS Code extension's
 separate `~/Documents/Cline/Hooks` convention is not modified.
 
+Each Cline event has its own script. Running `install-hooks --agent cline
+--apply` again preserves the project strategy in each generated script.
+Pass `--project-strategy basename` to reset all nine scripts at once.
+
 FreeBuff is MCP-only:
 
 ```bash
