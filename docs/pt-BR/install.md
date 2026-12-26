@@ -44,6 +44,9 @@ Fedora RPM, app de barra de menus do macOS). Esta página cobre todo o resto:
 
 A imagem Docker é publicada para `linux/amd64` e `linux/arm64`; Macs com Apple
 Silicon e hosts Linux ARM64 não devem precisar de `--platform linux/amd64`.
+Ela é distroless: não há shell dentro dela, então execute os subcomandos do
+`ai-memory` diretamente (`docker exec ai-memory ai-memory status`). Veja
+[A imagem de runtime](deploy.md#a-imagem-de-runtime).
 
 > **Podman.** O wrapper `bin/ai-memory` usa automaticamente o Podman rootless
 > quando o Docker não está instalado. Ele também funciona através do shim
@@ -4249,8 +4252,9 @@ final.
 **Aviso: Detalhes fabricados pelo LLM.** Uma execução de bootstrap pode produzir
 páginas plausíveis, porém incorretas (o LLM não conhece o seu projeto, ele está
 inferindo a partir do histórico do git). A wiki é versionada pelo git precisamente para
-que isso seja recuperável: revise o que foi gerado, execute `docker exec ai-memory git
--C /data/wiki diff HEAD~1` e reverta se estiver incorreto.
+que isso seja recuperável: revise o que foi gerado (`docker cp ai-memory:/data/wiki ./wiki-review` e depois
+`git -C ./wiki-review diff HEAD~1` no host; a imagem não tem `git`) e reverta se
+estiver incorreto.
 
 ## Logs e sandboxes somente leitura
 

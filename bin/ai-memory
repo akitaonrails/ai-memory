@@ -739,8 +739,8 @@ native_host_binary() {
 # see the volume, so the token is copied to an owner-only host file and the
 # client is pointed at it with AI_MEMORY_AUTH__BEARER_TOKEN_FILE. The client
 # then treats it as a token file: it authenticates with it, persists it for
-# hooks, and never writes it into a harness config. The token crosses only the
-# helper's stdout and a 0600 file, never an argv. A bind-mounted
+# hooks, and never writes it into a harness config. The token crosses only
+# owner-only files under the native-runner dir, never an argv. A bind-mounted
 # AI_MEMORY_DATA_DIR needs none of this (the client reads the same files), and
 # an explicit token wins.
 VOLUME_TOKEN_FILE="${NATIVE_RUNNER_DIR}/server-token"
@@ -773,14 +773,29 @@ use_volume_token() {
 # engine that cannot answer at all leaves the copy as it was.
 refresh_volume_token() {
   volume_token_applies || return 0
-  local token
-  if ! token="$("${DOCKER}" run --rm -v "${DATA_VOLUME}:/data:ro" --entrypoint /bin/sh "${IMAGE}" -c \
-    'if grep -qs "^[[:space:]]*bearer_token_file[[:space:]]*=[[:space:]]*\"auth-tokens/default\"" /data/config.toml; then cat /data/auth-tokens/default 2>/dev/null; fi; exit 0' \
-    2>/dev/null)"; then
+  # The image has no shell (#3124), so the files are read with `cp` from a
+  # created, never-started helper container instead of `cat` inside one. The
+  # staging dir sits next to the host copy and is owner-only from the start.
+  local stage cid token=""
+  if ! stage="$(umask 077 && mkdir -p "${NATIVE_RUNNER_DIR}" \
+    && mktemp -d "${NATIVE_RUNNER_DIR}/.server-token.XXXXXX")"; then
     use_volume_token
     return 0
   fi
-  token="$(printf '%s' "${token}" | tr -d '\r\n')"
+  if ! cid="$("${DOCKER}" create -v "${DATA_VOLUME}:/data:ro" "${IMAGE}" 2>/dev/null)" \
+    || [ -z "${cid}" ]; then
+    rm -rf "${stage}"
+    use_volume_token
+    return 0
+  fi
+  if "${DOCKER}" cp "${cid}:/data/config.toml" "${stage}/config.toml" >/dev/null 2>&1 \
+    && grep -qs '^[[:space:]]*bearer_token_file[[:space:]]*=[[:space:]]*"auth-tokens/default"' \
+      "${stage}/config.toml" \
+    && "${DOCKER}" cp "${cid}:/data/auth-tokens/default" "${stage}/token" >/dev/null 2>&1; then
+    token="$(tr -d '\r\n' <"${stage}/token" 2>/dev/null)" || token=""
+  fi
+  "${DOCKER}" rm -f "${cid}" >/dev/null 2>&1 || true
+  rm -rf "${stage}"
   if [ -z "${token}" ]; then
     rm -f "${VOLUME_TOKEN_FILE}"
   else

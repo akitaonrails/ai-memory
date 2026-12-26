@@ -518,27 +518,69 @@ jobs:
         run: docker build --target runtime-prebuilt-amd64 -f docker/Dockerfile -t ai-memory:ci .
       - name: --version smoke
         run: docker run --rm ai-memory:ci --version
+      # The runtime is distroless (#3124): no shell, coreutils or package
+      # manager. A static busybox from the runner is mounted in only for the
+      # probes below; the image itself must not carry one.
+      - name: no shell in the runtime image
+        run: |
+          if docker run --rm --entrypoint /bin/sh ai-memory:ci -c true 2>/dev/null; then
+            echo "the runtime image has /bin/sh; it should be distroless" >&2
+            exit 1
+          fi
+      - name: static busybox for the probes
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends busybox-static
+          echo "BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
       - name: container init reaps orphaned helpers
         run: |
           test "$(docker image inspect ai-memory:ci --format '{{json .Config.Entrypoint}}')" = '["/usr/bin/tini","--","/usr/local/bin/ai-memory"]'
-          container=$(docker run -d --rm --entrypoint /usr/bin/tini ai-memory:ci -- sh -c 'sh -c "sleep 0.1 & exit 0"; exec sleep 10')
+          container=$(docker run -d --rm -v "$BUSYBOX:/busybox:ro" --entrypoint /usr/bin/tini ai-memory:ci -- \
+            /busybox sh -c '/busybox sh -c "/busybox sleep 0.1 & exit 0"; exec /busybox sleep 10')
           trap 'docker kill "$container" >/dev/null 2>&1 || true' EXIT
           sleep 0.5
-          docker exec "$container" sh -ec '
-            test "$(cat /proc/1/comm)" = tini
+          docker exec "$container" /busybox sh -ec '
+            test "$(/busybox cat /proc/1/comm)" = tini
             for status in /proc/[0-9]*/status; do
-              if grep -q "^State:.*Z" "$status" 2>/dev/null; then
+              if /busybox grep -q "^State:.*Z" "$status" 2>/dev/null; then
                 echo "unreaped child: $status" >&2
                 exit 1
               fi
             done
           '
+      - name: runs as UID 1000 with a writable /data
+        run: |
+          test "$(docker image inspect ai-memory:ci --format '{{.Config.User}}')" = ai-memory
+          docker run --rm -v "$BUSYBOX:/busybox:ro" --entrypoint /busybox ai-memory:ci sh -ec '
+            test "$(/busybox id -u):$(/busybox id -g)" = 1000:1000
+            test "$HOME" = /data
+            test "$(/busybox stat -c %u:%g /data)" = 1000:1000
+            /busybox touch /data/.write-probe
+            test -s /etc/ssl/certs/ca-certificates.crt
+          '
       - name: bundled hooks present
-        run: docker run --rm --entrypoint sh ai-memory:ci -c "ls /usr/local/share/ai-memory/hooks/"
+        run: |
+          docker run --rm -v "$BUSYBOX:/busybox:ro" --entrypoint /busybox ai-memory:ci \
+            ls /usr/local/share/ai-memory/hooks/ | tee /dev/stderr | grep -qx claude-code
+      - name: server starts on a fresh volume and passes its healthcheck
+        run: |
+          container=$(docker run -d --rm -v ai-memory-ci-data:/data -v "$BUSYBOX:/busybox:ro" ai-memory:ci)
+          trap 'docker logs "$container" || true; docker kill "$container" >/dev/null 2>&1 || true; docker volume rm -f ai-memory-ci-data >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if docker exec "$container" /usr/local/bin/ai-memory healthcheck --timeout-ms 3000; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$container" /usr/local/bin/ai-memory healthcheck --timeout-ms 3000
+          docker exec "$container" /busybox sh -ec '
+            test -n "$(/busybox ls -A /data)"
+            test -z "$(/busybox find /data ! -user 1000)"
+          '
       - name: --help lists the v0.3 subcommands
         run: |
           out=$(docker run --rm ai-memory:ci --help)
-          for sub in bootstrap install-mcp install-hooks setup-agent generate-auth-token; do
+          for sub in bootstrap install-mcp install-hooks setup-agent generate-auth-token healthcheck; do
               echo "$out" | grep -q "$sub" || { echo "missing subcommand: $sub"; exit 1; }
           done
 

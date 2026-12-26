@@ -215,6 +215,60 @@ consolidation worker. The five-second bound is fixed and not configurable.
 `docker kill` remains the way to stop the server without waiting for the
 drain. No additional `docker run --init` is needed for the published image.
 
+## The runtime image
+
+The published image is distroless (#3124). Its base is
+`gcr.io/distroless/cc-debian12:nonroot`, pinned by digest and refreshed by
+Dependabot. That base holds glibc, libgcc, OpenSSL, CA certificates and tzdata,
+and nothing else: no shell, no coreutils, no `apt`, no `perl-base`. Debian slim
+images must carry those required packages, and most of the CVEs that image
+scanners reported against the old `debian:bookworm-slim` runtime came from
+them, with no fix available on any slim base.
+
+On top of the base the image adds:
+
+- `/usr/local/bin/ai-memory`, the same binary as the Linux release tarball;
+- `tini` as PID 1 (`ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ai-memory"]`,
+  as before) to forward signals and reap orphaned helper processes. The server
+  starts child processes in a few places (an `[auto_improve]` eval command,
+  CLI-backed LLM providers, the git CLI fallback when one is installed), and
+  without an init their orphans would collect as zombies;
+- `libz.so.1` from Debian's `zlib1g`, which the release binaries link and the
+  `cc` base lacks;
+- dpkg records for `tini` and `zlib1g` in the `/var/lib/dpkg/status.d/` layout
+  distroless uses, so scanners still list both packages and their CVEs;
+- the `ai-memory` user, UID and GID 1000 with home `/data`, and an empty
+  `/data` owned by it. The server runs as that user, as it always has;
+- the bundled lifecycle hooks under `/usr/local/share/ai-memory/hooks`.
+
+The release binaries are built on Ubuntu 22.04 (glibc 2.35) and need nothing
+newer than the base's glibc 2.36. Images built from source compile on
+`rust:1.95-slim-bookworm`, the same Debian release.
+
+The image's `HEALTHCHECK` already runs the binary (`ai-memory healthcheck`),
+so it works unchanged. What no longer works is anything that needs a program
+the image does not have:
+
+- **A Compose healthcheck with a shell, `curl` or `wget`** (`test: ["CMD-SHELL", ...]`,
+  `curl -f http://localhost:49374/healthz`). Delete it and inherit the image's
+  own, or call the binary:
+  `test: ["CMD", "/usr/local/bin/ai-memory", "healthcheck", "--timeout-ms", "3000"]`.
+- **A custom `entrypoint` or `command` wrapped in `sh -c`.** Pass the
+  arguments to `ai-memory` directly; Compose `environment:` covers what a
+  wrapper script used to export.
+- **`docker exec -it ai-memory sh`, or `docker exec` with `ls` or `cat`.**
+  `docker exec ai-memory ai-memory <subcommand>` works as before.
+  To look at files, copy them out (`docker cp ai-memory:/data/wiki ./wiki`), or
+  attach a throwaway shell to the same volumes:
+  `docker run --rm -it --volumes-from ai-memory busybox sh`.
+
+Existing data needs no migration. Volumes and bind mounts owned by UID 1000
+keep working, and `user: "1000:1000"` in the Compose templates still names the
+same account. The Docker wrapper (`bin/ai-memory`) used to read the volume's
+bearer token with `/bin/sh` in a helper container; it now copies it out of a
+created, never-started helper with `docker cp`, so update the wrapper together
+with the image (`ai-memory upgrade` does both).
+
 ## Updating API keys
 
 ```bash

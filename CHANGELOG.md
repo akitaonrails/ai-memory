@@ -71,6 +71,18 @@ version in [`docs/changelog/`](docs/changelog/):
   `/admin/activity/by-client` records stateless 2026-07-28 clients under the
   `clientInfo` name they send with each request. (#3135)
 
+- The Docker image now runs on `gcr.io/distroless/cc-debian12` instead of
+  `debian:bookworm-slim`. It no longer ships a shell, coreutils, `apt` or
+  `perl-base`, the required Debian packages behind most of the CVEs scanners
+  reported against the image. The server still runs as UID 1000 under `tini`,
+  existing volumes need no migration, and the built-in healthcheck is
+  unchanged. A Compose file whose healthcheck uses `sh`, `curl` or `wget`, or
+  whose entrypoint wraps the server in `sh -c`, must call `ai-memory` directly,
+  and `docker exec` can no longer run `sh`, `ls` or `cat` in the
+  container (see `docs/deploy.md`, "The runtime image"). The Docker wrapper now
+  reads the volume's bearer token with `docker cp` instead of a shell in the
+  image, so update it together with the image. (#3124)
+
 ### Fixed
 
 - Fixed the TypeScript SDK's `api.search` and `api.searchExplain` treating

@@ -1036,15 +1036,17 @@ for the proxy-side walk-through.
 The wiki is plain markdown plus git history.
 
 ```bash
-docker exec ai-memory ls /data/wiki/sessions/
-docker exec ai-memory cat /data/wiki/sessions/<uuid>.md
-
-# Open in Obsidian or any markdown viewer:
+# Copy it out of the container, then open it in Obsidian or any markdown viewer:
 docker cp ai-memory:/data/wiki ./my-ai-memory-wiki
+ls ./my-ai-memory-wiki/sessions/
 
-# Time-travel:
-docker exec ai-memory git -C /data/wiki log --oneline
+# Time-travel, with the host's git:
+git -C ./my-ai-memory-wiki log --oneline
 ```
+
+The image has no shell, `ls`, `cat` or `git` (it is distroless, see
+[the runtime image](deploy.md#the-runtime-image)), so read the wiki through a
+copy as above, or through a native install pointed at the same data dir.
 
 Watcher reindexing shares the per-page mutex used by writes and batches on the
 same Wiki handle and its clones. It waits before reading the file, holds that

@@ -260,11 +260,29 @@ main() {
   cat >"${token_docker}" <<'FAKE'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${AI_MEMORY_DOCKER_TEST_LOG}"
-case "$*" in
-  *"--entrypoint /bin/sh"*)
+# The image has no shell (#3124): the wrapper creates a helper, copies the
+# volume's files out of it, and removes it.
+case "$1" in
+  create)
     [ -z "${AI_MEMORY_TEST_ENGINE_DOWN:-}" ] || exit 125
-    printf '%s\n' "${AI_MEMORY_TEST_VOLUME_TOKEN-VOLUME-ROOT-TOKEN}"
+    printf 'helper-id\n'
+    exit 0
     ;;
+  cp)
+    case "$2" in
+      helper-id:/data/config.toml)
+        printf '[auth]\nbearer_token_file = "auth-tokens/default"\n' >"$3"
+        ;;
+      helper-id:/data/auth-tokens/default)
+        [ -n "${AI_MEMORY_TEST_VOLUME_TOKEN-VOLUME-ROOT-TOKEN}" ] || exit 1
+        printf '%s\n' "${AI_MEMORY_TEST_VOLUME_TOKEN-VOLUME-ROOT-TOKEN}" >"$3"
+        ;;
+      *) exit 1 ;;
+    esac
+    exit 0
+    ;;
+esac
+case "$*" in
   *" uninstall "* | *" uninstall")
     [ -z "${AI_MEMORY_TEST_UNINSTALL_FAIL:-}" ] || exit 3
     ;;
@@ -310,7 +328,14 @@ FAKE
     AI_MEMORY_DOCKER="${token_docker}" AI_MEMORY_NATIVE_BIN="${token_native}" \
     AI_MEMORY_DOCKER_TEST_LOG="${token_docker_log}" AI_MEMORY_WRAPPER_TEST_LOG="${token_log}" \
     bin/ai-memory install-hooks --agent claude-code --apply
-  assert_contains "${token_docker_log}" "-v ai-memory-data:/data:ro"
+  assert_contains "${token_docker_log}" "create -v ai-memory-data:/data:ro"
+  assert_contains "${token_docker_log}" "rm -f helper-id"
+  if grep -Fq -- "--entrypoint" "${token_docker_log}"; then
+    fail "the volume token refresh must not need a shell in the distroless image"
+  fi
+  if find "${token_home}" -name '.server-token.*' | grep -q .; then
+    fail "the volume token refresh left its staging directory behind"
+  fi
 
   # Control: a bind-mounted data dir is read directly by the native client;
   # the wrapper neither asks the container nor sets a token file.

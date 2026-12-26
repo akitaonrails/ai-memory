@@ -27,10 +27,26 @@ $isWindowsHost = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
 $root = Join-Path ([IO.Path]::GetTempPath()) ("am-wrapper-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 
-# A script rather than a .cmd, so the wrapper's sh -c argument needs no
-# cmd.exe quote round-trip: it prints the volume's bearer whatever it is given.
+# A script rather than a .cmd, so no argument needs a cmd.exe quote round-trip.
+# The image has no shell (#3124): the wrapper creates a helper container, copies
+# the volume's config and bearer out of it with `cp`, and removes it.
 $fakeDocker = Join-Path $root "fake-docker.ps1"
-[IO.File]::WriteAllText($fakeDocker, "Write-Output 'VOLUME-ROOT-TOKEN'`nexit 0`n")
+[IO.File]::WriteAllText($fakeDocker, @'
+switch ($args[0]) {
+    "create" { Write-Output "helper-id"; exit 0 }
+    "cp" {
+        $body = switch ($args[1]) {
+            "helper-id:/data/config.toml" { "[auth]`nbearer_token_file = `"auth-tokens/default`"`n" }
+            "helper-id:/data/auth-tokens/default" { "VOLUME-ROOT-TOKEN`n" }
+            default { exit 2 }
+        }
+        [IO.File]::WriteAllText($args[2], $body)
+        exit 0
+    }
+    "rm" { exit 0 }
+    default { exit 2 }
+}
+'@)
 
 if ($isWindowsHost) {
     $fakeNative = Join-Path $root "ai-memory-native.cmd"

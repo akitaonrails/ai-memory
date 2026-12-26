@@ -821,6 +821,63 @@ fn docker_publish_jobs_use_prebuilt_binaries() {
     assert!(ci.contains("--target runtime-prebuilt-amd64"));
 }
 
+/// The runtime image is distroless (#3124): no shell, so nothing the runtime
+/// stages, the shipped Compose templates or the wrapper run inside it may need
+/// one. The docker-smoke CI job proves the built image; this pins the sources.
+#[test]
+fn docker_runtime_is_distroless_and_needs_no_shell() {
+    let dockerfile = read_repo("docker/Dockerfile");
+    let runtime = dockerfile
+        .split_once("AS runtime-base")
+        .map(|(_, rest)| rest)
+        .expect("Dockerfile has a runtime-base stage");
+    let base_line = dockerfile
+        .lines()
+        .find(|line| line.ends_with("AS runtime-distroless"))
+        .expect("Dockerfile names its distroless base");
+    assert!(
+        base_line.starts_with("FROM gcr.io/distroless/cc-debian12:nonroot@sha256:"),
+        "the runtime base must be digest-pinned distroless: {base_line}"
+    );
+    assert!(
+        dockerfile.contains("FROM runtime-distroless AS runtime-base"),
+        "runtime-base must build on the distroless stage"
+    );
+    for forbidden in ["RUN ", "apt-get", "useradd", "/bin/sh", "CMD-SHELL"] {
+        assert!(
+            !runtime.contains(forbidden),
+            "the runtime stages must not need a shell or package manager: {forbidden}"
+        );
+    }
+    assert!(runtime.contains(r#"ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ai-memory"]"#));
+    assert!(runtime.contains(r#"CMD ["/usr/local/bin/ai-memory", "healthcheck""#));
+    assert!(runtime.contains("COPY --from=runtime-rootfs --chown=1000:1000 /rootfs-data /data"));
+    assert_eq!(runtime.matches("USER ai-memory").count(), 3);
+    assert!(dockerfile.contains("ai-memory:x:1000:1000:ai-memory:/data:/sbin/nologin"));
+
+    for file in [
+        "docker/docker-compose.yml",
+        "docker/docker-compose.prod.yml.example",
+        "docker/compose.tls.caddy.yml",
+        "docker/compose.tls.cloudflared.yml",
+        "docker/multiuser-test/compose.yml",
+    ] {
+        let compose = read_repo(file);
+        for forbidden in ["CMD-SHELL", "sh -c", "/bin/sh", "curl ", "wget "] {
+            assert!(
+                !compose.contains(forbidden),
+                "{file} must not run {forbidden:?} in the shell-free ai-memory image"
+            );
+        }
+    }
+    for wrapper in ["bin/ai-memory", "bin/ai-memory.ps1"] {
+        assert!(
+            !read_repo(wrapper).contains("--entrypoint"),
+            "{wrapper} must not override the image entrypoint with a shell"
+        );
+    }
+}
+
 // Like run_wrapper_on_fake_macos's fake docker, but the wrapper is spawned with
 // stdin on a pipe: the shape every `cat page.md | ai-memory write-page --body -`
 // (and every CI/cron) invocation actually has.

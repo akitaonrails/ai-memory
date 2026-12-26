@@ -1031,15 +1031,17 @@ para o passo a passo no lado do proxy.
 A wiki é puro markdown mais histórico do git.
 
 ```bash
-docker exec ai-memory ls /data/wiki/sessions/
-docker exec ai-memory cat /data/wiki/sessions/<uuid>.md
-
-# Open in Obsidian or any markdown viewer:
+# Copie-a para fora do contêiner e abra no Obsidian ou em qualquer visualizador de markdown:
 docker cp ai-memory:/data/wiki ./my-ai-memory-wiki
+ls ./my-ai-memory-wiki/sessions/
 
-# Time-travel:
-docker exec ai-memory git -C /data/wiki log --oneline
+# Viagem no tempo, com o git do host:
+git -C ./my-ai-memory-wiki log --oneline
 ```
+
+A imagem não tem shell, `ls`, `cat` nem `git` (é distroless, veja
+[a imagem de runtime](deploy.md#a-imagem-de-runtime)), então leia a wiki por uma
+cópia como acima, ou por uma instalação nativa apontada para o mesmo diretório de dados.
 
 A reindexação do observador (watcher) compartilha o mutex por página usado por gravações e lotes no
 mesmo identificador de Wiki e seus clones. Ele aguarda antes de ler o arquivo, retém esse
