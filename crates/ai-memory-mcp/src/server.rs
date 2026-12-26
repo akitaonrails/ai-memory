@@ -2739,6 +2739,19 @@ impl AiMemoryServer {
         }
     }
 
+    /// The writer for this request's writes: each command it sends is
+    /// re-checked against the caller's access to every `(workspace, project,
+    /// need)` in `checks` as it runs, not only up front, so a grant revoked
+    /// mid-request stops the write (GHSA-4574-3j4v-5v5f).
+    fn writer_for(
+        &self,
+        parts: &axum::http::request::Parts,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> WriterHandle {
+        self.writer
+            .for_caller(Self::caller_from_parts(Some(parts)), checks)
+    }
+
     /// Derive the scope authorization caller from HTTP request parts.
     fn caller_from_parts(
         parts: Option<&axum::http::request::Parts>,
@@ -2768,6 +2781,28 @@ impl AiMemoryServer {
             McpError::invalid_params(err.to_string(), None)
         } else {
             McpError::internal_error(err.to_string(), None)
+        }
+    }
+
+    /// The error for a failed gated write: a grant the writer found revoked
+    /// as the command ran is a refusal, the same code [`Self::scope_error`]
+    /// gives the up-front one, not a server fault.
+    fn write_error(error: impl std::error::Error + 'static) -> McpError {
+        match forbidden_reason(&error) {
+            Some(reason) => McpError::invalid_params(reason, None),
+            None => McpError::internal_error(error.to_string(), None),
+        }
+    }
+
+    /// [`Self::write_error`] for consolidation, whose other failures are
+    /// redacted because their detail can quote captured text.
+    fn consolidation_error(error: ai_memory_consolidate::ConsolidatorError) -> McpError {
+        match forbidden_reason(&error) {
+            Some(reason) => McpError::invalid_params(reason, None),
+            None => McpError::internal_error(
+                ai_memory_consolidate::redacted_error_summary(&error),
+                None,
+            ),
         }
     }
 
@@ -5145,7 +5180,7 @@ impl AiMemoryServer {
         let reason = sanitize_feedback_reason(&self.sanitizer, args.reason.as_deref());
         let author_id = crate::actor::author_id_from_parts(&parts);
         let recorded = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .record_page_feedback(
                 ws,
                 proj,
@@ -5156,7 +5191,7 @@ impl AiMemoryServer {
                 self.decay_params,
             )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         match recorded {
             Some((page_id, salience)) => {
                 // `helpful` confirms the preceding query's hit; `not_helpful`
@@ -5637,7 +5672,10 @@ impl AiMemoryServer {
             .await?;
         let report = run_lint(
             &self.reader,
-            wiki,
+            &wiki.for_caller(
+                Self::caller_from_parts(Some(&parts)),
+                &[(ws, proj, ai_memory_store::ProjectAccess::Write)],
+            ),
             self.llm_providers.get(LlmWorkload::Lint),
             ws,
             proj,
@@ -5664,7 +5702,7 @@ impl AiMemoryServer {
             },
         )
         .await
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        .map_err(Self::write_error)?;
         ok_json(&report)
     }
 
@@ -5788,6 +5826,20 @@ impl AiMemoryServer {
             .await
             .map_err(Self::scope_error)?;
         }
+        // The grant checked above is checked again as the consolidation runs:
+        // after admission, before the observations are read, and at every
+        // write (GHSA-4574-3j4v-5v5f).
+        let consolidator = &match target {
+            Some((workspace_id, project_id)) => consolidator.for_caller(
+                caller,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            ),
+            None => Consolidator::clone(consolidator),
+        };
         // Carry the request's authenticated identity into the write so the
         // consolidated page is attributed to the real operator and any
         // admission webhook authorizes by that actor (rather than the previous
@@ -5823,9 +5875,7 @@ impl AiMemoryServer {
                         .await
                 }
             }
-            .map_err(|e| {
-                McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
-            })?;
+            .map_err(Self::consolidation_error)?;
             if !dry {
                 self.reconcile_consolidation_job(session_id).await;
             }
@@ -5851,9 +5901,7 @@ impl AiMemoryServer {
                         .await
                 }
             }
-            .map_err(|e| {
-                McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
-            })?;
+            .map_err(Self::consolidation_error)?;
             if !dry {
                 self.reconcile_consolidation_job(session_id).await;
             }
@@ -6038,6 +6086,11 @@ impl AiMemoryServer {
                 None,
             ));
         };
+        // Every store write below, after the review's model call, is
+        // re-checked against the caller's grant as it runs
+        // (GHSA-4574-3j4v-5v5f).
+        let write_checks = [(ws, proj, ai_memory_store::ProjectAccess::Write)];
+        let wiki = &wiki.for_caller(Self::caller_from_parts(Some(&parts)), &write_checks);
         // Blank means omitted, as in `memory_consolidate`.
         let session_id = match args
             .session_id
@@ -6167,9 +6220,10 @@ impl AiMemoryServer {
             });
         }
         let staged = self
-            .writer
+            .writer_for(&parts, &write_checks)
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: self.sanitizer.clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: Some(session_id),
@@ -6210,13 +6264,13 @@ impl AiMemoryServer {
                 staging_owner,
             )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let mut sidecar_paths = Vec::with_capacity(staged.proposal_ids.len());
         for id in &staged.proposal_ids {
             let path = wiki
                 .write_auto_improve_sidecar(ws, proj, *id)
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                .map_err(Self::write_error)?;
             sidecar_paths.push(path.display().to_string());
         }
         let mut outcomes = Vec::with_capacity(staged.proposal_ids.len());
@@ -6270,7 +6324,7 @@ impl AiMemoryServer {
                     }),
                 )
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map_err(Self::write_error)?
             {
                 ai_memory_store::ApproveAutoImproveProposalResult::Approved { page_id } => {
                     outcomes.push(serde_json::json!({
@@ -6849,6 +6903,9 @@ impl AiMemoryServer {
                     .then_some(ai_memory_core::TrustClass::OperatorAuthored)
             }),
         };
+        // Re-check the caller's grant as the write runs, not only up front
+        // (GHSA-4574-3j4v-5v5f).
+        let wiki = &wiki.for_caller(viewer, &[(ws, proj, ai_memory_store::ProjectAccess::Write)]);
         let written = match (
             session_id.is_none() && trust_override.is_none(),
             precondition,
@@ -6868,10 +6925,7 @@ impl AiMemoryServer {
             (false, Some(precondition)) => wiki.write_page_if(request, precondition).await,
         }
         .map_err(|e| {
-            Self::with_manifest_warning(
-                McpError::internal_error(e.to_string(), None),
-                manifest_warning.as_ref(),
-            )
+            Self::with_manifest_warning(Self::write_error(e), manifest_warning.as_ref())
         })?;
         let page_id = match written {
             ai_memory_wiki::ConditionalWrite::Written(page_id) => page_id,
@@ -7172,9 +7226,17 @@ impl AiMemoryServer {
         }
 
         let written = wiki
+            .for_caller(
+                viewer,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            )
             .apply_batch_if_non_escalating(requests)
             .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let ids = match written {
             ai_memory_wiki::ConditionalBatchWrite::Written(ids) => ids,
             ai_memory_wiki::ConditionalBatchWrite::Mismatch { index, current } => {
@@ -7397,6 +7459,14 @@ impl AiMemoryServer {
             None
         };
         let result = wiki
+            .for_caller(
+                viewer,
+                &[(
+                    workspace_id,
+                    project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            )
             .write_page_if(
                 WritePageRequest {
                     workspace_id,
@@ -7419,7 +7489,7 @@ impl AiMemoryServer {
                 ai_memory_store::PagePrecondition::Latest(expected),
             )
             .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::write_error)?;
         let page_id = match result {
             ai_memory_wiki::ConditionalWrite::Written(page_id) => page_id,
             ai_memory_wiki::ConditionalWrite::Mismatch { current } => {
@@ -8404,19 +8474,24 @@ impl AiMemoryServer {
             checkpoint_or_mcp(wiki, format!("pre-memory_delete_page: {}", path.as_str())).await?;
 
         let author_id = crate::actor::author_id_from_parts(&parts);
+        let gated = wiki.for_caller(
+            Self::caller_from_parts(Some(&parts)),
+            &[(ws, proj, ai_memory_store::ProjectAccess::Write)],
+        );
         match expected {
             None => {
-                wiki.delete_page(ws, proj, &path, admission_ctx, author_id)
+                gated
+                    .delete_page(ws, proj, &path, admission_ctx, author_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
             }
             Some(expected) => {
                 // The authority: re-checked under the exclusive mutation lock
                 // and in the delete transaction.
-                let deleted = wiki
+                let deleted = gated
                     .delete_page_if_latest(ws, proj, &path, expected, admission_ctx, author_id)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
                 if !deleted {
                     let current = self.latest_page_id(ws, proj, &path).await?;
                     return Err(precondition_failed(
@@ -8637,14 +8712,11 @@ impl AiMemoryServer {
             .await
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
         let id = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .insert_manual_handoff(handoff, scope_inferred)
             .await
             .map_err(|e| {
-                Self::with_manifest_warning(
-                    McpError::internal_error(e.to_string(), None),
-                    manifest_warning.as_ref(),
-                )
+                Self::with_manifest_warning(Self::write_error(e), manifest_warning.as_ref())
             })?;
         self.notify_operation_observers(admission.as_ref());
         let mut result = serde_json::json!({ "handoff_id": id.to_string() });
@@ -8993,7 +9065,7 @@ impl AiMemoryServer {
                     .await?
                     .unwrap_or(AgentKind::Other);
                 let claimed = self
-                    .writer
+                    .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
                     .accept_handoff(ai_memory_core::HandoffAcceptance {
                         handoff_id: h.scope.id,
                         workspace_id: ws,
@@ -9005,7 +9077,7 @@ impl AiMemoryServer {
                         receiving_cwd,
                     })
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::write_error)?;
                 if claimed {
                     self.notify_operation_observers(admission.as_ref());
                     // Return the row as the claim left it, not the open row read
@@ -9156,10 +9228,10 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::HandoffCancel, &parts)
             .await?;
         let cancelled = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_handoff(handoff_id, ws, proj, cancel_owner_filter)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if cancelled {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -9422,10 +9494,16 @@ impl AiMemoryServer {
             .await?;
         let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
         let id = self
-            .writer
+            .writer_for(
+                &parts,
+                &[
+                    (from_ws, from_proj, ai_memory_store::ProjectAccess::Read),
+                    (to_ws, to_proj, ai_memory_store::ProjectAccess::Write),
+                ],
+            )
             .insert_message(message)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if let (Some(wiki), Some(ctx)) = (self.wiki.as_ref(), admission.as_mut()) {
             wiki.describe_queued_message(
                 ctx,
@@ -9711,7 +9789,7 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::MessagePop, &parts)
             .await?;
         let popped = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .pop_message(
                 ai_memory_core::MessageClaim {
                     workspace_id: ws,
@@ -9729,7 +9807,7 @@ impl AiMemoryServer {
                 ai_memory_store::StoreError::InvalidState(reason) => {
                     McpError::invalid_params(reason, None)
                 }
-                other => McpError::internal_error(other.to_string(), None),
+                other => Self::write_error(other),
             })?;
         match popped {
             None => ok_json(&serde_json::json!({ "message": null })),
@@ -9796,10 +9874,10 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::MessageCancel, &parts)
             .await?;
         let cancelled = self
-            .writer
+            .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
             .cancel_messages(ws, proj, specific_id)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::write_error)?;
         if cancelled > 0 {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -11385,7 +11463,14 @@ impl AiMemoryServer {
         if authorized.is_err() {
             return;
         }
-        let writer = self.writer.clone();
+        let writer = self.writer.for_caller(
+            caller,
+            &[(
+                workspace_id,
+                project_id,
+                ai_memory_store::ProjectAccess::Write,
+            )],
+        );
         tokio::spawn(async move {
             let result = if positive {
                 writer
@@ -11409,6 +11494,34 @@ impl AiMemoryServer {
             }
         });
     }
+}
+
+/// The reason when `error` is the writer refusing a gated command
+/// ([`StoreError::Forbidden`]). The wrappers are matched by variant because
+/// `#[error(transparent)]` forwards `source()` past the error it wraps.
+///
+/// [`StoreError::Forbidden`]: ai_memory_store::StoreError::Forbidden
+fn forbidden_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use ai_memory_consolidate::{ConsolidatorError, LintError};
+    use ai_memory_store::StoreError;
+
+    if let Some(StoreError::Forbidden(reason)) = error.downcast_ref() {
+        return Some(reason);
+    }
+    if let Some(WikiError::Store(inner)) = error.downcast_ref() {
+        return forbidden_reason(inner);
+    }
+    match error.downcast_ref() {
+        Some(LintError::Store(inner)) => return forbidden_reason(inner),
+        Some(LintError::Wiki(inner)) => return forbidden_reason(inner),
+        _ => {}
+    }
+    match error.downcast_ref() {
+        Some(ConsolidatorError::Store(inner)) => return forbidden_reason(inner),
+        Some(ConsolidatorError::Wiki(inner)) => return forbidden_reason(inner),
+        _ => {}
+    }
+    forbidden_reason(error.source()?)
 }
 
 /// True when the caller explicitly scoped the read by name — a non-empty
@@ -34436,6 +34549,7 @@ mod tests {
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
