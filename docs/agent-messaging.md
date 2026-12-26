@@ -476,6 +476,11 @@ The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
 secret scrubbing.
 
+If stdout is closed when `message pop` claims a message, for example because
+the reading end of a pipe has exited, the CLI writes the message to stderr and
+exits with status 1 and the message id. The server has already claimed it, so
+that output is the only copy.
+
 `ai-memory message list` shows 50 pending messages by default and up to
 200 with `--limit`. To read the next page from the shell, use
 `ai-memory call` with the same workspace and project. Replace `<last-id>`

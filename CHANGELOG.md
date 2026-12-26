@@ -11,6 +11,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `message pop` losing a claimed message when stdout was closed. The
+  command exited with a panic after the server had claimed the message. It now
+  writes the message to stderr and exits 1 with the message id. `message send`,
+  `cancel`, `purge` and an empty `pop` finish normally when the reader closes
+  stdout, like the other reports. `api-key add`, `api-key rotate`, `user
+  add-human` and `user reset-password` exit 1 with the command that issues a new
+  secret instead of panicking, and never print the secret to stderr. (#3292)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

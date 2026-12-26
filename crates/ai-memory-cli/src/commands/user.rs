@@ -315,14 +315,11 @@ fn print_temp_password(
     json: bool,
     verb: &str,
 ) -> Result<()> {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "user": &resp.user,
-                "temporary_password": &resp.temporary_password
-            }))?
-        );
+    let output = if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "user": &resp.user,
+            "temporary_password": &resp.temporary_password
+        }))?
     } else {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
@@ -353,7 +350,17 @@ fn print_temp_password(
         let _ = writeln!(
             stderr,
             "{}", i18n.format("cli-user-role-store-this-temporary-password-now-it-will-not-be-shown-again-the-user-m", &[("value0", terminal_text(&resp.user.role))]));
-        println!("{}", terminal_text(&resp.temporary_password));
+        terminal_text(&resp.temporary_password)
+    };
+    // The password is shown once; a closed stdout must not pass for success (#3292).
+    if !crate::terminal::deliver_stdout(&format!("{output}\n"))? {
+        bail!(
+            "{}",
+            i18n.one(
+                "cli-user-password-not-delivered",
+                terminal_text(display_username(&resp.user.username))
+            )
+        );
     }
     Ok(())
 }
