@@ -726,6 +726,11 @@ per-repo `.ai-memory.toml` marker's own `project_strategy` / `project` still
 take precedence; see
 [the marker-file reference](marker-file.md#install-wide-default-no-marker).
 
+DeepSeek Harness (DSH) stores this choice in the generated `dsh/hooks.json`
+that its Cordis patch points to. If you set `AI_MEMORY_HOOKS_HOST_ROOT` during
+installation, keep it set to the same directory when refreshing hooks so
+`upgrade` can recover both the project strategy and the server URL.
+
 ---
 
 ## Android (Termux, experimental)

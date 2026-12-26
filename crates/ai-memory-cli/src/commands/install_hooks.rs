@@ -218,18 +218,9 @@ pub(crate) fn installed_hook_url(config: &Config, args: &InstallHooksArgs) -> Op
         (AgentChoice::Mcode, None) => {
             super::apply_shared::read_config(mcode_hooks_path(&config.runtime_env).ok()?).ok()?
         }
-        // DSH's hook config is the `hooks.json` its `--apply` generates beside
-        // the staged scripts, which DSH's patch points at.
-        (AgentChoice::Dsh, None) => super::apply_shared::read_config(
-            hook_staging_root(
-                &config.data_dir,
-                ai_memory_wiki::backup::running_in_container(),
-            )
-            .join("hooks")
-            .join("dsh")
-            .join("hooks.json"),
-        )
-        .ok()?,
+        (AgentChoice::Dsh, None) => {
+            super::apply_shared::read_config(existing_dsh_hooks_path(&config.data_dir)?).ok()?
+        }
         _ => existing_agent_config(args)?,
     };
     let agent = args.agent.kind().as_str();
@@ -1230,6 +1221,9 @@ fn run_with_hook_connection(
     if args.apply && args.agent == AgentChoice::Mcode && args.config_file.is_none() {
         args.config_file = Some(mcode_hooks_path(&config.runtime_env)?);
     }
+    if args.apply && args.agent == AgentChoice::Dsh && args.config_file.is_none() {
+        args.config_file = existing_dsh_hooks_path(&config.data_dir);
+    }
     if args.apply && args.agent == AgentChoice::Hermes && args.config_file.is_none() {
         let env = &config.runtime_env;
         args.config_file = Some(
@@ -2087,9 +2081,7 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::CodeBuddy => codebuddy_settings_path().ok()?,
             AgentChoice::WorkBuddy => workbuddy_settings_path().ok()?,
             AgentChoice::IbmBob => ibm_bob_settings_path().ok()?,
-            // DSH's hook config is the generated `hooks.json` under the
-            // data dir; it carries no baked strategy worth re-reading
-            // (same reason Pool returns None).
+            // `run` resolves the generated hooks.json into `args.config_file`.
             AgentChoice::Dsh => return None,
             // Cline hook files are generated independently and carry no
             // shared settings document from which to recover a strategy.
@@ -10973,6 +10965,16 @@ fn render_dsh_output(
     out.push_str("\n\n");
     out.push_str(&dsh_bridge_patch_fragment(hooks_dir));
     out
+}
+
+/// Read back the same generated file the bridge uses, including when
+/// AI_MEMORY_HOOKS_HOST_ROOT places it outside the staging directory.
+fn existing_dsh_hooks_path(data_dir: &Path) -> Option<PathBuf> {
+    let staged = hook_staging_root(data_dir, ai_memory_wiki::backup::running_in_container())
+        .join("hooks")
+        .join("dsh");
+    let path = staged_command_dir(&staged, "dsh").join("hooks.json");
+    path.symlink_metadata().ok()?.is_file().then_some(path)
 }
 
 /// `--apply` for DSH: stage the hook scripts to the stable user-global
