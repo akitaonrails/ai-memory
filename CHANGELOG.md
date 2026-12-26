@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped `ai-memory-wikisync sync` from importing over a page when the
   server's wiki file and index disagree about its pin. Deleting a page
-  pinned in either place now requires `--prefer repo`.
+  pinned in either place now requires `--prefer repo`. (#3281)
 
 ## [3.8.2] - 2026-12-25
 
