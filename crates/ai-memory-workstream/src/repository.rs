@@ -205,15 +205,17 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 /// the status comes from libgit2, which starts no process: it supports
 /// neither a filesystem monitor nor external filter drivers.
 ///
-/// Untracked files are left out under `status.showUntrackedFiles=no`, as
-/// `git status` does. A repository libgit2 opens but cannot read the status
+/// Untracked files are left out under `status.showUntrackedFiles=no` or any
+/// boolean false spelling of it, as `git status` does: git reads a boolean
+/// value first, false as `no` and true as `normal`
+/// (<https://git-scm.com/docs/git-config#Documentation/git-config.txt-statusshowUntrackedFiles>). A repository libgit2 opens but cannot read the status
 /// of is logged, since the empty checkpoint would otherwise read as clean.
 fn status_bytes(cwd: &Path) -> Option<Vec<u8>> {
     let repo = git2::Repository::discover(cwd).ok()?;
     let hide_untracked = repo
         .config()
         .and_then(|config| config.get_string("status.showUntrackedFiles"))
-        .is_ok_and(|value| value == "no");
+        .is_ok_and(|value| value == "no" || git2::Config::parse_bool(value).is_ok_and(|on| !on));
     let mut options = git2::StatusOptions::new();
     options
         .include_untracked(!hide_untracked)
@@ -505,6 +507,27 @@ mod tests {
 
         std::fs::write(repo.join("tracked.txt"), "two\n").unwrap();
         assert_eq!(checkpoint(repo).changed_paths, ["tracked.txt"]);
+    }
+
+    /// Git reads a boolean first: a false spelling hides untracked files
+    /// like `no`, a true one shows them like `normal`.
+    #[test]
+    fn checkpoint_reads_boolean_show_untracked_files_like_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git_fixture(repo, &["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git_fixture(repo, &["add", "tracked.txt"]);
+        git_fixture(repo, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+        std::fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+        for hidden in ["false", "off", "0", "FALSE"] {
+            git_fixture(repo, &["config", "status.showUntrackedFiles", hidden]);
+            assert!(checkpoint(repo).changed_paths.is_empty(), "{hidden}");
+        }
+        for shown in ["true", "yes", "1", "normal", "all"] {
+            git_fixture(repo, &["config", "status.showUntrackedFiles", shown]);
+            assert_eq!(checkpoint(repo).changed_paths, ["untracked.txt"], "{shown}");
+        }
     }
 
     #[test]
