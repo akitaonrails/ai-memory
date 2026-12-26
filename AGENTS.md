@@ -528,8 +528,11 @@ Additional boundary rules:
   has mandatory pre- and post-release steps (ai-jail check, retrieval
   benchmark, Homebrew tap, Scoop bucket, `cargo clean`): follow
   [`docs/releasing.md`](docs/releasing.md).
-- **Keep this file under 32 KiB**, the default Codex instruction budget. Put
-  detail in `docs/` and add a row to "Read before you touch".
+- **Keep this file under 32 KiB, and trim it toward 200 lines.** 32 KiB is the
+  default Codex instruction budget; under 200 lines is the
+  [Claude Code target](https://code.claude.com/docs/en/memory). The file is
+  still well above that target, so prefer edits that shorten it: move detail to
+  `docs/` and add a row to "Read before you touch".
 - **A new config key is documented in the same change, in two places**: a
   commented entry in `crates/ai-memory-cli/templates/config.default.toml` and a
   row in `docs/config-properties.md`. Grammar and exceptions (env-only and
