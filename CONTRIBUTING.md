@@ -17,8 +17,9 @@ libraries need installing beyond a standard C toolchain.
 ## Codex project instructions
 
 The repository's `.codex/config.toml` sets `project_doc_max_bytes = 65536`
-so Codex can load the full `AGENTS.md`, which exceeds its default 32 KiB
-budget. Codex loads project configuration only for trusted projects; see
+so Codex loads the full `AGENTS.md` even if it outgrows the default 32 KiB
+budget. Keep `AGENTS.md` under that default anyway, because Codex loads
+project configuration only for trusted projects; see
 [Codex configuration](https://developers.openai.com/codex/config-basic/).
 This setting applies to this checkout and keeps `AGENTS.md` as the canonical
 instruction file. The `agents_md_chains_fit_the_codex_project_doc_budget` test
@@ -121,7 +122,9 @@ crate's own test harness (declare a new file with `mod name;` in
 `tests/suite/mod.rs`); only the CLI keeps a separate test binary, because its
 tests run the built executable. Helpers shared across crates go in
 `crates/ai-memory-test-support`. Platform-specific speedups
-(macOS Keychain, Windows linker and Defender) are in AGENTS.md.
+(macOS Keychain, Windows linker and Defender) are in
+[`docs/development.md`](docs/development.md#platform-notes).
+
 ## CHANGELOG is a merge gate
 
 Every **user-facing** change must add a `CHANGELOG.md` entry under
@@ -146,7 +149,9 @@ both places, and CI rejects an edit to any of them.
 
 The full rules are in [`AGENTS.md`](AGENTS.md), the single
 canonical agent/contributor rules file (`CLAUDE.md` is just a pointer to
-it). Short version:
+it). Build, platform and CI detail is in
+[`docs/development.md`](docs/development.md); release and maintainer steps are
+in [`docs/releasing.md`](docs/releasing.md). Short version:
 
 1. Keep changes small and scoped to the task; avoid adjacent feature work.
 2. No dead code or half-built features. Document future work in `docs/`
