@@ -42,21 +42,21 @@ version in [`docs/changelog/`](docs/changelog/):
   `POST /management/v1/credentials`, answering `400 Bad Request` when invalid.
   (#3271)
 
-### Security
-
-- `ai-memory run`, `ai-memory workstream rename` and the lifecycle hook no longer run a program that a checkout's own git configuration names when they record the checkout's state: they read it with libgit2 instead of `git status`. The Windows git fallback of `ai-memory bootstrap` no longer runs one on `git log` either (GHSA-22ff-5c5j-57wj).
-
-### Fixed
-
 - Fixed `repair-backfill-timestamps` skipping a session when its transcript
   exceeded one page of 4,096 events. The command now checks up to 16 pages
   and submits a time range only when it reaches the end. (#3275)
 
-### Fixed
-
 - Fixed `ai-memory-importer document` losing a column separator in DOCX
   and PPTX tables when a blank cell was self-closing or contained an
   empty paragraph. Values after the blank cell now keep their position. (#3276)
+
+### Security
+
+- `ai-memory run`, `ai-memory workstream rename` and the lifecycle hook no
+  longer run a program that a checkout's own git configuration names when they
+  record the checkout's state: they read it with libgit2 instead of `git
+  status`. The Windows git fallback of `ai-memory bootstrap` no longer runs
+  one on `git log` either (GHSA-22ff-5c5j-57wj).
 
 ## [3.8.2] - 2026-12-25
 
