@@ -219,7 +219,13 @@ async fn dispatch(
         Command::ReclaimLedgerVersions(args) => {
             commands::reclaim_ledger_versions::run(&config, args).await
         }
-        Command::Redact(args) => commands::redact::run(&config, args).await,
+        Command::Redact(args) => {
+            let exit_code = commands::redact::run(&config, args).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
         Command::Backup(args) => commands::backup::run(&config, args).await,
         Command::BackupAgents(args) => {
             let exit_code = commands::backup_agents::run(&config, args)?;

@@ -34,35 +34,103 @@ pub const REDACT_BATCH_ROWS: u32 = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RedactTable {
-    /// `observations.title` and `body`.
+    /// `observations.title`, `body`, `extension` and `file_path`.
     Observations,
-    /// `handoffs.summary` and its three JSON list columns.
+    /// `handoffs.summary`, its three JSON list columns and `cwd`.
     Handoffs,
     /// `agent_messages.subject`, `body` and `evidence`.
     AgentMessages,
     /// `workstream_events.content` and `metadata_json`.
     WorkstreamEvents,
+    /// `workstreams.cwd`.
+    Workstreams,
+    /// `sessions.display_name` and `cwd`.
+    Sessions,
     /// `retrieval_history.query`, `notice` and `filters`.
     RetrievalHistory,
+    /// `retrieval_history_hits.explanation`.
+    RetrievalHistoryHits,
+    /// `query_page_signals.query_text`.
+    QueryPageSignals,
+    /// `audit_log.detail`. Rows without a project are reached only by a run
+    /// over every project.
+    AuditLog,
+    /// `profile_candidates.statement`, `quote` and `applies_to`.
+    ProfileCandidates,
+    /// `auto_improve_runs.summary`, `warnings_json` and
+    /// `rejected_candidates_json`.
+    AutoImproveRuns,
+    /// The text of every auto-improve proposal, pending or decided. The
+    /// caller re-renders a pending proposal's sidecar file from the row.
+    AutoImproveProposals,
+    /// `auto_improve_proposal_events.detail_json`.
+    AutoImproveProposalEvents,
+    /// `auto_improve_rejections.reason`, `summary` and `evidence_json`.
+    AutoImproveRejections,
+    /// `auto_improve_scheduler_claims.last_error`.
+    AutoImproveSchedulerClaims,
+    /// `session_consolidation_jobs.last_error`.
+    SessionConsolidationJobs,
+    /// `consolidation_chunk_progress.extraction_json`, a resume cache.
+    ConsolidationChunkProgress,
+    /// `bootstrap_chunk_progress.pages_json` and `rationale`, a resume cache
+    /// with no project. Reached only by a run over every project.
+    BootstrapChunkProgress,
+    /// `page_feedback.reason`.
+    PageFeedback,
+    /// `page_embed_failures.detail`.
+    PageEmbedFailures,
     /// Live, non-ledger page rows. Scan only: the caller rewrites these
     /// through the wiki, because the file on disk is their source of truth.
     LivePages,
     /// Superseded page versions plus the detached live rows of hook event
     /// ledgers. Rewritten in place.
     PageHistory,
+    /// `entities.name`. A matching entity is deleted, not renamed: it is
+    /// derived from page text, and a renamed one could collide with another
+    /// on the project's unique name.
+    Entities,
 }
 
 impl RedactTable {
-    /// Raw history, in the order an apply run rewrites it: before any page,
-    /// so a consolidation running meanwhile cannot rebuild a page from text
-    /// that still holds the value.
-    pub const RAW_HISTORY: [Self; 5] = [
+    /// Every store but pages and entities, in the order an apply run
+    /// rewrites them: before any page, so a consolidation running meanwhile
+    /// cannot rebuild a page from text that still holds the value.
+    pub const RAW_HISTORY: [Self; 21] = [
         Self::Observations,
         Self::Handoffs,
         Self::AgentMessages,
         Self::WorkstreamEvents,
+        Self::Workstreams,
+        Self::Sessions,
         Self::RetrievalHistory,
+        Self::RetrievalHistoryHits,
+        Self::QueryPageSignals,
+        Self::AuditLog,
+        Self::ProfileCandidates,
+        Self::AutoImproveRuns,
+        Self::AutoImproveProposals,
+        Self::AutoImproveProposalEvents,
+        Self::AutoImproveRejections,
+        Self::AutoImproveSchedulerClaims,
+        Self::SessionConsolidationJobs,
+        Self::ConsolidationChunkProgress,
+        Self::BootstrapChunkProgress,
+        Self::PageFeedback,
+        Self::PageEmbedFailures,
     ];
+
+    /// Derived from page text, so walked after the pages.
+    pub const AFTER_PAGES: [Self; 1] = [Self::Entities];
+
+    /// Every store, in walk order.
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        let mut all = Self::RAW_HISTORY.to_vec();
+        all.extend([Self::LivePages, Self::PageHistory]);
+        all.extend(Self::AFTER_PAGES);
+        all
+    }
 
     /// Stable wire name.
     #[must_use]
@@ -72,9 +140,26 @@ impl RedactTable {
             Self::Handoffs => "handoffs",
             Self::AgentMessages => "agent_messages",
             Self::WorkstreamEvents => "workstream_events",
+            Self::Workstreams => "workstreams",
+            Self::Sessions => "sessions",
             Self::RetrievalHistory => "retrieval_history",
+            Self::RetrievalHistoryHits => "retrieval_history_hits",
+            Self::QueryPageSignals => "query_page_signals",
+            Self::AuditLog => "audit_log",
+            Self::ProfileCandidates => "profile_candidates",
+            Self::AutoImproveRuns => "auto_improve_runs",
+            Self::AutoImproveProposals => "auto_improve_proposals",
+            Self::AutoImproveProposalEvents => "auto_improve_proposal_events",
+            Self::AutoImproveRejections => "auto_improve_rejections",
+            Self::AutoImproveSchedulerClaims => "auto_improve_scheduler_claims",
+            Self::SessionConsolidationJobs => "session_consolidation_jobs",
+            Self::ConsolidationChunkProgress => "consolidation_chunk_progress",
+            Self::BootstrapChunkProgress => "bootstrap_chunk_progress",
+            Self::PageFeedback => "page_feedback",
+            Self::PageEmbedFailures => "page_embed_failures",
             Self::LivePages => "live_pages",
             Self::PageHistory => "page_history",
+            Self::Entities => "entities",
         }
     }
 
@@ -84,11 +169,46 @@ impl RedactTable {
             Self::Handoffs => &HANDOFFS,
             Self::AgentMessages => &AGENT_MESSAGES,
             Self::WorkstreamEvents => &WORKSTREAM_EVENTS,
+            Self::Workstreams => &WORKSTREAMS,
+            Self::Sessions => &SESSIONS,
             Self::RetrievalHistory => &RETRIEVAL_HISTORY,
+            Self::RetrievalHistoryHits => &RETRIEVAL_HISTORY_HITS,
+            Self::QueryPageSignals => &QUERY_PAGE_SIGNALS,
+            Self::AuditLog => &AUDIT_LOG,
+            Self::ProfileCandidates => &PROFILE_CANDIDATES,
+            Self::AutoImproveRuns => &AUTO_IMPROVE_RUNS,
+            Self::AutoImproveProposals => &AUTO_IMPROVE_PROPOSALS,
+            Self::AutoImproveProposalEvents => &AUTO_IMPROVE_PROPOSAL_EVENTS,
+            Self::AutoImproveRejections => &AUTO_IMPROVE_REJECTIONS,
+            Self::AutoImproveSchedulerClaims => &AUTO_IMPROVE_SCHEDULER_CLAIMS,
+            Self::SessionConsolidationJobs => &SESSION_CONSOLIDATION_JOBS,
+            Self::ConsolidationChunkProgress => &CONSOLIDATION_CHUNK_PROGRESS,
+            Self::BootstrapChunkProgress => &BOOTSTRAP_CHUNK_PROGRESS,
+            Self::PageFeedback => &PAGE_FEEDBACK,
+            Self::PageEmbedFailures => &PAGE_EMBED_FAILURES,
             Self::LivePages => &LIVE_PAGES,
             Self::PageHistory => &PAGE_HISTORY,
+            Self::Entities => &ENTITIES,
         }
     }
+}
+
+/// `(table, column)` for every stored column a walk scrubs. The schema
+/// contract test checks this, together with
+/// [`crate::REDACT_EXCLUDED_COLUMNS`], against every text column of the
+/// migrated database.
+#[must_use]
+pub fn redact_covered_columns() -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = RedactTable::all()
+        .into_iter()
+        .flat_map(|table| {
+            let spec = table.spec();
+            spec.columns.iter().map(move |c| (spec.table, c.name()))
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// How a column's stored text is scrubbed.
@@ -115,8 +235,29 @@ impl Column {
 enum Record {
     /// A UUID blob (session, handoff, message or workstream id).
     Uuid,
-    /// Plain text (a page path).
+    /// Plain text: a page path or a row number. Never stored prose.
     Text,
+}
+
+/// How a walk pages through a table and addresses a row it rewrites.
+#[derive(Clone, Copy)]
+enum Key {
+    /// By `rowid`, resuming after the last one read.
+    Rowid,
+    /// A `WITHOUT ROWID` table: by its primary key columns, paged by offset
+    /// in key order. A rewrite never changes the key, so the order is stable
+    /// within a run; rows inserted between batches can shift it, which the
+    /// verification scan after an apply reports.
+    Columns(&'static [&'static str]),
+}
+
+/// What a matching row becomes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnMatch {
+    /// Its changed columns are rewritten.
+    Rewrite,
+    /// It is deleted: a derived row that is rebuilt from redacted text.
+    Delete,
 }
 
 /// One table's walk. Every SQL fragment is a constant: nothing here is built
@@ -124,6 +265,7 @@ enum Record {
 struct Spec {
     table: &'static str,
     from: &'static str,
+    /// Owning workspace and project; `NULL` for a row with no project.
     workspace: &'static str,
     project: &'static str,
     record: &'static str,
@@ -132,89 +274,317 @@ struct Spec {
     scope: &'static str,
     /// Extra row filter, always applied.
     filter: Option<&'static str>,
+    key: Key,
     columns: &'static [Column],
+    /// A column holding the SHA-256 of the column at this index.
+    sha: Option<(usize, &'static str)>,
+    on_match: OnMatch,
     pages: bool,
 }
 
+const ROW_SCOPE: &str = "t.workspace_id = ?3 AND t.project_id = ?4";
+
+const fn spec(
+    table: &'static str,
+    record: &'static str,
+    record_kind: Record,
+    columns: &'static [Column],
+) -> Spec {
+    Spec {
+        table,
+        from: table,
+        workspace: "t.workspace_id",
+        project: "t.project_id",
+        record,
+        record_kind,
+        scope: ROW_SCOPE,
+        filter: None,
+        key: Key::Rowid,
+        columns,
+        sha: None,
+        on_match: OnMatch::Rewrite,
+        pages: false,
+    }
+}
+
+/// The `from` of a table aliased `t`.
+macro_rules! aliased {
+    ($table:literal) => {
+        concat!($table, " t")
+    };
+}
+
 const OBSERVATIONS: Spec = Spec {
-    table: "observations",
-    from: "observations t",
-    workspace: "t.workspace_id",
-    project: "t.project_id",
-    record: "t.session_id",
-    record_kind: Record::Uuid,
-    scope: "t.workspace_id = ?3 AND t.project_id = ?4",
-    filter: None,
-    columns: &[Column::Text("title"), Column::Text("body")],
-    pages: false,
+    from: aliased!("observations"),
+    ..spec(
+        "observations",
+        "t.session_id",
+        Record::Uuid,
+        // `title` and `body` stay first: the CJK re-index keys on them.
+        &[
+            Column::Text("title"),
+            Column::Text("body"),
+            Column::Json("extension"),
+            Column::Text("file_path"),
+        ],
+    )
 };
 
 const HANDOFFS: Spec = Spec {
-    table: "handoffs",
-    from: "handoffs t",
-    workspace: "t.workspace_id",
-    project: "t.project_id",
-    record: "t.id",
-    record_kind: Record::Uuid,
-    scope: "t.workspace_id = ?3 AND t.project_id = ?4",
-    filter: None,
-    columns: &[
-        Column::Text("summary"),
-        Column::Json("open_questions"),
-        Column::Json("next_steps"),
-        Column::Json("files_touched"),
-    ],
-    pages: false,
+    from: aliased!("handoffs"),
+    ..spec(
+        "handoffs",
+        "t.id",
+        Record::Uuid,
+        &[
+            Column::Text("summary"),
+            Column::Json("open_questions"),
+            Column::Json("next_steps"),
+            Column::Json("files_touched"),
+            Column::Text("cwd"),
+        ],
+    )
 };
 
 /// A message belongs to both ends: a project's scope covers its inbox and
 /// its outbox, the same two views `memory_message_list` gives it.
 const AGENT_MESSAGES: Spec = Spec {
-    table: "agent_messages",
-    from: "agent_messages t",
+    from: aliased!("agent_messages"),
     workspace: "t.to_workspace_id",
     project: "t.to_project_id",
-    record: "t.id",
-    record_kind: Record::Uuid,
     scope: "((t.to_workspace_id = ?3 AND t.to_project_id = ?4) \
              OR (t.from_workspace_id = ?3 AND t.from_project_id = ?4))",
-    filter: None,
-    columns: &[
-        Column::Text("subject"),
-        Column::Text("body"),
-        Column::Text("evidence"),
-    ],
-    pages: false,
+    ..spec(
+        "agent_messages",
+        "t.id",
+        Record::Uuid,
+        &[
+            Column::Text("subject"),
+            Column::Text("body"),
+            Column::Text("evidence"),
+        ],
+    )
 };
 
 const WORKSTREAM_EVENTS: Spec = Spec {
-    table: "workstream_events",
     from: "workstream_events t JOIN workstreams w ON w.id = t.workstream_id",
     workspace: "w.workspace_id",
     project: "w.project_id",
-    record: "t.workstream_id",
-    record_kind: Record::Uuid,
     scope: "w.workspace_id = ?3 AND w.project_id = ?4",
-    filter: None,
-    columns: &[Column::Text("content"), Column::Json("metadata_json")],
-    pages: false,
+    ..spec(
+        "workstream_events",
+        "t.workstream_id",
+        Record::Uuid,
+        &[Column::Text("content"), Column::Json("metadata_json")],
+    )
+};
+
+const WORKSTREAMS: Spec = Spec {
+    from: aliased!("workstreams"),
+    ..spec("workstreams", "t.id", Record::Uuid, &[Column::Text("cwd")])
+};
+
+const SESSIONS: Spec = Spec {
+    from: aliased!("sessions"),
+    ..spec(
+        "sessions",
+        "t.id",
+        Record::Uuid,
+        &[Column::Text("display_name"), Column::Text("cwd")],
+    )
 };
 
 const RETRIEVAL_HISTORY: Spec = Spec {
-    table: "retrieval_history",
-    from: "retrieval_history t",
-    workspace: "t.workspace_id",
-    project: "t.project_id",
-    record: "t.session_id",
-    record_kind: Record::Uuid,
-    scope: "t.workspace_id = ?3 AND t.project_id = ?4",
-    filter: None,
-    columns: &[
-        Column::Text("query"),
-        Column::Text("notice"),
-        Column::Json("filters"),
-    ],
-    pages: false,
+    from: aliased!("retrieval_history"),
+    ..spec(
+        "retrieval_history",
+        "t.session_id",
+        Record::Uuid,
+        &[
+            Column::Text("query"),
+            Column::Text("notice"),
+            Column::Json("filters"),
+        ],
+    )
+};
+
+const RETRIEVAL_HISTORY_HITS: Spec = Spec {
+    from: "retrieval_history_hits t JOIN retrieval_history h ON h.id = t.history_id",
+    workspace: "h.workspace_id",
+    project: "h.project_id",
+    scope: "h.workspace_id = ?3 AND h.project_id = ?4",
+    ..spec(
+        "retrieval_history_hits",
+        "h.session_id",
+        Record::Uuid,
+        &[Column::Json("explanation")],
+    )
+};
+
+/// The row keeps `query_hash`, a digest of the original query, which does not
+/// reveal it.
+const QUERY_PAGE_SIGNALS: Spec = Spec {
+    from: "query_page_signals t JOIN pages p ON p.id = t.page_id",
+    key: Key::Columns(&["workspace_id", "project_id", "query_hash", "page_id"]),
+    ..spec(
+        "query_page_signals",
+        "p.path",
+        Record::Text,
+        &[Column::Text("query_text")],
+    )
+};
+
+const AUDIT_LOG: Spec = Spec {
+    from: aliased!("audit_log"),
+    ..spec(
+        "audit_log",
+        "'#' || t.id",
+        Record::Text,
+        &[Column::Json("detail")],
+    )
+};
+
+const PROFILE_CANDIDATES: Spec = Spec {
+    from: aliased!("profile_candidates"),
+    ..spec(
+        "profile_candidates",
+        "'#' || t.id",
+        Record::Text,
+        &[
+            Column::Text("statement"),
+            Column::Text("quote"),
+            Column::Json("applies_to"),
+        ],
+    )
+};
+
+const AUTO_IMPROVE_RUNS: Spec = Spec {
+    from: aliased!("auto_improve_runs"),
+    ..spec(
+        "auto_improve_runs",
+        "t.id",
+        Record::Uuid,
+        &[
+            Column::Text("summary"),
+            Column::Json("warnings_json"),
+            Column::Json("rejected_candidates_json"),
+        ],
+    )
+};
+
+/// `body_sha256` follows the body, as the staging code computes it.
+const AUTO_IMPROVE_PROPOSALS: Spec = Spec {
+    from: aliased!("auto_improve_proposals"),
+    sha: Some((0, "body_sha256")),
+    ..spec(
+        "auto_improve_proposals",
+        "t.id",
+        Record::Uuid,
+        &[
+            Column::Text("body_markdown"),
+            Column::Text("title"),
+            Column::Text("rationale"),
+            Column::Json("evidence_json"),
+            Column::Text("decision_reason"),
+            Column::Json("patch_json"),
+        ],
+    )
+};
+
+const AUTO_IMPROVE_PROPOSAL_EVENTS: Spec = Spec {
+    from: "auto_improve_proposal_events t JOIN auto_improve_proposals p ON p.id = t.proposal_id",
+    workspace: "p.workspace_id",
+    project: "p.project_id",
+    scope: "p.workspace_id = ?3 AND p.project_id = ?4",
+    ..spec(
+        "auto_improve_proposal_events",
+        "t.proposal_id",
+        Record::Uuid,
+        &[Column::Json("detail_json")],
+    )
+};
+
+const AUTO_IMPROVE_REJECTIONS: Spec = Spec {
+    from: aliased!("auto_improve_rejections"),
+    ..spec(
+        "auto_improve_rejections",
+        "t.id",
+        Record::Uuid,
+        &[
+            Column::Text("reason"),
+            Column::Text("summary"),
+            Column::Json("evidence_json"),
+        ],
+    )
+};
+
+const AUTO_IMPROVE_SCHEDULER_CLAIMS: Spec = Spec {
+    from: aliased!("auto_improve_scheduler_claims"),
+    ..spec(
+        "auto_improve_scheduler_claims",
+        "t.session_id",
+        Record::Uuid,
+        &[Column::Text("last_error")],
+    )
+};
+
+const SESSION_CONSOLIDATION_JOBS: Spec = Spec {
+    from: aliased!("session_consolidation_jobs"),
+    key: Key::Columns(&["session_id", "generation"]),
+    ..spec(
+        "session_consolidation_jobs",
+        "t.session_id",
+        Record::Uuid,
+        &[Column::Text("last_error")],
+    )
+};
+
+const CONSOLIDATION_CHUNK_PROGRESS: Spec = Spec {
+    from: aliased!("consolidation_chunk_progress"),
+    ..spec(
+        "consolidation_chunk_progress",
+        "t.session_id",
+        Record::Uuid,
+        &[Column::Json("extraction_json")],
+    )
+};
+
+/// No project: a scoped run's clause is always false here, and `?4` is named
+/// only because every walk binds it.
+const BOOTSTRAP_CHUNK_PROGRESS: Spec = Spec {
+    from: aliased!("bootstrap_chunk_progress"),
+    workspace: "NULL",
+    project: "NULL",
+    scope: "?3 IS NULL AND ?4 IS NULL",
+    ..spec(
+        "bootstrap_chunk_progress",
+        "t.fingerprint",
+        Record::Text,
+        &[Column::Json("pages_json"), Column::Text("rationale")],
+    )
+};
+
+const PAGE_FEEDBACK: Spec = Spec {
+    from: "page_feedback t JOIN pages p ON p.id = t.page_id",
+    ..spec(
+        "page_feedback",
+        "p.path",
+        Record::Text,
+        &[Column::Text("reason")],
+    )
+};
+
+const PAGE_EMBED_FAILURES: Spec = Spec {
+    from: "page_embed_failures t JOIN pages p ON p.id = t.page_id",
+    workspace: "p.workspace_id",
+    project: "p.project_id",
+    scope: "p.workspace_id = ?3 AND p.project_id = ?4",
+    ..spec(
+        "page_embed_failures",
+        "p.path",
+        Record::Text,
+        &[Column::Text("detail")],
+    )
 };
 
 const PAGE_COLUMNS: &[Column] = &[
@@ -224,35 +594,30 @@ const PAGE_COLUMNS: &[Column] = &[
 ];
 
 const LIVE_PAGES: Spec = Spec {
-    table: "pages",
-    from: "pages t",
-    workspace: "t.workspace_id",
-    project: "t.project_id",
-    record: "t.path",
-    record_kind: Record::Text,
-    scope: "t.workspace_id = ?3 AND t.project_id = ?4",
+    from: aliased!("pages"),
     filter: Some("t.is_latest = 1"),
-    columns: PAGE_COLUMNS,
     pages: true,
+    ..spec("pages", "t.path", Record::Text, PAGE_COLUMNS)
 };
 
 /// The ledger-shaped live rows ride along so the content gate in Rust can
 /// pick the real ledgers out of them; a prose page wearing the name stays a
 /// live page.
 const PAGE_HISTORY: Spec = Spec {
-    table: "pages",
-    from: "pages t",
-    workspace: "t.workspace_id",
-    project: "t.project_id",
-    record: "t.path",
-    record_kind: Record::Text,
-    scope: "t.workspace_id = ?3 AND t.project_id = ?4",
+    from: aliased!("pages"),
     filter: Some(
         "(t.is_latest = 0 OR t.path = 'log.md' \
           OR t.path GLOB 'log-[0-9][0-9][0-9][0-9]-[0-9][0-9].md')",
     ),
-    columns: PAGE_COLUMNS,
+    sha: Some((1, "body_sha256")),
     pages: true,
+    ..spec("pages", "t.path", Record::Text, PAGE_COLUMNS)
+};
+
+const ENTITIES: Spec = Spec {
+    from: aliased!("entities"),
+    on_match: OnMatch::Delete,
+    ..spec("entities", "t.id", Record::Uuid, &[Column::Text("name")])
 };
 
 /// One batch of a walk.
@@ -273,12 +638,13 @@ pub struct RedactBatch {
 pub struct RedactHit {
     /// The store it was found in.
     pub table: RedactTable,
-    /// Owning workspace (the recipient's, for a message).
-    pub workspace_id: WorkspaceId,
+    /// Owning workspace (the recipient's, for a message); `None` for a row
+    /// with no project.
+    pub workspace_id: Option<WorkspaceId>,
     /// Owning project (the recipient's, for a message).
-    pub project_id: ProjectId,
-    /// Session id (observations, retrieval history), handoff, message or
-    /// workstream id, or page path.
+    pub project_id: Option<ProjectId>,
+    /// Session, handoff, message, workstream, run or proposal id, page path,
+    /// or row number. Never stored prose.
     pub record: String,
     /// The live version a caller must rewrite, for [`RedactTable::LivePages`].
     pub page_id: Option<PageId>,
@@ -353,6 +719,16 @@ fn added_markers(old: &str, new: &str) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// Scrub one stored text (a wiki file line, a sidecar) the way a walk scrubs
+/// a column: the new text and the redactions it adds, or `None` when the
+/// sanitizer adds none.
+#[must_use]
+pub fn rescrub_text(sanitizer: &Sanitizer, old: &str) -> Option<(String, BTreeMap<String, u64>)> {
+    let new = scrub_column(sanitizer, Column::Text(""), old)?;
+    let added = added_markers(old, &new);
+    (!added.is_empty()).then_some((new, added))
+}
+
 fn uuid_text(bytes: &[u8]) -> String {
     uuid::Uuid::from_slice(bytes).map_or_else(|_| "?".to_string(), |id| id.to_string())
 }
@@ -363,8 +739,15 @@ fn uuid_text(bytes: &[u8]) -> String {
 /// one row, whatever its size.
 const BATCH_TEXT_BUDGET: i64 = 32 * 1024 * 1024;
 
+fn key_columns(spec: &Spec) -> Vec<String> {
+    match spec.key {
+        Key::Rowid => vec!["t.rowid".to_string()],
+        Key::Columns(cols) => cols.iter().map(|c| format!("t.{c}")).collect(),
+    }
+}
+
 /// The batch query, or with `sizes` its cheap twin that returns each row's
-/// `rowid` and total text length so the batch can be cut to the budget first.
+/// total text length so the batch can be cut to the budget first.
 fn select_sql(spec: &Spec, sizes: bool) -> String {
     let mut sql = if sizes {
         let lengths: Vec<String> = spec
@@ -372,7 +755,7 @@ fn select_sql(spec: &Spec, sizes: bool) -> String {
             .iter()
             .map(|c| format!("coalesce(length(t.{}), 0)", c.name()))
             .collect();
-        format!("SELECT t.rowid, {}", lengths.join(" + "))
+        format!("SELECT {}", lengths.join(" + "))
     } else {
         let columns: Vec<String> = spec
             .columns
@@ -380,7 +763,8 @@ fn select_sql(spec: &Spec, sizes: bool) -> String {
             .map(|c| format!("t.{}", c.name()))
             .collect();
         let mut sql = format!(
-            "SELECT t.rowid, {}, {}, {}, {}",
+            "SELECT {}, {}, {}, {}, {}",
+            key_columns(spec).join(", "),
             spec.workspace,
             spec.project,
             spec.record,
@@ -391,26 +775,44 @@ fn select_sql(spec: &Spec, sizes: bool) -> String {
         }
         sql
     };
+    let resume = match spec.key {
+        Key::Rowid => "(?1 IS NULL OR t.rowid > ?1)",
+        Key::Columns(_) => "1",
+    };
     sql.push_str(&format!(
-        " FROM {} WHERE (?1 IS NULL OR t.rowid > ?1) AND (?3 IS NULL OR ({}))",
+        " FROM {} WHERE {resume} AND (?3 IS NULL OR ({}))",
         spec.from, spec.scope
     ));
     if let Some(filter) = spec.filter {
         sql.push_str(" AND ");
         sql.push_str(filter);
     }
-    sql.push_str(" ORDER BY t.rowid LIMIT ?2");
+    sql.push_str(&format!(" ORDER BY {}", key_columns(spec).join(", ")));
+    sql.push_str(match spec.key {
+        Key::Rowid => " LIMIT ?2",
+        Key::Columns(_) => " LIMIT ?2 OFFSET coalesce(?1, 0)",
+    });
     sql
 }
 
 /// A row read for the walk.
 struct Row {
-    rowid: i64,
-    workspace: Vec<u8>,
-    project: Vec<u8>,
+    /// Primary key values, in [`key_columns`] order.
+    key: Vec<rusqlite::types::Value>,
+    workspace: Option<Vec<u8>>,
+    project: Option<Vec<u8>>,
     record: String,
     values: Vec<Option<String>>,
     page: Option<PageRow>,
+}
+
+impl Row {
+    fn rowid(&self) -> Option<i64> {
+        match self.key.first() {
+            Some(rusqlite::types::Value::Integer(id)) if self.key.len() == 1 => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 struct PageRow {
@@ -419,9 +821,13 @@ struct PageRow {
     path_search: String,
 }
 
-/// Read the next batch, cut to [`BATCH_TEXT_BUDGET`]. The flag says whether
-/// rows may remain after it.
-fn read_rows(conn: &Connection, spec: &Spec, batch: &RedactBatch) -> StoreResult<(Vec<Row>, bool)> {
+/// Read the next batch, cut to [`BATCH_TEXT_BUDGET`]. The cursor is where
+/// the next batch starts, or `None` at the end.
+fn read_rows(
+    conn: &Connection,
+    spec: &Spec,
+    batch: &RedactBatch,
+) -> StoreResult<(Vec<Row>, Option<i64>)> {
     let (ws, proj) = match batch.scope {
         Some((ws, proj)) => (Some(ws.as_bytes().to_vec()), Some(proj.as_bytes().to_vec())),
         None => (None, None),
@@ -430,7 +836,7 @@ fn read_rows(conn: &Connection, spec: &Spec, batch: &RedactBatch) -> StoreResult
     let sizes: Vec<i64> = {
         let mut stmt = conn.prepare_cached(&select_sql(spec, true))?;
         let args: [&dyn ToSql; 4] = [&batch.after, &requested, &ws, &proj];
-        stmt.query_map(&args[..], |row| row.get::<_, i64>(1))?
+        stmt.query_map(&args[..], |row| row.get::<_, i64>(0))?
             .collect::<Result<_, _>>()?
     };
     let mut take: i64 = 0;
@@ -444,41 +850,58 @@ fn read_rows(conn: &Connection, spec: &Spec, batch: &RedactBatch) -> StoreResult
     }
     let more = sizes.len() as i64 == requested || take < sizes.len() as i64;
     if take == 0 {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), None));
     }
     let mut stmt = conn.prepare_cached(&select_sql(spec, false))?;
     let args: [&dyn ToSql; 4] = [&batch.after, &take, &ws, &proj];
     let width = spec.columns.len();
+    let keys = key_columns(spec).len();
     let rows = stmt.query_map(&args[..], |row| {
+        let mut key = Vec::with_capacity(keys);
+        for i in 0..keys {
+            key.push(row.get::<_, rusqlite::types::Value>(i)?);
+        }
         let record = match spec.record_kind {
             Record::Uuid => row
-                .get::<_, Option<Vec<u8>>>(3)?
+                .get::<_, Option<Vec<u8>>>(keys + 2)?
                 .map_or_else(|| "-".to_string(), |b| uuid_text(&b)),
-            Record::Text => row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            Record::Text => row.get::<_, Option<String>>(keys + 2)?.unwrap_or_default(),
         };
+        let first = keys + 3;
         let mut values = Vec::with_capacity(width);
         for i in 0..width {
-            values.push(row.get::<_, Option<String>>(4 + i)?);
+            values.push(row.get::<_, Option<String>>(first + i)?);
         }
         let page = if spec.pages {
             Some(PageRow {
-                is_latest: row.get::<_, i64>(4 + width)? != 0,
-                id: row.get(5 + width)?,
-                path_search: row.get::<_, Option<String>>(6 + width)?.unwrap_or_default(),
+                is_latest: row.get::<_, i64>(first + width)? != 0,
+                id: row.get(first + width + 1)?,
+                path_search: row
+                    .get::<_, Option<String>>(first + width + 2)?
+                    .unwrap_or_default(),
             })
         } else {
             None
         };
         Ok(Row {
-            rowid: row.get(0)?,
-            workspace: row.get(1)?,
-            project: row.get(2)?,
+            key,
+            workspace: row.get(keys)?,
+            project: row.get(keys + 1)?,
             record,
             values,
             page,
         })
     })?;
-    Ok((rows.collect::<Result<_, _>>()?, more))
+    let rows: Vec<Row> = rows.collect::<Result<_, _>>()?;
+    let next = if more {
+        match spec.key {
+            Key::Rowid => rows.last().and_then(Row::rowid),
+            Key::Columns(_) => Some(batch.after.unwrap_or(0) + rows.len() as i64),
+        }
+    } else {
+        None
+    };
+    Ok((rows, next))
 }
 
 /// Whether a live page row is a hook event ledger: the filename shape *and*
@@ -509,10 +932,10 @@ pub fn redact_stored_batch(
     apply: bool,
 ) -> StoreResult<RedactBatchOutcome> {
     let spec = batch.table.spec();
-    let (rows, more) = read_rows(conn, spec, batch)?;
+    let (rows, next_after) = read_rows(conn, spec, batch)?;
     let mut outcome = RedactBatchOutcome {
         rows_scanned: rows.len() as u64,
-        next_after: more.then(|| rows.last().map(|r| r.rowid)).flatten(),
+        next_after,
         ..RedactBatchOutcome::default()
     };
     let apply = apply && batch.table != RedactTable::LivePages;
@@ -532,7 +955,8 @@ pub fn redact_stored_batch(
         None
     };
 
-    let mut hits: BTreeMap<(Vec<u8>, Vec<u8>, String), RedactHit> = BTreeMap::new();
+    type HitKey = (Option<Vec<u8>>, Option<Vec<u8>>, String);
+    let mut hits: BTreeMap<HitKey, RedactHit> = BTreeMap::new();
     for row in rows {
         if let Some(page) = &row.page {
             let detached =
@@ -586,8 +1010,16 @@ pub fn redact_stored_batch(
             ))
             .or_insert(RedactHit {
                 table: batch.table,
-                workspace_id: WorkspaceId::from_slice(&row.workspace)?,
-                project_id: ProjectId::from_slice(&row.project)?,
+                workspace_id: row
+                    .workspace
+                    .as_deref()
+                    .map(WorkspaceId::from_slice)
+                    .transpose()?,
+                project_id: row
+                    .project
+                    .as_deref()
+                    .map(ProjectId::from_slice)
+                    .transpose()?,
                 record: row.record.clone(),
                 page_id,
                 rows: 0,
@@ -614,16 +1046,36 @@ pub fn redact_stored_batch(
     Ok(outcome)
 }
 
+/// `WHERE` clause addressing one row by its key, with parameters from `?1`.
+fn key_clause(spec: &Spec) -> String {
+    match spec.key {
+        Key::Rowid => "rowid = ?1".to_string(),
+        Key::Columns(cols) => cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c} = ?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    }
+}
+
 fn rewrite_row(
     conn: &Connection,
     spec: &Spec,
     row: &Row,
     changed: &[(usize, String)],
 ) -> StoreResult<()> {
+    let keys = row.key.len();
+    if spec.on_match == OnMatch::Delete {
+        let sql = format!("DELETE FROM {} WHERE {}", spec.table, key_clause(spec));
+        let args: Vec<&dyn ToSql> = row.key.iter().map(|v| v as &dyn ToSql).collect();
+        conn.execute(&sql, &args[..])?;
+        return Ok(());
+    }
     let mut sets: Vec<String> = changed
         .iter()
         .enumerate()
-        .map(|(n, (i, _))| format!("{} = ?{}", spec.columns[*i].name(), n + 2))
+        .map(|(n, (i, _))| format!("{} = ?{}", spec.columns[*i].name(), keys + n + 1))
         .collect();
     let final_value = |i: usize| -> Option<&str> {
         changed
@@ -632,20 +1084,22 @@ fn rewrite_row(
             .map(|(_, v)| v.as_str())
             .or(row.values[i].as_deref())
     };
-    let sha = if spec.pages {
-        let body = final_value(1).unwrap_or_default();
-        let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
-        sets.push(format!("body_sha256 = ?{}", changed.len() + 2));
-        Some(digest)
-    } else {
-        None
+    let sha = match spec.sha {
+        Some((index, column)) if changed.iter().any(|(c, _)| *c == index) => {
+            let digest: [u8; 32] =
+                Sha256::digest(final_value(index).unwrap_or_default().as_bytes()).into();
+            sets.push(format!("{column} = ?{}", keys + changed.len() + 1));
+            Some(digest)
+        }
+        _ => None,
     };
     let sql = format!(
-        "UPDATE {} SET {} WHERE rowid = ?1",
+        "UPDATE {} SET {} WHERE {}",
         spec.table,
-        sets.join(", ")
+        sets.join(", "),
+        key_clause(spec)
     );
-    let mut args: Vec<&dyn ToSql> = vec![&row.rowid];
+    let mut args: Vec<&dyn ToSql> = row.key.iter().map(|v| v as &dyn ToSql).collect();
     for (_, value) in changed {
         args.push(value);
     }
@@ -659,15 +1113,18 @@ fn rewrite_row(
     // then is there a row to put back; the explicit delete keeps the insert
     // safe whichever way a trigger is written.
     let text_changed = changed.iter().any(|(i, _)| *i < 2);
+    let Some(rowid) = row.rowid() else {
+        return Ok(());
+    };
     match spec.table {
         "observations" if text_changed => {
             conn.execute(
                 "DELETE FROM observations_cjk_fts WHERE rowid = ?1",
-                params![row.rowid],
+                params![rowid],
             )?;
             crate::ops::index_observation_cjk(
                 conn,
-                row.rowid,
+                rowid,
                 final_value(0).unwrap_or_default(),
                 final_value(1).unwrap_or_default(),
             )?;
@@ -675,13 +1132,10 @@ fn rewrite_row(
         "pages" => {
             if text_changed {
                 let path_search = row.page.as_ref().map_or("", |p| p.path_search.as_str());
-                conn.execute(
-                    "DELETE FROM pages_cjk_fts WHERE rowid = ?1",
-                    params![row.rowid],
-                )?;
+                conn.execute("DELETE FROM pages_cjk_fts WHERE rowid = ?1", params![rowid])?;
                 crate::ops::index_page_cjk(
                     conn,
-                    row.rowid,
+                    rowid,
                     final_value(0).unwrap_or_default(),
                     final_value(1).unwrap_or_default(),
                     path_search,

@@ -40,6 +40,8 @@ mod project_coordinates;
 pub mod query_signals;
 mod reader;
 mod redact;
+mod redact_coverage;
+pub use redact_coverage::REDACT_EXCLUDED_COLUMNS;
 mod relink;
 mod retrieval_tuning;
 mod scope;
@@ -51,7 +53,8 @@ mod writer;
 
 pub use fts_query::{FtsStopwords, prepare_fts5_query};
 pub use redact::{
-    REDACT_BATCH_ROWS, RedactBatch, RedactBatchOutcome, RedactHit, RedactTable, redact_stored_batch,
+    REDACT_BATCH_ROWS, RedactBatch, RedactBatchOutcome, RedactHit, RedactTable,
+    redact_covered_columns, redact_stored_batch, rescrub_text,
 };
 pub use relink::{LinkExtractor, LinkRepairBatch, LinkRepairCursor};
 

@@ -1099,6 +1099,9 @@ struct SanitizerInner {
     patterns: Vec<Pattern>,
     allowlist: Vec<String>,
     escapes: Regex,
+    /// Exact values to remove before any rule runs, for one
+    /// `redact --value-stdin` run (#3279). Never configured, never logged.
+    literals: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1120,9 +1123,51 @@ impl std::fmt::Debug for Sanitizer {
         f.debug_struct("Sanitizer")
             .field("patterns", &self.inner.patterns.len())
             .field("allowlist", &self.inner.allowlist.len())
+            .field("literals", &self.inner.literals.len())
             .finish()
     }
 }
+
+/// Shortest value `redact --value-stdin` accepts, in bytes. Shorter text is
+/// far more likely to be an ordinary word than a credential.
+pub const MIN_LITERAL_BYTES: usize = 8;
+
+/// Longest value `redact --value-stdin` accepts, in bytes.
+pub const MAX_LITERAL_BYTES: usize = 4096;
+
+/// Why [`Sanitizer::with_literal`] refused a value. Never carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteralError {
+    /// Under [`MIN_LITERAL_BYTES`], or with surrounding whitespace.
+    TooShort,
+    /// Over [`MAX_LITERAL_BYTES`].
+    TooLong,
+    /// Holds a line break.
+    MultiLine,
+}
+
+impl LiteralError {
+    /// Operator-facing message; it never includes the value.
+    #[must_use]
+    pub fn message(self) -> String {
+        match self {
+            Self::TooShort => format!(
+                "the value must be at least {MIN_LITERAL_BYTES} bytes, with no \
+                 leading or trailing whitespace"
+            ),
+            Self::TooLong => format!("the value must be at most {MAX_LITERAL_BYTES} bytes"),
+            Self::MultiLine => "the value must be a single line".to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for LiteralError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for LiteralError {}
 
 /// Maximum distinct `allow_text` entries accepted in one `write-page` request.
 pub const MAX_ALLOW_TEXT_ENTRIES: usize = 16;
@@ -1300,6 +1345,7 @@ impl Sanitizer {
                     .filter(|entry| !entry.trim().is_empty())
                     .collect(),
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
+                literals: Vec::new(),
             }),
         })
     }
@@ -1343,8 +1389,41 @@ impl Sanitizer {
                 patterns: self.inner.patterns.clone(),
                 allowlist,
                 escapes: self.inner.escapes.clone(),
+                literals: self.inner.literals.clone(),
             }),
         }
+    }
+
+    /// A copy of this sanitizer that also removes one exact `value`, for one
+    /// `redact --value-stdin` run (#3279): a credential no rule recognizes.
+    /// Every occurrence becomes `[REDACTED:literal]` before any rule runs, so
+    /// a rule matching part of the value cannot leave the rest in clear, and
+    /// no allowlist entry exempts it. `self` is unchanged.
+    ///
+    /// # Errors
+    /// [`LiteralError`] when the value is too short to be a credential (it
+    /// would erase ordinary words), too long, or spans lines. No error
+    /// carries the value.
+    pub fn with_literal(&self, value: &str) -> Result<Self, LiteralError> {
+        if value.contains(['\n', '\r']) {
+            return Err(LiteralError::MultiLine);
+        }
+        if value.trim().len() < MIN_LITERAL_BYTES || value.trim() != value {
+            return Err(LiteralError::TooShort);
+        }
+        if value.len() > MAX_LITERAL_BYTES {
+            return Err(LiteralError::TooLong);
+        }
+        let mut literals = self.inner.literals.clone();
+        literals.push(value.to_string());
+        Ok(Self {
+            inner: Arc::new(SanitizerInner {
+                patterns: self.inner.patterns.clone(),
+                allowlist: self.inner.allowlist.clone(),
+                escapes: self.inner.escapes.clone(),
+                literals,
+            }),
+        })
     }
 
     /// What exempting `entries` changes when `texts` are scrubbed: the entries
@@ -1432,6 +1511,11 @@ impl Sanitizer {
         // Before the redaction passes: an escape inside a secret would
         // otherwise split it out of reach of every pattern below.
         let mut out = self.strip_control(input);
+        for literal in &self.inner.literals {
+            if out.contains(literal.as_str()) {
+                out = out.replace(literal.as_str(), "[REDACTED:literal]");
+            }
+        }
         let mut shadows = Shadows::of(&out);
 
         // Tier 1 — Private keys: run first while their base64 body lines are
@@ -5058,5 +5142,44 @@ mod tests {
         assert!(!text.contains(key), "{text}");
         // The key's own secret must not mark an innocent value.
         assert!(text.contains("plain value"), "{text}");
+    }
+
+    #[test]
+    fn a_literal_is_removed_whole_before_any_rule_and_no_allowlist_keeps_it() {
+        // `ghp_…` inside the value would be redacted by a rule on its own and
+        // leave the prefix in clear if the literal ran last.
+        let value = "prefix-ghp_FAKE0123456789ABCDEFGHIJ0123456789AB";
+        let s = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: Vec::new(),
+            allowlist: vec!["prefix".into()],
+        })
+        .unwrap()
+        .with_literal(value)
+        .unwrap();
+        let out = s.scrub(&format!("a {value} b {value}"));
+        assert_eq!(out, "a [REDACTED:literal] b [REDACTED:literal]");
+        let json = s.scrub_json(serde_json::json!({ "k": value, value: 1 }));
+        assert!(!json.to_string().contains("prefix-ghp"), "{json}");
+        // The original sanitizer is unchanged.
+        assert!(Sanitizer::builtin().scrub(value).contains("prefix-"));
+    }
+
+    #[test]
+    fn a_literal_refusal_never_carries_the_value() {
+        let base = Sanitizer::builtin();
+        for (value, want) in [
+            ("short", LiteralError::TooShort),
+            (" padded-value-1234", LiteralError::TooShort),
+            ("two\nlines-value", LiteralError::MultiLine),
+        ] {
+            let err = base.with_literal(value).unwrap_err();
+            assert_eq!(err, want);
+            assert!(!err.to_string().contains(value.trim()), "{err}");
+            assert!(!format!("{err:?}").contains(value.trim()));
+        }
+        let long = "x".repeat(MAX_LITERAL_BYTES + 1);
+        assert_eq!(base.with_literal(&long).unwrap_err(), LiteralError::TooLong);
+        let debug = format!("{:?}", base.with_literal("hunter2-secret-value").unwrap());
+        assert!(!debug.contains("hunter2"), "{debug}");
     }
 }

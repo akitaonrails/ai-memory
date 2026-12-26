@@ -23,7 +23,7 @@ use crate::confinement::{
     Prepare, project_path, project_root as confined_project_root, tree_path, workspace_path,
 };
 use crate::error::{WikiError, WikiResult};
-use crate::git::{Checkpoint, GitAdapter};
+use crate::git::{Checkpoint, GitAdapter, HistoryScan};
 use crate::markdown::{Markdown, derive_title, emit, parse};
 use crate::watcher::{is_manifest_filename, is_pending_path};
 
@@ -153,6 +153,58 @@ fn event_ledger_metadata(abs: &Path) -> WikiResult<Option<std::fs::Metadata>> {
         return Ok(None);
     }
     Ok(Some(metadata))
+}
+
+/// [`event_ledger_metadata`], also accepting the unrotated `log.md`: the
+/// content gate decides, whatever the name.
+fn event_ledger_or_log_metadata(abs: &Path) -> WikiResult<Option<std::fs::Metadata>> {
+    let metadata = match std::fs::symlink_metadata(abs) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.is_file()
+        || crate::confinement::is_link_like(&metadata)
+        || !crate::ledger::opens_with_log_ledger(abs)
+    {
+        return Ok(None);
+    }
+    Ok(Some(metadata))
+}
+
+/// Feed each line of `abs` (without its line break) to `visit`, read-only.
+fn scan_lines(abs: &Path, visit: &mut impl FnMut(&str) -> Option<String>) -> WikiResult<()> {
+    use std::io::BufRead as _;
+    let file = match std::fs::File::open(abs) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        while matches!(line.last(), Some(b'\n' | b'\r')) {
+            line.pop();
+        }
+        if let Ok(text) = std::str::from_utf8(&line) {
+            visit(text);
+        }
+    }
+}
+
+/// One wiki file a redaction run found matching text in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileRescrub {
+    /// Path relative to the project directory.
+    pub path: String,
+    /// Lines that matched (1 for a file scanned whole).
+    pub lines: u64,
+    /// Redactions by kind.
+    pub kinds: std::collections::BTreeMap<String, u64>,
 }
 
 /// Summary of a [`Wiki::reindex_all`] run.
@@ -2718,6 +2770,166 @@ impl Wiki {
         }
         ledgers.sort_by(|a, b| a.file_name.cmp(&b.file_name));
         Ok(ledgers)
+    }
+
+    /// Re-apply this wiki's sanitizer to a project's hook event ledgers
+    /// (`log.md` and `log-YYYY-MM.md`, each content-gated like
+    /// [`Self::list_event_ledgers`]), line by line, for `redact --rescrub`
+    /// (#3279). A ledger has no index row and is kept out of git, so the file
+    /// is its only copy and is rewritten in place. With `apply` false nothing
+    /// is written.
+    ///
+    /// Each entry is one line, so a line is the unit scrubbed. The rewrite
+    /// holds the lock every ledger append takes (see
+    /// `GitAdapter::rewrite_lines_checked`), so no event is lost to it.
+    /// Returns one entry per ledger with at least one matching line.
+    ///
+    /// # Errors
+    /// [`WikiError::Confinement`] when the project tree crosses a symbolic
+    /// link, or [`WikiError::Io`] when a ledger cannot be read or replaced.
+    pub async fn rescrub_event_ledgers(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        apply: bool,
+    ) -> WikiResult<Vec<FileRescrub>> {
+        let mut names: Vec<String> = self
+            .list_event_ledgers(workspace_id, project_id)?
+            .into_iter()
+            .map(|ledger| ledger.file_name)
+            .collect();
+        let root = self.confined_project_root(workspace_id, project_id, Prepare::Inspect)?;
+        if event_ledger_or_log_metadata(&root.join("log.md"))?.is_some() {
+            names.push("log.md".to_string());
+        }
+        let mut out = Vec::new();
+        for name in names {
+            let abs = root.join(&name);
+            let sanitizer = self.sanitizer.clone();
+            let git = self.git.clone();
+            let found = tokio::task::spawn_blocking(move || -> WikiResult<FileRescrub> {
+                let mut found = FileRescrub {
+                    path: name,
+                    ..FileRescrub::default()
+                };
+                let mut scrub = |line: &str| {
+                    let (new, kinds) = ai_memory_store::rescrub_text(&sanitizer, line)?;
+                    found.lines += 1;
+                    for (kind, n) in kinds {
+                        *found.kinds.entry(kind).or_insert(0) += n;
+                    }
+                    Some(new)
+                };
+                if apply {
+                    git.rewrite_lines_checked(
+                        &abs,
+                        |path| matches!(event_ledger_or_log_metadata(path), Ok(Some(_))),
+                        &mut scrub,
+                    )?;
+                } else {
+                    scan_lines(&abs, &mut scrub)?;
+                }
+                Ok(found)
+            })
+            .await
+            .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
+            if found.lines > 0 {
+                out.push(found);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pending auto-improve proposal sidecars (`_pending/auto-improve/<id>.md`)
+    /// of one project whose text this wiki's sanitizer would redact, for
+    /// `redact --rescrub` (#3279). With `apply`, each is rendered again from
+    /// its proposal row through [`Self::write_auto_improve_sidecar`], so the
+    /// caller redacts the row first. A sidecar whose proposal is gone cannot
+    /// be rendered and is reported with `rewritten: false`.
+    ///
+    /// # Errors
+    /// [`WikiError::Confinement`] when the project tree crosses a symbolic
+    /// link, or [`WikiError::Io`] when the directory cannot be read.
+    pub async fn rescrub_auto_improve_sidecars(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        apply: bool,
+    ) -> WikiResult<Vec<(FileRescrub, bool)>> {
+        self.inspect_project_tree(workspace_id, project_id)?;
+        let root = self.confined_project_root(workspace_id, project_id, Prepare::Inspect)?;
+        let dir = root.join("_pending").join("auto-improve");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(id) = file_name
+                .strip_suffix(".md")
+                .and_then(|stem| stem.parse::<AutoImproveProposalId>().ok())
+            else {
+                continue;
+            };
+            let metadata = std::fs::symlink_metadata(entry.path())?;
+            if !metadata.is_file() || crate::confinement::is_link_like(&metadata) {
+                continue;
+            }
+            let text = match std::fs::read_to_string(entry.path()) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let Some((_, kinds)) = ai_memory_store::rescrub_text(&self.sanitizer, &text) else {
+                continue;
+            };
+            let found = FileRescrub {
+                path: format!("_pending/auto-improve/{file_name}"),
+                lines: 1,
+                kinds,
+            };
+            let rewritten = apply
+                && self
+                    .write_auto_improve_sidecar(workspace_id, project_id, id)
+                    .await
+                    .is_ok();
+            out.push((found, rewritten));
+        }
+        out.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        Ok(out)
+    }
+
+    /// Scan the wiki's git history, read-only, for file versions this wiki's
+    /// sanitizer would redact: one project's directory, or the whole wiki
+    /// when `scope` is `None`. `redact --rescrub` rewrites the working tree
+    /// and commits; every earlier commit keeps its text, and this is how the
+    /// report says so (#3279). Walks at most `max_commits` commits.
+    ///
+    /// # Errors
+    /// Propagates any underlying libgit2 error.
+    pub async fn scan_history_for_redaction(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        max_commits: usize,
+    ) -> WikiResult<HistoryScan> {
+        let prefix = match scope {
+            Some((ws, proj)) => PathBuf::from(ws.to_string()).join(proj.to_string()),
+            None => PathBuf::new(),
+        };
+        let git = self.git.clone();
+        let sanitizer = self.sanitizer.clone();
+        tokio::task::spawn_blocking(move || {
+            git.scan_history(&prefix, max_commits, |text| {
+                ai_memory_store::rescrub_text(&sanitizer, text).is_some()
+            })
+        })
+        .await
+        .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))?
     }
 
     /// Delete one rotated hook event ledger (`log-YYYY-MM.md`) from a

@@ -6455,7 +6455,7 @@ async fn handle_compact(
 ///
 /// The `VACUUM` runs on an inner task so that a panic surfaces as a recorded
 /// failure instead of leaving the slot claimed until the process restarts.
-fn spawn_compaction(
+pub(crate) fn spawn_compaction(
     state: &AdminState,
     job_id: String,
 ) -> tokio::sync::oneshot::Receiver<Result<CompactReport, String>> {

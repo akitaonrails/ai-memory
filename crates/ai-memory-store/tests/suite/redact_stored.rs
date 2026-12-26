@@ -305,7 +305,7 @@ async fn a_preview_reports_every_store_and_writes_nothing() {
         assert!(
             out.hits
                 .iter()
-                .all(|h| h.project_id == a.1 || table == RedactTable::AgentMessages),
+                .all(|h| h.project_id == Some(a.1) || table == RedactTable::AgentMessages),
             "{table:?}: a hit outside the scope"
         );
     }
@@ -607,4 +607,487 @@ mod slow {
             "the canary after the big row is reached"
         );
     }
+}
+
+/// The stores beyond raw history, one canary each, in project `(ws, proj)`.
+/// Two rows have no project at all: an audit entry and a bootstrap resume
+/// row.
+async fn plant_more(store: &Store, ws: WorkspaceId, proj: ProjectId) {
+    let sid = session(store, ws, proj).await;
+    observe(store, ws, proj, sid, "a clean prompt").await;
+    put_page(store, ws, proj, "notes/other.md", "clean body").await;
+    let conn = raw(store);
+    let (w, p, s) = (
+        ws.as_bytes().to_vec(),
+        proj.as_bytes().to_vec(),
+        sid.as_bytes().to_vec(),
+    );
+    let c = |what: &str| format!("{what} {CANARY}");
+    let j = |what: &str| serde_json::json!({ what: c(what) }).to_string();
+    let page_id: Vec<u8> = conn
+        .query_row(
+            "SELECT id FROM pages WHERE path = 'notes/other.md' AND project_id = ?1",
+            params![p],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let exec = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
+        conn.execute(sql, args)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    exec(
+        "UPDATE observations SET extension = ?1, file_path = ?2 \
+         WHERE session_id = ?3 AND body = 'a clean prompt'",
+        &[&j("ext"), &c("/tmp/x"), &s],
+    );
+    exec(
+        "UPDATE sessions SET display_name = ?1, cwd = ?2 WHERE id = ?3",
+        &[&c("name"), &c("/home/me"), &s],
+    );
+    exec(
+        "INSERT INTO handoffs (id, workspace_id, project_id, from_agent, summary, cwd, created_at) \
+         VALUES (?1, ?2, ?3, 'codex', 'clean', ?4, 1)",
+        &[&uuid(), &w, &p, &c("/home/me")],
+    );
+    exec(
+        "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
+           worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'r', 'w', ?4, ?5, 1, 1, 1)",
+        &[
+            &uuid(),
+            &w,
+            &p,
+            &format!("n-{}", uuid::Uuid::now_v7()),
+            &c("/w"),
+        ],
+    );
+    let history = uuid();
+    exec(
+        "INSERT INTO retrieval_history (id, workspace_id, project_id, session_id, created_at, \
+           query, scope_kind, source, duration_us, result_count) \
+         VALUES (?1, ?2, ?3, ?4, 1, 'clean', 'project', 'fts', 1, 1)",
+        &[&history, &w, &p, &s],
+    );
+    exec(
+        "INSERT INTO retrieval_history_hits (history_id, position, page_path, explanation) \
+         VALUES (?1, 0, 'notes/other.md', ?2)",
+        &[&history, &j("why")],
+    );
+    exec(
+        "INSERT INTO query_page_signals (workspace_id, project_id, query_hash, page_id, \
+           query_text, last_seen) VALUES (?1, ?2, x'01', ?3, ?4, 1)",
+        &[&w, &p, &page_id, &c("query")],
+    );
+    exec(
+        "INSERT INTO audit_log (at, op, workspace_id, project_id, detail) \
+         VALUES (1, 'write', ?1, ?2, ?3)",
+        &[&w, &p, &j("detail")],
+    );
+    exec(
+        "INSERT INTO audit_log (at, op, detail) VALUES (1, 'global', ?1)",
+        &[&j("global")],
+    );
+    exec(
+        "INSERT INTO profile_candidates (workspace_id, project_id, source_kind, source_ref, \
+           topic_key, category, statement, quote, observed_at, generality) \
+         VALUES (?1, ?2, 'prompt', ?3, 'k', 'tooling', ?4, 'clean', 1, 'project')",
+        &[
+            &w,
+            &p,
+            &format!("r-{}", uuid::Uuid::now_v7()),
+            &c("statement"),
+        ],
+    );
+    let run = uuid();
+    exec(
+        "INSERT INTO auto_improve_runs (id, workspace_id, project_id, summary, \
+           proposal_actor_json, created_at) VALUES (?1, ?2, ?3, ?4, '{}', 1)",
+        &[&run, &w, &p, &c("summary")],
+    );
+    let proposal = uuid();
+    exec(
+        "INSERT INTO auto_improve_proposals (id, run_id, workspace_id, project_id, status, \
+           operation, target_path, kind, title, confidence, rationale, body_markdown, \
+           body_sha256, artifact_path, staged_at) \
+         VALUES (?1, ?2, ?3, ?4, 'pending', 'create', ?5, 'gotcha', 'clean', 0.5, 'clean', \
+           ?6, x'00', 'a.md', 1)",
+        &[
+            &proposal,
+            &run,
+            &w,
+            &p,
+            &format!("gotchas/{}.md", uuid::Uuid::now_v7()),
+            &c("body"),
+        ],
+    );
+    exec(
+        "INSERT INTO auto_improve_proposal_events (proposal_id, event, actor_json, \
+           detail_json, at) VALUES (?1, 'staged', '{}', ?2, 1)",
+        &[&proposal, &j("detail")],
+    );
+    exec(
+        "INSERT INTO auto_improve_rejections (id, workspace_id, project_id, reason, \
+           normalized_fingerprint, summary, created_at) VALUES (?1, ?2, ?3, ?4, 'f', 'clean', 1)",
+        &[&uuid(), &w, &p, &c("reason")],
+    );
+    exec(
+        "INSERT INTO auto_improve_scheduler_claims (workspace_id, project_id, session_id, \
+           claimed_at, last_error) VALUES (?1, ?2, ?3, 1, ?4)",
+        &[&w, &p, &s, &c("error")],
+    );
+    exec(
+        "INSERT INTO session_consolidation_jobs (session_id, workspace_id, project_id, \
+           generation, state, requested_at, next_attempt_at, last_error) \
+         VALUES (?1, ?2, ?3, 1, 'failed', 1, 1, ?4)",
+        &[&s, &w, &p, &c("error")],
+    );
+    exec(
+        "INSERT INTO consolidation_chunk_progress (workspace_id, project_id, session_id, \
+           chunk_fingerprint, extraction_json, created_at) VALUES (?1, ?2, ?3, 'f', ?4, 1)",
+        &[&w, &p, &s, &j("facts")],
+    );
+    exec(
+        "INSERT INTO bootstrap_chunk_progress (fingerprint, chunk_index, pages_json, \
+           rationale, created_at) VALUES (?1, 0, '[]', ?2, 1)",
+        &[&format!("fp-{}", uuid::Uuid::now_v7()), &c("rationale")],
+    );
+    exec(
+        "INSERT INTO page_feedback (id, page_id, workspace_id, project_id, kind, reason, \
+           salience_after, created_at) VALUES (?1, ?2, ?3, ?4, 'wrong', ?5, 1.0, 1)",
+        &[&uuid(), &page_id, &w, &p, &c("reason")],
+    );
+    exec(
+        "INSERT INTO page_embed_failures (page_id, at, outcome, detail) \
+         VALUES (?1, 1, 'failed', ?2)",
+        &[&page_id, &c("provider said")],
+    );
+    exec(
+        "INSERT INTO entities (id, workspace_id, project_id, name, created_at) \
+         VALUES (?1, ?2, ?3, ?4, 1)",
+        &[&uuid(), &w, &p, &CANARY],
+    );
+    exec(
+        "INSERT INTO entities (id, workspace_id, project_id, name, created_at) \
+         VALUES (?1, ?2, ?3, 'postgres', 1)",
+        &[&uuid(), &w, &p],
+    );
+}
+
+/// The newer stores, by table: rows still holding the canary in a walked
+/// column, for one project or for rows with no project (`None`).
+fn canary_rows_more(store: &Store, proj: Option<ProjectId>) -> Vec<(&'static str, i64)> {
+    let conn = raw(store);
+    let like = format!("%{CANARY}%");
+    let p = proj.map(|p| p.as_bytes().to_vec());
+    let q = |table: &'static str, sql: &str| -> (&'static str, i64) {
+        let n = conn
+            .query_row(sql, params![like, p], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        (table, n)
+    };
+    vec![
+        q(
+            "observations",
+            "SELECT count(*) FROM observations WHERE (extension LIKE ?1 OR file_path LIKE ?1) AND project_id IS ?2",
+        ),
+        q(
+            "sessions",
+            "SELECT count(*) FROM sessions WHERE (display_name LIKE ?1 OR cwd LIKE ?1) AND project_id IS ?2",
+        ),
+        q(
+            "handoffs",
+            "SELECT count(*) FROM handoffs WHERE cwd LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "workstreams",
+            "SELECT count(*) FROM workstreams WHERE cwd LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "retrieval_history_hits",
+            "SELECT count(*) FROM retrieval_history_hits t JOIN retrieval_history h ON h.id = t.history_id WHERE t.explanation LIKE ?1 AND h.project_id IS ?2",
+        ),
+        q(
+            "query_page_signals",
+            "SELECT count(*) FROM query_page_signals WHERE query_text LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "audit_log",
+            "SELECT count(*) FROM audit_log WHERE detail LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "profile_candidates",
+            "SELECT count(*) FROM profile_candidates WHERE statement LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "auto_improve_runs",
+            "SELECT count(*) FROM auto_improve_runs WHERE summary LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "auto_improve_proposals",
+            "SELECT count(*) FROM auto_improve_proposals WHERE body_markdown LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "auto_improve_proposal_events",
+            "SELECT count(*) FROM auto_improve_proposal_events e JOIN auto_improve_proposals p ON p.id = e.proposal_id WHERE e.detail_json LIKE ?1 AND p.project_id IS ?2",
+        ),
+        q(
+            "auto_improve_rejections",
+            "SELECT count(*) FROM auto_improve_rejections WHERE reason LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "auto_improve_scheduler_claims",
+            "SELECT count(*) FROM auto_improve_scheduler_claims WHERE last_error LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "session_consolidation_jobs",
+            "SELECT count(*) FROM session_consolidation_jobs WHERE last_error LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "consolidation_chunk_progress",
+            "SELECT count(*) FROM consolidation_chunk_progress WHERE extraction_json LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "bootstrap_chunk_progress",
+            "SELECT count(*) FROM bootstrap_chunk_progress WHERE rationale LIKE ?1 AND ?2 IS NULL",
+        ),
+        q(
+            "page_feedback",
+            "SELECT count(*) FROM page_feedback WHERE reason LIKE ?1 AND project_id IS ?2",
+        ),
+        q(
+            "page_embed_failures",
+            "SELECT count(*) FROM page_embed_failures f JOIN pages p ON p.id = f.page_id WHERE f.detail LIKE ?1 AND p.project_id IS ?2",
+        ),
+        q(
+            "entities",
+            "SELECT count(*) FROM entities WHERE name LIKE ?1 AND project_id IS ?2",
+        ),
+    ]
+}
+
+const MORE: [RedactTable; 18] = [
+    RedactTable::Observations,
+    RedactTable::Sessions,
+    RedactTable::Handoffs,
+    RedactTable::Workstreams,
+    RedactTable::RetrievalHistoryHits,
+    RedactTable::QueryPageSignals,
+    RedactTable::AuditLog,
+    RedactTable::ProfileCandidates,
+    RedactTable::AutoImproveRuns,
+    RedactTable::AutoImproveProposals,
+    RedactTable::AutoImproveProposalEvents,
+    RedactTable::AutoImproveRejections,
+    RedactTable::AutoImproveSchedulerClaims,
+    RedactTable::SessionConsolidationJobs,
+    RedactTable::ConsolidationChunkProgress,
+    RedactTable::BootstrapChunkProgress,
+    RedactTable::PageFeedback,
+    RedactTable::PageEmbedFailures,
+];
+
+/// Every store beyond raw history is reached, a scoped run leaves another
+/// project and the project-less rows alone, and only a run over every
+/// project reaches the rows that have none.
+#[tokio::test]
+async fn every_other_store_is_redacted_and_rows_without_a_project_need_a_global_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = scope(&store, "default", "alpha").await;
+    let b = scope(&store, "default", "beta").await;
+    plant_more(&store, a.0, a.1).await;
+    plant_more(&store, b.0, b.1).await;
+    let nowhere = canary_rows_more(&store, None);
+    let beta = canary_rows_more(&store, Some(b.1));
+    for (table, n) in canary_rows_more(&store, Some(a.1)) {
+        if table != "bootstrap_chunk_progress" {
+            assert!(n > 0, "control: {table} planted");
+        }
+    }
+    let proposal_sha = |conn: &rusqlite::Connection| -> Vec<u8> {
+        conn.query_row(
+            "SELECT body_sha256 FROM auto_improve_proposals WHERE project_id = ?1",
+            params![a.1.as_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(proposal_sha(&raw(&store)), vec![0]);
+
+    // Previewed first: nothing moves.
+    for table in MORE.into_iter().chain(RedactTable::AFTER_PAGES) {
+        let out = walk(&store, table, Some(a), false, 1).await;
+        assert!(
+            out.hits.iter().all(|h| h.project_id == Some(a.1)),
+            "{table:?}: a hit outside the scope"
+        );
+        assert!(
+            out.hits.iter().all(|h| !h.record.contains("CANARY")),
+            "{table:?}: a location carried text"
+        );
+    }
+    assert_eq!(canary_rows_more(&store, Some(b.1)), beta);
+
+    for table in MORE.into_iter().chain(RedactTable::AFTER_PAGES) {
+        walk(&store, table, Some(a), true, 1).await;
+    }
+    let left: Vec<_> = canary_rows_more(&store, Some(a.1))
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    assert!(left.is_empty(), "alpha still holds the canary in {left:?}");
+    assert_eq!(
+        canary_rows_more(&store, Some(b.1)),
+        beta,
+        "beta was touched"
+    );
+    assert_eq!(
+        canary_rows_more(&store, None),
+        nowhere,
+        "a scoped run reached rows with no project"
+    );
+    let conn = raw(&store);
+    let body: String = conn
+        .query_row(
+            "SELECT body_markdown FROM auto_improve_proposals WHERE project_id = ?1",
+            params![a.1.as_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    use sha2::Digest;
+    assert_eq!(
+        proposal_sha(&conn),
+        sha2::Sha256::digest(body.as_bytes()).to_vec(),
+        "a proposal's body hash follows its body"
+    );
+    let entities: Vec<String> = conn
+        .prepare("SELECT name FROM entities WHERE project_id = ?1")
+        .unwrap()
+        .query_map(params![a.1.as_bytes()], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        entities,
+        vec!["postgres".to_string()],
+        "a matching entity is deleted"
+    );
+
+    for table in MORE.into_iter().chain(RedactTable::AFTER_PAGES) {
+        walk(&store, table, None, true, 1).await;
+    }
+    for proj in [None, Some(b.1)] {
+        let left: Vec<_> = canary_rows_more(&store, proj)
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert!(left.is_empty(), "{proj:?} still holds {left:?}");
+    }
+    for table in MORE.into_iter().chain(RedactTable::AFTER_PAGES) {
+        assert_eq!(
+            walk(&store, table, None, false, 1).await.rows_redacted,
+            0,
+            "{table:?}: a rerun found more"
+        );
+    }
+}
+
+/// The coverage contract: every text or blob column of the migrated schema
+/// is walked or excluded with a reason, and neither list names a column that
+/// does not exist. A new migration that adds a column fails here until it
+/// says which.
+#[test]
+fn every_text_column_is_redacted_or_excluded_with_a_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let conn = raw(&store);
+    let virtual_tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL%'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        virtual_tables.iter().any(|t| t == "pages_fts"),
+        "{virtual_tables:?}"
+    );
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let covered = ai_memory_store::redact_covered_columns();
+    let excluded: std::collections::BTreeMap<(&str, &str), &str> =
+        ai_memory_store::REDACT_EXCLUDED_COLUMNS
+            .iter()
+            .map(|(t, c, r)| ((*t, *c), *r))
+            .collect();
+    let mut schema = std::collections::BTreeSet::new();
+    let mut unaccounted = Vec::new();
+    for table in &tables {
+        // SQLite's own tables, the migration runner's bookkeeping, and the
+        // FTS indexes with their shadow tables: each FTS index is derived
+        // from walked columns and follows them through its triggers.
+        if table.starts_with("sqlite_")
+            || table == "refinery_schema_history"
+            || virtual_tables
+                .iter()
+                .any(|v| table == v || table.starts_with(&format!("{v}_")))
+        {
+            continue;
+        }
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT name, upper(type) FROM pragma_table_info('{table}')"
+            ))
+            .unwrap();
+        let columns: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (column, ty) in columns {
+            let textual = ty.is_empty()
+                || ty.contains("TEXT")
+                || ty.contains("CHAR")
+                || ty.contains("CLOB")
+                || ty.contains("BLOB");
+            if !textual {
+                continue;
+            }
+            let key = (table.clone(), column.clone());
+            let walked = covered.iter().any(|(t, c)| *t == table && *c == column);
+            let reason = excluded.get(&(table.as_str(), column.as_str()));
+            match (walked, reason) {
+                (true, None) => {}
+                (false, Some(reason)) => assert!(!reason.is_empty()),
+                (true, Some(_)) => {
+                    unaccounted.push(format!("{table}.{column}: walked AND excluded"))
+                }
+                (false, None) => unaccounted.push(format!("{table}.{column} ({ty})")),
+            }
+            schema.insert(key);
+        }
+    }
+    assert!(
+        unaccounted.is_empty(),
+        "text columns neither redacted nor excluded with a reason \
+         (add them to a walk in redact.rs or to REDACT_EXCLUDED_COLUMNS): {unaccounted:#?}"
+    );
+    let stale: Vec<String> = covered
+        .iter()
+        .copied()
+        .chain(excluded.keys().copied())
+        .filter(|(t, c)| !schema.contains(&(t.to_string(), c.to_string())))
+        .map(|(t, c)| format!("{t}.{c}"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "listed columns that do not exist: {stale:?}"
+    );
 }

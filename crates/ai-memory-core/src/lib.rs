@@ -109,10 +109,11 @@ pub use routing_snippet::{
     find_managed_block, find_marker_line, full_block,
 };
 pub use sanitize::{
-    AllowTextError, ExemptionReport, MAX_ALLOW_TEXT_BYTES, MAX_ALLOW_TEXT_ENTRIES,
-    MIN_ALLOW_TEXT_BYTES, MIN_ALLOW_TEXT_CHARS, OBSERVATION_BODY_MAX_BYTES, SanitizeConfig,
-    Sanitized, Sanitizer, strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
-    truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around, validate_allow_text,
+    AllowTextError, ExemptionReport, LiteralError, MAX_ALLOW_TEXT_BYTES, MAX_ALLOW_TEXT_ENTRIES,
+    MAX_LITERAL_BYTES, MIN_ALLOW_TEXT_BYTES, MIN_ALLOW_TEXT_CHARS, MIN_LITERAL_BYTES,
+    OBSERVATION_BODY_MAX_BYTES, SanitizeConfig, Sanitized, Sanitizer, strip_atx_heading,
+    truncate_for_title, truncate_utf8_bytes, truncate_utf8_bytes_head_tail,
+    truncate_utf8_bytes_head_tail_around, validate_allow_text,
 };
 pub use slots::{
     SLOT_PREFIX, SlotPlacement, SlotVisibility, is_slot_named, is_slot_path, slot_owner,

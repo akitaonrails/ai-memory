@@ -402,14 +402,21 @@ its format. After you upgrade (or add a pattern for its shape to
 copies:
 
 ```bash
-ai-memory redact --rescrub              # preview: tables, kinds, sessions, page paths
-ai-memory redact --rescrub --confirm    # rewrite them
-ai-memory compact --confirm             # drop the old bytes from the database file
+ai-memory redact --rescrub                        # preview: tables, kinds, ids, paths
+ai-memory redact --rescrub --confirm --compact    # rewrite them, then VACUUM
 ```
 
-Add `--workspace` and `--project` to limit it to one project. The preview never
-prints the value. Rotate the credential anyway: git history of the wiki, hook
-ledger files and backups still hold copies. See
+When no rule can match it (a plain password), pipe the value itself in; the
+root bearer is required and the value is never printed:
+
+```bash
+pass show old/db-password | ai-memory redact --rescrub --value-stdin --confirm --compact
+```
+
+Add `--workspace` and `--project` to limit it to one project. The command exits
+3 while a copy may remain and says where: usually the wiki's git history, which
+it scans but does not rewrite. Rotate the credential anyway; backups and client
+spools keep their copies too. See
 [`lifecycle-ops.md#redact`](lifecycle-ops.md#redact) for what the command does
 and does not reach.
 

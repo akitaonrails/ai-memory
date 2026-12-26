@@ -181,6 +181,11 @@ pub enum Capability {
     /// local caller or a jailed harness without the root bearer cannot skip
     /// sanitization.
     RedactionExemption,
+    /// Removing one exact value from everything stored (`POST /admin/redact`
+    /// with `value`, #3279). Root-only even on single-user installs: the
+    /// caller hands the server a live credential, and the run rewrites every
+    /// project.
+    LiteralRedaction,
 }
 
 /// Authorization failure independent of any HTTP framework.
@@ -240,6 +245,10 @@ impl AuthLevel {
             Capability::RedactionExemption => self.require_root(
                 "allow_text requires root authentication",
                 "allow_text is root-only",
+            ),
+            Capability::LiteralRedaction => self.require_root(
+                "redacting a value requires root authentication",
+                "redacting a value is root-only",
             ),
         }
     }
@@ -629,6 +638,25 @@ mod tests {
             assert!(matches!(
                 AuthLevel::User.authorize(Capability::RedactionExemption, distinguishes_operators),
                 Err(AuthzError::Forbidden("allow_text is root-only"))
+            ));
+        }
+    }
+
+    #[test]
+    fn literal_redaction_is_always_root_only() {
+        for distinguishes_operators in [false, true] {
+            assert_eq!(
+                AuthLevel::Root.authorize(Capability::LiteralRedaction, distinguishes_operators),
+                Ok(())
+            );
+            assert!(matches!(
+                AuthLevel::Anonymous
+                    .authorize(Capability::LiteralRedaction, distinguishes_operators),
+                Err(AuthzError::AuthenticationRequired(_))
+            ));
+            assert!(matches!(
+                AuthLevel::User.authorize(Capability::LiteralRedaction, distinguishes_operators),
+                Err(AuthzError::Forbidden(_))
             ));
         }
     }

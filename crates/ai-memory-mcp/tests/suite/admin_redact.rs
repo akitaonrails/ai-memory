@@ -419,3 +419,341 @@ async fn allow_text_is_root_only_and_keeps_the_reviewed_text() {
     );
     assert_eq!(canary_rows(&store, proj), 0);
 }
+
+async fn post_json_as(
+    state: AdminState,
+    level: AuthLevel,
+    body: serde_json::Value,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/admin/redact")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    request.extensions_mut().insert(level);
+    let resp = admin_router(state).oneshot(request).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn incomplete(report: &serde_json::Value) -> Vec<String> {
+    report["incomplete"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A pending proposal whose body holds the canary, with its sidecar file.
+async fn stage_proposal(
+    state: &AdminState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+) -> std::path::PathBuf {
+    use sha2::Digest;
+    let conn = rusqlite::Connection::open(&state.db_path).unwrap();
+    let run = ai_memory_core::AutoImproveRunId::new();
+    let id = ai_memory_core::AutoImproveProposalId::new();
+    let body = format!("Rotate {CANARY} before deploys.\n");
+    conn.execute(
+        "INSERT INTO auto_improve_runs (id, workspace_id, project_id, proposal_actor_json, created_at) \
+         VALUES (?1, ?2, ?3, '{}', 1)",
+        rusqlite::params![run.as_bytes().to_vec(), ws.as_bytes(), proj.as_bytes()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO auto_improve_proposals (id, run_id, workspace_id, project_id, status, \
+           operation, target_path, kind, title, confidence, rationale, body_markdown, \
+           body_sha256, artifact_path, staged_at) \
+         VALUES (?1, ?2, ?3, ?4, 'pending', 'create', 'gotchas/deploy.md', 'gotcha', 'Deploy', \
+           0.5, 'seen twice', ?5, ?6, ?7, 1)",
+        rusqlite::params![
+            id.as_bytes().to_vec(),
+            run.as_bytes().to_vec(),
+            ws.as_bytes(),
+            proj.as_bytes(),
+            body,
+            sha2::Sha256::digest(body.as_bytes()).to_vec(),
+            format!("_pending/auto-improve/{id}.md"),
+        ],
+    )
+    .unwrap();
+    state
+        .wiki
+        .write_auto_improve_sidecar(ws, proj, id)
+        .await
+        .unwrap()
+}
+
+/// The report says what is left and where only a scan reaches, and a run
+/// that leaves nothing any server can see is the only one called complete.
+#[tokio::test]
+async fn the_report_names_every_copy_left_and_only_a_clean_run_is_complete() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp);
+    let (ws, proj) = plant(&state, "alpha").await;
+    // Old versions reach git history before the rule exists.
+    state
+        .wiki
+        .commit_all_async("before the rule")
+        .await
+        .unwrap();
+    let sidecar = stage_proposal(&state, ws, proj).await;
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains(CANARY));
+    let root = state.wiki.project_root(ws, proj);
+    let ledger = root.join("log-2025-01.md");
+    std::fs::write(
+        &ledger,
+        format!("## [2025-01-03T10:00:00Z] user-prompt | k={CANARY}\n"),
+    )
+    .unwrap();
+    // A managed-run transcript segment, and a recorded path that tries to
+    // leave `raw/`: the second must never be opened.
+    let segments = tmp.path().join("raw/workstreams/w/segments");
+    std::fs::create_dir_all(&segments).unwrap();
+    std::fs::write(
+        segments.join("run.jsonl"),
+        format!("{{\"content\":\"{CANARY}\"}}\n"),
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("outside.jsonl"), CANARY).unwrap();
+    {
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let wsid = ai_memory_core::WorkstreamId::new().as_bytes().to_vec();
+        conn.execute(
+            "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
+               worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'r', 'w', 'main', '/repo', 1, 1, 1)",
+            rusqlite::params![wsid, ws.as_bytes(), proj.as_bytes()],
+        )
+        .unwrap();
+        for (seq, path) in [
+            (1, "workstreams/w/segments/run.jsonl"),
+            (2, "../outside.jsonl"),
+        ] {
+            conn.execute(
+                "INSERT INTO workstream_events (workstream_id, sequence, event_id, agent_kind, \
+                   native_session_id, kind, role, content, metadata_json, segment_path, created_at) \
+                 VALUES (?1, ?2, ?3, 'codex', 'n', 'message', 'user', 'clean', '{}', ?4, 1)",
+                rusqlite::params![wsid, seq, format!("e{seq}"), path],
+            )
+            .unwrap();
+        }
+    }
+    let base = state.clone();
+    let state = upgraded(&state);
+
+    let preview = body_json(
+        post(
+            state.clone(),
+            "/admin/redact",
+            json!({ "mode": "rescrub", "dry_run": true }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(preview["complete"], false);
+    let reasons = incomplete(&preview);
+    for want in ["matches_found", "git_history", "raw_segments"] {
+        assert!(
+            reasons.iter().any(|r| r == want),
+            "{want} missing: {preview}"
+        );
+    }
+    let kinds: Vec<&str> = preview["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["auto_improve_sidecar", "event_ledger"],
+        "{preview}"
+    );
+    let uncovered = preview["uncovered"].to_string();
+    assert!(
+        uncovered.contains("raw/workstreams/w/segments/run.jsonl"),
+        "{uncovered}"
+    );
+    assert!(
+        !uncovered.contains("outside"),
+        "a path outside raw/ was opened: {uncovered}"
+    );
+    assert!(uncovered.contains("notes/deploy.md"), "{uncovered}");
+    assert!(!preview.to_string().contains(CANARY));
+    assert_eq!(table(&preview, "auto_improve_proposals"), 1);
+
+    let applied = body_json(
+        post(
+            state.clone(),
+            "/admin/redact",
+            json!({ "mode": "rescrub", "confirm": true }),
+        )
+        .await,
+    )
+    .await;
+    let reasons = incomplete(&applied);
+    assert!(!reasons.iter().any(|r| r == "matches_remain"), "{applied}");
+    assert_eq!(
+        applied["remaining"],
+        json!({ "rows": 0, "pages": 0, "files": 0 })
+    );
+    for want in ["git_history", "raw_segments", "free_pages"] {
+        assert!(
+            reasons.iter().any(|r| r == want),
+            "{want} missing: {applied}"
+        );
+    }
+    assert!(!std::fs::read_to_string(&sidecar).unwrap().contains(CANARY));
+    assert!(!std::fs::read_to_string(&ledger).unwrap().contains(CANARY));
+    assert!(
+        applied["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["rewritten"] == true)
+    );
+
+    // A page the run could not rewrite is left, and the scan after the
+    // apply says so.
+    let (ws2, proj2) = plant(&base, "beta").await;
+    std::fs::remove_file(state.wiki.project_root(ws2, proj2).join("notes/deploy.md")).unwrap();
+    let report = body_json(
+        post(
+            state.clone(),
+            "/admin/redact",
+            json!({ "mode": "rescrub", "confirm": true, "workspace": "default", "project": "beta" }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        report["page_failures"][0]["reason"], "file_missing",
+        "{report}"
+    );
+    assert_eq!(report["remaining"]["pages"], 1, "{report}");
+    assert!(incomplete(&report).iter().any(|r| r == "matches_remain"));
+
+    // Control: a project whose history never held the value, compacted in
+    // the same request, is complete.
+    let (_ws3, proj3) = plant(&base, "gamma").await;
+    let report = body_json(
+        post(
+            state.clone(),
+            "/admin/redact",
+            json!({ "mode": "rescrub", "confirm": true, "compact": true,
+                    "workspace": "default", "project": "gamma" }),
+        )
+        .await,
+    )
+    .await;
+    assert!(report["compaction"].is_object(), "{report}");
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(canary_rows(&store, proj3), 0);
+    let rerun = body_json(
+        post(
+            state.clone(),
+            "/admin/redact",
+            json!({ "mode": "rescrub", "dry_run": true, "workspace": "default", "project": "gamma" }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        rerun["complete"], true,
+        "a clean preview is complete: {rerun}"
+    );
+}
+
+/// `value` removes one exact credential no rule recognizes. It is root-only
+/// on every install, and the value never comes back: not in a refusal, not
+/// in a report, not in the audit log.
+#[tokio::test]
+async fn a_value_is_root_only_never_echoed_and_removed_everywhere() {
+    const VALUE: &str = "hunter2-legacy-credential-value";
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp);
+    let (ws, proj) = plant(&state, "alpha").await;
+    write(&state, ws, proj, "notes/vault.md", &format!("pw {VALUE}\n")).await;
+    write(
+        &state,
+        ws,
+        proj,
+        "notes/vault.md",
+        &format!("pw2 {VALUE}\n"),
+    )
+    .await;
+    let count = |store: &Store| -> i64 {
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM pages WHERE body LIKE ?1) \
+                  + (SELECT count(*) FROM audit_log WHERE detail LIKE ?1)",
+            rusqlite::params![format!("%{VALUE}%")],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(&store), 2, "control: no rule matches the value");
+    let body = json!({ "mode": "rescrub", "confirm": true, "value": VALUE });
+
+    for (level, want) in [
+        (AuthLevel::Anonymous, StatusCode::UNAUTHORIZED),
+        (AuthLevel::User, StatusCode::FORBIDDEN),
+    ] {
+        let (status, text) = post_json_as(state.clone(), level, body.clone()).await;
+        assert_eq!(status, want, "{text}");
+        assert!(!text.contains(VALUE), "{text}");
+    }
+    for bad in ["hunter2", " hunter2-legacy ", "two\nlines-value"] {
+        let (status, text) = post_json_as(
+            state.clone(),
+            AuthLevel::Root,
+            json!({ "mode": "rescrub", "confirm": true, "value": bad }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(
+            !text.contains(bad.trim()),
+            "a refusal echoed the value: {text}"
+        );
+    }
+    assert_eq!(count(&store), 2, "a refused request wrote nothing");
+
+    let (status, preview) = post_json_as(
+        state.clone(),
+        AuthLevel::Root,
+        json!({ "mode": "rescrub", "dry_run": true, "value": VALUE }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!preview.contains(VALUE), "{preview}");
+    assert!(preview.contains("\"literal\""), "{preview}");
+    assert_eq!(count(&store), 2, "a preview must not write");
+
+    let (status, report) = post_json_as(state.clone(), AuthLevel::Root, body).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(!report.contains(VALUE), "{report}");
+    assert_eq!(count(&store), 0);
+    let file = state
+        .wiki
+        .read_page(ws, proj, &PagePath::new("notes/vault.md").unwrap())
+        .unwrap()
+        .body;
+    assert!(file.contains("[REDACTED:literal]"), "{file}");
+    // The value is not a rule: a later plain run neither needs nor keeps it.
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    let anywhere: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM audit_log WHERE detail LIKE ?1 OR op LIKE ?1",
+            rusqlite::params![format!("%{VALUE}%")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(anywhere, 0, "the value reached the audit log");
+}

@@ -1,17 +1,24 @@
 //! `POST /admin/redact` — re-apply the current sanitizer to text already
 //! stored (#3279, `docs/design-redact-stored.md`).
 //!
-//! A preview by default: it reports where the current rules would redact
-//! something, by table and location, and writes nothing. With `confirm` it
-//! rewrites raw history in writer batches, live pages through the wiki (the
-//! file is their source of truth), and page history in place. The report
-//! never carries the matched text.
+//! A preview by default: it reports where the current rules (plus, with
+//! `value`, one exact value) would redact something, by table and location,
+//! and writes nothing. With `confirm` it rewrites raw history in writer
+//! batches, pending proposal sidecars and live pages through the wiki (the
+//! file is their source of truth), page history in place, and hook event
+//! ledgers line by line. It then scans everything again and reports what is
+//! left, together with the copies it cannot rewrite: the wiki's git history
+//! and the raw managed-run transcript segments, which are only scanned. The
+//! report never carries matched text or the value.
 //!
 //! The route is under `/admin/*`, so a multi-user server lets only root
 //! reach it; `allow_text` is gated again by
-//! [`ai_memory_core::Capability::RedactionExemption`], as on `write-page`.
+//! [`ai_memory_core::Capability::RedactionExemption`], as on `write-page`,
+//! and `value` by [`ai_memory_core::Capability::LiteralRedaction`] on every
+//! install.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId};
@@ -27,21 +34,23 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::admin::{
-    AdminState, authz_status, checkpoint_or_warn, internal_err, is_missing_wiki_file,
-    lookup_ws_proj_no_create, skip_webhooks_for_admin_request,
+    AdminState, CompactReport, authz_status, checkpoint_or_warn, internal_err,
+    is_missing_wiki_file, lookup_ws_proj_no_create, skip_webhooks_for_admin_request,
+    spawn_compaction,
 };
 
 /// Locations returned in one report. The counts stay exact past it.
 const MAX_LOCATIONS: usize = 500;
 
-/// What a rescrub run cannot reach yet. Stated in every report so a clean
-/// result is never read as "the value is gone everywhere".
+/// Commits the git history scan walks before it gives up and says so.
+const HISTORY_SCAN_COMMITS: usize = 100_000;
+
+/// Copies no server can see, stated in every report so a clean result is
+/// never read as "the value is gone everywhere".
 const NOT_COVERED: &[&str] = &[
-    "wiki git history (old commits keep the old text)",
-    "wiki files without an index row: hook event ledgers (log-YYYY-MM.md), raw/workstreams/, pending proposal sidecars",
-    "auto_improve_proposals, profile_candidates, audit_log, session display names",
-    "free pages and WAL of the database file until `ai-memory compact --confirm`",
-    "backups, client spools and logs",
+    "backups and restored copies of the data directory",
+    "hook client spools and server or client log files",
+    "anything an agent or a person copied out of ai-memory",
 ];
 
 /// JSON request body for `POST /admin/redact`.
@@ -59,12 +68,20 @@ pub(crate) struct RedactRequest {
     /// Reviewed text to keep, like `[sanitize].allowlist`, for this run.
     #[serde(default)]
     allow_text: Vec<String>,
+    /// One exact value to remove as well, for a credential no rule matches.
+    /// Root only. Never logged or echoed.
+    #[serde(default)]
+    value: Option<String>,
     /// Mandatory for a run that writes: redaction cannot be undone.
     #[serde(default)]
     confirm: bool,
     /// Report without writing. Always wins over `confirm`.
     #[serde(default)]
     dry_run: bool,
+    /// After an apply that rewrote something, rebuild the FTS indexes and
+    /// `VACUUM`, so the old bytes leave the database file.
+    #[serde(default)]
+    compact: bool,
 }
 
 /// One store's totals.
@@ -94,6 +111,21 @@ pub(crate) struct RedactLocation {
     redactions: u64,
 }
 
+/// A wiki file without an index row: a hook event ledger or a pending
+/// proposal sidecar.
+#[derive(Debug, Serialize)]
+pub(crate) struct RedactFile {
+    kind: &'static str,
+    workspace: String,
+    project: String,
+    path: String,
+    lines: u64,
+    redactions: u64,
+    rewritten: bool,
+    #[serde(skip)]
+    kinds: BTreeMap<String, u64>,
+}
+
 /// A live page the run could not rewrite.
 #[derive(Debug, Serialize)]
 pub(crate) struct RedactPageFailure {
@@ -103,16 +135,36 @@ pub(crate) struct RedactPageFailure {
     reason: &'static str,
 }
 
+/// A copy this command scans but never rewrites.
+#[derive(Debug, Serialize)]
+pub(crate) struct RedactUncovered {
+    /// `git_history` or `raw_segments`.
+    store: &'static str,
+    /// Wiki-relative or data-directory-relative path.
+    path: String,
+}
+
+/// What an apply left behind, from the scan after it.
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct RedactRemaining {
+    rows: u64,
+    pages: u64,
+    files: u64,
+}
+
 /// Wire-format report of `POST /admin/redact`.
 #[derive(Debug, Serialize)]
 pub(crate) struct RedactReport {
     mode: &'static str,
     dry_run: bool,
+    /// Whether an exact value was searched for as well.
+    literal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     tables: Vec<RedactTableReport>,
+    files: Vec<RedactFile>,
     pages_rewritten: u64,
     page_failures: Vec<RedactPageFailure>,
     kinds: Vec<RedactKind>,
@@ -120,6 +172,21 @@ pub(crate) struct RedactReport {
     locations_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint: Option<String>,
+    /// After an apply: what the scan after it still found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining: Option<RedactRemaining>,
+    uncovered: Vec<RedactUncovered>,
+    uncovered_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<CompactReport>,
+    /// Why the value may still be stored, as stable codes:
+    /// `matches_found` (a preview found some), `matches_remain` (an apply
+    /// left some), `git_history`, `git_history_unscanned`, `raw_segments`,
+    /// `free_pages` (rewritten rows' old bytes stay in the database file
+    /// until a compaction). Empty means nothing this server can see still
+    /// holds it.
+    incomplete: Vec<&'static str>,
+    complete: bool,
     not_covered: &'static [&'static str],
 }
 
@@ -129,6 +196,13 @@ fn bad_request(message: &str) -> HandlerError {
     (
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({ "error": message })),
+    )
+}
+
+fn forbidden(e: ai_memory_core::AuthzError) -> HandlerError {
+    (
+        authz_status(e),
+        Json(serde_json::json!({ "error": e.message() })),
     )
 }
 
@@ -174,30 +248,82 @@ async fn walk(
     }
 }
 
-/// `(workspace name, project name)` by project id, for the report.
-async fn scope_names(state: &AdminState) -> StoreResult<HashMap<ProjectId, (String, String)>> {
+/// Every project, with its workspace and names, for the report and for the
+/// per-project file walks.
+async fn projects(
+    state: &AdminState,
+) -> StoreResult<Vec<(WorkspaceId, ProjectId, String, String)>> {
     state
         .reader
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT p.id, w.name, p.name FROM projects p \
-                 JOIN workspaces w ON w.id = p.workspace_id",
+                "SELECT w.id, p.id, w.name, p.name FROM projects p \
+                 JOIN workspaces w ON w.id = p.workspace_id ORDER BY w.name, p.name",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })?;
-            let mut out = HashMap::new();
+            let mut out = Vec::new();
             for row in rows {
-                let (id, ws, proj) = row?;
-                out.insert(ProjectId::from_slice(&id)?, (ws, proj));
+                let (ws, proj, ws_name, proj_name) = row?;
+                out.push((
+                    WorkspaceId::from_slice(&ws)?,
+                    ProjectId::from_slice(&proj)?,
+                    ws_name,
+                    proj_name,
+                ));
             }
             Ok(out)
         })
         .await
+}
+
+/// Managed-run transcript segments under `<data_dir>/raw/` for the scope,
+/// as the relative paths the events record.
+async fn segment_paths(
+    state: &AdminState,
+    scope: Option<(WorkspaceId, ProjectId)>,
+) -> StoreResult<Vec<String>> {
+    let (ws, proj) = match scope {
+        Some((ws, proj)) => (Some(ws.as_bytes().to_vec()), Some(proj.as_bytes().to_vec())),
+        None => (None, None),
+    };
+    state
+        .reader
+        .with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT e.segment_path FROM workstream_events e \
+                 JOIN workstreams w ON w.id = e.workstream_id \
+                 WHERE e.segment_path IS NOT NULL \
+                   AND (?1 IS NULL OR (w.workspace_id = ?1 AND w.project_id = ?2)) \
+                 ORDER BY e.segment_path",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![ws, proj], |row| row.get(0))?;
+            Ok(rows.collect::<Result<Vec<String>, _>>()?)
+        })
+        .await
+}
+
+/// Whether a raw segment holds text `sanitizer` would redact. A recorded
+/// path that is not a plain relative path under `raw/` is never opened.
+fn segment_matches(data_dir: &Path, relative: &str, sanitizer: &Sanitizer) -> bool {
+    use std::io::BufRead as _;
+    let rel = Path::new(relative);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(data_dir.join("raw").join(rel)) else {
+        return false;
+    };
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| ai_memory_store::rescrub_text(sanitizer, &line).is_some())
 }
 
 /// Rewrite one live page from its file through the wiki, conditional on the
@@ -208,14 +334,12 @@ async fn rewrite_live_page(
     actor: &ai_memory_core::ActorContext,
     admission_ctx: Option<AdmissionContext>,
 ) -> Result<(), &'static str> {
-    let Some(page_id) = hit.page_id else {
+    let (Some(page_id), Some(ws), Some(proj)) = (hit.page_id, hit.workspace_id, hit.project_id)
+    else {
         return Err("no_version");
     };
     let path = PagePath::new(hit.record.clone()).map_err(|_| "invalid_path")?;
-    let md = match wiki
-        .read_page_async(hit.workspace_id, hit.project_id, &path)
-        .await
-    {
+    let md = match wiki.read_page_async(ws, proj, &path).await {
         Ok(md) => md,
         Err(e) if is_missing_wiki_file(&e) => return Err("file_missing"),
         Err(e) => {
@@ -235,8 +359,8 @@ async fn rewrite_live_page(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let request = WritePageRequest {
-        workspace_id: hit.workspace_id,
-        project_id: hit.project_id,
+        workspace_id: ws,
+        project_id: proj,
         path: path.clone(),
         frontmatter: md.frontmatter,
         body: md.body,
@@ -263,6 +387,125 @@ async fn rewrite_live_page(
     }
 }
 
+/// Accumulates one pass over the stores.
+#[derive(Default)]
+struct Pass {
+    tables: Vec<RedactTableReport>,
+    kinds: BTreeMap<String, u64>,
+    hits: Vec<RedactHit>,
+    live: Vec<RedactHit>,
+    rows: u64,
+}
+
+impl Pass {
+    fn add(&mut self, table: RedactTable, out: RedactBatchOutcome) {
+        let redactions = out.kinds.values().sum();
+        for (kind, n) in out.kinds {
+            *self.kinds.entry(kind).or_insert(0) += n;
+        }
+        if table == RedactTable::LivePages {
+            self.live.extend(out.hits.iter().cloned());
+        } else {
+            self.rows += out.rows_redacted;
+        }
+        self.tables.push(RedactTableReport {
+            table: table.as_str(),
+            rows_scanned: out.rows_scanned,
+            rows_redacted: out.rows_redacted,
+            redactions,
+        });
+        self.hits.extend(out.hits);
+    }
+}
+
+/// Everything one run needs besides the request.
+struct Run<'a> {
+    state: &'a AdminState,
+    wiki: &'a Wiki,
+    sanitizer: &'a Sanitizer,
+    scope: Option<(WorkspaceId, ProjectId)>,
+    projects: Vec<(WorkspaceId, ProjectId, String, String)>,
+}
+
+impl Run<'_> {
+    fn names(&self, proj: Option<ProjectId>) -> (String, String) {
+        proj.and_then(|proj| {
+            self.projects
+                .iter()
+                .find(|(_, p, _, _)| *p == proj)
+                .map(|(_, _, ws, p)| (ws.clone(), p.clone()))
+        })
+        .unwrap_or_else(|| {
+            (
+                "-".to_string(),
+                proj.map_or_else(|| "-".to_string(), |p| p.to_string()),
+            )
+        })
+    }
+
+    fn in_scope(&self) -> Vec<(WorkspaceId, ProjectId, String, String)> {
+        self.projects
+            .iter()
+            .filter(|(ws, proj, _, _)| self.scope.is_none_or(|s| s == (*ws, *proj)))
+            .cloned()
+            .collect()
+    }
+
+    async fn tables(
+        &self,
+        tables: &[RedactTable],
+        apply: bool,
+        pass: &mut Pass,
+    ) -> StoreResult<()> {
+        for table in tables {
+            let out = walk(self.state, *table, self.scope, self.sanitizer, apply).await?;
+            pass.add(*table, out);
+        }
+        Ok(())
+    }
+
+    /// Ledgers, or pending proposal sidecars, of every project in scope.
+    async fn files(&self, sidecars: bool, apply: bool) -> Vec<RedactFile> {
+        let mut out = Vec::new();
+        for (ws, proj, ws_name, proj_name) in self.in_scope() {
+            let found = if sidecars {
+                self.wiki
+                    .rescrub_auto_improve_sidecars(ws, proj, apply)
+                    .await
+            } else {
+                self.wiki
+                    .rescrub_event_ledgers(ws, proj, apply)
+                    .await
+                    .map(|files: Vec<_>| files.into_iter().map(|f| (f, apply)).collect())
+            };
+            let found: Vec<(ai_memory_wiki::FileRescrub, bool)> = match found {
+                Ok(found) => found,
+                Err(e) => {
+                    warn!(error = %e, "redact: could not read a project's wiki files");
+                    continue;
+                }
+            };
+            for (file, rewritten) in found {
+                out.push(RedactFile {
+                    kind: if sidecars {
+                        "auto_improve_sidecar"
+                    } else {
+                        "event_ledger"
+                    },
+                    workspace: ws_name.clone(),
+                    project: proj_name.clone(),
+                    path: file.path,
+                    lines: file.lines,
+                    redactions: file.kinds.values().sum(),
+                    rewritten,
+                    kinds: file.kinds,
+                });
+            }
+        }
+        out
+    }
+}
+
 /// `POST /admin/redact` — find, and with `confirm` redact, stored text the
 /// current sanitizer matches.
 pub(crate) async fn handle_redact(
@@ -286,19 +529,19 @@ pub(crate) async fn handle_redact(
              --confirm first to see what it would change, then pass confirm: true",
         ));
     }
+    let level = level_ext
+        .as_ref()
+        .map(|axum::Extension(level)| *level)
+        .unwrap_or(ai_memory_core::AuthLevel::Anonymous);
     if !req.allow_text.is_empty() {
-        let level = level_ext
-            .as_ref()
-            .map(|axum::Extension(level)| *level)
-            .unwrap_or(ai_memory_core::AuthLevel::Anonymous);
         level
             .authorize(ai_memory_core::Capability::RedactionExemption, true)
-            .map_err(|e| {
-                (
-                    authz_status(e),
-                    Json(serde_json::json!({ "error": e.message() })),
-                )
-            })?;
+            .map_err(forbidden)?;
+    }
+    if req.value.is_some() {
+        level
+            .authorize(ai_memory_core::Capability::LiteralRedaction, true)
+            .map_err(forbidden)?;
     }
     let trimmed = |v: &Option<String>| {
         v.as_deref()
@@ -318,66 +561,55 @@ pub(crate) async fn handle_redact(
         }
     };
 
-    // Raw `allow_text` entries are never logged.
-    let exempt_wiki;
-    let wiki = if req.allow_text.is_empty() {
-        &state.wiki
-    } else {
+    // Raw `allow_text` entries and the value are never logged or echoed.
+    let mut sanitizer = state.wiki.sanitizer().clone();
+    if !req.allow_text.is_empty() {
         let allow_text = ai_memory_core::validate_allow_text(&req.allow_text).map_err(|err| {
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({ "error": err.message() })),
             )
         })?;
-        let sanitizer = state.wiki.sanitizer().with_extra_allowlist(&allow_text);
-        exempt_wiki = state.wiki.clone().with_sanitizer(sanitizer);
-        &exempt_wiki
-    };
-    let sanitizer = wiki.sanitizer().clone();
-    let store_err = |e: ai_memory_store::StoreError| internal_err(e.to_string());
-
-    let mut tables = Vec::new();
-    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut hits: Vec<RedactHit> = Vec::new();
-    let mut record =
-        |table: RedactTable, out: RedactBatchOutcome, tables: &mut Vec<_>, hits: &mut Vec<_>| {
-            let redactions = out.kinds.values().sum();
-            for (kind, n) in out.kinds {
-                *kinds.entry(kind).or_insert(0) += n;
-            }
-            tables.push(RedactTableReport {
-                table: table.as_str(),
-                rows_scanned: out.rows_scanned,
-                rows_redacted: out.rows_redacted,
-                redactions,
-            });
-            hits.extend(out.hits);
-        };
-
-    // Raw history first, so a consolidation running meanwhile cannot
-    // rebuild a page from text that still holds the value.
-    for table in RedactTable::RAW_HISTORY {
-        let out = walk(&state, table, scope, &sanitizer, apply)
-            .await
-            .map_err(store_err)?;
-        record(table, out, &mut tables, &mut hits);
+        sanitizer = sanitizer.with_extra_allowlist(&allow_text);
     }
+    if let Some(value) = req.value.as_deref() {
+        sanitizer = sanitizer.with_literal(value).map_err(|err| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": err.message() })),
+            )
+        })?;
+    }
+    let custom = !req.allow_text.is_empty() || req.value.is_some();
+    let run_wiki;
+    let wiki = if custom {
+        run_wiki = state.wiki.clone().with_sanitizer(sanitizer.clone());
+        &run_wiki
+    } else {
+        &state.wiki
+    };
+    let store_err = |e: ai_memory_store::StoreError| internal_err(e.to_string());
+    let run = Run {
+        state: &state,
+        wiki,
+        sanitizer: &sanitizer,
+        scope,
+        projects: projects(&state).await.map_err(store_err)?,
+    };
 
-    // Live pages: scanned on the reader, rewritten through the wiki.
-    let live = walk(&state, RedactTable::LivePages, scope, &sanitizer, false)
+    let mut pass = Pass::default();
+    // Raw history first, so a consolidation running meanwhile cannot
+    // rebuild a page from text that still holds the value. Proposal rows go
+    // before their sidecars, which are rendered from them.
+    run.tables(&RedactTable::RAW_HISTORY, apply, &mut pass)
         .await
         .map_err(store_err)?;
-    let live_hits = live.hits.clone();
-    record(RedactTable::LivePages, live, &mut tables, &mut hits);
+    let mut files = run.files(true, apply).await;
 
-    let names = scope_names(&state).await.map_err(store_err)?;
-    let name_of = |proj: ProjectId| {
-        names
-            .get(&proj)
-            .cloned()
-            .unwrap_or_else(|| ("?".to_string(), proj.to_string()))
-    };
-
+    // Live pages: scanned on the reader, rewritten through the wiki.
+    run.tables(&[RedactTable::LivePages], false, &mut pass)
+        .await
+        .map_err(store_err)?;
     let mut pages_rewritten = 0;
     let mut page_failures = Vec::new();
     let mut checkpoint = None;
@@ -386,7 +618,7 @@ pub(crate) async fn handle_redact(
             .map(|axum::Extension(actor)| actor)
             .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
         let skip_webhooks = skip_webhooks_for_admin_request(level_ext, &headers);
-        for hit in &live_hits {
+        for hit in &pass.live {
             let admission_ctx = Some(AdmissionContext {
                 op: AdmissionOp::WritePage,
                 skip_webhooks: skip_webhooks.clone(),
@@ -395,7 +627,7 @@ pub(crate) async fn handle_redact(
             match rewrite_live_page(wiki, hit, &actor, admission_ctx).await {
                 Ok(()) => pages_rewritten += 1,
                 Err(reason) => {
-                    let (ws, proj) = name_of(hit.project_id);
+                    let (ws, proj) = run.names(hit.project_id);
                     page_failures.push(RedactPageFailure {
                         workspace: ws,
                         project: proj,
@@ -414,17 +646,101 @@ pub(crate) async fn handle_redact(
         }
     }
 
-    // Last: the versions the live rewrites just superseded are history now.
-    let history = walk(&state, RedactTable::PageHistory, scope, &sanitizer, apply)
+    // Then the versions the live rewrites just superseded, which are history
+    // now, and what is derived from page text.
+    run.tables(&[RedactTable::PageHistory], apply, &mut pass)
         .await
         .map_err(store_err)?;
-    record(RedactTable::PageHistory, history, &mut tables, &mut hits);
+    run.tables(&RedactTable::AFTER_PAGES, apply, &mut pass)
+        .await
+        .map_err(store_err)?;
+    files.extend(run.files(false, apply).await);
+
+    let mut incomplete = Vec::new();
+    let found = pass.rows > 0 || !pass.live.is_empty() || !files.is_empty();
+    let remaining = if apply {
+        let mut verify = Pass::default();
+        let mut all = RedactTable::RAW_HISTORY.to_vec();
+        all.extend([RedactTable::LivePages, RedactTable::PageHistory]);
+        all.extend(RedactTable::AFTER_PAGES);
+        run.tables(&all, false, &mut verify)
+            .await
+            .map_err(store_err)?;
+        let left = run.files(true, false).await.len() + run.files(false, false).await.len();
+        let remaining = RedactRemaining {
+            rows: verify.rows,
+            pages: verify.live.len() as u64,
+            files: left as u64,
+        };
+        if remaining.rows + remaining.pages + remaining.files > 0 {
+            incomplete.push("matches_remain");
+        }
+        Some(remaining)
+    } else {
+        if found {
+            incomplete.push("matches_found");
+        }
+        None
+    };
+
+    let mut uncovered = Vec::new();
+    match wiki
+        .scan_history_for_redaction(scope, HISTORY_SCAN_COMMITS)
+        .await
+    {
+        Ok(history) => {
+            if !history.paths.is_empty() {
+                incomplete.push("git_history");
+            }
+            if history.truncated {
+                incomplete.push("git_history_unscanned");
+            }
+            uncovered.extend(history.paths.into_iter().map(|path| RedactUncovered {
+                store: "git_history",
+                path,
+            }));
+        }
+        Err(e) => {
+            warn!(error = %e, "redact: the wiki git history could not be scanned");
+            incomplete.push("git_history_unscanned");
+        }
+    }
+    let segments = segment_paths(&state, scope).await.map_err(store_err)?;
+    let data_dir = state.data_dir.clone();
+    let scan_sanitizer = sanitizer.clone();
+    let matched_segments = tokio::task::spawn_blocking(move || {
+        segments
+            .into_iter()
+            .filter(|path| segment_matches(&data_dir, path, &scan_sanitizer))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| internal_err(e.to_string()))?;
+    if !matched_segments.is_empty() {
+        incomplete.push("raw_segments");
+    }
+    uncovered.extend(matched_segments.into_iter().map(|path| RedactUncovered {
+        store: "raw_segments",
+        path: format!("raw/{path}"),
+    }));
+    let uncovered_truncated = uncovered.len() > MAX_LOCATIONS;
+    uncovered.truncate(MAX_LOCATIONS);
+
+    let rewrote = apply && (pass.rows > 0 || pages_rewritten > 0);
+    let mut compaction = None;
+    if rewrote && req.compact {
+        compaction = compact(&state).await;
+    }
+    if rewrote && compaction.is_none() {
+        incomplete.push("free_pages");
+    }
 
     // A record that spans batches arrives once per batch; report it once.
     let mut merged: BTreeMap<(RedactTable, String, String), RedactHit> = BTreeMap::new();
-    for hit in hits {
+    for hit in pass.hits {
+        let project = hit.project_id.map(|p| p.to_string()).unwrap_or_default();
         merged
-            .entry((hit.table, hit.project_id.to_string(), hit.record.clone()))
+            .entry((hit.table, project, hit.record.clone()))
             .and_modify(|seen| {
                 seen.rows += hit.rows;
                 seen.redactions += hit.redactions;
@@ -436,7 +752,7 @@ pub(crate) async fn handle_redact(
         .into_values()
         .take(MAX_LOCATIONS)
         .map(|hit| {
-            let (ws, proj) = name_of(hit.project_id);
+            let (ws, proj) = run.names(hit.project_id);
             RedactLocation {
                 table: hit.table.as_str(),
                 workspace: ws,
@@ -447,13 +763,19 @@ pub(crate) async fn handle_redact(
             }
         })
         .collect();
+    let mut kinds = pass.kinds;
+    for (kind, n) in files.iter().flat_map(|file| file.kinds.iter()) {
+        *kinds.entry(kind.clone()).or_insert(0) += n;
+    }
 
     Ok(Json(RedactReport {
         mode: "rescrub",
         dry_run: !apply,
+        literal: req.value.is_some(),
         workspace,
         project,
-        tables,
+        tables: pass.tables,
+        files,
         pages_rewritten,
         page_failures,
         kinds: kinds
@@ -463,6 +785,37 @@ pub(crate) async fn handle_redact(
         locations,
         locations_truncated,
         checkpoint,
+        remaining,
+        complete: incomplete.is_empty(),
+        incomplete,
+        uncovered,
+        uncovered_truncated,
+        compaction,
         not_covered: NOT_COVERED,
     }))
+}
+
+/// Run one compaction in the shared single-flight slot and wait for it.
+/// `None` when another compaction holds the slot or this one failed: the
+/// report then says the old bytes are still in the file.
+async fn compact(state: &AdminState) -> Option<CompactReport> {
+    let (database_bytes, reclaimable_bytes) = match state.reader.storage_status().await {
+        Ok(storage) => (
+            Some(storage.database_bytes),
+            Some(storage.reclaimable_bytes),
+        ),
+        Err(_) => (None, None),
+    };
+    let (job_id, _) = state
+        .compact_jobs
+        .try_start(database_bytes, reclaimable_bytes)
+        .ok()?;
+    match spawn_compaction(state, job_id).await {
+        Ok(Ok(report)) => Some(report),
+        Ok(Err(error)) => {
+            warn!(%error, "redact: compaction failed");
+            None
+        }
+        Err(_) => None,
+    }
 }

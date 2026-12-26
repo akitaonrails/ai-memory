@@ -1135,6 +1135,169 @@ impl GitAdapter {
         self.mark_written(&path);
         Ok(())
     }
+
+    /// Rewrite a line-oriented file in place, one line at a time: `rewrite`
+    /// returns the replacement for a line (without its line break) or `None`
+    /// to keep it. Returns how many lines changed; the file is replaced
+    /// atomically only when one did.
+    ///
+    /// Holds the commit lock from the read to the rename, which is also what
+    /// every [`Self::append`] takes, so an append can land before or after
+    /// the rewrite but never into the file being replaced. `still_valid` runs
+    /// under the lock first: a file that stopped being what the caller
+    /// inspected is left alone and reported as `None`.
+    pub(crate) fn rewrite_lines_checked(
+        &self,
+        path: &Path,
+        still_valid: impl FnOnce(&Path) -> bool,
+        mut rewrite: impl FnMut(&str) -> Option<String>,
+    ) -> WikiResult<Option<u64>> {
+        use std::io::{BufRead as _, Write as _};
+        let _writing = self.writing();
+        let path = self.confined(path, crate::confinement::Prepare::Inspect)?;
+        if !still_valid(&path) {
+            return Ok(None);
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| WikiError::Io(std::io::Error::other("file has no parent")))?;
+        let source = std::fs::File::open(&path)?; // lgtm [rust/path-injection]
+        let mut reader = std::io::BufReader::new(source);
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".ai-memory-tmp-")
+            .tempfile_in(parent)?;
+        let mut changed = 0_u64;
+        let mut line = Vec::new();
+        {
+            let mut out = std::io::BufWriter::new(tmp.as_file_mut());
+            loop {
+                line.clear();
+                if reader.read_until(b'\n', &mut line)? == 0 {
+                    break;
+                }
+                let ending = if line.ends_with(b"\r\n") {
+                    2
+                } else {
+                    usize::from(line.ends_with(b"\n"))
+                };
+                let (body, end) = line.split_at(line.len() - ending);
+                match std::str::from_utf8(body).ok().and_then(&mut rewrite) {
+                    Some(new) => {
+                        changed += 1;
+                        out.write_all(new.as_bytes())?;
+                        out.write_all(end)?;
+                    }
+                    None => out.write_all(&line)?,
+                }
+            }
+            out.flush()?;
+        }
+        if changed == 0 {
+            return Ok(Some(0));
+        }
+        tmp.as_file().sync_all()?;
+        crate::atomic::persist_with_retry(tmp, &path).map_err(|e| WikiError::Io(e.error))?;
+        self.mark_written(&path);
+        Ok(Some(changed))
+    }
+}
+
+/// What [`GitAdapter::scan_history`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryScan {
+    /// Commits walked.
+    pub commits: u64,
+    /// Distinct file versions read.
+    pub blobs: u64,
+    /// Paths (relative to the wiki root, `/`-separated) with at least one
+    /// version that matched, sorted.
+    pub paths: Vec<String>,
+    /// Whether the walk stopped at its commit limit before the first commit.
+    pub truncated: bool,
+}
+
+impl GitAdapter {
+    /// Read every distinct file version under `prefix` (relative to the
+    /// repository root; empty for all) in the history reachable from HEAD,
+    /// newest commit first, and report the paths where `matches` holds for
+    /// some version. Read-only. Each version is read once however many
+    /// commits carry it; a version that is not UTF-8 is skipped.
+    ///
+    /// # Errors
+    /// Propagates any underlying libgit2 error.
+    pub fn scan_history(
+        &self,
+        prefix: &Path,
+        max_commits: usize,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> WikiResult<HistoryScan> {
+        let repo = open_validated_repository(&self.root).map_err(|error| match error {
+            OpenRepositoryError::Git(error) => map_git_err(error),
+            OpenRepositoryError::Wiki(error) => error,
+        })?;
+        let mut scan = HistoryScan::default();
+        let mut walk = repo.revwalk().map_err(map_git_err)?;
+        if walk.push_head().is_err() {
+            return Ok(scan);
+        }
+        let prefix_text = slash_path(prefix);
+        let mut seen = std::collections::HashSet::new();
+        let mut paths = BTreeSet::new();
+        for oid in walk {
+            if scan.commits as usize >= max_commits {
+                scan.truncated = true;
+                break;
+            }
+            let oid = oid.map_err(map_git_err)?;
+            scan.commits += 1;
+            let tree = repo
+                .find_commit(oid)
+                .and_then(|commit| commit.tree())
+                .map_err(map_git_err)?;
+            let tree = if prefix_text.is_empty() {
+                tree
+            } else {
+                match tree.get_path(prefix) {
+                    Ok(entry) if entry.kind() == Some(ObjectType::Tree) => {
+                        repo.find_tree(entry.id()).map_err(map_git_err)?
+                    }
+                    _ => continue,
+                }
+            };
+            let mut failed = None;
+            tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+                if entry.kind() != Some(ObjectType::Blob) || !seen.insert(entry.id()) {
+                    return git2::TreeWalkResult::Ok;
+                }
+                let blob = match repo.find_blob(entry.id()) {
+                    Ok(blob) => blob,
+                    Err(error) => {
+                        failed = Some(error);
+                        return git2::TreeWalkResult::Abort;
+                    }
+                };
+                scan.blobs += 1;
+                if let Ok(text) = std::str::from_utf8(blob.content())
+                    && matches(text)
+                {
+                    let name = entry.name().unwrap_or("?");
+                    let path = if prefix_text.is_empty() {
+                        format!("{dir}{name}")
+                    } else {
+                        format!("{prefix_text}/{dir}{name}")
+                    };
+                    paths.insert(path);
+                }
+                git2::TreeWalkResult::Ok
+            })
+            .map_err(map_git_err)?;
+            if let Some(error) = failed {
+                return Err(map_git_err(error));
+            }
+        }
+        scan.paths = paths.into_iter().collect();
+        Ok(scan)
+    }
 }
 
 /// Forward slashes whatever the platform, for pathspecs and page paths.

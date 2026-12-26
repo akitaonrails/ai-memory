@@ -1,7 +1,7 @@
 # Redacting credentials already stored (`ai-memory redact --rescrub`)
 
-Status: first slice shipped in 3.9 (#3279, phase 2). This note records the
-design, the boundaries it touches, and what is still open.
+Status: shipped in 3.9 (#3279, phase 2). This note records the design, the
+boundaries it touches, and what is still open.
 
 ## Problem
 
@@ -22,14 +22,17 @@ something. It previews by default and writes only with `--confirm`.
 ai-memory redact --rescrub                                   # preview, every project
 ai-memory redact --rescrub --workspace W --project P         # preview, one project
 ai-memory redact --rescrub --confirm [--workspace W --project P]
+ai-memory redact --rescrub --confirm --compact               # and VACUUM afterwards
 ai-memory redact --rescrub --allow-text "reviewed text" ...  # keep reviewed matches
+pass show old/db | ai-memory redact --rescrub --value-stdin  # one exact value too
 ```
 
 The CLI is a thin client for `POST /admin/redact`:
 
 ```json
 { "mode": "rescrub", "workspace": "W", "project": "P",
-  "allow_text": [], "confirm": false, "dry_run": true }
+  "allow_text": [], "value": "…", "confirm": false, "dry_run": true,
+  "compact": false }
 ```
 
 - `dry_run` always wins, as on `purge-project` and `reclaim-ledger-versions`.
@@ -41,8 +44,28 @@ The CLI is a thin client for `POST /admin/redact`:
 - The route sits under `/admin/*`, so on a multi-user server it is root-only
   through the shared middleware. `allow_text` is additionally gated by
   `Capability::RedactionExemption`, exactly as on `write-page --allow-text`.
-- Only `mode: "rescrub"` exists. The issue also proposes removing one known
-  value read from stdin (`--value-stdin`); that mode is not built yet.
+- Only `mode: "rescrub"` exists. `value` adds one exact value to the run's
+  sanitizer (below).
+
+## Removing one known value (`--value-stdin`)
+
+A credential no rule recognizes (a password, an internal token with no
+prefix) can be removed by value. The CLI reads it from standard input only:
+never from argv, where it would reach shell history and the process list,
+and never from a terminal, where typing it would echo it. One trailing line
+break is dropped; nothing else is trimmed. The value travels in the request
+body and nowhere else.
+
+The server gates `value` with `Capability::LiteralRedaction`, which is
+root-only on every install, single-user included (anonymous gets 401, a
+DB user 403): it can rewrite any stored text that contains the string, so
+it is not a capability a client token should carry. The value must be one
+line of 8 to 4096 bytes with no surrounding whitespace; a refusal says which
+rule failed and never quotes it. `Sanitizer::with_literal` replaces it with
+`[REDACTED:literal]` after control characters are stripped and before any
+rule runs, so no allowlist entry, configured or passed with `--allow-text`,
+can keep it. The value lives only in that request's sanitizer: it is never
+logged, written to the audit log, or echoed in the report.
 
 ## What the report contains
 
@@ -54,21 +77,109 @@ retrieval history, the handoff or message id, the workstream id, the page
 path). The report never contains the matched text or the value around it,
 and the value is never accepted as an argument.
 
-It also lists what the run did not touch (below) and tells the operator to
-rotate the credential and to run `ai-memory compact --confirm` so the old
-bytes leave the database file.
+It also lists the wiki files it read (hook ledgers and proposal sidecars),
+the copies it found but cannot rewrite, what is left after an apply, and
+the reasons a copy may remain, and it tells the operator to rotate the
+credential.
+
+### Exit status
+
+A run is `complete` only when nothing this server can see still holds a
+match. Otherwise `incomplete` names why, with stable codes:
+
+| Code | Meaning |
+|---|---|
+| `matches_found` | a preview found matches |
+| `matches_remain` | the scan after an apply still found some (a page changed or whose file was missing, a write that failed) |
+| `git_history` | a wiki commit still holds a match |
+| `git_history_unscanned` | the history scan stopped at its commit cap or failed |
+| `raw_segments` | a managed-run transcript segment holds a match |
+| `free_pages` | rows were rewritten and no compaction ran in the same request |
+
+The CLI exits 0 for a complete run, 3 when a copy may remain, and 1 on an
+error (a refused scope, value or caller). An apply re-runs the full preview
+scan (every table, live pages, ledgers and sidecars) in the same request,
+after the last write, so `matches_remain` reflects the state the command
+left rather than the state it expected to leave.
+
+`--compact` (`compact: true`) runs the same rebuild-and-`VACUUM` as
+`ai-memory compact --confirm` after an apply that rewrote something, in the
+shared single-flight slot, and waits for it. Without it, or when another
+compaction holds the slot, `free_pages` is reported.
 
 ## Stores covered
 
 | Store | Columns | How it is rewritten |
 |---|---|---|
-| `observations` | `title`, `body` | in place, writer batch |
-| `handoffs` | `summary`; `open_questions`, `next_steps`, `files_touched` (JSON) | in place, writer batch |
+| `observations` | `title`, `body`, `file_path`; `extension` (JSON) | in place, writer batch |
+| `handoffs` | `summary`, `cwd`; `open_questions`, `next_steps`, `files_touched` (JSON) | in place, writer batch |
 | `agent_messages` | `subject`, `body`, `evidence` | in place, writer batch |
 | `workstream_events` | `content`; `metadata_json` (JSON) | in place, writer batch |
-| `retrieval_history` | `query`, `notice`; `filters` (JSON) | in place, writer batch |
+| `workstreams`, `sessions` | `cwd`; `sessions.display_name` | in place, writer batch |
+| `retrieval_history`, `retrieval_history_hits`, `query_page_signals` | `query`, `notice`, `filters`; `explanation`; `query_text` | in place, writer batch |
+| `audit_log` | `detail` | in place, writer batch |
+| `profile_candidates` | `statement`, `quote`, `applies_to` | in place, writer batch |
+| `auto_improve_runs`, `_proposals`, `_proposal_events`, `_rejections`, `_scheduler_claims` | summaries, warnings, bodies, titles, rationales, evidence, patches, decision reasons, event details, last errors | in place, writer batch; `body_sha256` recomputed |
+| `session_consolidation_jobs`, `consolidation_chunk_progress`, `bootstrap_chunk_progress` | `last_error`; `extraction_json`; `pages_json`, `rationale` | in place, writer batch |
+| `page_feedback`, `page_embed_failures` | `reason`; `detail` | in place, writer batch |
 | live pages (`is_latest = 1`) | markdown file and row | `Wiki::write_page_if` |
 | page history (`is_latest = 0`) and live hook-ledger rows | `title`, `body`; `frontmatter_json` (JSON) | in place, writer batch |
+| `entities` | `name` | the row is deleted (below) |
+| hook event ledgers (`log.md`, `log-YYYY-MM.md`) | file lines | in place under the git commit lock (below) |
+| pending proposal sidecars (`_pending/auto-improve/<id>.md`) | file | re-rendered from the redacted row (below) |
+
+Rows with no project (`audit_log` entries for server-wide operations,
+`bootstrap_chunk_progress`) are walked only by a run without a scope; a
+scoped run never reaches them, nor another project's rows.
+
+### The coverage contract
+
+`redact_coverage.rs` lists every `TEXT` or `BLOB` column the run does not
+walk, each with a reason: an id, a digest, a vector, an enum or kind, an
+actor, a key, a path, scope, provider name, a native harness id, config,
+a timestamp, or a credential hash. A store test opens a fully migrated
+database, enumerates every column of every table (`pragma table_info`,
+skipping SQLite's own tables, the refinery history and the FTS virtual
+tables with their shadow tables, which the triggers keep in step) and fails
+when a column is neither walked nor excluded, is both, or is listed but no
+longer exists. A migration that adds a text column therefore fails the
+build until someone decides whether a credential can reach it.
+
+`query_page_signals` and `session_consolidation_jobs` are `WITHOUT ROWID`
+tables, so they are paged by `OFFSET` over primary-key order. A rewrite
+changes no key column, so the order is stable within a run; a row inserted
+concurrently ahead of the cursor can shift one row past a batch boundary,
+which the verification scan reports and a rerun picks up.
+
+### Entities are deleted, not rewritten
+
+An entity name is derived from page text and unique per project. Rewriting
+a leaked name to `[REDACTED:<kind>]` could collide with another redacted
+entity, and a redacted name is useless for retrieval anyway. The row is
+deleted (its links cascade) and the next consolidation rebuilds what the
+pages still support.
+
+### Proposals and their sidecars
+
+A pending auto-improve proposal is a row plus a sidecar file the reviewer
+reads. The row is redacted with the other tables, and `body_sha256` is
+recomputed from the redacted body so approval still verifies it. The
+sidecar is then re-rendered from the row through
+`Wiki::write_auto_improve_sidecar`, the same API that wrote it, which
+sanitizes again on the way out. A proposal whose target page was redacted
+in the same run will fail its stale-target check at approval, and must be
+regenerated; that is the intended outcome for a proposal staged from text
+that held a credential.
+
+### Hook event ledgers
+
+`log.md` and `log-YYYY-MM.md` are wiki-managed but are not indexed (#660)
+and stay out of git; the hook path appends to them with `O_APPEND` under
+the git adapter's commit lock. The run rewrites them line by line under
+that same lock (`rewrite_lines_checked`), into a tempfile in the same
+directory that replaces the file only when a line changed, so an append
+cannot be lost between the read and the rename. Only a file whose content
+passes the shared ledger gate is touched, and a symlink is never followed.
 
 Plain-text columns go through `Sanitizer::scrub`. JSON columns go through
 `Sanitizer::scrub_json` on the parsed value, so a key-and-value rule such as
@@ -157,22 +268,29 @@ recorded as such anywhere, so a rescrub would redact the reviewed text
 again. The preview lists those pages by path; pass the same entries with
 `--allow-text` to keep them, or add them to `[sanitize].allowlist`.
 
-## Not covered by this slice
+## Scanned but not rewritten
 
-- Git history of the wiki. Every page rewrite is a new commit, and the old
-  text stays in earlier commits. Rewriting git history is out of scope for
-  #3279; `docs/lifecycle-ops.md` describes how to do it by hand.
-- Wiki files without a row: hook event ledgers (`log-YYYY-MM.md`), the
-  `raw/workstreams/` ledgers, and pending proposal sidecars.
-- `auto_improve_proposals` (its body is checked against a sidecar file and a
-  stored hash at approval time, so it needs its own rewrite path),
-  `profile_candidates`, `audit_log.detail`, `sessions.display_name`.
-- Bytes left in free pages and the WAL. Updated rows leave their old bytes
-  in free pages until a `VACUUM`. `ai-memory compact --confirm` rebuilds the
-  FTS indexes, vacuums and truncates the WAL; the report tells the operator
-  to run it. A strict mode that treats a blocked checkpoint as unfinished
-  and re-searches afterwards is open.
-- Backups, client spools, logs, and any copy outside the data directory.
-- `--value-stdin`: removing one known value that no rule matches.
-- A schema test that fails when a new text column is neither covered nor
-  exempted.
+These copies are searched and reported, and keep the run incomplete
+(exit 3), but the command does not change them.
+
+- **Git history of the wiki.** Every page rewrite is a new commit and the
+  old text stays in earlier ones. The run walks history from `HEAD` (up to
+  100,000 commits, each distinct blob read once, under the project's
+  directory for a scoped run) and lists the paths whose old versions still
+  match. Rewriting published history breaks every clone and is the
+  operator's call; `docs/lifecycle-ops.md` describes doing it with
+  `git filter-repo`.
+- **Managed-run transcript segments** (`raw/workstreams/<id>/segments/*.jsonl`).
+  The hook path writes them directly, not through the wiki, and names each
+  by the SHA-256 of its bytes, so a rewrite would break the name it is
+  addressed by. Nothing reads them back: `workstream_events` holds the
+  indexed copy, which is redacted. The run scans the segments recorded for
+  the scope (only plain relative paths under `raw/`) and lists those that
+  match, so the operator can delete them.
+
+## Not covered
+
+- Backups, client spools, server and client logs, and any copy outside the
+  data directory. The report lists them on every run.
+- A WAL that a reader holds open past the compaction. `compact` truncates
+  the WAL when it can; a strict mode that re-checks afterwards is open.
