@@ -1764,6 +1764,9 @@ Before #3070 it kept character references in a Markdown link destination
 verbatim, so `[R&D](notes/r&amp;d.md)` pointed at `notes/r&amp;d.md` while the
 web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
 a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
+Version 4 also recovers links with escaped punctuation in a Markdown
+destination, such as `[plan](notes/plan\(draft\).md)`, which the web UI
+already opened as `notes/plan(draft).md`.
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and
