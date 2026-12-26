@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Clarified how Claude Projects loads plugins in cloud threads, where the
   release plugin needs the ai-memory executable and how to check hook
-  delivery and recall separately with a custom adapter.
+  delivery and recall separately with a custom adapter. (#3273)
 
 ## [3.8.2] - 2026-12-25
 
