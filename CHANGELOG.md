@@ -22,6 +22,82 @@ version in [`docs/changelog/`](docs/changelog/):
   A page already stored at such a path can still be updated, but moving or
   merging it into another project is refused. (#3279)
 
+- Stopped `ai-memory-wikisync sync` from importing over a page when the
+  server's wiki file and index disagree about its pin. Deleting a page
+  pinned in either place now requires `--prefer repo`. (#3281)
+
+- Fixed page writes and message sends silently extending a time without a
+  UTC offset to the end of the day. New deadlines that include a time now
+  require an offset. Bare dates still expire at the end of the UTC day. Only
+  the `expires_at` argument of page writes and message sends is checked: an
+  `expires_at` in page frontmatter, including pages written before the
+  upgrade, keeps its end-of-day reading. (#3282)
+
+- Fixed missing backlinks and graph edges for Markdown links with escaped
+  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
+  start repairs existing pages' link rows once in the background. (#3284)
+
+- Fixed project and session usage filters selecting the wrong calls or
+  rejecting valid ranges when timestamps included fractions of a microsecond.
+  Dashboard links now keep that precision when you change the sort order. (#3294)
+
+- Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
+  and distance constraints when spaces surrounded the colon. (#3295)
+
+- Fixed searches that missed a matching session when many observations from
+  one session filled the first results window. Search now checks up to 96
+  more matching observations for distinct sessions when it has too few. (#3274)
+
+- Preserved `--project-strategy repo-root` when reinstalling or refreshing
+  DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
+  upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)
+
+- Preserved `--project-strategy repo-root` when reapplying Cline hooks.
+  Each generated event script keeps its own setting until an explicit
+  `--project-strategy` changes it. (#3285)
+
+- Fixed `backup-agents --agents junie --scope project` skipping the project's
+  root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
+
+- Fixed `install-hooks --agent cline --scope project` exiting with an error
+  before previewing or writing anything. It now writes the nine Cline hook
+  files to `.cline/hooks` in the current checkout, as `--help` and the install
+  guide describe, and leaves `~/.cline/hooks` untouched. Like the Claude Code
+  project file, it warns while git does not ignore `.cline/hooks`. (#3280)
+
+- Fixed `message pop` claiming shared mail when given an empty or
+  whitespace-only `--agent`. The CLI now rejects the flag before sending a request. (#3296)
+
+- Fixed `message pop` losing a claimed message when stdout was closed. The
+  command exited with a panic after the server had claimed the message. It now
+  writes the message to stderr and exits 1 with the message id. `message send`,
+  `cancel`, `purge` and an empty `pop` finish normally when the reader closes
+  stdout, like the other reports. `api-key add`, `api-key rotate`, `user
+  add-human` and `user reset-password` exit 1 with the command that issues a new
+  secret instead of panicking, and never print the secret to stderr. (#3292)
+
+- Fixed the sanitizer storing several common credentials in clear. It now
+  redacts Hugging Face, SendGrid, Vault, DigitalOcean, Databricks, Shopify and
+  Atlassian tokens, Stripe test keys, Google `ya29.` access tokens and
+  `GOCSPX-` client secrets, `whsec_` signing secrets, age identities, Slack and
+  Discord webhook URLs, the signature of a presigned URL, URLs with a password
+  but no user (`redis://:pass@host`), `curl -u user:pass` (a later command's
+  `sudo -u` is kept), `--password VALUE`
+  and a bare `SECRET=`. The scrub in the relay and importer covers the same
+  formats. Text stored before the upgrade is not changed. (#3288, part of #3279)
+
+- Fixed passwords that the sanitizer stored in clear: a JSON or dict password
+  under 8 characters or with spaces, `*_PASS` and `*_PWD` assignments, an unquoted
+  `passphrase` or `pwd` value with a digit or symbol, and the `Pwd=` of a
+  connection string. Booleans, placeholders, code types, `pwd` paths and
+  function calls such as `SHADOW_PASS = createPass(gl)` are kept. A quoted `password` value that is ordinary text, such as a validation
+  message, is now redacted too. Text that is already stored is not changed
+  (#3290, part of #3279).
+
+- Clarified how Claude Projects loads plugins in cloud threads, that the
+  release plugin needs the ai-memory executable there, and how to check that
+  its hooks run. (#3273)
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed

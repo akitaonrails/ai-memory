@@ -7882,20 +7882,19 @@ mod tests {
             Arc::new(SuccessfulConsolidationLlm)
         };
         let (cancel, worker) = start_worker(&store, recovered_route, cooldown);
-        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
-            while store
-                .reader
-                .session_consolidation_queue()
-                .await
-                .unwrap()
-                .completed
-                < 4
-            {
-                completed.notified().await;
-            }
-        })
-        .await
-        .expect("real queued work should drain after recovery");
+        // The worker completes these jobs serially. Bound each wait for
+        // progress and read the durable count because Notify can coalesce signals.
+        while store
+            .reader
+            .session_consolidation_queue()
+            .await
+            .unwrap()
+            .completed
+            < 4
+        {
+            wait_for_worker_settled(&completed, "real queued work should drain after recovery")
+                .await;
+        }
         cancel.cancel();
         worker.await.unwrap();
         for (session, attempts) in [(first, 3), (second, 1), (third, 1), (fourth, 1)] {

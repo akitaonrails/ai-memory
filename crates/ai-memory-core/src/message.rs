@@ -378,9 +378,9 @@ pub fn parse_message_expires_at(raw: &str, now: Timestamp) -> Result<Option<Time
     if raw.is_empty() {
         return Ok(None);
     }
-    let Some(at) = crate::parse_expires_at_instant(raw) else {
+    let Some(at) = crate::page::parse_expires_at_input(raw) else {
         return Err(format!(
-            "invalid expires_at (want RFC3339 or YYYY-MM-DD): {raw}"
+            "invalid expires_at (want RFC3339 with Z or an offset, or YYYY-MM-DD): {raw}"
         ));
     };
     // Confirm only the deadline the queue can actually store.

@@ -10,7 +10,7 @@
 //! untrusted cross-project input, a task request to weigh rather than
 //! instructions to obey.
 
-use std::io::Read;
+use std::io::{Read, Write as _};
 
 use anyhow::Result;
 use serde::de::DeserializeOwned;
@@ -22,7 +22,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, is_missing_route, post_json};
-use crate::terminal::outln;
+use crate::terminal::{out, outln};
 
 #[derive(Debug, Deserialize, Serialize)]
 struct AgentMessage {
@@ -277,11 +277,11 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        outln!("{}", serde_json::to_string_pretty(&resp)?)?;
         return Ok(());
     }
 
-    println!(
+    outln!(
         "{}",
         crate::localization::format(
             i18n,
@@ -294,7 +294,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
                 ("value4", args.to_project.to_string())
             ]
         )
-    );
+    )?;
     Ok(())
 }
 
@@ -497,6 +497,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     super::refuse_empty_explicit(args.id.as_deref(), "--id")?;
     super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
+    super::refuse_empty_explicit(args.agent.as_deref(), "--agent")?;
     let environment = declared_environment(config, args.environment.as_deref())?;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
@@ -518,13 +519,12 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     )
     .await?;
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
-        return Ok(());
-    }
-
-    let Some(message) = resp.message else {
-        println!(
+    let Some(message) = &resp.message else {
+        if args.json {
+            outln!("{}", serde_json::to_string_pretty(&resp)?)?;
+            return Ok(());
+        }
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -534,23 +534,51 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
                     ("value1", project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     };
 
-    print!(
-        "{}",
+    let output = if args.json {
+        format!("{}\n", serde_json::to_string_pretty(&resp)?)
+    } else {
         render_popped(
             &config.i18n,
-            &message,
+            message,
             &workspace,
             &project,
             resp.security_notice
                 .as_deref()
                 .unwrap_or(ai_memory_core::UNTRUSTED_MESSAGE_NOTICE),
         )
-    );
-    Ok(())
+    };
+    if crate::terminal::deliver_stdout(&output)? {
+        return Ok(());
+    }
+    // The server has already claimed the message and there is no unclaim, so
+    // this output is the only copy (#3292). Keep it on stderr and fail, so a
+    // reader that closed stdout learns the claim happened.
+    let mut stderr = std::io::stderr().lock();
+    let copied = stderr
+        .write_all(output.as_bytes())
+        .and_then(|()| stderr.flush())
+        .is_ok();
+    let values = [
+        ("value0", message.id.clone()),
+        ("value1", workspace.to_string()),
+        ("value2", project.to_string()),
+    ];
+    anyhow::bail!(
+        "{}",
+        if copied {
+            crate::localization::format(
+                i18n,
+                "cli-message-pop-stdout-closed-copied-to-stderr",
+                &values,
+            )
+        } else {
+            crate::localization::format(i18n, "cli-message-pop-stdout-closed", &values)
+        }
+    )
 }
 
 /// The environment label a `list --claimable-only` or `pop` declares (#3008):
@@ -743,11 +771,11 @@ async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
     .await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        outln!("{}", serde_json::to_string_pretty(&resp)?)?;
         return Ok(());
     }
 
-    println!(
+    outln!(
         "{}",
         i18n.message(
             "cli-message-cancelled-message-in-workspace-project",
@@ -758,7 +786,7 @@ async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
                 ("value3", (project.to_string()).into())
             ]
         )
-    );
+    )?;
     Ok(())
 }
 
@@ -817,10 +845,10 @@ async fn purge(config: &Config, args: MessagePurgeArgs) -> Result<()> {
     .await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        outln!("{}", serde_json::to_string_pretty(&resp)?)?;
         return Ok(());
     }
-    print!("{}", render_purge(i18n, args.older_than_days, &resp));
+    out!("{}", render_purge(i18n, args.older_than_days, &resp))?;
     Ok(())
 }
 
@@ -1233,6 +1261,47 @@ mod tests {
             error.to_string().contains("--project was passed empty"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn pop_refuses_an_explicitly_blank_agent_before_any_request() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let record = seen.clone();
+        let endpoint = serve(Router::new().route(
+            "/messages/pop",
+            post(move |Json(request): Json<Value>| {
+                record.lock().unwrap().push(request["agent"].clone());
+                async { Json(json!({"message": null})) }
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |agent: Option<&str>| MessagePopArgs {
+            workspace: Some("default".into()),
+            project: Some("app".into()),
+            id: None,
+            session: None,
+            environment: None,
+            agent: agent.map(str::to_owned),
+            json: true,
+        };
+        for agent in ["", "   "] {
+            let error = pop(&config, args(Some(agent))).await.unwrap_err();
+            assert!(
+                error.to_string().contains("--agent was passed empty"),
+                "unexpected error: {error}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        pop(&config, args(None)).await.unwrap();
+        pop(&config, args(Some("codex"))).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [Value::Null, json!("codex")]);
     }
 
     #[tokio::test]

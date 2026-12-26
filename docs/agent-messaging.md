@@ -265,10 +265,10 @@ operator cannot read your receipt even by naming your session.
 Many messages are status notices that go stale within hours ("main is now
 `<sha>`", "the review finished"). Set `expires_at` on `memory_message_send`
 (CLI `--expires-at`, `/messages/send` `expires_at`) to end delivery at a given
-instant. It takes the same values as a page's `expires_at`: an RFC 3339
-instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. The value
-must be in the future; a past or unparseable one is refused and nothing is
-queued.
+instant. Like a page, it accepts an RFC 3339
+instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. Include
+`Z` or a numeric offset whenever you give a time, for example
+`2030-06-30T12:00:00-03:00`. A past or invalid expiry queues nothing.
 
 From that instant the message:
 
@@ -475,6 +475,14 @@ scheduled empty-project cleanup. The command uses the root-only
 The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
 secret scrubbing.
+
+`message pop` rejects an empty or whitespace-only `--agent` before claiming
+mail. Omit the flag to pop without specifying an agent.
+
+If stdout is closed when `message pop` claims a message, for example because
+the reading end of a pipe has exited, the CLI writes the message to stderr and
+exits with status 1 and the message id. The server has already claimed it, so
+that output is the only copy.
 
 `ai-memory message list` shows 50 pending messages by default and up to
 200 with `--limit`. To read the next page from the shell, use

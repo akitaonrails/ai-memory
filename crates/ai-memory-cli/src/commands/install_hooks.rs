@@ -218,18 +218,9 @@ pub(crate) fn installed_hook_url(config: &Config, args: &InstallHooksArgs) -> Op
         (AgentChoice::Mcode, None) => {
             super::apply_shared::read_config(mcode_hooks_path(&config.runtime_env).ok()?).ok()?
         }
-        // DSH's hook config is the `hooks.json` its `--apply` generates beside
-        // the staged scripts, which DSH's patch points at.
-        (AgentChoice::Dsh, None) => super::apply_shared::read_config(
-            hook_staging_root(
-                &config.data_dir,
-                ai_memory_wiki::backup::running_in_container(),
-            )
-            .join("hooks")
-            .join("dsh")
-            .join("hooks.json"),
-        )
-        .ok()?,
+        (AgentChoice::Dsh, None) => {
+            super::apply_shared::read_config(existing_dsh_hooks_path(&config.data_dir)?).ok()?
+        }
         _ => existing_agent_config(args)?,
     };
     let agent = args.agent.kind().as_str();
@@ -985,11 +976,25 @@ fn kiro_cli_home_join(
 /// Returns an error if the hook script directory cannot be located.
 pub fn run(config: &Config, args: InstallHooksArgs) -> Result<()> {
     let i18n = &config.i18n;
-    if args.scope == HookInstallScope::Project && args.agent != AgentChoice::ClaudeCode {
+    // Only these two write a checkout-local hook location: Claude Code's
+    // `.claude/settings.local.json` and Cline CLI's workspace `.cline/hooks`
+    // (github.com/cline/cline/blob/main/sdk/examples/hooks/README.md).
+    if args.scope == HookInstallScope::Project
+        && !matches!(args.agent, AgentChoice::ClaudeCode | AgentChoice::Cline)
+    {
         anyhow::bail!(
             "{}", i18n.format("cli-install-hooks-scope-project-is-only-supported-for-agent-claude-code-ai-memory-writes-no-pr", &[("value0", args.agent.kind().as_str().to_string())]));
     }
     run_with_opencode_dialect_and_mcp_path(config, args, None, None)
+}
+
+/// The checkout-relative hook location `--scope project` writes for `agent`,
+/// as named in operator-facing messages.
+fn project_hook_location(agent: AgentChoice) -> &'static str {
+    match agent {
+        AgentChoice::Cline => ".cline/hooks",
+        _ => ".claude/settings.local.json",
+    }
 }
 
 pub(crate) fn run_with_opencode_dialect(
@@ -1110,10 +1115,11 @@ fn run_with_hook_connection(
             Err(e) if args.scope == HookInstallScope::Project => {
                 return Err(anyhow::Error::new(e).context(format!(
                     "could not persist the hook auth token under {}; refusing to embed it in the \
-                     project-local .claude/settings.local.json instead. Install with a writable \
+                     project-local {} instead. Install with a writable \
                      host data dir (e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for \
                      the docker wrapper) or a native `ai-memory` binary, or use `--scope global`",
-                    config.data_dir.display()
+                    config.data_dir.display(),
+                    project_hook_location(args.agent)
                 )));
             }
             Err(e) if renderable_token.is_none() => {
@@ -1229,6 +1235,9 @@ fn run_with_hook_connection(
     // MiniMax Code's plugin hooks file follows MINIMAX_DATA_DIR, resolved the same way.
     if args.apply && args.agent == AgentChoice::Mcode && args.config_file.is_none() {
         args.config_file = Some(mcode_hooks_path(&config.runtime_env)?);
+    }
+    if args.apply && args.agent == AgentChoice::Dsh && args.config_file.is_none() {
+        args.config_file = existing_dsh_hooks_path(&config.data_dir);
     }
     if args.apply && args.agent == AgentChoice::Hermes && args.config_file.is_none() {
         let env = &config.runtime_env;
@@ -2087,9 +2096,7 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::CodeBuddy => codebuddy_settings_path().ok()?,
             AgentChoice::WorkBuddy => workbuddy_settings_path().ok()?,
             AgentChoice::IbmBob => ibm_bob_settings_path().ok()?,
-            // DSH's hook config is the generated `hooks.json` under the
-            // data dir; it carries no baked strategy worth re-reading
-            // (same reason Pool returns None).
+            // `run` resolves the generated hooks.json into `args.config_file`.
             AgentChoice::Dsh => return None,
             // Cline hook files are generated independently and carry no
             // shared settings document from which to recover a strategy.
@@ -3203,17 +3210,26 @@ fn apply_to_claude_code_settings_with_payload(
     // excludes only when it creates the file itself; a file ai-memory created
     // has no such guarantee, and its hook commands carry machine-specific
     // paths nobody wants committed.
-    if args.scope == HookInstallScope::Project
-        && ai_memory_consolidate::path_is_git_ignored(&path) == Some(false)
-    {
-        eprintln!(
-            "[ai-memory] warning: {} is not ignored by git. Add `**/.claude/settings.local.json` \
-             to this repository's .gitignore (or your global excludes) so the machine-specific \
-             hook commands are never committed.",
-            path.display()
-        );
+    if args.scope == HookInstallScope::Project {
+        warn_if_checkout_hooks_not_ignored(&path, &path, "**/.claude/settings.local.json");
     }
     Ok(())
+}
+
+/// Warn when a project-scope hook location inside a checkout is not ignored by
+/// git: its hook commands carry machine-specific paths nobody wants committed.
+/// `probe` is a file git would track (a directory target passes one of its
+/// generated files, so a directory rule like `.cline/` matches too); `shown`
+/// is what the warning names and `rule` the ignore pattern it suggests.
+fn warn_if_checkout_hooks_not_ignored(probe: &Path, shown: &Path, rule: &str) {
+    if ai_memory_consolidate::path_is_git_ignored(probe) == Some(false) {
+        eprintln!(
+            "[ai-memory] warning: {} is not ignored by git. Add `{rule}` to this repository's \
+             .gitignore (or your global excludes) so the machine-specific hook commands are \
+             never committed.",
+            shown.display()
+        );
+    }
 }
 
 /// Mutate `~/.grok/hooks/ai-memory.json` so Grok Build CLI fires the ai-memory
@@ -10725,7 +10741,7 @@ fn cline_hook_argv(
     server_url: &str,
     auth_token: Option<&str>,
     data_dir: &Path,
-    args: &InstallHooksArgs,
+    project_strategy: Option<ProjectStrategyArg>,
     capture_mode: &str,
 ) -> Vec<String> {
     let mut argv = vec![
@@ -10745,7 +10761,7 @@ fn cline_hook_argv(
     if let Some(token) = auth_token {
         argv.extend(["--auth-token".to_string(), token.to_string()]);
     }
-    if let Some(strategy) = args.project_strategy.and_then(ProjectStrategyArg::baked) {
+    if let Some(strategy) = project_strategy.and_then(ProjectStrategyArg::baked) {
         argv.extend(["--project-strategy".to_string(), strategy.to_string()]);
     }
     argv
@@ -10800,7 +10816,7 @@ fn render_cline_hooks(
             server_url,
             preview_token,
             data_dir,
-            args,
+            args.project_strategy,
             capture_mode,
         );
         println!(
@@ -10834,9 +10850,7 @@ fn apply_to_cline_hooks(
                 path.display()
             );
         }
-        let argv = cline_hook_argv(event, server_url, auth_token, data_dir, args, capture_mode);
-        let content = render_cline_hook_script(&argv, cfg!(windows));
-        match fs::read_to_string(&path) {
+        let strategy = match fs::read_to_string(&path) {
             Ok(existing)
                 if !existing.contains("Generated by ai-memory install-hooks --agent cline") =>
             {
@@ -10845,12 +10859,32 @@ fn apply_to_cline_hooks(
                     path.display()
                 );
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Cline has one script per event. Both generated shells quote each
+            // argument separately and put the project strategy last.
+            Ok(existing) => args.project_strategy.or_else(|| {
+                existing
+                    .lines()
+                    .any(|line| {
+                        (line.starts_with("exec 'ai-memory' ")
+                            || line.starts_with("& 'ai-memory' "))
+                            && line.ends_with(" '--project-strategy' 'repo-root'")
+                    })
+                    .then_some(ProjectStrategyArg::RepoRoot)
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => args.project_strategy,
             Err(error) => {
                 return Err(error).with_context(|| format!("reading {}", path.display()));
             }
-        }
+        };
+        let argv = cline_hook_argv(
+            event,
+            server_url,
+            auth_token,
+            data_dir,
+            strategy,
+            capture_mode,
+        );
+        let content = render_cline_hook_script(&argv, cfg!(windows));
         rendered.push((name, path, content));
     }
 
@@ -10876,6 +10910,17 @@ fn apply_to_cline_hooks(
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         }
         eprintln!("✓ {} {}", outcome.verb(), path.display());
+    }
+    // Same exposure as Claude Code's project file: Cline CLI's workspace
+    // `.cline/hooks` sits in the checkout, and nothing ignores it for us.
+    if args.scope == HookInstallScope::Project
+        && let Some((name, _)) = CLINE_HOOK_EVENTS.first()
+    {
+        warn_if_checkout_hooks_not_ignored(
+            &target.join(format!("{name}.{extension}")),
+            &target,
+            "**/.cline/hooks/",
+        );
     }
     println!(
         "{}",
@@ -10973,6 +11018,16 @@ fn render_dsh_output(
     out.push_str("\n\n");
     out.push_str(&dsh_bridge_patch_fragment(hooks_dir));
     out
+}
+
+/// Read back the same generated file the bridge uses, including when
+/// AI_MEMORY_HOOKS_HOST_ROOT places it outside the staging directory.
+fn existing_dsh_hooks_path(data_dir: &Path) -> Option<PathBuf> {
+    let staged = hook_staging_root(data_dir, ai_memory_wiki::backup::running_in_container())
+        .join("hooks")
+        .join("dsh");
+    let path = staged_command_dir(&staged, "dsh").join("hooks.json");
+    path.symlink_metadata().ok()?.is_file().then_some(path)
 }
 
 /// `--apply` for DSH: stage the hook scripts to the stable user-global
@@ -13158,6 +13213,55 @@ mod tests {
         assert!(error.to_string().contains("refusing to replace user-owned"));
         assert_eq!(fs::read_to_string(owned).unwrap(), "user-owned hook\n");
         assert!(!first.exists(), "preflight must prevent a partial rewrite");
+    }
+
+    #[test]
+    fn cline_reapply_preserves_each_generated_strategy_until_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("cline-hooks");
+        let extension = if cfg!(windows) { "ps1" } else { "sh" };
+        let install = |project_strategy| {
+            let args = InstallHooksArgs {
+                agent: AgentChoice::Cline,
+                config_file: Some(target.clone()),
+                project_strategy,
+                ..default_hook_args()
+            };
+            apply_to_cline_hooks(
+                &ai_memory_core::i18n::Localizer::default(),
+                "https://memory.example",
+                None,
+                &tmp.path().join("repo-root"),
+                &args,
+                "denylist",
+            )
+            .unwrap();
+        };
+        let path = |name: &str| target.join(format!("{name}.{extension}"));
+        let has_strategy = |name| {
+            fs::read_to_string(path(name))
+                .unwrap()
+                .contains("'--project-strategy' 'repo-root'")
+        };
+
+        install(Some(ProjectStrategyArg::RepoRoot));
+        install(None);
+        for (name, _) in CLINE_HOOK_EVENTS {
+            assert!(has_strategy(name), "{name}");
+        }
+
+        let saved = fs::read(path("TaskResume")).unwrap();
+        install(Some(ProjectStrategyArg::Basename));
+        for (name, _) in CLINE_HOOK_EVENTS {
+            assert!(!has_strategy(name), "{name}");
+        }
+
+        // Restoring one script must not change how the other events resolve.
+        fs::write(path("TaskResume"), saved).unwrap();
+        install(None);
+        for (name, _) in CLINE_HOOK_EVENTS {
+            assert_eq!(has_strategy(name), name == "TaskResume", "{name}");
+        }
     }
 
     #[test]
@@ -15880,6 +15984,42 @@ model = "gpt-5"
         assert!(format!("{err:#}").contains("refusing to embed"), "{err:#}");
         assert!(!settings.exists(), "no config may be written on refusal");
         assert_eq!(crate::config::read_hook_auth_token(&config.data_dir), None);
+    }
+
+    /// The refusal names the file the agent's project scope would have written:
+    /// Cline's checkout `.cline/hooks`, not Claude Code's settings file, in
+    /// every catalog language.
+    #[test]
+    fn cline_project_scope_refusal_names_the_cline_hook_directory() {
+        use ai_memory_core::i18n::{Language, Localizer};
+        let home = TempDir::new().unwrap();
+        let config = crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        std::fs::create_dir_all(crate::config::hook_auth_token_path_in(&config.data_dir)).unwrap();
+        let hooks = home.path().join("cline-hooks");
+        let args = InstallHooksArgs {
+            absolute_paths: false,
+            agent: AgentChoice::Cline,
+            scope: HookInstallScope::Project,
+            apply: true,
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            auth_token: Some("PROJECT-BEARER".to_string()),
+            // Keeps a regression inside the temp dir, not this checkout.
+            config_file: Some(hooks.clone()),
+            ..default_hook_args()
+        };
+        let error = run(&config, args).unwrap_err();
+        let err = format!("{error:#}");
+        assert!(err.contains("refusing to embed"), "{err}");
+        assert!(err.contains("project-local .cline/hooks instead"), "{err}");
+        assert!(!err.contains(".claude"), "{err}");
+        assert!(!hooks.exists(), "no hook may be written on refusal");
+        for language in [Language::PortugueseBrazil, Language::SpanishArgentina] {
+            let refusal = error.to_string();
+            let localized = Localizer::new(language).diagnostic(&refusal);
+            assert_ne!(localized, refusal, "{language:?} has no matching template");
+            assert!(localized.contains(".cline/hooks"), "{localized}");
+            assert!(!localized.contains(".claude"), "{localized}");
+        }
     }
 
     fn claude_apply_args(

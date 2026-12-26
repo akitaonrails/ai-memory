@@ -420,6 +420,66 @@ configure ai-memory@ai-memory`:
 - Remove it with `claude plugin uninstall ai-memory@ai-memory`;
   `ai-memory uninstall` does it too.
 
+#### Cloud threads in Claude Projects
+
+A [Project cloud thread](https://code.claude.com/docs/en/claude-projects#what-threads-pick-up-from-your-repositories)
+reads `CLAUDE.md` and can load repository skills. It skips hooks and
+`env` in the repository's `.claude/settings.json` and servers in
+`.mcp.json`. Enable plugins and MCP connectors on the claude.ai account
+that runs the Project. A plugin installed only on your computer stays there.
+
+**Check the worker.** The release ZIP needs a separate `ai-memory`
+executable where the hooks run. Install it in the cloud environment's
+setup script and check `ai-memory --version` inside a new thread. Review
+capture exclusions before enabling the plugin. Use [a remote server](#server-on-a-different-machine)
+with durable storage and check authenticated access over HTTPS from the
+running thread. Give the worker access only to the test project. Keep
+credentials out of the archive, repository, prompts and logs. If the worker
+must never see a server key, have a trusted proxy supply it and restrict
+both operations and project.
+
+**Test hook loading in isolation.** Leave capture disabled. In an empty
+directory, create `.claude-plugin/plugin.json` and `hooks/hooks.json` as
+shown below, in that order. The probe ignores stdin, prints nothing and
+makes no network requests. It creates an empty directory when both flags
+match.
+
+```json
+{
+  "name": "memory-stop-probe",
+  "version": "1.0.0",
+  "description": "Check whether a Stop hook ran.",
+  "author": {"name": "Example"}
+}
+```
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "if [ \"$CLAUDE_CODE_REMOTE\" = true ] && [ \"$MEMORY_PROBE\" = 1 ] && [ -n \"$HOME\" ]; then umask 077; mkdir \"$HOME/.ai-memory-stop-seen\" 2>/dev/null || :; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Run `zip -r probe.zip .claude-plugin hooks` and [upload the plugin](https://claude.com/docs/plugins/overview#upload-a-plugin-file)
+to your test account. Plugins can sync to other clients. Set `MEMORY_PROBE=1` only
+in a disposable cloud environment. Let Claude set `CLAUDE_CODE_REMOTE`.
+In a new thread, run `test ! -e "$HOME/.ai-memory-stop-seen"` before the
+first reply, then `test -d "$HOME/.ai-memory-stop-seen"` on the next turn
+in the same worker. If both pass, the hook ran. If the marker is missing,
+check plugin loading, both flags, worker changes and write access to
+`$HOME`. Remove the plugin and flag, then discard the worker.
+
 ### Codex
 
 ```sh
@@ -725,6 +785,11 @@ existing `repo-root` default. This works for every agent and delivery path. A
 per-repo `.ai-memory.toml` marker's own `project_strategy` / `project` still
 take precedence; see
 [the marker-file reference](marker-file.md#install-wide-default-no-marker).
+
+DeepSeek Harness (DSH) stores this choice in the generated `dsh/hooks.json`
+that its Cordis patch points to. If you set `AI_MEMORY_HOOKS_HOST_ROOT` during
+installation, keep it set to the same directory when refreshing hooks so
+`upgrade` can recover both the project strategy and the server URL.
 
 ---
 
@@ -3264,10 +3329,15 @@ The MCP writer reads `CLINE_MCP_SETTINGS_PATH` or defaults to
 `~/.cline/data/settings/cline_mcp_settings.json`; it writes top-level `type`,
 `url`, and optional `headers` fields and explicitly selects `streamableHttp`
 rather than Cline's legacy SSE default. The hook writer targets the CLI's `~/.cline/hooks` files;
-use `--scope project` for `.cline/hooks` in one checkout. Restart Cline after
+use `--scope project` for `.cline/hooks` in one checkout (the installer warns
+until git ignores it; add `**/.cline/hooks/` to `.gitignore`). Restart Cline after
 installation. Yolo mode disables Cline hooks, and task-start hooks are
 detached, so recover pending handoffs through MCP. The VS Code extension's
 separate `~/Documents/Cline/Hooks` convention is not modified.
+
+Each Cline event has its own script. Running `install-hooks --agent cline
+--apply` again preserves the project strategy in each generated script.
+Pass `--project-strategy basename` to reset all nine scripts at once.
 
 FreeBuff is MCP-only:
 

@@ -316,7 +316,7 @@ at the managed ai-memory Agent Skills that carry detailed tool routing.
 | "Remember this permanently" / "add an annotation" | `memory_write_page` | Writes durable wiki knowledge; not a single-use handoff. |
 | "Append this action to the Log section" / "replace only Open issues" | `memory_read_page`, then `memory_patch_page` | Patches an existing Markdown page without re-emitting its full body or frontmatter. Pass the required `page_id`; section replacement also passes the section's returned `sha256`. The batch writes all edits or none. A page read with `scope: "global"` is patched with `scope: "global"` too. Add `pinned: true` or `false` to pin or unpin it; with `pinned`, `edits` may be empty. |
 | "Pin this page" / "unpin that decision" | `memory_read_page`, then `memory_patch_page` with `pinned` | Pins or unpins an existing page with `pinned: true` or `false` and an empty `edits` list. The body and every other frontmatter key stay as they are, and the required `page_id` makes a concurrent change win. An `_slots/` page is always pinned, so `pinned: false` on one is refused. |
-| "Remember this until Friday" / "expire this after the migration" | `memory_write_page` with `expires_at` | Writes a time-bounded page. Use RFC3339 or `YYYY-MM-DD` (end of day UTC); normal retrieval hides it after expiry and the next forget sweep deletes it; a `memory_read_page` by exact path still returns it, marked `expired: true`. TTL outranks `pinned`. |
+| "Remember this until Friday" / "expire this after the migration" | `memory_write_page` with `expires_at` | Writes a time-bounded page. Use RFC3339 with an explicit offset or `YYYY-MM-DD` (end of day UTC). Only the tool's `expires_at` argument (and a batch entry's) rejects a time without an offset; an `expires_at` already in a page's frontmatter, whether in the submitted body, a hand edit, the watcher's reindex or the OKF `stale_after` it derives, still reads such a time as the end of that day in UTC, so existing pages keep their deadlines. Normal retrieval hides it after expiry and the next forget sweep deletes it. A `memory_read_page` by exact path still returns it, marked `expired: true`. TTL outranks `pinned`. |
 | "Search expired notes for X" | `memory_query` with `include_expired: true` | Opts an explicit project, sibling-scope, or global search into expired historical pages; ordinary searches exclude them. |
 | "Search only Rust release runbooks" | `memory_query` with `path_prefix: "procedures/"`, `tag: "rust"`, and optionally `kind` / `tier` | Narrows every page retrieval stream before ranking. Filters also constrain global, time-travel, profile, and `pin_first` results. A filtered miss has no raw-observation fallback because observations have no page metadata. |
 | "Why did this page rank here?" | `memory_query` with `explain: true` | Adds bounded per-stream ranks, matched entities, scores, RRF contributions, graph provenance, authority factors, and `trust_weight` to project/scopes hits, plus a top-level `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams that did not run are left out) and `rerank_candidates`, how many hits were selected for the reranker. A global query reports only its distinct FTS stream and `fts_ms`. |
@@ -381,6 +381,10 @@ ai-memory search "wal mode" --workspace acme --project api
 ai-memory search "wal mode" --global                  # every project
 ai-memory search "wal mode" --global --json -n 20
 ```
+
+Use `title:NEAR(alpha beta, 0)` to match adjacent words in either order in
+page titles. Spaces around the colon are optional. For example,
+`body : NEAR(alpha beta, 0)` applies the same test to page bodies.
 
 Without a flag the scope comes from the current directory, the same way as
 every other client command (see [marker-file.md](marker-file.md)).
@@ -1199,7 +1203,10 @@ timestamp fallbacks, filtered totals and capture prerequisites.
 If a dashboard link specifies fractional seconds in `calls_from` or
 `calls_until`, the corresponding field shows UTC text such as
 `2026-10-01T12:00:00.123456Z`. Keep the `Z` when editing a fractional time.
-Whole-second times use the browser's date and time picker.
+Whole-second times use the browser's date and time picker. The dashboard
+and usage API include calls at `calls_from` and exclude calls at `calls_until`.
+Calls are stored to the microsecond, so a valid range between two consecutive
+microseconds can return no calls.
 
 Open a project under `/web` and select the Token usage tab. Updated native Claude Code and
 Codex hooks send measured response usage on `post-tool-use`, `stop`,

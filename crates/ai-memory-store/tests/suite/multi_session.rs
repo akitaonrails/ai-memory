@@ -5845,6 +5845,55 @@ async fn observation_excerpts_follow_the_session_owner_while_the_vote_stays_shar
     assert!(hit.snippet.contains("quasar"), "{}", hit.snippet);
 }
 
+#[tokio::test]
+async fn observation_refill_keeps_the_scope_and_withholds_another_owners_evidence() {
+    use super::retrieval_observation_stream::{observe, session_page};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let busy = owned_session(&store, ws, proj, None).await;
+    let quiet = owned_session(&store, ws, proj, Some(operator("alice"))).await;
+    session_page(&store, ws, proj, busy, "Diagnostics").await;
+    session_page(&store, ws, proj, quiet, "Decision").await;
+    for i in 0..160 {
+        observe(&store, ws, proj, busy, &format!("zircon zircon {i}")).await;
+    }
+    // A same-path page here cannot inherit a foreign vote, even inside
+    // the project's rowid span and after exhausting its ordinary window.
+    let (other_ws, other_proj) =
+        super::retrieval_observation_stream::scope(&store, "other", "app").await;
+    let foreign = owned_session(&store, other_ws, other_proj, None).await;
+    session_page(&store, ws, proj, foreign, "Local copy").await;
+    session_page(&store, other_ws, other_proj, foreign, "Foreign copy").await;
+    observe(&store, other_ws, other_proj, foreign, "zircon launch plan").await;
+    let id = observe(
+        &store,
+        ws,
+        proj,
+        quiet,
+        "zircon was postponed until Thursday",
+    )
+    .await;
+
+    for name in ["bob", "alice"] {
+        let owner = OwnerFilter::User(operator(name));
+        let hits = explained_search_as(&store, ws, proj, "zircon", &owner).await;
+        assert_eq!(hits.len(), 2);
+        let (hit, details) = &hits[1];
+        assert_eq!(hit.path.as_str(), format!("sessions/{quiet}.md"));
+        assert_eq!(details.observation_rank, Some(2));
+        if name == "alice" {
+            assert_eq!(details.observation_ids, vec![id]);
+            assert!(hit.snippet.contains("Thursday"));
+        } else {
+            assert!(details.observation_ids.is_empty());
+            assert!(hit.snippet.contains("Decision"));
+            assert!(!hit.snippet.contains("Thursday"));
+        }
+    }
+}
+
 /// The self-service purge checks exact ownership in the writer transaction,
 /// including previews; shared legacy rows are readable but never user-deletable.
 #[tokio::test]

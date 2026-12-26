@@ -122,7 +122,7 @@ fn query_offset<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usi
     value.parse().map_err(serde::de::Error::custom)
 }
 
-fn usage_time(value: &str) -> Result<Option<i64>, axum::http::StatusCode> {
+fn usage_time(value: &str) -> Result<Option<jiff::Timestamp>, axum::http::StatusCode> {
     if value.is_empty() {
         return Ok(None);
     }
@@ -137,15 +137,20 @@ fn usage_time(value: &str) -> Result<Option<i64>, axum::http::StatusCode> {
     };
     normalized
         .parse::<jiff::Timestamp>()
-        .map(|t| Some(t.as_microsecond()))
+        .map(Some)
         .map_err(|_| axum::http::StatusCode::BAD_REQUEST)
+}
+
+// Stored calls have whole microseconds. Both >= from and < until need the
+// ceiling. Jiff truncates toward zero, already the ceiling before the epoch.
+fn usage_boundary_us(t: jiff::Timestamp) -> i64 {
+    t.as_microsecond() + i64::from(t.subsec_nanosecond() % 1_000 > 0)
 }
 
 fn usage_time_input(value: &str) -> String {
     usage_time(value)
         .ok()
         .flatten()
-        .and_then(|us| jiff::Timestamp::from_microsecond(us).ok())
         .map(|t| t.to_string().trim_end_matches('Z').to_owned())
         .unwrap_or_default()
 }
@@ -186,11 +191,9 @@ impl UsageQuery {
                     .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?,
             )
         };
-        let from_us = usage_time(&self.calls_from)?;
-        let until_us = usage_time(&self.calls_until)?;
-        if from_us
-            .zip(until_us)
-            .is_some_and(|(from, until)| from >= until)
+        let from = usage_time(&self.calls_from)?;
+        let until = usage_time(&self.calls_until)?;
+        if from.zip(until).is_some_and(|(from, until)| from >= until)
             || self.calls_model.chars().count() > 128
             || self.calls_turn.len() > 128
             || self.calls_tool.chars().count() > 128
@@ -205,8 +208,8 @@ impl UsageQuery {
             model,
             agent,
             session_id,
-            from_us,
-            until_us,
+            from_us: from.map(usage_boundary_us),
+            until_us: until.map(usage_boundary_us),
             turn_id: (!self.calls_turn.is_empty()).then(|| self.calls_turn.clone()),
             tool: (!self.calls_tool.is_empty()).then(|| self.calls_tool.clone()),
         })
@@ -458,5 +461,37 @@ pub(crate) fn usage_panel(
                 }
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UsageQuery;
+
+    #[test]
+    fn usage_filters_preserve_submicrosecond_boundaries() {
+        let query = |from: &str, until: &str| {
+            UsageQuery {
+                calls_from: from.into(),
+                calls_until: until.into(),
+                ..Default::default()
+            }
+            .store_query()
+        };
+        let start = "1970-01-01T00:00:00.000000001Z";
+        let end = "1970-01-01T00:00:00.000000999Z";
+        let empty = query(start, end).unwrap();
+        assert_eq!((empty.from_us, empty.until_us), (Some(1), Some(1)));
+        assert!(query(end, start).is_err());
+        assert!(query(start, start).is_err());
+
+        let before = query(
+            "1969-12-31T23:59:59.999998999Z",
+            "1969-12-31T23:59:59.999999999Z",
+        )
+        .unwrap();
+        assert_eq!((before.from_us, before.until_us), (Some(-1), Some(0)));
+        let exact = query("1969-12-31T23:59:59.999999Z", "1970-01-01T00:00:00.000001Z").unwrap();
+        assert_eq!((exact.from_us, exact.until_us), (Some(-1), Some(1)));
     }
 }
