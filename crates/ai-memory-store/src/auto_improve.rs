@@ -26,7 +26,7 @@ use std::str::FromStr;
 
 use ai_memory_core::{
     ActorContext, AutoImproveProposalId, AutoImproveRunId, IdentityKey, NewPage, PageId, PagePath,
-    ProjectId, SessionId, UserId, WorkspaceId,
+    ProjectId, Sanitizer, SessionId, UserId, WorkspaceId,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -120,6 +120,13 @@ impl FromStr for AutoImproveProposalOperation {
 /// One review pass to persist: run metadata plus its staged proposals.
 #[derive(Debug, Clone)]
 pub struct StageAutoImproveRun {
+    /// Configured privacy strip applied to the run's model-written text (the
+    /// summary, warnings and rejected candidates) and to every proposal's
+    /// title, rationale, evidence, body and patch before any of it is stored,
+    /// so pending detail, diff, approval and later review prompts only ever
+    /// see scrubbed text. The writer handle applies it before the run reaches
+    /// the writer thread.
+    pub sanitizer: Sanitizer,
     /// Owning workspace.
     pub workspace_id: WorkspaceId,
     /// Owning project.
@@ -176,7 +183,7 @@ pub struct NewAutoImproveProposal {
     pub expected_base_body_sha256: Option<[u8; 32]>,
 }
 
-/// Ids assigned by [`stage_run`].
+/// Ids assigned when a run is staged.
 #[derive(Debug, Clone, Serialize)]
 pub struct StagedAutoImproveRun {
     /// Id of the recorded run row.
@@ -866,11 +873,11 @@ pub fn park_interrupted_claims(
 /// # Errors
 /// Returns [`StoreError::InvalidState`] when a precondition fails, or an
 /// SQLite error when a statement fails; either way nothing is committed.
-pub fn stage_run(
+pub(crate) fn stage_run(
     conn: &mut Connection,
-    input: &StageAutoImproveRun,
+    input: &ScrubbedStageAutoImproveRun,
 ) -> StoreResult<StagedAutoImproveRun> {
-    stage_run_impl(conn, input, None, false).map(StagedAutoImproveRunReport::into_staged)
+    stage_run_impl(conn, &input.0, None, false).map(StagedAutoImproveRunReport::into_staged)
 }
 
 /// Stage a run in an optional operator bucket and report target collisions
@@ -882,12 +889,75 @@ pub fn stage_run(
 /// # Errors
 /// Returns [`StoreError::InvalidState`] when a precondition fails, or an
 /// SQLite error when a statement fails; either way nothing is committed.
-pub fn stage_run_for_owner(
+pub(crate) fn stage_run_for_owner(
     conn: &mut Connection,
-    input: &StageAutoImproveRun,
+    input: &ScrubbedStageAutoImproveRun,
     owner: Option<&IdentityKey>,
 ) -> StoreResult<StagedAutoImproveRunReport> {
-    stage_run_impl(conn, input, owner, true)
+    stage_run_impl(conn, &input.0, owner, true)
+}
+
+/// A run whose model-written text has passed the privacy strip
+/// (GHSA-6fpm-xh8x-r46x). The only constructor is
+/// [`StageAutoImproveRun::scrub`], so the staging functions cannot be handed
+/// raw text; the writer handle scrubs on the caller's task, keeping the
+/// regex work off the single writer thread.
+#[derive(Debug)]
+pub(crate) struct ScrubbedStageAutoImproveRun(StageAutoImproveRun);
+
+impl StageAutoImproveRun {
+    /// Scrub every model-written field with the run's own sanitizer.
+    ///
+    /// JSON documents keep their shape: keys and string values are scrubbed,
+    /// including secrets only recognisable from a key and value together.
+    /// The body is scrubbed before staging hashes it, so the stored hash
+    /// still matches the stored body approval writes. When the scrub changes
+    /// a body, its evidence is marked `body_redacted`, since an eval result
+    /// attached to it hashed the body before redaction.
+    pub(crate) fn scrub(mut self) -> ScrubbedStageAutoImproveRun {
+        let sanitizer = self.sanitizer.clone();
+        self.summary = self.summary.map(|text| sanitizer.scrub(&text));
+        self.warnings_json = sanitizer.scrub_json(std::mem::take(&mut self.warnings_json));
+        self.rejected_candidates_json =
+            sanitizer.scrub_json(std::mem::take(&mut self.rejected_candidates_json));
+        for proposal in &mut self.proposals {
+            proposal.title = sanitizer.scrub(&proposal.title);
+            proposal.rationale = sanitizer.scrub(&proposal.rationale);
+            let body = sanitizer.scrub(&proposal.body_markdown);
+            let body_redacted = body != proposal.body_markdown;
+            proposal.body_markdown = body;
+            let mut evidence = sanitizer.scrub_json(std::mem::take(&mut proposal.evidence_json));
+            if body_redacted {
+                mark_body_redacted(&mut evidence);
+            }
+            proposal.evidence_json = evidence;
+            proposal.patch_json = proposal
+                .patch_json
+                .take()
+                .map(|patch| sanitizer.scrub_json(patch));
+        }
+        ScrubbedStageAutoImproveRun(self)
+    }
+}
+
+/// Record on stored evidence that the proposal body was redacted after it
+/// was generated: on an object at the top level, and on an evidence list on
+/// each attached `eval_result`, whose body hash predates the redaction.
+fn mark_body_redacted(evidence: &mut serde_json::Value) {
+    use serde_json::Value;
+    match evidence {
+        Value::Object(map) => {
+            map.insert("body_redacted".into(), Value::Bool(true));
+        }
+        Value::Array(entries) => {
+            for entry in entries {
+                if let Some(Value::Object(result)) = entry.get_mut("eval_result") {
+                    result.insert("body_redacted".into(), Value::Bool(true));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn stage_run_impl(
@@ -963,6 +1033,8 @@ fn stage_run_impl(
         }
         let id = AutoImproveProposalId::new();
         let artifact_path = artifact_path_for(id);
+        // Model text was scrubbed by `StageAutoImproveRun::scrub` before the
+        // run reached this transaction.
         let evidence_json = serde_json::to_string(&proposal.evidence_json)?;
         let body_sha256 = sha256(proposal.body_markdown.as_bytes());
         let edit_mode = proposal.edit_mode.as_deref().unwrap_or("full_page");
