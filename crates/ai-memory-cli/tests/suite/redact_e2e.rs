@@ -315,4 +315,155 @@ mod slow {
         let log = std::fs::read_to_string(root.join("serve.log")).unwrap_or_default();
         assert!(!log.contains(VALUE), "the server log holds the value");
     }
+
+    /// Whether the database file or its WAL holds `needle` anywhere: rows,
+    /// free pages, FTS segments and frames alike.
+    fn database_bytes_hold(root: &Path, needle: &str) -> bool {
+        ["memory.sqlite", "memory.sqlite-wal"].iter().any(|name| {
+            std::fs::read(root.join("data/db").join(name)).is_ok_and(|bytes| {
+                bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+            })
+        })
+    }
+
+    /// Overwrite every column a redaction walks, in the rows this server has,
+    /// so the list follows the schema instead of this test. Tables with no row
+    /// here are planted one by one in the store suite.
+    fn plant_in_every_walked_column(root: &Path) -> usize {
+        let db = rusqlite::Connection::open(root.join("data/db/memory.sqlite")).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let mut planted = 0;
+        for (table, column) in ai_memory_store::redact_covered_columns() {
+            // Live pages are redacted from their file, planted with the CLI.
+            let filter = if table == "pages" {
+                "is_latest = 0"
+            } else {
+                "1"
+            };
+            let json = column.ends_with("_json")
+                || matches!(
+                    column,
+                    "detail"
+                        | "extension"
+                        | "filters"
+                        | "explanation"
+                        | "applies_to"
+                        | "open_questions"
+                        | "next_steps"
+                        | "files_touched"
+                );
+            let value = if json {
+                format!("[\"{column} {CANARY}\"]")
+            } else {
+                format!("{column} {CANARY}")
+            };
+            planted += db
+                .execute(
+                    &format!("UPDATE {table} SET {column} = ?1 WHERE {filter}"),
+                    [value],
+                )
+                .unwrap_or_else(|e| panic!("{table}.{column}: {e}"));
+        }
+        planted
+    }
+
+    /// The claim the command makes, checked on the bytes: after `--confirm`
+    /// and a compaction, neither the database file nor the WAL holds the value
+    /// anywhere. Without the compaction they still do, and the exit status
+    /// says so on that run and on the next, which finds no row to rewrite.
+    #[tokio::test]
+    async fn no_byte_of_the_value_is_left_in_the_database_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let client = reqwest::Client::new();
+        {
+            let (_server, base) = serve(&client, root).await;
+            for version in ["v1", "v2"] {
+                cli(
+                    root,
+                    &base,
+                    &[
+                        "write-page",
+                        "--workspace",
+                        "default",
+                        "--project",
+                        "redact-e2e",
+                        "--path",
+                        "notes/deploy.md",
+                        "--body",
+                        &format!("{version} uses {CANARY}"),
+                    ],
+                );
+            }
+            let hook = client
+                .post(format!(
+                    "{base}/hook?event=user-prompt-submit&agent=claude-code\
+                     &workspace=default&project=redact-e2e"
+                ))
+                .json(&serde_json::json!({
+                    "session_id": "6f1c7f0e-4c0e-4f0e-8f0e-000000000001",
+                    "cwd": "/repo",
+                    "prompt": format!("deploy with {CANARY}"),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert!(hook.status().is_success(), "{hook:?}");
+            let db = rusqlite::Connection::open(root.join("data/db/memory.sqlite")).unwrap();
+            for _ in 0..200 {
+                let landed: i64 = db
+                    .query_row("SELECT count(*) FROM observations", [], |r| r.get(0))
+                    .unwrap();
+                if landed > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        assert!(
+            plant_in_every_walked_column(root) >= 6,
+            "control: rows were planted"
+        );
+        std::fs::write(
+            root.join("data/config.toml"),
+            "[sanitize]\nextra_patterns = [\"CANARY-[a-z]+-[0-9]+\"]\n",
+        )
+        .unwrap();
+        let (_server, base) = serve(&client, root).await;
+        let run = |args: &[&str]| {
+            let (code, text) = redact(root, &base, None, args, None);
+            assert!(!text.contains(CANARY), "{text}");
+            let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+            (code, report)
+        };
+        let owes_compaction = |report: &serde_json::Value| {
+            report["incomplete"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "free_pages")
+        };
+
+        for attempt in ["the apply", "a rerun that finds nothing"] {
+            let (code, report) = run(&["--rescrub", "--confirm", "--json"]);
+            assert_eq!(report["remaining"]["rows"], 0, "{report}");
+            assert_eq!(code, 3, "{attempt}: {report}");
+            assert!(owes_compaction(&report), "{attempt}: {report}");
+            assert!(
+                database_bytes_hold(root, CANARY),
+                "control: {attempt} left the old bytes in the file"
+            );
+        }
+
+        let (_, report) = run(&["--rescrub", "--confirm", "--compact", "--json"]);
+        assert!(report["compaction"].is_object(), "{report}");
+        assert!(!owes_compaction(&report), "{report}");
+        assert!(
+            !database_bytes_hold(root, CANARY),
+            "the compaction left the value in the database files: {report}"
+        );
+    }
 }
