@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the web page history showing an impossible version range when
+  older versions expired. From a bookmark past the end, **Newer versions**
+  and **Compare selected** now return to the last page of visible versions
+  in one step and keep the selected comparison.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
