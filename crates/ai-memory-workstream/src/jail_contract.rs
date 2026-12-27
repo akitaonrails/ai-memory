@@ -512,6 +512,7 @@ mod tests {
                 "AI_MEMORY_JAIL_NEXT_RUN",
                 "AI_MEMORY_RUN_AUTOWIRE",
                 "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+                "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES",
             ] {
                 assert!(names.contains(&name), "{harness:?} lost {name}");
             }

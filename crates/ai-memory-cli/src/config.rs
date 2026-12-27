@@ -2048,6 +2048,9 @@ pub struct RunSettings {
     /// On by default; `AI_MEMORY_RUN_EXIT_PROMPT=false` or
     /// `run --no-exit-prompt` disables it.
     pub exit_prompt: bool,
+    /// Additional attempts after a managed launch probe transport failure.
+    /// `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES` overrides the file.
+    pub launch_probe_retries: usize,
     /// Deadline in milliseconds for the initial server reachability probe.
     /// `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS` overrides the file.
     pub launch_probe_timeout_ms: u64,
@@ -2069,6 +2072,7 @@ impl Default for RunSettings {
     fn default() -> Self {
         Self {
             exit_prompt: true,
+            launch_probe_retries: 0,
             launch_probe_timeout_ms: 2_000,
             profiles: BTreeMap::new(),
             require_server: false,
@@ -3291,6 +3295,12 @@ impl Config {
                     "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS must be an integer in milliseconds",
                 )?;
         }
+        if let Some(raw) = runtime_env.var_os("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES") {
+            config.run.launch_probe_retries = raw
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .context("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES must be a nonnegative integer")?;
+        }
 
         // Home is captured once in RuntimeEnv (config-read-path invariant);
         // threaded to the resolver guard and startup heal so neither reads the
@@ -3349,6 +3359,13 @@ impl Config {
             .unwrap_or_else(|| config.data_dir.clone());
 
         validate_run_profiles(&config.run)?;
+        if config.run.launch_probe_retries > crate::http_client::MAX_LAUNCH_PROBE_RETRIES {
+            anyhow::bail!(
+                "run.launch_probe_retries must be between 0 and {}, got {}",
+                crate::http_client::MAX_LAUNCH_PROBE_RETRIES,
+                config.run.launch_probe_retries
+            );
+        }
         if !(1..=RunSettings::MAX_LAUNCH_PROBE_TIMEOUT_MS)
             .contains(&config.run.launch_probe_timeout_ms)
         {
@@ -7291,6 +7308,52 @@ mod tests {
                     .to_string()
                     .to_ascii_lowercase()
                     .contains("launch_probe_timeout_ms"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_probe_retries_validates_file_and_environment() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let load = |env| Config::load_with_runtime_env(Some(&path), Some(tmp.path().into()), env);
+        assert_eq!(
+            load(RuntimeEnv::default())
+                .unwrap()
+                .run
+                .launch_probe_retries,
+            0
+        );
+
+        for value in ["-1", "3", "1.5", "\"bad\""] {
+            std::fs::write(&path, format!("[run]\nlaunch_probe_retries = {value}\n")).unwrap();
+            let error = load(RuntimeEnv::default()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("launch_probe_retries"),
+                "{error:#}"
+            );
+        }
+
+        std::fs::write(&path, "[run]\nlaunch_probe_retries = 2\n").unwrap();
+        assert_eq!(
+            load(RuntimeEnv::default())
+                .unwrap()
+                .run
+                .launch_probe_retries,
+            2
+        );
+        let env = |value| {
+            RuntimeEnv::with_process_env_for_tests(&[("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", value)])
+        };
+        assert_eq!(load(env(" 0 ")).unwrap().run.launch_probe_retries, 0);
+        for value in ["", "-1", "3", "1.5", "bad"] {
+            let error = load(env(value)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("launch_probe_retries"),
                 "{error:#}"
             );
         }

@@ -578,6 +578,57 @@ async fn require_server_fails_closed_when_offline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_launch_probe_retries_a_timeout_before_preparing_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let probes = Arc::new(AtomicUsize::new(0));
+    let observed_probes = probes.clone();
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let observed_prepares = prepares.clone();
+    let app = Router::new()
+        .route(
+            "/healthz",
+            get(move || async move {
+                if observed_probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                StatusCode::NOT_FOUND
+            }),
+        )
+        .route(
+            "/workstream/runs",
+            post(move || async move {
+                observed_prepares.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::SERVICE_UNAVAILABLE, "fixture refused prepare")
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let fixture = Fixture::new();
+    let mut launch = command(
+        &fixture,
+        &url,
+        &["run", "--no-autowire", "--require-server", "claude"],
+    );
+    launch
+        .env("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "500")
+        .env("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "2");
+    let output = tokio::time::timeout(Duration::from_secs(30), launch.output())
+        .await
+        .expect("ai-memory run finished")
+        .expect("spawn ai-memory");
+    server.abort();
+
+    assert!(!output.status.success());
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("fixture refused prepare"), "{stderr}");
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+    assert_eq!(prepares.load(Ordering::SeqCst), 1);
+    assert!(!fixture.claude_ran.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_launch_probe_waits_for_a_slow_healthy_server() {
     let app = Router::new()
         .route(

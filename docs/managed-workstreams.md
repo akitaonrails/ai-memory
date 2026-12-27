@@ -1094,6 +1094,14 @@ to the initial probe when `run`, `continue`, `resume`, or `show` starts a manage
 harness, including in ai-jail. Setup, recovery, and follow-up launch diagnostics
 use their own probe deadlines.
 
+Set `[run] launch_probe_retries` to 1 or 2 to retry the initial `GET /healthz`
+after a transport failure, such as a timeout or connection reset. The default
+is 0. `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES` overrides the file. The launcher waits
+100 ms before the first retry and 200 ms before the second. Each attempt gets
+the full probe timeout, so three attempts at 30000 ms can take 90.3 seconds
+including the waits. Any HTTP response ends the probe. The retry setting
+applies only to this GET.
+
 ## Native identity privacy
 
 New managed bindings accept the exact original native identity only when it is

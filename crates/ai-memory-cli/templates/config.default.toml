@@ -893,13 +893,17 @@ brief_on_project_change = false
 # session. On by default; `run --no-exit-prompt` skips it for one launch and
 # `AI_MEMORY_RUN_EXIT_PROMPT=false` for an environment.
 #
-# launch_probe_timeout_ms bounds the initial /healthz probe when run,
+# launch_probe_timeout_ms bounds each initial /healthz attempt when run,
 # continue, resume, or show starts a managed harness. Accepts 1 to 30000 ms.
 # AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS overrides the value in this file.
+#
+# launch_probe_retries adds 0 to 2 attempts on transport failure. Any HTTP
+# response ends the probe. AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES overrides the file.
 # [run]
 # require_server = false
 # exit_prompt = true
 # launch_probe_timeout_ms = 2000
+# launch_probe_retries = 0
 
 # Client-side hook spool retry policy. max_attempts is the number of failed
 # drain passes before a spooled hook event is dropped. 0 disables the limit.

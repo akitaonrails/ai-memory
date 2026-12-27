@@ -791,10 +791,42 @@ pub(crate) enum ServerProbe {
 
 /// Deadline for setup, recovery and follow-up launch diagnostics.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const LAUNCH_PROBE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(100), Duration::from_millis(200)];
+pub(crate) const MAX_LAUNCH_PROBE_RETRIES: usize = LAUNCH_PROBE_RETRY_DELAYS.len();
 
 /// Probe server reachability with the fixed setup and recovery deadline.
 pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
     probe_server_with_timeout(endpoint, PROBE_TIMEOUT).await
+}
+
+/// Probe before a managed launch. Each attempt gets its own request timeout.
+pub(crate) async fn probe_launch_server_with_retries(
+    endpoint: &ServerEndpoint,
+    timeout: Duration,
+    retries: usize,
+) -> ServerProbe {
+    retry_launch_probe(retries, async || {
+        probe_server_with_timeout(endpoint, timeout).await
+    })
+    .await
+}
+
+async fn retry_launch_probe(
+    retries: usize,
+    mut probe: impl AsyncFnMut() -> ServerProbe,
+) -> ServerProbe {
+    let mut result = probe().await;
+    for delay in LAUNCH_PROBE_RETRY_DELAYS.into_iter().take(retries) {
+        // A request error happened in transport. A builder error is a local
+        // problem with the request and a retry would repeat the same failure.
+        if !matches!(&result, ServerProbe::Unreachable(error) if error.is_request()) {
+            break;
+        }
+        tokio::time::sleep(delay).await;
+        result = probe().await;
+    }
+    result
 }
 
 /// GET `{origin}{base}/healthz` with the caller's reachability deadline.
@@ -803,10 +835,7 @@ pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
 /// `Reachable`; only connect errors and timeouts mean `Unreachable`. The
 /// probe never inspects the body, so it cannot be wrong about health vs
 /// absence, only about presence.
-pub(crate) async fn probe_server_with_timeout(
-    endpoint: &ServerEndpoint,
-    timeout: Duration,
-) -> ServerProbe {
+async fn probe_server_with_timeout(endpoint: &ServerEndpoint, timeout: Duration) -> ServerProbe {
     let client = http_client();
     let url = endpoint.build_url("/healthz");
     match client.get(&url).timeout(timeout).send().await {
@@ -1910,6 +1939,93 @@ mod tests {
     /// tests cannot reuse an allegedly closed ephemeral port.
     fn no_answer_endpoint() -> ServerEndpoint {
         ServerEndpoint::from_pair(Some(ai_memory_test_support::dead_http_endpoint()), None)
+    }
+
+    #[tokio::test]
+    async fn launch_probe_retries_wait_in_order_and_return_the_last_error() {
+        let url = ai_memory_test_support::dead_http_endpoint();
+        let client = http_client();
+        let mut errors = Vec::new();
+        for attempt in 1..=3 {
+            errors.push(
+                client
+                    .get(format!("{url}/{attempt}"))
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        let mut errors = errors.into_iter();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let mut attempt_times = Vec::new();
+        let ServerProbe::Unreachable(error) = retry_launch_probe(2, async || {
+            attempt_times.push(start.elapsed());
+            ServerProbe::Unreachable(errors.next().unwrap())
+        })
+        .await
+        else {
+            panic!("all three attempts failed");
+        };
+        assert_eq!(attempt_times.len(), 3);
+        assert_eq!(attempt_times[0], Duration::ZERO);
+        for (pair, delay) in attempt_times
+            .windows(2)
+            .zip([100, 200].map(Duration::from_millis))
+        {
+            let elapsed = pair[1] - pair[0];
+            // Tokio's timer can round each deadline up by one tick.
+            assert!(
+                (delay..=delay + Duration::from_millis(1)).contains(&elapsed),
+                "expected {delay:?} backoff, elapsed {elapsed:?}"
+            );
+        }
+        assert_eq!(error.url().unwrap().path(), "/3");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn launch_probe_does_not_retry_a_request_builder_error() {
+        let client = http_client();
+        let mut attempts = 0;
+        let result = retry_launch_probe(2, async || {
+            attempts += 1;
+            ServerProbe::Unreachable(client.get("invalid URL").send().await.unwrap_err())
+        })
+        .await;
+        assert!(matches!(result, ServerProbe::Unreachable(error) if error.is_builder()));
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn launch_probe_returns_on_the_first_http_response() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for status in [
+            axum::http::StatusCode::OK,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let observed = requests.clone();
+            let app = axum::Router::new().route(
+                "/healthz",
+                axum::routing::get(move || async move {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    status
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let endpoint = ServerEndpoint::from_pair(Some(url), None);
+            assert!(matches!(
+                probe_launch_server_with_retries(&endpoint, Duration::from_secs(2), 2).await,
+                ServerProbe::Reachable
+            ));
+            server.abort();
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+        }
     }
 
     #[tokio::test]

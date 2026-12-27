@@ -1962,16 +1962,16 @@ async fn interrupted_jail_and_nojail_runs_release_their_lease_immediately_preser
 }
 
 /// The re-exec disables auto-wiring to protect the mounted harness configs
-/// and keeps the host's probe deadline even if a mounted config sets another.
+/// and keeps the host's probe settings even if a mounted config sets others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jail_reexec_preserves_probe_deadline_and_disables_autowire() {
+async fn jail_reexec_preserves_probe_settings_and_disables_autowire() {
     if skip_inside_ai_jail() {
         return;
     }
     let fixture = Fixture::new("", true, None).with_contract(STATUS_REVIEWED);
     let root = fixture.repo.parent().unwrap().to_path_buf();
     let autowire_seen = root.join("ai-jail-autowire-env.txt");
-    let deadline_seen = root.join("ai-jail-probe-deadline-env.txt");
+    let probe_env = root.join("ai-jail-probe-env.txt");
     let help = root.join("ai-jail-help.txt");
     let capabilities = root.join("ai-jail-capabilities.json");
     let status_file = root.join("ai-jail-status.json");
@@ -1987,19 +1987,23 @@ async fn jail_reexec_preserves_probe_deadline_and_disables_autowire() {
              done\n\
              printf '%s\\n' \"$@\" > '{argv}'\n\
              printf '%s' \"${{AI_MEMORY_RUN_AUTOWIRE-unset}}\" > '{autowire}'\n\
-             printf '%s' \"${{AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS-unset}}\" > '{deadline}'\n",
+             printf '%s\\n' \"${{AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS-unset}}\" \"${{AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES-unset}}\" > '{probe}'\n",
             help = help.display(),
             caps = capabilities.display(),
             status = status_file.display(),
             argv = fixture.jail_argv.display(),
             autowire = autowire_seen.display(),
-            deadline = deadline_seen.display(),
+            probe = probe_env.display(),
         ),
     );
 
     let (server, _requests, handle) = mock_server().await;
     let config_file = fixture.repo.join("config.toml");
-    fs::write(&config_file, "[run]\nlaunch_probe_timeout_ms = 6000\n").unwrap();
+    fs::write(
+        &config_file,
+        "[run]\nlaunch_probe_timeout_ms = 6000\nlaunch_probe_retries = 2\n",
+    )
+    .unwrap();
     let mut cmd = command(
         &fixture,
         &server,
@@ -2012,7 +2016,8 @@ async fn jail_reexec_preserves_probe_deadline_and_disables_autowire() {
         ],
     );
     cmd.env("AI_MEMORY_AUTH_TOKEN", "aim_jail_token")
-        .env("AI_MEMORY_RUN__LAUNCH_PROBE_TIMEOUT_MS", "2000");
+        .env("AI_MEMORY_RUN__LAUNCH_PROBE_TIMEOUT_MS", "2000")
+        .env("AI_MEMORY_RUN__LAUNCH_PROBE_RETRIES", "0");
     let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
         .await
         .expect("ai-memory run finished")
@@ -2039,16 +2044,19 @@ async fn jail_reexec_preserves_probe_deadline_and_disables_autowire() {
         "false",
         "jailed re-exec must receive AI_MEMORY_RUN_AUTOWIRE=false"
     );
-    assert!(
-        flags
-            .windows(2)
-            .any(|pair| pair == ["--env", "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS"]),
-        "ai-jail must forward the resolved probe deadline: {flags:?}"
-    );
+    for name in [
+        "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+        "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES",
+    ] {
+        assert!(
+            flags.windows(2).any(|pair| pair == ["--env", name]),
+            "ai-jail must forward the resolved {name}: {flags:?}"
+        );
+    }
     assert_eq!(
-        fs::read_to_string(&deadline_seen).unwrap(),
-        "2000",
-        "the host's nested env override must survive re-exec"
+        fs::read_to_string(&probe_env).unwrap(),
+        "2000\n0\n",
+        "the host's nested env overrides must survive re-exec"
     );
     handle.abort();
 }

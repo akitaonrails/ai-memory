@@ -53,6 +53,10 @@ version in [`docs/changelog/`](docs/changelog/):
   file, which `--compact` removes). Root-only on a multi-user server; see
   `docs/lifecycle-ops.md`. (#3279)
 
+- Added opt-in retries for transport failures during the initial managed
+  launch probe. Set `[run] launch_probe_retries` or
+  `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES` to 1 or 2. The default is 0. (#3347)
+
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)

@@ -49,7 +49,7 @@ use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
     ServerEndpoint, ServerProbe, ServerResponseError, augment_connect_error, get_json, post_empty,
-    post_json, post_json_no_content, probe_server_with_timeout,
+    post_json, post_json_no_content, probe_launch_server_with_retries,
 };
 use crate::localization::diagnostic;
 
@@ -946,8 +946,12 @@ async fn run_once_with_wiring(
     // Any HTTP answer counts as reachable, including 404/405 from older servers.
     let require_server = args.require_server || config.run.require_server || project_id.is_some();
     let launch_probe_timeout = Duration::from_millis(config.run.launch_probe_timeout_ms);
-    if let ServerProbe::Unreachable(probe_error) =
-        probe_server_with_timeout(&endpoint, launch_probe_timeout).await
+    if let ServerProbe::Unreachable(probe_error) = probe_launch_server_with_retries(
+        &endpoint,
+        launch_probe_timeout,
+        config.run.launch_probe_retries,
+    )
+    .await
     {
         if require_server {
             // Fail closed exactly like the prepare below would: same
@@ -4458,11 +4462,17 @@ fn jail_resolved_env(config: &Config) -> Vec<(&'static str, String)> {
     if !config.base_path.is_empty() {
         env.push(("AI_MEMORY_BASE_PATH", config.base_path.clone()));
     }
-    // Even the default can be a host override of a mounted config file.
-    env.push((
-        "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
-        config.run.launch_probe_timeout_ms.to_string(),
-    ));
+    // Even the defaults can be host overrides of a mounted config file.
+    env.extend([
+        (
+            "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+            config.run.launch_probe_timeout_ms.to_string(),
+        ),
+        (
+            "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES",
+            config.run.launch_probe_retries.to_string(),
+        ),
+    ]);
     env
 }
 
@@ -8308,6 +8318,7 @@ mod tests {
             ..Config::default()
         };
         config.run.launch_probe_timeout_ms = 4_000;
+        config.run.launch_probe_retries = 2;
         config.auth.adopt_token_file(
             PathBuf::from("/data/auth-tokens/default"),
             "file-token".into(),
@@ -8325,6 +8336,7 @@ mod tests {
                 ("AI_MEMORY_SERVER_URL", "http://memory.lan:49374".to_owned()),
                 ("AI_MEMORY_BASE_PATH", "/memory".to_owned()),
                 ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "4000".to_owned()),
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "2".to_owned()),
             ]
         );
         for (name, _) in &env {
@@ -8459,6 +8471,7 @@ mod tests {
             [
                 ("AI_MEMORY_SERVER_URL", "http://127.0.0.1:49921".to_owned()),
                 ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "2000".to_owned()),
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "0".to_owned()),
             ]
         );
     }
@@ -8470,11 +8483,17 @@ mod tests {
         let env = jail_resolved_env(&config);
         assert_eq!(
             env,
-            [("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "2000".to_owned())]
+            [
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "2000".to_owned()),
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "0".to_owned()),
+            ]
         );
         assert_eq!(
             jail_forwarded_names(&config, &env),
-            ["AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS"]
+            [
+                "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+                "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES"
+            ]
         );
     }
 
