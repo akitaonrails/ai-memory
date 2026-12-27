@@ -172,6 +172,17 @@ fn event_ledger_or_log_metadata(abs: &Path) -> WikiResult<Option<std::fs::Metada
     Ok(Some(metadata))
 }
 
+/// Count one ledger line's matches into `found` and return its redacted
+/// form, or `None` when the sanitizer leaves it unchanged.
+fn rescrub_line(sanitizer: &Sanitizer, found: &mut FileRescrub, line: &str) -> Option<String> {
+    let (new, kinds) = ai_memory_store::rescrub_text(sanitizer, line)?;
+    found.lines += 1;
+    for (kind, n) in kinds {
+        *found.kinds.entry(kind).or_insert(0) += n;
+    }
+    Some(new)
+}
+
 /// Feed each line of `abs` (without its line break) to `visit`, read-only.
 fn scan_lines(abs: &Path, visit: &mut impl FnMut(&str) -> Option<String>) -> WikiResult<()> {
     use std::io::BufRead as _;
@@ -2858,17 +2869,21 @@ impl Wiki {
     /// Each entry is one line, so a line is the unit scrubbed. The rewrite
     /// holds the lock every ledger append takes (see
     /// `GitAdapter::rewrite_lines_checked`), so no event is lost to it.
-    /// Returns one entry per ledger with at least one matching line.
+    /// Returns one entry per ledger with at least one matching line, paired
+    /// with whether it was rewritten. A ledger whose rewrite fails is still
+    /// listed, with `false` and its matches counted again from the file, and
+    /// the other ledgers are still rewritten: a failure must reach the report,
+    /// never drop the file from it.
     ///
     /// # Errors
     /// [`WikiError::Confinement`] when the project tree crosses a symbolic
-    /// link, or [`WikiError::Io`] when a ledger cannot be read or replaced.
+    /// link, or [`WikiError::Io`] when a ledger cannot be read.
     pub async fn rescrub_event_ledgers(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         apply: bool,
-    ) -> WikiResult<Vec<FileRescrub>> {
+    ) -> WikiResult<Vec<(FileRescrub, bool)>> {
         let mut names: Vec<String> = self
             .list_event_ledgers(workspace_id, project_id)?
             .into_iter()
@@ -2883,33 +2898,37 @@ impl Wiki {
             let abs = root.join(&name);
             let sanitizer = self.sanitizer.clone();
             let git = self.git.clone();
-            let found = tokio::task::spawn_blocking(move || -> WikiResult<FileRescrub> {
+            let found = tokio::task::spawn_blocking(move || -> WikiResult<(FileRescrub, bool)> {
                 let mut found = FileRescrub {
                     path: name,
                     ..FileRescrub::default()
                 };
-                let mut scrub = |line: &str| {
-                    let (new, kinds) = ai_memory_store::rescrub_text(&sanitizer, line)?;
-                    found.lines += 1;
-                    for (kind, n) in kinds {
-                        *found.kinds.entry(kind).or_insert(0) += n;
-                    }
-                    Some(new)
-                };
                 if apply {
-                    git.rewrite_lines_checked(
+                    let rewritten = git.rewrite_lines_checked(
                         &abs,
                         |path| matches!(event_ledger_or_log_metadata(path), Ok(Some(_))),
-                        &mut scrub,
-                    )?;
-                } else {
-                    scan_lines(&abs, &mut scrub)?;
+                        |line| rescrub_line(&sanitizer, &mut found, line),
+                    );
+                    match rewritten {
+                        Ok(_) => return Ok((found, true)),
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                path = %found.path,
+                                "redact: event ledger rewrite failed"
+                            );
+                            // What the failed attempt counted may be partial.
+                            found.lines = 0;
+                            found.kinds.clear();
+                        }
+                    }
                 }
-                Ok(found)
+                scan_lines(&abs, &mut |line| rescrub_line(&sanitizer, &mut found, line))?;
+                Ok((found, false))
             })
             .await
             .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
-            if found.lines > 0 {
+            if found.0.lines > 0 {
                 out.push(found);
             }
         }

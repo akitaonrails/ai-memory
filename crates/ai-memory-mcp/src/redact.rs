@@ -524,10 +524,7 @@ impl Run<'_> {
                     .rescrub_auto_improve_sidecars(ws, proj, apply)
                     .await
             } else {
-                self.wiki
-                    .rescrub_event_ledgers(ws, proj, apply)
-                    .await
-                    .map(|files: Vec<_>| files.into_iter().map(|f| (f, apply)).collect())
+                self.wiki.rescrub_event_ledgers(ws, proj, apply).await
             };
             let found: Vec<(ai_memory_wiki::FileRescrub, bool)> = match found {
                 Ok(found) => found,

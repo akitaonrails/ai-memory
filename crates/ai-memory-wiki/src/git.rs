@@ -1195,6 +1195,11 @@ impl GitAdapter {
             }
             out.flush()?;
         }
+        // Close the source before replacing it: Windows refuses to rename
+        // over a file this process still holds open (`ERROR_ACCESS_DENIED`,
+        // which no retry outlasts), so keeping it open until the end of the
+        // function made every apply fail there (#3279).
+        drop(reader);
         if changed == 0 {
             return Ok(Some(0));
         }

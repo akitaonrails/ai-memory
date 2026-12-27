@@ -100,12 +100,12 @@ async fn ledgers_are_previewed_then_rewritten_line_by_line_and_nothing_else_is_t
         .rescrub_event_ledgers(fx.ws, fx.proj, false)
         .await
         .unwrap();
-    let names: Vec<&str> = preview.iter().map(|f| f.path.as_str()).collect();
+    let names: Vec<&str> = preview.iter().map(|(f, _)| f.path.as_str()).collect();
     assert_eq!(names, vec!["log-2025-01.md", "log.md"]);
     assert!(
         preview
             .iter()
-            .all(|f| f.lines == 1 && f.kinds["custom"] == 1)
+            .all(|(f, rewritten)| f.lines == 1 && f.kinds["custom"] == 1 && !rewritten)
     );
     assert_eq!(
         std::fs::read_to_string(&rotated).unwrap(),
@@ -118,7 +118,16 @@ async fn ledgers_are_previewed_then_rewritten_line_by_line_and_nothing_else_is_t
         .rescrub_event_ledgers(fx.ws, fx.proj, true)
         .await
         .unwrap();
-    assert_eq!(applied, preview, "apply reports what the preview found");
+    let applied_files: Vec<&FileRescrub> = applied.iter().map(|(f, _)| f).collect();
+    let preview_files: Vec<&FileRescrub> = preview.iter().map(|(f, _)| f).collect();
+    assert_eq!(
+        applied_files, preview_files,
+        "apply reports what the preview found"
+    );
+    assert!(
+        applied.iter().all(|(_, rewritten)| *rewritten),
+        "{applied:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(&rotated).unwrap(),
         ledger(&["clean before", "export K=[REDACTED:custom]", "clean after"]),
@@ -146,7 +155,7 @@ async fn ledgers_are_previewed_then_rewritten_line_by_line_and_nothing_else_is_t
             .unwrap()
             .ends_with("| late\n")
     );
-    let rerun: Vec<FileRescrub> = fx
+    let rerun: Vec<(FileRescrub, bool)> = fx
         .after
         .rescrub_event_ledgers(fx.ws, fx.proj, true)
         .await
@@ -268,7 +277,7 @@ async fn a_line_with_invalid_utf8_is_still_scanned_and_redacted() {
         .await
         .unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].lines, 1);
+    assert_eq!(found[0].0.lines, 1);
 
     fx.after
         .rescrub_event_ledgers(fx.ws, fx.proj, true)
@@ -299,4 +308,57 @@ async fn a_line_with_invalid_utf8_is_still_scanned_and_redacted() {
         scan.paths.iter().any(|p| p.ends_with("notes.md")),
         "{scan:?}"
     );
+}
+
+/// A ledger whose rewrite fails stays in the result, marked not rewritten
+/// with its matches counted, and the call still succeeds: the failure has to
+/// reach the report. On Windows CI the rewrite failed this way for every
+/// ledger (#3279), and the error took the project's whole file list with it,
+/// so the ledger silently vanished from the report.
+#[tokio::test]
+async fn a_ledger_whose_rewrite_fails_is_reported_not_rewritten() {
+    let fx = fixture().await;
+    let text = ledger(&["clean", &format!("export K={CANARY}")]);
+    let path = put(&fx, fx.proj, "log-2025-01.md", &text);
+    let dir = fx.before.project_root(fx.ws, fx.proj);
+
+    // Make the replace fail: on Unix the staging file cannot be created in a
+    // read-only directory; on Windows a handle that does not share delete
+    // blocks the rename over the ledger.
+    #[cfg(unix)]
+    let original = std::fs::metadata(&dir).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&dir, locked).unwrap();
+    }
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001 | 0x0000_0002) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(&path)
+            .unwrap()
+    };
+    // Root ignores directory permissions: there is nothing to provoke.
+    let provoked = tempfile::tempfile_in(&dir).is_err();
+    let result = fx.after.rescrub_event_ledgers(fx.ws, fx.proj, true).await;
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, original).unwrap();
+    #[cfg(windows)]
+    drop(lock);
+    if !provoked && cfg!(unix) {
+        return;
+    }
+
+    let found = result.expect("a failed rewrite is reported, not raised");
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (file, rewritten) = &found[0];
+    assert_eq!(file.path, "log-2025-01.md");
+    assert!(!rewritten, "{found:?}");
+    assert_eq!(file.lines, 1);
+    assert_eq!(file.kinds["custom"], 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 }

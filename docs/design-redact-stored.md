@@ -205,6 +205,10 @@ that same lock (`rewrite_lines_checked`), into a tempfile in the same
 directory that replaces the file only when a line changed, so an append
 cannot be lost between the read and the rename. Only a file whose content
 passes the shared ledger gate is touched, and a symlink is never followed.
+The source file is closed before the replace, because Windows will not
+rename over a file the process still has open. A ledger whose rewrite fails
+stays in `files` with `rewritten: false`. Its matches are counted again from
+the file, and the run goes on to the other ledgers.
 
 Plain-text columns go through `Sanitizer::scrub`. JSON columns go through
 `Sanitizer::scrub_json` on the parsed value, so a key-and-value rule such as
