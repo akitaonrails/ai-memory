@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed footnote links in the web UI jumping to a heading with the same ID.
-  The heading keeps its anchor and each reference reaches its footnote.
+  The heading keeps its anchor and each reference reaches its footnote. (#3312)
 
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
