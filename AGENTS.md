@@ -208,22 +208,24 @@ is in [`docs/development.md`](docs/development.md#repository-layout).
 
 ## Build and test commands
 
-Rust edition 2024, toolchain 1.95 (`rust-toolchain.toml`). The build is
-self-contained (bundled SQLite, vendored libgit2, vendored Tailwind CSS), so
-no command below needs an environment variable. Iterate with the everyday
-tier; run the full gate once before handing work off.
+Rust edition 2024 and 1.95 are pinned. Builds bundle SQLite, libgit2, and
+Tailwind; commands need no env vars. Iterate with the everyday tier; run the
+full gate before handoff.
+
+In mise `[env]`, set `tools = true` when an `exec()` template calls a
+mise-managed tool; otherwise it may resolve empty.
 
 ```bash
 # Everyday loop (nextest: `cargo install cargo-nextest --locked`).
-cargo t                        # every shipped crate: 11 test binaries, ~20s warm
-cargo t -p ai-memory-store     # one crate: builds only its binary, ~5s
-cargo t -E 'test(/purge/)'     # one topic (still builds everything)
+cargo t                        # 11 shipped-crate test binaries, ~20s warm
+cargo t -p ai-memory-store     # one crate; only its binary, ~5s
+cargo t -E 'test(/purge/)'     # one topic (still builds all)
 
 # Before claiming a change is ready: the gates CI and bin/release enforce.
 cargo fmt --all -- --check
 git diff --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo tf                       # whole workspace, every test, slow tier included
+cargo tf                       # workspace, all tests including slow tier
 cargo deny check               # dependency policy (if installed)
 ```
 
