@@ -22,6 +22,22 @@ version in [`docs/changelog/`](docs/changelog/):
   also runs on `windows-11-arm`. `docs/windows.md` explains how to move an
   emulated x86_64 install to the native build. (#3139)
 
+- Added `ai-memory redact --rescrub` (`POST /admin/redact`), which applies the
+  server's current sanitizer rules to text already stored, so a credential
+  captured before a rule existed can be removed without deleting the page,
+  session or project that holds it. It previews by default, listing counts per
+  table, redaction kinds, ids and paths but never the value, and rewrites only
+  with `--confirm`. It covers every stored text column (a schema test fails on
+  a new one that is neither covered nor excluded with a reason), every page
+  version, hook event ledgers and pending proposal files: live pages get a new
+  version through the wiki, older versions are redacted in place.
+  `--value-stdin` also removes one exact value no rule matches, read from a
+  pipe and never echoed, logged or audited; it needs the root bearer on every
+  install. Each applied run writes one audit-log row. After an apply the command scans again and exits 3 while a copy may
+  remain (matches left, wiki git history, managed-run transcript segments, or
+  old bytes in the database file, which `--compact` removes). Root-only on a
+  multi-user server; see `docs/lifecycle-ops.md`. (#3279)
+
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)

@@ -25,6 +25,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | passagem do livro-razão de eventos no `forget-sweep` (`[decay] ledger_retention_months`) | ✅ sim | *arquivos* antigos do livro-razão de eventos de hooks (`log-YYYY-MM.md`) do disco, nada no banco de dados | nenhum comando do ai-memory restaura um livro-razão (`restore-page` restaura apenas páginas); o conteúdo permanece no histórico do git da wiki quando um ponto de verificação o capturou, recuperável com git simples até que o repositório seja compactado | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `ledgers_prunable` e `ledger_bytes_prunable`. Online por meio da API de administração. Apenas um arquivo cujo nome seja `log-YYYY-MM.md` **e** cujo conteúdo comece com uma entrada de hook do livro-razão se qualifica; `log.md`, o mês atual e o mês anterior nunca são excluídos, qualquer que seja a configuração. Cada remoção consulta a cadeia de admissão bloqueante (operação `delete_event_ledger`); um webhook com política `reject` mantém o arquivo e o relatório o contabiliza em `ledgers_undeleted`. |
 | passagem de ferramentas de chamadas de token no `forget-sweep` (`[decay] token_call_tool_retention_days`) | ✅ sim | linhas de referência de ferramentas (`token_call_tools`) de chamadas antigas em sessões encerradas; `token_calls` e os totais em `session_usage` permanecem intactos | não | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `token_call_tools_prunable`. Poda apenas sessões encerradas no espaço de trabalho/projeto selecionado, em transações limitadas por `observation_prune_batch`. |
 | `reclaim-ledger-versions` | ✅ sim | apenas *versões* de página do livro-razão substituídas anteriores à #660 | não (a versão mais recente da página permanece) | Simulação (dry-run) por padrão; precisa de `--confirm` para excluir. Online por meio do ator escritor, seguro junto ao escritor ativo. Filtrado por conteúdo: apenas versões não recentes e que não sejam de declínio de `log.md`/`log-YYYY-MM.md` cujo corpo comece com uma entrada de hook do livro-razão são removidas; uma página real que apenas compartilha o nome não é tocada. `--compact` adicionalmente reconstrói o FTS e executa `VACUUM` para recuperar os bytes liberados. |
+| `redact --rescrub [--confirm] [--compact] [--value-stdin]` / `POST /admin/redact` | ✅ sim | nenhuma linha ou página é excluída (exceto entidades que coincidem); o texto de credencial que o sanitizador atual, ou um valor passado por pipe, reconhece é substituído por `[REDACTED:<tipo>]` em toda coluna de texto armazenada, em toda versão de página, nos livros-razão de hooks e nos arquivos de propostas | não | Pré-visualização por padrão; `--confirm` grava. O histórico bruto e o histórico de páginas são regravados no lugar em lotes do escritor; páginas ativas ganham uma nova versão pela wiki e um ponto de verificação git. O histórico git e os segmentos de execuções gerenciadas são varridos, não regravados; sai com código 3 enquanto uma cópia puder restar. Exclusivo de root em modo multiusuário; `--value-stdin` sempre exclusivo de root. Veja [`redact`](#redact). |
 | `compact --confirm` / `POST /admin/compact` | ✅ sim | não (recupera apenas páginas livres do SQLite) | n/a | Reconstrói índices FTS5, executa `VACUUM` sob bloqueio exclusivo do escritor e faz ponto de verificação do `-wal`. `POST /admin/compact` aceita `"background": true` (`202` com tarefa de slot único consultada via `GET /admin/compact`: `idle`, `running`, `succeeded`, `failed`). Exclusivo de root em modo multiusuário. |
 | `delete-page --path <P> [--dry-run]` | ✅ sim | uma página markdown atual e suas versões no SQLite | sim (via `restore-page` / `memory_restore_page`) | Exclui uma página via `POST /admin/delete-page`. `--dry-run` valida o caminho e resolve `(workspace, project)` localmente, imprimindo o que seria excluído sem contatar o servidor. |
 | `checkpoints` | ✅ sim | não | n/a | Lista os pontos de verificação recentes do git da wiki. Somente leitura. |
@@ -1007,6 +1008,114 @@ anulado em vez de excluído em cascata, de modo que a página sobrevivente perma
 exclusão lógica por si só não reduz o arquivo: passe `--compact` para reconstruir o
 índice FTS e executar `VACUUM`. `--drop-latest` (também filtrado por conteúdo) recupera
 adicionalmente a versão mais recente do livro-razão quando você não precisa mais do livro-razão na wiki. A pré-visualização e o relatório confirmado contabilizam caminhos distintos selecionados e separam versões substituídas de cabeças ativas.
+
+### `redact`
+
+```bash
+# Pré-visualização: onde as regras atuais do sanitizador coincidem com texto armazenado. Não muda nada.
+ai-memory redact --rescrub
+ai-memory redact --rescrub --workspace default --project my-app
+# Aplicar e devolver os bytes antigos ao sistema de arquivos na mesma requisição:
+ai-memory redact --rescrub --confirm --compact
+# Um valor exato que nenhuma regra reconhece, passado por pipe (exige o bearer root):
+pass show old/db-password | ai-memory redact --rescrub --value-stdin
+pass show old/db-password | ai-memory redact --rescrub --value-stdin --confirm --compact
+```
+
+Uma regra do sanitizador só se aplica ao texto no momento da captura. Quando uma
+credencial foi armazenada antes de a regra existir (uma regra embutida adicionada
+numa atualização, ou uma entrada de `[sanitize].extra_patterns` que você acrescenta
+depois de um vazamento), `redact --rescrub` reaplica as regras atuais do servidor
+ao que já está armazenado (#3279). O design está em
+[`design-redact-stored.md`](../design-redact-stored.md).
+
+Ele cobre toda coluna de texto armazenada que uma credencial pode alcançar:
+observações (incluindo dados de extensão e caminhos de arquivo), handoffs,
+mensagens entre agentes (o escopo de um projeto cobre a caixa de entrada e a de
+saída), eventos de transcrição de workstreams, nomes e diretórios de sessões,
+histórico de recuperação, o log de auditoria, candidatos de perfil, execuções e
+propostas de auto-aprimoramento, progresso de consolidação, feedback de páginas e
+toda versão de página. Também regrava os livros-razão de eventos de hooks
+(`log.md`, `log-YYYY-MM.md`) e renderiza de novo os arquivos de propostas
+pendentes. Um teste do store falha quando uma nova coluna de texto não é
+percorrida nem excluída com um motivo, então uma tabela futura não escapa. A
+pré-visualização lista contagens por tabela, os tipos de redação e onde estão:
+ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado.
+
+- **Páginas ativas** são lidas do arquivo markdown e regravadas pela wiki, então
+  cada uma ganha uma nova versão, mantém sua classe de confiança e é embutida de
+  novo quando há um embedder configurado. Segue um ponto de verificação git. Uma
+  página alterada entre a varredura e a gravação é relatada como pulada; rode o
+  comando de novo.
+- **Versões substituídas são regravadas no lugar.** Do contrário,
+  `restore-page` poderia tornar uma versão antiga atual e trazer a credencial de
+  volta. Cada versão mantém seu id e sua posição na cadeia; só o texto encontrado
+  muda, o hash do corpo é recalculado e os vetores armazenados são descartados.
+  É uma exceção deliberada a "uma gravação divergente substitui, nunca destrói"
+  (invariante 16): nenhuma versão se perde, só a credencial dentro dela.
+- **Entidades** cujo nome coincide são excluídas; a próxima consolidação
+  reconstrói o que as páginas ainda sustentam.
+- **Propostas.** A linha de uma proposta pendente é redigida, o hash do corpo é
+  recalculado e o arquivo da proposta é renderizado de novo. Uma proposta cuja
+  página-alvo foi redigida na mesma execução falha na verificação de alvo
+  desatualizado ao ser aprovada: gere-a de novo.
+- **Lotes e recuperação.** Cada lote de até 256 linhas é uma transação do
+  escritor, então as capturas continuam entre lotes, e os índices FTS e CJK mudam
+  junto com as linhas. Uma execução interrompida deixa redigido cada lote
+  concluído; rodar de novo termina o resto. Uma segunda execução completa não
+  relata nada.
+- **Allowlists.** `[sanitize].allowlist` se aplica. Uma página gravada com
+  `write-page --allow-text` não fica registrada como revisada, então a
+  pré-visualização vai listá-la; passe as mesmas entradas de `--allow-text` para
+  manter esse texto (exige o bearer root) ou acrescente-as à allowlist.
+- **`--value-stdin`** remove também um valor exato, como `[REDACTED:literal]`,
+  antes de qualquer regra e de qualquer entrada de allowlist. Ele é lido só da
+  entrada padrão, nunca de um argumento, e um terminal é recusado para que o
+  valor nunca apareça na tela. Deve ser uma linha de 8 a 4096 bytes sem espaços
+  em volta, e não pode conter `[`, `]` nem a palavra `REDACTED`, nem ser parte
+  de um marcador `[REDACTED:<tipo>]`, para nunca corromper os marcadores já
+  armazenados. Exige o bearer root em qualquer instalação e nunca é registrado
+  em log, gravado no log de auditoria nem impresso no relatório.
+- **Auditoria.** Cada execução aplicada grava uma linha em `audit_log` (op
+  `redact_rescrub`): o ator, o escopo, se um valor foi usado, as contagens e os
+  códigos de `incomplete`. Nunca o valor nem o `--allow-text`.
+- **Gravações concorrentes.** As linhas são varridas num leitor e gravadas com
+  compare-and-set, então uma linha que mudou no meio do caminho é pulada
+  (`rows_skipped`) em vez de sobrescrita; rode o comando de novo. Um cliente que
+  desconecta não interrompe uma execução já iniciada.
+
+**Código de saída.** Depois de aplicar, o comando varre tudo de novo na mesma
+requisição e relata o que restou. Sai com 0 quando nada que o servidor enxerga
+ainda coincide com as regras dele ou com o valor (uma cópia guardada codificada
+ou dividida não é reconhecida), 3 quando uma cópia pode restar e 1 em caso de
+erro.
+Os códigos de `incomplete` no relatório dizem por quê:
+
+| Código | O que fazer |
+|---|---|
+| `matches_found` | a pré-visualização encontrou ocorrências: rode com `--confirm` |
+| `matches_remain` | algumas ficaram (uma página mudou ou o arquivo faltava): rode de novo |
+| `git_history` | commits antigos da wiki contêm o texto: veja abaixo |
+| `git_history_unscanned` | a varredura do histórico parou em 100.000 commits ou falhou |
+| `raw_segments` | um segmento de transcrição de execução gerenciada em `raw/` coincide: veja abaixo |
+| `free_pages` | linhas regravadas deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
+
+O que ele varre mas não regrava, e o que continua sendo com você:
+
+- **Troque a credencial.** A redação remove cópias; não torna seguro um valor
+  vazado.
+- **Histórico git da wiki.** Cada commit anterior mantém o texto antigo; o
+  relatório lista os caminhos. Reescrever o histórico quebra todo clone, então a
+  decisão é sua: pare o servidor, faça um `backup` e use
+  `git filter-repo --replace-text` em `<data-dir>/wiki` do jeito que
+  [a seção dos livros-razão](#livros-razão-de-eventos-de-hooks-não-estão-no-histórico-git-da-wiki)
+  descreve.
+- **Segmentos de transcrição de execuções gerenciadas**
+  (`raw/workstreams/<id>/segments/`). São gravados fora da wiki, nomeados pelo
+  hash dos seus bytes e nunca lidos de volta; os eventos indexados deles são
+  redigidos. O relatório lista os segmentos que coincidem. Exclua-os enquanto
+  nenhum `ai-memory run` estiver ativo.
+- **Cópias fora do diretório de dados**: backups, spools de clientes, logs.
 
 ### Varredura do livro-razão de eventos (`forget-sweep`, opcional)
 

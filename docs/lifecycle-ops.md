@@ -25,6 +25,7 @@ on a homelab box where mistakes are harder to undo.
 | `forget-sweep` event-ledger pass (`[decay] ledger_retention_months`) | ✅ yes | old hook event ledger *files* (`log-YYYY-MM.md`) from disk, nothing in the database | no ai-memory command restores a ledger (`restore-page` restores pages only); the content stays in the wiki's git history when a checkpoint captured it, recoverable with plain git until the repository is compacted | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `ledgers_prunable` and `ledger_bytes_prunable`. Online through the admin API. Only a file whose name is `log-YYYY-MM.md` **and** whose content opens with a ledger hook entry qualifies; `log.md`, the current month and the previous month are never deleted, whatever the setting. Each removal consults the blocking admission chain (`delete_event_ledger` op); a `reject`-policy webhook keeps the file and the report counts it in `ledgers_undeleted`. |
 | `forget-sweep` token-call tool pass (`[decay] token_call_tool_retention_days`) | ✅ yes | tool reference rows (`token_call_tools`) of old calls in closed sessions; `token_calls` and `session_usage` totals stay intact | no | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `token_call_tools_prunable`. Prunes only closed sessions in the selected workspace/project in bounded `observation_prune_batch` transactions. |
 | `reclaim-ledger-versions` | ✅ yes | superseded pre-#660 ledger page *versions* only | no (the latest page version stays) | Dry-run by default; needs `--confirm` to delete. Online through the writer actor, safe alongside the live writer. Content-gated: only non-latest, non-decay `log.md`/`log-YYYY-MM.md` versions whose body opens with a ledger hook entry are removed; a real page that merely shares the name is untouched. `--compact` additionally rebuilds FTS and `VACUUM`s to reclaim the freed bytes. |
+| `redact --rescrub [--confirm] [--compact] [--value-stdin]` / `POST /admin/redact` | ✅ yes | no rows or pages are deleted (matching entities excepted); credential text the current sanitizer, or one piped value, matches is replaced by `[REDACTED:<kind>]` in every stored text column, every page version, hook ledgers and proposal sidecars | no | Preview by default; `--confirm` writes. Raw history and page history are rewritten in place in writer batches; live pages get a new version through the wiki and one git checkpoint. Git history and managed-run segments are scanned, not rewritten; exit 3 while a copy may remain. Root-only on a multi-user server; `--value-stdin` root-only always. See [`redact`](#redact). |
 | `compact --confirm` / `POST /admin/compact` | ✅ yes | no (reclaims free SQLite pages only) | n/a | Rebuilds FTS5 indexes, runs `VACUUM` under an exclusive writer lock, and checkpoints `-wal`. `POST /admin/compact` accepts `"background": true` (`202` with a single-slot job polled via `GET /admin/compact`: `idle`, `running`, `succeeded`, `failed`). Root-only in multi-user mode. |
 | `delete-page --path <P> [--dry-run]` | ✅ yes | one current markdown page and its SQLite versions | yes (via `restore-page` / `memory_restore_page`) | Deletes one page through `POST /admin/delete-page`. `--dry-run` validates the path and resolves `(workspace, project)` locally, printing what would be deleted without contacting the server. |
 | `checkpoints` | ✅ yes | no | n/a | Lists recent wiki git checkpoints. Read-only. |
@@ -1036,6 +1037,108 @@ FTS index and `VACUUM`. `--drop-latest` (also content-gated) additionally
 reclaims the latest ledger version when you no longer need the in-wiki ledger at
 all. The preview and confirmed report count distinct selected paths and separate
 superseded versions from live heads.
+
+### `redact`
+
+```bash
+# Preview: where the current sanitizer rules match stored text. Changes nothing.
+ai-memory redact --rescrub
+ai-memory redact --rescrub --workspace default --project my-app
+# Apply, and return the old bytes to the filesystem in the same request:
+ai-memory redact --rescrub --confirm --compact
+# One exact value no rule matches, piped in (root bearer required):
+pass show old/db-password | ai-memory redact --rescrub --value-stdin
+pass show old/db-password | ai-memory redact --rescrub --value-stdin --confirm --compact
+```
+
+A sanitizer rule only applies to text as it is captured. When a credential was
+stored before a rule existed (a built-in rule added in an upgrade, or an
+`[sanitize].extra_patterns` entry you add after a leak), `redact --rescrub`
+re-applies the server's current rules to what is already stored (#3279). The
+design is in [`design-redact-stored.md`](design-redact-stored.md).
+
+It covers every stored text column a credential can reach: observations
+(including their extension data and file paths), handoffs, agent messages (a
+project's scope covers its inbox and its outbox), workstream transcript events,
+session names and working directories, retrieval history, the audit log,
+profile candidates, auto-improve runs and proposals, consolidation progress,
+page feedback, and every page version. It also rewrites the hook event ledgers
+(`log.md`, `log-YYYY-MM.md`) and re-renders pending proposal sidecars. A store
+test fails when a new text column is neither walked nor excluded with a reason,
+so a future table cannot escape it. The preview lists counts per table, the
+kinds of redaction, and where they are: ids and page or file paths. It never
+prints the matched text.
+
+- **Live pages** are read from their markdown file and written back through the
+  wiki, so each gets a new version, keeps its trust class, and is embedded again
+  when an embedder is configured. One git checkpoint follows. A page changed
+  between the scan and the write is reported as skipped; run the command again.
+- **Superseded versions are rewritten in place.** Otherwise `restore-page`
+  could make an old version current and bring the credential back. Each version
+  keeps its id and its place in the chain; only the matched text changes, its
+  body hash is recomputed and its stored vectors are dropped. This is a
+  deliberate exception to "a divergent write supersedes, never destroys"
+  (invariant #16): no version is lost, only the credential inside it.
+- **Entities** whose name matches are deleted; the next consolidation rebuilds
+  what the pages still support.
+- **Proposals.** A pending proposal's row is redacted, its body hash
+  recomputed, and its sidecar re-rendered. One whose target page was redacted
+  in the same run fails its stale-target check at approval: regenerate it.
+- **Batches and recovery.** Each batch of up to 256 rows is one writer
+  transaction, so captures keep flowing between batches, and the FTS and CJK
+  indexes change with the rows. A run that stops part way leaves every finished
+  batch redacted; running it again finishes the rest. A second complete run
+  reports nothing.
+- **Allowlists.** `[sanitize].allowlist` applies. A page you wrote with
+  `write-page --allow-text` is not remembered as reviewed, so the preview will
+  list it; pass the same `--allow-text` entries to keep that text (root bearer
+  required), or add them to the allowlist.
+- **`--value-stdin`** removes one exact value as well, as `[REDACTED:literal]`,
+  ahead of every rule and every allowlist entry. It is read from standard input
+  only, never from an argument, and a terminal is refused so it is never
+  echoed. It must be one line of 8 to 4096 bytes without surrounding spaces,
+  and may not hold `[`, `]` or the word `REDACTED`, or be part of a
+  `[REDACTED:<kind>]` marker, so it can never corrupt the markers already
+  stored. It needs the root bearer on every install, and it is never logged,
+  stored in the audit log or printed in the report.
+- **Audit.** Each applied run writes one `audit_log` row (op
+  `redact_rescrub`): the actor, the scope, whether a value was used, the
+  counts and the `incomplete` codes. Never the value or `--allow-text`.
+- **Concurrent writes.** Rows are scrubbed on a reader and written with a
+  compare-and-set, so a row that changed meanwhile is skipped (`rows_skipped`)
+  rather than overwritten; run the command again. A client that disconnects
+  does not stop a run that has started.
+
+**Exit status.** After an apply the command scans everything again in the same
+request and reports what is left. It exits 0 when nothing the server can see
+still matches its rules or the value (a copy stored encoded or split is not
+recognized), 3 when a copy may remain, and 1 on an error. The report's
+`incomplete` codes say why:
+
+| Code | What to do |
+|---|---|
+| `matches_found` | a preview found matches: run it with `--confirm` |
+| `matches_remain` | some were left (a page changed or its file was missing): run it again |
+| `git_history` | old wiki commits hold the text: see below |
+| `git_history_unscanned` | the history scan stopped at 100,000 commits or failed |
+| `raw_segments` | a managed-run transcript segment under `raw/` matches: see below |
+| `free_pages` | rewritten rows left old bytes in the database file: pass `--compact`, or run `ai-memory compact --confirm` |
+
+What it scans but does not rewrite, and what is still yours to do:
+
+- **Rotate the credential.** Redaction removes copies; it does not make a
+  leaked value safe.
+- **Wiki git history.** Every earlier commit keeps the old text; the report
+  lists the paths. Rewriting history breaks every clone, so it is your call:
+  stop the server, take a `backup`, and use `git filter-repo --replace-text`
+  on `<data-dir>/wiki` the way
+  [the ledger section](#hook-event-ledgers-are-not-in-the-wikis-git-history)
+  describes for ledgers.
+- **Managed-run transcript segments** (`raw/workstreams/<id>/segments/`). They
+  are written outside the wiki, named by the hash of their bytes, and never
+  read back; their indexed events are redacted. The report lists the segments
+  that match. Delete them while no `ai-memory run` is active.
+- **Copies outside the data directory**: backups, client spools, logs.
 
 ### Event-ledger sweep (`forget-sweep`, opt-in)
 

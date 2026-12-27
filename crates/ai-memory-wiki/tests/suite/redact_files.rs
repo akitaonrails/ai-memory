@@ -1,0 +1,302 @@
+//! The wiki half of `redact --rescrub` (#3279): hook event ledgers, which
+//! have no index row and no git copy, are rewritten line by line in place;
+//! the git history is only scanned, so the report can say where old text
+//! still lives.
+//!
+//! The canary goes in through a wiki whose sanitizer does not know it and is
+//! found by one carrying a new `extra_patterns` rule, the upgrade an operator
+//! makes after a leak.
+
+use ai_memory_core::{
+    ActorContext, PagePath, ProjectId, SanitizeConfig, Sanitizer, Tier, WorkspaceId,
+};
+use ai_memory_store::Store;
+use ai_memory_wiki::{FileRescrub, Wiki, WritePageRequest};
+use tempfile::TempDir;
+
+const CANARY: &str = "CANARY-legacy-0123456789";
+
+struct Fixture {
+    _tmp: TempDir,
+    /// Captures as-is: it does not know the canary.
+    before: Wiki,
+    /// The same wiki after the rule was added.
+    after: Wiki,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    other: ProjectId,
+}
+
+async fn fixture() -> Fixture {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "a", None)
+        .await
+        .unwrap();
+    let other = store
+        .writer
+        .get_or_create_project(ws, "b", None)
+        .await
+        .unwrap();
+    let before = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+    let rule = Sanitizer::new(&SanitizeConfig {
+        extra_patterns: vec!["CANARY-[a-z]+-[0-9]+".into()],
+        allowlist: Vec::new(),
+    })
+    .unwrap();
+    let after = before.clone().with_sanitizer(rule);
+    for project in [proj, other] {
+        std::fs::create_dir_all(before.project_root(ws, project)).unwrap();
+    }
+    Fixture {
+        _tmp: tmp,
+        before,
+        after,
+        ws,
+        proj,
+        other,
+    }
+}
+
+fn put(fx: &Fixture, project: ProjectId, name: &str, body: &str) -> std::path::PathBuf {
+    let path = fx.before.project_root(fx.ws, project).join(name);
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn ledger(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("## [2025-01-03T10:00:00Z] user-prompt | {line}\n"))
+        .collect()
+}
+
+#[tokio::test]
+async fn ledgers_are_previewed_then_rewritten_line_by_line_and_nothing_else_is_touched() {
+    let fx = fixture().await;
+    let rotated = put(
+        &fx,
+        fx.proj,
+        "log-2025-01.md",
+        &ledger(&["clean before", &format!("export K={CANARY}"), "clean after"]),
+    );
+    let unrotated = put(&fx, fx.proj, "log.md", &ledger(&[&format!("k {CANARY}")]));
+    // Named like a ledger, but prose: not a ledger, so never rewritten here.
+    let prose_text = format!("# Notes\n\nmentions {CANARY}\n");
+    let prose = put(&fx, fx.proj, "log-2025-02.md", &prose_text);
+    let foreign_text = ledger(&[&format!("other {CANARY}")]);
+    let foreign = put(&fx, fx.other, "log-2025-01.md", &foreign_text);
+    let rotated_before = std::fs::read_to_string(&rotated).unwrap();
+
+    let preview = fx
+        .after
+        .rescrub_event_ledgers(fx.ws, fx.proj, false)
+        .await
+        .unwrap();
+    let names: Vec<&str> = preview.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names, vec!["log-2025-01.md", "log.md"]);
+    assert!(
+        preview
+            .iter()
+            .all(|f| f.lines == 1 && f.kinds["custom"] == 1)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&rotated).unwrap(),
+        rotated_before,
+        "a preview must not write"
+    );
+
+    let applied = fx
+        .after
+        .rescrub_event_ledgers(fx.ws, fx.proj, true)
+        .await
+        .unwrap();
+    assert_eq!(applied, preview, "apply reports what the preview found");
+    assert_eq!(
+        std::fs::read_to_string(&rotated).unwrap(),
+        ledger(&["clean before", "export K=[REDACTED:custom]", "clean after"]),
+        "only the matching line changes, byte for byte"
+    );
+    assert!(
+        !std::fs::read_to_string(&unrotated)
+            .unwrap()
+            .contains(CANARY)
+    );
+    assert_eq!(std::fs::read_to_string(&prose).unwrap(), prose_text);
+    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), foreign_text);
+
+    // An append after the rewrite lands in the rewritten file.
+    fx.before
+        .append_under_project(
+            fx.ws,
+            fx.proj,
+            "log-2025-01.md",
+            b"## [2025-01-04T00:00:00Z] stop | late\n",
+        )
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&rotated)
+            .unwrap()
+            .ends_with("| late\n")
+    );
+    let rerun: Vec<FileRescrub> = fx
+        .after
+        .rescrub_event_ledgers(fx.ws, fx.proj, true)
+        .await
+        .unwrap();
+    assert!(rerun.is_empty(), "{rerun:?}");
+}
+
+/// A ledger that is a symbolic link is never followed: the rewrite must not
+/// reach a file outside the project.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_ledger_is_not_followed() {
+    let fx = fixture().await;
+    let outside = fx._tmp.path().join("outside.md");
+    let text = ledger(&[&format!("k {CANARY}")]);
+    std::fs::write(&outside, &text).unwrap();
+    std::os::unix::fs::symlink(
+        &outside,
+        fx.before
+            .project_root(fx.ws, fx.proj)
+            .join("log-2025-03.md"),
+    )
+    .unwrap();
+    let _ = fx.after.rescrub_event_ledgers(fx.ws, fx.proj, true).await;
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), text);
+}
+
+fn page(fx: &Fixture, proj: ProjectId, body: &str) -> WritePageRequest {
+    WritePageRequest {
+        workspace_id: fx.ws,
+        project_id: proj,
+        path: PagePath::new("notes/deploy.md").unwrap(),
+        frontmatter: serde_json::Value::Null,
+        body: body.into(),
+        tier: Tier::Semantic,
+        pinned: false,
+        title: None,
+        admission_ctx: None,
+        author_id: None,
+        actor: ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    }
+}
+
+/// After the live page is clean, the commit that held the old version still
+/// does, and the scan says which path; another project's directory and a
+/// clean history report nothing.
+#[tokio::test]
+async fn the_history_scan_finds_a_value_only_old_commits_still_hold() {
+    let fx = fixture().await;
+    fx.before
+        .write_page(page(&fx, fx.proj, &format!("uses {CANARY}")))
+        .await
+        .unwrap();
+    fx.before.commit_all_async("v1").await.unwrap();
+    fx.after
+        .write_page(page(&fx, fx.proj, "uses nothing now"))
+        .await
+        .unwrap();
+    fx.after.commit_all_async("v2").await.unwrap();
+    fx.before
+        .write_page(page(&fx, fx.other, "clean"))
+        .await
+        .unwrap();
+    fx.before.commit_all_async("other").await.unwrap();
+
+    let scan = fx
+        .after
+        .scan_history_for_redaction(Some((fx.ws, fx.proj)), 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        scan.paths,
+        vec![format!("{}/{}/notes/deploy.md", fx.ws, fx.proj)]
+    );
+    assert!(!scan.truncated);
+    assert!(scan.commits >= 2, "{scan:?}");
+
+    let other = fx
+        .after
+        .scan_history_for_redaction(Some((fx.ws, fx.other)), 1_000)
+        .await
+        .unwrap();
+    assert!(other.paths.is_empty(), "{other:?}");
+    let everything = fx
+        .after
+        .scan_history_for_redaction(None, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(everything.paths, scan.paths);
+    let capped = fx.after.scan_history_for_redaction(None, 1).await.unwrap();
+    assert!(capped.truncated, "a capped walk must say so");
+}
+
+/// A byte that is not UTF-8 must not hide a credential on the same line, in
+/// a ledger or in git history: either would let a run report `complete`
+/// while the value is still on disk.
+#[tokio::test]
+async fn a_line_with_invalid_utf8_is_still_scanned_and_redacted() {
+    let fx = fixture().await;
+    // Past the shared ledger gate's 8 KiB prefix, which (by design) treats
+    // invalid UTF-8 at the top of a file as "not a ledger".
+    let clean = ledger(&["clean"; 200]);
+    assert!(clean.len() > ai_memory_core::log_ledger::GATE_PREFIX_BYTES);
+    let mut body = clean.clone().into_bytes();
+    body.extend_from_slice(b"## [2025-01-03T10:00:00Z] user-prompt | \xff\xfe k=");
+    body.extend_from_slice(CANARY.as_bytes());
+    body.extend_from_slice(b"\n");
+    let path = fx
+        .before
+        .project_root(fx.ws, fx.proj)
+        .join("log-2025-01.md");
+    std::fs::write(&path, &body).unwrap();
+
+    let found = fx
+        .after
+        .rescrub_event_ledgers(fx.ws, fx.proj, false)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].lines, 1);
+
+    fx.after
+        .rescrub_event_ledgers(fx.ws, fx.proj, true)
+        .await
+        .unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert!(
+        !after.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&after)
+    );
+    assert!(String::from_utf8_lossy(&after).contains("[REDACTED:custom]"));
+    // The clean line keeps its bytes.
+    assert!(after.starts_with(clean.as_bytes()));
+
+    // Git history: a committed version with an invalid byte beside the value.
+    let page = fx.before.project_root(fx.ws, fx.proj).join("notes.md");
+    let mut bytes = b"\xff\xfe ".to_vec();
+    bytes.extend_from_slice(CANARY.as_bytes());
+    std::fs::write(&page, bytes).unwrap();
+    fx.before.commit_all_async("binary-ish").await.unwrap();
+    let scan = fx
+        .after
+        .scan_history_for_redaction(Some((fx.ws, fx.proj)), 1000)
+        .await
+        .unwrap();
+    assert!(
+        scan.paths.iter().any(|p| p.ends_with("notes.md")),
+        "{scan:?}"
+    );
+}

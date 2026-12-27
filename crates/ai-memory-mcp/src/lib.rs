@@ -20,6 +20,7 @@ pub mod messages;
 pub mod metrics;
 pub mod oauth;
 mod page_patch;
+mod redact;
 pub mod self_service_keys;
 mod server;
 pub mod session_management;

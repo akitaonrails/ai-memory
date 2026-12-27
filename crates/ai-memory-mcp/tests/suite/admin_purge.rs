@@ -1077,6 +1077,7 @@ async fn omitted_confirm_is_the_documented_400_on_every_guarded_route() {
         ),
         ("/admin/compact", json!({})),
         ("/admin/reclaim-ledger-versions", json!({})),
+        ("/admin/redact", json!({ "mode": "rescrub" })),
         (
             "/admin/move-project",
             json!({ "from_workspace": "default", "project": "any", "to_workspace": "other" }),

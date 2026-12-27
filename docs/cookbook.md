@@ -394,6 +394,32 @@ compacted or merged stays in git and the supersession chain, recoverable with
   moment you return. It is off by default, never deletes a source, and is gated on
   an internal recall eval before it could ever become default behavior.
 
+## Recipe: a credential was captured before the sanitizer knew it
+
+A session printed a token, and the sanitizer in your version did not recognize
+its format. After you upgrade (or add a pattern for its shape to
+`[sanitize].extra_patterns` and restart the server), find and redact the stored
+copies:
+
+```bash
+ai-memory redact --rescrub                        # preview: tables, kinds, ids, paths
+ai-memory redact --rescrub --confirm --compact    # rewrite them, then VACUUM
+```
+
+When no rule can match it (a plain password), pipe the value itself in; the
+root bearer is required and the value is never printed:
+
+```bash
+pass show old/db-password | ai-memory redact --rescrub --value-stdin --confirm --compact
+```
+
+Add `--workspace` and `--project` to limit it to one project. The command exits
+3 while a copy may remain and says where: usually the wiki's git history, which
+it scans but does not rewrite. Rotate the credential anyway; backups and client
+spools keep their copies too. See
+[`lifecycle-ops.md#redact`](lifecycle-ops.md#redact) for what the command does
+and does not reach.
+
 ## Recipe: long sessions on a small context window
 
 A local model with a context window around 200k tokens, or any long-horizon

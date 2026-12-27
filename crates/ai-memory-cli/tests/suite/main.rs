@@ -47,6 +47,7 @@ mod pi_tool_exposure;
 mod plugins;
 mod portable_hook_paths;
 mod profile_e2e;
+mod redact_e2e;
 mod removal;
 mod repair_backfill_timestamps;
 mod repo_layout;

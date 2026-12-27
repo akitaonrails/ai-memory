@@ -3667,6 +3667,38 @@ impl ReaderPool {
         .map_err(|e| StoreError::PoolPanic(e.to_string()))?
     }
 
+    /// Preview one batch of a stored-text redaction (#3279): the same scan
+    /// the writer applies, on a read-only connection, changing nothing.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn redact_stored_preview(
+        &self,
+        batch: crate::redact::RedactBatch,
+        sanitizer: ai_memory_core::Sanitizer,
+    ) -> StoreResult<crate::redact::RedactBatchOutcome> {
+        self.with_conn(move |conn| {
+            crate::redact::redact_stored_batch(conn, &batch, &sanitizer, false)
+        })
+        .await
+    }
+
+    /// Scan one batch of a stored-text redaction (#3279) and plan its
+    /// rewrites, for [`crate::WriterHandle::redact_stored_apply`]. The scrub
+    /// runs here, on a reader, so the single writer only spends the time the
+    /// updates take.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn redact_stored_scan(
+        &self,
+        batch: crate::redact::RedactBatch,
+        sanitizer: ai_memory_core::Sanitizer,
+    ) -> StoreResult<(crate::redact::RedactBatchOutcome, crate::redact::RedactPlan)> {
+        self.with_conn(move |conn| crate::redact::redact_stored_scan(conn, &batch, &sanitizer))
+            .await
+    }
+
     /// The repository a managed run belongs to, or `None` when no such run
     /// exists.
     ///
