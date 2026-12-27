@@ -36,9 +36,8 @@ patching core. The plugin is a companion:
   resolution), matching the rule that another language appears only where its
   target ecosystem requires it (the TypeScript SDK and the Swift app are the
   precedents);
-- it reaches the server only through documented public endpoints: `/hook` for
-  lifecycle capture, the MCP-over-HTTP tool endpoint for recall, deliberate
-  writes and the session brief. It never assumes a co-located binary.
+- it uses `POST /hook` for lifecycle capture and the read-only `/api/v1`
+  endpoints for recall and briefing. It never assumes a co-located binary.
 
 Hermes's own developer guide states that bundled first-party providers (those
 under Hermes's `plugins/memory/`) are closed to new additions, so the plugin is
@@ -68,31 +67,31 @@ plugin maps each onto a public ai-memory surface:
 | `system_prompt_block()` | system-prompt assembly | `GET /api/v1/workspaces/{ws}/projects/{p}/briefing` |
 | `prefetch(query, *, session_id)` | before each turn (recall) | `GET /api/v1/search`, or `POST` for a long prompt (ranks like `memory_query`); bounded to Hermes's spill ceiling |
 | `queue_prefetch(query, ...)` | after a turn, pre-warm, on Hermes's background worker | same search path, best-effort |
-| `sync_turn(user, assistant, *, session_id, messages)` | after each turn, on Hermes's background worker | `POST /hook/batch` lifecycle observation(s) for the turn, under the turn's own `session_id` |
+| `sync_turn(user, assistant, *, session_id, messages)` | after each turn, on Hermes's background worker | `POST /hook` with `event=user-prompt` and the turn's own `session_id` for a nonblank user prompt |
 | `on_session_switch(new_session_id, ...)` | Hermes starts or resumes another session | none; later captures without a `session_id` use the new id |
 | `get_tool_schemas()` | provider registration | none; the plugin adds no tools (`[]`) |
-| `on_session_end(messages)` | conversation end | `POST /hook/batch` session-end event (flush) |
+| `on_session_end(messages)` | conversation end | `POST /hook` with `event=session-end` |
 | `on_memory_write(action, target, content, metadata)` | built-in memory write | optional mirror via MCP `memory_write_page` (phase 4) |
-| `shutdown()` | process exit | drain any in-flight capture |
+| `shutdown()` | process exit | close the HTTP client |
 
-Reads go through the public read-only `/api/v1` REST surface: `search` ranks
-like `memory_query`, and `briefing` returns the SessionStart brief and any open
-handoff. Both are plain JSON over `httpx`, which matches the "only needs HTTP"
-premise and avoids the MCP streamable-HTTP handshake a reader does not need.
-Capture (`sync_turn`, `on_session_end`) goes through `/hook/batch`, the server's
-only sanitized ingestion path, carrying producer provenance and stable retry
-IDs per the [external lifecycle contract](external-lifecycle.md) so re-sent
-events dedupe. There is no native ai-memory capture running inside Hermes to
-suppress; the plugin is the sole producer. Mirroring Hermes's own built-in
-memory writes (`on_memory_write`) is a deliberate write, which the read-only
-`/api/v1` surface does not cover, so it is a later phase over the MCP tool
-endpoint or `/admin/write-page` and is off by default; the core plugin needs
-only a token-bearing HTTP client.
+The provider reads JSON over `httpx`. It uses `/api/v1/search` for recall
+and the project's `briefing` endpoint for rules, recent pages and counts
+of pending handoffs and messages.
+
+`initialize` sends `event=session-start` to `POST /hook`. Each capture uses a
+separate request. A `202 Accepted` response can arrive before the observation
+is stored. The plugin logs and drops failed requests. It sends no
+`ingest_key`, so replaying a callback after a lost response can create a
+second observation. Producers that need a processing acknowledgment can
+use the [external lifecycle contract](external-lifecycle.md#ordered-batches-and-recovery).
+
+Phase 4 proposes mirroring Hermes's own built-in memory writes
+(`on_memory_write`) over MCP or `/admin/write-page`.
 
 Hermes dispatches `sync_turn` and `queue_prefetch` on its serialized
 background worker. Both hooks finish their HTTP call there so the manager
-can preserve write order, carry the profile context and wait for queued
-writes during shutdown. A separate provider thread would outlive that wait.
+can preserve request order, carry the profile context and wait for queued
+requests during shutdown. The server can process accepted events concurrently.
 
 All paths derive from `kwargs["hermes_home"]` and
 `register()` returns a fresh instance, with no module/class-level state.
@@ -117,12 +116,9 @@ Hermes side.
 
 ## Version-skew safety
 
-The public `/hook` and MCP contracts are versioned and backward-compatible
-across server upgrades, which is exactly what the co-located-binary approach
-could not promise. The plugin pins no server version; it degrades gracefully if
-an optional surface is missing (a recall failure returns empty context rather
-than breaking the turn, and a capture failure is logged and dropped, never
-raised into Hermes's turn loop).
+The plugin pins no server version. If the server lacks a required endpoint
+or rejects a request, the plugin returns empty context for a failed read
+or logs and drops a failed capture. Hermes can continue the turn.
 
 ## Packaging and install
 
@@ -159,7 +155,7 @@ steps are in the [README](../companions/ai-memory-hermes/README.md#release-maint
 
 - Unit: each hook maps to the right request against a stub HTTP server
   (recall → `GET /api/v1/search`, brief → `GET .../briefing`, `sync_turn` →
-  `POST /hook/batch`), including the failure-is-dropped contract. Reuse Hermes's `MemoryManager` test harness
+  `POST /hook`), including the failure-is-dropped contract. Reuse Hermes's `MemoryManager` test harness
   (`add_provider`/`initialize_all`/`sync_all`/`on_session_end`) where available.
 - Integration: run the plugin against a real local ai-memory server (as the TS
   SDK's integration tests do), asserting a captured turn becomes an observation
@@ -175,8 +171,8 @@ steps are in the [README](../companions/ai-memory-hermes/README.md#release-maint
 2. Recall + brief: `prefetch`/`queue_prefetch`/`system_prompt_block` over
    `GET /api/v1/search` and `GET .../briefing`, with the spill ceiling and
    context-thread handling.
-3. Capture: `sync_turn`/`on_session_end` over `POST /hook/batch` with producer
-   provenance and stable retry IDs; failures logged, never raised.
+3. Capture uses `POST /hook`. The original proposal for `POST /hook/batch`
+   with producer provenance and stable retry IDs remains unimplemented.
 4. Write mirror (optional, off by default): `on_memory_write` →
    `memory_write_page`/delete over the MCP tool endpoint or `/admin/write-page`.
 5. Docs: a cookbook entry and the support-matrix note that Hermes-in-Docker no
