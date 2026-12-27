@@ -104,7 +104,9 @@ pub(crate) struct RedactKind {
     count: u64,
 }
 
-/// Where matches were found. Ids and paths only, never text.
+/// Where matches were found. Ids and paths only, never text, and a path or
+/// name that itself carries a credential is masked
+/// ([`Sanitizer::mask_name`]), as everywhere in the report.
 #[derive(Debug, Serialize)]
 pub(crate) struct RedactLocation {
     table: &'static str,
@@ -282,13 +284,16 @@ async fn walk(
 }
 
 /// Every project, with its workspace and names, for the report and for the
-/// per-project file walks.
+/// per-project file walks. The names are masked: nothing here looks a project
+/// up by name.
 async fn projects(
     state: &AdminState,
+    sanitizer: &Sanitizer,
 ) -> StoreResult<Vec<(WorkspaceId, ProjectId, String, String)>> {
+    let sanitizer = sanitizer.clone();
     state
         .reader
-        .with_conn(|conn| {
+        .with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT w.id, p.id, w.name, p.name FROM projects p \
                  JOIN workspaces w ON w.id = p.workspace_id ORDER BY w.name, p.name",
@@ -307,8 +312,8 @@ async fn projects(
                 out.push((
                     WorkspaceId::from_slice(&ws)?,
                     ProjectId::from_slice(&proj)?,
-                    ws_name,
-                    proj_name,
+                    sanitizer.mask_name(&ws_name),
+                    sanitizer.mask_name(&proj_name),
                 ));
             }
             Ok(out)
@@ -377,6 +382,17 @@ fn segment_matches(data_dir: &Path, relative: &str, sanitizer: &Sanitizer) -> bo
     }
 }
 
+/// Log a page the run could not read or rewrite. Its path, which the error
+/// text can repeat, may hold the credential this run removes.
+fn log_page_failure(wiki: &Wiki, path: &PagePath, error: &ai_memory_wiki::WikiError, what: &str) {
+    let sanitizer = wiki.sanitizer();
+    warn!(
+        error = %sanitizer.mask_name(&error.to_string()),
+        path = %sanitizer.mask_name(path.as_str()),
+        "{what}"
+    );
+}
+
 /// Rewrite one live page from its file through the wiki, conditional on the
 /// version the scan saw still being the latest.
 async fn rewrite_live_page(
@@ -394,7 +410,7 @@ async fn rewrite_live_page(
         Ok(md) => md,
         Err(e) if is_missing_wiki_file(&e) => return Err("file_missing"),
         Err(e) => {
-            warn!(error = %e, path = %path, "redact: page file unreadable");
+            log_page_failure(wiki, &path, &e, "redact: page file unreadable");
             return Err("file_unreadable");
         }
     };
@@ -432,7 +448,7 @@ async fn rewrite_live_page(
         Ok(ConditionalWrite::Written(_)) => Ok(()),
         Ok(ConditionalWrite::Mismatch { .. }) => Err("changed_concurrently"),
         Err(e) => {
-            warn!(error = %e, path = %path, "redact: page rewrite failed");
+            log_page_failure(wiki, &path, &e, "redact: page rewrite failed");
             Err("write_failed")
         }
     }
@@ -563,7 +579,7 @@ impl Run<'_> {
                 Ok(found) => found,
                 Err(e) => {
                     warn!(
-                        error = %e,
+                        error = %self.sanitizer.mask_name(&e.to_string()),
                         workspace = %ws_name,
                         project = %proj_name,
                         kind,
@@ -582,7 +598,7 @@ impl Run<'_> {
                     kind,
                     workspace: ws_name.clone(),
                     project: proj_name.clone(),
-                    path: file.path,
+                    path: self.sanitizer.mask_name(&file.path),
                     lines: file.lines,
                     redactions: file.kinds.values().sum(),
                     rewritten,
@@ -738,7 +754,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         wiki,
         sanitizer: &sanitizer,
         scope,
-        projects: projects(&state).await.map_err(store_err)?,
+        projects: projects(&state, &sanitizer).await.map_err(store_err)?,
     };
 
     let mut pass = Pass::default();
@@ -774,7 +790,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
                     page_failures.push(RedactPageFailure {
                         workspace: ws,
                         project: proj,
-                        path: hit.record.clone(),
+                        path: sanitizer.mask_name(&hit.record),
                         reason,
                     });
                 }
@@ -845,11 +861,14 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
             }
             uncovered.extend(history.paths.into_iter().map(|path| RedactUncovered {
                 store: "git_history",
-                path,
+                path: sanitizer.mask_name(&path),
             }));
         }
         Err(e) => {
-            warn!(error = %e, "redact: the wiki git history could not be scanned");
+            warn!(
+                error = %sanitizer.mask_name(&e.to_string()),
+                "redact: the wiki git history could not be scanned"
+            );
             incomplete.push("git_history_unscanned");
         }
     }
@@ -869,7 +888,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
     }
     uncovered.extend(matched_segments.into_iter().map(|path| RedactUncovered {
         store: "raw_segments",
-        path: format!("raw/{path}"),
+        path: sanitizer.mask_name(&format!("raw/{path}")),
     }));
     let uncovered_truncated = uncovered.len() > MAX_LOCATIONS;
     uncovered.truncate(MAX_LOCATIONS);
@@ -902,7 +921,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
                 table: hit.table.as_str(),
                 workspace: ws,
                 project: proj,
-                record: hit.record,
+                record: sanitizer.mask_name(&hit.record),
                 rows: hit.rows,
                 redactions: hit.redactions,
             }
@@ -943,8 +962,8 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         mode: "rescrub",
         dry_run: !apply,
         literal,
-        workspace,
-        project,
+        workspace: workspace.map(|name| sanitizer.mask_name(&name)),
+        project: project.map(|name| sanitizer.mask_name(&name)),
         tables: pass.tables,
         files,
         files_truncated,

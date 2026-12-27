@@ -945,6 +945,86 @@ async fn a_rerun_after_an_uncompacted_apply_is_incomplete_until_it_compacts() {
     assert_eq!(idle["complete"], true, "{idle}");
 }
 
+/// Page paths, project names and git paths are not rewritten, so one holding
+/// the credential stays; the report and the log must say where it is without
+/// printing it.
+#[tokio::test]
+async fn a_name_holding_the_value_is_masked_in_the_report_and_the_log() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _store) = make_state(&tmp);
+    let project = format!("app-{CANARY}");
+    let (ws, proj) = plant(&base, &project).await;
+    let leaky = format!("ops/{CANARY}.md");
+    write(&base, ws, proj, &leaky, &format!("k={CANARY}\n")).await;
+    base.wiki.commit_all_async("before the rule").await.unwrap();
+    // The rewrite of the leaky page fails, and is logged.
+    let file = base.wiki.project_root(ws, proj).join(&leaky);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let state = upgraded(&base);
+
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for body in [
+        json!({ "mode": "rescrub", "dry_run": true }),
+        json!({ "mode": "rescrub", "confirm": true,
+                "workspace": "default", "project": project }),
+    ] {
+        let report = body_json(post(state.clone(), "/admin/redact", body).await).await;
+        assert_eq!(report["complete"], false);
+        assert!(!report.to_string().contains(CANARY), "{report}");
+        let locations = report["locations"].as_array().unwrap();
+        assert!(
+            locations
+                .iter()
+                .any(|l| l["record"] == "ops/[REDACTED:name]" && l["project"] == "[REDACTED:name]"),
+            "the location still says where to look: {report}"
+        );
+        // Control: a name that carries nothing is printed whole.
+        assert!(
+            locations.iter().any(|l| l["record"] == "notes/deploy.md"),
+            "{report}"
+        );
+        assert!(
+            report["uncovered"].to_string().contains("[REDACTED:name]"),
+            "{report}"
+        );
+        if report["dry_run"] == false {
+            assert_eq!(
+                report["page_failures"][0]["path"], "ops/[REDACTED:name]",
+                "{report}"
+            );
+        }
+    }
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let failure = logs
+        .lines()
+        .find(|line| line.contains("redact: page"))
+        .expect("the failed rewrite is logged");
+    assert!(!failure.contains(CANARY), "{failure}");
+}
+
+/// Collects what a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Waits out the writer's five-second busy timeout.
 mod slow {
     use super::*;
