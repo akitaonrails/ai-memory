@@ -78,6 +78,8 @@ use tracing::debug;
 
 use crate::{MessageEdit, NewAgentMessage, NewHandoff, NewObservation};
 
+mod literal;
+
 /// Universal durable-body ceiling for lifecycle observations. Event adapters
 /// may impose smaller limits, but no sanitized observation can cross the store
 /// boundary above 16 KiB.
@@ -1435,7 +1437,8 @@ impl Sanitizer {
     /// `redact --value-stdin` run (#3279): a credential no rule recognizes.
     /// Every occurrence becomes `[REDACTED:literal]` before any rule runs, so
     /// a rule matching part of the value cannot leave the rest in clear, and
-    /// no allowlist entry exempts it. `self` is unchanged.
+    /// no allowlist entry exempts it. Copies escaped in JSON or
+    /// percent-encoded count too ([`literal`]). `self` is unchanged.
     ///
     /// # Errors
     /// [`LiteralError`] when the value is too short to be a credential (it
@@ -1445,6 +1448,10 @@ impl Sanitizer {
         if value.contains(['\n', '\r']) {
             return Err(LiteralError::MultiLine);
         }
+        // Stored text went through the same strip on its way in, so a value
+        // that keeps its control characters could never match.
+        let stripped = self.strip_control(value);
+        let value = stripped.as_str();
         if value.trim().len() < MIN_LITERAL_BYTES || value.trim() != value {
             return Err(LiteralError::TooShort);
         }
@@ -1567,12 +1574,7 @@ impl Sanitizer {
     pub fn scrub(&self, input: &str) -> String {
         // Before the redaction passes: an escape inside a secret would
         // otherwise split it out of reach of every pattern below.
-        let mut out = self.strip_control(input);
-        for literal in &self.inner.literals {
-            if out.contains(literal.as_str()) {
-                out = out.replace(literal.as_str(), "[REDACTED:literal]");
-            }
-        }
+        let mut out = self.redact_literals(self.strip_control(input), "literal");
         let mut shadows = Shadows::of(&out);
 
         // Tier 1 — Private keys: run first while their base64 body lines are
@@ -1620,6 +1622,63 @@ impl Sanitizer {
         }
 
         out
+    }
+
+    /// `text` with every copy of the run's exact values, encoded ones
+    /// included, replaced by a `label` marker.
+    fn redact_literals(&self, text: String, label: &'static str) -> String {
+        let mut out = text;
+        for value in &self.inner.literals {
+            let spans = literal::literal_spans(&out, value);
+            if !spans.is_empty() {
+                out = redact_labeled_spans(
+                    &out,
+                    spans
+                        .into_iter()
+                        .map(|(start, end)| (start, end, 0, label))
+                        .collect(),
+                );
+            }
+        }
+        out
+    }
+
+    /// `name` (a page path, a file path, a project or record name) with any
+    /// credential in it hidden, for a report or a log that must never print
+    /// one.
+    ///
+    /// The names that count are those [`Self::path_carries_credential`]
+    /// refuses for a new page, plus the exact values of
+    /// [`Self::with_literal`]: [`Self::scrub`] would also hide ordinary names
+    /// such as `ops/.aws-setup.md`. Only the path segments that carry the
+    /// credential are hidden, so the rest still says where to look.
+    #[must_use]
+    pub fn mask_name(&self, name: &str) -> String {
+        const MASK: &str = "[REDACTED:name]";
+        let out = self.redact_literals(self.strip_control(name), "name");
+        if !self.path_carries_credential(&out) {
+            return if out.contains(MASK) {
+                out
+            } else {
+                name.to_owned()
+            };
+        }
+        let masked: Vec<&str> = out
+            .split('/')
+            .map(|segment| {
+                if self.path_carries_credential(segment) {
+                    MASK
+                } else {
+                    segment
+                }
+            })
+            .collect();
+        let masked = masked.join("/");
+        if self.path_carries_credential(&masked) {
+            // The match spans segments, such as a URL with a password in it.
+            return MASK.to_owned();
+        }
+        masked
     }
 
     fn apply_sequential_pattern(
@@ -5465,6 +5524,83 @@ mod tests {
         assert!(!json.to_string().contains("prefix-ghp"), "{json}");
         // The original sanitizer is unchanged.
         assert!(Sanitizer::builtin().scrub(value).contains("prefix-"));
+    }
+
+    /// `scrub` sees the encoded copies too, keeps JSON parseable, and settles:
+    /// a second pass changes nothing (#3279).
+    #[test]
+    fn a_literal_is_removed_from_escaped_and_url_encoded_text() {
+        let value = "p@ss w/rd\"7";
+        let s = Sanitizer::builtin().with_literal(value).unwrap();
+        let nested = serde_json::json!({
+            "out": serde_json::json!({ "note": value }).to_string()
+        })
+        .to_string();
+        for text in [
+            nested.as_str(),
+            "see https://h/?q=p%40ss+w%2Frd%227&x=1",
+            "u:p%40ss%20w%2frd%227",
+        ] {
+            let out = s.scrub(text);
+            assert!(out.contains("[REDACTED:literal]"), "{text} -> {out}");
+            assert!(!out.contains("rd"), "{text} -> {out}");
+            assert_eq!(s.scrub(&out), out);
+            // Control: no rule removes it without the value.
+            assert!(Sanitizer::builtin().scrub(text).contains("rd"), "{text}");
+        }
+        let out: serde_json::Value = serde_json::from_str(&s.scrub(&nested)).unwrap();
+        assert_eq!(out["out"], r#"{"note":"[REDACTED:literal]"}"#);
+    }
+
+    /// Stored text lost its control characters on the way in, so the value
+    /// must lose them too or it never matches.
+    #[test]
+    fn a_literal_is_matched_as_capture_stored_it() {
+        let typed = "hunter2\u{7}-legacy\u{202e}-value";
+        let stored = Sanitizer::builtin().scrub(&format!("pw {typed}"));
+        assert_eq!(stored, "pw hunter2-legacy-value");
+        let s = Sanitizer::builtin().with_literal(typed).unwrap();
+        assert_eq!(s.scrub(&stored), "pw [REDACTED:literal]");
+        // The length floor holds for what is left after the strip.
+        assert_eq!(
+            Sanitizer::builtin()
+                .with_literal("abc\u{1}\u{2}\u{3}\u{4}\u{5}")
+                .unwrap_err(),
+            LiteralError::TooShort
+        );
+    }
+
+    /// A report names records but must never print a credential one carries.
+    #[test]
+    fn a_masked_name_hides_the_credential_and_keeps_the_rest() {
+        let key = format!("ghp_{}", "c4n4ry".repeat(6));
+        let s = Sanitizer::builtin()
+            .with_literal("hunter2 legacy/value")
+            .unwrap();
+        for (name, want) in [
+            (
+                format!("ops/{key}/notes.md"),
+                "ops/[REDACTED:name]/notes.md",
+            ),
+            (
+                "ops/hunter2%20legacy%2Fvalue.md".to_string(),
+                "ops/[REDACTED:name].md",
+            ),
+            (
+                "ops/hunter2 legacy/value.md".to_string(),
+                "ops/[REDACTED:name].md",
+            ),
+            (
+                format!("mirror/https://bot:{}@h/x.md", "s3cr3t-pass-99"),
+                "[REDACTED:name]",
+            ),
+        ] {
+            assert_eq!(s.mask_name(&name), want, "{name}");
+        }
+        // Controls: ordinary names, the ones `scrub` would touch included.
+        for name in ["ops/.aws-setup.md", "dotfiles/.ssh/config.md", "#42", "-"] {
+            assert_eq!(s.mask_name(name), name);
+        }
     }
 
     #[test]
