@@ -43,7 +43,7 @@ The CLI is a thin client for `POST /admin/redact`:
   400.
 - The route sits under `/admin/*`, so on a multi-user server it is root-only
   through the shared middleware. `allow_text` is additionally gated by
-  `Capability::RedactionExemption`, exactly as on `write-page --allow-text`.
+  `Capability::RedactionExemption`, as on `write-page --allow-text`.
 - Only `mode: "rescrub"` exists. `value` adds one exact value to the run's
   sanitizer (below).
 
@@ -108,9 +108,9 @@ list of live pages to rewrite, one small entry per matching page.
 ### Exit status
 
 A run is `complete` only when nothing this server can see still matches
-its rules or the value. That is a statement about matches: a copy stored in
-a form the rules do not recognize (base64, split across lines, escaped) is
-not detected. Otherwise `incomplete` names why, with stable codes:
+its rules or the value. It only counts what the rules can match: a copy
+stored in a form they do not recognize (base64, split across lines, escaped)
+is not detected. Otherwise `incomplete` names why, with stable codes:
 
 | Code | Meaning |
 |---|---|
@@ -180,7 +180,7 @@ which the verification scan reports and a rerun picks up.
 
 An entity name is derived from page text and unique per project. Rewriting
 a leaked name to `[REDACTED:<kind>]` could collide with another redacted
-entity, and a redacted name is useless for retrieval anyway. The row is
+entity, and a redacted name does not help retrieval. The row is
 deleted (its links cascade) and the next consolidation rebuilds what the
 pages still support.
 

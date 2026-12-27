@@ -346,10 +346,10 @@ loses nothing: download and verify `ai-memory-windows-aarch64.zip` as above,
 rename the installed `ai-memory.exe` to `ai-memory.exe.old` (Windows allows
 renaming a running image, which is what `upgrade` does), copy the zip's
 `ai-memory.exe` in its place, then sign out and back in so the logon entry
-starts the native server. A
-Scoop install keeps the architecture it was installed with; `scoop uninstall
-ai-memory` followed by `scoop install ai-memory` installs the ARM64 build and
-leaves the data directory alone.
+starts the native server. A Scoop install keeps the architecture it was
+installed with; `scoop uninstall ai-memory` followed by
+`scoop install ai-memory` installs the ARM64 build and leaves the data
+directory alone.
 
 The zip mirrors the Linux release tarball, minus the Linux-only service
 assets: it contains `ai-memory.exe`, the full `hooks/` bundle (`.ps1` +

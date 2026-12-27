@@ -1088,8 +1088,7 @@ ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado.
 requisição e relata o que restou. Sai com 0 quando nada que o servidor enxerga
 ainda coincide com as regras dele ou com o valor (uma cópia guardada codificada
 ou dividida não é reconhecida), 3 quando uma cópia pode restar e 1 em caso de
-erro.
-Os códigos de `incomplete` no relatório dizem por quê:
+erro. Os códigos de `incomplete` no relatório dizem por quê:
 
 | Código | O que fazer |
 |---|---|
@@ -1100,10 +1099,10 @@ Os códigos de `incomplete` no relatório dizem por quê:
 | `raw_segments` | um segmento de transcrição de execução gerenciada em `raw/` coincide: veja abaixo |
 | `free_pages` | linhas regravadas deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
 
-O que ele varre mas não regrava, e o que continua sendo com você:
+O que ele varre mas não regrava, e o que continua por sua conta:
 
-- **Troque a credencial.** A redação remove cópias; não torna seguro um valor
-  vazado.
+- **Troque a credencial.** A redação remove cópias, mas não torna seguro
+  um valor vazado.
 - **Histórico git da wiki.** Cada commit anterior mantém o texto antigo; o
   relatório lista os caminhos. Reescrever o histórico quebra todo clone, então a
   decisão é sua: pare o servidor, faça um `backup` e use
