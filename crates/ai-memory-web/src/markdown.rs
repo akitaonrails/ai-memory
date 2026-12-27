@@ -52,6 +52,11 @@ pub fn render_document(
 
     let parser = Parser::new_ext(&body, options());
     let mut with_headings = HeadingIdAssigner::new(parser);
+    // A footnote can precede the heading it collides with. Keep streaming
+    // pages without footnotes, including large transcripts.
+    if body.contains("[^") {
+        with_headings.queue = with_headings.collect_with_footnotes().into();
+    }
     let mut events = with_headings.by_ref().peekable();
     // Let the renderer reserve the title's ID before hiding its body events.
     let title_id = if hide_title
@@ -96,7 +101,7 @@ pub(crate) fn render_reference_document(
 ) -> Rendered {
     let mut headings = HeadingIdAssigner::new(Parser::new_ext(body, options()));
     // A guide's table of contents can link to headings before they are rendered.
-    let events = headings.by_ref().collect::<Vec<_>>();
+    let events = headings.collect_with_footnotes();
     let events = events.into_iter().map(|event| {
         sanitize_event_with_links(event, |url| {
             let destination = match reference_heading_id(&url, &headings.outline) {
@@ -485,6 +490,39 @@ impl<'a, I: Iterator<Item = Event<'a>>> HeadingIdAssigner<'a, I> {
             queue: VecDeque::new(),
             outline: Vec::new(),
         }
+    }
+
+    fn collect_with_footnotes(&mut self) -> Vec<Event<'a>> {
+        let mut events = self.by_ref().collect::<Vec<_>>();
+        // pulldown-cmark uses the label for both the definition ID and the
+        // reference href. Reserve all headings and original labels first so
+        // renaming a note cannot take another note's target.
+        let mut labels = HashSet::new();
+        for event in &events {
+            if let Event::Start(Tag::FootnoteDefinition(name)) = event {
+                labels.insert(name.clone());
+            }
+        }
+        labels.retain(|name| !self.slugger.seen.insert(name.to_string()));
+        if labels.is_empty() {
+            return events;
+        }
+        let renamed: HashMap<_, _> = labels
+            .into_iter()
+            .map(|name| {
+                let id = self.slugger.deduplicate(&name);
+                (name, CowStr::from(id))
+            })
+            .collect();
+        for event in &mut events {
+            if let Event::Start(Tag::FootnoteDefinition(name)) | Event::FootnoteReference(name) =
+                event
+                && let Some(id) = renamed.get(name)
+            {
+                *name = id.clone();
+            }
+        }
+        events
     }
 }
 
@@ -1893,6 +1931,61 @@ mod tests {
             html.contains(r#"<h2 id="context-2">Context</h2>"#),
             "{html}"
         );
+    }
+
+    #[test]
+    fn footnote_ids_leave_heading_and_other_footnote_targets_intact() {
+        let notes =
+            "Text[^note][^note-1][^note][^note-2].\n\n[^note]: A\n\n[^note-1]: B\n\n[^note-2]: C";
+        let headings = "## Note\n\n## Note";
+        for body in [
+            format!("{headings}\n\n{notes}"),
+            format!("{notes}\n\n{headings}"),
+        ] {
+            let html = render(&body, "default", "scratch");
+            for id in ["note", "note-1"] {
+                assert!(
+                    html.contains(&format!(r#"<h2 id="{id}">Note</h2>"#)),
+                    "{html}"
+                );
+            }
+            for (id, count) in [("note-3", 2), ("note-1-1", 1), ("note-2", 1)] {
+                assert!(
+                    html.contains(&format!(r#"class="footnote-definition" id="{id}""#)),
+                    "{html}"
+                );
+                assert_eq!(
+                    html.matches(&format!(r##"href="#{id}""##)).count(),
+                    count,
+                    "{html}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn footnote_ids_respect_the_page_title_and_guide_headings() {
+        let body = "# Intro\n\nSee text[^intro].\n\n[^intro]: Detail";
+        let page = render_document(
+            body,
+            Some("Intro"),
+            "default",
+            "scratch",
+            &PagePath::new("index.md").unwrap(),
+            &|_| false,
+            None,
+        );
+        assert_eq!(page.title_id.as_deref(), Some("intro"));
+        let guide = render_reference_document(body, str::to_owned);
+        for rendered in [page, guide] {
+            assert_eq!(rendered.outline[0].id, "intro");
+            assert!(rendered.html.contains(r##"href="#intro-1""##));
+            assert!(
+                rendered
+                    .html
+                    .contains(r#"class="footnote-definition" id="intro-1""#)
+            );
+        }
     }
 
     #[test]

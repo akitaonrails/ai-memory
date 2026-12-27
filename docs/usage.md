@@ -964,6 +964,9 @@ namespace listing leave out a page whose `expires_at` TTL has passed, as search
 does; its own URL still opens it. The search on a project page ranks with
 the same hybrid ranker as `memory_query` for that project, and its "Explain
 ranking" box shows each hit's stream ranks, RRF contributions, authority and rerank score, plus the per-stream timings.
+When a footnote label matches a heading's anchor, the heading keeps its
+anchor and the numbered footnote links jump to the definition.
+
 Root also gets `/web/workstreams`: a bounded, attention-first overview of
 managed workstreams across projects. It derives `active`, `interrupted`,
 `completed`, and `empty` only from run leases, exit state, and imported
