@@ -80,6 +80,10 @@ version in [`docs/changelog/`](docs/changelog/):
   page titles when importing OMC wikis and agentmemory vaults. Existing
   pages keep their stored titles. (#3341)
 
+- Fixed missing backlinks for Markdown reference links and inline links
+  split across lines. The web view already opened these links. The server
+  refreshes the index for existing pages once on startup. (#3343)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
