@@ -13,10 +13,28 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed three credential formats that were stored in clear: the password of a
+  `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
+  `config.json`. The server and the client companions now redact them.
+  An edited or line-numbered `.netrc` entry and `npm config set _auth VALUE`
+  are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
+  stay as written. (#3279, #3351)
+
+- Refused Vertex AI credentials files whose `token_uri` points at a plain
+  `http` host off loopback. The token exchange used to POST the refresh
+  token, client secret or signed assertion to whatever endpoint the file named,
+  in clear text. `https` endpoints and loopback `http` endpoints still work,
+  and a file without `token_uri` still uses Google's default. (#3354)
+
 - Fixed `ai-memory-importer document` dropping the date from XLSX cells
   formatted with a month and a time, such as `mmm hh:mm`. Two entries
   at the same time in different months now keep their distinct dates.
   The importer also recognizes `AM/PM` and `A/P` as time markers. (#3358)
+
+- Clarified failed launch probes for projects selected by ID. The error now
+  names the project ID, says whether it came from `--project-id` or the
+  checkout's saved binding, and explains why that requires a reachable
+  server. (#3349)
 
 ## [3.8.5] - 2026-12-27
 

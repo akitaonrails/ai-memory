@@ -479,10 +479,11 @@ ai-memory hooks + MCP if they are missing (so capture and recall work without
 a separate `install-hooks`/`install-mcp` step to forget), it wires the right
 project scope by construction, and it adds cross-harness *session* continuity on
 top of shared memory. Everything is idempotent and one-time per harness and
-config home. If the server is unreachable, `run` warns and launches anyway
-with local capture spooling; run `ai-memory recover` after the server returns
-(see [Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches)).
-Pass `--require-server` to fail closed instead.
+config home. A name-based launch can continue offline with local capture
+spooling. Run `ai-memory recover` after the server returns. A launch using an
+explicit project ID or a cached checkout binding requires a reachable server.
+Pass `--require-server` to require one for name-based launches too. See
+[Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches).
 
 ```bash
 ai-memory run claude
