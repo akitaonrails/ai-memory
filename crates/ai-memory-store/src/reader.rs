@@ -20934,7 +20934,7 @@ mod tests {
             OwnerFilter::Unattributed,
         ];
         let assert_session_bounded =
-            |label: String, sql: &str, named: &[(&str, &dyn rusqlite::ToSql)]| {
+            |label: &str, sql: &str, named: &[(&str, &dyn rusqlite::ToSql)]| {
                 let (details, probes) = observation_probe_plan(&conn, sql, named);
                 assert!(
                     !probes.is_empty()
@@ -20944,6 +20944,7 @@ mod tests {
                     "{label}: the observation probe must be bounded by session, not by \
                  project: {details:?}"
                 );
+                (details, probes)
             };
         for owner in &owners {
             let mut base: Vec<(&str, &dyn rusqlite::ToSql)> =
@@ -20957,7 +20958,7 @@ mod tests {
                     named.push((":since", &since));
                 }
                 assert_session_bounded(
-                    format!("by-agent since={has_since} owner={owner:?}"),
+                    &format!("by-agent since={has_since} owner={owner:?}"),
                     &super::session_counts_by_agent_sql(has_since, owner),
                     &named,
                 );
@@ -20978,13 +20979,28 @@ mod tests {
                     let label = format!(
                         "sessions exact={exact} open={include_open} order={order:?} owner={owner:?}"
                     );
+                    let (details, probes) = assert_session_bounded(&label, &sql, &named);
                     // The point lookup has two probes (count and membership);
                     // both must use the session index.
                     if exact {
-                        let (details, probes) = observation_probe_plan(&conn, &sql, &named);
                         assert_eq!(probes.len(), 2, "{label}: {details:?}");
                     }
-                    assert_session_bounded(label, &sql, &named);
+                    // The completed-session fallback also checks for later
+                    // activity, under a different alias, before applying LIMIT.
+                    if matches!(order, Ended) {
+                        let resumed: Vec<_> = details
+                            .iter()
+                            .filter(|step| step.split_whitespace().nth(1) == Some("resumed"))
+                            .collect();
+                        assert!(
+                            !resumed.is_empty()
+                                && resumed.iter().all(|step| {
+                                    step.starts_with("SEARCH ")
+                                        && step.contains("idx_observations_session")
+                                }),
+                            "{label}: expected indexed resume checks: {details:?}"
+                        );
+                    }
                 }
             }
         }
