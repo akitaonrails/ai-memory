@@ -20,6 +20,12 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279)
 
+- Refused Vertex AI credentials files whose `token_uri` points at a plain
+  `http` host off loopback. The token exchange used to POST the refresh
+  token, client secret or signed assertion to whatever endpoint the file named,
+  in clear text. `https` endpoints and loopback `http` endpoints still work,
+  and a file without `token_uri` still uses Google's default. (#3354)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
