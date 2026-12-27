@@ -517,8 +517,9 @@ Additional boundary rules:
   first; forward-merge `main` into `release/X.Y` after every fix, never the
   reverse. `main`'s `[Unreleased]` holds only `### Fixed`. `ci.yml` skips
   pushes to `release/*`: dispatch `ci` (and `windows` if platform paths
-  changed) after pushing there. Ship fixes promptly as patches; never let one
-  wait on feature work. Patch = fixes, minor = additive, major = breaking.
+  changed) on that SHA after pushing there. Ship fixes promptly as patches;
+  never let one wait on feature work. Patch = fixes, minor = additive, major =
+  breaking.
 - **Releases.** Never tag a SHA without a green full CI matrix. Every release
   has mandatory pre- and post-release steps (ai-jail check, retrieval
   benchmark, Homebrew tap, Scoop bucket, `cargo clean`): follow
