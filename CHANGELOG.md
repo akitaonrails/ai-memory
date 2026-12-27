@@ -111,7 +111,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped the Hermes plugin from suggesting a merge while the server was
   renaming the same project after its Git remote. The project kept its
-  history and needed no merge.
+  history and needed no merge. (#3318)
 
 ## [3.8.3] - 2026-12-26
 
