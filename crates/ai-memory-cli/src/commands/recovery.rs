@@ -46,7 +46,7 @@ use crate::cli::RecoverArgs;
 use crate::commands::hook_spool::{self, DrainLockWait, MaxAttempts, RestoreOutcome};
 use crate::commands::transcript_capture::TranscriptCapture;
 use crate::config::Config;
-use crate::http_client::{ServerEndpoint, ServerProbe, probe_server};
+use crate::http_client::{ServerEndpoint, ServerProbe, probe_server_quietly};
 
 /// Journal file name inside the data dir.
 const JOURNAL_FILE: &str = "recovery-journal.json";
@@ -549,7 +549,7 @@ async fn recover(config: &Config, budgets: &RecoverBudgets) -> Result<RecoverRep
         .count();
     let journal_finish_failed = journal.len() - journal_degraded;
 
-    if let ServerProbe::Unreachable(_) = probe_server(&endpoint).await {
+    if let ServerProbe::Unreachable(_) = probe_server_quietly(&endpoint).await {
         return Ok(RecoverReport {
             server: endpoint.url.clone(),
             reachable: false,

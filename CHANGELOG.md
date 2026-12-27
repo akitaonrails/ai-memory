@@ -53,8 +53,9 @@ version in [`docs/changelog/`](docs/changelog/):
   gets a non-2xx answer. (#3335)
 
 - Fixed the client log leaving out the startup health check. `ai-memory run`
-  and `ai-memory recover` now log the probed URL, the result and the elapsed
-  time: a failed probe at `warn`, an answered one at `debug`. (#3336)
+  now logs the probed URL, the result and the elapsed time: a failed probe at
+  `warn`, an answered one at `debug`. `ai-memory recover`, which reports an
+  unreachable server itself, logs a failed probe at `debug`. (#3336)
 
 - Fixed a `[sanitize].extra_patterns` entry that starts with a repeated
   character class taking time that grew with the square of a long line full
@@ -70,7 +71,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed a page path holding an AWS, Google OAuth client, Atlassian, age or
   SendGrid key that a slugifier had lowercased (`akia…`) being accepted as a
   new page name. Page paths are now also checked against those rules without
-  regard to case; text scrubbing is unchanged. (#3344)
+  regard to case; text scrubbing is unchanged. A page that already exists at
+  such a path can still be read, edited and deleted; only creating one is
+  refused, and consolidation writes its updates for such a page under a
+  redacted name. (#3344)
 
 ## [3.8.4] - 2026-12-27
 

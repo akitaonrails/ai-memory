@@ -830,9 +830,10 @@ pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
     probe_server_with_timeout(endpoint, PROBE_TIMEOUT).await
 }
 
-/// [`probe_server`] for a caller that polls until a server comes up: a
-/// failed attempt is expected there, so it logs at debug instead of warn.
-pub(crate) async fn poll_server(endpoint: &ServerEndpoint) -> ServerProbe {
+/// [`probe_server`] for a caller that expects or reports a failure itself
+/// (polling until a server comes up, or `recover`'s report), so a failed
+/// attempt logs at debug instead of warn.
+pub(crate) async fn probe_server_quietly(endpoint: &ServerEndpoint) -> ServerProbe {
     probe_server_logged(endpoint, PROBE_TIMEOUT, ProbeFailureLog::Debug).await
 }
 
@@ -2230,7 +2231,7 @@ mod tests {
         let endpoint = no_answer_endpoint();
         let log = CapturedLog::default();
         let guard = log.install();
-        let probe = poll_server(&endpoint).await;
+        let probe = probe_server_quietly(&endpoint).await;
         drop(guard);
 
         assert!(matches!(probe, ServerProbe::Unreachable(_)));
