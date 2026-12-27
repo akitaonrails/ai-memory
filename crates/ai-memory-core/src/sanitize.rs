@@ -1464,7 +1464,26 @@ struct SanitizerInner {
     /// lazily on the first input that actually drops a gluing control char so
     /// clean inputs never compile them.
     anchored_patterns: Arc<OnceLock<Vec<Option<Regex>>>>,
+    /// Case-insensitive variants of the uppercase-prefix key rules
+    /// ([`FOLDED_PREFIX_KEYS`]), built on the first page-path check.
+    folded_prefix_patterns: Arc<OnceLock<Vec<(&'static str, Regex)>>>,
 }
+
+/// Built-in key rules with a fixed uppercase prefix, by label and the prefix
+/// as it appears in the rule. A slugifier that lowercases a page title turns
+/// such a key into one these rules no longer match (`akia…`), so page paths
+/// are also checked against them case-insensitively, after a token boundary.
+/// Left out because, folded, they match ordinary lowercase words or hex: the
+/// short unanchored `AIza` and `EAA` (`enraizados…`, `…feaa0c…`) and the
+/// mostly lowercase `pypi-AgE` (`pypi-agent-…`).
+const FOLDED_PREFIX_KEYS: &[(&str, &str)] = &[
+    ("aws_key", "(?:AKIA|ASIA)"),
+    ("google_api_key", r"AQ\.Ab"),
+    ("google_oauth", "GOCSPX-"),
+    ("atlassian_token", "ATATT3"),
+    ("age_key", "AGE-SECRET-KEY-1"),
+    ("sendgrid_key", r"SG\."),
+];
 
 #[derive(Clone)]
 struct Pattern {
@@ -1682,6 +1701,7 @@ impl Sanitizer {
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
                 ai_memory_key_path_pattern: Arc::default(),
                 anchored_patterns: Arc::default(),
+                folded_prefix_patterns: Arc::default(),
             }),
         })
     }
@@ -1727,6 +1747,7 @@ impl Sanitizer {
                 escapes: self.inner.escapes.clone(),
                 ai_memory_key_path_pattern: Arc::clone(&self.inner.ai_memory_key_path_pattern),
                 anchored_patterns: Arc::clone(&self.inner.anchored_patterns),
+                folded_prefix_patterns: Arc::clone(&self.inner.folded_prefix_patterns),
             }),
         }
     }
@@ -2165,6 +2186,9 @@ impl Sanitizer {
                 views.push((text, bounds));
             }
         }
+        if self.folded_prefix_key_in(&views) {
+            return true;
+        }
         let own_key_path_re = self
             .inner
             .ai_memory_key_path_pattern
@@ -2204,6 +2228,49 @@ impl Sanitizer {
                     )
                 })
             })
+    }
+
+    /// Whether a lowercased uppercase-prefix key (`akia…`, `aiza…`) sits in
+    /// one of the page-path `views`. Matched case-insensitively after a token
+    /// boundary and with the rule's own anchors; a match needs a digit, as
+    /// issued keys almost always have and word slugs do not, and the allowlist
+    /// still exempts it.
+    fn folded_prefix_key_in(&self, views: &[(&str, &[usize])]) -> bool {
+        let patterns = self.inner.folded_prefix_patterns.get_or_init(|| {
+            BUILTIN_PATTERNS
+                .iter()
+                .filter(|(pattern, label)| {
+                    FOLDED_PREFIX_KEYS
+                        .iter()
+                        .any(|(key_label, prefix)| key_label == label && pattern.contains(prefix))
+                })
+                .filter_map(|(pattern, label)| {
+                    // A rule with its own left anchor keeps it; the rest get
+                    // a token boundary.
+                    let anchor = if pattern.starts_with("(?:") {
+                        ""
+                    } else {
+                        "(?:^|[^A-Za-z0-9])"
+                    };
+                    Regex::new(&format!("(?i:{anchor}(?:{pattern}))"))
+                        .ok()
+                        .map(|re| (*label, re))
+                })
+                .collect()
+        });
+        patterns.iter().any(|(label, re)| {
+            views.iter().any(|(view, _)| {
+                re.captures_iter(view).any(|caps| {
+                    caps.name("secret")
+                        .or_else(|| caps.get(0))
+                        .is_some_and(|m| {
+                            let text = m.as_str();
+                            text.bytes().any(|b| b.is_ascii_digit())
+                                && !self.allowlisted(label, text)
+                        })
+                })
+            })
+        })
     }
 
     /// Whether `pattern` (or its token-boundary `path_re` variant) finds a
@@ -7152,7 +7219,10 @@ mod tests {
             .iter()
             .map(|p| (p.label, p.boundary_mode))
             .collect();
-        assert_eq!(actual, expected, "a built-in rule changed its boundary mode");
+        assert_eq!(
+            actual, expected,
+            "a built-in rule changed its boundary mode"
+        );
     }
 
     /// Rebuild `s` with every split operator pattern sent back through the
@@ -7178,6 +7248,7 @@ mod tests {
                 escapes: s.inner.escapes.clone(),
                 ai_memory_key_path_pattern: Arc::new(OnceLock::new()),
                 anchored_patterns: Arc::new(OnceLock::new()),
+                folded_prefix_patterns: Arc::new(OnceLock::new()),
             }),
         }
     }
@@ -7237,8 +7308,22 @@ mod tests {
             r"[a-z]_?\bkey",
         ];
         let pieces = [
-            "a", "y", "k", "e", "_", "key", "acme_", "acme_allowed", "\x1b[0m", "\u{7}",
-            " ", "-", "\n", "é", "9", "AKY",
+            "a",
+            "y",
+            "k",
+            "e",
+            "_",
+            "key",
+            "acme_",
+            "acme_allowed",
+            "\x1b[0m",
+            "\u{7}",
+            " ",
+            "-",
+            "\n",
+            "é",
+            "9",
+            "AKY",
         ];
         let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
         let mut next = move || {
@@ -7262,12 +7347,8 @@ mod tests {
                     .map(|_| pieces[(next() % pieces.len() as u64) as usize])
                     .collect();
                 let (view, bounds) = split.strip_control_with_boundaries(&text);
-                let got = split.boundary_view_spans(
-                    &view,
-                    &bounds,
-                    index,
-                    &split.inner.patterns[index],
-                );
+                let got =
+                    split.boundary_view_spans(&view, &bounds, index, &split.inner.patterns[index]);
                 let want = anchored.boundary_view_spans(
                     &view,
                     &bounds,
@@ -7275,7 +7356,11 @@ mod tests {
                     &anchored.inner.patterns[index],
                 );
                 assert_eq!(got, want, "{pattern} on {text:?}");
-                assert_eq!(split.scrub(&text), anchored.scrub(&text), "{pattern} on {text:?}");
+                assert_eq!(
+                    split.scrub(&text),
+                    anchored.scrub(&text),
+                    "{pattern} on {text:?}"
+                );
             }
         }
     }
@@ -7286,11 +7371,7 @@ mod tests {
     /// well under 16x16 the time; the ratio, not wall time, is asserted.
     #[test]
     fn custom_boundary_pass_is_linear_on_one_long_line() {
-        let s = custom(&[
-            "[a-z]+_key",
-            r"\b[a-z]+_key",
-            r"(?m)^[A-Za-z0-9]+SECRET",
-        ]);
+        let s = custom(&["[a-z]+_key", r"\b[a-z]+_key", r"(?m)^[A-Za-z0-9]+SECRET"]);
         let time = |bytes: usize, runs: usize| {
             let unit = "a\x1b[0m";
             let payload = unit.repeat(bytes / unit.len());
@@ -7317,6 +7398,63 @@ mod tests {
         let out = custom(&[r"\bacme_[a-z0-9]{16}"]).scrub(&glued);
         assert!(!out.contains(key), "{out}");
         let plain = format!("deploy{key} done");
-        assert!(custom(&[r"\bacme_[a-z0-9]{16}"]).scrub(&plain).contains(key));
+        assert!(
+            custom(&[r"\bacme_[a-z0-9]{16}"])
+                .scrub(&plain)
+                .contains(key)
+        );
+    }
+
+    /// A slugifier that lowercases a page title turns `AKIA…` into `akia…`,
+    /// which the case-sensitive rules no longer see. Page paths are also
+    /// checked against the uppercase-prefix key rules case-insensitively;
+    /// text scrub stays case-sensitive.
+    #[test]
+    fn a_page_path_with_a_lowercased_uppercase_prefix_key_is_refused() {
+        let s = Sanitizer::builtin();
+        for leaky in [
+            concat!("notes/akia", "fake0123fake4567.md"),
+            concat!("notes/deploy-asia", "fake0123fake4567-rotation.md"),
+            concat!("ops/ASIA", "fake0123FAKE4567.md"),
+            concat!("notes/gocspx-", "fake0123456789abcdefgh.md"),
+            concat!("notes/atatt3", "xfake0123456789abcdefgh.md"),
+            concat!(
+                "notes/age-secret-key-1",
+                "qqqqqqqqqqqqqqqqqqqq0123456789qqqqqqqqqq.md"
+            ),
+            concat!("notes/aq.ab", "fake0123456789abcdefghijklmnopq.md"),
+            concat!(
+                "notes/sg.",
+                "fake0123456789abcd.",
+                "fake0123456789abcdefghijklmnopqrstuv.md"
+            ),
+        ] {
+            assert!(s.path_carries_credential(leaky), "{leaky}");
+        }
+        // Every listed rule was found, so renaming one cannot drop it silently.
+        assert_eq!(
+            s.inner.folded_prefix_patterns.get().map(Vec::len),
+            Some(FOLDED_PREFIX_KEYS.len())
+        );
+        for clean in [
+            "notes/asia-pacific-summit-2026.md",
+            "notes/asiapacificsummit2026.md",
+            "notes/akia-onboarding-checklist.md",
+            "notes/akiafakefakefakefake.md",
+            "notes/enraizados-2026.md",
+            "notes/ideaaggregationpipeline2026.md",
+            "notes/sha256-f86d081884c7d659a2feaa0c55ad015a.md",
+            "notes/myakiafake0123fake4567.md",
+        ] {
+            assert!(!s.path_carries_credential(clean), "{clean}");
+        }
+        let text = concat!("see akia", "fake0123fake4567 here");
+        assert_eq!(s.scrub(text), text, "text scrub stays case-sensitive");
+        let allowed = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["akiafake0123".into()],
+        })
+        .expect("allowlist");
+        assert!(!allowed.path_carries_credential(concat!("notes/akia", "fake0123fake4567.md")));
     }
 }

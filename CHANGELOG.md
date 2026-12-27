@@ -24,6 +24,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `word\x07AKIA…`. The client scrub now treats a removed character as a word
   boundary and removes escape sequences whole, as the server does, and shared
   test vectors hold both to it. (#3321)
+- Fixed a page path holding an AWS, Google OAuth client, Atlassian, age or
+  SendGrid key that a slugifier had lowercased (`akia…`) being accepted as a
+  new page name. Page paths are now also checked against those rules without
+  regard to case; text scrubbing is unchanged.
 
 ## [3.8.4] - 2026-12-27
 
