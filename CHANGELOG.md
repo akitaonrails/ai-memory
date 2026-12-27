@@ -31,13 +31,15 @@ version in [`docs/changelog/`](docs/changelog/):
   a new one that is neither covered nor excluded with a reason), every page
   version, hook event ledgers and pending proposal files: live pages get a new
   version through the wiki, older versions are redacted in place.
-  `--value-stdin` also removes one exact value no rule matches, read from a
-  pipe and never echoed, logged or audited; it needs the root bearer on every
-  install. Each applied run writes one audit-log row. After an apply the
-  command scans again and exits 3 while a copy may remain (matches left, wiki
-  git history, managed-run transcript segments, or old bytes in the database
-  file, which `--compact` removes). Root-only on a multi-user server; see
-  `docs/lifecycle-ops.md`. (#3279)
+  `--value-stdin` also removes one exact value no rule matches, as typed,
+  JSON-escaped or percent-encoded. It is read from a pipe, never echoed, logged
+  or audited, and needs the root bearer on every install. Each applied run
+  writes one audit-log row. After an apply the command scans again and exits 3
+  while a copy may remain: matches left, a page path or project name that holds
+  the value, wiki git history, managed-run transcript segments, or old bytes in
+  the database file. Those bytes are reported by every later run until
+  `--compact`, or another compaction, removes them. Root-only on a multi-user
+  server; see `docs/lifecycle-ops.md`. (#3279)
 
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
@@ -127,6 +129,13 @@ version in [`docs/changelog/`](docs/changelog/):
   (#3124)
 
 ### Fixed
+
+- `ai-memory purge-session` now also removes the messages the session sent and
+  the transcript that `ai-memory run` imported for it. It used to leave both.
+  The preview, the report, the CLI line, the web console and the TypeScript SDK
+  count them. A purge is refused with `409` while a managed run holds the
+  session, and a later sync of a purged session stores nothing. A message that
+  another project has not read yet is deleted too. (#3279)
 
 - Fixed the TypeScript SDK's `api.search` and `api.searchExplain` treating
   `null` filters and limits as the string `"null"` on GET requests. JavaScript

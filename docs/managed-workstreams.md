@@ -1777,6 +1777,11 @@ content, system/developer prompt records, and hidden reasoning are not copied. T
 server sanitizer runs before both the SQLite FTS ledger and immutable files under
 `<data_dir>/raw/workstreams/<workstream-id>/segments/` are written.
 
+`ai-memory purge-session` clears the text of the events and deletes the segments
+that belong to the purged session. A later sync of that session still finishes
+the run but stores none of its transcript. The purge is refused while the run's
+lease is live; see [`lifecycle-ops.md`](lifecycle-ops.md#what-deleted-means-purge-session-purge-project-delete-workspace).
+
 The ledger carries operational continuity and does not replace the markdown
 wiki. Durable decisions, rules, procedures, and project facts still
 belong in wiki pages through consolidation or explicit durable writes.

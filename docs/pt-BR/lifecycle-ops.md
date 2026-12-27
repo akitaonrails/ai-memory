@@ -9,7 +9,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | Comando | Seguro com o servidor **em execução**? | Apaga dados? | Reversível? | Observações |
 |---|---|---|---|---|
 | `purge-project --confirm` | ✅ sim | os dados do único projeto, **além de** qualquer observação carimbada em um projeto diferente por uma das sessões deste projeto (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que as sessões deste projeto tenham criado ou aceitado | não | Exclui a raiz da wiki com namespace por UUID e os segmentos brutos do workstream. Recusa com `409` enquanto um workstream gerenciado sob o projeto mantiver um lease de execução ativo; `--force` substitui. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
-| `purge-session --session-id --confirm` | ✅ sim | os dados da única sessão, **além de** qualquer observação carimbada em um projeto diferente por esta sessão (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que esta sessão tenha criado ou aceitado | não | Exclui uma sessão por UUID: sua linha, suas observações, os handoffs que ela **criou**, sua página `sessions/<id>.md` e cada versão substituída, seus embeddings e suas execuções de auto-aprimoramento. Escopo estrito: uma sessão que não pertença ao espaço de trabalho/projeto nomeado resulta em um `404` e nada é excluído. Handoffs que a sessão apenas *aceitou* são mantidos: esse texto pertence à sessão que o escreveu. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
+| `purge-session --session-id --confirm` | ✅ sim | os dados da única sessão, **além de** qualquer observação carimbada em um projeto diferente por esta sessão (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que esta sessão tenha criado ou aceitado | não | Exclui uma sessão por UUID: sua linha, suas observações, os handoffs que ela **criou**, as mensagens que ela **enviou**, o texto de transcrição e os segmentos brutos que execuções gerenciadas importaram dela, sua página `sessions/<id>.md` e cada versão substituída, seus embeddings e suas execuções de auto-aprimoramento. Uma sessão retida por um `ai-memory run` ativo é recusada com `409`. Escopo estrito: uma sessão que não pertença ao espaço de trabalho/projeto nomeado resulta em um `404` e nada é excluído. Handoffs que a sessão apenas *aceitou* e mensagens que ela apenas *recebeu* são mantidos: esse texto pertence à sessão que o escreveu. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
 | `handoffs --expire-all --confirm` | ✅ sim | não (apenas mudança de estado) | não (mas nada é destruído) | Marca cada handoff **aberto** no escopo como `expired` para que pare de ser oferecido a um agente. Linhas, resumos e proveniência são mantidos e permanecem visíveis no log de auditoria. Ao contrário da varredura automática, ele **não** poupa handoffs manuais ou de outro diretório. Um backlog restante é composto exatamente por esses, portanto, respeitar as isenções não limparia nada. `--older-than-days N` mantém bastões recentes. Escopo do proprietário: nunca toca no bastão de outro usuário. |
 | `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualiza `projects.name` e resolve novamente os links que nomeiam a coordenada antiga ou a nova do projeto. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. Recusa escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) nas duas direções. |
 | `repair-split --project-id --from-project-id` | ✅ sim | não | parcialmente (renomear de volta; a identidade permanece movida) | Move a identidade de repositório de um projeto vazio para o projeto que contém as sessões do checkout e arquiva o vazio (#1993). Recusa quando o vazio tem sessões, páginas ou uma execução ativa. |
@@ -25,7 +25,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | passagem do livro-razão de eventos no `forget-sweep` (`[decay] ledger_retention_months`) | ✅ sim | *arquivos* antigos do livro-razão de eventos de hooks (`log-YYYY-MM.md`) do disco, nada no banco de dados | nenhum comando do ai-memory restaura um livro-razão (`restore-page` restaura apenas páginas); o conteúdo permanece no histórico do git da wiki quando um ponto de verificação o capturou, recuperável com git simples até que o repositório seja compactado | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `ledgers_prunable` e `ledger_bytes_prunable`. Online por meio da API de administração. Apenas um arquivo cujo nome seja `log-YYYY-MM.md` **e** cujo conteúdo comece com uma entrada de hook do livro-razão se qualifica; `log.md`, o mês atual e o mês anterior nunca são excluídos, qualquer que seja a configuração. Cada remoção consulta a cadeia de admissão bloqueante (operação `delete_event_ledger`); um webhook com política `reject` mantém o arquivo e o relatório o contabiliza em `ledgers_undeleted`. |
 | passagem de ferramentas de chamadas de token no `forget-sweep` (`[decay] token_call_tool_retention_days`) | ✅ sim | linhas de referência de ferramentas (`token_call_tools`) de chamadas antigas em sessões encerradas; `token_calls` e os totais em `session_usage` permanecem intactos | não | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `token_call_tools_prunable`. Poda apenas sessões encerradas no espaço de trabalho/projeto selecionado, em transações limitadas por `observation_prune_batch`. |
 | `reclaim-ledger-versions` | ✅ sim | apenas *versões* de página do livro-razão substituídas anteriores à #660 | não (a versão mais recente da página permanece) | Simulação (dry-run) por padrão; precisa de `--confirm` para excluir. Online por meio do ator escritor, seguro junto ao escritor ativo. Filtrado por conteúdo: apenas versões não recentes e que não sejam de declínio de `log.md`/`log-YYYY-MM.md` cujo corpo comece com uma entrada de hook do livro-razão são removidas; uma página real que apenas compartilha o nome não é tocada. `--compact` adicionalmente reconstrói o FTS e executa `VACUUM` para recuperar os bytes liberados. |
-| `redact --rescrub [--confirm] [--compact] [--value-stdin]` / `POST /admin/redact` | ✅ sim | nenhuma linha ou página é excluída (exceto entidades que coincidem); o texto de credencial que o sanitizador atual, ou um valor passado por pipe, reconhece é substituído por `[REDACTED:<tipo>]` em toda coluna de texto armazenada, em toda versão de página, nos livros-razão de hooks e nos arquivos de propostas | não | Pré-visualização por padrão; `--confirm` grava. O histórico bruto e o histórico de páginas são regravados no lugar em lotes do escritor; páginas ativas ganham uma nova versão pela wiki e um ponto de verificação git. O histórico git e os segmentos de execuções gerenciadas são varridos, não regravados; sai com código 3 enquanto uma cópia puder restar. Exclusivo de root em modo multiusuário; `--value-stdin` sempre exclusivo de root. Veja [`redact`](#redact). |
+| `redact --rescrub [--confirm] [--compact] [--value-stdin]` / `POST /admin/redact` | ✅ sim | nenhuma linha ou página é excluída (exceto entidades e candidatos de perfil que coincidem); o texto de credencial que o sanitizador atual, ou um valor passado por pipe, reconhece é substituído por `[REDACTED:<tipo>]` em toda coluna de texto armazenada, em toda versão de página, nos livros-razão de hooks e nos arquivos de propostas | não | Pré-visualização por padrão; `--confirm` grava. O histórico bruto e o histórico de páginas são regravados no lugar em lotes do escritor; páginas ativas ganham uma nova versão pela wiki e um ponto de verificação git. O histórico git e os segmentos de execuções gerenciadas são varridos, não regravados; sai com código 3 enquanto uma cópia puder restar. Exclusivo de root em modo multiusuário; `--value-stdin` sempre exclusivo de root. Veja [`redact`](#redact). |
 | `compact --confirm` / `POST /admin/compact` | ✅ sim | não (recupera apenas páginas livres do SQLite) | n/a | Reconstrói índices FTS5, executa `VACUUM` sob bloqueio exclusivo do escritor e faz ponto de verificação do `-wal`. `POST /admin/compact` aceita `"background": true` (`202` com tarefa de slot único consultada via `GET /admin/compact`: `idle`, `running`, `succeeded`, `failed`). Exclusivo de root em modo multiusuário. |
 | `delete-page --path <P> [--dry-run]` | ✅ sim | uma página markdown atual e suas versões no SQLite | sim (via `restore-page` / `memory_restore_page`) | Exclui uma página via `POST /admin/delete-page`. `--dry-run` valida o caminho e resolve `(workspace, project)` localmente, imprimindo o que seria excluído sem contatar o servidor. |
 | `checkpoints` | ✅ sim | não | n/a | Lista os pontos de verificação recentes do git da wiki. Somente leitura. |
@@ -73,6 +73,24 @@ essa sessão; versões escritas à mão no mesmo caminho permanecem, incluindo u
 wiki ativo posterior. O texto das consultas da sessão também sai: seus sinais de consulta e o
 histórico de recuperação opcional ficam no projeto consultado, então o expurgo os apaga em
 todos os projetos. `purge-project` e `delete-workspace` fazem o mesmo com suas sessões.
+
+Mais duas cópias da conversa saem junto (#3279):
+
+- **As mensagens que a sessão enviou** são excluídas em qualquer estado, mesmo
+  uma que o projeto destinatário ainda não leu. Uma mensagem que ela apenas
+  recebeu permanece.
+- **A transcrição que o [`ai-memory run`](managed-workstreams.md) importou** é
+  apagada. Os eventos são reconhecidos pelo id de sessão derivado do id nativo
+  do harness, mais o harness, o operador e o projeto. O expurgo de um
+  administrador também alcança execuções que não registram operador. As linhas
+  dos eventos ficam, vazias, porque excluir as mais novas reutilizaria números
+  de sequência que outro harness já leu. Os segmentos brutos em
+  `raw/workstreams/` que contêm só esta sessão são excluídos. Um que não possa
+  ser lido ou removido aparece em `transcript_segments_failed`.
+
+Uma sincronização posterior da sessão expurgada não armazena nada. Enquanto uma
+execução gerenciada com lease vigente retém a sessão, o expurgo e sua
+pré-visualização respondem `409`: encerre a execução primeiro.
 
 ```bash
 ai-memory purge-session \
@@ -148,7 +166,8 @@ são gravados, e nenhum ponto de verificação é criado. A resposta traz
 Would purge session from default/my-app: 1063 observations, 0 handoffs, 1 pages, 0 auto-improve runs.
 ```
 
-(com uma cláusula final "Plus N observations in other projects via this session" /
+(seguida de "Plus N messages it sent." e "Plus the text of N transcript events
+and N transcript files." quando houver, e com uma cláusula final "Plus N observations in other projects via this session" /
 "Plus N handoffs ..." quando qualquer uma das contagens entre projetos não for zero;
 observe que o próprio id da sessão nunca é impresso: o chamador já o tem, e
 este comando existe para fazer uma sessão deixar de existir), recusando em seguida com
@@ -179,11 +198,10 @@ um único comando.
 Um handoff que esta sessão apenas *aceitou* (não criou) mantém sua linha e
 seu texto em ambos os casos, confirmado ou pré-visualizado, e perde apenas seu
 ponteiro `accepted_by_session` (`ON DELETE SET NULL`) quando a linha da sessão
-realmente desaparece; ele nunca é contado em `handoffs_deleted`. Mais dois locais onde o
-id de uma sessão expurgada é referenciado não são contados nem pré-visualizados hoje,
-como um acompanhamento conhecido: `agent_messages.from_session_id` /
-`claimed_by_session` (a caixa de mensagens entre projetos, V64) e o `auto_improve_runs.session_id`
-de outro projeto, ambos `ON DELETE SET NULL` e fora do escopo
+realmente desaparece; ele nunca é contado em `handoffs_deleted`. O mesmo vale para uma
+mensagem que ela apenas *recebeu*, que perde `claimed_by_session`. O
+`auto_improve_runs.session_id` de outro projeto não é contado nem pré-visualizado hoje,
+como um acompanhamento conhecido: é `ON DELETE SET NULL` e está fora do escopo
 dos dois campos `collateral_*` desta pré-visualização, que cobrem apenas observações
 e handoffs: o mesmo conjunto que a própria pré-visualização de `purge-project` cobre, um nível
 acima.
@@ -1040,7 +1058,9 @@ toda versão de página. Também regrava os livros-razão de eventos de hooks
 pendentes. Um teste do store falha quando uma nova coluna de texto não é
 percorrida nem excluída com um motivo, então uma tabela futura não escapa. A
 pré-visualização lista contagens por tabela, os tipos de redação e onde estão:
-ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado.
+ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado: um
+caminho ou nome que contém a própria credencial aparece com essa parte
+mascarada.
 
 - **Páginas ativas** são lidas do arquivo markdown e regravadas pela wiki, então
   cada uma ganha uma nova versão, mantém sua classe de confiança e é embutida de
@@ -1055,6 +1075,11 @@ ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado.
   (invariante 16): nenhuma versão se perde, só a credencial dentro dela.
 - **Entidades** cujo nome coincide são excluídas; a próxima consolidação
   reconstrói o que as páginas ainda sustentam.
+- **Candidatos de perfil** que coincidem são excluídos, porque sua chave repete
+  as palavras da afirmação.
+- **Nomes e chaves** (caminhos de página, nomes de projetos e de workstreams,
+  ids de harness) são varridos e nunca regravados. Uma ocorrência é relatada
+  como `names_match`.
 - **Propostas.** A linha de uma proposta pendente é redigida, o hash do corpo é
   recalculado e o arquivo da proposta é renderizado de novo. Uma proposta cuja
   página-alvo foi redigida na mesma execução falha na verificação de alvo
@@ -1075,7 +1100,8 @@ ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado.
   em volta, e não pode conter `[`, `]` nem a palavra `REDACTED`, nem ser parte
   de um marcador `[REDACTED:<tipo>]`, para nunca corromper os marcadores já
   armazenados. Exige o bearer root em qualquer instalação e nunca é registrado
-  em log, gravado no log de auditoria nem impresso no relatório.
+  em log, gravado no log de auditoria nem impresso no relatório. Cópias do valor
+  com escape JSON ou codificadas em percentual também são encontradas.
 - **Auditoria.** Cada execução aplicada grava uma linha em `audit_log` (op
   `redact_rescrub`): o ator, o escopo, se um valor foi usado, as contagens e os
   códigos de `incomplete`. Nunca o valor nem o `--allow-text`.
@@ -1086,8 +1112,8 @@ ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado.
 
 **Código de saída.** Depois de aplicar, o comando varre tudo de novo na mesma
 requisição e relata o que restou. Sai com 0 quando nada que o servidor enxerga
-ainda coincide com as regras dele ou com o valor (uma cópia guardada codificada
-ou dividida não é reconhecida), 3 quando uma cópia pode restar e 1 em caso de
+ainda coincide com as regras dele ou com o valor (uma cópia guardada em
+base64, comprimida ou dividida não é reconhecida), 3 quando uma cópia pode restar e 1 em caso de
 erro. Os códigos de `incomplete` no relatório dizem por quê:
 
 | Código | O que fazer |
@@ -1097,8 +1123,10 @@ erro. Os códigos de `incomplete` no relatório dizem por quê:
 | `files_unreadable` | não foi possível ler os registros de eventos ou os arquivos de propostas de um projeto (o relatório nomeia o workspace e o projeto): corrija as permissões ou o link no diretório da wiki dele e rode de novo |
 | `git_history` | commits antigos da wiki contêm o texto: veja abaixo |
 | `git_history_unscanned` | a varredura do histórico parou em 100.000 commits ou falhou |
+| `names_match` | um caminho de página, um nome ou uma chave contém o texto (`names` no relatório diz qual coluna): renomeie o projeto, ou mova ou exclua a página |
 | `raw_segments` | um segmento de transcrição de execução gerenciada em `raw/` coincide: veja abaixo |
-| `free_pages` | linhas regravadas deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
+| `wal_busy` | um leitor impediu a compactação de terminar: encerre leituras longas e rode de novo com `--compact` |
+| `free_pages` | linhas regravadas por esta execução ou por uma anterior deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
 
 O que ele varre mas não regrava, e o que continua por sua conta:
 
