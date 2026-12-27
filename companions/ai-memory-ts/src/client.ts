@@ -577,7 +577,8 @@ export class PagesNamespace {
    *
    * If the first body is truncated and fits within 64,000 characters, read
    * it once more with that cap. A body that still cannot be read in full
-   * causes {@link ProtocolError} before `change` is called.
+   * causes {@link ProtocolError} before `change` is called. The same applies
+   * when the page has scalar or list frontmatter instead of a YAML mapping.
    *
    * Calls `memory_read_page`, then `memory_write_page`.
    */
@@ -604,6 +605,16 @@ export class PagesNamespace {
           "pages.update requires a complete page body. memory_read_page can return at most 64,000 characters.",
         );
       }
+    }
+    // read exposes an empty mapping for both missing and non-mapping YAML.
+    // Writing the latter back would discard the entire frontmatter block.
+    const frontmatter = current.raw["frontmatter"];
+    if (
+      frontmatter !== undefined &&
+      frontmatter !== null &&
+      (typeof frontmatter !== "object" || Array.isArray(frontmatter))
+    ) {
+      throw new ProtocolError("pages.update cannot preserve scalar or list frontmatter. Use a YAML mapping.");
     }
     const delta = await change(current);
     if (delta === null || typeof delta !== "object" || Array.isArray(delta)) {

@@ -425,6 +425,39 @@ describe("pages", () => {
     });
   });
 
+  it("update refuses scalar and list frontmatter before calling change", async () => {
+    for (const frontmatter of [[{ tags: ["rust"] }], "project notes", 2026, false]) {
+      const { server, memory } = setup();
+      server.tools.set("memory_read_page", () => ({ ...payloads.read, frontmatter }));
+      server.tools.set("memory_write_page", () => payloads.write);
+      let callbacks = 0;
+      await assert.rejects(
+        memory.pages.update(payloads.read.path, () => {
+          callbacks += 1;
+          return { body: "new body" };
+        }),
+        (error: unknown) => error instanceof ProtocolError && error.message.includes("frontmatter"),
+      );
+      assert.equal(callbacks, 0);
+      assert.deepEqual(server.toolCalls().map((call) => call.name), ["memory_read_page"]);
+    }
+  });
+
+  it("update still accepts absent, null and empty mapping frontmatter", async () => {
+    for (const frontmatter of [undefined, null, {}]) {
+      const { server, memory } = setup();
+      server.tools.set("memory_read_page", () => ({ ...payloads.read, frontmatter }));
+      server.tools.set("memory_write_page", () => payloads.write);
+      await memory.pages.update(payloads.read.path, () => ({ body: "new body" }));
+      assert.deepEqual(server.lastArgs(), {
+        ...SCOPE,
+        path: payloads.read.path,
+        body: "new body",
+        expected_page_id: payloads.PAGE_ID,
+      });
+    }
+  });
+
   it("update refuses to discard metadata it cannot carry to a write", async () => {
     for (const frontmatter of [
       { tags: ["rust", 2026] },
