@@ -1118,14 +1118,22 @@ impl Consolidator {
         if !is_rule_request(req) {
             return;
         }
-        let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
+        let Some(raw_title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
             return;
         };
-        let Some(legacy) = legacy_rule_slug(title)
+        let sanitizer = self.wiki.sanitizer();
+        // Scrub before deriving the legacy slug and collision key, matching
+        // `build_update`: a secret in the title must not reach the filesystem
+        // lookup, warning logs, or a legacy path switch (#3304).
+        let title = sanitizer.scrub(raw_title);
+        let Some(legacy) = legacy_rule_slug(&title)
             .and_then(|slug| PagePath::new(format!("_rules/{slug}.md")).ok())
         else {
             return;
         };
+        if sanitizer.path_carries_credential(legacy.as_str()) {
+            return;
+        }
         let same_rule = match self
             .wiki
             .read_page_async(workspace_id, project_id, &legacy)
@@ -1136,7 +1144,7 @@ impl Consolidator {
                 .get("title")
                 .and_then(|t| t.as_str())
                 .is_some_and(|existing| {
-                    title_collision_key(existing) == title_collision_key(title)
+                    title_collision_key(existing) == title_collision_key(&title)
                 }),
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -3651,6 +3659,21 @@ fn build_update(
         let slug = slugify_for_rule(&sanitizer.scrub(&effective_title));
         format!("_rules/{slug}.md")
     } else {
+        // Rename credential segments on the raw model path before
+        // `slugify_page_path` replaces `\` and control characters with `-`,
+        // which would otherwise break JSON-escape (`\uXXXX`) and ANSI-escape
+        // detection while leaving the secret's tail in the filename (#3304).
+        let pre_redacted = crate::path_sanitize::redact_credential_segments(
+            &upd.path,
+            &effective_title,
+            &upd.body_markdown,
+            sanitizer,
+        )
+        .ok_or_else(|| {
+            ai_memory_core::MemoryError::InvalidPagePath(
+                "the path carries a credential across segments".into(),
+            )
+        })?;
         // The LLM sometimes echoes free text straight into a page path (a
         // conventional-commit subject like `build(sandbox): orchestrate`).
         // That passes `PagePath::new` (deliberately tolerant) but fails
@@ -3661,7 +3684,7 @@ fn build_update(
         // already produces a safe slug above, slot placement, and the
         // `req.path == anchor` comparison in `consolidate_session_multi`)
         // sees this one, consistent, sanitized value.
-        slugify_page_path(&upd.path)
+        slugify_page_path(&pre_redacted)
     };
     // `Wiki::apply_batch` refuses a new page whose path carries a credential,
     // aborting the whole batch on every retry; rename the carrying segment
