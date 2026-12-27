@@ -1080,6 +1080,13 @@ diagnosis and never start the agent), pass `--require-server`, set
 `run.require_server = true` in `config.toml`, or export
 `AI_MEMORY_RUN_REQUIRE_SERVER=true`.
 
+Both the warning and the `--require-server` error name the URL the probe
+requested, `<server>[<base path>]/healthz`. The client log records each probe
+with its URL, result and elapsed time: a failed probe at `warn`, so the default
+log level shows it, and an answered one at `debug`. A refused connection fails
+in milliseconds; a host that never answers takes the 2-second probe timeout
+and logs `timed_out=true`.
+
 ## Native identity privacy
 
 New managed bindings accept the exact original native identity only when it is
