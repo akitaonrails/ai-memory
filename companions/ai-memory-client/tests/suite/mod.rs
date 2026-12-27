@@ -698,3 +698,102 @@ fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
         assert!(!recorded.to_string().contains(&tail), "{prefix}");
     }
 }
+
+/// Issue #3321: a removed control character or escape sequence is a word
+/// boundary, like on the server: a credential glued to a word by one is
+/// redacted, also when another removed character sits inside it, and the
+/// ordinary text around it is kept.
+#[test]
+fn a_removed_character_is_a_word_boundary_like_on_the_server() {
+    for (input, secret, kept) in [
+        (
+            "cfg\u{7}API_KEY=abc\u{7}defghi rest",
+            "defghi",
+            vec!["cfg", " rest"],
+        ),
+        (
+            "x\u{7}DB_PA\u{7}SS=FAKEfake0123 y",
+            "FAKEfake0123",
+            vec!["x", " y"],
+        ),
+        (
+            "q\u{1b}[0mAKIAFAKE\u{7}FAKEFAKEFAKE end",
+            "FAKEFAKE",
+            vec!["q", " end"],
+        ),
+        (
+            "a \u{7}AKIAFAKEFAKE\u{7}FAKEFAKE\u{1b}[0mtail",
+            "FAKEFAKE",
+            vec!["tail"],
+        ),
+        (
+            "run\u{7}curl -u admin:FAKEfake0123 https://x.test",
+            "FAKEfake0123",
+            vec!["run"],
+        ),
+        (
+            "pwd=\"has two words\"\u{1b}[0mnext",
+            "two words",
+            vec!["next"],
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\nAAAAAAAAAAAAAAAAAAAAAAAA\u{1b}[0m_rest",
+            "AAAAAAAAAAAAAAAAAAAAAAAA",
+            vec![],
+        ),
+    ] {
+        let out = sanitize_external_text(input);
+        assert!(
+            out.contains("[REDACTED") && !out.contains(secret),
+            "{input:?} -> {out:?}"
+        );
+        for kept in kept {
+            assert!(out.contains(kept), "{input:?} -> {out:?}");
+        }
+    }
+    // Controls: escape sequences go whole, and text with no credential keeps
+    // every visible character.
+    assert_eq!(
+        sanitize_external_text("status \u{1b}[32mOK\u{1b}[0m, word\u{7}play"),
+        "status OK, wordplay"
+    );
+    // The 3.7.5 rules keep that release's output: only the ESC goes.
+    assert_eq!(
+        sanitize_as_v3_7_5(&json!({"p": "a\u{1b}[0mb"})).unwrap(),
+        json!({"p": "a[0mb"})
+    );
+}
+
+/// Issue #3321: the boundary pass stays linear on one long line full of
+/// removed characters. A 16x longer line must cost well under 16x16 the time;
+/// the ratio, not wall time, is asserted.
+#[test]
+fn boundary_scrub_is_linear_on_one_long_line() {
+    for (unit, tail) in [
+        ("a\u{1b}[0m", "=FAKEfake0123456789"),
+        ("A\u{7}", "_PASS=/srv/data"),
+        ("a\"\u{1b}[0m", ""),
+        ("x\u{7}--password=\"", ""),
+        ("q\u{7}AKIA", ""),
+        ("PWD\u{7}", "_PASS=/srv/data"),
+        ("k-\u{7}", "=FAKEfake0123456789"),
+    ] {
+        let time = |bytes: usize, runs: usize| {
+            let payload = format!("{}{tail}", unit.repeat(bytes / unit.len()));
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = sanitize_external_text(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        let small = time(8 * 1024, 3);
+        let large = time(128 * 1024, 1);
+        assert!(
+            large < small * 32,
+            "{unit:?}+{tail:?} grew super-linearly: {small:?} -> {large:?}"
+        );
+    }
+}

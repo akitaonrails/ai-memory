@@ -186,6 +186,9 @@ ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 # Text munging / hook payload sanitisation.
 regex = "1"
+# Parses operator `[sanitize].extra_patterns` so the control-boundary pass can
+# split off their leading assertions. Already in the tree via `regex`.
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode"] }
 # Unicode NFC for the portable page-path key. Already in the tree via
 # idna -> idna_adapter, so this adds no new code to the binary.
 icu_normalizer = "2"

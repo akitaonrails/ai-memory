@@ -162,6 +162,10 @@ Exit codes are:
 | `2` | Command failed. Inspect stderr; unacknowledged events remain queued. |
 | `3` | Flush ended with events still pending. |
 
+If a pipeline reader closes stdout early, the relay keeps the command's exit
+code and still reports delivery errors on stderr. Other errors writing the
+report return code `2`.
+
 `status` emits a JSON object with counters, including `pending_items`,
 `pending_bytes`, `pending_sessions`, `expired_items` and `receipts`. All counters
 come from one snapshot of the queue, even during a concurrent enqueue or flush.

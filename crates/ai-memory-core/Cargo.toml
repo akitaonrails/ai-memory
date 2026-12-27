@@ -20,6 +20,7 @@ thiserror.workspace = true
 uuid.workspace = true
 jiff.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 icu_normalizer.workspace = true
 # JsonSchema on Tier/PageKind so the consolidation prompt's
 # structured-output schema enforces enum membership instead of

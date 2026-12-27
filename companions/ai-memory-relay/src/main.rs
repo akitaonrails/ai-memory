@@ -1,5 +1,6 @@
 //! Thin CLI over [`ai_memory_relay::relay`]. Parse, call, print, exit.
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use ai_memory_relay::relay::{self, FlushOptions, Report};
@@ -90,11 +91,22 @@ fn main() {
 fn finish(outcome: anyhow::Result<Report>) -> i32 {
     match outcome {
         Ok(report) => {
-            for line in &report.summary {
-                println!("{line}");
-            }
+            let mut stdout = io::stdout().lock();
+            let output = report
+                .summary
+                .iter()
+                .try_for_each(|line| writeln!(stdout, "{line}"))
+                .and_then(|()| stdout.flush());
             if let Some(failure) = &report.failure {
                 eprintln!("error: {failure}");
+            }
+            // A pipeline reader can stop after the first line. The queue
+            // operation has already finished and its exit code still matters.
+            if let Err(error) = output
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                eprintln!("error: write relay report to stdout: {error}");
+                return 2;
             }
             report.exit_code()
         }

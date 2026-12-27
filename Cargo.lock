@@ -136,6 +136,7 @@ dependencies = [
  "icu_normalizer",
  "jiff",
  "regex",
+ "regex-syntax",
  "schemars",
  "serde",
  "serde-saphyr",

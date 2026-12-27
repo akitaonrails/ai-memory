@@ -33,12 +33,14 @@ pub async fn run(config: &Config, args: HealthcheckArgs) -> Result<()> {
         (local_url(config)?, client)
     };
     let timeout = Duration::from_millis(args.timeout_ms);
+    // Name the probed URL, base path included, in every failure (#3335).
+    let shown = display_url(&url);
     let response = tokio::time::timeout(timeout, client.get(&url).send())
         .await
-        .context("healthcheck timed out")?
-        .context(display_url(&url))?;
+        .with_context(|| format!("healthcheck timed out waiting for {shown}"))?
+        .context(shown.clone())?;
     if !response.status().is_success() {
-        bail!("GET /healthz returned {}", response.status());
+        bail!("GET {shown} returned {}", response.status());
     }
     Ok(())
 }

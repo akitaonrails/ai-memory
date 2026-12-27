@@ -97,7 +97,13 @@
     {"input": "Server=db;Pwd=FAKEfake!0123;Encrypt=yes", "secret": "FAKEfake!0123", "kept": [";Encrypt=yes"]},
     {"input": "SMTP_PWD=FAKEfake0123\nPORT=3000", "secret": "FAKEfake0123", "kept": ["PORT=3000"]},
     {"input": "passphrase: FAKEfake0123\nPORT=3000", "secret": "FAKEfake0123", "kept": ["PORT=3000"]},
-    {"input": "{\"stdout\":\"{\\\"password\\\":\\\"FAKEfake0123\\\",\\\"note\\\":\\\"keep this text\\\"}\"}", "secret": "FAKEfake0123", "kept": ["\\\"note\\\":\\\"keep this text\\\""]}
+    {"input": "{\"stdout\":\"{\\\"password\\\":\\\"FAKEfake0123\\\",\\\"note\\\":\\\"keep this text\\\"}\"}", "secret": "FAKEfake0123", "kept": ["\\\"note\\\":\\\"keep this text\\\""]},
+    {"input": "deploy\u001b[0mAKIAFAKEFAKEFAKEFAKE done", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["deploy", " done"]},
+    {"input": "key AKIAFAKEFAKEFAKEFAKE\u001b[0mnext", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["key ", "next"]},
+    {"input": "id\u0007AKIAFAKEFAKE\u0007FAKEFAKE\u0007tail", "secret": "FAKEFAKE", "kept": ["id", "tail"]},
+    {"input": "user\u0007sk-leak-0123456789abcdef0123 end", "secret": "0123456789abcdef", "kept": ["user", " end"]},
+    {"input": "cfg\u001b[1mDB_PASS=FAKEfake0123456789 ok", "secret": "FAKEfake0123456789", "kept": ["cfg", " ok"]},
+    {"input": "run\u0007--password=Fake0123secret now", "secret": "Fake0123secret", "kept": ["run", " now"]}
   ],
   "invisibles": [
     "\u200b",
@@ -160,6 +166,8 @@
     }
   ],
   "unchanged": [
+    "wordAKIAFAKEFAKEFAKEFAKE stays glued",
+    "usersk-leak-0123456789abcdef0123 stays glued",
     "family \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 emoji",
     "keycaps 1\ufe0f\u20e3 #\ufe0f\u20e3",
     "flag \ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc73\udb40\udc63\udb40\udc74\udb40\udc7f Scotland",
