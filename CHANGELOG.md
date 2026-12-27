@@ -11,6 +11,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory run` naming the wrong URL when its startup health check
+  fails. The `--require-server` error said it could not reach
+  `/workstream/runs` and the offline warning named the bare server URL; both
+  now name the `/healthz` URL that was probed, base path included.
+  `ai-memory healthcheck` also names that URL when the probe times out or
+  gets a non-2xx answer. (#3335)
+
+- Fixed the client log leaving out the startup health check. `ai-memory run`
+  and `ai-memory recover` now log the probed URL, the result and the elapsed
+  time: a failed probe at `warn`, an answered one at `debug`. (#3336)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
