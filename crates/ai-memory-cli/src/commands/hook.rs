@@ -169,12 +169,31 @@ fn should_spawn_background_drainer(event: &str) -> bool {
     matches!(event, "session-end" | "stop" | "pre-compact")
 }
 
-fn codex_payload_rollout(json: &serde_json::Value) -> Option<&Path> {
-    ["transcript_path", "rollout_path"]
+/// The Codex rollout this hook event belongs to: the regular file the payload
+/// names, so the live batch and the session totals read the same copy, else
+/// the session's rollout under the Codex home of the captured environment.
+/// Only token counts and the model name are read from it, within a bounded
+/// tail.
+fn codex_rollout(
+    json: &serde_json::Value,
+    session_id: Option<&str>,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let reported = ["transcript_path", "rollout_path"]
         .into_iter()
         .filter_map(|field| json.get(field)?.as_str())
         .find(|path| !path.is_empty())
-        .map(Path::new)
+        .map(PathBuf::from);
+    // `is_file` also refuses a FIFO or device that would block the read.
+    if let Some(path) = reported.filter(|path| path.is_file()) {
+        return Some(path);
+    }
+    let codex_home = runtime_env
+        .var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".codex")))?;
+    super::session_usage::locate_codex_rollout(&codex_home, session_id?)
 }
 
 /// Best-effort: compute this session's cumulative token usage from the
@@ -187,6 +206,8 @@ fn compute_session_usage(
     agent_kind: AgentKind,
     json: &serde_json::Value,
     session_id: Option<&str>,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
     data_dir: &Path,
 ) -> Option<super::session_usage::SessionUsage> {
     match agent_kind {
@@ -197,16 +218,10 @@ fn compute_session_usage(
             super::session_usage::extract_claude_code_usage(Path::new(path))
         }
         AgentKind::Codex => {
-            let session_id = session_id?;
+            session_id?;
             // Use the live batch's rollout even if its tail has no usage
             // record. A different copy can have the same session ID.
-            if let Some(path) = codex_payload_rollout(json).filter(|path| path.is_file()) {
-                return super::session_usage::extract_codex_usage(path);
-            }
-            let codex_home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
-            let rollout = super::session_usage::locate_codex_rollout(&codex_home, session_id)?;
+            let rollout = codex_rollout(json, session_id, runtime_env, home)?;
             super::session_usage::extract_codex_usage(&rollout)
         }
         AgentKind::AntigravityCli => {
@@ -237,17 +252,7 @@ fn compute_live_calls(
             .get("transcript_path")
             .and_then(|v| v.as_str())
             .map(PathBuf::from),
-        AgentKind::Codex => codex_payload_rollout(json)
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                session_id.and_then(|id| {
-                    let home = runtime_env
-                        .var_os("CODEX_HOME")
-                        .map(PathBuf::from)
-                        .or_else(|| home.map(|p| p.join(".codex")))?;
-                    super::session_usage::locate_codex_rollout(&home, id)
-                })
-            }),
+        AgentKind::Codex => codex_rollout(json, session_id, runtime_env, home),
         _ => None,
     }?;
     let batch = super::session_usage::extract_live_calls(&path, agent, data_dir, routing_key)?;
@@ -2999,8 +3004,14 @@ where
     // POST/spool/retry path with no new wire format.
     if (args.event == "session-end"
         || (agent_kind == AgentKind::AntigravityCli && args.event == "stop"))
-        && let Some(usage) =
-            compute_session_usage(agent_kind, &json, canonical_session_id.as_deref(), &dd)
+        && let Some(usage) = compute_session_usage(
+            agent_kind,
+            &json,
+            canonical_session_id.as_deref(),
+            &runtime_env,
+            home.as_deref(),
+            &dd,
+        )
         && let Some(object) = json.as_object_mut()
     {
         object.insert(
@@ -7248,6 +7259,73 @@ mod tests {
             assert_eq!(body["_ai_memory_usage"]["input_tokens"], 30_000, "{field}");
             assert_eq!(body["_ai_memory_usage"]["output_tokens"], 3_000, "{field}");
         }
+    }
+
+    /// Without a reported rollout, session-end finds it under the
+    /// `CODEX_HOME` of the captured environment, never the live one
+    /// (invariant #1). A missing or FIFO payload path falls back the same way.
+    #[tokio::test]
+    async fn codex_session_end_finds_the_rollout_under_the_captured_codex_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let day = codex_home.join("sessions/2026/12/27");
+        std::fs::create_dir_all(&day).unwrap();
+        let row = serde_json::json!({
+            "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 70, "output_tokens": 7}
+            }}
+        });
+        std::fs::write(
+            day.join("rollout-2026-12-27T00-00-00-codex-home-session.jsonl"),
+            format!("{row}\n"),
+        )
+        .unwrap();
+        let usage = |payload: serde_json::Value, env: RuntimeEnv| async move {
+            let data = tempfile::tempdir().unwrap();
+            let mut args = devin_hook_args("session-end");
+            args.agent = "codex".into();
+            run_with_payload_in_home(
+                Some(data.path().to_path_buf()),
+                args,
+                payload.to_string(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                None,
+                env,
+            )
+            .await
+            .unwrap();
+            let entries = take_spooled_entries(data.path());
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            body["_ai_memory_usage"]["input_tokens"].as_u64()
+        };
+        let captured = || {
+            RuntimeEnv::with_process_env_for_tests(&[("CODEX_HOME", codex_home.to_str().unwrap())])
+                .with_process_cwd(tmp.path())
+        };
+        let payload = serde_json::json!({"session_id": "codex-home-session", "cwd": tmp.path()});
+        assert_eq!(usage(payload.clone(), captured()).await, Some(70));
+        let mut missing = payload.clone();
+        missing["transcript_path"] = tmp.path().join("gone.jsonl").to_str().unwrap().into();
+        assert_eq!(usage(missing, captured()).await, Some(70));
+        #[cfg(unix)]
+        {
+            let fifo = tmp.path().join("fifo.jsonl");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mut special = payload.clone();
+            special["transcript_path"] = fifo.to_str().unwrap().into();
+            assert_eq!(usage(special, captured()).await, Some(70));
+        }
+        // Control: the same rollout is not found when only the live
+        // environment could name its home.
+        let uncaptured = RuntimeEnv::default().with_process_cwd(tmp.path());
+        assert_eq!(usage(payload, uncaptured).await, None);
     }
 
     /// A Codex `PostToolUse` whose reported cwd is the command's workdir.
