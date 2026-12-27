@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Hermes plugin reading from the wrong project when the Git remote
+  contains a vowel sign or another combining mark the server keeps, such as
+  `org/भारत`. The plugin now names projects with the same Unicode rules as
+  the server. (#3340)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
