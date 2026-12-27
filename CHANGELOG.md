@@ -11,6 +11,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a `[sanitize].extra_patterns` entry that starts with a repeated
+  character class taking time that grew with the square of a long line full
+  of stripped control characters. A pattern with no assertion, or with its
+  assertions only at the start, now takes one linear pass and redacts exactly
+  what it did before. A test now pins the boundary handling of every built-in
+  rule. (#3320)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed

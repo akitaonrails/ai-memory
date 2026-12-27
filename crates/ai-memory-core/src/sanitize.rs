@@ -578,7 +578,7 @@ fn prev_char_boundary(s: &str, at: usize) -> usize {
 /// How a stripped control character or ANSI escape can break a pattern's
 /// anchors, guiding O(N) boundary-slice matching without injecting synthetic
 /// characters into the text.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoundaryMode {
     /// Unanchored or punctuation-anchored: stripping cannot block matching.
     None,
@@ -606,6 +606,85 @@ enum BoundaryMode {
     /// Truncated `private_key` block whose right boundary expects line end or
     /// punctuation.
     RightLineEnd,
+    /// Operator `extra_patterns` entry split into its leading assertions and
+    /// an assertion-free remainder ([`SplitPattern`]), so one forward search
+    /// answers every boundary up to the next match.
+    SplitLead,
+}
+
+/// An operator pattern taken apart for the control-boundary pass: the leading
+/// look-around assertions (the only part a stripped control character can
+/// change, because they look at the character before the match) and the rest,
+/// which starts with no assertion and so matches at a position exactly when it
+/// matches the text from that position on.
+struct SplitPattern {
+    /// `\A(?:<leading assertions>)`, checked on the slice from a boundary.
+    /// `None` when the pattern starts with no assertion.
+    lead: Option<Regex>,
+    /// The remainder, searched unanchored from a boundary.
+    rest: Regex,
+    /// `\A(?:<remainder>)`, for a boundary inside a match `rest` already found.
+    rest_anchored: Regex,
+}
+
+/// Whether `hir` can evaluate a look-around assertion before it consumes a
+/// character, where the assertion would look at the character before the
+/// match. Conservative: `true` whenever unsure. Not
+/// `Properties::look_set_prefix_any`, which stops at the first child that can
+/// consume anything and so misses the `\b` in `x?\bkey`.
+fn may_assert_before_consuming(hir: &regex_syntax::hir::Hir) -> bool {
+    use regex_syntax::hir::HirKind;
+    match hir.kind() {
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) => false,
+        HirKind::Look(_) => true,
+        HirKind::Repetition(rep) => may_assert_before_consuming(&rep.sub),
+        HirKind::Capture(cap) => may_assert_before_consuming(&cap.sub),
+        HirKind::Alternation(alts) => alts.iter().any(may_assert_before_consuming),
+        HirKind::Concat(parts) => {
+            for part in parts {
+                if may_assert_before_consuming(part) {
+                    return true;
+                }
+                if part.properties().minimum_len().is_some_and(|len| len > 0) {
+                    return false;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Split an operator pattern for [`BoundaryMode::SplitLead`]. `None` keeps
+/// [`BoundaryMode::LeftAnchored`]: a pattern that does not parse, or whose
+/// assertions are not all at the very front (`(\bkey)`, `\ba|\bb`, `x?\bkey`).
+fn split_custom_pattern(raw_pattern: &str) -> Option<SplitPattern> {
+    use regex_syntax::hir::{Hir, HirKind};
+    let hir = regex_syntax::parse(raw_pattern).ok()?;
+    let (lead, rest): (Vec<Hir>, Hir) = if !may_assert_before_consuming(&hir) {
+        (Vec::new(), hir)
+    } else {
+        let HirKind::Concat(parts) = hir.kind() else {
+            return None;
+        };
+        let split = parts
+            .iter()
+            .position(|part| !matches!(part.kind(), HirKind::Look(_)))?;
+        let rest = Hir::concat(parts[split..].to_vec());
+        if may_assert_before_consuming(&rest) {
+            return None;
+        }
+        (parts[..split].to_vec(), rest)
+    };
+    let lead = if lead.is_empty() {
+        None
+    } else {
+        Some(Regex::new(&format!(r"\A(?:{})", Hir::concat(lead))).ok()?)
+    };
+    Some(SplitPattern {
+        lead,
+        rest: Regex::new(&rest.to_string()).ok()?,
+        rest_anchored: Regex::new(&format!(r"\A(?:{rest})")).ok()?,
+    })
 }
 
 fn classify_boundary_mode(raw_pattern: &str, label: &str, is_custom: bool) -> BoundaryMode {
@@ -1396,6 +1475,8 @@ struct Pattern {
     /// group is checked by [`is_placeholder_value`].
     captures: bool,
     boundary_mode: BoundaryMode,
+    /// Set exactly when `boundary_mode` is [`BoundaryMode::SplitLead`].
+    split: Option<Arc<SplitPattern>>,
 }
 
 /// The one label the allowlist never exempts: no project codename belongs
@@ -1566,14 +1647,23 @@ impl Sanitizer {
                 label,
                 captures,
                 boundary_mode,
+                split: None,
             });
         }
         for p in &cfg.extra_patterns {
+            let re = Regex::new(p)?;
+            let split = split_custom_pattern(p).map(Arc::new);
+            let boundary_mode = if split.is_some() {
+                BoundaryMode::SplitLead
+            } else {
+                classify_boundary_mode(p, "custom", true)
+            };
             patterns.push(Pattern {
-                re: Regex::new(p)?,
+                re,
                 label: "custom",
                 captures: false,
-                boundary_mode: classify_boundary_mode(p, "custom", true),
+                boundary_mode,
+                split,
             });
         }
         Ok(Self {
@@ -2256,6 +2346,70 @@ impl Sanitizer {
         }
     }
 
+    /// [`BoundaryMode::SplitLead`] boundary matches: the same spans the
+    /// [`BoundaryMode::LeftAnchored`] loop finds by running the whole pattern
+    /// anchored at every boundary, in linear time. One unanchored search of
+    /// the assertion-free remainder from a boundary finds the next position
+    /// where it matches at all, which answers every boundary before that
+    /// position at once; if it finds nothing, no later boundary can match.
+    /// Only a boundary inside a match found that way needs its own anchored
+    /// attempt, and there the old loop made the same one.
+    fn split_boundary_spans(
+        &self,
+        view: &str,
+        boundaries: &[usize],
+        pattern: &Pattern,
+        split: &SplitPattern,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        // Result of the last unanchored search: the boundary it started from,
+        // and the leftmost match at or after it.
+        let mut next: Option<(usize, Option<(usize, usize)>)> = None;
+        let mut idx = 0;
+        while idx < boundaries.len() {
+            let b = boundaries[idx];
+            if split
+                .lead
+                .as_ref()
+                .is_some_and(|lead| !lead.is_match(&view[b..]))
+            {
+                idx += 1;
+                continue;
+            }
+            let end = match next {
+                Some((from, None)) if from <= b => break,
+                Some((from, Some((start, end)))) if from <= b && b <= start => {
+                    (b == start).then_some(end)
+                }
+                Some((_, Some((_, end)))) if b < end => {
+                    split.rest_anchored.find(&view[b..]).map(|m| b + m.end())
+                }
+                _ => {
+                    let found = split
+                        .rest
+                        .find(&view[b..])
+                        .map(|m| (b + m.start(), b + m.end()));
+                    next = Some((b, found));
+                    match found {
+                        None => break,
+                        Some((start, end)) => (b == start).then_some(end),
+                    }
+                }
+            };
+            idx += 1;
+            let Some(end) = end else {
+                continue;
+            };
+            if !self.allowlisted(pattern.label, &view[b..end]) {
+                out.push((b, end));
+            }
+            let skip_before = end.saturating_sub(SLUG_OVERLAP_BACKTRACK);
+            while idx < boundaries.len() && boundaries[idx] < skip_before {
+                idx += 1;
+            }
+        }
+    }
+
     /// Matches in `view` that only become visible when stripped control
     /// `boundaries` act as start-of-string (`^` / `\b`) or end-of-string
     /// (`$` / `\b`) anchors. Never injects synthetic characters into `view`,
@@ -2274,6 +2428,11 @@ impl Sanitizer {
         let mut out = Vec::new();
         match pattern.boundary_mode {
             BoundaryMode::None => {}
+            BoundaryMode::SplitLead => {
+                if let Some(split) = pattern.split.as_deref() {
+                    self.split_boundary_spans(view, boundaries, pattern, split, &mut out);
+                }
+            }
             BoundaryMode::LeftAnchored => {
                 let Some(anchored) = self.anchored_pattern(pattern_index) else {
                     return out;
@@ -6914,5 +7073,250 @@ mod tests {
         ] {
             assert!(!s.path_carries_credential(clean), "{clean}");
         }
+    }
+
+    /// Issue #3320: the boundary mode is chosen from each built-in rule's
+    /// label and pattern text, so editing a rule could move it to
+    /// `BoundaryMode::None` with nothing but behaviour tests to notice. Every
+    /// built-in rule, in order, with the mode it must keep.
+    #[test]
+    fn builtin_rules_keep_their_boundary_mode() {
+        use BoundaryMode::*;
+        let expected: &[(&str, BoundaryMode)] = &[
+            ("private_key", None),
+            ("private_key", RightLineEnd),
+            ("bearer_token", None),
+            ("api_key", LeftAnchored),
+            ("stripe_key", LeftAnchored),
+            ("github_token", None),
+            ("github_token", None),
+            ("bedrock_key", None),
+            ("gitlab_token", None),
+            ("npm_token", None),
+            ("pypi_token", None),
+            ("ai_memory_key", None),
+            ("aws_key", WordBounded),
+            ("google_api_key", None),
+            ("google_api_key", None),
+            ("google_oauth", None),
+            ("meta_token", None),
+            ("telegram_token", WordBounded),
+            ("ghl_token", None),
+            ("slack_token", None),
+            ("slack_token", None),
+            ("jwt", None),
+            ("base64_json_token", None),
+            ("huggingface_token", LeftAnchored),
+            ("webhook_secret", None),
+            ("stripe_key", LeftAnchored),
+            ("sendgrid_key", LeftAnchored),
+            ("vault_token", LeftAnchored),
+            ("digitalocean_token", None),
+            ("databricks_token", LeftAnchored),
+            ("google_oauth", None),
+            ("google_oauth", None),
+            ("shopify_token", None),
+            ("atlassian_token", None),
+            ("age_key", None),
+            ("webhook_url", None),
+            ("webhook_url", None),
+            ("url_signature", None),
+            ("url_credentials", None),
+            ("cli_password", LeftAnchored),
+            ("cli_password", LeftAnchored),
+            ("url_credentials", None),
+            ("password", RightQuoteDelimited),
+            ("password", RightQuoteDelimited),
+            ("password", None),
+            ("auth_header", AsciiRunStart),
+            ("auth_header", AsciiRunStart),
+            ("auth_header", AsciiRunStart),
+            ("auth_header", LeftAnchored),
+            ("auth_header", LeftAnchored),
+            ("auth_header", LeftAnchored),
+            ("env_secret", None),
+            ("env_secret", AlphaEnvKey),
+            ("env_secret", UppercaseEnvKey),
+            ("env_secret", UppercaseEnvKey),
+            ("password", None),
+            ("env_secret", LeftAnchored),
+            ("credential_path", None),
+            ("credential_path", None),
+            ("credential_path", None),
+            ("credential_path", None),
+            ("credential_path", None),
+        ];
+        let actual: Vec<(&str, BoundaryMode)> = Sanitizer::builtin()
+            .inner
+            .patterns
+            .iter()
+            .map(|p| (p.label, p.boundary_mode))
+            .collect();
+        assert_eq!(actual, expected, "a built-in rule changed its boundary mode");
+    }
+
+    /// Rebuild `s` with every split operator pattern sent back through the
+    /// per-boundary anchored loop it replaced.
+    fn with_anchored_custom_loop(s: &Sanitizer) -> Sanitizer {
+        let patterns = s
+            .inner
+            .patterns
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                if p.boundary_mode == BoundaryMode::SplitLead {
+                    p.boundary_mode = BoundaryMode::LeftAnchored;
+                    p.split = None;
+                }
+                p
+            })
+            .collect();
+        Sanitizer {
+            inner: Arc::new(SanitizerInner {
+                patterns,
+                allowlist: s.inner.allowlist.clone(),
+                escapes: s.inner.escapes.clone(),
+                ai_memory_key_path_pattern: Arc::new(OnceLock::new()),
+                anchored_patterns: Arc::new(OnceLock::new()),
+            }),
+        }
+    }
+
+    fn custom(patterns: &[&str]) -> Sanitizer {
+        Sanitizer::new(&SanitizeConfig {
+            extra_patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
+            allowlist: vec!["acme_allowed".into()],
+        })
+        .expect("valid extra patterns")
+    }
+
+    /// Issue #3320: operator patterns whose assertions all sit at the front
+    /// take the linear split pass; anything else keeps the anchored loop.
+    #[test]
+    fn custom_patterns_split_only_when_assertions_lead() {
+        for (pattern, mode, has_lead) in [
+            ("[a-z]+_key", BoundaryMode::SplitLead, false),
+            (r"\bacme_[a-z0-9]{16}", BoundaryMode::SplitLead, true),
+            (r"(?m)^\b[A-Za-z0-9]+SECRET", BoundaryMode::SplitLead, true),
+            (r"(\bacme_[a-z0-9]{16})", BoundaryMode::LeftAnchored, false),
+            (r"\bacme_x|\bacme_y", BoundaryMode::SplitLead, true),
+            (r"\bacme_x|zz", BoundaryMode::LeftAnchored, false),
+            (r"x?\bacme_[a-z]+", BoundaryMode::LeftAnchored, false),
+            (r"\b\b", BoundaryMode::LeftAnchored, false),
+            (r"(?:x?)\bacme_[a-z]+", BoundaryMode::LeftAnchored, false),
+            (r"[a-z]*\bacme_", BoundaryMode::LeftAnchored, false),
+            (r"\bacme_[a-z0-9]{16}\b", BoundaryMode::SplitLead, true),
+        ] {
+            let s = custom(&[pattern]);
+            let p = s.inner.patterns.last().expect("custom pattern");
+            assert_eq!(p.boundary_mode, mode, "{pattern}");
+            assert_eq!(
+                p.split.as_ref().is_some_and(|split| split.lead.is_some()),
+                has_lead,
+                "{pattern}"
+            );
+        }
+    }
+
+    /// Issue #3320: the split pass finds exactly the spans the per-boundary
+    /// anchored loop found, over generated text full of stripped escapes and
+    /// control characters glued between word characters.
+    #[test]
+    fn split_boundary_pass_matches_the_anchored_loop() {
+        let patterns = [
+            "[a-z]+_key",
+            r"\bacme_[a-z0-9]{4,}",
+            r"\by[a-z]*",
+            r"(?m)^[a-z]+_?key\b",
+            r"(?i)\bAKY[a-z0-9]*",
+            r"\Bk[ey]+",
+            "y[a-z]*|[a-z]+_key",
+            "[a-z]*",
+            r"\bacme_x|\bacme_y[a-z]*",
+            r"\bacme_[a-z0-9]{4}\b",
+            r"[a-z]_?\bkey",
+        ];
+        let pieces = [
+            "a", "y", "k", "e", "_", "key", "acme_", "acme_allowed", "\x1b[0m", "\u{7}",
+            " ", "-", "\n", "é", "9", "AKY",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for pattern in patterns {
+            let split = custom(&[pattern]);
+            let anchored = with_anchored_custom_loop(&split);
+            let index = split.inner.patterns.len() - 1;
+            assert_eq!(
+                split.inner.patterns[index].boundary_mode,
+                BoundaryMode::SplitLead,
+                "{pattern}"
+            );
+            for _ in 0..400 {
+                let len = 1 + (next() % 40) as usize;
+                let text: String = (0..len)
+                    .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                    .collect();
+                let (view, bounds) = split.strip_control_with_boundaries(&text);
+                let got = split.boundary_view_spans(
+                    &view,
+                    &bounds,
+                    index,
+                    &split.inner.patterns[index],
+                );
+                let want = anchored.boundary_view_spans(
+                    &view,
+                    &bounds,
+                    index,
+                    &anchored.inner.patterns[index],
+                );
+                assert_eq!(got, want, "{pattern} on {text:?}");
+                assert_eq!(split.scrub(&text), anchored.scrub(&text), "{pattern} on {text:?}");
+            }
+        }
+    }
+
+    /// Issue #3320: an operator pattern that opens with a greedy class used to
+    /// be retried from every stripped-control boundary on one long line, so
+    /// its cost grew with the square of the line. A 16x longer line must cost
+    /// well under 16x16 the time; the ratio, not wall time, is asserted.
+    #[test]
+    fn custom_boundary_pass_is_linear_on_one_long_line() {
+        let s = custom(&[
+            "[a-z]+_key",
+            r"\b[a-z]+_key",
+            r"(?m)^[A-Za-z0-9]+SECRET",
+        ]);
+        let time = |bytes: usize, runs: usize| {
+            let unit = "a\x1b[0m";
+            let payload = unit.repeat(bytes / unit.len());
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = s.scrub(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        let small = time(32 * 1024, 3);
+        let large = time(512 * 1024, 1);
+        assert!(
+            large < small * 32,
+            "custom boundary scrub grew super-linearly: {small:?} -> {large:?}"
+        );
+
+        // The split pass still redacts a key glued after a stripped escape,
+        // and leaves the same text alone without one.
+        let key = concat!("acme_", "0123456789abcdef");
+        let glued = format!("deploy\x1b[0m{key} done");
+        let out = custom(&[r"\bacme_[a-z0-9]{16}"]).scrub(&glued);
+        assert!(!out.contains(key), "{out}");
+        let plain = format!("deploy{key} done");
+        assert!(custom(&[r"\bacme_[a-z0-9]{16}"]).scrub(&plain).contains(key));
     }
 }
