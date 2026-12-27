@@ -399,6 +399,7 @@ cli-help-root-finalize-session-reopen-long-help = { "Finalizar novamente uma ses
 cli-help-root-finalize-session-json-help = { "Emitir um resumo JSON" }
 cli-help-root-recover-about = { "Recuperar histórico perdido durante indisponibilidade: enviar o spool local de hooks, reproduzir transcrições de execuções degradadas pelo caminho de importação de hooks e concluir execuções gerenciadas cuja importação falhou. Seguro de repetir" }
 cli-help-root-recover-json-help = { "Exibir o relatório JSON para consumo por máquina em stdout" }
+cli-help-root-recover-strict-help = { "Sair com código 1 se o servidor estiver inacessível ou a recuperação estiver incompleta" }
 cli-help-root-pending-writes-about = { "Revisar, aprovar ou rejeitar propostas preparadas de melhoria automática" }
 cli-help-root-embed-about = { "Calcular e armazenar embeddings de cada página mais recente (M9)" }
 cli-help-root-embed-dry-run-help = { "Informar quais embeddings seriam gerados sem efetivamente alterar" }

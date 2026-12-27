@@ -482,7 +482,8 @@ top of shared memory. Everything is idempotent and one-time per harness and
 config home. If the server is unreachable, `run` warns and launches anyway
 with local capture spooling; run `ai-memory recover` after the server returns
 (see [Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches)).
-Pass `--require-server` to fail closed instead.
+Pass `--require-server` to `run` to fail closed instead. Before discarding an
+ephemeral machine, run `ai-memory recover --strict` and require exit status 0.
 
 ```bash
 ai-memory run claude

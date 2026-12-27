@@ -903,6 +903,11 @@ contract.
   `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS=0` so spooled events are never dropped
   for retry-attempt count.
 
+- **Before discarding an ephemeral machine**, stop the agents and run
+  `ai-memory recover --strict --json`. Proceed only if it exits with status 0.
+  If it fails, keep the machine, check the report, and retry after resolving
+  the problem. Without `--strict`, an unreachable server still gives status 0.
+
 - **Nothing is being remembered**: hooks may not be installed. `ai-memory run
   <harness>` installs its hooks + MCP on the first launch per harness,
   ai-memory version and config home, and again after `ai-memory uninstall`. If that harness

@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `ai-memory recover --strict` for scripts that retire ephemeral machines.
+  It exits with status 1 if the server is unreachable or recovery leaves errors
+  or pending work. The JSON report and default exit codes are unchanged.
+
 - Added a native Windows on Arm build. Releases publish
   `ai-memory-windows-aarch64.zip`, built and smoke-tested on GitHub's
   `windows-11-arm` runner and under the same signing policy as the x86_64 zip.
