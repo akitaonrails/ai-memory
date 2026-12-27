@@ -19,6 +19,11 @@ version in [`docs/changelog/`](docs/changelog/):
   assertions only at the start, now takes one linear pass and redacts exactly
   what it did before. A test now pins the boundary handling of every built-in
   rule. (#3320)
+- Fixed the relay and importer spools keeping a credential that sat right
+  after a removed control character or terminal escape sequence, such as
+  `word\x07AKIA…`. The client scrub now treats a removed character as a word
+  boundary and removes escape sequences whole, as the server does, and shared
+  test vectors hold both to it. (#3321)
 
 ## [3.8.4] - 2026-12-27
 
