@@ -373,7 +373,10 @@ impl Separated {
         let to = match end.checked_sub(1) {
             Some(last) if end > start => match self.origin.get(last) {
                 Some(&at) if self.inserted.binary_search(&last).is_ok() => at,
-                Some(&at) => at + text[at..].chars().next().map_or(0, char::len_utf8),
+                // A copied byte maps one-to-one, so the byte after the
+                // span's last byte ends it; `end` sits on a character
+                // boundary of the separated text, hence of `text` too.
+                Some(&at) => at + 1,
                 None => text.len(),
             },
             _ => from,
@@ -1633,6 +1636,47 @@ fn key_value_pattern(rules: RuleSet) -> &'static Regex {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+
+    /// A value ending in a multi-byte character after a removed control or
+    /// escape maps back onto whole characters: no panic, value redacted.
+    #[test]
+    fn a_multibyte_value_end_after_a_removed_character_maps_back_whole() {
+        for (input, secret) in [
+            ("ok\x1b[0mpassword=correcthorseé", "correcthorse"),
+            ("build\x1b[0m DB_PASS=zzzzzzzzü", "zzzzzzzz"),
+            ("a\x1b[32mtoken=abcdefgh1234ç", "abcdefgh1234"),
+            ("a\x07PASSWORD=abcdefghé", "abcdefgh"),
+        ] {
+            let out = sanitize_external_text(input);
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+        }
+        // Fuzz: multi-byte characters around escapes and credential shapes.
+        let pieces = [
+            "\x1b[0m",
+            "\x1b[32m",
+            "\x07",
+            "\x1b",
+            "é",
+            "ü",
+            "ç",
+            "日本",
+            " ",
+            "password=",
+            "DB_PASS=",
+            "token=",
+            "abcdefgh",
+            "1234",
+            "AKIAQ7ZXW3YV5TU2RS9P",
+        ];
+        let mut next = xorshift(0x3346_3321);
+        for _ in 0..20_000 {
+            let len = (next() % 12) as usize + 1;
+            let input: String = (0..len)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
+            let _ = sanitize_external_text(&input);
+        }
+    }
 
     fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
         move || {

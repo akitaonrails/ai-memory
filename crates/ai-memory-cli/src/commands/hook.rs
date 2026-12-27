@@ -169,11 +169,6 @@ fn should_spawn_background_drainer(event: &str) -> bool {
     matches!(event, "session-end" | "stop" | "pre-compact")
 }
 
-/// The Codex rollout this hook event belongs to: the regular file the payload
-/// names, so the live batch and the session totals read the same copy, else
-/// the session's rollout under the Codex home of the captured environment.
-/// Only token counts and the model name are read from it, within a bounded
-/// tail.
 /// Junie's home from the captured environment: `JUNIE_HOME`, else
 /// `~/.junie`.
 fn junie_home(runtime_env: &RuntimeEnv, home: Option<&Path>) -> Option<PathBuf> {
@@ -181,6 +176,11 @@ fn junie_home(runtime_env: &RuntimeEnv, home: Option<&Path>) -> Option<PathBuf> 
         .or_else(|| home.map(|home| home.join(".junie")))
 }
 
+/// The Codex rollout this hook event belongs to: the regular file the payload
+/// names, so the live batch and the session totals read the same copy, else
+/// the session's rollout under the Codex home of the captured environment.
+/// Only token counts and the model name are read from it, within a bounded
+/// tail.
 fn codex_rollout(
     json: &serde_json::Value,
     session_id: Option<&str>,
