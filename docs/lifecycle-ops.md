@@ -1906,7 +1906,9 @@ web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
 a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
 Version 4 also recovers links with escaped punctuation in a Markdown
 destination, such as `[plan](notes/plan\(draft\).md)`, which the web UI
-already opened as `notes/plan(draft).md`.
+already opened as `notes/plan(draft).md`. Version 5 recovers links whose
+label or destination wraps onto another line and links that use a Markdown
+reference definition. A definition alone does not create a backlink.
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and

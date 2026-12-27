@@ -783,10 +783,31 @@ pub(crate) enum ServerProbe {
     /// `/healthz` still answers 404/405, and what the probe needs to know is
     /// that something is listening, not that it is healthy.
     Reachable,
-    /// Nothing answered (connect error or timeout). Carries the underlying
-    /// reqwest error so callers can reuse [`augment_connect_error`]'s
-    /// diagnosis verbatim.
-    Unreachable(reqwest::Error),
+    /// Nothing answered (connect error or timeout).
+    Unreachable(UnreachableServer),
+}
+
+/// A probe nothing answered: the transport error together with the URL the
+/// probe actually requested, so a diagnosis cannot name another route (#3335).
+#[derive(Debug)]
+pub(crate) struct UnreachableServer {
+    url: String,
+    error: reqwest::Error,
+}
+
+impl UnreachableServer {
+    /// The underlying transport error.
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> &reqwest::Error {
+        &self.error
+    }
+
+    /// [`augment_connect_error`]'s diagnosis, naming the probed `/healthz`
+    /// URL (base path included) rather than the route a caller meant to use
+    /// next.
+    pub(crate) fn into_diagnosis(self, endpoint: &ServerEndpoint) -> anyhow::Error {
+        augment_connect_error(self.error, endpoint, &self.url)
+    }
 }
 
 /// How long a reachability probe waits for an answer. Short on purpose: the
@@ -795,6 +816,21 @@ pub(crate) enum ServerProbe {
 /// timeout a plain request would pay.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// One probe with the default deadline, as a launch with default settings
+/// sends it.
+#[cfg(test)]
+pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
+    probe_server_with_timeout(endpoint, PROBE_TIMEOUT).await
+}
+
+/// [`probe_server_with_timeout`] with the default deadline, for a caller that
+/// expects or reports a failure itself
+/// (polling until a server comes up, or `recover`'s report), so a failed
+/// attempt logs at debug instead of warn.
+pub(crate) async fn probe_server_quietly(endpoint: &ServerEndpoint) -> ServerProbe {
+    probe_server_logged(endpoint, PROBE_TIMEOUT, ProbeFailureLog::Debug).await
+}
+
 /// GET `{origin}{base}/healthz` with a short timeout to decide whether a
 /// managed launch may proceed without the server.
 ///
@@ -802,16 +838,130 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `Reachable`; only connect errors and timeouts mean `Unreachable`. The
 /// probe never inspects the body, so it cannot be wrong about health vs
 /// absence, only about presence.
-pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
-    probe_server_with_timeout(endpoint, PROBE_TIMEOUT).await
+///
+/// Logs the result and elapsed time: a failure at warn, so it reaches the
+/// default log, and an answer at debug (#3336).
+async fn probe_server_with_timeout(endpoint: &ServerEndpoint, timeout: Duration) -> ServerProbe {
+    probe_server_logged(endpoint, timeout, ProbeFailureLog::Warn).await
 }
 
-async fn probe_server_with_timeout(endpoint: &ServerEndpoint, timeout: Duration) -> ServerProbe {
+/// The waits before the first and second retry of a managed launch probe
+/// (#3347). `[run] launch_probe_retries` is bounded to this many entries.
+pub(crate) const LAUNCH_PROBE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(100), Duration::from_millis(200)];
+
+/// The managed launch probe: [`probe_server_with_timeout`] with the operator's deadline
+/// (`[run] launch_probe_timeout_ms`, #3338) and up to `retries` further
+/// attempts after a transport failure (`[run] launch_probe_retries`, #3347).
+///
+/// Any HTTP answer ends the loop at once. Only this `GET /healthz` is ever
+/// repeated; the workstream request that follows a reachable probe is sent
+/// once by its caller. A failed attempt that will be retried logs at debug and
+/// the retry itself at info, so only the final failure reaches the default log
+/// as a warning.
+pub(crate) async fn probe_launch_server(
+    endpoint: &ServerEndpoint,
+    timeout: Duration,
+    retries: u32,
+) -> ServerProbe {
+    let mut attempt: u32 = 0;
+    loop {
+        let delay = (attempt < retries).then(|| {
+            let index = usize::try_from(attempt).unwrap_or(usize::MAX);
+            LAUNCH_PROBE_RETRY_DELAYS
+                .get(index)
+                .copied()
+                .unwrap_or(LAUNCH_PROBE_RETRY_DELAYS[LAUNCH_PROBE_RETRY_DELAYS.len() - 1])
+        });
+        let probe = if delay.is_some() {
+            probe_server_logged(endpoint, timeout, ProbeFailureLog::Debug).await
+        } else {
+            probe_server_with_timeout(endpoint, timeout).await
+        };
+        let (ServerProbe::Unreachable(_), Some(delay)) = (&probe, delay) else {
+            return probe;
+        };
+        attempt += 1;
+        tracing::info!(
+            url = %display_url(&endpoint.build_url("/healthz")),
+            retry = attempt,
+            of = retries,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            "server health probe failed; retrying"
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// The level a failed probe logs at.
+#[derive(Clone, Copy)]
+enum ProbeFailureLog {
+    Warn,
+    Debug,
+}
+
+async fn probe_server_logged(
+    endpoint: &ServerEndpoint,
+    timeout: Duration,
+    failure_log: ProbeFailureLog,
+) -> ServerProbe {
     let client = http_client();
     let url = endpoint.build_url("/healthz");
-    match client.get(&url).timeout(timeout).send().await {
-        Ok(_) => ServerProbe::Reachable,
-        Err(error) => ServerProbe::Unreachable(error),
+    let started = std::time::Instant::now();
+    let result = client.get(&url).timeout(timeout).send().await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // display_url drops any user information; the probe URL has no query.
+    let shown = display_url(&url);
+    match result {
+        Ok(response) => {
+            tracing::debug!(
+                url = %shown,
+                status = response.status().as_u16(),
+                elapsed_ms,
+                "server health probe answered"
+            );
+            ServerProbe::Reachable
+        }
+        Err(error) => {
+            let cause = probe_failure_cause(&error);
+            let timed_out = error.is_timeout();
+            match failure_log {
+                ProbeFailureLog::Warn => tracing::warn!(
+                    url = %shown,
+                    elapsed_ms,
+                    timed_out,
+                    error = %cause,
+                    "server health probe failed"
+                ),
+                ProbeFailureLog::Debug => tracing::debug!(
+                    url = %shown,
+                    elapsed_ms,
+                    timed_out,
+                    error = %cause,
+                    "server health probe failed"
+                ),
+            }
+            ServerProbe::Unreachable(UnreachableServer { url, error })
+        }
+    }
+}
+
+/// The transport cause of a failed probe without reqwest's top-level
+/// message, which repeats the request URL verbatim (user information
+/// included) and is already logged in its stripped form.
+fn probe_failure_cause(error: &reqwest::Error) -> String {
+    let mut causes = Vec::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        causes.push(cause.to_string());
+        source = cause.source();
+    }
+    if !causes.is_empty() {
+        causes.join(": ")
+    } else if error.is_timeout() {
+        "timed out".to_owned()
+    } else {
+        "request failed".to_owned()
     }
 }
 
@@ -1918,8 +2068,7 @@ mod tests {
         let ServerProbe::Unreachable(error) = probe_server(&endpoint).await else {
             panic!("a peer that closes before responding must be Unreachable");
         };
-        let url = endpoint.build_url("/workstream/runs");
-        let augmented = augment_connect_error(error, &endpoint, &url);
+        let augmented = error.into_diagnosis(&endpoint);
         let message = format!("{augmented:#}");
         assert!(
             message.contains("could not reach"),
@@ -1956,11 +2105,10 @@ mod tests {
             panic!("an accept-and-hold socket must end Unreachable via the probe timeout");
         };
         assert!(
-            error.is_timeout(),
-            "accept-and-hold must produce the timeout variant, got: {error}"
+            error.error().is_timeout(),
+            "accept-and-hold must produce the timeout variant, got: {error:?}"
         );
-        let url = endpoint.build_url("/workstream/runs");
-        let augmented = augment_connect_error(error, &endpoint, &url);
+        let augmented = error.into_diagnosis(&endpoint);
         let message = format!("{augmented:#}");
         assert!(
             message.contains("could not reach"),
@@ -1969,6 +2117,343 @@ mod tests {
         assert!(
             message.contains(&endpoint.url),
             "the diagnosis names the resolved server URL: {message}"
+        );
+    }
+
+    /// #3335: the diagnosis names the URL the probe requested, mount prefix
+    /// included, in its first line, the one an operator searches proxy
+    /// logs for.
+    #[tokio::test]
+    async fn probe_diagnosis_names_the_probed_healthz_url_with_the_prefix() {
+        let endpoint = ServerEndpoint::from_pair(
+            Some(format!(
+                "{}/memory",
+                ai_memory_test_support::dead_http_endpoint()
+            )),
+            None,
+        );
+        let ServerProbe::Unreachable(error) = probe_server(&endpoint).await else {
+            panic!("a peer that closes before responding must be Unreachable");
+        };
+        let first_line = error.into_diagnosis(&endpoint).to_string();
+        assert!(
+            first_line.contains(&format!("{}/memory/healthz", endpoint.url)),
+            "{first_line}"
+        );
+    }
+
+    /// Captures every event the probe emits on this thread, formatted.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLog {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+        }
+
+        /// The captured lines about the health probe only; reqwest and hyper
+        /// log their own debug events too.
+        fn probe_lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("server health probe"))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn elapsed_ms_field(line: &str) -> u64 {
+        let value = line
+            .split("elapsed_ms=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no elapsed_ms field: {line}"));
+        value
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// #3336: a refused or closed connection logs a warn line with the
+    /// probed URL, its cause and the elapsed time. Credentials in the server
+    /// URL never reach the log.
+    #[tokio::test]
+    async fn failed_probe_logs_a_warning_with_url_cause_and_elapsed_time() {
+        let origin = ai_memory_test_support::dead_http_endpoint();
+        let endpoint = ServerEndpoint::from_pair(
+            Some(origin.replace("http://", "http://probe-user:probe-secret@") + "/memory"),
+            Some("probe-bearer".into()),
+        );
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let probe = probe_server(&endpoint).await;
+        drop(guard);
+
+        assert!(matches!(probe, ServerProbe::Unreachable(_)));
+        let lines = log.probe_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("server health probe failed"), "{line}");
+        assert!(line.contains(&format!("{origin}/memory/healthz")), "{line}");
+        assert!(line.contains("timed_out=false"), "{line}");
+        assert!(line.contains("error="), "{line}");
+        elapsed_ms_field(line);
+        assert!(!line.contains("probe-secret"), "{line}");
+        assert!(!line.contains("probe-user"), "{line}");
+        assert!(!line.contains("probe-bearer"), "{line}");
+    }
+
+    /// #3336: a probe that waits out its timeout says so, with the wait.
+    #[tokio::test]
+    async fn timed_out_probe_logs_the_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let probe = probe_server_with_timeout(&endpoint, Duration::from_millis(150)).await;
+        drop(guard);
+
+        assert!(matches!(probe, ServerProbe::Unreachable(_)));
+        let lines = log.probe_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("WARN"), "{}", lines[0]);
+        assert!(lines[0].contains("timed_out=true"), "{}", lines[0]);
+        assert!(elapsed_ms_field(&lines[0]) >= 150, "{}", lines[0]);
+    }
+
+    /// #3336: an answered probe logs at debug only, with the status, so the
+    /// default (info) log stays quiet on a healthy launch. The server URL's
+    /// user information and the bearer stay out of the line.
+    #[tokio::test]
+    async fn answered_probe_logs_at_debug_with_status_and_elapsed_time() {
+        let app = axum::Router::new().fallback(axum::routing::get(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = ServerEndpoint::from_pair(
+            Some(format!("http://probe-user:probe-secret@{address}/memory")),
+            Some("probe-bearer".into()),
+        );
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let probe = probe_server(&endpoint).await;
+        drop(guard);
+        server.abort();
+
+        assert!(matches!(probe, ServerProbe::Reachable));
+        let lines = log.probe_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("DEBUG"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("server health probe answered"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("status=200"), "{}", lines[0]);
+        assert!(
+            lines[0].contains(&format!("http://{address}/memory/healthz")),
+            "{}",
+            lines[0]
+        );
+        elapsed_ms_field(&lines[0]);
+        for credential in ["probe-user", "probe-secret", "probe-bearer"] {
+            assert!(!lines[0].contains(credential), "{}", lines[0]);
+        }
+    }
+
+    /// A caller polling for a server to come up expects failures; they stay
+    /// at debug so the wait does not print a warning every 200 ms.
+    #[tokio::test]
+    async fn polling_probe_logs_failures_at_debug() {
+        let endpoint = no_answer_endpoint();
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let probe = probe_server_quietly(&endpoint).await;
+        drop(guard);
+
+        assert!(matches!(probe, ServerProbe::Unreachable(_)));
+        let lines = log.probe_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("DEBUG"), "{}", lines[0]);
+        assert!(!lines[0].contains("WARN"), "{}", lines[0]);
+    }
+
+    /// A loopback server whose first `stall` connections are accepted and
+    /// never answered; every later one gets a bare `404` (any HTTP answer
+    /// means reachable). Returns the address and the connection count.
+    async fn stall_then_answer(
+        stall: usize,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&connections);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if seen.fetch_add(1, Ordering::SeqCst) < stall {
+                    held.push(stream);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (address, connections)
+    }
+
+    /// #3347: a launch probe that stalls is tried again after 100 ms, and the
+    /// first HTTP answer ends the loop: no further probe is sent.
+    #[tokio::test]
+    async fn launch_probe_retries_a_stalled_attempt_and_stops_on_an_answer() {
+        use std::sync::atomic::Ordering;
+
+        let (address, connections) = stall_then_answer(1).await;
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let started = Instant::now();
+        let probe = probe_launch_server(&endpoint, Duration::from_millis(150), 2).await;
+        assert!(matches!(probe, ServerProbe::Reachable));
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "one retry, then stop"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "the retry waits 100 ms after the 150 ms deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #3347: retries default to none, so the same stall is unreachable after
+    /// a single attempt.
+    #[tokio::test]
+    async fn launch_probe_without_retries_sends_one_attempt() {
+        use std::sync::atomic::Ordering;
+
+        let (address, connections) = stall_then_answer(1).await;
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let probe = probe_launch_server(&endpoint, Duration::from_millis(150), 0).await;
+        assert!(matches!(probe, ServerProbe::Unreachable(_)));
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// #3347: a server that never answers is given every retry, with the
+    /// 100 ms and 200 ms waits, and the last attempt's error is returned.
+    /// Only that final failure logs at warn.
+    #[tokio::test]
+    async fn launch_probe_exhausts_its_retries_and_warns_once() {
+        use std::sync::atomic::Ordering;
+
+        let (address, connections) = stall_then_answer(usize::MAX).await;
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let started = Instant::now();
+        let probe = probe_launch_server(&endpoint, Duration::from_millis(100), 2).await;
+        let elapsed = started.elapsed();
+        drop(guard);
+
+        let ServerProbe::Unreachable(error) = probe else {
+            panic!("a server that never answers stays unreachable");
+        };
+        assert!(error.error().is_timeout(), "{error:?}");
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        assert!(
+            elapsed >= Duration::from_millis(3 * 100 + 100 + 200),
+            "three deadlines plus both waits: {elapsed:?}"
+        );
+        let lines = log.probe_lines();
+        let level = |level: &str| lines.iter().filter(|line| line.contains(level)).count();
+        assert_eq!(level("WARN"), 1, "{lines:?}");
+        assert_eq!(level("DEBUG"), 2, "{lines:?}");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("INFO") && line.contains("retrying"))
+                .count(),
+            2,
+            "{lines:?}"
+        );
+    }
+
+    /// #3338: the launch probe waits as long as the deadline it is given, so
+    /// a server that answers in 300 ms is unreachable at 100 ms and reachable
+    /// at 1 s.
+    #[tokio::test]
+    async fn launch_probe_uses_the_deadline_it_is_given() {
+        let app = axum::Router::new().fallback(axum::routing::get(|| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            "ok"
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+
+        assert!(matches!(
+            probe_launch_server(&endpoint, Duration::from_millis(100), 0).await,
+            ServerProbe::Unreachable(_)
+        ));
+        assert!(matches!(
+            probe_launch_server(&endpoint, Duration::from_secs(1), 0).await,
+            ServerProbe::Reachable
+        ));
+        server.abort();
+    }
+
+    /// The configured retry bound and the wait table agree, so every
+    /// accepted retry has its own wait.
+    #[test]
+    fn every_accepted_retry_has_a_wait() {
+        assert_eq!(
+            LAUNCH_PROBE_RETRY_DELAYS.len(),
+            usize::try_from(crate::config::MAX_LAUNCH_PROBE_RETRIES).unwrap()
+        );
+        assert_eq!(
+            LAUNCH_PROBE_RETRY_DELAYS,
+            [Duration::from_millis(100), Duration::from_millis(200)]
         );
     }
 

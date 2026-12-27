@@ -123,12 +123,15 @@ set `AI_MEMORY_WORKSPACE` and `AI_MEMORY_PROJECT` to its names.
 
 ## What it captures
 
-The provider captures each turn's user prompt and the session lifecycle, the
-same shape ai-memory records for a natively hooked session. Assistant text is
-reconstructed by the server's consolidation from the captured prompts rather
-than sent as its own event. When Hermes switches sessions, queued prompts
-keep their original session ID. The new session records the same working
-directory even when `AI_MEMORY_PROJECT` sets the project explicitly.
+The provider sends one `POST /hook` for session start, each nonblank user
+prompt and session end. It omits the assistant's reply. When Hermes switches
+sessions, queued prompts keep their original session ID. The new session
+records the same working directory even when `AI_MEMORY_PROJECT` sets the
+project explicitly.
+
+Delivery is best effort. The server returns `202 Accepted` before it stores
+the event. The plugin logs failed requests and drops them without retrying.
+Replaying a turn after a timeout can record the same prompt twice.
 
 Recall surfaces consolidated memory. A new turn becomes searchable after the
 next consolidation pass.

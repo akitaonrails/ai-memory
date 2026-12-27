@@ -1547,6 +1547,46 @@ fn cli_flush_honors_a_zero_batch_limit() {
     assert_eq!(pending_count(&dir), 0);
 }
 
+#[test]
+fn a_closed_stdout_preserves_flush_exit_codes_and_errors() {
+    let root = fixture("closed-stdout");
+    let server = stub(vec![Reply::Json(503, "{}".into()), Reply::AcceptAll]);
+    let dir = bind(&root, &server.url());
+    enqueue(
+        &dir,
+        &root,
+        "in.json",
+        serde_json::json!([event("e-1", "claude-code", "session-start", "s-1")]),
+    )
+    .unwrap();
+    let flush = |limit| {
+        // Close the reader before spawning so even the first write fails.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        std::process::Command::new(env!("CARGO_BIN_EXE_ai-memory-relay"))
+            .args(["flush", "--queue-dir"])
+            .arg(&dir)
+            .args(["--max-batches", limit])
+            .env_remove("AI_MEMORY_AUTH_TOKEN")
+            .stdout(writer)
+            .output()
+            .unwrap()
+    };
+
+    let pending = flush("0");
+    assert_eq!(pending.status.code(), Some(3), "{pending:?}");
+    assert!(server.bodies().is_empty());
+
+    let failed = flush("1");
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("HTTP 503"));
+    assert_eq!(pending_count(&dir), 1);
+
+    let delivered = flush("1");
+    assert!(delivered.status.success(), "{delivered:?}");
+    assert_eq!(pending_count(&dir), 0);
+}
+
 // ------------------------------------------------------------------ privacy
 
 #[test]

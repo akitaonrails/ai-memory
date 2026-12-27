@@ -1306,10 +1306,6 @@ pub(crate) fn copilot_home_in(env_override: Option<std::ffi::OsString>) -> Resul
 
 /// JetBrains Junie CLI's home directory: `$JUNIE_HOME` when set to a
 /// non-empty absolute path, otherwise `~/.junie`.
-pub(crate) fn junie_home() -> Result<PathBuf> {
-    junie_home_in(std::env::var_os("JUNIE_HOME"))
-}
-
 pub(crate) fn junie_home_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
     if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
         return Ok(dir);

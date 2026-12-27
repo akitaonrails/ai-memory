@@ -21178,7 +21178,7 @@ mod tests {
             OwnerFilter::Unattributed,
         ];
         let assert_session_bounded =
-            |label: String, sql: &str, named: &[(&str, &dyn rusqlite::ToSql)]| {
+            |label: &str, sql: &str, named: &[(&str, &dyn rusqlite::ToSql)]| {
                 let (details, probes) = observation_probe_plan(&conn, sql, named);
                 assert!(
                     !probes.is_empty()
@@ -21188,6 +21188,12 @@ mod tests {
                     "{label}: the observation probe must be bounded by session, not by \
                  project: {details:?}"
                 );
+                // No step may fall back to a full table scan either.
+                assert!(
+                    !details.iter().any(|detail| detail.starts_with("SCAN ")),
+                    "{label}: the plan scans a table: {details:?}"
+                );
+                (details, probes)
             };
         for owner in &owners {
             let mut base: Vec<(&str, &dyn rusqlite::ToSql)> =
@@ -21201,12 +21207,15 @@ mod tests {
                     named.push((":since", &since));
                 }
                 assert_session_bounded(
-                    format!("by-agent since={has_since} owner={owner:?}"),
+                    &format!("by-agent since={has_since} owner={owner:?}"),
                     &super::session_counts_by_agent_sql(has_since, owner),
                     &named,
                 );
             }
-            for exact in [false, true] {
+            use super::SessionOrder::{Ended, Started};
+            // The completed-session fallback lists by end time. Point
+            // lookups only use start order.
+            for (exact, order) in [(false, Started), (true, Started), (false, Ended)] {
                 for include_open in [false, true] {
                     let mut named = base.clone();
                     named.push((":limit", &limit));
@@ -21214,22 +21223,33 @@ mod tests {
                     if exact {
                         named.push((":sid", &sid_bytes));
                     }
-                    let sql = super::sessions_for_scope_sql(
-                        exact,
-                        owner,
-                        include_open,
-                        false,
-                        super::SessionOrder::Started,
+                    let sql =
+                        super::sessions_for_scope_sql(exact, owner, include_open, false, order);
+                    let label = format!(
+                        "sessions exact={exact} open={include_open} order={order:?} owner={owner:?}"
                     );
-                    let label =
-                        format!("sessions exact={exact} open={include_open} owner={owner:?}");
+                    let (details, probes) = assert_session_bounded(&label, &sql, &named);
                     // The point lookup has two probes (count and membership);
                     // both must use the session index.
                     if exact {
-                        let (details, probes) = observation_probe_plan(&conn, &sql, &named);
                         assert_eq!(probes.len(), 2, "{label}: {details:?}");
                     }
-                    assert_session_bounded(label, &sql, &named);
+                    // The completed-session fallback also checks for later
+                    // activity, under a different alias, before applying LIMIT.
+                    if matches!(order, Ended) {
+                        let resumed: Vec<_> = details
+                            .iter()
+                            .filter(|step| step.split_whitespace().nth(1) == Some("resumed"))
+                            .collect();
+                        assert!(
+                            !resumed.is_empty()
+                                && resumed.iter().all(|step| {
+                                    step.starts_with("SEARCH ")
+                                        && step.contains("idx_observations_session")
+                                }),
+                            "{label}: expected indexed resume checks: {details:?}"
+                        );
+                    }
                 }
             }
         }

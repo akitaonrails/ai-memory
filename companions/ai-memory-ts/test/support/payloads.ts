@@ -38,7 +38,7 @@ export const read = {
     kind: "howto",
     entities: ["foo bar"],
     abstract: "short",
-    relations: { fixes: ["notes/a.md"], bogus: ["x"] },
+    relations: { fixes: ["notes/a.md"] },
     expires_at: "2099-01-01",
     source_files: [{ path: "bin/deploy.sh", commit: "3f2a9c1" }],
     sources: [{ resource: "ai-memory://session/x", author: "process:claude-code" }],
