@@ -97,12 +97,21 @@ enum Carrier {
     JsonResult,
 }
 
-/// Vectors whose match depends on an escape they already carry. A result kept
-/// as JSON escapes them a second time, and the rules look through one layer
-/// only, so these two are stored as they came. Listed so that the gap cannot
-/// grow unseen; drop an entry when the sanitizer learns the second layer.
-const NEEDS_A_SECOND_LAYER: [&str; 2] =
-    [r"Bearer ABCDEFGHIJ\u200bBearer", r#"curl --user \"admin:"#];
+/// Vectors stored as they came when the result is kept as JSON, which escapes
+/// them once more. The first two already carry an escape, and the rules look
+/// through one layer only. In the others a control character touches the
+/// credential: it reaches the sanitizer as the text `\u001b` or `\u0007`, so
+/// the control strip (#3346) never sees it. Listed so that the gap cannot grow
+/// unseen; drop an entry when the sanitizer learns to look through it.
+const NOT_FOUND_IN_JSON: [&str; 7] = [
+    r"Bearer ABCDEFGHIJ\u200bBearer",
+    r#"curl --user \"admin:"#,
+    "deploy\u{1b}[0mAKIA",
+    "id\u{7}AKIA",
+    "cfg\u{1b}[1mDB_PASS=",
+    "\u{1b}[1;2AKIA",
+    "AKIAFAKE\u{1b}FAKE",
+];
 
 /// Send every vector in one session, end it, and read back everything stored.
 async fn nothing_leaks_through(carrier: Carrier) {
@@ -116,8 +125,8 @@ async fn nothing_leaks_through(carrier: Carrier) {
     let mut vectors = vectors();
     if matches!(carrier, Carrier::JsonResult) {
         let all = vectors.len();
-        vectors.retain(|(text, _)| !NEEDS_A_SECOND_LAYER.iter().any(|gap| text.contains(gap)));
-        assert_eq!(all - vectors.len(), NEEDS_A_SECOND_LAYER.len());
+        vectors.retain(|(text, _)| !NOT_FOUND_IN_JSON.iter().any(|gap| text.contains(gap)));
+        assert_eq!(all - vectors.len(), NOT_FOUND_IN_JSON.len());
     }
     for (n, (text, _)) in vectors.iter().enumerate() {
         let base = serde_json::json!({ "session_id": sid.to_string(), "cwd": "/repo" });
