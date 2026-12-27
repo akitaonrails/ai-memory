@@ -56,6 +56,22 @@ version in [`docs/changelog/`](docs/changelog/):
   and `ai-memory recover` now log the probed URL, the result and the elapsed
   time: a failed probe at `warn`, an answered one at `debug`. (#3336)
 
+- Fixed a `[sanitize].extra_patterns` entry that starts with a repeated
+  character class taking time that grew with the square of a long line full
+  of stripped control characters. A pattern with no assertion, or with its
+  assertions only at the start, now takes one linear pass and redacts exactly
+  what it did before. A test now pins the boundary handling of every built-in
+  rule. (#3320)
+- Fixed the relay and importer spools keeping a credential that sat right
+  after a removed control character or terminal escape sequence, such as
+  `word\x07AKIA…`. The client scrub now treats a removed character as a word
+  boundary and removes escape sequences whole, as the server does, and shared
+  test vectors hold both to it. (#3321)
+- Fixed a page path holding an AWS, Google OAuth client, Atlassian, age or
+  SendGrid key that a slugifier had lowercased (`akia…`) being accepted as a
+  new page name. Page paths are now also checked against those rules without
+  regard to case; text scrubbing is unchanged. (#3344)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
