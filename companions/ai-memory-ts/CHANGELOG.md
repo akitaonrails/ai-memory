@@ -60,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pages.update` now refuses to drop a relation name or a source-file key
+  that a write cannot carry, such as `depends_on` or a `lines` range. It
+  raises `ProtocolError` unless the change replaces or clears the field. (#3328)
+
+- Stopped `pages.update` from erasing scalar or list frontmatter during a
+  body edit. It now raises `ProtocolError` before calling the change function. (#3331)
+
 - `pages.update` now refuses to drop a supported metadata field whose value
   has an incompatible type. A body edit could erase every tag when a YAML
   list included a number. The caller can replace or clear the field explicitly. (#3228)

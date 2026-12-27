@@ -19,6 +19,96 @@ version in [`docs/changelog/`](docs/changelog/):
   `"auth": true`, `"auth": "required"` and `_auth=${NPM_AUTH}` stay as written.
   (#3279)
 
+## [3.8.5] - 2026-12-27
+
+### Fixed
+
+- Fixed `ai-memory-importer agentmemory-vault` leaving credentials in
+  subdirectory or file names unredacted in planned wiki paths and rewritten
+  wikilinks when frontmatter provided a clean record ID. Each path segment
+  now passes through `sanitize_external_text` before slugging, matching
+  document and OMC imports. (#3325)
+
+- Fixed `ai-memory-relay` panicking when a pipeline closed stdout early.
+  The relay now keeps the command's exit code and reports delivery errors
+  on stderr. (#3329)
+
+- Fixed `ai-memory-wikisync sync` overwriting a wiki edit after an
+  accepted import failed to read back. A retry now checks the page
+  content as well as the version ID before an update or deletion. (#3322)
+
+- Stopped the TypeScript SDK's `pages.update` from erasing a whole YAML
+  frontmatter block when a page started with a scalar or list. The SDK
+  now refuses the update before calling the change function. (#3331)
+
+- Fixed the TypeScript SDK's `pages.update` silently dropping an extra
+  relation name or source-file key from hand-edited frontmatter. It now
+  raises `ProtocolError` unless the change replaces or clears that field.
+  (#3328)
+
+- Fixed `retrieval-compare` silently counting a question twice or dropping
+  a result when a report contained duplicate question IDs. The command now
+  identifies the report and repeated ID before comparing runs. (#3327)
+- Sped up web pages with many footnotes by looking up each label in a set
+  instead of scanning all definitions for every reference. (#3323)
+- Fixed `backup-agents` skipping the global and project skills that
+  `install-skills` writes for Hermes and WorkBuddy. `restore-agents` now
+  restores those skills using the receiving machine's agent homes. (#3334)
+
+- Fixed `ai-memory run` naming the wrong URL when its startup health check
+  fails. The `--require-server` error said it could not reach
+  `/workstream/runs` and the offline warning named the bare server URL; both
+  now name the `/healthz` URL that was probed, base path included.
+  `ai-memory healthcheck` also names that URL when the probe times out or
+  gets a non-2xx answer. (#3335)
+
+- Fixed the client log leaving out the startup health check. `ai-memory run`
+  now logs the probed URL, the result and the elapsed time: a failed probe at
+  `warn`, an answered one at `debug`. `ai-memory recover`, which reports an
+  unreachable server itself, logs a failed probe at `debug`. (#3336)
+
+- Fixed a `[sanitize].extra_patterns` entry that starts with a repeated
+  character class taking time that grew with the square of a long line full
+  of stripped control characters. A pattern with no assertion, or with its
+  assertions only at the start, now takes one linear pass and redacts exactly
+  what it did before. A test now pins the boundary handling of every built-in
+  rule. (#3320)
+- Fixed the relay and importer spools keeping a credential that sat right
+  after a removed control character or terminal escape sequence, such as
+  `word\x07AKIA…`. The client scrub now treats a removed character as a word
+  boundary and removes escape sequences whole, as the server does, and shared
+  test vectors hold both to it. A credential glued directly after an escape
+  sequence (`\x1bPASSWORD=…`, `\x1b[AKIA…`) stays redacted too. (#3321)
+- Fixed the server sanitizer keeping a credential glued directly after a
+  terminal escape sequence: the escape took the credential's first character
+  with it, so no rule matched what was left. The sanitizer now also matches the
+  text with the escape kept, and a test holds both sanitizers to everything
+  the 3.8.4 release redacted. (#3346)
+- Fixed a page path holding an AWS, Google OAuth client, Atlassian, age or
+  SendGrid key that a slugifier had lowercased (`akia…`) being accepted as a
+  new page name. Page paths are now also checked against those rules without
+  regard to case; text scrubbing is unchanged. A page that already exists at
+  such a path can still be read, edited and deleted; only creating one is
+  refused, and consolidation writes its updates for such a page under a
+  redacted name. (#3344)
+
+- Fixed the Hermes plugin reading from the wrong project when the Git remote
+  contains a vowel sign or another combining mark the server keeps, such as
+  `org/भारत`. The plugin now names projects with the same Unicode rules as
+  the server. (#3340)
+
+- Fixed `ai-memory-importer` using headings inside HTML comments as
+  page titles when importing OMC wikis and agentmemory vaults. Existing
+  pages keep their stored titles. (#3341)
+
+- Fixed missing backlinks for Markdown reference links and inline links
+  split across lines. The web view already opened these links. The server
+  refreshes the index for existing pages once on startup. (#3343)
+
+- Fixed Codex session totals stopping at the live batch limit or coming
+  from a different copy of the rollout. The native hook now reads the
+  cumulative totals from the file named by the session-end event. (#3345)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
@@ -9863,7 +9953,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...HEAD
+[3.8.5]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...v3.8.5
 [3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
 [3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
 [3.8.2]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...v3.8.2

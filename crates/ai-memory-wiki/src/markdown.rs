@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, LinkTarget, PagePath};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{WikiError, WikiResult};
@@ -273,7 +273,16 @@ fn extract_links_with_pages(
     page_exists: &dyn Fn(&PagePath) -> bool,
 ) -> Vec<LinkTarget> {
     let mut out: BTreeSet<LinkKey> = BTreeSet::new();
-    for line in blank_code(body).lines() {
+    // Keep the line scanner for legacy destinations with bare spaces. The
+    // parser already finds the links a single line cannot describe.
+    let prose = blank_code(body, |destination| {
+        if let Some(path) = clean_link_target(destination, false)
+            .and_then(|target| resolve_markdown_link_path(page_path, &target, page_exists))
+        {
+            out.insert((None, None, path));
+        }
+    });
+    for line in prose.lines() {
         extract_wikilinks(line, page_path, &mut out);
         extract_markdown_links(line, page_path, page_exists, &mut out);
     }
@@ -323,9 +332,45 @@ pub enum Literal {
 /// inside a blockquote, and an inline span can cross a line break (#3041).
 #[must_use]
 pub fn literal_ranges(body: &str) -> Vec<(Range<usize>, Literal)> {
+    scan_markdown(body, |_| {})
+}
+
+fn scan_markdown(body: &str, mut link: impl FnMut(&str)) -> Vec<(Range<usize>, Literal)> {
     let mut ranges: Vec<(Range<usize>, Literal)> = Vec::new();
+    let mut image_depth = 0;
     for (event, range) in Parser::new_ext(body, markdown_options()).into_offset_iter() {
         let kind = match event {
+            // Links inside image alt text do not render as anchors.
+            Event::Start(Tag::Image { .. }) => {
+                image_depth += 1;
+                continue;
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth -= 1;
+                continue;
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) if image_depth == 0 => {
+                let across_lines = match link_type {
+                    LinkType::Reference | LinkType::Collapsed => true,
+                    // The web UI expands [[name]] before resolving [name].
+                    LinkType::Shortcut => {
+                        !(body[..range.start].ends_with('[') && body[range.end..].starts_with(']'))
+                    }
+                    LinkType::Inline => body[range].contains('\n'),
+                    _ => false,
+                };
+                if across_lines
+                    && dest_url.len() <= MAX_LINK_DESTINATION_BYTES
+                    && !dest_url.chars().any(char::is_control)
+                {
+                    link(&dest_url);
+                }
+                continue;
+            }
             Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => Literal::Code,
             Event::Start(Tag::HtmlBlock) => Literal::Html,
             _ => continue,
@@ -345,8 +390,8 @@ pub fn literal_ranges(body: &str) -> Vec<(Range<usize>, Literal)> {
 /// minted a backlink the page never offers, and rewriting one on export
 /// changed the example a reader copies. Raw HTML blocks keep the treatment
 /// they have always had here.
-fn code_ranges(body: &str) -> Vec<Range<usize>> {
-    literal_ranges(body)
+fn code_ranges(body: &str, link: impl FnMut(&str)) -> Vec<Range<usize>> {
+    scan_markdown(body, link)
         .into_iter()
         .filter(|(_, kind)| *kind == Literal::Code)
         .map(|(range, _)| range)
@@ -356,8 +401,8 @@ fn code_ranges(body: &str) -> Vec<Range<usize>> {
 /// `body` with every code range blanked to spaces, line breaks kept, so
 /// a line-based link scan never sees code. Blanking rather than cutting
 /// keeps a link whose label is code (`` [`foo`](foo.md) ``) intact.
-fn blank_code(body: &str) -> std::borrow::Cow<'_, str> {
-    let ranges = code_ranges(body);
+fn blank_code(body: &str, link: impl FnMut(&str)) -> std::borrow::Cow<'_, str> {
+    let ranges = code_ranges(body, link);
     if ranges.is_empty() {
         return std::borrow::Cow::Borrowed(body);
     }
@@ -383,7 +428,7 @@ fn blank_code(body: &str) -> std::borrow::Cow<'_, str> {
 /// [`extract_links`] about what counts as code.
 fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str, &mut String)) {
     let mut pos = 0;
-    for range in code_ranges(body) {
+    for range in code_ranges(body, |_| {}) {
         for piece in body[pos..range.start].split_inclusive('\n') {
             text(piece, out);
         }
@@ -403,8 +448,8 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
 /// CommonMark code ranges; version 2 decodes character references in a
 /// Markdown link destination, #3070; version 3 reads `\|` before a wikilink
 /// label, #3204). Version 4 decodes backslash escapes in Markdown link
-/// destinations.
-pub const LINK_SCANNER_VERSION: i64 = 4;
+/// destinations. Version 5 indexes reference links and wrapped inline links.
+pub const LINK_SCANNER_VERSION: i64 = 5;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
@@ -3124,6 +3169,41 @@ mod tests {
             .into_iter()
             .map(|l| l.path.as_str().to_string())
             .collect()
+    }
+
+    #[test]
+    fn index_links_that_span_lines_or_use_reference_definitions() {
+        let body = "[Full][Plan] [Short] [Collapsed][] [Long\r\nlabel](four.md) [Last](\nfive.md)\n\n\
+                    [plan]: <docs/r&amp;d%20plan.md#start> \"See plan\"\n\
+                    [short]: two.md\n\
+                    [collapsed]: three.md\n\
+                    [unused]: unused.md\n";
+        assert_eq!(
+            linked(body),
+            [
+                "docs/r&d plan.md",
+                "five.md",
+                "four.md",
+                "three.md",
+                "two.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn references_only_contribute_visible_page_links() {
+        let body = "![Image][pic] ![Alt [pic]](image.png) [Remote] [Asset] [Here] `[pic]`\n\n\
+                    [pic]: example.md\n\
+                    [remote]: https://example.org/page.md\n\
+                    [asset]: image.png\n\
+                    [here]: #anchor\n";
+        assert!(linked(body).is_empty());
+        assert!(linked("[unclosed\n\nlabel](other.md)").is_empty());
+        assert_eq!(linked("[[plan]]\n\n[plan]: phantom.md"), ["plan.md"]);
+        assert_eq!(
+            linked("[[plan]] and [plan]\n\n[plan]: other.md"),
+            ["other.md", "plan.md"]
+        );
     }
 
     #[test]
