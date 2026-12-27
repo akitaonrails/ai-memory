@@ -497,29 +497,52 @@ impl<'a, I: Iterator<Item = Event<'a>>> HeadingIdAssigner<'a, I> {
         // pulldown-cmark uses the label for both the definition ID and the
         // reference href. Reserve all headings and original labels first so
         // renaming a note cannot take another note's target.
-        let mut labels = HashSet::new();
+        let mut labels = Vec::new();
         for event in &events {
-            if let Event::Start(Tag::FootnoteDefinition(name)) = event {
-                labels.insert(name.clone());
+            if let Event::Start(Tag::FootnoteDefinition(name)) = event
+                && !labels.contains(name)
+            {
+                labels.push(name.clone());
             }
         }
-        labels.retain(|name| !self.slugger.seen.insert(name.to_string()));
         if labels.is_empty() {
             return events;
         }
-        let renamed: HashMap<_, _> = labels
+        let colliding = labels
+            .iter()
+            .filter(|name| !self.slugger.seen.insert(name.to_string()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let renamed: HashMap<_, _> = colliding
             .into_iter()
             .map(|name| {
                 let id = self.slugger.deduplicate(&name);
                 (name, CowStr::from(id))
             })
             .collect();
+        // pulldown-cmark matches a reference to its definition ignoring case
+        // but keeps the reference's own spelling, so `[^Note]` would link to
+        // `#Note` while the definition is `note`.
+        let mut folded = HashMap::new();
+        for name in &labels {
+            let id = renamed.get(name).unwrap_or(name);
+            folded
+                .entry(name.to_lowercase())
+                .or_insert_with(|| id.clone());
+        }
         for event in &mut events {
-            if let Event::Start(Tag::FootnoteDefinition(name)) | Event::FootnoteReference(name) =
-                event
-                && let Some(id) = renamed.get(name)
+            let id = match event {
+                Event::Start(Tag::FootnoteDefinition(name)) => renamed.get(name),
+                Event::FootnoteReference(name) if labels.contains(name) => renamed.get(name),
+                Event::FootnoteReference(name) => folded.get(&name.to_lowercase()),
+                _ => None,
+            };
+            if let (
+                Some(id),
+                Event::Start(Tag::FootnoteDefinition(name)) | Event::FootnoteReference(name),
+            ) = (id.cloned(), event)
             {
-                *name = id.clone();
+                *name = id;
             }
         }
         events
@@ -1960,6 +1983,26 @@ mod tests {
                     "{html}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn footnote_reference_spelled_in_another_case_reaches_its_definition() {
+        for (body, id) in [
+            ("Text[^Note].\n\n[^note]: A", "note"),
+            ("## Note\n\nText[^NOTE].\n\n[^note]: A", "note-1"),
+        ] {
+            let html = render(body, "default", "scratch");
+            assert!(
+                html.contains(&format!(r##"<a href="#{id}">1</a>"##)),
+                "{html}"
+            );
+            assert!(
+                html.contains(&format!(
+                    r#"class="footnote-definition" id="{id}"><sup class="footnote-definition-label">1</sup>"#
+                )),
+                "{html}"
+            );
         }
     }
 

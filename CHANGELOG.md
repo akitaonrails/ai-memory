@@ -14,7 +14,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed footnote links in the web UI jumping to a heading with the same ID.
-  The heading keeps its anchor and each reference reaches its footnote. (#3312)
+  The heading keeps its anchor and each reference reaches its footnote,
+  including a reference spelled in another case (`[^Note]` for `[^note]`). (#3312)
 
 - Fixed **Download .md** in the web page view converting CRLF line endings
   to LF. The downloaded body now keeps the line endings stored in the wiki. (#3315)
