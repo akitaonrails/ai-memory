@@ -848,9 +848,10 @@ contract.
 
 ## When it isn't doing what you expect
 
-- **Server/homelab down**: `ai-memory run` does not need the server to start a
-  harness. When the server is unreachable it prints one loud warning and
-  launches anyway. Hooks keep capturing to the local spool (drained
+- **Server/homelab down**: When the server is unreachable, a name-based
+  `ai-memory run` can warn and start the harness offline. A launch using an
+  explicit project ID or a cached checkout binding requires the server.
+  Hooks keep capturing to the local spool (drained
   automatically when the server returns), an existing MCP registration
   degrades to no-recall for the session, and the child's exit code is
   returned. What you lose for that run is the workstream lease/context,
@@ -871,8 +872,8 @@ contract.
   new entries instead of evicting old work, and dropped spool events make the
   command fail while retaining every journal entry for a later clean pass.
   Re-running is safe. See [Degraded offline
-  launches](managed-workstreams.md#degraded-offline-launches). To fail instead
-  of degrading, pass `--require-server` (or set `run.require_server = true` /
+  launches](managed-workstreams.md#degraded-offline-launches). To require the
+  server for a name-based launch, pass `--require-server` (or set `run.require_server = true` /
   `AI_MEMORY_RUN_REQUIRE_SERVER=true`). For a planned outage, consider
   `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS=0` so spooled events are never dropped
   for retry-attempt count.

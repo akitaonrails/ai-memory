@@ -942,14 +942,18 @@ async fn run_once_with_wiring(
     } else {
         None
     };
-    // Probe before any server work: a homelab down for maintenance must
-    // downgrade (or, with --require-server, fail) in ~2s, not after a
-    // TCP-level timeout on the prepare POST. Any HTTP answer counts as
-    // reachable — including 404/405 from a server older than /healthz.
+    // Probe before prepare. Any HTTP answer counts as reachable, including
+    // 404/405 from a server older than /healthz.
+    // Offline capture and recovery route by name, so ID selection requires
+    // server confirmation before the harness can start.
     let require_server = args.require_server || config.run.require_server || project_id.is_some();
     if let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await {
         if require_server {
-            return Err(required_server_unreachable(&endpoint, probe_error));
+            return Err(required_server_unreachable(
+                &endpoint,
+                probe_error,
+                project_id.is_some(),
+            ));
         }
         if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
             eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
@@ -2132,10 +2136,18 @@ struct DegradedLaunch<'a> {
 fn required_server_unreachable(
     endpoint: &ServerEndpoint,
     probe_error: UnreachableServer,
+    project_selected_by_id: bool,
 ) -> anyhow::Error {
-    probe_error
-        .into_diagnosis(endpoint)
-        .context("opening managed workstream; the agent was not started")
+    let diagnosis = probe_error.into_diagnosis(endpoint);
+    let diagnosis = if project_selected_by_id {
+        diagnosis.context(
+            "the launch selects a project ID and requires a reachable server because \
+             offline recovery uses workspace and project names",
+        )
+    } else {
+        diagnosis
+    };
+    diagnosis.context("opening managed workstream; the agent was not started")
 }
 
 /// Launch the harness without the server: warn loudly, do no server work at
@@ -12326,6 +12338,106 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_id_selection_explains_why_offline_launch_is_refused() {
+        let (temp, mut config, mut resume) = offline_run_fixture(7).await;
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        config.runtime_env = crate::config::RuntimeEnv::for_checkout_tests(
+            repo.to_string_lossy(),
+            home.to_string_lossy(),
+            None,
+            false,
+        );
+        config.run.require_server = false;
+        resume.workspace = None;
+        resume.project = None;
+        resume.harness = Some(RunHarnessChoice::Codex);
+        resume.native_args = vec!["--resume".into()];
+        let captured = temp.path().join("captured-args");
+        resume.env = vec![
+            (
+                "CAPTURED_ENV".into(),
+                temp.path().join("captured-env").display().to_string(),
+            ),
+            ("CAPTURED_ARGS".into(), captured.display().to_string()),
+        ];
+        let wiring = WireOverrides::default();
+        let run = |args| run_from_with_wiring(&config, args, &repo, &wiring);
+        assert_eq!(run(resume.clone()).await.unwrap(), 7);
+        std::fs::remove_file(&captured).unwrap();
+
+        let endpoint = ServerEndpoint::for_checkout_at(&config, &repo)
+            .await
+            .unwrap();
+        let (workspace, project, _) =
+            resolve_scope_noting_marker_project(&config, None, None).unwrap();
+        let scope = ai_memory_core::ManagedProjectScope {
+            workspace_id: ai_memory_core::WorkspaceId::new(),
+            project_id: ai_memory_core::ProjectId::new(),
+            workspace: workspace.clone(),
+            project: project.clone(),
+        };
+        let assert_refused = |error: anyhow::Error| {
+            let detail = format!("{error:#}");
+            assert_eq!(
+                error.to_string(),
+                "opening managed workstream; the agent was not started"
+            );
+            assert!(
+                detail.contains("the launch selects a project ID"),
+                "{detail}"
+            );
+            assert!(
+                detail.contains("offline recovery uses workspace and project names"),
+                "{detail}"
+            );
+            let url = endpoint.build_url("/healthz");
+            assert!(
+                detail.contains(&format!("could not reach {url}")),
+                "{detail}"
+            );
+            assert!(
+                !captured.exists(),
+                "an ID-selected launch must not start the harness"
+            );
+        };
+        let mut explicit = resume.clone();
+        explicit.project_id = Some(scope.project_id);
+        assert_refused(run(explicit).await.unwrap_err());
+
+        let fingerprints = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
+        crate::commands::project_registry::record_project_binding(
+            &config,
+            &endpoint,
+            &project,
+            &repo,
+            &scope,
+            &fingerprints,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::commands::project_registry::project_binding(
+                &config, &endpoint, &workspace, &project, &repo
+            )
+            .unwrap(),
+            Some(scope)
+        );
+        let mut new = resume.clone();
+        new.native_args.clear();
+        new.new_workstream = Some("separate".into());
+        assert_refused(run(resume.clone()).await.unwrap_err());
+        assert_refused(run(new).await.unwrap_err());
+
+        resume.project = Some(project);
+        assert_eq!(run(resume).await.unwrap(), 7);
+        assert!(
+            captured.exists(),
+            "an explicit project name bypasses the cached ID"
+        );
+    }
+
     /// `--require-server` restores the fail-closed behavior with the same
     /// augmented diagnosis — including "the agent was not started" — and the
     /// harness never runs.
@@ -12393,7 +12505,10 @@ mod tests {
         let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await else {
             panic!("the no-answer endpoint is unreachable");
         };
-        let error = format!("{:#}", required_server_unreachable(&endpoint, probe_error));
+        let error = format!(
+            "{:#}",
+            required_server_unreachable(&endpoint, probe_error, false)
+        );
 
         assert!(
             error.contains(&format!("could not reach {}/memory/healthz", endpoint.url)),
