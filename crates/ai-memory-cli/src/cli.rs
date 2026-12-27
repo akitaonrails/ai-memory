@@ -548,12 +548,12 @@ pub struct RunArgs {
     /// config.toml or `AI_MEMORY_RUN_EXIT_PROMPT=false`.
     #[arg(long)]
     pub no_exit_prompt: bool,
-    /// Refuse to launch when the ai-memory server is unreachable, restoring
-    /// the pre-degraded-launch fail-closed behavior. Without this flag an
-    /// unreachable server downgrades the launch: the harness still starts
-    /// (hooks spool locally, no workstream lease or context is delivered) and
-    /// the child's exit code is returned. Also set with `run.require_server
-    /// = true` in config.toml or `AI_MEMORY_RUN_REQUIRE_SERVER=true`.
+    /// Refuse to launch when the ai-memory server is unreachable. Launches
+    /// selected by project ID always require the server. By default, launches
+    /// selected by name can continue offline with local hook spooling, without
+    /// a workstream lease or context, and return the child's exit code. Also
+    /// set with `run.require_server = true` in config.toml or
+    /// `AI_MEMORY_RUN_REQUIRE_SERVER=true`.
     #[arg(long)]
     pub require_server: bool,
     /// Apply a named env-only launch profile from

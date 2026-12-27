@@ -485,6 +485,7 @@ diag-waiting-for-the-project-rename-confirmation = waiting for the project renam
 diag-reading-the-project-rename-confirmation-from-stdin = reading the project rename confirmation from stdin
 diag-aborted-yolo-not-confirmed = aborted: --yolo not confirmed
 diag-opening-managed-workstream-the-agent-was-not = opening managed workstream; the agent was not started
+diag-id-selected-launch-requires-server = the launch selects a project ID and requires a reachable server because offline recovery uses workspace and project names
 diag-ai-memory-opencode-is-running-standalone-so = ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail
 diag-ai-memory-codex-is-running-no-daemon-run = ai-memory: Codex is running --no-daemon so its hooks report to this run
 diag-ai-memory-opencode-is-running-standalone-run = ai-memory: OpenCode is running --standalone so its plugin reports to this run

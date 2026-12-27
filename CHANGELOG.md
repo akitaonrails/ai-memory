@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Clarified failed launch probes for projects selected by ID. The error now
+  explains why an explicit ID or a saved checkout binding requires a
+  reachable server. (#3349)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
