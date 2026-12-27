@@ -78,3 +78,6 @@ a0e00d8cd971bb5089b69cd159a2ff3b68c698ea:crates/ai-memory-core/src/sanitize.rs:g
 ecefa3d34991950ac4e6f7e8b8c1d17077e54b5a:crates/ai-memory-consolidate/src/auto_improve.rs:generic-api-key:4055
 ecefa3d34991950ac4e6f7e8b8c1d17077e54b5a:crates/ai-memory-consolidate/tests/suite/eval_results.rs:generic-api-key:285
 54f221605d13bc34d21c922f347c193c367a49ab:crates/ai-memory-mcp/src/admin.rs:generic-api-key:15216
+# Fake credentials in the client/server sanitizer test vectors (#3321).
+a243e8f4d5d9f6bfece08a4755926a0cdf9ea20e:companions/ai-memory-client/tests/suite/mod.rs:curl-auth-user:711
+a243e8f4d5d9f6bfece08a4755926a0cdf9ea20e:tests/fixtures/sanitizer_vectors.json:generic-api-key:101

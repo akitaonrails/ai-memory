@@ -569,7 +569,8 @@ pub fn extract_codex_usage(transcript_path: &Path) -> Option<SessionUsage> {
     let start = len.saturating_sub(CODEX_TAIL_SCAN_BYTES);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
-    file.read_to_end(&mut buf).ok()?;
+    // The rollout can keep growing between the length check and this read.
+    file.take(len - start).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     for line in text.lines().rev() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {

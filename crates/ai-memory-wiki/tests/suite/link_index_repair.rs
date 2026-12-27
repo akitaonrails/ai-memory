@@ -567,6 +567,16 @@ async fn a_version_three_store_gains_an_escaped_markdown_link_on_repair() {
     .await;
 }
 
+#[tokio::test]
+async fn a_version_four_store_gains_reference_links_on_repair() {
+    repair_missing_link(
+        4,
+        "[Plan][ref] and [[notes/plain]].\n\n[ref]: decisions/plan.md\n",
+        "decisions/plan.md",
+    )
+    .await;
+}
+
 async fn repair_missing_link(version: i64, body: &str, missing: &str) {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();

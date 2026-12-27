@@ -17,23 +17,19 @@ version in [`docs/changelog/`](docs/changelog/):
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to
   30000 is accepted. (#3338)
-
 - Added `[run] launch_probe_retries` (env `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES`)
   to retry a managed launch's `/healthz` probe up to twice after it gets no
   answer, waiting 100 ms and then 200 ms. The default is 0. Any HTTP answer
   ends the retries, and the request that opens the workstream is never
   retried. (#3347)
-
 - Added `ai-memory recover --strict` for scripts that retire ephemeral machines.
   It exits with status 1 if the server is unreachable or recovery leaves errors
   or pending work. The JSON report and default exit codes are unchanged.
   (#3308)
-
 - Added `AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1` for workers that kill background
   processes when a native hook exits. At turn and session end the hook now
   spends up to 750 ms trying to deliver queued events before it returns.
   Other hooks keep their usual delivery behavior. (#3309)
-
 - Added a native Windows on Arm build. Releases publish
   `ai-memory-windows-aarch64.zip`, built and smoke-tested on GitHub's
   `windows-11-arm` runner and under the same signing policy as the x86_64 zip.
@@ -42,7 +38,6 @@ version in [`docs/changelog/`](docs/changelog/):
   it, and the Scoop manifest gains an `arm64` entry. The Windows test workflow
   also runs on `windows-11-arm`. `docs/windows.md` explains how to move an
   emulated x86_64 install to the native build. (#3139)
-
 - Added `ai-memory redact --rescrub` (`POST /admin/redact`), which applies the
   server's current sanitizer rules to text already stored, so a credential
   captured before a rule existed can be removed without deleting the page,
@@ -59,11 +54,9 @@ version in [`docs/changelog/`](docs/changelog/):
   git history, managed-run transcript segments, or old bytes in the database
   file, which `--compact` removes). Root-only on a multi-user server; see
   `docs/lifecycle-ops.md`. (#3279)
-
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)
-
 - Added opt-in OAuth 2.1 sign-in for the remote `/mcp` endpoint, enabled with
   `serve --enable-oauth` (`AI_MEMORY_ENABLE_OAUTH`) and configured with
   `[auth] oauth.issuer` and `oauth.client_origins`. Hosted clients such as
@@ -71,17 +64,14 @@ version in [`docs/changelog/`](docs/changelog/):
   username and password or one of their own `aim_` keys. Tokens are
   User-level, valid only on `/mcp`, stored as hashes, and end with the
   credential they came from. (#2950)
-
 - Added `GET /scope`, a read-only route that names the project a capture with
   the same parameters is stored in, with its workspace and ids. It takes the
   `/handoff` query and the same bearer, creates nothing, answers `404` for a
   scope no capture has opened yet, and `403` without naming the project when
   the caller cannot read it. (#3144)
-
 - Added `kind`, `tier`, `pathPrefix` and `tag` to the TypeScript SDK's
   `api.search` and `api.searchExplain` for one or more projects. The server
   applies the filters before ranking and limiting results. (#2492, #3209)
-
 - Added a pause of queued session consolidation when no LLM provider can
   answer and at least one is out of service: the connection cannot be opened,
   or a gateway answers `503` with `Retry-After` and the error type
@@ -93,7 +83,6 @@ version in [`docs/changelog/`](docs/changelog/):
   `[consolidation] outage_pause_initial_secs` (default `60`) sets the first
   pause, which doubles up to `outage_pause_max_secs` (default `600`); `0` in
   either key turns it off. (#3254)
-
 - Added a way to rename an API key without changing its secret. With
   `serve --enable-self-service-keys`, a signed-in user renames their own active
   keys with `PATCH /management/v1/credentials/{id}`; the root bearer renames
@@ -101,7 +90,6 @@ version in [`docs/changelog/`](docs/changelog/):
   `PATCH /admin/api-credentials/{id}`. The `/manage` console has a rename form
   on both key lists. The label is trimmed and must be 1 to 128 characters.
   (#3257)
-
 - Added Simplified Chinese (`zh-CN`) as an interface language for the web UI
   and human CLI output. Select it with `--language zh-CN`,
   `AI_MEMORY_LANGUAGE=zh-CN`, `language = "zh-CN"` in `config.toml` or the web
@@ -118,17 +106,14 @@ version in [`docs/changelog/`](docs/changelog/):
 - Updated the CLI's TOML editor to `toml_edit` 0.25. The Codex and Grok
   installers still require TOML 1.0 to avoid dropping comments inside
   multiline inline tables when rewriting `mcp_servers`. (#3126, #3211)
-
 - The web mailbox lists a project's message history from an index instead of
   sorting every message on each page. Migration V131 adds one index for each
   side of the mailbox. (#3249)
-
 - Updated the MCP SDK to rmcp 3.16. The HTTP transport now rejects requests
   that repeat the `MCP-Protocol-Version` or `Mcp-Session-Id` header, a stateful
   session that no longer exists answers `DELETE` with 404, and
   `/admin/activity/by-client` records stateless 2026-07-28 clients under the
   `clientInfo` name they send with each request. (#3135)
-
 - The Docker image now runs on `gcr.io/distroless/cc-debian12` instead of
   `debian:bookworm-slim`. It no longer ships a shell, coreutils, `apt` or
   `perl-base`, the required Debian packages behind most of the CVEs scanners
@@ -152,13 +137,16 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the TypeScript SDK's `api.search` and `api.searchExplain` treating
   `null` filters and limits as the string `"null"` on GET requests. JavaScript
   callers can now omit these values with `null` on every search path. (#3278)
-
 - The Hermes plugin now recalls and briefs from the project the server stored
   the session in. A second checkout declaring the same `identity`, or one using
   `identity_style = "host_path"`, read a project named after its own folder,
   and so did a session in a repository subdirectory, while the server stored
   them in the first checkout's or the root's project. Against a server without
   `GET /scope` the plugin keeps the project it resolved itself. (#3144)
+
+## [3.8.5] - 2026-12-27
+
+### Fixed
 
 - Fixed `ai-memory-importer agentmemory-vault` leaving credentials in
   subdirectory or file names unredacted in planned wiki paths and rewritten
@@ -214,7 +202,13 @@ version in [`docs/changelog/`](docs/changelog/):
   after a removed control character or terminal escape sequence, such as
   `word\x07AKIA…`. The client scrub now treats a removed character as a word
   boundary and removes escape sequences whole, as the server does, and shared
-  test vectors hold both to it. (#3321)
+  test vectors hold both to it. A credential glued directly after an escape
+  sequence (`\x1bPASSWORD=…`, `\x1b[AKIA…`) stays redacted too. (#3321)
+- Fixed the server sanitizer keeping a credential glued directly after a
+  terminal escape sequence: the escape took the credential's first character
+  with it, so no rule matched what was left. The sanitizer now also matches the
+  text with the escape kept, and a test holds both sanitizers to everything
+  the 3.8.4 release redacted. (#3346)
 - Fixed a page path holding an AWS, Google OAuth client, Atlassian, age or
   SendGrid key that a slugifier had lowercased (`akia…`) being accepted as a
   new page name. Page paths are now also checked against those rules without
@@ -222,6 +216,23 @@ version in [`docs/changelog/`](docs/changelog/):
   such a path can still be read, edited and deleted; only creating one is
   refused, and consolidation writes its updates for such a page under a
   redacted name. (#3344)
+
+- Fixed the Hermes plugin reading from the wrong project when the Git remote
+  contains a vowel sign or another combining mark the server keeps, such as
+  `org/भारत`. The plugin now names projects with the same Unicode rules as
+  the server. (#3340)
+
+- Fixed `ai-memory-importer` using headings inside HTML comments as
+  page titles when importing OMC wikis and agentmemory vaults. Existing
+  pages keep their stored titles. (#3341)
+
+- Fixed missing backlinks for Markdown reference links and inline links
+  split across lines. The web view already opened these links. The server
+  refreshes the index for existing pages once on startup. (#3343)
+
+- Fixed Codex session totals stopping at the live batch limit or coming
+  from a different copy of the rollout. The native hook now reads the
+  cumulative totals from the file named by the session-end event. (#3345)
 
 ## [3.8.4] - 2026-12-27
 
@@ -10067,7 +10078,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...HEAD
+[3.8.5]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...v3.8.5
 [3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
 [3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
 [3.8.2]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...v3.8.2

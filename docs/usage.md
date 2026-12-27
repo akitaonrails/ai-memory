@@ -1230,6 +1230,11 @@ session is open. The panel and session totals refresh every ten seconds. To
 enable capture, update the native client on each agent machine as well as the
 server.
 
+At `session-end`, the native Codex hook reads cumulative totals from the last
+4 MiB of the rollout named by `transcript_path` or `rollout_path`. If the path
+is missing, it looks up the session ID under the Codex home. The total can
+include responses beyond the live batch of up to 256 calls.
+
 Pi sends cumulative session totals at `agent_end` and `session_shutdown`.
 Update both the server and client binary, run
 `ai-memory install-hooks --agent pi --apply`, then `/reload` in an existing Pi

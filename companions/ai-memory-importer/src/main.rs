@@ -1685,16 +1685,23 @@ fn first_h1(body: &str) -> Option<String> {
     first_h1_line(body).map(str::to_owned)
 }
 
-/// The text of the first H1 line outside fenced code. Inside a
+/// The text of the first H1 line outside fenced code and HTML comments. Inside a
 /// fence a `# ` line is a shell or Python comment; fences follow CommonMark
 /// as the server's `derive_title` reads them (a run of 3+ backticks or
 /// tildes indented at most 3 spaces, closed by a bare run of the same glyph
 /// at least as long).
 fn first_h1_line(body: &str) -> Option<&str> {
     let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
     for line in body.lines() {
         let indent = line.len() - line.trim_start_matches(' ').len();
         let marker = &line[indent..];
+        // Match the wiki's html_comment_step (#3255). A comment inside a
+        // code sample is literal, and a fence in a comment never opens.
+        if fence.is_none() && (in_comment || (indent <= 3 && marker.starts_with("<!--"))) {
+            in_comment = !line.contains("-->");
+            continue;
+        }
         if let Some(glyph) = marker.chars().next().filter(|c| matches!(c, '`' | '~'))
             && indent <= 3
         {
@@ -2367,6 +2374,24 @@ mod tests {
         assert_eq!(none.title, None);
         let inline = parse_markdown("```code``` text\n# After\n").unwrap();
         assert_eq!(inline.title.as_deref(), Some("After"));
+    }
+
+    #[test]
+    fn title_skips_html_comment_blocks_outside_code_fences() {
+        for (body, expected) in [
+            (
+                "   <!--\r\n# Template\r\n-->\r\n# Public\r\n",
+                Some("Public"),
+            ),
+            ("<!--\n# Hidden only\n", None),
+            ("<!-- one line -->\n# Public\n", Some("Public")),
+            ("<!--\n~~~\n-->\n# Public\n", Some("Public")),
+            ("~~~html\n<!--\n~~~\n# Public\n", Some("Public")),
+            ("Inline <!--\n# Public\n", Some("Public")),
+            ("    <!--\n# Public\n", Some("Public")),
+        ] {
+            assert_eq!(first_h1_line(body), expected, "{body:?}");
+        }
     }
 
     /// The same H1 forms the server's `derive_title` accepts (#3073).

@@ -47,6 +47,9 @@
     { "identity": "gitlab.com/acme/group/api", "source": "git_remote", "path": "acme/group/api", "host_path": "gitlab.com/acme/group/api", "path_name": "acme-group-api" },
     { "identity": "ssh.dev.azure.com/v3/acme/proj/api", "source": "git_remote", "path": "v3/acme/proj/api", "host_path": "ssh.dev.azure.com/v3/acme/proj/api", "path_name": "v3-acme-proj-api" },
     { "identity": "github.com/acme/my api", "source": "git_remote", "path": "acme/my api", "host_path": "github.com/acme/my api", "path_name": "acme-my-api" },
+    { "identity": "lab.test/org/भारत", "source": "git_remote", "path": "org/भारत", "host_path": "lab.test/org/भारत", "path_name": "org-भारत" },
+    { "identity": "lab.test/org/کِتاب", "source": "git_remote", "path": "org/کِتاب", "host_path": "lab.test/org/کِتاب", "path_name": "org-کِتاب" },
+    { "identity": "lab.test/org/cafe\u0301-notes", "source": "git_remote", "path": "org/cafe\u0301-notes", "host_path": "lab.test/org/cafe\u0301-notes", "path_name": "org-cafe-notes" },
     { "identity": "acme/platform", "source": "explicit", "path": "acme/platform", "host_path": "acme/platform", "path_name": null },
     { "identity": "api", "source": "folder_name", "path": "api", "host_path": "api", "path_name": null }
   ],
