@@ -669,7 +669,7 @@ async function main() {
           const child=launch(binary,['--data-dir',path.join(artifacts,'fragment-server-'+port),'serve','--transport','http','--bind',`127.0.0.1:${port}`,'--enable-web','--no-watcher','--base-path',mount.prefix,'--web-slug',mount.slug,'--workspace','team','--project','app'],env,'fragment-server-'+port+'.log');
           await until(async()=>{assert(child.exitCode===null,'Fragment fixture server exited');try{return(await fetch(mount.origin+mount.prefix+'/healthz')).ok;}catch{return false;}},'Fragment fixture server failed to start');
         }
-        const body='# Fragment fixture\n\n## Start\n\n[section link](#section) [other page](concepts/other.md#section) [external](https://example.invalid/#section)\n\nFootnote[^note].\n\n## Section\n\nSection content.\n\n[^note]: Footnote text. [return](#start)\n';
+        const body='# Fragment fixture\n\n## Start\n\n[section link](#section) [other page](concepts/other.md#section) [external](https://example.invalid/#section)\n\nFootnote[^note] and another[^section].\n\n## Section\n\nSection content.\n\n[^note]: Footnote text. [return](#start)\n\n[^section]: Second definition.\n';
         const response=await fetch(mount.origin+mount.prefix+'/admin/write-page',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','X-Ai-Memory-UI':'1'},body:JSON.stringify({workspace:'team',project:'app',path:'concepts/anchors.md',title:'Fragment fixture',body})});
         assert(response.ok,'Fragment fixture page write failed');
         await cdp.send('Network.setCookie',{name:'ai_memory_auth',value:token,url:mount.origin,httpOnly:true,sameSite:'Strict'});
@@ -684,9 +684,11 @@ async function main() {
         assert.equal(await cdp.evaluate('document.querySelector(".footnote-reference a").href'),current+'#note','A footnote reference must stay on its page');
         assert.equal(await cdp.evaluate('document.getElementById("skip-link").href'),current+'#main-content');
         await cdp.evaluate(`window.fragmentNavigationMarker=true;Array.from(document.querySelectorAll('article a')).find(a=>a.textContent==='section link').click()`);
-        await until(()=>cdp.evaluate(`location.href===${literal(current+'#section')}&&document.querySelector(':target')?.id==='section'`),'Body anchor did not navigate to the section');
+        await until(()=>cdp.evaluate(`location.href===${literal(current+'#section')}&&document.querySelector('h2#section:target')!==null`),'Body anchor did not navigate to the section');
         await cdp.evaluate('document.querySelector(".footnote-reference a").click()');
-        await until(()=>cdp.evaluate(`location.href===${literal(current+'#note')}&&document.querySelector(':target')?.id==='note'`),'Footnote reference did not navigate to its definition');
+        await until(()=>cdp.evaluate(`location.href===${literal(current+'#note')}&&document.querySelector('.footnote-definition#note:target')!==null`),'Footnote reference did not navigate to its definition');
+        await cdp.evaluate('document.querySelectorAll(".footnote-reference a")[1].click()');
+        await until(()=>cdp.evaluate(`document.querySelector('.footnote-definition:target')?.textContent.includes('Second definition.')`),'A footnote sharing a heading ID must reach its definition');
         await cdp.evaluate(`Array.from(document.querySelectorAll('article a')).find(a=>a.textContent==='return').click()`);
         await until(()=>cdp.evaluate(`location.href===${literal(current+'#start')}&&document.querySelector(':target')?.id==='start'`),'Footnote backlink did not navigate back');
         await cdp.evaluate('document.getElementById("skip-link").click()');
