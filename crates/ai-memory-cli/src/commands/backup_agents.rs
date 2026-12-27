@@ -1079,7 +1079,7 @@ pub fn discover_assets(
     // 11. Kimi Code
     if filter_agent(AgentKind::KimiCode) && want_global {
         let kimi_dir = cwd.join(crate::commands::install_mcp::kimi_code_home(
-            std::env::var_os("KIMI_CODE_HOME"),
+            env.var_os("KIMI_CODE_HOME"),
         )?);
         push_if_file(
             &mut assets,

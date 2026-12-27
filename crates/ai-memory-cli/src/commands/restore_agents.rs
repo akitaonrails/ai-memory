@@ -373,6 +373,7 @@ pub(super) struct AgentHomes {
     grok: Option<PathBuf>,
     hermes: Option<PathBuf>,
     junie: Option<PathBuf>,
+    kimi: Option<PathBuf>,
     kiro: Option<PathBuf>,
     qwen: Option<PathBuf>,
     mcode: Option<PathBuf>,
@@ -392,6 +393,7 @@ impl AgentHomes {
             grok: agent_config_home(env.var_os("GROK_HOME")),
             hermes: crate::commands::path_util::hermes_home(env, Some(home)),
             junie: agent_config_home(env.var_os("JUNIE_HOME")),
+            kimi: agent_config_home(env.var_os("KIMI_CODE_HOME")),
             kiro: agent_config_home(env.var_os("KIRO_HOME")),
             qwen: agent_config_home(env.var_os("QWEN_HOME")),
             mcode: agent_config_home(
@@ -410,6 +412,7 @@ impl AgentHomes {
             grok: self.grok.as_deref(),
             hermes: self.hermes.as_deref(),
             junie: self.junie.as_deref(),
+            kimi: self.kimi.as_deref(),
             kiro: self.kiro.as_deref(),
             qwen: self.qwen.as_deref(),
             mcode: self.mcode.as_deref(),
@@ -436,6 +439,8 @@ pub(super) struct TargetOverrides<'a> {
     hermes: Option<&'a Path>,
     /// `JUNIE_HOME`.
     junie: Option<&'a Path>,
+    /// `KIMI_CODE_HOME`.
+    kimi: Option<&'a Path>,
     /// `KIRO_HOME`.
     kiro: Option<&'a Path>,
     /// `QWEN_HOME`.
@@ -469,7 +474,7 @@ pub(super) fn resolve_target(
     }
     if entry.agent == AgentKind::KimiCode
         && let Some(relative) = entry.target_relative.strip_prefix(".kimi-code/")
-        && let Some(custom_dir) = agent_config_home(std::env::var_os("KIMI_CODE_HOME"))
+        && let Some(custom_dir) = overrides.kimi
     {
         let base = cwd.join(custom_dir);
         let target = base.join(relative);
@@ -945,6 +950,38 @@ pub(super) fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -
 mod tests {
     use super::*;
 
+    /// Restore must relocate Kimi Code entries from the captured environment,
+    /// not the live process (invariant 1): an injected `KIMI_CODE_HOME`
+    /// decides the target, and without it the entry lands under the home.
+    #[test]
+    fn kimi_code_home_comes_from_the_captured_environment() {
+        let home = Path::new("/home/user");
+        let cwd = Path::new("/work");
+        let entry = AgentBackupEntry {
+            agent: AgentKind::KimiCode,
+            asset_kind: ai_memory_core::agent_backup::AgentAssetKind::McpConfig,
+            scope: AgentAssetScope::Global,
+            archive_path: "kimi-code/config.toml".to_string(),
+            target_relative: ".kimi-code/config.toml".to_string(),
+            sanitized: false,
+            sha256: None,
+            mode: None,
+        };
+        let env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "KIMI_CODE_HOME",
+            "/injected/kimi",
+        )]);
+        let homes = AgentHomes::from_env(&env, home);
+        let (base, target) = resolve_target(&entry, home, cwd, homes.overrides()).unwrap();
+        assert_eq!(base, Path::new("/injected/kimi"));
+        assert_eq!(target, Path::new("/injected/kimi/config.toml"));
+
+        let mut unset = homes;
+        unset.kimi = None;
+        let (_, target) = resolve_target(&entry, home, cwd, unset.overrides()).unwrap();
+        assert_eq!(target, home.join(".kimi-code/config.toml"));
+    }
+
     #[test]
     fn stage_archive_checks_the_gzip_trailer() {
         let root = tempfile::tempdir().unwrap();
@@ -1048,6 +1085,7 @@ mod tests {
                 grok: None,
                 hermes: None,
                 junie: None,
+                kimi: None,
                 kiro: None,
                 qwen: None,
                 mcode: None,
