@@ -214,7 +214,8 @@ pub(crate) struct RedactReport {
     /// not be read), `names_match` (a path, a name or a key carries one),
     /// `git_history`, `git_history_unscanned`, `raw_segments`,
     /// `free_pages` (the old bytes of rows this run or an earlier one
-    /// rewrote stay in the database file until a compaction), `wal_busy` (a
+    /// rewrote, or of a name it reported, stay in the database file until a
+    /// compaction), `wal_busy` (a
     /// reader kept this run's compaction from finishing, so they are still
     /// there). Empty means nothing this server can see still holds it.
     incomplete: Vec<&'static str>,
@@ -457,6 +458,12 @@ async fn rewrite_live_page(
         .get("pinned")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    // A page with no title of its own is titled after its file name, which is
+    // not rewritten: store the redacted title, or the next scan finds it again.
+    let derived = ai_memory_wiki::derive_title(&md.frontmatter, &md.body, &path);
+    let title = (derived == ai_memory_wiki::derive_title(&serde_json::Value::Null, "", &path))
+        .then(|| wiki.sanitizer().scrub(&derived))
+        .filter(|scrubbed| *scrubbed != derived);
     let request = WritePageRequest {
         workspace_id: ws,
         project_id: proj,
@@ -465,7 +472,7 @@ async fn rewrite_live_page(
         body: md.body,
         tier,
         pinned,
-        title: None,
+        title,
         admission_ctx,
         author_id: None,
         evidence: Vec::new(),
@@ -935,18 +942,21 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
     let uncovered_truncated = uncovered.len() > MAX_LOCATIONS;
     uncovered.truncate(MAX_LOCATIONS);
 
-    // Asked of the store, not of this pass: the bytes an earlier run left
-    // behind are still in the file when this one finds nothing to rewrite.
-    let mut reclaim_owed = state
-        .reader
-        .redact_reclaim_pending()
-        .await
-        .map_err(store_err)?;
+    // An asked-for compaction always runs: a row deleted before this run left
+    // its bytes in the file, and nothing records that. Without one, the store
+    // knows what is owed: the bytes an earlier run left behind are still there
+    // when this one finds nothing to rewrite.
     let mut compaction = None;
-    if reclaim_owed && apply && want_compact {
+    let reclaim_owed = if apply && want_compact {
         compaction = compact(&state).await;
-        reclaim_owed = compaction.as_ref().is_none_or(|done| !done.wal_truncated);
-    }
+        compaction.as_ref().is_none_or(|done| !done.wal_truncated)
+    } else {
+        state
+            .reader
+            .redact_reclaim_pending()
+            .await
+            .map_err(store_err)?
+    };
     if reclaim_owed {
         incomplete.push(if compaction.is_some() {
             "wal_busy"
@@ -995,7 +1005,11 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
             "incomplete": &incomplete,
         })
         .to_string();
-        if let Err(e) = state.writer.record_redact_run(scope, detail).await {
+        if let Err(e) = state
+            .writer
+            .record_redact_run(scope, detail, !names.is_empty())
+            .await
+        {
             warn!(error = %e, "redact: the audit row could not be written");
         }
     }

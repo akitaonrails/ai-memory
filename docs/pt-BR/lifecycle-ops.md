@@ -1121,23 +1121,25 @@ erro. Os códigos de `incomplete` no relatório dizem por quê:
 | `matches_found` | a pré-visualização encontrou ocorrências: rode com `--confirm` |
 | `matches_remain` | algumas ficaram (uma página mudou ou o arquivo faltava): rode de novo |
 | `files_unreadable` | não foi possível ler os registros de eventos ou os arquivos de propostas de um projeto (o relatório nomeia o workspace e o projeto): corrija as permissões ou o link no diretório da wiki dele e rode de novo |
-| `git_history` | commits antigos da wiki contêm o texto: veja abaixo |
+| `git_history` | commits antigos da wiki contêm o texto, em um arquivo, em um nome de arquivo ou na mensagem: veja abaixo |
 | `git_history_unscanned` | a varredura do histórico parou em 100.000 commits ou falhou |
-| `names_match` | um caminho de página, um nome ou uma chave contém o texto (`names` no relatório diz qual coluna): renomeie o projeto, ou mova ou exclua a página |
+| `names_match` | um caminho de página, um nome ou uma chave contém o texto (`names` no relatório diz qual coluna): renomeie o projeto, ou exclua a página, e rode de novo com `--compact` |
 | `raw_segments` | um segmento de transcrição de execução gerenciada em `raw/` coincide: veja abaixo |
 | `wal_busy` | um leitor impediu a compactação de terminar: encerre leituras longas e rode de novo com `--compact` |
-| `free_pages` | linhas regravadas por esta execução ou por uma anterior deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
+| `free_pages` | linhas regravadas por esta execução ou por uma anterior, ou um nome que uma delas relatou, deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
 
 O que ele varre mas não regrava, e o que continua por sua conta:
 
 - **Troque a credencial.** A redação remove cópias, mas não torna seguro
   um valor vazado.
 - **Histórico git da wiki.** Cada commit anterior mantém o texto antigo; o
-  relatório lista os caminhos. Reescrever o histórico quebra todo clone, então a
-  decisão é sua: pare o servidor, faça um `backup` e use
+  relatório lista os caminhos e os ids dos commits cuja mensagem o contém.
+  Reescrever o histórico quebra todo clone, então a decisão é sua: pare o servidor, faça um `backup` e use
   `git filter-repo --replace-text` em `<data-dir>/wiki` do jeito que
   [a seção dos livros-razão](#livros-razão-de-eventos-de-hooks-não-estão-no-histórico-git-da-wiki)
-  descreve.
+  descreve. Essa opção reescreve só o conteúdo dos arquivos: acrescente
+  `--replace-message` para as mensagens de commit e `--path-rename` para um nome
+  de arquivo.
 - **Segmentos de transcrição de execuções gerenciadas**
   (`raw/workstreams/<id>/segments/`). São gravados fora da wiki, nomeados pelo
   hash dos seus bytes e nunca lidos de volta; os eventos indexados deles são

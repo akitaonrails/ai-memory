@@ -1163,13 +1163,21 @@ pub async fn redact_stored_apply_batch(
 /// `detail` is the caller's summary (actor, scope, counts, whether a value
 /// was searched for); it must never carry the value or `allow_text`.
 ///
+/// `names_match` says the run left a name that holds a credential. Renaming or
+/// deleting what it names frees those bytes outside any redaction, so the
+/// reclaim is owed from here.
+///
 /// # Errors
 /// Propagates SQL errors.
 pub fn record_redact_run(
     conn: &Connection,
     scope: Option<(WorkspaceId, ProjectId)>,
     detail: &str,
+    names_match: bool,
 ) -> StoreResult<()> {
+    if names_match {
+        crate::maintenance::owe_redact_reclaim(conn)?;
+    }
     let at = jiff::Timestamp::now().as_microsecond();
     conn.execute(
         "INSERT INTO audit_log (at, op, workspace_id, project_id, detail) \

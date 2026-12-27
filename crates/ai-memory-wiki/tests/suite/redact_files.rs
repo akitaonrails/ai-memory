@@ -251,6 +251,49 @@ async fn the_history_scan_finds_a_value_only_old_commits_still_hold() {
     assert!(capped.truncated, "a capped walk must say so");
 }
 
+/// Git also keeps names: the path of a page, and the checkpoint message that
+/// repeats it, outlive the page itself. A scoped scan reports neither for
+/// another project.
+#[tokio::test]
+async fn the_history_scan_finds_a_value_in_a_deleted_file_name_and_a_commit_message() {
+    let fx = fixture().await;
+    let name = format!("ops/{CANARY}.md");
+    let mut leaky = page(&fx, fx.proj, "clean");
+    leaky.path = PagePath::new(&name).unwrap();
+    // The same bytes under a clean name, committed first: a version already
+    // read must not hide the second name it is stored under.
+    fx.before
+        .write_page(page(&fx, fx.proj, "clean"))
+        .await
+        .unwrap();
+    fx.before.commit_all_async("clean").await.unwrap();
+    let root = fx.before.project_root(fx.ws, fx.proj);
+    let same = std::fs::read(root.join("notes/deploy.md")).unwrap();
+    fx.before.write_page(leaky).await.unwrap();
+    std::fs::write(root.join(&name), same).unwrap();
+    let message = format!("write-page: {name}");
+    let commit = fx.before.commit_all_async(message).await.unwrap().unwrap();
+    std::fs::remove_file(root.join(&name)).unwrap();
+    fx.before.commit_all_async("deleted").await.unwrap();
+    fx.before
+        .write_page(page(&fx, fx.other, "clean"))
+        .await
+        .unwrap();
+    fx.before.commit_all_async("other").await.unwrap();
+
+    let expected = vec![
+        format!("{}/{}/{name}", fx.ws, fx.proj),
+        format!("commit {commit}"),
+    ];
+    let scan = |scope| fx.after.scan_history_for_redaction(scope, 1_000);
+    for scope in [Some((fx.ws, fx.proj)), None] {
+        let found = scan(scope).await.unwrap();
+        assert_eq!(found.paths, expected, "{scope:?}");
+    }
+    let other = scan(Some((fx.ws, fx.other))).await.unwrap();
+    assert!(other.paths.is_empty(), "{other:?}");
+}
+
 /// A byte that is not UTF-8 must not hide a credential on the same line, in
 /// a ledger or in git history: either would let a run report `complete`
 /// while the value is still on disk.

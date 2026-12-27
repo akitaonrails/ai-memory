@@ -1142,11 +1142,11 @@ split is not recognized), 3 when a copy may remain, and 1 on an error. The repor
 | `matches_found` | a preview found matches: run it with `--confirm` |
 | `matches_remain` | some were left (a page changed or its file was missing): run it again |
 | `files_unreadable` | a project's event ledgers or proposal sidecars could not be read (the report names the workspace and project): fix the permissions or the link in its wiki directory, then run it again |
-| `git_history` | old wiki commits hold the text: see below |
+| `git_history` | old wiki commits hold the text, in a file, a file name or their message: see below |
 | `git_history_unscanned` | the history scan stopped at 100,000 commits or failed |
-| `names_match` | a page path, a name or a key holds the text (`names` in the report says which column): rename the project, or move or delete the page |
+| `names_match` | a page path, a name or a key holds the text (`names` in the report says which column): rename the project, or delete the page, then run it again with `--compact` |
 | `raw_segments` | a managed-run transcript segment under `raw/` matches: see below |
-| `free_pages` | rows rewritten by this run or an earlier one left old bytes in the database file: pass `--compact`, or run `ai-memory compact --confirm` |
+| `free_pages` | rows rewritten by this run or an earlier one, or a name one of them reported, left old bytes in the database file: pass `--compact`, or run `ai-memory compact --confirm` |
 | `wal_busy` | a reader kept the compaction from finishing: end long-running reads and run it again with `--compact` |
 
 What it scans but does not rewrite, and what is still yours to do:
@@ -1154,11 +1154,12 @@ What it scans but does not rewrite, and what is still yours to do:
 - **Rotate the credential.** Redaction removes copies; it does not make a
   leaked value safe.
 - **Wiki git history.** Every earlier commit keeps the old text; the report
-  lists the paths. Rewriting history breaks every clone, so it is your call:
-  stop the server, take a `backup`, and use `git filter-repo --replace-text`
-  on `<data-dir>/wiki` the way
+  lists the paths, and the ids of commits whose message holds it. Rewriting
+  history breaks every clone, so it is your call: stop the server, take a
+  `backup`, and use `git filter-repo --replace-text` on `<data-dir>/wiki` the way
   [the ledger section](#hook-event-ledgers-are-not-in-the-wikis-git-history)
-  describes for ledgers.
+  describes for ledgers. That option rewrites file contents only: add
+  `--replace-message` for commit messages and `--path-rename` for a file name.
 - **Managed-run transcript segments** (`raw/workstreams/<id>/segments/`). They
   are written outside the wiki, named by the hash of their bytes, and never
   read back; their indexed events are redacted. The report lists the segments

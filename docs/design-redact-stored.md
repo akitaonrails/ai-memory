@@ -137,11 +137,11 @@ string escapes, one less than the search for a piped value. Otherwise `incomplet
 | `matches_found` | a preview found matches |
 | `matches_remain` | the scan after an apply still found some (a page changed or whose file was missing, a write that failed) |
 | `files_unreadable` | a project's event ledgers or proposal sidecars could not be listed or read (a confinement refusal, an unreadable directory), so the run cannot tell whether they hold a match; `files_unreadable` in the report names the workspace, project and file kind |
-| `git_history` | a wiki commit still holds a match |
+| `git_history` | a wiki commit still holds a match, in a file, a file name or its message |
 | `git_history_unscanned` | the history scan stopped at its commit cap or failed |
 | `names_match` | a path, a name or a key carries a match; `names` says which column |
 | `raw_segments` | a managed-run transcript segment holds a match |
-| `free_pages` | old bytes of rows that this run or an earlier one rewrote are still in the database file, and no compaction ran in this request |
+| `free_pages` | old bytes of rows that this run or an earlier one rewrote, or of a name one of them reported, are still in the database file, and no compaction ran in this request |
 | `wal_busy` | the compaction ran, but a reader kept the WAL from being truncated, so the old bytes may still be there |
 
 The CLI exits 0 for a complete run, 3 when a copy may remain, and 1 on an
@@ -160,9 +160,14 @@ sets the row `redact_reclaim_pending` in `maintenance_scheduler_state` in the
 same transaction, and only an FTS rebuild, a `VACUUM` and a WAL checkpoint
 that no reader blocked clear it. Any compaction counts, not only one that
 `redact` started. While the row is set, every run reports `free_pages`,
-previews included, and an apply with `--compact` compacts even when it finds
-nothing left to rewrite. Otherwise a second run would find no matches and
+previews included. Otherwise a second run would find no matches and
 call the store complete while the old bytes were still in the file.
+
+An apply that reports `names_match` sets the row too, after its own
+compaction: renaming or deleting what the name points at frees those bytes
+later, outside any redaction. An apply with `--compact` always compacts, even
+when it finds nothing to rewrite, because a page deleted before the first run
+left bytes that nothing recorded.
 
 ## Stores covered
 
@@ -230,7 +235,10 @@ Page paths, link targets, project and workspace names, workstream names,
 harness session ids and account names are lookup keys. Rewriting one would
 change what it points at, so the run leaves them alone. It scans them, and a
 match is counted in `names` and reported as `names_match`. To remove one,
-rename the project, or move or delete the page. A scoped run reads the names
+rename the project, or delete the page, and run it again with `--compact`. A
+page with no title or heading of its own is titled after its file name; its
+rewrite stores the redacted title in the frontmatter, or every run would find
+the page again. A scoped run reads the names
 of its own project; account names belong to no project and are read only by a
 run without a scope.
 

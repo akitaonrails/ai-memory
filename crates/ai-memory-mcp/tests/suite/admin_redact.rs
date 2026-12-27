@@ -82,13 +82,25 @@ fn upgraded(state: &AdminState) -> AdminState {
 }
 
 async fn write(state: &AdminState, ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) {
+    let frontmatter = json!({ "title": "Deploy notes" });
+    write_with(state, ws, proj, path, body, frontmatter).await;
+}
+
+async fn write_with(
+    state: &AdminState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    path: &str,
+    body: &str,
+    frontmatter: serde_json::Value,
+) {
     state
         .wiki
         .write_page(WritePageRequest {
             workspace_id: ws,
             project_id: proj,
             path: PagePath::new(path).unwrap(),
-            frontmatter: json!({ "title": "Deploy notes" }),
+            frontmatter,
             body: body.into(),
             tier: Tier::Semantic,
             pinned: false,
@@ -945,9 +957,8 @@ async fn a_rerun_after_an_uncompacted_apply_is_incomplete_until_it_compacts() {
     assert_eq!(compacted["complete"], true, "{compacted}");
     assert!(!database_files_hold(&store, CANARY));
 
-    // Nothing is owed any more, so `compact` has nothing to do.
-    let idle = run(json!({ "mode": "rescrub", "confirm": true, "compact": true })).await;
-    assert!(idle["compaction"].is_null(), "{idle}");
+    // Nothing is owed any more, with or without `compact`.
+    let idle = run(json!({ "mode": "rescrub", "confirm": true })).await;
     assert_eq!(idle["complete"], true, "{idle}");
 }
 
@@ -1025,6 +1036,125 @@ async fn a_name_holding_the_value_is_masked_in_the_report_and_the_log() {
         .find(|line| line.contains("redact: page"))
         .expect("the failed rewrite is logged");
     assert!(!failure.contains(CANARY), "{failure}");
+}
+
+/// A page with neither a title nor a heading is titled after its file name.
+/// Rewriting it must not take the value back from the path, or every run finds
+/// the page again and stores one more version of it.
+#[tokio::test]
+async fn a_title_taken_from_a_path_that_holds_the_value_is_redacted_once() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _store) = make_state(&tmp);
+    let (ws, proj) = plant(&base, "alpha").await;
+    let path = format!("ops/{CANARY}.md");
+    write_with(&base, ws, proj, &path, "ordinary body\n", json!({})).await;
+    let state = upgraded(&base);
+    let apply = || async {
+        let body = json!({ "mode": "rescrub", "confirm": true, "compact": true });
+        body_json(post(state.clone(), "/admin/redact", body).await).await
+    };
+
+    let first = apply().await;
+    assert_eq!(first["pages_rewritten"], 2, "{first}");
+    // Git keeps the name as well, from the checkpoint of this very run.
+    assert_eq!(
+        incomplete(&first),
+        ["names_match", "git_history"],
+        "{first}"
+    );
+    assert_eq!(first["remaining"]["pages"], 0, "{first}");
+    let page = base
+        .wiki
+        .read_page(ws, proj, &PagePath::new(&path).unwrap())
+        .unwrap();
+    assert_eq!(page.frontmatter["title"], "[REDACTED:custom]");
+    // Control: a title that carries nothing is left as it was.
+    let clean = base
+        .wiki
+        .read_page(ws, proj, &PagePath::new("notes/deploy.md").unwrap())
+        .unwrap();
+    assert_eq!(clean.frontmatter["title"], "Deploy notes");
+
+    let second = apply().await;
+    assert_eq!(second["pages_rewritten"], 0, "{second}");
+    assert_eq!(
+        incomplete(&second),
+        ["names_match", "git_history"],
+        "{second}"
+    );
+}
+
+/// The report asks for the page a name match points at to be deleted. That
+/// frees the bytes of its path without removing them, so the next run must
+/// still ask for a compaction, and still say that git keeps the name.
+#[tokio::test]
+async fn deleting_the_page_a_name_match_points_at_still_owes_a_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let (base, store) = make_state(&tmp);
+    let (ws, proj) = plant(&base, "alpha").await;
+    let path = format!("ops/{CANARY}.md");
+    write(&base, ws, proj, &path, "ordinary body\n").await;
+    let state = upgraded(&base);
+    let run = |compact: bool| {
+        let state = state.clone();
+        let body = json!({ "mode": "rescrub", "confirm": true, "compact": compact });
+        async move { body_json(post(state, "/admin/redact", body).await).await }
+    };
+
+    let named = run(true).await;
+    assert!(
+        incomplete(&named).contains(&"names_match".into()),
+        "{named}"
+    );
+    state.wiki.commit_all_async("checkpoint").await.unwrap();
+    state
+        .wiki
+        .delete_page(ws, proj, &PagePath::new(&path).unwrap(), None, None)
+        .await
+        .unwrap();
+    assert!(database_files_hold(&store, CANARY), "control");
+
+    let deleted = run(false).await;
+    assert_eq!(
+        incomplete(&deleted),
+        ["git_history", "free_pages"],
+        "{deleted}"
+    );
+    let compacted = run(true).await;
+    assert_eq!(incomplete(&compacted), ["git_history"], "{compacted}");
+    assert!(
+        compacted["uncovered"]
+            .to_string()
+            .contains("ops/[REDACTED:name]"),
+        "{compacted}"
+    );
+    assert!(!database_files_hold(&store, CANARY));
+}
+
+/// A row deleted before the first run was never counted, so an explicit
+/// `compact` runs even when the scan finds nothing.
+#[tokio::test]
+async fn compact_runs_when_asked_even_if_nothing_matches() {
+    let tmp = TempDir::new().unwrap();
+    let (base, store) = make_state(&tmp);
+    let writer = &store.writer;
+    let ws = writer.get_or_create_workspace("default").await.unwrap();
+    let proj = writer
+        .get_or_create_project(ws, "alpha", None)
+        .await
+        .unwrap();
+    write(&base, ws, proj, "notes/deploy.md", &format!("k={CANARY}\n")).await;
+    let path = PagePath::new("notes/deploy.md").unwrap();
+    base.wiki
+        .delete_page(ws, proj, &path, None, None)
+        .await
+        .unwrap();
+    assert!(database_files_hold(&store, CANARY), "control");
+
+    let body = json!({ "mode": "rescrub", "confirm": true, "compact": true });
+    let report = body_json(post(upgraded(&base), "/admin/redact", body).await).await;
+    assert!(report["compaction"].is_object(), "{report}");
+    assert!(!database_files_hold(&store, CANARY));
 }
 
 /// Collects what a `tracing` subscriber writes.

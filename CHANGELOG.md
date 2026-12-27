@@ -36,9 +36,10 @@ version in [`docs/changelog/`](docs/changelog/):
   or audited, and needs the root bearer on every install. Each applied run
   writes one audit-log row. After an apply the command scans again and exits 3
   while a copy may remain: matches left, a page path or project name that holds
-  the value, wiki git history, managed-run transcript segments, or old bytes in
-  the database file. Those bytes are reported by every later run until
-  `--compact`, or another compaction, removes them. Root-only on a multi-user
+  the value, wiki git history (contents, file names and commit messages),
+  managed-run transcript segments, or old bytes in the database file. Those
+  bytes are reported by every later run until `--compact`, or another
+  compaction, removes them. Root-only on a multi-user
   server; see `docs/lifecycle-ops.md`. (#3279)
 
 - Added a truncation report to `message send` and `POST /messages/send`.

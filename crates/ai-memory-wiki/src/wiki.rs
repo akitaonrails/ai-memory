@@ -3024,9 +3024,12 @@ impl Wiki {
         let git = self.git.clone();
         let sanitizer = self.sanitizer.clone();
         tokio::task::spawn_blocking(move || {
-            git.scan_history(&prefix, max_commits, |text| {
-                ai_memory_store::rescrub_text(&sanitizer, text).is_some()
-            })
+            git.scan_history(
+                &prefix,
+                max_commits,
+                |text| ai_memory_store::rescrub_text(&sanitizer, text).is_some(),
+                |name| sanitizer.mask_name(name) != name,
+            )
         })
         .await
         .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))?

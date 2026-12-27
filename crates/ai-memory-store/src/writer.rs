@@ -719,6 +719,7 @@ pub(crate) enum WriteCmd {
     RecordRedactRun {
         scope: Option<(WorkspaceId, ProjectId)>,
         detail: String,
+        names_match: bool,
         reply: oneshot::Sender<StoreResult<()>>,
     },
     /// Delete a workspace row (its `workspace_id` FKs cascade projects/pages/
@@ -3595,6 +3596,8 @@ impl WriterHandle {
     }
     /// Record one applied redaction run in the audit log (#3279). The
     /// detail must never carry the value or `allow_text`.
+    /// `names_match` leaves a compaction owed, see
+    /// [`crate::redact::record_redact_run`].
     ///
     /// # Errors
     /// Propagates SQL errors or [`StoreError::WriterClosed`].
@@ -3602,11 +3605,13 @@ impl WriterHandle {
         &self,
         scope: Option<(WorkspaceId, ProjectId)>,
         detail: String,
+        names_match: bool,
     ) -> StoreResult<()> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::RecordRedactRun {
             scope,
             detail,
+            names_match,
             reply: tx,
         })
         .await?;
@@ -6566,9 +6571,10 @@ fn worker_loop(
             WriteCmd::RecordRedactRun {
                 scope,
                 detail,
+                names_match,
                 reply,
             } => {
-                let result = crate::redact::record_redact_run(&conn, scope, &detail);
+                let result = crate::redact::record_redact_run(&conn, scope, &detail, names_match);
                 send_or_warn(reply, result, "record_redact_run");
             }
             WriteCmd::RedactStoredApply { plan, reply } => {
