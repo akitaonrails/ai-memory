@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `repair-backfill-timestamps` skipping Qwen Code sessions or
   taking dates from a stale copy in the default store. Repair now reads
-  from the same configured directory as `backfill`.
+  from the same configured directory as `backfill`. (#3359)
 
 ## [3.8.5] - 2026-12-27
 
