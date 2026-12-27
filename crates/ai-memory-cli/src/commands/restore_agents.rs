@@ -24,7 +24,7 @@ use crate::commands::backup_agents::{
 use crate::commands::path_util::{
     agent_config_home, claude_config_dir, devin_user_config_dir_in, home_dir,
 };
-use crate::config::Config;
+use crate::config::{Config, RuntimeEnv};
 
 const MAX_TAR_PADDING_BYTES: u64 = 1024 * 1024;
 
@@ -89,37 +89,8 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         );
     }
 
-    let claude_override = claude_config_dir(config.runtime_env.var_os("CLAUDE_CONFIG_DIR"));
-    let codex_override = agent_config_home(config.runtime_env.var_os("CODEX_HOME"));
-    let copilot_override = agent_config_home(std::env::var_os("COPILOT_HOME"));
-    // Only Windows moves Devin's user config, to %APPDATA%\devin; elsewhere
-    // the archived `.config/devin/` entries already land under the home.
-    let devin_override =
-        devin_user_config_dir_in(config.runtime_env.var_os("APPDATA"), None, cfg!(windows));
-    let gemini_override = agent_config_home(config.runtime_env.var_os("GEMINI_CLI_HOME"));
-    let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
-    let hermes_home = crate::commands::path_util::hermes_home(&config.runtime_env, Some(&home));
-    let junie_override = agent_config_home(config.runtime_env.var_os("JUNIE_HOME"));
-    let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
-    let qwen_override = agent_config_home(config.runtime_env.var_os("QWEN_HOME"));
-    let mcode_override = agent_config_home(
-        config
-            .runtime_env
-            .var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
-    );
-    let overrides = TargetOverrides {
-        claude: claude_override.as_deref(),
-        codex: codex_override.as_deref(),
-        copilot: copilot_override.as_deref(),
-        devin: devin_override.as_deref(),
-        gemini: gemini_override.as_deref(),
-        grok: grok_override.as_deref(),
-        hermes: hermes_home.as_deref(),
-        junie: junie_override.as_deref(),
-        kiro: kiro_override.as_deref(),
-        qwen: qwen_override.as_deref(),
-        mcode: mcode_override.as_deref(),
-    };
+    let agent_homes = AgentHomes::from_env(&config.runtime_env, &home);
+    let overrides = agent_homes.overrides();
     let mut archive_paths = HashSet::with_capacity(manifest.entries.len());
     let mut target_paths = HashSet::with_capacity(manifest.entries.len());
     let mut planned = Vec::new();
@@ -391,9 +362,64 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
     ))
 }
 
+/// Relocated agent homes on the receiving machine, read once from the
+/// environment `Config::load` captured (invariant #1).
+pub(super) struct AgentHomes {
+    claude: Option<PathBuf>,
+    codex: Option<PathBuf>,
+    copilot: Option<PathBuf>,
+    devin: Option<PathBuf>,
+    gemini: Option<PathBuf>,
+    grok: Option<PathBuf>,
+    hermes: Option<PathBuf>,
+    junie: Option<PathBuf>,
+    kiro: Option<PathBuf>,
+    qwen: Option<PathBuf>,
+    mcode: Option<PathBuf>,
+}
+
+impl AgentHomes {
+    pub(super) fn from_env(env: &RuntimeEnv, home: &Path) -> Self {
+        Self {
+            claude: claude_config_dir(env.var_os("CLAUDE_CONFIG_DIR")),
+            codex: agent_config_home(env.var_os("CODEX_HOME")),
+            copilot: agent_config_home(env.var_os("COPILOT_HOME")),
+            // Only Windows moves Devin's user config, to %APPDATA%\devin;
+            // elsewhere the archived `.config/devin/` entries already land
+            // under the home.
+            devin: devin_user_config_dir_in(env.var_os("APPDATA"), None, cfg!(windows)),
+            gemini: agent_config_home(env.var_os("GEMINI_CLI_HOME")),
+            grok: agent_config_home(env.var_os("GROK_HOME")),
+            hermes: crate::commands::path_util::hermes_home(env, Some(home)),
+            junie: agent_config_home(env.var_os("JUNIE_HOME")),
+            kiro: agent_config_home(env.var_os("KIRO_HOME")),
+            qwen: agent_config_home(env.var_os("QWEN_HOME")),
+            mcode: agent_config_home(
+                env.var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+            ),
+        }
+    }
+
+    pub(super) fn overrides(&self) -> TargetOverrides<'_> {
+        TargetOverrides {
+            claude: self.claude.as_deref(),
+            codex: self.codex.as_deref(),
+            copilot: self.copilot.as_deref(),
+            devin: self.devin.as_deref(),
+            gemini: self.gemini.as_deref(),
+            grok: self.grok.as_deref(),
+            hermes: self.hermes.as_deref(),
+            junie: self.junie.as_deref(),
+            kiro: self.kiro.as_deref(),
+            qwen: self.qwen.as_deref(),
+            mcode: self.mcode.as_deref(),
+        }
+    }
+}
+
 /// Agent homes moved by environment variables, read once per restore.
 #[derive(Clone, Copy)]
-struct TargetOverrides<'a> {
+pub(super) struct TargetOverrides<'a> {
     /// `CLAUDE_CONFIG_DIR`.
     claude: Option<&'a Path>,
     /// `CODEX_HOME`.
@@ -418,7 +444,7 @@ struct TargetOverrides<'a> {
     mcode: Option<&'a Path>,
 }
 
-fn resolve_target(
+pub(super) fn resolve_target(
     entry: &AgentBackupEntry,
     home: &Path,
     cwd: &Path,
@@ -826,7 +852,7 @@ fn validate_archive_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()> {
+pub(super) fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()> {
     validate_archive_path(rel_path)?;
     if !Path::new(rel_path)
         .components()

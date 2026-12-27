@@ -1127,7 +1127,7 @@ pub fn discover_assets(
     if filter_agent(AgentKind::CopilotCli) {
         if want_global {
             let copilot_dir =
-                crate::commands::path_util::agent_config_home(std::env::var_os("COPILOT_HOME"))
+                crate::commands::path_util::agent_config_home(env.var_os("COPILOT_HOME"))
                     .unwrap_or_else(|| home.join(COPILOT_SKILL_DIR));
             collect_dir_assets(
                 &mut assets,
