@@ -251,6 +251,57 @@ async fn a_refused_grant_is_an_auth_error_and_a_throttled_one_stays_transient() 
 }
 
 #[tokio::test]
+async fn a_cleartext_token_uri_off_loopback_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_credentials(
+        dir.path(),
+        &json!({
+            "type": "authorized_user",
+            "client_id": "test-client.apps.googleusercontent.com",
+            "client_secret": "test-client-secret",
+            "refresh_token": "test-refresh-token",
+            "token_uri": "http://accounts.example/token",
+        }),
+    );
+
+    let err = provider(&server, file, Some("p"))
+        .complete(ChatRequest::user_prompt("hi"))
+        .await
+        .expect_err("a cleartext token endpoint off loopback is refused");
+
+    assert!(matches!(err, LlmError::Auth(_)), "{err}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "the refresh token must never be posted to a cleartext off-loopback host"
+    );
+}
+
+#[tokio::test]
+async fn a_service_account_cleartext_token_uri_off_loopback_is_refused() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_credentials(
+        dir.path(),
+        &json!({
+            "type": "service_account",
+            "project_id": "sa-project",
+            "client_email": "ai-memory@sa-project.iam.gserviceaccount.com",
+            "private_key": TEST_KEY_PEM,
+            "token_uri": "http://accounts.example/token",
+        }),
+    );
+
+    let err = provider(&server, file, None)
+        .complete(ChatRequest::user_prompt("hi"))
+        .await
+        .expect_err("a cleartext token endpoint off loopback is refused");
+
+    assert!(matches!(err, LlmError::Auth(_)), "{err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_service_account_key_signs_an_rs256_assertion_for_the_cloud_platform_scope() {
     let server = MockServer::start().await;
     let token_uri = format!("{}/token", server.uri());
