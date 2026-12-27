@@ -1599,6 +1599,48 @@ async fn sync_creates_new_repo_pages_only_with_frontmatter() {
 }
 
 #[tokio::test]
+async fn sync_protects_wiki_edits_before_the_index_gets_a_new_version_id() {
+    for delete in [false, true] {
+        let mut page = decision();
+        page.pinned = false;
+        page.explicit_title = false;
+        let path = page.path.clone();
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        sync(addr, &dest).await.expect("first sync");
+        let base = state::load(&dest).unwrap();
+        let file = dest.join(&path);
+        if delete {
+            fs::remove_file(&file).unwrap();
+        } else {
+            let edited = fs::read_to_string(&file)
+                .unwrap()
+                .replace("Postgres", "MySQL");
+            fs::write(&file, edited).unwrap();
+        }
+        // The API reads the body from the wiki file and the id from the index.
+        // A file edit can be visible before the watcher updates the index.
+        fixture.pages.lock().unwrap()[0].body = "# DB\nUse SQLite.\n".into();
+        let args = deleting_args(addr, &dest, None);
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked, "delete={delete}");
+        bidi::run(&args, SyncMode::Apply)
+            .await
+            .expect_err("conflict");
+        assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+        assert_eq!(state::load(&dest).unwrap(), base);
+
+        bidi::run(
+            &deleting_args(addr, &dest, Some(Prefer::Server)),
+            SyncMode::Apply,
+        )
+        .await
+        .expect("prefer server");
+        assert!(fs::read_to_string(&file).unwrap().contains("Use SQLite."));
+    }
+}
+
+#[tokio::test]
 async fn sync_conflicts_until_a_side_is_preferred() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();
