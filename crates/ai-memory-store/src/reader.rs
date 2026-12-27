@@ -20962,7 +20962,10 @@ mod tests {
                     &named,
                 );
             }
-            for exact in [false, true] {
+            use super::SessionOrder::{Ended, Started};
+            // The completed-session fallback lists by end time. Point
+            // lookups only use start order.
+            for (exact, order) in [(false, Started), (true, Started), (false, Ended)] {
                 for include_open in [false, true] {
                     let mut named = base.clone();
                     named.push((":limit", &limit));
@@ -20970,15 +20973,11 @@ mod tests {
                     if exact {
                         named.push((":sid", &sid_bytes));
                     }
-                    let sql = super::sessions_for_scope_sql(
-                        exact,
-                        owner,
-                        include_open,
-                        false,
-                        super::SessionOrder::Started,
+                    let sql =
+                        super::sessions_for_scope_sql(exact, owner, include_open, false, order);
+                    let label = format!(
+                        "sessions exact={exact} open={include_open} order={order:?} owner={owner:?}"
                     );
-                    let label =
-                        format!("sessions exact={exact} open={include_open} owner={owner:?}");
                     // The point lookup has two probes (count and membership);
                     // both must use the session index.
                     if exact {
