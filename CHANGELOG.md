@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Sped up web pages with many footnotes by looking up each label in a set
+  instead of scanning all definitions for every reference. (#3323)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
