@@ -241,13 +241,19 @@ pub(crate) fn plan(
                 .unwrap_or(&rel);
             let mut segments: Vec<String> = inner.split('/').map(str::to_owned).collect();
             let file = segments.pop().unwrap_or_default();
+            // Redact before slugging, as document and OMC imports do, so a
+            // credential in a vault directory or file name never reaches the
+            // wiki path or rewritten wikilinks.
             let mut path = format!("{prefix}/{folder}");
             for segment in &segments {
+                let safe = ai_memory_client::sanitize_external_text(segment);
                 path.push('/');
-                path.push_str(&slugify(segment));
+                path.push_str(&slugify(&safe));
             }
+            let file_stem = file.trim_end_matches(".md");
+            let safe_file = ai_memory_client::sanitize_external_text(file_stem);
             path.push('/');
-            path.push_str(&slugify(file.trim_end_matches(".md")));
+            path.push_str(&slugify(&safe_file));
             path.push_str(".md");
             validate_planned_path(&path, prefix)?;
             if let Some(other) = destinations.insert(path.clone(), rel.clone()) {
