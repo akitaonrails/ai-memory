@@ -169,6 +169,14 @@ fn should_spawn_background_drainer(event: &str) -> bool {
     matches!(event, "session-end" | "stop" | "pre-compact")
 }
 
+fn codex_payload_rollout(json: &serde_json::Value) -> Option<&Path> {
+    ["transcript_path", "rollout_path"]
+        .into_iter()
+        .filter_map(|field| json.get(field)?.as_str())
+        .find(|path| !path.is_empty())
+        .map(Path::new)
+}
+
 /// Best-effort: compute this session's cumulative token usage from the
 /// harness's own transcript, for the agents that have a known transcript
 /// format (see `session_usage`). Every failure path — an unsupported agent,
@@ -190,6 +198,11 @@ fn compute_session_usage(
         }
         AgentKind::Codex => {
             let session_id = session_id?;
+            // Use the live batch's rollout even if its tail has no usage
+            // record. A different copy can have the same session ID.
+            if let Some(path) = codex_payload_rollout(json).filter(|path| path.is_file()) {
+                return super::session_usage::extract_codex_usage(path);
+            }
             let codex_home = std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
@@ -224,11 +237,8 @@ fn compute_live_calls(
             .get("transcript_path")
             .and_then(|v| v.as_str())
             .map(PathBuf::from),
-        AgentKind::Codex => json
-            .get("transcript_path")
-            .or_else(|| json.get("rollout_path"))
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
+        AgentKind::Codex => codex_payload_rollout(json)
+            .map(Path::to_path_buf)
             .or_else(|| {
                 session_id.and_then(|id| {
                     let home = runtime_env
@@ -7206,6 +7216,38 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_session_end_reads_totals_beyond_the_live_batch_from_the_payload_rollout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout.jsonl");
+        let mut rows = String::new();
+        for n in 1..=300 {
+            let row = serde_json::json!({
+                "type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 100 * n, "output_tokens": 10 * n}
+                }}
+            });
+            rows.push_str(&row.to_string());
+            rows.push('\n');
+        }
+        std::fs::write(&path, rows).unwrap();
+        for field in ["transcript_path", "rollout_path"] {
+            let data = tmp.path().join(field);
+            let payload = serde_json::json!({
+                "session_id": "codex-backlog", "cwd": tmp.path(), (field): path
+            });
+            run_codex(&data, "session-end", payload.to_string(), tmp.path()).await;
+            let entries = take_spooled_entries(&data);
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            assert_eq!(
+                body["_ai_memory_usage_calls"].as_array().unwrap().len(),
+                256
+            );
+            assert_eq!(body["_ai_memory_usage"]["input_tokens"], 30_000, "{field}");
+            assert_eq!(body["_ai_memory_usage"]["output_tokens"], 3_000, "{field}");
+        }
     }
 
     /// A Codex `PostToolUse` whose reported cwd is the command's workdir.
