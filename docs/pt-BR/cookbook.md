@@ -390,6 +390,33 @@ compactado ou mesclado permanece no git e na cadeia de substituição, recuperá
   instante em que você retornar. Fica desativado por padrão, nunca exclui uma fonte e é condicionado a
   uma avaliação interna de recall antes que pudesse se tornar o comportamento padrão.
 
+## Receita: uma credencial foi capturada antes de o sanitizer conhecê-la
+
+Uma sessão imprimiu um token, e o sanitizer da sua versão não reconheceu o
+formato dele. Depois de atualizar (ou de adicionar um padrão para esse formato em
+`[sanitize].extra_patterns` e reiniciar o servidor), encontre e remova as cópias
+armazenadas:
+
+```bash
+ai-memory redact --rescrub                        # prévia: tabelas, tipos, ids, caminhos
+ai-memory redact --rescrub --confirm --compact    # reescreve as cópias e depois roda VACUUM
+```
+
+Quando nenhuma regra consegue reconhecê-lo (uma senha comum), envie o próprio
+valor pela entrada padrão; o root bearer é obrigatório e o valor nunca é
+impresso:
+
+```bash
+pass show old/db-password | ai-memory redact --rescrub --value-stdin --confirm --compact
+```
+
+Adicione `--workspace` e `--project` para limitar a um projeto. O comando sai
+com 3 enquanto uma cópia puder restar e diz onde: em geral o histórico git da
+wiki, que ele examina mas não reescreve. Rotacione a credencial de qualquer
+forma; backups e spools dos clientes também guardam cópias. Veja
+[`lifecycle-ops.md#redact`](lifecycle-ops.md#redact) para o que o comando
+alcança e o que não alcança.
+
 ## Receita: sessões longas em uma janela de contexto pequena
 
 Um modelo local com janela de contexto em torno de 200k tokens, ou qualquer sessão de longo

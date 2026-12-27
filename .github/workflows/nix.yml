@@ -9,7 +9,7 @@ name: nix
 #
 # Expensive legs — aarch64-darwin package smoke and the privileged NixOS
 # systemd container (~14 min) — run only on schedule, workflow_dispatch, or a
-# PR labelled `nix` / `full-ci`. Per AGENTS.md CI pacing: fast per merge, full
+# PR labelled `nix` / `full-ci`. Per docs/releasing.md CI pacing: fast per merge, full
 # matrix before release.
 #
 # Deliberately NOT run on every pull request — a full release build under

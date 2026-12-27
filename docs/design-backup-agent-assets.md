@@ -27,7 +27,7 @@ Before these commands were added:
 | **Qwen Code** | `~/.qwen/settings.json` | `~/.qwen/skills/`<br>`~/.agents/skills/` | — | `QWEN.md`<br>`AGENTS.md` |
 | **Qoder** | `~/.qoder/settings.json` | `~/.agents/skills/` | — | `AGENTS.md` |
 | **MiniMax Code (`mcode`)** | `$MINIMAX_DATA_DIR/mcp.json` (default `~/.minimax/mcp.json`) | `~/.agents/skills/`<br>`.agents/skills/` | `$MINIMAX_DATA_DIR/plugins/` (default `~/.minimax/plugins/`) | `CLAUDE.md`<br>`AGENTS.md` |
-| **Junie CLI** | `$JUNIE_HOME/config.json`<br>`$JUNIE_HOME/mcp/mcp.json` | `$JUNIE_HOME/skills/`<br>`.junie/skills/` | `.junie/rules/` | `$JUNIE_HOME/AGENTS.md`<br>`.junie/AGENTS.md` |
+| **Junie CLI** | `$JUNIE_HOME/config.json`<br>`$JUNIE_HOME/mcp/mcp.json` | `$JUNIE_HOME/skills/`<br>`.junie/skills/` | `.junie/rules/` | `$JUNIE_HOME/AGENTS.md`<br>`AGENTS.md`<br>`.junie/AGENTS.md` |
 | **Cursor IDE** | `~/.cursor/mcp.json`<br>`.cursor/mcp.json` | — | VS Code / Cursor extensions | `.cursorrules`<br>`.cursor/rules/` |
 | **OpenCode (v1 / v2)** | `opencode.json`<br>`opencode.jsonc`<br>`~/.config/opencode/opencode.json` | `~/.config/opencode/skills/` | `~/.config/opencode/plugins/` | `AGENTS.md` |
 | **Devin CLI** | `~/.config/devin/config.json`<br>`~/.config/devin/mcp_config.json` | `~/.config/devin/skills/`<br>`.devin/skills/` | — | Devin instructions |
@@ -39,8 +39,10 @@ Before these commands were added:
 | **VS Code Copilot** | `.vscode/mcp.json` | — | Extensions | Copilot instructions |
 
 `backup-agents --agents opencode --scope project` includes the project's
-`AGENTS.md`. Mixed backups store that file once. Codex takes precedence,
-followed by Qwen Code, Qoder, MiniMax Code and OpenCode.
+`AGENTS.md`. Selecting `--agents junie` includes both `AGENTS.md` and
+`.junie/AGENTS.md` when present. Mixed backups store the root file once.
+Codex takes precedence, followed by Qwen Code, Qoder, MiniMax Code,
+OpenCode and Junie.
 Use that agent when filtering a restore. To include `.vscode/mcp.json` in
 a filtered backup, select VS Code (for example, `--agents opencode,vscode`).
 

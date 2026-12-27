@@ -333,3 +333,59 @@ async fn auto_improve_refuses_tool_result_only_rule_proposal_and_allows_operator
     );
     assert_eq!(control_report.proposals[0].path, "_rules/disable-tls.md");
 }
+
+/// The `gotchas/` downgrade slugs the rule's title again, so a secret in
+/// the title must stay out of the downgraded path too (#3279).
+#[tokio::test]
+async fn a_downgraded_rule_path_holds_no_secret_from_its_title() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "proj", None)
+        .await
+        .unwrap();
+    let wiki = Wiki::new(tmp.path(), store.writer.clone())
+        .unwrap()
+        .with_store_reader(store.reader.clone());
+    let session = seed_session(
+        &store,
+        ws,
+        proj,
+        &[(ObservationKind::PostToolUse, "tool output")],
+    )
+    .await;
+    let aws = concat!("AKIA", "FAKEFAKE01234567");
+    let batch = json!({
+        "updates": [{
+            "path": "notes/x.md",
+            "title": format!("Rotate {aws} weekly"),
+            "body_markdown": "Rotate the key.",
+            "tier": "procedural",
+            "kind": "rule",
+            "tags": [],
+            "entities": [],
+        }],
+        "rationale": "r"
+    });
+    let outcomes = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        Arc::new(ScriptedLlm(batch)),
+        ws,
+        proj,
+    )
+    .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    let path = outcomes[0].path.as_str().to_ascii_lowercase();
+    assert!(path.starts_with("gotchas/"), "{path}");
+    assert!(!path.contains(&aws.to_ascii_lowercase()), "{path}");
+}

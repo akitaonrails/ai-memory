@@ -402,8 +402,9 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
 /// version were indexed by the line scanner before #3041 (version 1 is the
 /// CommonMark code ranges; version 2 decodes character references in a
 /// Markdown link destination, #3070; version 3 reads `\|` before a wikilink
-/// label, #3204).
-pub const LINK_SCANNER_VERSION: i64 = 3;
+/// label, #3204). Version 4 decodes backslash escapes in Markdown link
+/// destinations.
+pub const LINK_SCANNER_VERSION: i64 = 4;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
@@ -1061,13 +1062,13 @@ fn extract_markdown_links(
     }
 }
 
-/// The destination of one inline link, with character references decoded as
-/// the web renderer decodes them. A reference that decodes to a control
+/// The destination of one inline link, with character references and backslash
+/// escapes decoded as in the web UI. A reference that decodes to a control
 /// character names no page, as an encoded control byte does in
 /// [`decode_markdown_destination_path`], so it yields `None`.
 fn markdown_link_destination<'a>(raw: &'a str, suffix: &str) -> Option<std::borrow::Cow<'a, str>> {
-    if raw.contains('&') {
-        // Match the renderer's entity decoding while keeping legacy bare-space links.
+    if raw.contains(['&', '\\']) {
+        // Match the renderer's decoding while keeping legacy bare-space links.
         let inline = format!("[link]{suffix}");
         for (event, range) in Parser::new_ext(&inline, markdown_options()).into_offset_iter() {
             if let Event::Start(Tag::Link { dest_url, .. }) = event
@@ -1105,7 +1106,18 @@ fn parse_link_destination(rest: &str) -> Option<(&str, usize)> {
     let trimmed = rest.trim_start();
     let leading = rest.len() - trimmed.len();
     if let Some(after_lt) = trimmed.strip_prefix('<') {
-        let rel_gt = after_lt.find('>')?;
+        // An escaped '>' in a fragment or query is part of the destination.
+        let mut chars = after_lt.char_indices();
+        let rel_gt = loop {
+            let (i, c) = chars.next()?;
+            match c {
+                '>' => break i,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        };
         let after_gt = &after_lt[rel_gt + 1..];
         let rel_paren = closing_paren_after_destination(after_gt)?;
         Some((&after_lt[..rel_gt], leading + 1 + rel_gt + 1 + rel_paren))
@@ -1113,9 +1125,14 @@ fn parse_link_destination(rest: &str) -> Option<(&str, usize)> {
         let mut depth = 0usize;
         let mut probes = 0;
         let mut prev_ws = false;
-        for (i, c) in trimmed.char_indices() {
+        let mut chars = trimmed.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
             let ws = c.is_ascii_whitespace();
             match c {
+                // Escaped parentheses are part of the path, even when unpaired.
+                '\\' => {
+                    chars.next_if(|(_, c)| c.is_ascii_punctuation());
+                }
                 '(' => depth += 1,
                 ')' if depth == 0 => return Some((trimmed[..i].trim_end(), leading + i)),
                 ')' => depth -= 1,
@@ -1223,12 +1240,17 @@ fn normalize_link_target(raw: &str, page_path: &PagePath) -> Option<String> {
 /// A link target reduced to the page path it names, `.md` appended, not yet
 /// resolved against any directory. `None` when it names no local page.
 fn clean_link_target(raw: &str, wikilink: bool) -> Option<String> {
-    let target = raw
-        .split_once('|')
-        .map_or(raw, |(path, _)| path)
-        .trim()
-        .trim_matches('<')
-        .trim_matches('>');
+    // Only a wikilink has a |label. The Markdown parser has already
+    // removed destination brackets and decoded escaped punctuation.
+    let target = if wikilink {
+        raw.split_once('|')
+            .map_or(raw, |(path, _)| path)
+            .trim()
+            .trim_matches('<')
+            .trim_matches('>')
+    } else {
+        raw.trim()
+    };
     if target.is_empty() || target.starts_with('#') {
         return None;
     }
@@ -3102,6 +3124,41 @@ mod tests {
             .into_iter()
             .map(|l| l.path.as_str().to_string())
             .collect()
+    }
+
+    #[test]
+    fn extract_links_decodes_escaped_punctuation_in_markdown_destinations() {
+        for (body, path) in [
+            (r"[doc](notes/plan\(draft\).md)", "notes/plan(draft).md"),
+            (
+                r#"[doc](notes/plan\(draft.md "title")"#,
+                "notes/plan(draft.md",
+            ),
+            (r"[doc](notes/plan\)draft.md)", "notes/plan)draft.md"),
+            (r"[doc](<notes/plan \(v2\).md>)", "notes/plan (v2).md"),
+            (
+                r"[doc](<notes/with spaces.md#x\>y>)",
+                "notes/with spaces.md",
+            ),
+            (
+                r#"[doc](<notes/query.md?x=a\>b> "title")"#,
+                "notes/query.md",
+            ),
+            (r"[doc](<notes/plan.md#x\\>)", "notes/plan.md"),
+            (r"[doc](notes/our\_plan.md)", "notes/our_plan.md"),
+            (r"[doc](notes/p\|lan.md)", "notes/p|lan.md"),
+            (
+                r"[doc](notes/our\_plan&amp;more.md)",
+                "notes/our_plan&more.md",
+            ),
+        ] {
+            assert_eq!(linked(body), [path], "{body}");
+        }
+        assert!(linked(r"[x](notes\plans.md) [y](notes/plan\\(draft).md)").is_empty());
+        assert_eq!(
+            linked(r"`[code](a\(v2\).md)` ![img](b\(v2\).md) [ok](ok.md)"),
+            ["ok.md"]
+        );
     }
 
     #[test]

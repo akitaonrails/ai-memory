@@ -1,7 +1,9 @@
 name: windows release
 
-# Builds `ai-memory.exe`, has SignPath sign it, checks the signature and packages
-# the `ai-memory-windows-x86_64` zip that release.yml publishes. Design:
+# Builds `ai-memory.exe` for one architecture (x86_64 on windows-latest, aarch64
+# natively on windows-11-arm), has SignPath sign it, checks the signature and
+# packages the `ai-memory-windows-<arch>` zip that release.yml publishes;
+# release.yml calls it once per architecture. Design:
 # docs/design-windows-code-signing.md; policy: docs/code-signing-policy.md.
 #
 # release.yml calls this with `release-signing`, which waits for a maintainer to
@@ -20,6 +22,10 @@ on:
         description: SignPath signing policy slug
         required: true
         type: string
+      arch:
+        description: Target architecture, x86_64 or aarch64
+        required: true
+        type: string
     # A called workflow sees only the secrets it declares, even one stored in
     # the environment its job names. release.yml passes this one explicitly;
     # the `signpath` environment's value is what the sign job gets.
@@ -35,6 +41,14 @@ on:
         default: test-signing
         options:
           - test-signing
+      arch:
+        description: Target architecture
+        required: true
+        type: choice
+        default: x86_64
+        options:
+          - x86_64
+          - aarch64
 
 permissions:
   contents: read
@@ -44,14 +58,23 @@ env:
 
 jobs:
   build:
-    name: windows x86_64 build
-    runs-on: windows-latest
+    name: windows ${{ inputs.arch }} build
+    runs-on: ${{ inputs.arch == 'aarch64' && 'windows-11-arm' || 'windows-latest' }}
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Any other value would fall through to the x86_64 runner and publish an
+      # x86_64 exe under the wrong name.
+      - name: Check the architecture
+        shell: pwsh
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          if ($env:ARCH -cnotin @('x86_64', 'aarch64')) { throw "unsupported arch '$env:ARCH'" }
 
       - run: rustup toolchain install --no-self-update
 
@@ -72,16 +95,17 @@ jobs:
           }
 
       # Not named ai-memory-*: github-release downloads that pattern and would
-      # attach the unsigned file.
+      # attach the unsigned file. Suffixed by arch because both calls share
+      # release.yml's run, and artifact names are unique per run.
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-windows-exe
+          name: unsigned-windows-exe-${{ inputs.arch }}
           path: target/release/ai-memory.exe
           if-no-files-found: error
 
   sign:
-    name: windows x86_64 signing (${{ inputs.signing-policy }})
+    name: windows ${{ inputs.arch }} signing (${{ inputs.signing-policy }})
     needs: build
     if: inputs.signing-policy != 'unsigned'
     runs-on: ubuntu-latest
@@ -114,18 +138,22 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: signed-windows-exe
+          name: signed-windows-exe-${{ inputs.arch }}
           path: signed/ai-memory.exe
           if-no-files-found: error
 
   package:
-    name: windows x86_64 binary
+    name: windows ${{ inputs.arch }} binary
     needs: [build, sign]
     # A skipped sign job would skip this one too without the status function.
     if: >-
       !cancelled() && needs.build.result == 'success' &&
       (needs.sign.result == 'success' || inputs.signing-policy == 'unsigned')
-    runs-on: windows-latest
+    # The smoke test runs the exe, so it needs a runner of the same arch.
+    runs-on: ${{ inputs.arch == 'aarch64' && 'windows-11-arm' || 'windows-latest' }}
+    env:
+      RELEASE_ARTIFACT: ai-memory-windows-${{ inputs.arch }}
+      ARCH: ${{ inputs.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,7 +161,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ inputs.signing-policy == 'unsigned' && 'unsigned-windows-exe' || 'signed-windows-exe' }}
+          name: ${{ inputs.signing-policy == 'unsigned' && 'unsigned-windows-exe' || 'signed-windows-exe' }}-${{ inputs.arch }}
           path: exe
 
       # test-signing uses a certificate Windows does not trust, so only
@@ -171,8 +199,6 @@ jobs:
       # body's checksums block stays uniform across platforms.
       - name: Create release zip
         shell: pwsh
-        env:
-          RELEASE_ARTIFACT: ai-memory-windows-x86_64
         run: |
           $artifact = $env:RELEASE_ARTIFACT
           $stage = "dist/$artifact"
@@ -203,10 +229,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $zip = "ai-memory-windows-x86_64.zip"
+          $zip = "$env:RELEASE_ARTIFACT.zip"
           $smoke = "dist/smoke-windows-zip"
           Expand-Archive $zip -DestinationPath $smoke -Force
           & "$smoke/ai-memory.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "ai-memory.exe --version exited $LASTEXITCODE" }
+          # The PE header's Machine field, so an exe built for the wrong arch
+          # cannot ship under this zip's name.
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path "$smoke/ai-memory.exe"))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          $expectedMachine = @{ 'x86_64' = 0x8664; 'aarch64' = 0xAA64 }[$env:ARCH]
+          if ($machine -ne $expectedMachine) {
+            throw ("ai-memory.exe machine type 0x{0:X4}, expected 0x{1:X4} for {2}" -f $machine, $expectedMachine, $env:ARCH)
+          }
           foreach ($path in @(
             "hooks",
             "crates/ai-memory-cli/templates/config.default.toml",
@@ -220,13 +256,14 @@ jobs:
             }
           }
           $checksum = Get-Content "$zip.sha256" -Raw
-          if ($checksum -cnotmatch '^[0-9a-f]{64}  ai-memory-windows-x86_64\.zip\n$') {
+          if ($checksum -cnotmatch ('^[0-9a-f]{64}  ' + [regex]::Escape($zip) + '\n$')) {
             throw "Windows release zip checksum is not sha256sum format"
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ai-memory-windows-x86_64
+          name: ${{ env.RELEASE_ARTIFACT }}
           path: |
-            ai-memory-windows-x86_64.zip
-            ai-memory-windows-x86_64.zip.sha256
+            ${{ env.RELEASE_ARTIFACT }}.zip
+            ${{ env.RELEASE_ARTIFACT }}.zip.sha256
+          if-no-files-found: error

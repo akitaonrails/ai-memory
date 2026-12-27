@@ -68,6 +68,9 @@ pub enum Language {
     /// Argentine Spanish, also served to every other Spanish locale.
     #[serde(rename = "es-AR")]
     SpanishArgentina,
+    /// Simplified Chinese.
+    #[serde(rename = "zh-CN")]
+    ChineseSimplified,
 }
 
 impl Language {
@@ -76,6 +79,7 @@ impl Language {
         Self::English,
         Self::PortugueseBrazil,
         Self::SpanishArgentina,
+        Self::ChineseSimplified,
     ];
 
     /// Canonical HTML/HTTP language tag.
@@ -84,13 +88,19 @@ impl Language {
             Self::English => "en",
             Self::PortugueseBrazil => "pt-BR",
             Self::SpanishArgentina => "es-AR",
+            Self::ChineseSimplified => "zh-CN",
         }
     }
 
     /// Negotiate a bounded Accept-Language list, respecting preference weights.
+    ///
+    /// Browsers append the bare language to a regional tag, so a reader who
+    /// chose Traditional Chinese sends `zh-TW,zh;q=0.9`. That `zh` repeats
+    /// their choice and does not ask for Simplified, so it is skipped.
     pub fn negotiate(header: &str) -> Self {
         let mut selected = Self::English;
         let mut best = 0.0_f32;
+        let mut wants_traditional = false;
         if header.len() > 4096 {
             return selected;
         }
@@ -107,9 +117,16 @@ impl Language {
                     .ok()
                     .filter(|q| (0.0..=1.0).contains(q))
             });
+            let tag = normalized_tag(name);
+            if weight.is_some_and(|weight| weight > 0.0) && is_unsupported_chinese(&tag) {
+                wants_traditional = true;
+            }
             let Some(weight) = weight.filter(|weight| *weight > best) else {
                 continue;
             };
+            if wants_traditional && tag == "zh" {
+                continue;
+            }
             let language = if name == "*" {
                 Ok(Self::English)
             } else {
@@ -124,6 +141,32 @@ impl Language {
     }
 }
 
+/// Lowercase BCP 47 spelling of a locale name (`zh_CN.UTF-8` gives `zh-cn`).
+fn normalized_tag(value: &str) -> String {
+    value
+        .trim()
+        .split(['.', '@'])
+        .next()
+        .unwrap_or_default()
+        .replace('_', "-")
+        .to_ascii_lowercase()
+}
+
+/// Chinese is written in two scripts, so unlike the other languages its regional
+/// tags do not share one catalog: only the bare tag, the `Hans` script and the
+/// regions that write Simplified Chinese select it.
+fn is_simplified_chinese(tag: &str) -> bool {
+    let mut subtags = tag.split('-');
+    subtags.next() == Some("zh")
+        && matches!(subtags.next(), None | Some("hans" | "cn" | "sg" | "my"))
+}
+
+/// `zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant-*` and any other Chinese tag that does
+/// not name the Simplified script.
+fn is_unsupported_chinese(tag: &str) -> bool {
+    tag.starts_with("zh-") && !is_simplified_chinese(tag)
+}
+
 impl fmt::Display for Language {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.tag())
@@ -134,14 +177,7 @@ impl FromStr for Language {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let normalized = value
-            .trim()
-            .split(['.', '@'])
-            .next()
-            .unwrap_or_default()
-            .replace('_', "-")
-            .to_ascii_lowercase();
-        match normalized.as_str() {
+        match normalized_tag(value).as_str() {
             "c" | "posix" => Ok(Self::English),
             // Every regional tag gets its language's one catalog, as RFC 4647
             // lookup truncates `en-AU` to `en`; otherwise a browser that asks
@@ -150,7 +186,8 @@ impl FromStr for Language {
             tag if tag == "en" || tag.starts_with("en-") => Ok(Self::English),
             tag if tag == "pt" || tag.starts_with("pt-") => Ok(Self::PortugueseBrazil),
             tag if tag == "es" || tag.starts_with("es-") => Ok(Self::SpanishArgentina),
-            _ => Err("supported languages: en, pt-BR, es-AR"),
+            tag if is_simplified_chinese(tag) => Ok(Self::ChineseSimplified),
+            _ => Err("supported languages: en, pt-BR, es-AR, zh-CN"),
         }
     }
 }
@@ -545,6 +582,9 @@ fn bundle(language: Language) -> FluentBundle<FluentResource> {
         Language::SpanishArgentina => {
             unic_langid::LanguageIdentifier::from_str("es-AR").unwrap_or_default()
         }
+        Language::ChineseSimplified => {
+            unic_langid::LanguageIdentifier::from_str("zh-CN").unwrap_or_default()
+        }
     };
     let mut bundle = FluentBundle::new_concurrent(vec![tag]);
     // Paths, flags and identifiers must remain copyable in terminal output.
@@ -647,6 +687,13 @@ fn sources(language: Language) -> [&'static str; 5] {
             include_str!("../locales/es-AR/cli.ftl"),
             include_str!("../locales/es-AR/cli-help.ftl"),
             include_str!("../locales/es-AR/diagnostics.ftl"),
+        ],
+        Language::ChineseSimplified => [
+            include_str!("../locales/zh-CN/common.ftl"),
+            include_str!("../locales/zh-CN/web.ftl"),
+            include_str!("../locales/zh-CN/cli.ftl"),
+            include_str!("../locales/zh-CN/cli-help.ftl"),
+            include_str!("../locales/zh-CN/diagnostics.ftl"),
         ],
     }
 }
@@ -765,9 +812,54 @@ mod tests {
         ] {
             assert_eq!(value.parse(), Ok(Language::SpanishArgentina), "{value}");
         }
+        for value in [
+            "zh",
+            "zh-CN",
+            "ZH-cn",
+            "zh_CN.UTF-8",
+            "zh_CN@pinyin",
+            "zh-Hans",
+            "zh-Hans-CN",
+            "zh-Hans-HK",
+            "zh-SG",
+            "zh-MY",
+        ] {
+            assert_eq!(value.parse(), Ok(Language::ChineseSimplified), "{value}");
+        }
         assert_eq!("pt-PT".parse(), Ok(Language::PortugueseBrazil));
-        for value in ["fr", "est", "eo", "eng", "pten", "english"] {
+        for value in ["fr", "est", "eo", "eng", "pten", "english", "zho", "zha"] {
             assert!(value.parse::<Language>().is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn traditional_chinese_never_gets_the_simplified_catalog() {
+        for value in [
+            "zh-TW",
+            "zh_TW.UTF-8",
+            "zh-HK",
+            "zh-MO",
+            "zh-Hant",
+            "zh-Hant-TW",
+            "zh-Hant-CN",
+        ] {
+            assert!(value.parse::<Language>().is_err(), "{value}");
+        }
+        for (header, expected) in [
+            // What Chrome and Safari send for a Traditional Chinese reader: the
+            // bare `zh` is the browser's, not a request for Simplified.
+            ("zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7", Language::English),
+            ("zh-HK,zh;q=0.9", Language::English),
+            ("zh-Hant-TW", Language::English),
+            ("zh-TW,zh;q=0.9,pt-BR;q=0.5", Language::PortugueseBrazil),
+            // Simplified named explicitly still wins, at any position.
+            ("zh-TW,zh-CN;q=0.8,en;q=0.5", Language::ChineseSimplified),
+            ("zh-CN,zh;q=0.9,zh-TW;q=0.8", Language::ChineseSimplified),
+            ("zh,zh-TW;q=0.5", Language::ChineseSimplified),
+            // An excluded tag states no preference.
+            ("zh-TW;q=0,zh;q=0.9", Language::ChineseSimplified),
+        ] {
+            assert_eq!(Language::negotiate(header), expected, "{header}");
         }
     }
 
@@ -779,11 +871,19 @@ mod tests {
             ("es_ES.UTF-8", Language::SpanishArgentina),
             ("pt-br", Language::PortugueseBrazil),
             ("en-US", Language::English),
+            ("zh_CN.UTF-8", Language::ChineseSimplified),
+            ("zh-Hans", Language::ChineseSimplified),
         ] {
             let parsed: Language = serde_json::from_value(value.into()).unwrap();
             assert_eq!(parsed, expected, "{value}");
         }
-        assert!(serde_json::from_value::<Language>("fr".into()).is_err());
+        for value in ["fr", "zh-TW"] {
+            assert!(serde_json::from_value::<Language>(value.into()).is_err());
+        }
+        assert_eq!(
+            serde_json::to_value(Language::ChineseSimplified).unwrap(),
+            "zh-CN"
+        );
         assert_eq!(
             serde_json::to_value(Language::SpanishArgentina).unwrap(),
             "es-AR"
@@ -811,6 +911,10 @@ mod tests {
             ("es-MX,es;q=0.9,en;q=0.8", Language::SpanishArgentina),
             ("es-419;q=0.9,pt-BR;q=0.8", Language::SpanishArgentina),
             ("es;q=0.4,pt-BR;q=0.6", Language::PortugueseBrazil),
+            ("zh-CN,zh;q=0.9,en;q=0.8", Language::ChineseSimplified),
+            ("zh;q=0.9,en;q=0.8", Language::ChineseSimplified),
+            ("zh-SG,en;q=0.9", Language::ChineseSimplified),
+            ("en,zh-CN;q=0.9", Language::English),
             ("", Language::English),
         ] {
             assert_eq!(Language::negotiate(header), expected, "{header}");
@@ -869,6 +973,32 @@ mod coverage_tests {
             pt.native_error("provider detail: keep exact"),
             "provider detail: keep exact"
         );
+    }
+
+    #[test]
+    fn chinese_counts_times_and_diagnostics_use_one_plural_form() {
+        let zh = Localizer::new(Language::ChineseSimplified);
+        assert_eq!(
+            zh.count("web-count-session", 1),
+            zh.count("web-count-session", 2)
+        );
+        assert_eq!(zh.age(60), "1 分钟前");
+        assert_eq!(zh.age(120), "2 分钟前");
+        assert_eq!(zh.label("Observation 42"), "观察记录 42");
+        assert_eq!(
+            zh.diagnostic("✓ staged 3 hook script(s) → /tmp/hooks"),
+            "✓ 已暂存 3 个钩子脚本 → /tmp/hooks"
+        );
+        for (count, plural) in [(1, "y"), (2, "ies")] {
+            assert_eq!(
+                zh.diagnostic(&format!(
+                    "ai-memory hook-drain warning: skipped {count} unreadable spool entr{plural} in /tmp/spool"
+                )),
+                format!(
+                    "ai-memory hook-drain 警告：已跳过 /tmp/spool 中 {count} 个无法读取的暂存队列条目"
+                )
+            );
+        }
     }
 
     #[test]

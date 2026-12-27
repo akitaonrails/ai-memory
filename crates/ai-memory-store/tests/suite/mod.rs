@@ -32,6 +32,7 @@ mod project_authz;
 mod project_link_graph;
 mod reader_pool_bounds;
 mod reclaim_ledger_versions;
+mod redact_stored;
 mod related_walk;
 mod retrieval_criteria;
 mod retrieval_history;

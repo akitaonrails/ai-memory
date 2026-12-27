@@ -357,7 +357,7 @@ async fn page_handler(
         if frontmatter.get("tier").is_none() {
             frontmatter["tier"] = json!(page.tier);
         }
-        if page.pinned {
+        if page.pinned && frontmatter.get("pinned").is_none() {
             frontmatter["pinned"] = json!(true);
         }
     }
@@ -1684,6 +1684,8 @@ async fn sync_refuses_to_drop_unrepresentable_frontmatter_on_a_body_only_edit() 
         json!({"type": ["Decision", "ADR"]}),
         json!({"title": 2026}),
         json!({"pinned": "yes"}),
+        json!({"pinned": true}),  // The index still reports false.
+        json!({"pinned": false}), // The index still reports true.
         json!({"tier": 1}),
         json!({"tier": null}),
         json!({"tier": ["working"]}),
@@ -1694,7 +1696,7 @@ async fn sync_refuses_to_drop_unrepresentable_frontmatter_on_a_body_only_edit() 
     ] {
         let mut page = decision();
         page.frontmatter = frontmatter.clone();
-        page.pinned = false;
+        page.pinned = frontmatter.get("pinned") == Some(&json!(false));
         let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
         let (_tmp, dest) = temp_dest();
         let args = sync_args(addr, &dest, None);
@@ -2447,8 +2449,16 @@ async fn sync_treats_server_only_metadata_edits_as_delete_conflicts() {
 
 #[tokio::test]
 async fn sync_never_deletes_a_pinned_page_without_prefer_repo() {
-    // decision() is pinned on the server.
-    let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+    let mut file_only = decision();
+    file_only.pinned = false;
+    file_only.frontmatter["pinned"] = json!(true);
+    for page in [decision(), file_only] {
+        check_pinned_delete(page).await;
+    }
+}
+
+async fn check_pinned_delete(page: FixturePage) {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
     let (_tmp, dest) = temp_dest();
     sync(addr, &dest).await.expect("first sync");
     fs::remove_file(dest.join("decisions/db.md")).unwrap();

@@ -67,6 +67,34 @@ async fn concurrent_languages_are_isolated_and_cookie_overrides_negotiation() {
         .await
         .unwrap();
     assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+    let zh = router
+        .clone()
+        .oneshot(request("zh-Hans-CN,zh;q=0.9,en;q=0.8"))
+        .await
+        .unwrap();
+    assert_eq!(zh.headers()[header::CONTENT_LANGUAGE], "zh-CN");
+    let zh = body(zh).await;
+    assert!(zh.contains("<html lang=\"zh-CN\""));
+    assert!(zh.contains(r#"<option value="zh-CN" lang="zh-CN" selected>简体中文</option>"#));
+    assert!(!zh.contains("Memory dashboard"));
+    // A Traditional Chinese browser stays in English until its reader picks
+    // Simplified in the selector.
+    let traditional = "zh-TW,zh;q=0.9,en-US;q=0.8";
+    let response = router.clone().oneshot(request(traditional)).await.unwrap();
+    assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::ACCEPT_LANGUAGE, traditional)
+                .header(header::COOKIE, "ai_memory_language=zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "zh-CN");
     let response = router.oneshot(request("fr-CA")).await.unwrap();
     assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
 }

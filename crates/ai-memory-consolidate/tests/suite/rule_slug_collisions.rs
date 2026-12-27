@@ -1,5 +1,6 @@
 //! Rule pages whose titles collide inside one batch keep separate pages
-//! (#1943).
+//! (#1943), and a page whose path carries a credential is renamed rather
+//! than aborting its batch (#3279).
 
 use std::sync::Arc;
 
@@ -612,4 +613,282 @@ async fn restating_a_pre_digest_rule_keeps_its_legacy_path() {
         "Restated rule body.",
         "the existing rule is not overwritten by a different title"
     );
+}
+
+/// A model path carrying a credential would be refused by `apply_batch`,
+/// aborting every page of the batch on every retry (#3279). The carrying
+/// segment is renamed: the sibling page and the leaky page's content are both
+/// written, and no stored path holds the key.
+#[tokio::test]
+async fn a_credential_path_in_a_batch_is_renamed_not_aborted() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+    let note = |path: String, body: &str| {
+        json!({
+            "path": path,
+            "tier": "semantic",
+            "kind": "fact",
+            "title": body,
+            "body_markdown": body,
+            "tags": [],
+            "entities": [],
+        })
+    };
+    let response = json!({
+        "rationale": "one credential path, one good",
+        "updates": [
+            note(format!("notes/{key}.md"), "leaky note"),
+            note("notes/good.md".to_owned(), "good note"),
+        ],
+    });
+    let outcomes = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        Arc::new(ScriptedLlm(response)),
+        ws,
+        proj,
+    )
+    .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+    .await
+    .expect("a credential path must not abort the batch");
+
+    let paths: Vec<&str> = outcomes.iter().map(|o| o.path.as_str()).collect();
+    assert!(paths.contains(&"notes/good.md"), "{paths:?}");
+    let renamed = paths
+        .iter()
+        .find(|p| p.starts_with("notes/redacted-"))
+        .expect("the leaky page is written under a renamed path");
+    let stored = wiki
+        .read_page(ws, proj, &PagePath::new(*renamed).unwrap())
+        .unwrap();
+    assert!(stored.body.contains("leaky note"));
+    let listed: Vec<String> = store
+        .reader
+        .list_pages("default", "scratch")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.path)
+        .collect();
+    assert!(listed.iter().all(|p| !p.contains(key)), "{listed:?}");
+}
+
+/// The rename happens before the pinned-page guard, so the guard sees the
+/// page the write would land on: a pinned renamed page is not overwritten
+/// when the same output is consolidated again (#3279).
+#[tokio::test]
+async fn a_pinned_renamed_page_is_not_overwritten() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+    let consolidator = |body: &'static str| {
+        let response = json!({
+            "rationale": "r",
+            "updates": [{
+                "path": format!("notes/{key}.md"),
+                "tier": "semantic",
+                "kind": "fact",
+                "title": "Leaky note",
+                "body_markdown": body,
+                "tags": [],
+                "entities": [],
+            }],
+        });
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(response)),
+            ws,
+            proj,
+        )
+    };
+    let first = consolidator("first body")
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    let renamed = first[0].path.clone();
+    assert!(
+        renamed.as_str().starts_with("notes/redacted-"),
+        "{renamed:?}"
+    );
+    wiki.write_page(WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: renamed.clone(),
+        frontmatter: json!({}),
+        body: "operator pinned body".into(),
+        tier: Tier::Semantic,
+        pinned: true,
+        title: Some("Leaky note".into()),
+        admission_ctx: None,
+        author_id: None,
+        actor: ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    })
+    .await
+    .unwrap();
+
+    consolidator("second body")
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    let stored = wiki.read_page(ws, proj, &renamed).unwrap();
+    assert!(
+        stored.body.contains("operator pinned body"),
+        "{}",
+        stored.body
+    );
+}
+
+/// Two pages with one title but different credential paths in one batch
+/// are both stored: the renamed names come from title and body, never the
+/// secret, and the same output lands on the same names again (#3279).
+#[tokio::test]
+async fn same_titled_credential_paths_keep_both_pages() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let note = |path: String, body: &str| {
+        json!({
+            "path": path,
+            "tier": "semantic",
+            "kind": "fact",
+            "title": "",
+            "body_markdown": body,
+            "tags": [],
+            "entities": [],
+        })
+    };
+    let response = json!({
+        "rationale": "r",
+        "updates": [
+            note(
+                format!("notes/{}.md", concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf")),
+                "first body",
+            ),
+            note(
+                format!("notes/{}.md", concat!("aim_", "FAKEfake9876543210FAKEfake9876543210FAKEf")),
+                "second body",
+            ),
+        ],
+    });
+    let run = || {
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(response.clone())),
+            ws,
+            proj,
+        )
+    };
+    let paths = |outcomes: &[crate::ConsolidationOutcome]| {
+        let mut paths: Vec<String> = outcomes
+            .iter()
+            .map(|o| o.path.as_str().to_owned())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let first = run()
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    let first = paths(&first);
+    assert_eq!(first.len(), 2);
+    assert_ne!(first[0], first[1], "titleless pages must not share a name");
+    let mut bodies: Vec<String> = first
+        .iter()
+        .map(|p| {
+            wiki.read_page(ws, proj, &PagePath::new(p.as_str()).unwrap())
+                .unwrap()
+                .body
+        })
+        .collect();
+    bodies.sort();
+    assert!(bodies[0].contains("first body") && bodies[1].contains("second body"));
+    let again = run()
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(first, paths(&again));
+}
+
+/// A rule's path is slugged from its title, so a secret in the title must
+/// not reach the path or the collision digest (#3279).
+#[tokio::test]
+async fn a_secret_in_a_rule_title_stays_out_of_its_path() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let aws = concat!("AKIA", "FAKEFAKE01234567");
+    let response = json!({
+        "rationale": "r",
+        "updates": [
+            rule_update("Staging DB_PASSWORD=hunter22", "Rule one.", &[]),
+            rule_update(&format!("Rotate {aws}"), "Rule two.", &[]),
+            rule_update(&format!("{LONG_PREFIX}DB_PASSWORD=hunter22 one"), "Three.", &[]),
+            rule_update(&format!("{LONG_PREFIX}DB_PASSWORD=hunter22 two"), "Four.", &[]),
+        ],
+    });
+    let outcomes = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        Arc::new(ScriptedLlm(response)),
+        ws,
+        proj,
+    )
+    .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 4);
+    for outcome in &outcomes {
+        let path = outcome.path.as_str().to_ascii_lowercase();
+        assert!(path.starts_with("_rules/"), "{path}");
+        assert!(!path.contains("hunter22"), "{path}");
+        assert!(!path.contains(&aws.to_ascii_lowercase()), "{path}");
+    }
 }

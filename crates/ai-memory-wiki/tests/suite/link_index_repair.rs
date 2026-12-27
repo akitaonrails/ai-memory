@@ -548,6 +548,26 @@ async fn a_scanner_version_bump_repairs_a_store_an_older_version_recorded() {
 /// as a page named `decisions/wal\` and stored no row for it.
 #[tokio::test]
 async fn a_version_two_store_gains_the_table_cell_wikilink_on_repair() {
+    repair_missing_link(
+        2,
+        "| Topic | Page |\n| --- | --- |\n| WAL | [[decisions/wal\\|WAL mode]] |\n\n\
+         See [[notes/plain]].\n",
+        "decisions/wal.md",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_version_three_store_gains_an_escaped_markdown_link_on_repair() {
+    repair_missing_link(
+        3,
+        r"[plan](decisions/plan\(draft\).md) and [[notes/plain]].",
+        "decisions/plan(draft).md",
+    )
+    .await;
+}
+
+async fn repair_missing_link(version: i64, body: &str, missing: &str) {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -563,33 +583,24 @@ async fn a_version_two_store_gains_the_table_cell_wikilink_on_repair() {
         .get_or_create_project(ws, "alpha", None)
         .await
         .unwrap();
-    wiki.write_page(request(
-        ws,
-        proj,
-        "index.md",
-        "| Topic | Page |\n| --- | --- |\n| WAL | [[decisions/wal\\|WAL mode]] |\n\n\
-         See [[notes/plain]].\n",
-    ))
-    .await
-    .unwrap();
+    wiki.write_page(request(ws, proj, "index.md", body))
+        .await
+        .unwrap();
 
     let conn = open(&store);
     let id = latest_id(&conn, ws, proj, "index.md");
-    assert_eq!(
-        targets_of(&conn, &id),
-        ["decisions/wal.md", "notes/plain.md"]
-    );
-    // Leave the rows the version-2 scanner stored, and its recorded version.
+    assert_eq!(targets_of(&conn, &id), [missing, "notes/plain.md"]);
+    // Leave the rows the older scanner stored, and its recorded version.
     conn.execute(
-        "DELETE FROM links WHERE from_page_id = ?1 AND to_path = 'decisions/wal.md'",
-        params![id],
+        "DELETE FROM links WHERE from_page_id = ?1 AND to_path = ?2",
+        params![id, missing],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO backfill_watermarks (name, max_rowid) \
-         VALUES ('link_index_scanner_version', 2) \
+         VALUES ('link_index_scanner_version', ?1) \
          ON CONFLICT (name) DO UPDATE SET max_rowid = excluded.max_rowid",
-        [],
+        [version],
     )
     .unwrap();
 
@@ -598,12 +609,9 @@ async fn a_version_two_store_gains_the_table_cell_wikilink_on_repair() {
     assert!(!summary.already_current, "{summary:?}");
     assert!(summary.recorded, "{summary:?}");
     assert_eq!(summary.changed, 1, "{summary:?}");
-    assert_eq!(
-        targets_of(&conn, &id),
-        ["decisions/wal.md", "notes/plain.md"]
-    );
+    assert_eq!(targets_of(&conn, &id), [missing, "notes/plain.md"]);
     assert_eq!(recorded_version(&conn), Some(LINK_SCANNER_VERSION));
-    const { assert!(LINK_SCANNER_VERSION > 2) };
+    assert!(LINK_SCANNER_VERSION > version);
 }
 
 /// The manual path: reindexing a page whose file is unchanged writes no new

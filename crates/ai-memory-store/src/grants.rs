@@ -661,6 +661,11 @@ pub fn list_workspace_grants(
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use crate::Store;
     use ai_memory_core::{NewUser, UserRole};
@@ -1435,12 +1440,20 @@ mod tests {
         w.grant_memory(f.bob, f.personal, GrantLevel::Read, None)
             .await
             .unwrap();
-        w.insert_handoff(unowned_handoff(f.ws, f.personal, "bob's older baton"))
-            .await
-            .unwrap();
-        w.insert_handoff(unowned_handoff(f.ws, f.client, "alice's client baton"))
-            .await
-            .unwrap();
+        w.insert_handoff(sanitized(unowned_handoff(
+            f.ws,
+            f.personal,
+            "bob's older baton",
+        )))
+        .await
+        .unwrap();
+        w.insert_handoff(sanitized(unowned_handoff(
+            f.ws,
+            f.client,
+            "alice's client baton",
+        )))
+        .await
+        .unwrap();
         let latest = |viewer| {
             let reader = f.store.reader.clone();
             let ws = f.ws;

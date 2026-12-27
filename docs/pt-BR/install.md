@@ -44,6 +44,9 @@ Fedora RPM, app de barra de menus do macOS). Esta página cobre todo o resto:
 
 A imagem Docker é publicada para `linux/amd64` e `linux/arm64`; Macs com Apple
 Silicon e hosts Linux ARM64 não devem precisar de `--platform linux/amd64`.
+Ela é distroless: não há shell dentro dela, então execute os subcomandos do
+`ai-memory` diretamente (`docker exec ai-memory ai-memory status`). Veja
+[A imagem de runtime](deploy.md#a-imagem-de-runtime).
 
 > **Podman.** O wrapper `bin/ai-memory` usa automaticamente o Podman rootless
 > quando o Docker não está instalado. Ele também funciona através do shim
@@ -120,7 +123,8 @@ irm https://github.com/akitaonrails/ai-memory/releases/latest/download/install.p
 ai-memory setup
 ```
 
-Ele baixa `ai-memory-windows-x86_64.zip` e seu `.sha256`, interrompe antes de
+Ele baixa `ai-memory-windows-x86_64.zip` (`ai-memory-windows-aarch64.zip` no
+Windows on Arm) e seu `.sha256`, interrompe antes de
 descompactar quando o arquivo de checksum estiver ausente, nomear outro ativo ou não
 coincidir, e recusa uma entrada do arquivo compactado que seja absoluta ou contenha `..`. O
 release vai para `%LOCALAPPDATA%\Programs\ai-memory` (`AI_MEMORY_INSTALL_DIR`
@@ -134,8 +138,9 @@ preparação (staging) e publicado apenas se o destino continuar ausente. Em cas
 falha na cópia ou publicação, o destino nunca é excluído; o erro identifica o
 diretório de preparação restante para inspeção e limpeza posterior, sem contar como
 instalação concluída. `AI_MEMORY_VERSION` e `AI_MEMORY_RELEASE_BASE_URL`
-funcionam como no `install.sh`. No Windows on Arm, ele instala a compilação x86_64, que o
-Windows 11 executa sob emulação. Os erros são disparados em vez de encerrar o shell, portanto, uma
+funcionam como no `install.sh`. No Windows on Arm, um `AI_MEMORY_VERSION` anterior a
+3.9.0 instala a compilação x86_64 desse release, que o Windows 11 executa sob emulação,
+porque os zips ARM64 começam na 3.9.0. Os erros são disparados em vez de encerrar o shell, portanto, uma
 falha sob `iex` mantém sua janela do PowerShell aberta. Os detalhes estão em
 [`docs/windows.md`](windows.md).
 
@@ -411,6 +416,69 @@ configure ai-memory@ai-memory`:
   nele; as ferramentas de memória ainda funcionam.
 - Remova-o com `claude plugin uninstall ai-memory@ai-memory`;
   o `ai-memory uninstall` também faz isso.
+
+#### Threads do Claude Projects na nuvem
+
+Uma [thread do Claude Projects na nuvem](https://code.claude.com/docs/en/claude-projects#what-threads-pick-up-from-your-repositories)
+lê o `CLAUDE.md` e pode carregar as skills do repositório. Ela ignora os
+hooks e o `env` do `.claude/settings.json` do repositório e os servidores
+do `.mcp.json`. Ative os plugins e conectores MCP na conta do claude.ai
+usada no projeto. Instalar o plugin só no seu computador não basta.
+
+**Confira o ambiente de execução.** Os hooks do ZIP da release precisam
+do executável `ai-memory` no ambiente em que rodam. Instale-o pelo script
+de configuração do ambiente na nuvem e execute `ai-memory --version` em
+uma nova thread. Revise as exclusões de captura antes de ativar o plugin.
+Use [um servidor remoto](#servidor-em-uma-máquina-diferente) com armazenamento
+persistente e teste o acesso autenticado via HTTPS na própria thread.
+Restrinja o acesso do ambiente ao projeto de teste. Mantenha as credenciais
+fora do ZIP, do repositório, dos prompts e dos logs. Se o ambiente não
+puder ter acesso à chave do servidor, use um proxy de confiança que a
+inclua nas requisições e limite as operações e o projeto.
+
+**Teste o carregamento do hook isoladamente.** Deixe a captura desativada.
+Em um diretório vazio, crie `.claude-plugin/plugin.json` e `hooks/hooks.json`
+com os conteúdos abaixo, nessa ordem. O teste ignora a entrada padrão, não
+imprime nada e não faz requisições de rede. Ele cria um diretório vazio
+quando as duas variáveis têm os valores esperados.
+
+```json
+{
+  "name": "memory-stop-probe",
+  "version": "1.0.0",
+  "description": "Check whether a Stop hook ran.",
+  "author": {"name": "Example"}
+}
+```
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "if [ \"$CLAUDE_CODE_REMOTE\" = true ] && [ \"$MEMORY_PROBE\" = 1 ] && [ -n \"$HOME\" ]; then umask 077; mkdir \"$HOME/.ai-memory-stop-seen\" 2>/dev/null || :; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Execute `zip -r probe.zip .claude-plugin hooks` e [envie o plugin](https://claude.com/docs/plugins/overview#upload-a-plugin-file)
+para a sua conta de teste. O plugin pode ser sincronizado com outros clientes.
+Defina `MEMORY_PROBE=1` apenas em um ambiente descartável na nuvem.
+Deixe o Claude definir `CLAUDE_CODE_REMOTE`. Em uma nova thread, execute
+`test ! -e "$HOME/.ai-memory-stop-seen"` antes da primeira resposta.
+Na interação seguinte, na mesma máquina, execute
+`test -d "$HOME/.ai-memory-stop-seen"`. Se ambos passarem, o hook rodou.
+Se o diretório não aparecer, confira se o plugin foi carregado, se as duas
+variáveis estão corretas, se a máquina mudou e se há permissão de escrita
+em `$HOME`. Remova o plugin e a variável de teste e descarte o ambiente.
 
 ### Codex
 
@@ -4190,8 +4258,9 @@ final.
 **Aviso: Detalhes fabricados pelo LLM.** Uma execução de bootstrap pode produzir
 páginas plausíveis, porém incorretas (o LLM não conhece o seu projeto, ele está
 inferindo a partir do histórico do git). A wiki é versionada pelo git precisamente para
-que isso seja recuperável: revise o que foi gerado, execute `docker exec ai-memory git
--C /data/wiki diff HEAD~1` e reverta se estiver incorreto.
+que isso seja recuperável: revise o que foi gerado (`docker cp ai-memory:/data/wiki ./wiki-review` e depois
+`git -C ./wiki-review diff HEAD~1` no host; a imagem não tem `git`) e reverta se
+estiver incorreto.
 
 ## Logs e sandboxes somente leitura
 
@@ -4456,7 +4525,7 @@ ai-memory upgrade --force
 ```
 
 O caminho nativo baixa o arquivo compactado de release correspondente
-(`ai-memory-<os>-<arch>.tar.gz` no Unix, `ai-memory-windows-x86_64.zip` no
+(`ai-memory-<os>-<arch>.tar.gz` no Unix, `ai-memory-windows-<arch>.zip` no
 Windows) e seu arquivo auxiliar `.sha256` dos GitHub Releases, verifica o
 checksum, substitui o binário em disco (e um diretório `hooks/` irmão quando
 presente) e, em seguida, prepara novamente os hooks para os agentes que já estão sob a árvore
@@ -4468,7 +4537,9 @@ além do limite de corpo de resposta de 128 MiB. O Windows usa renomeação para
 uma imagem em execução não pode ser sobrescrita no local. Ele recusa instalações do Homebrew/AUR/Scoop/`/usr`
 (use o gerenciador de pacotes), prefixos não graváveis (por exemplo Arquivos de
 Programas; baixe o zip manualmente) e binários dentro de contêineres (atualize o
-wrapper/imagem do host em vez disso). O Windows aarch64 ainda não possui um asset de release. Para
+wrapper/imagem do host em vez disso). Uma compilação x86_64 rodando sob emulação no
+Windows on Arm continua atualizando para o zip x86_64; veja
+[`docs/windows.md`](windows.md) para movê-la para a compilação ARM64 nativa. Para
 espelhos ou testes herméticos, defina `AI_MEMORY_RELEASE_BASE_URL` (ou
 `release_base_url` em config.toml) para uma base compatível com Releases que sirva
 `{base}/latest/tag` e `{base}/download/<tag>/<asset>` (+ `.sha256`). Uma base

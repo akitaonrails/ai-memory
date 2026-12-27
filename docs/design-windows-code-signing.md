@@ -13,8 +13,8 @@ read on 2026-12-20.
 
 | Artifact | Sign it? | Why |
 |---|---|---|
-| `ai-memory.exe` | Yes | It is the only PE file in the release, and the file Smart App Control blocks. |
-| `ai-memory-windows-x86_64.zip` | No | Authenticode does not cover a zip. It carries the signed exe and keeps its `.sha256`. |
+| `ai-memory.exe` | Yes | It is the only PE file in the release, and the file Smart App Control blocks. The x86_64 and aarch64 builds are separate signing requests under the same policy. |
+| `ai-memory-windows-<arch>.zip` | No | Authenticode does not cover a zip. It carries the signed exe and keeps its `.sha256`. |
 | `install.ps1`, the wrapper and hook `.ps1` files | Not at first | They can carry a signature, but they are also published from the Linux job and in `ai-memory-hooks.tar.gz`, so signing them means moving those steps. |
 | Desktop installer (`.msi`, NSIS `-setup.exe`) | Not at first | The terms say a project "must already be released in the form that should be signed", and these previews are not attached to releases. When they are, the bundled `ai-memory.exe` has to be the signed one before the installer around it is signed. |
 

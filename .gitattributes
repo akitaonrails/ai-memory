@@ -34,3 +34,9 @@ install.sh text eol=lf
 
 # Retrieval fixture integrity checks hash raw bytes on every platform.
 evals/fixtures/retrieval/*.json text eol=lf
+
+# Codex loads AGENTS.md by bytes and truncates past its 32 KiB default; a CRLF
+# checkout adds a byte per line and pushes the file over. Keep it LF everywhere
+# (repo_layout::agents_md_fits_the_codex_default_budget). CLAUDE.md imports it.
+AGENTS.md text eol=lf
+CLAUDE.md text eol=lf

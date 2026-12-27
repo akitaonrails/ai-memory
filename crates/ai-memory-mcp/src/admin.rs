@@ -44,6 +44,8 @@
 //! - `GET  /admin/compact`        — status of the latest compaction job.
 //! - `POST /admin/reclaim-ledger-versions` — drop the superseded ledger
 //!   versions the pre-#660 indexer left behind, and nothing else.
+//! - `POST /admin/redact` — re-apply the current sanitizer to stored text
+//!   (preview by default; `confirm` rewrites it, #3279).
 //! - `POST /admin/delete-workspace` — delete a workspace and its projects
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/merge-workspace` — fold every project of one workspace into
@@ -848,6 +850,7 @@ pub fn admin_router_with_token_tool_retention(
             "/admin/reclaim-ledger-versions",
             post(handle_reclaim_ledger_versions),
         )
+        .route("/admin/redact", post(crate::redact::handle_redact))
         .route("/admin/rename-workspace", post(handle_rename_workspace))
         .route("/admin/merge-workspace", post(handle_merge_workspace))
         .route("/admin/write-page", post(handle_write_page))
@@ -959,7 +962,7 @@ async fn require_root_for_multiuser_admin(
     }
 }
 
-fn authz_status(err: ai_memory_core::AuthzError) -> StatusCode {
+pub(crate) fn authz_status(err: ai_memory_core::AuthzError) -> StatusCode {
     if err.is_authentication_required() {
         StatusCode::UNAUTHORIZED
     } else {
@@ -2609,7 +2612,7 @@ pub(crate) fn internal_err(msg: impl Into<String>) -> (StatusCode, Json<serde_js
     )
 }
 
-fn is_missing_wiki_file(err: &WikiError) -> bool {
+pub(crate) fn is_missing_wiki_file(err: &WikiError) -> bool {
     matches!(err, WikiError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
@@ -2685,7 +2688,7 @@ async fn refresh_promoted_scope(
 /// Returns `(WorkspaceId, ProjectId)` on success, or a ready-to-return
 /// 404/500 error response. Used by read, maintenance, and destructive
 /// handlers where auto-creation would silently succeed on a typo.
-async fn lookup_ws_proj_no_create(
+pub(crate) async fn lookup_ws_proj_no_create(
     state: &AdminState,
     workspace: &str,
     project: &str,
@@ -4813,7 +4816,7 @@ async fn checkpoint_or_500(
         .map_err(|e| internal_err(e.to_string()))
 }
 
-async fn checkpoint_or_warn(wiki: &Wiki, message: impl Into<String>) -> Option<String> {
+pub(crate) async fn checkpoint_or_warn(wiki: &Wiki, message: impl Into<String>) -> Option<String> {
     match wiki.commit_all_async(message).await {
         Ok(Some(oid)) => Some(oid.to_string()),
         Ok(None) => None,
@@ -6452,7 +6455,7 @@ async fn handle_compact(
 ///
 /// The `VACUUM` runs on an inner task so that a panic surfaces as a recorded
 /// failure instead of leaving the slot claimed until the process restarts.
-fn spawn_compaction(
+pub(crate) fn spawn_compaction(
     state: &AdminState,
     job_id: String,
 ) -> tokio::sync::oneshot::Receiver<Result<CompactReport, String>> {
@@ -9122,7 +9125,7 @@ async fn copy_purge_merge(
     // are loaded (load_embeddings filters on them), so the "one model per
     // index" invariant holds; any page lacking a current-model embedding is
     // simply copied without one (backfill later via `ai-memory embed`).
-    let copy_wiki = state.wiki.clone().without_embedder();
+    let copy_wiki = state.wiki.clone().without_embedder().for_stored_page_copy();
     let mut src_embeddings: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
     let embed_meta: Option<(String, String, u32)> = if let Some(embedder) = &state.embedder {
@@ -9936,7 +9939,14 @@ async fn handle_write_page(
         })
         .await
         .map_err(|e| {
-            with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
+            let response = match &e {
+                WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_)) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                ),
+                _ => internal_err(e.to_string()),
+            };
+            with_manifest_warning(response, manifest_warning.as_ref())
         })?;
     let kept_redactions = exemption.map(|(_, kept)| {
         kept.into_iter()
@@ -10979,6 +10989,11 @@ fn map_user_store_err(e: ai_memory_store::StoreError) -> (StatusCode, Json<serde
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{
         ActorContext, AgentKind, IdentityKey, NewObservation, NewSession, ObservationKind,
@@ -11300,6 +11315,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_write_page_refuses_a_credential_path_as_a_client_error() {
+        let harness = MessageTextHarness::new().await;
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        let response = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/write-page")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "workspace": "default", "project": "sender",
+                            "path": format!("notes/{token}.md"), "body": "body"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(&token));
+    }
+
+    #[tokio::test]
     async fn admin_message_character_caps_scrub_before_truncating() {
         let h = MessageTextHarness::new().await;
         let fake_key = format!("sk-{}", "A".repeat(48));
@@ -11466,7 +11511,7 @@ mod tests {
         for _ in 0..256 {
             store
                 .writer
-                .insert_message(ai_memory_core::NewAgentMessage {
+                .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                     from_workspace_id: ws,
                     from_project_id: sender,
                     from_agent: AgentKind::Other,
@@ -11484,7 +11529,7 @@ mod tests {
                     evidence: None,
                     expires_at: None,
                     broadcast: false,
-                })
+                }))
                 .await
                 .unwrap();
         }
@@ -18916,6 +18961,45 @@ mod tests {
             "a dry-run preview must require authentication in multi-user mode"
         );
     }
+    /// `POST /admin/redact` rewrites stored text in every project when no
+    /// scope is named, so even its preview stays root-only on a multi-user
+    /// server (#3279). Root reaching the handler (200 on an empty store) is
+    /// the control that proves the gate, not the route, refuses the others.
+    #[tokio::test]
+    async fn multiuser_redact_rejects_db_user_and_anonymous() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        post_create_human_user(
+            &router,
+            "root-token",
+            serde_json::json!({"username": "alice"}),
+        )
+        .await;
+        let body = serde_json::json!({ "mode": "rescrub", "dry_run": true });
+        for (bearer, expected) in [
+            (Some("root-token"), StatusCode::OK),
+            (Some("db-user-token"), StatusCode::FORBIDDEN),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/admin/redact")
+                .header("content-type", "application/json");
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            let resp = router
+                .clone()
+                .oneshot(
+                    request
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{bearer:?}");
+        }
+    }
+
     #[tokio::test]
     async fn multiuser_operational_admin_routes_allow_root() {
         let (_tmp, router) = user_admin_test_router("root-token");

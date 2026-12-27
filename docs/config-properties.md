@@ -11,7 +11,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
 | `data_dir` | Platform local data directory + `ai-memory` (`dirs::data_local_dir()`) | `AI_MEMORY_DATA_DIR` | Root directory holding `wiki/`, `raw/`, `db/`, `models/` and `logs/`. The config file lives inside it, so `config.default.toml` omits the key by design; `--data-dir` sets it too. |
-| `language` | `"en"` | `AI_MEMORY_LANGUAGE` | Human-facing CLI language (`en`, `pt-BR` or `es-AR`); overridden by `--language`. Browser language is per request. |
+| `language` | `"en"` | `AI_MEMORY_LANGUAGE` | Human-facing CLI language (`en`, `pt-BR`, `es-AR` or `zh-CN`); overridden by `--language`. Browser language is per request. |
 | `bind` | `127.0.0.1:49374` (`DEFAULT_BIND`) | `AI_MEMORY_BIND` | HTTP bind address used by `ai-memory serve`. |
 | `tcp_keepalive_secs` | `60` (`DEFAULT_TCP_KEEPALIVE_SECS`) | `AI_MEMORY_TCP_KEEPALIVE_SECS` | Idle seconds before TCP keepalive probes start on an accepted connection. 0 disables keepalive. |
 | `server_url` | Derived from `bind`; `http://127.0.0.1:49374` for the default bind (`DEFAULT_SERVER_URL`) | `AI_MEMORY_SERVER_URL` | Base URL thin-client commands use to reach the server. |
@@ -372,7 +372,7 @@ Defined by `ProfileSettings` in `ai-memory-core`.
 
 ## `[sanitize]`
 
-Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run.
+Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns always run. They match known credential formats, so a bare hex string, a password mentioned in prose and an unquoted all-letter `passphrase`, `pwd` or `--password` value are stored as written; add an `extra_patterns` entry for a format of your own. The same patterns, `extra_patterns` and `allowlist` included, run over the path of a new page: a write that creates a page at a path they match is refused, and a page already stored at such a path can still be updated, restored, deleted and moved. A path is a name, so a match there counts only where a token starts (`claim_handoff_…` does not match the `aim_` key rule), a lowercase word after a token prefix (`sk-learn-…`) is a name, and the rules for credential directories (`.ssh`, `.aws`) do not apply. A name that still looks like a key, with digits or capitals after a prefix such as `aim_` or `sk-` at the start of a word, is refused for a direct write and renamed by consolidation and bootstrap, which replace the segment with `redacted-` and a digest of the page's directory, title and body instead of failing the batch. An `allowlist` entry the name contains exempts it.
 
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |

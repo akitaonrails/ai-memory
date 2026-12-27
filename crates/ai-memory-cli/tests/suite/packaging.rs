@@ -821,6 +821,63 @@ fn docker_publish_jobs_use_prebuilt_binaries() {
     assert!(ci.contains("--target runtime-prebuilt-amd64"));
 }
 
+/// The runtime image is distroless (#3124): no shell, so nothing the runtime
+/// stages, the shipped Compose templates or the wrapper run inside it may need
+/// one. The docker-smoke CI job proves the built image; this pins the sources.
+#[test]
+fn docker_runtime_is_distroless_and_needs_no_shell() {
+    let dockerfile = read_repo("docker/Dockerfile");
+    let runtime = dockerfile
+        .split_once("AS runtime-base")
+        .map(|(_, rest)| rest)
+        .expect("Dockerfile has a runtime-base stage");
+    let base_line = dockerfile
+        .lines()
+        .find(|line| line.ends_with("AS runtime-distroless"))
+        .expect("Dockerfile names its distroless base");
+    assert!(
+        base_line.starts_with("FROM gcr.io/distroless/cc-debian12:nonroot@sha256:"),
+        "the runtime base must be digest-pinned distroless: {base_line}"
+    );
+    assert!(
+        dockerfile.contains("FROM runtime-distroless AS runtime-base"),
+        "runtime-base must build on the distroless stage"
+    );
+    for forbidden in ["RUN ", "apt-get", "useradd", "/bin/sh", "CMD-SHELL"] {
+        assert!(
+            !runtime.contains(forbidden),
+            "the runtime stages must not need a shell or package manager: {forbidden}"
+        );
+    }
+    assert!(runtime.contains(r#"ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ai-memory"]"#));
+    assert!(runtime.contains(r#"CMD ["/usr/local/bin/ai-memory", "healthcheck""#));
+    assert!(runtime.contains("COPY --from=runtime-rootfs --chown=1000:1000 /rootfs-data /data"));
+    assert_eq!(runtime.matches("USER ai-memory").count(), 3);
+    assert!(dockerfile.contains("ai-memory:x:1000:1000:ai-memory:/data:/sbin/nologin"));
+
+    for file in [
+        "docker/docker-compose.yml",
+        "docker/docker-compose.prod.yml.example",
+        "docker/compose.tls.caddy.yml",
+        "docker/compose.tls.cloudflared.yml",
+        "docker/multiuser-test/compose.yml",
+    ] {
+        let compose = read_repo(file);
+        for forbidden in ["CMD-SHELL", "sh -c", "/bin/sh", "curl ", "wget "] {
+            assert!(
+                !compose.contains(forbidden),
+                "{file} must not run {forbidden:?} in the shell-free ai-memory image"
+            );
+        }
+    }
+    for wrapper in ["bin/ai-memory", "bin/ai-memory.ps1"] {
+        assert!(
+            !read_repo(wrapper).contains("--entrypoint"),
+            "{wrapper} must not override the image entrypoint with a shell"
+        );
+    }
+}
+
 // Like run_wrapper_on_fake_macos's fake docker, but the wrapper is spawned with
 // stdin on a pipe: the shape every `cat page.md | ai-memory write-page --body -`
 // (and every CI/cron) invocation actually has.
@@ -2003,6 +2060,52 @@ fn interval_expression_scanner_flags_quantifiers_only() {
     assert!(interval_expression("x{2,}").is_some());
     assert!(interval_expression("echo \"${10}\" { print $1 }").is_none());
     assert!(interval_expression("length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/").is_none());
+}
+
+/// Every Windows architecture the release builds reaches each consumer that
+/// picks a Windows zip by name: the release matrix, the reusable build
+/// workflow's runner choice, the Scoop pin, `install.ps1` and `upgrade` (#3139).
+/// Dropping an arch from one of them leaves its users on a 404 or on the
+/// emulated x86_64 build without any test noticing.
+#[test]
+fn windows_release_arches_reach_every_consumer() {
+    let release = read_repo(".github/workflows/release.yml");
+    let windows = read_repo(".github/workflows/windows-release.yml");
+    let installer = read_repo("install.ps1");
+    let upgrade = read_repo("crates/ai-memory-cli/src/commands/upgrade.rs");
+    let scoop = read_repo("packaging/scoop/ai-memory.json");
+
+    assert!(release.contains("arch: [x86_64, aarch64]"));
+    assert!(release.contains("arch: ${{ matrix.arch }}"));
+    assert!(windows.contains("RELEASE_ARTIFACT: ai-memory-windows-${{ inputs.arch }}"));
+    assert!(windows.contains("inputs.arch == 'aarch64' && 'windows-11-arm' || 'windows-latest'"));
+    // Both calls share release.yml's run, where artifact names must be unique.
+    assert!(windows.contains("name: unsigned-windows-exe-${{ inputs.arch }}"));
+    assert!(windows.contains("name: signed-windows-exe-${{ inputs.arch }}"));
+    assert!(
+        windows.contains("0xAA64"),
+        "the package job checks the exe's machine type"
+    );
+    for zip in [
+        "ai-memory-windows-x86_64.zip",
+        "ai-memory-windows-aarch64.zip",
+    ] {
+        assert!(
+            release.contains(&format!("=\"{zip}\"")),
+            "scoop job pins {zip}"
+        );
+        assert!(
+            installer.contains(&format!("'{zip}'")),
+            "install.ps1 installs {zip}"
+        );
+        assert!(
+            upgrade.contains(&format!("Some(\"{zip}\")")),
+            "upgrade selects {zip}"
+        );
+        assert!(scoop.contains(zip), "the Scoop template autoupdates {zip}");
+    }
+    // A pinned release from before the first ARM64 zip still installs.
+    assert!(installer.contains("[version]'3.9.0'"));
 }
 
 /// `install.ps1` runs only on Windows CI; these source checks keep its safety
@@ -3477,11 +3580,28 @@ fn run_powershell_wrapper_with_fake_native(
     let docker = tmp.path().join("docker.cmd");
     std::fs::write(
         &docker,
+        // The wrapper reads the volume token from a created, never-started
+        // helper (#3124): `create` prints the container id, `cp` copies a
+        // volume file to the host path in %3, and `rm` removes the helper.
         concat!(
             "@echo off\r\n",
             ">>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\n",
-            "echo %* | findstr /c:\"auth-tokens/default\" >nul && echo test-volume-token\r\n",
-            "exit /b 0\r\n",
+            "if \"%~1\"==\"create\" (\r\n",
+            "  echo fake-helper-container\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "if not \"%~1\"==\"cp\" exit /b 0\r\n",
+            "echo %~2| findstr /c:\"/data/config.toml\" >nul\r\n",
+            "if not errorlevel 1 (\r\n",
+            "  >\"%~3\" echo bearer_token_file = \"auth-tokens/default\"\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "echo %~2| findstr /c:\"/data/auth-tokens/default\" >nul\r\n",
+            "if not errorlevel 1 (\r\n",
+            "  >\"%~3\" echo test-volume-token\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "exit /b 1\r\n",
         ),
     )
     .unwrap();
@@ -5990,6 +6110,10 @@ mod slow {
         assert!(
             docker_log.contains("auth-tokens/default"),
             "setup must read the configured bearer from the named volume; got {docker_log}"
+        );
+        assert!(
+            docker_log.contains("rm -f fake-helper-container"),
+            "the helper container must be removed after the copy; got {docker_log}"
         );
     }
 

@@ -1,7 +1,7 @@
 ## Ayuda de clap. Los IDs siguen las rutas de comandos/argumentos, nunca nombres de comandos traducidos.
 
 cli-help-root-about = { "Punto de entrada del binario `ai-memory`." }
-cli-help-root-language-help = { "Idioma de la salida para personas (en, pt-BR o es-AR)" }
+cli-help-root-language-help = { "Idioma de la salida para personas (en, pt-BR, es-AR o zh-CN)" }
 cli-help-root-data-dir-help = { "Sobrescribir el directorio de datos" }
 cli-help-root-data-dir-long-help = { "Sobrescribir el directorio de datos.\u000A\u000APor defecto, usa una ruta de la plataforma bajo `dirs::data_local_dir()`. El cargador de configuración también respeta `AI_MEMORY_DATA_DIR`." }
 cli-help-root-config-help = { "Ruta a un archivo de configuración explícito (por defecto, `<data_dir>/config.toml`)" }
@@ -649,3 +649,13 @@ cli-help-root-check-diff-repo-help = { "Checkout del repositorio git a inspeccio
 cli-help-root-check-diff-workspace-help = { "Nombre del workspace. Por defecto, el `workspace` del marcador `.ai-memory.toml` más cercano; si no, `default`" }
 cli-help-root-check-diff-project-help = { "Nombre del proyecto. Si se omite, se toma del `project` del marcador `.ai-memory.toml` más cercano, luego del remoto de git y, por último, del nombre del directorio actual" }
 cli-help-root-check-diff-json-help = { "Emite solo JSON legible por máquinas" }
+cli-help-root-redact-about = { "Encontrar y ocultar credenciales ya guardadas, con las reglas actuales del sanitizador" }
+cli-help-root-redact-long-about = { "Encuentra y redacta credenciales ya guardadas, con las reglas actuales del sanitizador.\u000A\u000AUna regla del sanitizador agregada después de capturar una credencial solo protege las escrituras nuevas. `redact --rescrub` aplica las reglas actuales del servidor a cada columna de texto guardada, a cada versión de página, a los registros de eventos de los hooks y a los archivos de propuestas pendientes, e informa dónde coinciden: cantidades por tabla y tipo, ids y rutas, nunca el valor. `--value-stdin` agrega un valor exacto.\u000A\u000ANada cambia sin `--confirm`. Las páginas vigentes se reescriben a través de la wiki, así que cada una recibe una versión nueva y un checkpoint en git. El comando sale con código 3 mientras pueda quedar una copia: coincidencias que quedaron, el historial git de la wiki, segmentos de transcripción de ejecuciones gestionadas o bytes viejos en el archivo de la base (`--compact`); ver docs/lifecycle-ops.md. Rotá la credencial de todos modos." }
+cli-help-root-redact-rescrub-help = { "Volver a aplicar las reglas actuales del sanitizador del servidor al texto ya guardado. Obligatorio: indica qué ocultar" }
+cli-help-root-redact-workspace-help = { "Nombre del workspace, junto con `--project`. Sin los dos, todos los proyectos" }
+cli-help-root-redact-project-help = { "Nombre del proyecto, junto con `--workspace`" }
+cli-help-root-redact-allow-text-help = { "Texto revisado que esta ejecución mantiene sin ocultar, como una entrada de `[sanitize].allowlist`. Repetible; requiere el bearer root" }
+cli-help-root-redact-value-stdin-help = { "También quita un valor exacto que ninguna regla reconoce, leído de la entrada estándar (pasalo por un pipe; se rechaza una terminal para que nunca se muestre). Requiere el bearer root" }
+cli-help-root-redact-confirm-help = { "Reescribir el texto guardado. Sin esta opción, el comando solo informa qué cambiaría" }
+cli-help-root-redact-compact-help = { "Después de reescribir, reconstruye los índices de búsqueda y hace vacuum de la base para que los bytes viejos salgan del archivo, como `compact --confirm`" }
+cli-help-root-redact-json-help = { "Mostrar el informe del servidor como JSON" }

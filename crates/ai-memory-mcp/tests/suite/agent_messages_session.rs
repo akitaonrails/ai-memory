@@ -440,6 +440,7 @@ async fn expires_at_is_validated_listed_and_ends_delivery() {
     let h = Harness::new().await;
     for (raw, reason) in [
         ("someday", "invalid expires_at"),
+        ("2999-06-30T12:00:00", "invalid expires_at"),
         ("2020-01-01T00:00:00Z", "must be in the future"),
     ] {
         let error = h

@@ -44,6 +44,9 @@ RPM, macOS menu bar app). This page covers everything else:
 
 The Docker image is published for `linux/amd64` and `linux/arm64`; Apple
 Silicon Macs and ARM64 Linux hosts should not need `--platform linux/amd64`.
+It is distroless: there is no shell inside, so run `ai-memory` subcommands
+directly (`docker exec ai-memory ai-memory status`). See
+[The runtime image](deploy.md#the-runtime-image).
 
 > **Podman.** The `bin/ai-memory` wrapper automatically uses rootless Podman
 > when Docker is not installed. It also works through the `podman-docker`
@@ -121,7 +124,8 @@ irm https://github.com/akitaonrails/ai-memory/releases/latest/download/install.p
 ai-memory setup
 ```
 
-It downloads `ai-memory-windows-x86_64.zip` and its `.sha256`, stops before
+It downloads `ai-memory-windows-x86_64.zip` (`ai-memory-windows-aarch64.zip`
+on Windows on Arm) and its `.sha256`, stops before
 unpacking when the checksum file is missing, names another asset, or does not
 match, and refuses an archive entry that is absolute or holds `..`. The
 release goes to `%LOCALAPPDATA%\Programs\ai-memory` (`AI_MEMORY_INSTALL_DIR`
@@ -135,8 +139,9 @@ directory and published only if the destination is still absent. On a copy or
 publication failure, the destination is never deleted; the error identifies
 the leftover staging directory for inspection and later cleanup. It is not a
 completed installation. `AI_MEMORY_VERSION` and `AI_MEMORY_RELEASE_BASE_URL`
-work as for `install.sh`. On Windows on Arm it installs the x86_64 build, which
-Windows 11 runs under emulation. Errors are thrown rather than exiting, so a
+work as for `install.sh`. On Windows on Arm, an `AI_MEMORY_VERSION` older
+than 3.9.0 installs that release's x86_64 build, which Windows 11 runs under
+emulation, because ARM64 zips start with 3.9.0. Errors are thrown rather than exiting, so a
 failure under `iex` leaves your PowerShell window open. Details are in
 [`docs/windows.md`](windows.md).
 
@@ -419,6 +424,66 @@ configure ai-memory@ai-memory`:
   there; the memory tools still work.
 - Remove it with `claude plugin uninstall ai-memory@ai-memory`;
   `ai-memory uninstall` does it too.
+
+#### Cloud threads in Claude Projects
+
+A [Project cloud thread](https://code.claude.com/docs/en/claude-projects#what-threads-pick-up-from-your-repositories)
+reads `CLAUDE.md` and can load repository skills. It skips hooks and
+`env` in the repository's `.claude/settings.json` and servers in
+`.mcp.json`. Enable plugins and MCP connectors on the claude.ai account
+that runs the Project. A plugin installed only on your computer stays there.
+
+**Check the worker.** The release ZIP needs a separate `ai-memory`
+executable where the hooks run. Install it in the cloud environment's
+setup script and check `ai-memory --version` inside a new thread. Review
+capture exclusions before enabling the plugin. Use [a remote server](#server-on-a-different-machine)
+with durable storage and check authenticated access over HTTPS from the
+running thread. Give the worker access only to the test project. Keep
+credentials out of the archive, repository, prompts and logs. If the worker
+must never see a server key, have a trusted proxy supply it and restrict
+both operations and project.
+
+**Test hook loading in isolation.** Leave capture disabled. In an empty
+directory, create `.claude-plugin/plugin.json` and `hooks/hooks.json` as
+shown below, in that order. The probe ignores stdin, prints nothing and
+makes no network requests. It creates an empty directory when both flags
+match.
+
+```json
+{
+  "name": "memory-stop-probe",
+  "version": "1.0.0",
+  "description": "Check whether a Stop hook ran.",
+  "author": {"name": "Example"}
+}
+```
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "if [ \"$CLAUDE_CODE_REMOTE\" = true ] && [ \"$MEMORY_PROBE\" = 1 ] && [ -n \"$HOME\" ]; then umask 077; mkdir \"$HOME/.ai-memory-stop-seen\" 2>/dev/null || :; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Run `zip -r probe.zip .claude-plugin hooks` and [upload the plugin](https://claude.com/docs/plugins/overview#upload-a-plugin-file)
+to your test account. Plugins can sync to other clients. Set `MEMORY_PROBE=1` only
+in a disposable cloud environment. Let Claude set `CLAUDE_CODE_REMOTE`.
+In a new thread, run `test ! -e "$HOME/.ai-memory-stop-seen"` before the
+first reply, then `test -d "$HOME/.ai-memory-stop-seen"` on the next turn
+in the same worker. If both pass, the hook ran. If the marker is missing,
+check plugin loading, both flags, worker changes and write access to
+`$HOME`. Remove the plugin and flag, then discard the worker.
 
 ### Codex
 
@@ -725,6 +790,11 @@ existing `repo-root` default. This works for every agent and delivery path. A
 per-repo `.ai-memory.toml` marker's own `project_strategy` / `project` still
 take precedence; see
 [the marker-file reference](marker-file.md#install-wide-default-no-marker).
+
+DeepSeek Harness (DSH) stores this choice in the generated `dsh/hooks.json`
+that its Cordis patch points to. If you set `AI_MEMORY_HOOKS_HOST_ROOT` during
+installation, keep it set to the same directory when refreshing hooks so
+`upgrade` can recover both the project strategy and the server URL.
 
 ---
 
@@ -3268,10 +3338,15 @@ The MCP writer reads `CLINE_MCP_SETTINGS_PATH` or defaults to
 `~/.cline/data/settings/cline_mcp_settings.json`; it writes top-level `type`,
 `url`, and optional `headers` fields and explicitly selects `streamableHttp`
 rather than Cline's legacy SSE default. The hook writer targets the CLI's `~/.cline/hooks` files;
-use `--scope project` for `.cline/hooks` in one checkout. Restart Cline after
+use `--scope project` for `.cline/hooks` in one checkout (the installer warns
+until git ignores it; add `**/.cline/hooks/` to `.gitignore`). Restart Cline after
 installation. Yolo mode disables Cline hooks, and task-start hooks are
 detached, so recover pending handoffs through MCP. The VS Code extension's
 separate `~/Documents/Cline/Hooks` convention is not modified.
+
+Each Cline event has its own script. Running `install-hooks --agent cline
+--apply` again preserves the project strategy in each generated script.
+Pass `--project-strategy basename` to reset all nine scripts at once.
 
 FreeBuff is MCP-only:
 
@@ -4286,8 +4361,9 @@ outcome.
 **Caveat: LLM-fabricated detail.** A bootstrap run can produce
 plausible-but-wrong pages (the LLM doesn't know your project, it's
 inferring from git history). The wiki is git-versioned precisely so
-this is recoverable: review what landed, `docker exec ai-memory git
--C /data/wiki diff HEAD~1`, and revert if it's off.
+this is recoverable: review what landed (`docker cp ai-memory:/data/wiki ./wiki-review`, then
+`git -C ./wiki-review diff HEAD~1` on the host; the image has no `git`), and
+revert if it's off.
 
 ## Logs and read-only sandboxes
 
@@ -4552,7 +4628,7 @@ ai-memory upgrade --force
 ```
 
 The native path downloads the matching release archive
-(`ai-memory-<os>-<arch>.tar.gz` on Unix, `ai-memory-windows-x86_64.zip` on
+(`ai-memory-<os>-<arch>.tar.gz` on Unix, `ai-memory-windows-<arch>.zip` on
 Windows) and its `.sha256` sidecar from GitHub Releases, verifies the
 checksum, replaces the on-disk binary (and a sibling `hooks/` directory when
 present), then re-stages hooks for agents already under the data-dir hooks
@@ -4564,7 +4640,9 @@ in addition to the 128 MiB response-body cap. Windows uses rename-aside
 a running image cannot be overwritten in place. It refuses Homebrew/AUR/Scoop/`/usr`
 installs (use the package manager), unwritable prefixes (for example Program
 Files; download the zip manually), and in-container binaries (upgrade the
-host wrapper/image instead). Windows aarch64 has no release asset yet. For
+host wrapper/image instead). An x86_64 build running under emulation on
+Windows on Arm keeps upgrading to the x86_64 zip; see
+[`docs/windows.md`](windows.md) to move it to the native ARM64 build. For
 mirrors or hermetic tests, set `AI_MEMORY_RELEASE_BASE_URL` (or
 `release_base_url` in config.toml) to a Releases-compatible base that serves
 `{base}/latest/tag` and `{base}/download/<tag>/<asset>` (+ `.sha256`). A

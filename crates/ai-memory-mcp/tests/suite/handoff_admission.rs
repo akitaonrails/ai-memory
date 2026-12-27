@@ -369,7 +369,7 @@ async fn unauthorised_any_owner_cancel_reaches_no_webhook() {
     let id = h
         .store
         .writer
-        .insert_handoff(ai_memory_core::NewHandoff {
+        .insert_handoff(sanitized(ai_memory_core::NewHandoff {
             workspace_id: h.ws,
             project_id: h.proj,
             from_session_id: None,
@@ -386,7 +386,7 @@ async fn unauthorised_any_owner_cancel_reaches_no_webhook() {
                 Some(&ai_memory_core::IdentityKey::User("bob".into())),
                 true,
             ),
-        })
+        }))
         .await
         .expect("insert handoff");
 
@@ -454,7 +454,7 @@ async fn unauthorised_any_owner_accept_reaches_no_webhook_and_does_not_claim() {
     let id = h
         .store
         .writer
-        .insert_handoff(ai_memory_core::NewHandoff {
+        .insert_handoff(sanitized(ai_memory_core::NewHandoff {
             workspace_id: h.ws,
             project_id: h.proj,
             from_session_id: None,
@@ -469,7 +469,7 @@ async fn unauthorised_any_owner_accept_reaches_no_webhook_and_does_not_claim() {
                 Some(&ai_memory_core::IdentityKey::User("bob".into())),
                 true,
             ),
-        })
+        }))
         .await
         .expect("insert handoff");
 
@@ -555,4 +555,9 @@ async fn unauthorised_any_owner_accept_reaches_no_webhook_and_does_not_claim() {
         ai_memory_core::HandoffState::Accepted,
         "the admin's accept must have claimed the baton",
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

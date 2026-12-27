@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use crate::path_sanitize::slugify_page_path;
+use crate::path_sanitize::{redact_credential_segments, slugify_page_path};
 
 /// Rough characters-per-token estimate used for budget enforcement.
 /// 4 is the standard heuristic for English prose (cl100k, gpt-4
@@ -532,7 +532,7 @@ impl Bootstrap {
                     break;
                 }
                 let pages: Vec<BootstrapPage> = match serde_json::from_str(&record.pages_json) {
-                    Ok(pages) => pages,
+                    Ok(pages) => redact_bootstrap_page_paths(pages, self.wiki.sanitizer()),
                     Err(e) => {
                         warn!(
                             chunk = record.chunk_index,
@@ -632,7 +632,18 @@ impl Bootstrap {
             // `PagePath::new`, so it would enter the batch and only fail
             // later at `ensure_portable` inside `apply_batch` — which is
             // atomic and would then lose every other page in the run (#847).
-            let cleaned = slugify_page_path(&page.path);
+            // The credential rename already ran on the model's path when the
+            // chunk was scrubbed; run it again on the slug, before
+            // `PagePath::new` and `ensure_portable`, whose errors repeat it.
+            let Some(cleaned) = redact_credential_segments(
+                &slugify_page_path(&page.path),
+                &page.title,
+                &page.body_markdown,
+                self.wiki.sanitizer(),
+            ) else {
+                warn!("skipping bootstrap page whose path carries a credential");
+                continue;
+            };
             let path = match PagePath::new(&cleaned) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1720,8 +1731,10 @@ fn parse_decision_serial(path: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Scrub every free-text field of a chunk's output. The path is left as the
-/// model wrote it: the page write keys on it and slugifies it later.
+/// Scrub every free-text field of a chunk's output. The path keeps the
+/// model's wording, since the page write keys on it and slugifies it later,
+/// but a segment that carries a credential is renamed
+/// ([`redact_bootstrap_page_paths`]).
 fn scrub_bootstrap_batch(mut batch: BootstrapBatch, sanitizer: &Sanitizer) -> BootstrapBatch {
     for page in &mut batch.pages {
         page.title = sanitizer.scrub(&page.title);
@@ -1730,8 +1743,32 @@ fn scrub_bootstrap_batch(mut batch: BootstrapBatch, sanitizer: &Sanitizer) -> Bo
             *tag = sanitizer.scrub(tag);
         }
     }
+    batch.pages = redact_bootstrap_page_paths(batch.pages, sanitizer);
     batch.rationale = sanitizer.scrub(&batch.rationale);
     batch
+}
+
+/// Rename the path segments that carry a credential before a page is
+/// recorded as durable progress, keyed, logged or written, and drop a page
+/// whose path carries one across segments. A progress row recorded before
+/// this rename existed passes through here again on resume.
+fn redact_bootstrap_page_paths(
+    pages: Vec<BootstrapPage>,
+    sanitizer: &Sanitizer,
+) -> Vec<BootstrapPage> {
+    pages
+        .into_iter()
+        .filter_map(|mut page| {
+            let Some(path) =
+                redact_credential_segments(&page.path, &page.title, &page.body_markdown, sanitizer)
+            else {
+                warn!("skipping bootstrap page whose path carries a credential");
+                return None;
+            };
+            page.path = path;
+            Some(page)
+        })
+        .collect()
 }
 
 fn insert_bootstrap_page(
@@ -3170,6 +3207,170 @@ mod tests {
         );
     }
 
+    /// Durable progress keys and stores the model's page path, so a segment
+    /// carrying a credential is renamed before the chunk is recorded, not
+    /// only at the page write (#3279).
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_renames_a_credential_path() {
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [{
+                    "path": format!("concepts/{key}.md"),
+                    "title": "leaky",
+                    "body_markdown": "body",
+                    "tags": [],
+                }],
+                "rationale": "r",
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources)
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(bootstrap_fingerprint(ws, proj, chunk_budget, &planned))
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            !recorded[0].pages_json.contains(key),
+            "{}",
+            recorded[0].pages_json
+        );
+        let pages: Vec<BootstrapPage> = serde_json::from_str(&recorded[0].pages_json).unwrap();
+        assert!(
+            pages[0].path.starts_with("concepts/redacted-"),
+            "{}",
+            pages[0].path
+        );
+    }
+
+    /// Two pages with one title but different credential paths are two
+    /// pages: the renamed names come from title and body, so neither is
+    /// merged away, and the same output lands on the same names again.
+    #[tokio::test]
+    async fn same_titled_credential_paths_keep_both_pages() {
+        let first_key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let second_key = concat!("aim_", "FAKEfake9876543210FAKEfake9876543210FAKEf");
+        let response = serde_json::json!({
+            "pages": [
+                {
+                    "path": format!("concepts/{first_key}.md"),
+                    "title": "Same title",
+                    "body_markdown": "first body",
+                    "tags": [],
+                },
+                {
+                    "path": format!("concepts/{second_key}.md"),
+                    "title": "Same title",
+                    "body_markdown": "second body",
+                    "tags": [],
+                },
+            ],
+            "rationale": "r",
+        });
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let tmp = tempfile::tempdir().unwrap();
+            let llm = Arc::new(SequencedLlm {
+                calls: AtomicUsize::new(0),
+                responses: vec![response.clone()],
+                fail_at: None,
+            });
+            let (_store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+            let sources = vec![BootstrapSource {
+                kind: SourceKind::Readme,
+                label: "readme".into(),
+                text: "hello".into(),
+            }];
+            let outcome = bootstrap
+                .process_sources(&resume_test_config(ws, proj, false), sources)
+                .await
+                .unwrap();
+            let mut renamed: Vec<String> = outcome
+                .pages_written
+                .into_iter()
+                .filter(|p| p.starts_with("concepts/redacted-"))
+                .collect();
+            renamed.sort();
+            assert_eq!(renamed.len(), 2, "{renamed:?}");
+            let mut bodies: Vec<String> = renamed
+                .iter()
+                .map(|p| {
+                    bootstrap
+                        .wiki
+                        .read_page(ws, proj, &PagePath::new(p.as_str()).unwrap())
+                        .unwrap()
+                        .body
+                })
+                .collect();
+            bodies.sort();
+            assert!(bodies[0].contains("first body") && bodies[1].contains("second body"));
+            runs.push(renamed);
+        }
+        assert_eq!(runs[0], runs[1], "the same output lands on the same names");
+    }
+
+    /// A progress row recorded before the rename existed holds the raw path;
+    /// resuming from it renames the path before it is keyed or written.
+    #[tokio::test]
+    async fn resumed_legacy_progress_row_renames_a_credential_path() {
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![page_response("concepts/b.md", "chunk1")],
+            fail_at: None,
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm.clone()).await;
+        let legacy = serde_json::json!([{
+            "path": format!("concepts/{key}.md"),
+            "title": "leaky",
+            "body_markdown": "legacy body",
+            "tags": [],
+        }]);
+        store
+            .writer
+            .record_bootstrap_chunk(
+                bootstrap_fingerprint(ws, proj, chunk_budget, &planned),
+                0,
+                legacy.to_string(),
+                "r".into(),
+            )
+            .await
+            .unwrap();
+        let outcome = bootstrap
+            .process_sources(&resume_test_config(ws, proj, true), sources)
+            .await
+            .expect("resume completes");
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1, "chunk 0 was resumed");
+        assert!(
+            outcome.pages_written.iter().all(|p| !p.contains(key)),
+            "{:?}",
+            outcome.pages_written
+        );
+        assert!(
+            outcome
+                .pages_written
+                .iter()
+                .any(|p| p.starts_with("concepts/redacted-")),
+            "{:?}",
+            outcome.pages_written
+        );
+    }
+
     /// GHSA-6fpm-xh8x-r46x: a completed chunk's `pages_json` and `rationale`
     /// pass the wiki's sanitizer before they are recorded, so durable
     /// progress never holds a credential the page write would redact. The
@@ -3330,6 +3531,71 @@ mod tests {
         let path = PagePath::new(sanitized.as_str()).unwrap();
         path.ensure_portable()
             .expect("the sanitized path must pass the portability guard");
+    }
+
+    /// A model path carrying a credential would be refused by `apply_batch`
+    /// and take every other page of the run with it, on every retry. The
+    /// carrying segment is renamed instead; the sibling page survives and no
+    /// written path or file name holds the key.
+    #[tokio::test]
+    async fn credential_path_is_renamed_not_aborted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let sources = vec![BootstrapSource {
+            kind: SourceKind::Readme,
+            label: "readme".into(),
+            text: "hello".into(),
+        }];
+        let response = serde_json::json!({
+            "pages": [
+                {
+                    "path": format!("concepts/{key}.md"),
+                    "title": "leaky",
+                    "body_markdown": "body for leaky",
+                    "tags": [],
+                },
+                {
+                    "path": "concepts/good.md",
+                    "title": "good",
+                    "body_markdown": "body for good",
+                    "tags": [],
+                },
+            ],
+            "rationale": "one credential path, one good",
+        });
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![response],
+            fail_at: None,
+        });
+        let (_store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+
+        let cfg = resume_test_config(ws, proj, false);
+        let outcome = bootstrap
+            .process_sources(&cfg, sources)
+            .await
+            .expect("a credential path must not abort the run");
+
+        assert!(
+            outcome
+                .pages_written
+                .contains(&"concepts/good.md".to_string()),
+            "{:?}",
+            outcome.pages_written
+        );
+        let renamed = outcome
+            .pages_written
+            .iter()
+            .find(|p| p.starts_with("concepts/redacted-"))
+            .expect("the leaky page is written under a renamed path");
+        let renamed = PagePath::new(renamed.as_str()).unwrap();
+        let stored = bootstrap.wiki.read_page(ws, proj, &renamed).unwrap();
+        assert!(stored.body.contains("body for leaky"));
+        assert!(
+            outcome.pages_written.iter().all(|p| !p.contains(key)),
+            "{:?}",
+            outcome.pages_written
+        );
     }
 
     /// #1218 on the bootstrap apply path: model output that invents a

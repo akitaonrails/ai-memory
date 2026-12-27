@@ -1145,6 +1145,42 @@ fn copilot_cli_skills_follow_copilot_home_on_backup_and_restore() {
 }
 
 #[test]
+fn junie_project_backup_preserves_both_instruction_files_and_shared_ownership() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("AGENTS.md"), "# Shared rules").unwrap();
+    fs::create_dir(project.path().join(".junie")).unwrap();
+    fs::write(project.path().join(".junie/AGENTS.md"), "# Junie rules").unwrap();
+
+    for agents in ["junie", "junie,codex", "junie,opencode"] {
+        let archive = home.path().join(format!("{agents}.tar.gz"));
+        let backup = command_with_env(home.path(), project.path())
+            .args(backup_agents_args(&archive, agents))
+            .args(["--scope", "project"])
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        let restored = tempfile::tempdir().unwrap();
+        let restore = command_with_env(home.path(), restored.path())
+            .args(restore_agents_args(&archive, "junie"))
+            .output()
+            .unwrap();
+        assert_success(&restore, agents);
+        assert_eq!(
+            fs::read_to_string(restored.path().join(".junie/AGENTS.md")).unwrap(),
+            "# Junie rules"
+        );
+        let shared = restored.path().join("AGENTS.md");
+        if agents == "junie" {
+            assert_eq!(fs::read_to_string(shared).unwrap(), "# Shared rules");
+        } else {
+            assert!(!shared.exists(), "{agents} must keep the original owner");
+        }
+    }
+}
+
+#[test]
 fn project_backup_respects_the_agent_filter_for_opencode_and_vscode() {
     let _guard = cli_test_lock();
     let home = tempfile::tempdir().unwrap();

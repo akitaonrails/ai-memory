@@ -13,6 +13,32 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added a native Windows on Arm build. Releases publish
+  `ai-memory-windows-aarch64.zip`, built and smoke-tested on GitHub's
+  `windows-11-arm` runner and under the same signing policy as the x86_64 zip.
+  `install.ps1` installs it on ARM64 machines, falling back to the emulated
+  x86_64 build for a pinned version before 3.9.0. `ai-memory upgrade` selects
+  it, and the Scoop manifest gains an `arm64` entry. The Windows test workflow
+  also runs on `windows-11-arm`. `docs/windows.md` explains how to move an
+  emulated x86_64 install to the native build. (#3139)
+
+- Added `ai-memory redact --rescrub` (`POST /admin/redact`), which applies the
+  server's current sanitizer rules to text already stored, so a credential
+  captured before a rule existed can be removed without deleting the page,
+  session or project that holds it. It previews by default, listing counts per
+  table, redaction kinds, ids and paths but never the value, and rewrites only
+  with `--confirm`. It covers every stored text column (a schema test fails on
+  a new one that is neither covered nor excluded with a reason), every page
+  version, hook event ledgers and pending proposal files: live pages get a new
+  version through the wiki, older versions are redacted in place.
+  `--value-stdin` also removes one exact value no rule matches, read from a
+  pipe and never echoed, logged or audited; it needs the root bearer on every
+  install. Each applied run writes one audit-log row. After an apply the
+  command scans again and exits 3 while a copy may remain (matches left, wiki
+  git history, managed-run transcript segments, or old bytes in the database
+  file, which `--compact` removes). Root-only on a multi-user server; see
+  `docs/lifecycle-ops.md`. (#3279)
+
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)
@@ -55,6 +81,16 @@ version in [`docs/changelog/`](docs/changelog/):
   on both key lists. The label is trimmed and must be 1 to 128 characters.
   (#3257)
 
+- Added Simplified Chinese (`zh-CN`) as an interface language for the web UI
+  and human CLI output. Select it with `--language zh-CN`,
+  `AI_MEMORY_LANGUAGE=zh-CN`, `language = "zh-CN"` in `config.toml` or the web
+  language selector. Browser and locale tags `zh`, `zh-CN`, `zh-SG`, `zh-MY` and
+  `zh-Hans` get it. Traditional Chinese tags (`zh-TW`, `zh-HK`, `zh-Hant`) do
+  not, even when the browser adds a bare `zh` after them. Confirmation prompts
+  now also accept `是`, and the `--yolo` warning also declines `否`, `不` and
+  `取消`. The `doctor` agent table now measures text in terminal columns, so
+  Chinese text no longer misaligns it. The bundled web guides stay in English
+  under `zh-CN`. (#3076, refs #2567)
 - Added AtomCode as an MCP-only client: `install-mcp --client atomcode` merges
   the server into `$ATOMCODE_HOME/mcp.json` (default `~/.atomcode/mcp.json`),
   and `uninstall` removes it. The Docker wrappers forward `ATOMCODE_HOME`.
@@ -76,6 +112,24 @@ version in [`docs/changelog/`](docs/changelog/):
   `/admin/activity/by-client` records stateless 2026-07-28 clients under the
   `clientInfo` name they send with each request. (#3135)
 
+- The Docker image now runs on `gcr.io/distroless/cc-debian12` instead of
+  `debian:bookworm-slim`. It no longer ships a shell, coreutils, `apt` or
+  `perl-base`, the required Debian packages behind most of the CVEs scanners
+  reported against the image. The server still runs as UID 1000 under `tini`,
+  existing volumes need no migration, and the built-in healthcheck is
+  unchanged. A Compose file whose healthcheck uses `sh`, `curl` or `wget`, or
+  whose entrypoint wraps the server in `sh -c`, must call `ai-memory` directly,
+  and `docker exec` can no longer run `sh`, `ls` or `cat` in the
+  container (see `docs/deploy.md`, "The runtime image"). The Docker wrapper now
+  reads the volume's bearer token with `docker cp` instead of a shell in the
+  image. An older wrapper shows no error but cannot refresh that token: it
+  keeps the host copy it already has, and on a machine without one its hooks
+  are rejected with 401. Update the wrapper with the image: `ai-memory
+  upgrade` on Linux and macOS (it replaces the wrapper first); on Windows,
+  re-run the wrapper install block in `docs/windows.md` (Scenario B), then
+  `ai-memory upgrade` and `ai-memory install-hooks --agent <agent> --apply`.
+  (#3124)
+
 ### Fixed
 
 - Fixed the TypeScript SDK's `api.search` and `api.searchExplain` treating
@@ -88,6 +142,178 @@ version in [`docs/changelog/`](docs/changelog/):
   and so did a session in a repository subdirectory, while the server stored
   them in the first checkout's or the root's project. Against a server without
   `GET /scope` the plugin keeps the project it resolved itself. (#3144)
+
+- Stopped `ai-memory-wikisync sync` from importing over a page when the
+  server's wiki file and index disagree about its pin. Deleting a page
+  pinned in either place now requires `--prefer repo`. (#3281)
+
+- Fixed page writes and message sends silently extending a time without a
+  UTC offset to the end of the day. New deadlines that include a time now
+  require an offset. Bare dates still expire at the end of the UTC day. Only
+  the `expires_at` argument of page writes and message sends is checked: an
+  `expires_at` in page frontmatter, including pages written before the
+  upgrade, keeps its end-of-day reading. (#3282)
+
+- Fixed missing backlinks and graph edges for Markdown links with escaped
+  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
+  start repairs existing pages' link rows once in the background. (#3284)
+
+- Fixed project and session usage filters selecting the wrong calls or
+  rejecting valid ranges when timestamps included fractions of a microsecond.
+  Dashboard links now keep that precision when you change the sort order. (#3294)
+
+- Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
+  and distance constraints when spaces surrounded the colon. (#3295)
+
+- Fixed searches that missed a matching session when many observations from
+  one session filled the first results window. Search now checks up to 96
+  more matching observations for distinct sessions when it has too few. (#3274)
+
+- Preserved `--project-strategy repo-root` when reinstalling or refreshing
+  DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
+  upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)
+
+- Preserved `--project-strategy repo-root` when reapplying Cline hooks.
+  Each generated event script keeps its own setting until an explicit
+  `--project-strategy` changes it. (#3285)
+
+- Fixed `backup-agents --agents junie --scope project` skipping the project's
+  root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
+
+- Fixed `install-hooks --agent cline --scope project` exiting with an error
+  before previewing or writing anything. It now writes the nine Cline hook
+  files to `.cline/hooks` in the current checkout, as `--help` and the install
+  guide describe, and leaves `~/.cline/hooks` untouched. Like the Claude Code
+  project file, it warns while git does not ignore `.cline/hooks`. (#3280)
+
+- Fixed `message pop` claiming shared mail when given an empty or
+  whitespace-only `--agent`. The CLI now rejects the flag before sending a request. (#3296)
+
+- Fixed `message pop` losing a claimed message when stdout was closed. The
+  command exited with a panic after the server had claimed the message. It now
+  writes the message to stderr and exits 1 with the message id. `message send`,
+  `cancel`, `purge` and an empty `pop` finish normally when the reader closes
+  stdout, like the other reports. `api-key add`, `api-key rotate`, `user
+  add-human` and `user reset-password` exit 1 with the command that issues a new
+  secret instead of panicking, and never print the secret to stderr. (#3292)
+
+- Fixed the sanitizer storing several common credentials in clear. It now
+  redacts Hugging Face, SendGrid, Vault, DigitalOcean, Databricks, Shopify and
+  Atlassian tokens, Stripe test keys, Google `ya29.` access tokens and
+  `GOCSPX-` client secrets, `whsec_` signing secrets, age identities, Slack and
+  Discord webhook URLs, the signature of a presigned URL, URLs with a password
+  but no user (`redis://:pass@host`), `curl -u user:pass` (a later command's
+  `sudo -u` is kept), `--password VALUE`
+  and a bare `SECRET=`. The scrub in the relay and importer covers the same
+  formats. Text stored before the upgrade is not changed. (#3288, part of #3279)
+
+- Fixed passwords that the sanitizer stored in clear: a JSON or dict password
+  under 8 characters or with spaces, `*_PASS` and `*_PWD` assignments, an unquoted
+  `passphrase` or `pwd` value with a digit or symbol, and the `Pwd=` of a
+  connection string. Booleans, placeholders, code types, `pwd` paths and
+  function calls such as `SHADOW_PASS = createPass(gl)` are kept. A quoted `password` value that is ordinary text, such as a validation
+  message, is now redacted too. Text that is already stored is not changed
+  (#3290, part of #3279).
+
+- Clarified how Claude Projects loads plugins in cloud threads, that the
+  release plugin needs the ai-memory executable there, and how to check that
+  its hooks run. (#3273)
+
+- Fixed three gaps where credentials could be stored. `POST /messages/send`
+  scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
+  and `allowlist`; it now uses the configured sanitizer. The store writer now
+  accepts handoffs and messages only after they have been scrubbed, so a caller
+  that forgets does not compile. Writing a new page whose path contains a
+  credential is now refused with a client error that does not repeat the path.
+  Ordinary names that only resemble a credential, such as
+  `claim_handoff_….md`, `sk-learn-….md` or `ops/.aws-setup.md`, are still
+  accepted, and consolidation and bootstrap rename a path segment that carries
+  one instead of failing the whole batch. A page already stored at such a path
+  can still be updated, deleted, restored and moved into another project.
+  (#3279, #3299)
+
+- Stopped `ai-memory-wikisync sync` from importing over a page when the
+  server's wiki file and index disagree about its pin. Deleting a page
+  pinned in either place now requires `--prefer repo`. (#3281)
+
+- Fixed page writes and message sends silently extending a time without a
+  UTC offset to the end of the day. New deadlines that include a time now
+  require an offset. Bare dates still expire at the end of the UTC day. Only
+  the `expires_at` argument of page writes and message sends is checked: an
+  `expires_at` in page frontmatter, including pages written before the
+  upgrade, keeps its end-of-day reading. (#3282)
+
+- Fixed missing backlinks and graph edges for Markdown links with escaped
+  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
+  start repairs existing pages' link rows once in the background. (#3284)
+
+- Fixed project and session usage filters selecting the wrong calls or
+  rejecting valid ranges when timestamps included fractions of a microsecond.
+  Dashboard links now keep that precision when you change the sort order. (#3294)
+
+- Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
+  and distance constraints when spaces surrounded the colon. (#3295)
+
+- Fixed searches that missed a matching session when many observations from
+  one session filled the first results window. Search now checks up to 96
+  more matching observations for distinct sessions when it has too few. (#3274)
+
+- Fixed long search prompts returning excerpts about 1.7 times longer than
+  short ones. An excerpt for a query over 12 words now keeps the token budget
+  of a short query's excerpt, 24 tokens for a page and 16 for an observation,
+  so the context an agent receives no longer grows with question length. In
+  the 3.8.2 release benchmark, context for long questions grew about 10% with
+  no change in accuracy. (#3258)
+
+- Preserved `--project-strategy repo-root` when reinstalling or refreshing
+  DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
+  upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)
+
+- Preserved `--project-strategy repo-root` when reapplying Cline hooks.
+  Each generated event script keeps its own setting until an explicit
+  `--project-strategy` changes it. (#3285)
+
+- Fixed `backup-agents --agents junie --scope project` skipping the project's
+  root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
+
+- Fixed `install-hooks --agent cline --scope project` exiting with an error
+  before previewing or writing anything. It now writes the nine Cline hook
+  files to `.cline/hooks` in the current checkout, as `--help` and the install
+  guide describe, and leaves `~/.cline/hooks` untouched. Like the Claude Code
+  project file, it warns while git does not ignore `.cline/hooks`. (#3280)
+
+- Fixed `message pop` claiming shared mail when given an empty or
+  whitespace-only `--agent`. The CLI now rejects the flag before sending a request. (#3296)
+
+- Fixed `message pop` losing a claimed message when stdout was closed. The
+  command exited with a panic after the server had claimed the message. It now
+  writes the message to stderr and exits 1 with the message id. `message send`,
+  `cancel`, `purge` and an empty `pop` finish normally when the reader closes
+  stdout, like the other reports. `api-key add`, `api-key rotate`, `user
+  add-human` and `user reset-password` exit 1 with the command that issues a new
+  secret instead of panicking, and never print the secret to stderr. (#3292)
+
+- Fixed the sanitizer storing several common credentials in clear. It now
+  redacts Hugging Face, SendGrid, Vault, DigitalOcean, Databricks, Shopify and
+  Atlassian tokens, Stripe test keys, Google `ya29.` access tokens and
+  `GOCSPX-` client secrets, `whsec_` signing secrets, age identities, Slack and
+  Discord webhook URLs, the signature of a presigned URL, URLs with a password
+  but no user (`redis://:pass@host`), `curl -u user:pass` (a later command's
+  `sudo -u` is kept), `--password VALUE`
+  and a bare `SECRET=`. The scrub in the relay and importer covers the same
+  formats. Text stored before the upgrade is not changed. (#3288, part of #3279)
+
+- Fixed passwords that the sanitizer stored in clear: a JSON or dict password
+  under 8 characters or with spaces, `*_PASS` and `*_PWD` assignments, an unquoted
+  `passphrase` or `pwd` value with a digit or symbol, and the `Pwd=` of a
+  connection string. Booleans, placeholders, code types, `pwd` paths and
+  function calls such as `SHADOW_PASS = createPass(gl)` are kept. A quoted `password` value that is ordinary text, such as a validation
+  message, is now redacted too. Text that is already stored is not changed
+  (#3290, part of #3279).
+
+- Clarified how Claude Projects loads plugins in cloud threads, that the
+  release plugin needs the ai-memory executable there, and how to check that
+  its hooks run. (#3273)
 
 ## [3.8.3] - 2026-12-26
 

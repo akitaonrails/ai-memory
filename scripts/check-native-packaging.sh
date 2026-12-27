@@ -98,10 +98,11 @@ check_sdk_not_distributed() {
 check_scoop_manifest() {
   local manifest=packaging/scoop/ai-memory.json
   local zip=ai-memory-windows-x86_64.zip
+  local arm64_zip=ai-memory-windows-aarch64.zip
   log "Checking Scoop manifest template"
   require_tool jq
   jq -e . "${manifest}" >/dev/null || fail "${manifest} is not valid JSON"
-  jq -e --arg zip "${zip}" '
+  jq -e --arg zip "${zip}" --arg arm64_zip "${arm64_zip}" '
     . as $m
     | (.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
     and .homepage == "https://aimemory.sh"
@@ -112,11 +113,17 @@ check_scoop_manifest() {
     and (.architecture."64bit".hash | test("^[0-9a-f]{64}$"))
     and .autoupdate.architecture."64bit".url
       == "https://github.com/akitaonrails/ai-memory/releases/download/v$version/" + $zip
+    and .autoupdate.architecture.arm64.url
+      == "https://github.com/akitaonrails/ai-memory/releases/download/v$version/" + $arm64_zip
     and .autoupdate.hash.url == "$url.sha256"
   ' "${manifest}" >/dev/null \
     || fail "${manifest} does not match the release's Windows zip or Scoop's manifest fields"
-  grep -Fq "RELEASE_ARTIFACT: ${zip%.zip}" .github/workflows/windows-release.yml \
-    || fail "windows-release.yml no longer builds ${zip}, which ${manifest} installs"
+  grep -Fq 'RELEASE_ARTIFACT: ai-memory-windows-${{ inputs.arch }}' .github/workflows/windows-release.yml \
+    || fail "windows-release.yml no longer names its zip ai-memory-windows-<arch>, which ${manifest} installs"
+  grep -Fq "arch: [x86_64, aarch64]" .github/workflows/release.yml \
+    || fail "release.yml no longer builds both ${zip} and ${arm64_zip}, which ${manifest} installs"
+  grep -Fq "arm64=\"${arm64_zip}\"" .github/workflows/release.yml \
+    || fail "release.yml's scoop job no longer pins ${arm64_zip}"
   grep -Fq "uses: ./.github/workflows/windows-release.yml" .github/workflows/release.yml \
     || fail "release.yml no longer publishes the zip windows-release.yml builds"
 }
@@ -260,11 +267,29 @@ main() {
   cat >"${token_docker}" <<'FAKE'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${AI_MEMORY_DOCKER_TEST_LOG}"
-case "$*" in
-  *"--entrypoint /bin/sh"*)
+# The image has no shell (#3124): the wrapper creates a helper, copies the
+# volume's files out of it, and removes it.
+case "$1" in
+  create)
     [ -z "${AI_MEMORY_TEST_ENGINE_DOWN:-}" ] || exit 125
-    printf '%s\n' "${AI_MEMORY_TEST_VOLUME_TOKEN-VOLUME-ROOT-TOKEN}"
+    printf 'helper-id\n'
+    exit 0
     ;;
+  cp)
+    case "$2" in
+      helper-id:/data/config.toml)
+        printf '[auth]\nbearer_token_file = "auth-tokens/default"\n' >"$3"
+        ;;
+      helper-id:/data/auth-tokens/default)
+        [ -n "${AI_MEMORY_TEST_VOLUME_TOKEN-VOLUME-ROOT-TOKEN}" ] || exit 1
+        printf '%s\n' "${AI_MEMORY_TEST_VOLUME_TOKEN-VOLUME-ROOT-TOKEN}" >"$3"
+        ;;
+      *) exit 1 ;;
+    esac
+    exit 0
+    ;;
+esac
+case "$*" in
   *" uninstall "* | *" uninstall")
     [ -z "${AI_MEMORY_TEST_UNINSTALL_FAIL:-}" ] || exit 3
     ;;
@@ -310,7 +335,14 @@ FAKE
     AI_MEMORY_DOCKER="${token_docker}" AI_MEMORY_NATIVE_BIN="${token_native}" \
     AI_MEMORY_DOCKER_TEST_LOG="${token_docker_log}" AI_MEMORY_WRAPPER_TEST_LOG="${token_log}" \
     bin/ai-memory install-hooks --agent claude-code --apply
-  assert_contains "${token_docker_log}" "-v ai-memory-data:/data:ro"
+  assert_contains "${token_docker_log}" "create -v ai-memory-data:/data:ro"
+  assert_contains "${token_docker_log}" "rm -f helper-id"
+  if grep -Fq -- "--entrypoint" "${token_docker_log}"; then
+    fail "the volume token refresh must not need a shell in the distroless image"
+  fi
+  if find "${token_home}" -name '.server-token.*' | grep -q .; then
+    fail "the volume token refresh left its staging directory behind"
+  fi
 
   # Control: a bind-mounted data dir is read directly by the native client;
   # the wrapper neither asks the container nor sets a token file.

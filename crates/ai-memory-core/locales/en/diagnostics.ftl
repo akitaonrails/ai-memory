@@ -178,7 +178,7 @@ diag-could-not-locate-for-omp = could not locate $HOME for ~/.omp
 diag-could-not-locate-for-pi-agent-extensions = could not locate $HOME for ~/.pi/agent/extensions
 diag-could-not-locate-for-kimi-code-config = could not locate $HOME for ~/.kimi-code/config.toml
 diag-could-not-locate-for-kiro = could not locate $HOME for ~/.kiro
-diag-could-not-persist-the-hook-auth-token = could not persist the hook auth token under { $value0 }; refusing to embed it in the project-local .claude/settings.local.json instead. Install with a writable host data dir (e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for the docker wrapper) or a native `ai-memory` binary, or use `--scope global`
+diag-could-not-persist-the-hook-auth-token = could not persist the hook auth token under { $value0 }; refusing to embed it in the project-local { $value1 } instead. Install with a writable host data dir (e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for the docker wrapper) or a native `ai-memory` binary, or use `--scope global`
 diag-creating-data-dir = creating data dir { $value0 }
 diag-as-user-requires-auth-token-issue-one = --as-user '{ $user }' requires --auth-token (issue one with `ai-memory api-key add --username { $user } --label <label>`)
 diag-is-not-auto-wired-by-ai-memory = { $value0 } is not auto-wired by `ai-memory run`

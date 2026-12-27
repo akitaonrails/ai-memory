@@ -10,12 +10,14 @@
 //! tolerant (see its doc comment) and does not catch this, so callers must
 //! sanitize the raw model path themselves before constructing a `PagePath`.
 
+use ai_memory_core::Sanitizer;
 /// Filename characters Windows refuses, mirroring
 /// `ai_memory_core::ids`'s reserved-char set, plus `\` — `PagePath::new`
 /// already rejects a literal backslash anywhere in the raw path (it reads as
 /// a separator), so a component containing one must be cleaned before
 /// `PagePath::new` ever sees it, not after.
 use ai_memory_core::ids::is_dos_device_name;
+use sha2::{Digest, Sha256};
 
 pub(crate) const PATH_ILLEGAL_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
 
@@ -96,10 +98,146 @@ fn make_component_portable(segment: String) -> String {
     segment
 }
 
+/// Rename every segment of a model-produced page path that carries a
+/// credential ([`Sanitizer::path_carries_credential`]), so the page is still
+/// written under a name that carries none.
+///
+/// `Wiki::apply_batch` refuses a new page at such a path, and one refused
+/// entry aborts the whole batch on every retry: the #847/#848 class
+/// [`slugify_page_path`] exists for. Run it on the raw slug, before
+/// `PagePath::new` or `ensure_portable`, whose errors repeat the path.
+///
+/// A carrying segment becomes `redacted-` and 8 hex digits of a SHA-256 over
+/// the renamed path before it and the page's scrubbed title and body. Nothing
+/// of the secret goes in, so the name cannot confirm a guessed password
+/// offline, and the same page from a retried model output lands on the same
+/// name. Two pages share a name only when their directory, title and body
+/// all match, which is one page written twice. A page already stored at the original path is not updated
+/// through it, which is the point: the name stops spreading. Returns `None`
+/// when the path still carries a credential across segments, so the caller
+/// skips that one page.
+pub(crate) fn redact_credential_segments(
+    path: &str,
+    title: &str,
+    body: &str,
+    sanitizer: &Sanitizer,
+) -> Option<String> {
+    if !sanitizer.path_carries_credential(path) {
+        return Some(path.to_owned());
+    }
+    let page = Sha256::new()
+        .chain_update(sanitizer.scrub(title).as_bytes())
+        .chain_update(b"\0")
+        .chain_update(sanitizer.scrub(body).as_bytes())
+        .finalize();
+    let segments: Vec<&str> = path.split('/').collect();
+    let last = segments.len() - 1;
+    let mut renamed: Vec<String> = Vec::with_capacity(segments.len());
+    for (index, segment) in segments.iter().enumerate() {
+        if !sanitizer.path_carries_credential(segment) {
+            renamed.push((*segment).to_owned());
+            continue;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"ai-memory redacted page path\0");
+        hasher.update(renamed.join("/").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(page);
+        let digest = hasher.finalize();
+        let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+        let extension = if index == last { ".md" } else { "" };
+        renamed.push(format!("redacted-{short}{extension}"));
+    }
+    let renamed = renamed.join("/");
+    (!sanitizer.path_carries_credential(&renamed)).then_some(renamed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::slugify_page_path;
+    use super::{redact_credential_segments, slugify_page_path};
+    use ai_memory_core::Sanitizer;
     use ai_memory_core::ids::PagePath;
+
+    #[test]
+    fn redact_credential_segments_renames_only_the_carrying_segment() {
+        let sanitizer = Sanitizer::builtin();
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let renamed =
+            redact_credential_segments(&format!("decisions/{key}.md"), "Title", "body", &sanitizer)
+                .unwrap();
+        assert!(renamed.starts_with("decisions/redacted-"), "{renamed}");
+        assert!(
+            renamed.ends_with(".md") && !renamed.contains(key),
+            "{renamed}"
+        );
+        assert!(
+            PagePath::new(renamed.as_str())
+                .unwrap()
+                .ensure_portable()
+                .is_ok()
+        );
+
+        let dir =
+            redact_credential_segments(&format!("{key}/notes.md"), "Title", "body", &sanitizer)
+                .unwrap();
+        assert!(
+            dir.starts_with("redacted-") && dir.ends_with("/notes.md"),
+            "{dir}"
+        );
+        assert!(!dir.ends_with(".md/notes.md"), "{dir}");
+
+        let clean = "decisions/claim_handoff_before_starting_work_in_parallel.md";
+        assert_eq!(
+            redact_credential_segments(clean, "Title", "body", &sanitizer).as_deref(),
+            Some(clean)
+        );
+    }
+
+    /// The renamed segment must not be derived from the secret: a reader of
+    /// the wiki or its git history could otherwise confirm a guessed
+    /// low-entropy password offline. It is the page's, so a retried output
+    /// lands on the same name and a different page on another.
+    #[test]
+    fn redacted_segment_name_depends_on_the_page_not_the_secret() {
+        let sanitizer = Sanitizer::builtin();
+        let name = |path: &str, title: &str| {
+            redact_credential_segments(path, title, "same body", &sanitizer).unwrap()
+        };
+        let first = name("notes/DB_PASSWORD=hunter22.md", "Database access");
+        assert!(first.starts_with("notes/redacted-"), "{first}");
+        assert_eq!(
+            first,
+            name("notes/DB_PASSWORD=correct-horse9.md", "Database access")
+        );
+        assert_eq!(
+            first,
+            name("notes/DB_PASSWORD=hunter22.md", "Database access")
+        );
+        assert_ne!(first, name("notes/DB_PASSWORD=hunter22.md", "Cache access"));
+        assert_ne!(
+            first,
+            name("gotchas/DB_PASSWORD=hunter22.md", "Database access")
+        );
+        // A secret in the title does not reach the name either.
+        assert_eq!(
+            name(
+                "notes/DB_PASSWORD=hunter22.md",
+                "DB_PASSWORD=hunter22 rotation"
+            ),
+            name(
+                "notes/DB_PASSWORD=hunter22.md",
+                "DB_PASSWORD=other999 rotation"
+            ),
+        );
+        // Two pages with one title in one directory keep distinct names when
+        // their bodies differ, so neither is lost to the other.
+        let body = |body: &str| {
+            redact_credential_segments("notes/DB_PASSWORD=hunter22.md", "Same", body, &sanitizer)
+                .unwrap()
+        };
+        assert_ne!(body("first page"), body("second page"));
+        assert_eq!(body("first page"), body("first page"));
+    }
 
     #[test]
     fn slugify_page_path_repairs_trailing_and_dos_device_components() {

@@ -23,7 +23,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $script = if ($InstallerPath) { (Resolve-Path -LiteralPath $InstallerPath).Path } else { Join-Path $root 'install.ps1' }
-$asset = 'ai-memory-windows-x86_64.zip'
+# install.ps1 picks the zip for the machine's architecture.
+$hostArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$asset = if ($hostArch -eq 'ARM64') { 'ai-memory-windows-aarch64.zip' } else { 'ai-memory-windows-x86_64.zip' }
 $testParent = if ($TestRoot) { (Resolve-Path -LiteralPath $TestRoot).Path } else { [IO.Path]::GetTempPath() }
 # Exercise paths with spaces in the HTTP fixture and both installer shells.
 $tmp = Join-Path $testParent ("ai-memory install-ps1-" + [Guid]::NewGuid().ToString('N'))

@@ -509,6 +509,7 @@ async function main() {
       await until(async()=> (await (await request('/web/w/investigation/app')).text()).includes('Captured calls</span><strong>57</strong>'),'Context fixture never reached storage');
       for(const [from,untilTime,count] of [
         [rows[0].context.recorded_at,rows[1].context.recorded_at,1],
+        ['2026-10-01T12:00:00.123455999Z','2026-10-01T12:00:00.123456001Z',1],
         ['2026-10-01T12:00:00.123Z','2026-10-01T12:00:00.124Z',2],
       ]) {
         await cdp.goto(href+'?tab=tokens&calls_from='+from+'&calls_until='+untilTime,'#token-usage');

@@ -53,12 +53,12 @@ async fn the_sweep_deletes_expired_inbox_mail_and_a_dry_run_only_counts_it() {
         .unwrap();
     store
         .writer
-        .insert_message(notice((ws, a), (ws, b), true))
+        .insert_message(sanitized(notice((ws, a), (ws, b), true)))
         .await
         .unwrap();
     store
         .writer
-        .insert_message(notice((ws, a), (ws, b), false))
+        .insert_message(sanitized(notice((ws, a), (ws, b), false)))
         .await
         .unwrap();
     rusqlite::Connection::open(store.db_path())
@@ -97,4 +97,9 @@ async fn the_sweep_deletes_expired_inbox_mail_and_a_dry_run_only_counts_it() {
         .unwrap();
     assert_eq!(real.expired_messages, 1);
     assert_eq!(rows(), 1, "only the message without an expiry is left");
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

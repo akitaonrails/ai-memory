@@ -464,7 +464,7 @@ async fn idle_end_reopens_the_handoff_a_lifecycle_only_session_claimed() {
     .await;
     let handoff = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: None,
@@ -476,7 +476,7 @@ async fn idle_end_reopens_the_handoff_a_lifecycle_only_session_claimed() {
             next_steps: Vec::new(),
             files_touched: Vec::new(),
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
     assert!(
@@ -1510,7 +1510,7 @@ async fn idle_end_lifecycle_only_refuses_a_foreign_scope_candidate() {
     .await;
     let handoff = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: None,
@@ -1522,7 +1522,7 @@ async fn idle_end_lifecycle_only_refuses_a_foreign_scope_candidate() {
             next_steps: Vec::new(),
             files_touched: Vec::new(),
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
     assert!(
@@ -1925,7 +1925,7 @@ async fn idle_end_lifecycle_only_refuses_an_already_ended_session_with_control()
     ) -> HandoffId {
         let handoff = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -1937,7 +1937,7 @@ async fn idle_end_lifecycle_only_refuses_an_already_ended_session_with_control()
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         assert!(
@@ -2068,4 +2068,9 @@ async fn idle_end_lifecycle_only_refuses_an_already_ended_session_with_control()
         "the audit row is the control's: {}",
         audits[0].detail
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

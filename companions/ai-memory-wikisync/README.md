@@ -201,13 +201,13 @@ Safety rules:
   or the number in `tags: [db, 2026]`, or replace `type: [Decision, ADR]`
   and `title: 2026`, even if you only edited the body. Sync also protects
   an entire YAML block containing a list or a non-null scalar.
-  If the server file declares a `tier` that differs from the indexed tier,
-  sync refuses the import until they agree. For example, a file with
-  `tier: 1` can still have `semantic` in the index after a failed reindex.
-  You can still change a valid tier in Git. Sync refuses an import that
-  would replace an explicit OKF `type` with the path family's
-  default, such as changing a `Terminology` page under `notes/` to `Note`.
-  These pages still export.
+  If the server file declares a `tier` or a boolean `pinned` value that
+  differs from the index, sync refuses the import until they agree.
+  After a failed reindex, a file with `tier: 1` can still have `semantic`
+  in the index. You can still change a valid tier or pin in Git.
+  Sync also refuses an import that would replace an explicit OKF `type`
+  with the path family's default, such as changing a `Terminology` page
+  under `notes/` to `Note`. These pages still export.
 - **Every write is conditional.** Each import carries the page version the
   plan classified (`expected_page_id`), or `create_only` for a new page, and
   each delete carries the version too. An edited repository file triggers a
@@ -239,9 +239,10 @@ Safety rules:
   repository delete even if only unexported metadata changed. Pages gone
   from both sides drop out of the state.
 - **Delete safety.** More than `--max-deletes` deletes (default 10) refuses
-  the whole run. A pinned server page is never deleted unless `--prefer repo`
-  is given. A file is deleted only through the same path checks as a write
-  (no symlinked file or directory, nothing outside `--dest`) and only if it
+  the whole run. A pin in the server's wiki file or index blocks deletion
+  unless you pass `--prefer repo`. A file is deleted only through the
+  same path checks as a write (no symlinked file or directory, nothing
+  outside `--dest`) and only if it
   still holds the bytes the plan classified. Before deleting a server page,
   the tool rechecks that its repository file is still absent. A file restored
   during planning keeps the server page and baseline, even with `--prefer repo`;

@@ -234,7 +234,8 @@ executable paths remain valid.
 Use this when the agent CLI runs as a native Windows process and you want
 the fast native hook path **without** installing a Rust toolchain or
 Docker. Each tagged release publishes
-`ai-memory-windows-x86_64.zip` (see the repo's Releases page).
+`ai-memory-windows-x86_64.zip` and, from 3.9.0, `ai-memory-windows-aarch64.zip`
+for Windows on Arm (see the repo's Releases page).
 
 The quickest path is two commands in PowerShell, neither needing
 administrator rights:
@@ -288,8 +289,10 @@ To do the same by hand:
 # wherever ai-memory.exe lives).
 $Dest = "$env:LOCALAPPDATA\Programs\ai-memory"
 New-Item -ItemType Directory -Force $Dest | Out-Null
+# ai-memory-windows-aarch64.zip on Windows on Arm
+$Asset = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ai-memory-windows-aarch64.zip' } else { 'ai-memory-windows-x86_64.zip' }
 Invoke-WebRequest `
-    -Uri "https://github.com/akitaonrails/ai-memory/releases/latest/download/ai-memory-windows-x86_64.zip" `
+    -Uri "https://github.com/akitaonrails/ai-memory/releases/latest/download/$Asset" `
     -OutFile "$env:TEMP\ai-memory.zip"
 Expand-Archive "$env:TEMP\ai-memory.zip" -DestinationPath $Dest -Force
 Get-ChildItem "$Dest\ai-memory.exe" | Unblock-File
@@ -324,8 +327,8 @@ ai-memory upgrade --version v2.3.2
 ai-memory upgrade --force
 ```
 
-That downloads `ai-memory-windows-x86_64.zip` + `.sha256`, verifies the
-checksum, replaces `ai-memory.exe` via rename-aside (Windows cannot overwrite
+That downloads the `ai-memory-windows-<arch>.zip` matching the running
+`ai-memory.exe` + `.sha256`, verifies the checksum, replaces `ai-memory.exe` via rename-aside (Windows cannot overwrite
 a running image), refreshes a sibling `hooks/` tree when present, then
 re-stages hooks for agents already under the data-dir hooks tree. It also
 re-renders existing ai-memory-owned OpenCode, OpenCode 2, OMP, Pi, and OpenClaw
@@ -334,6 +337,19 @@ default or active-profile paths; absent and user-owned files are left untouched.
 Keep the manual zip download above as a
 fallback if the install directory is not writable (for example under Program
 Files).
+
+Before 3.9.0, Windows on Arm installs got the x86_64 build, which Windows 11
+runs under emulation, and `ai-memory upgrade` keeps such an install on the
+x86_64 zip because it picks the zip for the architecture it was built for.
+The two zips differ only in `ai-memory.exe`, so moving to the native build
+loses nothing: download and verify `ai-memory-windows-aarch64.zip` as above,
+rename the installed `ai-memory.exe` to `ai-memory.exe.old` (Windows allows
+renaming a running image, which is what `upgrade` does), copy the zip's
+`ai-memory.exe` in its place, then sign out and back in so the logon entry
+starts the native server. A Scoop install keeps the architecture it was
+installed with; `scoop uninstall ai-memory` followed by
+`scoop install ai-memory` installs the ARM64 build and leaves the data
+directory alone.
 
 The zip mirrors the Linux release tarball, minus the Linux-only service
 assets: it contains `ai-memory.exe`, the full `hooks/` bundle (`.ps1` +
@@ -363,7 +379,7 @@ A signed file shows its publisher in `Get-AuthenticodeSignature`; an unsigned
 one has none. For any release you can check that the zip is the one the release published:
 
 ```powershell
-$Zip = "$env:TEMP\ai-memory.zip"   # the ai-memory-windows-x86_64.zip you installed from
+$Zip = "$env:TEMP\ai-memory.zip"   # the ai-memory-windows-<arch>.zip you installed from
 Invoke-WebRequest `
     -Uri "https://github.com/akitaonrails/ai-memory/releases/download/<tag>/ai-memory-windows-x86_64.zip.sha256" `
     -OutFile "$Zip.sha256"
@@ -971,7 +987,7 @@ from what the repository actually ships today.
 
 - **Native `ai-memory upgrade` path: done.** `ai-memory upgrade` upgrades a
   writable native install in place (#801, #802): it verifies the
-  `ai-memory-windows-x86_64.zip` checksum, replaces `ai-memory.exe` by
+  `ai-memory-windows-<arch>.zip` checksum, replaces `ai-memory.exe` by
   rename-aside, refreshes a sibling `hooks/` tree, and re-stages installed
   hooks (see Scenario C). A non-writable prefix (for example under Program
   Files) still upgrades through the manual download/extract sequence.

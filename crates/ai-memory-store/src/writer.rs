@@ -12,9 +12,10 @@ use std::thread::{self, JoinHandle};
 
 use ai_memory_core::{
     AgentKind, AgentMessage, ApiCredentialId, Handoff, HandoffAcceptance, HandoffId, IdentityKey,
-    ManagedRunId, MessageClaim, MessageId, NewAgentMessage, NewHandoff, NewObservation, NewPage,
-    NewSession, NewSessionUsage, NewUser, ObservationId, OwnerFilter, PageId, PagePath, ProjectId,
-    Sanitized, SessionDisplayName, SessionId, UserId, UserRole, WorkspaceId,
+    ManagedRunId, MessageClaim, MessageEdit, MessageId, NewAgentMessage, NewHandoff,
+    NewObservation, NewPage, NewSession, NewSessionUsage, NewUser, ObservationId, OwnerFilter,
+    PageId, PagePath, ProjectId, Sanitized, SessionDisplayName, SessionId, UserId, UserRole,
+    WorkspaceId,
 };
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
@@ -705,6 +706,20 @@ pub(crate) enum WriteCmd {
         /// Whether to reclaim the freed bytes afterwards (`VACUUM`).
         compaction: crate::ops::Compaction,
         reply: oneshot::Sender<StoreResult<crate::ops::ReclaimLedgerVersionsSummary>>,
+    },
+    /// Apply one scanned batch of a stored-text redaction (#3279), each row
+    /// conditional on still holding what was scanned. See
+    /// [`crate::redact::redact_stored_apply`].
+    RedactStoredApply {
+        plan: crate::redact::RedactPlan,
+        reply: oneshot::Sender<StoreResult<u64>>,
+    },
+    /// Record one applied redaction run in the audit log. See
+    /// [`crate::redact::record_redact_run`].
+    RecordRedactRun {
+        scope: Option<(WorkspaceId, ProjectId)>,
+        detail: String,
+        reply: oneshot::Sender<StoreResult<()>>,
     },
     /// Delete a workspace row (its `workspace_id` FKs cascade projects/pages/
     /// sessions/…). Refused when non-empty unless `force`.
@@ -2086,13 +2101,13 @@ impl WriterHandle {
         &self,
         session_id: SessionId,
         summary_page_id: Option<PageId>,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
     ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EndSessionWithHandoff {
             session_id,
             summary_page_id,
-            handoff,
+            handoff: handoff.into_inner(),
             reply: tx,
         })
         .await?;
@@ -2376,14 +2391,14 @@ impl WriterHandle {
         &self,
         admitted: AdmittedSession,
         summary_page_id: Option<PageId>,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
         occurred_at: Option<i64>,
     ) -> StoreResult<Option<HandoffId>> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EndAdmittedSessionWithHandoff {
             admitted,
             summary_page_id,
-            handoff,
+            handoff: handoff.into_inner(),
             occurred_at,
             reply: tx,
         })
@@ -2605,10 +2620,13 @@ impl WriterHandle {
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
-    pub async fn insert_handoff(&self, handoff: NewHandoff) -> StoreResult<HandoffId> {
+    pub async fn insert_handoff(&self, handoff: Sanitized<NewHandoff>) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertHandoff { handoff, reply: tx })
-            .await?;
+        self.send(WriteCmd::InsertHandoff {
+            handoff: handoff.into_inner(),
+            reply: tx,
+        })
+        .await?;
         self.recv(rx).await?
     }
 
@@ -2620,12 +2638,12 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn insert_manual_handoff(
         &self,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
         scope_inferred: bool,
     ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::InsertManualHandoff {
-            handoff,
+            handoff: handoff.into_inner(),
             scope_inferred,
             reply: tx,
         })
@@ -2641,11 +2659,14 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn checkpoint_session_handoff(
         &self,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
     ) -> StoreResult<Option<HandoffId>> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::CheckpointSessionHandoff { handoff, reply: tx })
-            .await?;
+        self.send(WriteCmd::CheckpointSessionHandoff {
+            handoff: handoff.into_inner(),
+            reply: tx,
+        })
+        .await?;
         self.recv(rx).await?
     }
 
@@ -2760,10 +2781,13 @@ impl WriterHandle {
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
-    pub async fn insert_message(&self, message: NewAgentMessage) -> StoreResult<MessageId> {
+    pub async fn insert_message(
+        &self,
+        message: Sanitized<NewAgentMessage>,
+    ) -> StoreResult<MessageId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::InsertMessage {
-            message,
+            message: message.into_inner(),
             capacity: self.inbox_capacity,
             reply: tx,
         })
@@ -2829,14 +2853,17 @@ impl WriterHandle {
         to_workspace_id: WorkspaceId,
         to_project_id: ProjectId,
         message_id: MessageId,
-        replacement: Option<(Option<String>, String)>,
+        replacement: Option<Sanitized<MessageEdit>>,
     ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::FinishMessageEdit {
             to_workspace_id,
             to_project_id,
             message_id,
-            replacement,
+            replacement: replacement.map(|edit| {
+                let edit = edit.into_inner();
+                (edit.subject, edit.body)
+            }),
             reply: tx,
         })
         .await?;
@@ -3564,6 +3591,38 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
+        self.recv(rx).await?
+    }
+    /// Record one applied redaction run in the audit log (#3279). The
+    /// detail must never carry the value or `allow_text`.
+    ///
+    /// # Errors
+    /// Propagates SQL errors or [`StoreError::WriterClosed`].
+    pub async fn record_redact_run(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        detail: String,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RecordRedactRun {
+            scope,
+            detail,
+            reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
+    }
+
+    /// Apply one batch [`crate::ReaderPool::redact_stored_scan`] planned
+    /// (#3279) in one transaction, and return the rows skipped because they
+    /// changed after the scan.
+    ///
+    /// # Errors
+    /// Propagates SQL errors or [`StoreError::WriterClosed`].
+    pub async fn redact_stored_apply(&self, plan: crate::redact::RedactPlan) -> StoreResult<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RedactStoredApply { plan, reply: tx })
+            .await?;
         self.recv(rx).await?
     }
 
@@ -6503,6 +6562,23 @@ fn worker_loop(
             WriteCmd::Compact { reply } => {
                 let result = ops::compact(&mut conn);
                 send_or_warn(reply, result, "compact");
+            }
+            WriteCmd::RecordRedactRun {
+                scope,
+                detail,
+                reply,
+            } => {
+                let result = crate::redact::record_redact_run(&conn, scope, &detail);
+                send_or_warn(reply, result, "record_redact_run");
+            }
+            WriteCmd::RedactStoredApply { plan, reply } => {
+                let result = (|| {
+                    let tx = conn.transaction()?;
+                    let skipped = crate::redact::redact_stored_apply(&tx, &plan)?;
+                    tx.commit()?;
+                    Ok(skipped)
+                })();
+                send_or_warn(reply, result, "redact_stored_apply");
             }
             WriteCmd::ReclaimLedgerVersions {
                 dry_run,

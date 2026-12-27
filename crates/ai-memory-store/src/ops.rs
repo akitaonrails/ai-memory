@@ -2129,7 +2129,7 @@ fn has_backfill_watermarks_table(conn: &Connection) -> StoreResult<bool> {
     Ok(exists)
 }
 
-fn load_backfill_watermark(conn: &Connection, name: &str) -> StoreResult<Option<i64>> {
+pub(crate) fn load_backfill_watermark(conn: &Connection, name: &str) -> StoreResult<Option<i64>> {
     if !has_backfill_watermarks_table(conn)? {
         return Ok(None);
     }
@@ -2258,7 +2258,7 @@ pub(crate) fn backfill_cjk_indexes_in_batches(
     Ok(summary)
 }
 
-fn index_page_cjk(
+pub(crate) fn index_page_cjk(
     conn: &Connection,
     rowid: i64,
     title: &str,
@@ -2277,7 +2277,7 @@ fn index_page_cjk(
     finish_cjk_index_write(result)
 }
 
-fn index_observation_cjk(
+pub(crate) fn index_observation_cjk(
     conn: &Connection,
     rowid: i64,
     title: &str,
