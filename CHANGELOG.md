@@ -87,6 +87,18 @@ version in [`docs/changelog/`](docs/changelog/):
   `org/भारत`. The plugin now names projects with the same Unicode rules as
   the server. (#3340)
 
+- Fixed `ai-memory-importer` using headings inside HTML comments as
+  page titles when importing OMC wikis and agentmemory vaults. Existing
+  pages keep their stored titles. (#3341)
+
+- Fixed missing backlinks for Markdown reference links and inline links
+  split across lines. The web view already opened these links. The server
+  refreshes the index for existing pages once on startup. (#3343)
+
+- Fixed Codex session totals stopping at the live batch limit or coming
+  from a different copy of the rollout. The native hook now reads the
+  cumulative totals from the file named by the session-end event. (#3345)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
