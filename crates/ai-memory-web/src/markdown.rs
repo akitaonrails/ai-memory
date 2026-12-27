@@ -497,19 +497,23 @@ impl<'a, I: Iterator<Item = Event<'a>>> HeadingIdAssigner<'a, I> {
         // pulldown-cmark uses the label for both the definition ID and the
         // reference href. Reserve all headings and original labels first so
         // renaming a note cannot take another note's target.
-        let mut labels = Vec::new();
+        // Lookup needs a set, but the first definition in source order
+        // still wins when several labels differ only in case.
+        let mut labels = HashSet::new();
+        let mut ordered = Vec::new();
         for event in &events {
             if let Event::Start(Tag::FootnoteDefinition(name)) = event
-                && !labels.contains(name)
+                && labels.insert(name.clone())
             {
-                labels.push(name.clone());
+                ordered.push(name);
             }
         }
         if labels.is_empty() {
             return events;
         }
-        let colliding = labels
+        let colliding = ordered
             .iter()
+            .copied()
             .filter(|name| !self.slugger.seen.insert(name.to_string()))
             .cloned()
             .collect::<Vec<_>>();
@@ -524,7 +528,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> HeadingIdAssigner<'a, I> {
         // but keeps the reference's own spelling, so `[^Note]` would link to
         // `#Note` while the definition is `note`.
         let mut folded = HashMap::new();
-        for name in &labels {
+        for name in ordered {
             let id = renamed.get(name).unwrap_or(name);
             folded
                 .entry(name.to_lowercase())
@@ -2003,6 +2007,23 @@ mod tests {
                 )),
                 "{html}"
             );
+        }
+    }
+
+    #[test]
+    fn footnotes_prefer_exact_spelling_then_the_first_definition() {
+        for (definitions, first) in [
+            ("[^Note]: A\n\n[^note]: B", "Note"),
+            ("[^note]: B\n\n[^Note]: A", "note-1"),
+        ] {
+            let body = format!("## Note\n\nSee[^NOTE][^Note][^note].\n\n{definitions}");
+            let html = render(&body, "default", "scratch");
+            let targets: Vec<_> = html
+                .split(r##"class="footnote-reference"><a href="#"##)
+                .skip(1)
+                .map(|link| link.split('"').next().unwrap())
+                .collect();
+            assert_eq!(targets, [first, "Note", "note-1"], "{html}");
         }
     }
 

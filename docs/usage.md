@@ -972,7 +972,9 @@ does; its own URL still opens it. The search on a project page ranks with
 the same hybrid ranker as `memory_query` for that project, and its "Explain
 ranking" box shows each hit's stream ranks, RRF contributions, authority and rerank score, plus the per-stream timings.
 When a footnote label matches a heading's anchor, the heading keeps its
-anchor and the numbered footnote links jump to the definition.
+anchor and the numbered footnote links jump to the definition. A reference
+uses the exact spelling of a label when available. Otherwise it links to
+the first definition that matches when case is ignored.
 
 Root also gets `/web/workstreams`: a bounded, attention-first overview of
 managed workstreams across projects. It derives `active`, `interrupted`,
