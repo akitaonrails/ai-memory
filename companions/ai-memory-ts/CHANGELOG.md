@@ -60,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Stopped `pages.update` from erasing scalar or list frontmatter during a
+  body edit. It now raises `ProtocolError` before calling the change function.
+
 - `pages.update` now refuses to drop a supported metadata field whose value
   has an incompatible type. A body edit could erase every tag when a YAML
   list included a number. The caller can replace or clear the field explicitly. (#3228)

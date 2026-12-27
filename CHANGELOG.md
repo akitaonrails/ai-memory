@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped the TypeScript SDK's `pages.update` from erasing a whole YAML
+  frontmatter block when a page started with a scalar or list. The SDK
+  now refuses the update before calling the change function.
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
