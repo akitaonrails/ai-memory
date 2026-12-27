@@ -1651,6 +1651,32 @@ async fn sync_creates_new_repo_pages_only_with_frontmatter() {
 }
 
 #[tokio::test]
+async fn sync_refuses_an_unknown_tier_before_importing_any_page() {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![])).await;
+    let (_tmp, dest) = temp_dest();
+    fs::create_dir_all(dest.join("decisions")).unwrap();
+    fs::write(
+        dest.join("decisions/a.md"),
+        "---\ntier: working\n---\n# A\n",
+    )
+    .unwrap();
+    let second = dest.join("decisions/b.md");
+    fs::write(&second, "---\ntier: procedual\n---\n# B\n").unwrap();
+
+    let args = sync_args(addr, &dest, None);
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Blocked);
+    let err = sync(addr, &dest).await.expect_err("unknown tier");
+    assert!(err.to_string().contains("refused"), "{err}");
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+
+    fs::write(&second, "---\ntier: \"procedural\"\n---\n# B\n").unwrap();
+    sync(addr, &dest).await.expect("corrected tier");
+    assert_eq!(fixture.page("decisions/a.md").unwrap().tier, "working");
+    assert_eq!(fixture.page("decisions/b.md").unwrap().tier, "procedural");
+}
+
+#[tokio::test]
 async fn sync_protects_wiki_edits_before_the_index_gets_a_new_version_id() {
     for delete in [false, true] {
         let mut page = decision();

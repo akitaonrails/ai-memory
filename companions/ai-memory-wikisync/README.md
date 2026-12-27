@@ -195,6 +195,9 @@ Safety rules:
   (a conflict, an invalid file) blocks the whole batch.
 - **Frontmatter is required to import.** A file without it would clear the
   page's title, tags and pin on the server, so it is refused.
+  If you set `tier`, use `working`, `episodic`, `semantic` (the default),
+  or `procedural`. An unknown tier blocks the batch during planning and
+  makes `sync --check` exit with code 4.
 - **Metadata the write cannot carry is protected.** A server page with any
   frontmatter key other than `title`, `tier`, `pinned`, `tags`, `type`,
   `generated` and `last_modified_by` (a consolidated page's `summary` or
