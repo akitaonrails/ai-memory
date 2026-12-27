@@ -145,7 +145,7 @@ compaction holds the slot, `free_pages` is reported.
 | `retrieval_history`, `retrieval_history_hits`, `query_page_signals` | `query`, `notice`, `filters`; `explanation`; `query_text` | in place, writer batch |
 | `audit_log` | `detail` | in place, writer batch |
 | `profile_candidates` | `statement`, `quote`, `applies_to` | in place, writer batch |
-| `auto_improve_runs`, `_proposals`, `_proposal_events`, `_rejections`, `_scheduler_claims` | summaries, warnings, bodies, titles, rationales, evidence, patches, decision reasons, event details, last errors | in place, writer batch; `body_sha256` recomputed |
+| `auto_improve_runs`, `_proposals`, `_proposal_events`, `_rejections`, `_scheduler_claims` | summaries, warnings, eval results, bodies, titles, rationales, evidence, patches, decision reasons, event details, last errors | in place, writer batch; `body_sha256` recomputed |
 | `session_consolidation_jobs`, `consolidation_chunk_progress`, `bootstrap_chunk_progress` | `last_error`; `extraction_json`; `pages_json`, `rationale` | in place, writer batch |
 | `page_feedback`, `page_embed_failures` | `reason`; `detail` | in place, writer batch |
 | live pages (`is_latest = 1`) | markdown file and row | `Wiki::write_page_if` |

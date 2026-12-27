@@ -57,8 +57,9 @@ pub enum RedactTable {
     AuditLog,
     /// `profile_candidates.statement`, `quote` and `applies_to`.
     ProfileCandidates,
-    /// `auto_improve_runs.summary`, `warnings_json` and
-    /// `rejected_candidates_json`.
+    /// `auto_improve_runs.summary`, `warnings_json`,
+    /// `rejected_candidates_json` and `config_json`, whose eval results
+    /// carry eval command output.
     AutoImproveRuns,
     /// The text of every auto-improve proposal, pending or decided. The
     /// caller re-renders a pending proposal's sidecar file from the row.
@@ -468,6 +469,7 @@ const AUTO_IMPROVE_RUNS: Spec = Spec {
             Column::Text("summary"),
             Column::Json("warnings_json"),
             Column::Json("rejected_candidates_json"),
+            Column::Json("config_json"),
         ],
     )
 };
