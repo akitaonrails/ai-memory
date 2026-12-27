@@ -9198,28 +9198,31 @@ impl AiMemoryServer {
         } else {
             ai_memory_core::OwnerFilter::for_actor_context(&crate::actor::actor_from_parts(&parts))
         };
-        let handoff = self
-            .reader
-            .handoff_by_id_in_scope(ws, proj, handoff_id, cancel_owner_filter.clone())
-            .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?
-            .ok_or_else(|| {
-                // A well-formed id that resolves to nothing is caller input,
-                // like the malformed id above: the lookup succeeded and found
-                // no row. -32603 reads as "retry" and sends a client back with
-                // the same id. The message is deliberately the same for an
-                // absent id and another operator's, so the class must not
-                // distinguish them either.
-                McpError::invalid_params(
-                    "handoff not found in the resolved project or not visible to this operator",
-                    None,
-                )
-            })?;
-        if handoff.lifecycle.state != HandoffState::Open {
+        let read_state = || async {
+            self.reader
+                .handoff_by_id_in_scope(ws, proj, handoff_id, cancel_owner_filter.clone())
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map(|handoff| handoff.lifecycle.state)
+                .ok_or_else(|| {
+                    // A well-formed id that resolves to nothing is caller input,
+                    // like the malformed id above: the lookup succeeded and found
+                    // no row. -32603 reads as "retry" and sends a client back with
+                    // the same id. The message is deliberately the same for an
+                    // absent id and another operator's, so the class must not
+                    // distinguish them either.
+                    McpError::invalid_params(
+                        "handoff not found in the resolved project or not visible to this operator",
+                        None,
+                    )
+                })
+        };
+        let state = read_state().await?;
+        if state != HandoffState::Open {
             return ok_json(&serde_json::json!({
                 "handoff_id": handoff_id.to_string(),
                 "cancelled": false,
-                "state": handoff.lifecycle.state.as_str(),
+                "state": state.as_str(),
             }));
         }
         // Cancelling is scoped the same way as accepting: you can discard your
@@ -9228,22 +9231,25 @@ impl AiMemoryServer {
         // matches any reachable identity (renamed root_username, a stdio
         // caller, a departed teammate) stays cancellable instead of becoming
         // permanently stuck.
-        //
         let admission = self
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::HandoffCancel, &parts)
             .await?;
         let cancelled = self
             .writer_for(&parts, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
-            .cancel_handoff(handoff_id, ws, proj, cancel_owner_filter)
+            .cancel_handoff(handoff_id, ws, proj, cancel_owner_filter.clone())
             .await
             .map_err(Self::write_error)?;
-        if cancelled {
+        let state = if cancelled {
             self.notify_operation_observers(admission.as_ref());
-        }
+            HandoffState::Expired
+        } else {
+            // Another caller may have accepted or expired it during admission.
+            read_state().await?
+        };
         let result = serde_json::json!({
             "handoff_id": handoff_id.to_string(),
             "cancelled": cancelled,
-            "state": if cancelled { "expired" } else { "open" },
+            "state": state.as_str(),
         });
         ok_json(&result)
     }

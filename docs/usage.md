@@ -81,7 +81,9 @@ of being consumed by its creator's next model call.
 If an agent creates a handoff by mistake, cancel it immediately with
 `memory_handoff_cancel` and the `handoff_id` returned by
 `memory_handoff_begin`. Cancelling marks the handoff expired, so the next
-session-start hook will not consume stale context.
+session-start hook will not consume stale context. If another caller accepts or
+expires the handoff first, the cancel returns `cancelled: false` and the
+current `state` (`accepted` or `expired`).
 
 ### Offering instead of claiming at session start
 

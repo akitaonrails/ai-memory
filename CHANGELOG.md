@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `memory_handoff_cancel` reporting an open handoff when another
+  caller had already accepted or expired it during the request.
+
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
   and `allowlist`; it now uses the configured sanitizer. The store writer now
