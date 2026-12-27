@@ -946,13 +946,17 @@ async fn run_once_with_wiring(
     // 404/405 from a server older than /healthz.
     // Offline capture and recovery route by name, so ID selection requires
     // server confirmation before the harness can start.
-    let require_server = args.require_server || config.run.require_server || project_id.is_some();
+    let required = args.require_server || config.run.require_server;
+    let required_by_id = project_id.filter(|_| !required).map(|id| IdSelection {
+        id,
+        saved: args.project_id.is_none(),
+    });
     if let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await {
-        if require_server {
+        if required || required_by_id.is_some() {
             return Err(required_server_unreachable(
                 &endpoint,
                 probe_error,
-                project_id.is_some(),
+                required_by_id,
             ));
         }
         if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
@@ -2132,22 +2136,35 @@ struct DegradedLaunch<'a> {
 /// The `--require-server` failure for a launch whose health probe nothing
 /// answered. Fails closed with the same "the agent was not started" context
 /// the prepare request would add, but names the `/healthz` URL that was
-/// actually probed: the workstream route was never requested (#3335).
+/// actually probed: the workstream route was never requested (#3335). When
+/// the project ID alone made the server required, it names the ID and where
+/// it came from, since the same command without one launches offline (#3349).
 fn required_server_unreachable(
     endpoint: &ServerEndpoint,
     probe_error: UnreachableServer,
-    project_selected_by_id: bool,
+    required_by_id: Option<IdSelection>,
 ) -> anyhow::Error {
     let diagnosis = probe_error.into_diagnosis(endpoint);
-    let diagnosis = if project_selected_by_id {
-        diagnosis.context(
-            "the launch selects a project ID and requires a reachable server because \
-             offline recovery uses workspace and project names",
-        )
-    } else {
-        diagnosis
+    let diagnosis = match required_by_id {
+        None => diagnosis,
+        Some(IdSelection { id, saved: false }) => diagnosis.context(format!(
+            "--project-id {id} selects the project and requires a reachable server because \
+             offline recovery uses workspace and project names"
+        )),
+        Some(IdSelection { id, saved: true }) => diagnosis.context(format!(
+            "the checkout's saved binding selects project ID {id} and requires a reachable \
+             server because offline recovery uses workspace and project names"
+        )),
     };
     diagnosis.context("opening managed workstream; the agent was not started")
+}
+
+/// The project ID that alone made a launch require the server, and whether it
+/// came from the checkout's saved binding rather than `--project-id`.
+#[derive(Clone, Copy)]
+struct IdSelection {
+    id: ai_memory_core::ProjectId,
+    saved: bool,
 }
 
 /// Launch the harness without the server: warn loudly, do no server work at
@@ -12379,16 +12396,13 @@ mod tests {
             workspace: workspace.clone(),
             project: project.clone(),
         };
-        let assert_refused = |error: anyhow::Error| {
+        let assert_refused = |error: anyhow::Error, cause: &str| {
             let detail = format!("{error:#}");
             assert_eq!(
                 error.to_string(),
                 "opening managed workstream; the agent was not started"
             );
-            assert!(
-                detail.contains("the launch selects a project ID"),
-                "{detail}"
-            );
+            assert!(detail.contains(cause), "{detail}");
             assert!(
                 detail.contains("offline recovery uses workspace and project names"),
                 "{detail}"
@@ -12405,7 +12419,9 @@ mod tests {
         };
         let mut explicit = resume.clone();
         explicit.project_id = Some(scope.project_id);
-        assert_refused(run(explicit).await.unwrap_err());
+        let flag_id = scope.project_id;
+        let flag = format!("--project-id {flag_id} selects the project");
+        assert_refused(run(explicit).await.unwrap_err(), &flag);
 
         let fingerprints = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
         crate::commands::project_registry::record_project_binding(
@@ -12427,8 +12443,18 @@ mod tests {
         let mut new = resume.clone();
         new.native_args.clear();
         new.new_workstream = Some("separate".into());
-        assert_refused(run(resume.clone()).await.unwrap_err());
-        assert_refused(run(new).await.unwrap_err());
+        let saved = format!("the checkout's saved binding selects project ID {flag_id}");
+        assert_refused(run(resume.clone()).await.unwrap_err(), &saved);
+        assert_refused(run(new).await.unwrap_err(), &saved);
+
+        // An operator who already required the server gets the plain
+        // diagnosis: the ID is not why the launch stopped.
+        let mut strict = resume.clone();
+        strict.require_server = true;
+        let detail = format!("{:#}", run(strict).await.unwrap_err());
+        assert!(!detail.contains("project ID"), "{detail}");
+        assert!(detail.contains("the agent was not started"), "{detail}");
+        assert!(!captured.exists());
 
         resume.project = Some(project);
         assert_eq!(run(resume).await.unwrap(), 7);
@@ -12507,7 +12533,7 @@ mod tests {
         };
         let error = format!(
             "{:#}",
-            required_server_unreachable(&endpoint, probe_error, false)
+            required_server_unreachable(&endpoint, probe_error, None)
         );
 
         assert!(
