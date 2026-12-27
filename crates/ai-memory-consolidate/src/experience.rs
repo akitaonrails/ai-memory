@@ -331,6 +331,7 @@ pub async fn run_experience_review(
         workspace_id,
         project_id,
         &cfg.eval,
+        &cfg.sanitizer,
         &mut proposals,
         &mut rejected_candidates,
         &mut warnings,

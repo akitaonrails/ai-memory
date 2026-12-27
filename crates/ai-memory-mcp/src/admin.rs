@@ -3080,6 +3080,7 @@ async fn handle_auto_improve(
         max_rule_page_tokens: req.max_rule_page_tokens,
         max_procedure_page_tokens: req.max_procedure_page_tokens,
         eval: state.auto_improve_review_config.eval.clone(),
+        sanitizer: state.wiki.sanitizer().clone(),
         output_language: state.auto_improve_review_config.output_language.clone(),
     };
 
