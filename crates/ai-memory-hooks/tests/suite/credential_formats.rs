@@ -98,19 +98,24 @@ enum Carrier {
 }
 
 /// Vectors stored as they came when the result is kept as JSON, which escapes
-/// them once more. The first two already carry an escape, and the rules look
+/// them once more. The first three already carry an escape, and the rules look
 /// through one layer only. In the others a control character touches the
 /// credential: it reaches the sanitizer as the text `\u001b` or `\u0007`, so
 /// the control strip (#3346) never sees it. Listed so that the gap cannot grow
 /// unseen; drop an entry when the sanitizer learns to look through it.
-const NOT_FOUND_IN_JSON: [&str; 7] = [
+const NOT_FOUND_IN_JSON: [&str; 9] = [
     r"Bearer ABCDEFGHIJ\u200bBearer",
     r#"curl --user \"admin:"#,
+    // #3351's `.netrc` printed inside a JSON result: kept as JSON, its `\n`
+    // escapes are escaped a second time.
+    r#"{"stdout": "machine git.example.com\n  login ci"#,
     "deploy\u{1b}[0mAKIA",
     "id\u{7}AKIA",
     "cfg\u{1b}[1mDB_PASS=",
     "\u{1b}[1;2AKIA",
     "AKIAFAKE\u{1b}FAKE",
+    // #3351's `.netrc` `default` entry after an escape.
+    "word\u{1b}[0mdefault login",
 ];
 
 /// Send every vector in one session, end it, and read back everything stored.
@@ -201,13 +206,31 @@ async fn nothing_leaks_through(carrier: Carrier) {
     let values = every_stored_value(&tmp.path().join("db/memory.sqlite"));
     let leaks: Vec<String> = vectors
         .iter()
-        .filter_map(|(text, secret)| {
+        .enumerate()
+        .filter_map(|(n, (text, secret))| {
             // A result stored as JSON holds the secret escaped, if at all.
             let escaped = serde_json::to_string(secret).unwrap();
             let escaped = escaped.trim_matches('"');
+            let holds = |value: &str| value.contains(secret.as_str()) || value.contains(escaped);
+            // A secret that another vector keeps as plain text (`tail`) is
+            // looked for in this vector's own observation only.
+            let shared = vectors
+                .iter()
+                .any(|(other, _)| other != text && other.contains(secret.as_str()));
+            if shared {
+                let own = match carrier {
+                    Carrier::Prompt => format!("vector {n}: "),
+                    _ => format!("tool_call_id: toolu_{n}\n"),
+                };
+                let body = bodies.iter().find(|body| body.contains(&own));
+                assert!(body.is_some(), "control: vector {n} was stored");
+                return body
+                    .filter(|body| holds(body))
+                    .map(|_| format!("observations.body: {text}"));
+            }
             values
                 .iter()
-                .find(|(_, value)| value.contains(secret.as_str()) || value.contains(escaped))
+                .find(|(_, value)| holds(value))
                 .map(|(at, _)| format!("{at}: {text}"))
         })
         .collect();
