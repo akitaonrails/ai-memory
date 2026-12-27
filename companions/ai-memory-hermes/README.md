@@ -85,7 +85,10 @@ another profile can carry an `.ai-memory.toml` in its own Hermes home.
 Builds installed from the source tree before the first PyPI release named the
 project after the folder, in workspace `default`. In most cases there is nothing
 to do: the first new session makes the server rename that project in place, with
-its history.
+its history. For a Git remote in the same workspace, the plugin suggests a
+merge into the repository's name only when the server lists two distinct
+projects. If the server is still processing the first capture, the plugin
+checks again at the next session start.
 
 When it cannot, because a marker names another project or workspace, or both
 names already exist, the plugin logs a warning at session start with the

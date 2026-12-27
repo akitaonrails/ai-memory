@@ -51,6 +51,45 @@ def test_a_split_prints_the_lossless_merge():
     ]
 
 
+def test_a_pending_git_rename_is_not_a_split():
+    # The project list can predate the rename. The old name still resolves
+    # to this directory's sessions after the rename, through its alias.
+    client = client_for(OLD[:1], HERE)
+    client.capture_params = {
+        "cwd": "/work/api",
+        "identity": "github.com/acme/api",
+        "identity_src": "git_remote",
+        "identity_style": "path",
+    }
+    assert notice(client) is None
+
+
+GIT_REMOTE = {
+    "cwd": "/work/api",
+    "identity": "github.com/acme/api",
+    "identity_src": "git_remote",
+    "identity_style": "path",
+}
+
+
+def test_a_git_rename_still_reports_two_distinct_projects():
+    # Both names listed as one project (an alias) is the rename itself.
+    alias = client_for([*OLD[:1], ("default", "acme-api", OLD_ID)], HERE)
+    alias.capture_params = dict(GIT_REMOTE)
+    assert notice(alias) is None
+    # Control: two distinct projects are a real split, even under Git naming.
+    split = client_for(OLD, HERE)
+    split.capture_params = dict(GIT_REMOTE)
+    assert commands(notice(split)) == [
+        f"ai-memory merge-project --workspace default --from-project-id {OLD_ID} "
+        "--into acme-api --confirm"
+    ]
+    # Control: a remote naming another repository is not this rename.
+    other = client_for(OLD[:1], HERE)
+    other.capture_params = {**GIT_REMOTE, "identity": "github.com/acme/web"}
+    assert notice(other) is not None
+
+
 def test_another_workspace_is_moved_before_it_is_merged():
     text = notice(client_for(OLD, HERE, workspace="my work", project="platform"))
     assert commands(text) == [

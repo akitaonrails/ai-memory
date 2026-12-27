@@ -437,7 +437,9 @@ fn plan_document(
         }
         text
     } else {
-        normalize_text(&extracted)
+        // A DOCX can start directly with the first table row. PPTX slides
+        // already have a generated heading before their extracted text.
+        normalize_text(&extracted, format == DocumentFormat::Docx)
     };
     let sanitized = sanitize_external_text(&normalized);
     if sanitized.trim().is_empty() {
@@ -572,7 +574,7 @@ fn extract_pdf(bytes: &[u8]) -> Result<String> {
 }
 
 fn has_extractable_text(raw: &str) -> bool {
-    !sanitize_external_text(&normalize_text(raw))
+    !sanitize_external_text(&normalize_text(raw, false))
         .trim()
         .is_empty()
 }
@@ -1585,6 +1587,7 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
     let mut alternatives = Vec::new();
     let mut last_text_end = 0;
     let mut cell_start = None;
+    let mut starts_with_table = None;
     loop {
         let before = output.len();
         let event = reader.read_event().context("parse Office XML")?;
@@ -1675,8 +1678,14 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.carriagereturn
             Event::Start(ref tag) | Event::Empty(ref tag) if skipped_depth == 0 => {
                 match tag.local_name().as_ref() {
-                    "tc" if matches!(event, Event::Empty(_)) => push_bounded(&mut output, "\t")?,
-                    "tc" => cell_start = Some(output.len()),
+                    "tc" => {
+                        starts_with_table.get_or_insert_with(|| output.trim().is_empty());
+                        if matches!(event, Event::Empty(_)) {
+                            push_bounded(&mut output, "\t")?;
+                        } else {
+                            cell_start = Some(output.len());
+                        }
+                    }
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
                     // A Word positional tab advances the text even without a tab stop.
                     // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.positionaltab
@@ -1712,7 +1721,7 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             last_text_end = output.len();
         }
     }
-    Ok(normalize_text(&output))
+    Ok(normalize_text(&output, starts_with_table.unwrap_or(false)))
 }
 
 fn is_slide_number_field(
@@ -1763,7 +1772,7 @@ fn push_bounded_with_limit(output: &mut String, value: &str, limit: usize) -> Re
     Ok(())
 }
 
-fn normalize_text(text: &str) -> String {
+fn normalize_text(text: &str, preserve_leading_tabs: bool) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut output = String::with_capacity(normalized.len());
     let mut blank = 0;
@@ -1780,7 +1789,11 @@ fn normalize_text(text: &str) -> String {
         output.push_str(line);
         output.push('\n');
     }
-    output.trim().to_owned()
+    // Leading tabs may stand for empty cells in the first row.
+    output
+        .trim_end()
+        .trim_start_matches(|ch: char| ch.is_whitespace() && !(preserve_leading_tabs && ch == '\t'))
+        .to_owned()
 }
 
 fn one_line(text: &str, max_chars: usize) -> String {
@@ -2381,6 +2394,52 @@ mod tests {
     fn docx_nonbreaking_hyphens_keep_literal_text_and_skipped_runs_unchanged() {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Profit‑loss</w:t></w:r></w:p><w:p><w:r><w:t>Kept</w:t></w:r><w:del><w:r><w:delText>deleted</w:delText><w:noBreakHyphen/></w:r></w:del><w:instrText>field instruction</w:instrText><w:r><w:t> together</w:t></w:r></w:p></w:body></w:document>"#;
         assert_eq!(xml_text(xml).unwrap(), "Profit\u{2011}loss\nKept together");
+    }
+
+    #[test]
+    fn docx_keeps_leading_empty_cells_when_the_table_starts_the_document() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("owners.docx");
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p></w:p><w:tbl>
+                <w:tr><w:tc/><w:tc><w:p/></w:tc><w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc/><w:tc><w:p/></w:tc><w:tc><w:p><w:r><w:t>Pat</w:t></w:r></w:p></w:tc></w:tr>
+            </w:tbl></w:body>
+        </w:document>"#;
+        let blank = xml.replace("Owner", "").replace("Pat", "");
+        write_zip(&file, &[("word/document.xml", &blank)]);
+        let error = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("document contained no extractable text")
+        );
+
+        write_zip(&file, &[("word/document.xml", xml)]);
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body
+                .contains("## Extracted content\n\n\t\tOwner\n\n\t\tPat\n"),
+            "{}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn pptx_keeps_leading_empty_cells_when_the_table_starts_the_slide() {
+        let xml = r#"<a:tbl xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <a:tr h="1000"><a:tc/><a:tc><a:txBody><a:p><a:r><a:t>Owner</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+        </a:tbl>"#;
+        assert_eq!(xml_text(xml).unwrap(), "\tOwner");
+    }
+
+    #[test]
+    fn a_later_table_does_not_change_leading_paragraph_whitespace() {
+        let xml = r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:p><w:r><w:tab/><w:t>Intro</w:t></w:r></w:p>
+            <w:tbl><w:tr><w:tc/><w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        </w:body>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Intro\n\tOwner");
     }
 
     #[test]
