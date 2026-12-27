@@ -142,6 +142,19 @@ async fn nothing_leaks_through(carrier: Carrier) {
         }
         post(&state, event, agent, body).await;
     }
+    let kind = match carrier {
+        Carrier::Prompt => ObservationKind::UserPrompt,
+        _ => ObservationKind::PostToolUse,
+    };
+    // Hooks are stored in the background, in any order: the session must not
+    // end, nor be read, before the last vector is in.
+    for _ in 0..300 {
+        let stored = state.reader.observations_for_session(sid).await.unwrap();
+        if stored.iter().filter(|o| o.kind == kind).count() >= vectors.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     post(
         &state,
         "session-end",
@@ -149,10 +162,6 @@ async fn nothing_leaks_through(carrier: Carrier) {
         serde_json::json!({ "session_id": sid.to_string(), "cwd": "/repo" }),
     )
     .await;
-    let kind = match carrier {
-        Carrier::Prompt => ObservationKind::UserPrompt,
-        _ => ObservationKind::PostToolUse,
-    };
     let stored = wait_for_kinds(&state, &sid.to_string(), &[ObservationKind::SessionEnd]).await;
     let bodies: Vec<&str> = stored
         .iter()
