@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 
 use ai_memory_core::{PageId, ProjectId, Sanitizer, WorkspaceId};
-use rusqlite::{Connection, ToSql, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, params};
 use sha2::{Digest, Sha256};
 
 use crate::StoreResult;
@@ -55,10 +55,12 @@ pub enum RedactTable {
     /// `audit_log.detail`. Rows without a project are reached only by a run
     /// over every project.
     AuditLog,
-    /// `profile_candidates.statement`, `quote` and `applies_to`.
+    /// `profile_candidates.statement`, `quote` and `applies_to`. A matching
+    /// candidate is deleted: its `topic_key` is the statement's own words, so
+    /// a rewritten row would keep the credential's.
     ProfileCandidates,
-    /// `auto_improve_runs.summary`, `warnings_json` and
-    /// `rejected_candidates_json`.
+    /// `auto_improve_runs.summary`, `warnings_json`,
+    /// `rejected_candidates_json` and `config_json`.
     AutoImproveRuns,
     /// The text of every auto-improve proposal, pending or decided. The
     /// caller re-renders a pending proposal's sidecar file from the row.
@@ -256,7 +258,7 @@ enum Key {
 enum OnMatch {
     /// Its changed columns are rewritten.
     Rewrite,
-    /// It is deleted: a derived row that is rebuilt from redacted text.
+    /// It is deleted: a derived row that is of no use redacted.
     Delete,
 }
 
@@ -446,6 +448,7 @@ const AUDIT_LOG: Spec = Spec {
 
 const PROFILE_CANDIDATES: Spec = Spec {
     from: aliased!("profile_candidates"),
+    on_match: OnMatch::Delete,
     ..spec(
         "profile_candidates",
         "'#' || t.id",
@@ -468,6 +471,8 @@ const AUTO_IMPROVE_RUNS: Spec = Spec {
             Column::Text("summary"),
             Column::Json("warnings_json"),
             Column::Json("rejected_candidates_json"),
+            // Settings, but also `eval_results[].reason`: command output.
+            Column::Json("config_json"),
         ],
     )
 };
@@ -1258,6 +1263,18 @@ fn unchanged_clause(spec: &Spec, row: &Row, first: usize) -> (String, Vec<rusqli
     (parts.join(" AND "), values)
 }
 
+/// The topic key of a profile candidate about to be deleted: the words of
+/// its statement, credential included. `None` when it has none.
+fn profile_topic(conn: &Connection, spec: &Spec, row: &Row) -> StoreResult<Option<String>> {
+    let sql = format!(
+        "SELECT topic_key FROM profile_candidates WHERE {} AND topic_key <> ''",
+        key_clause(spec)
+    );
+    Ok(conn
+        .query_row(&sql, rusqlite::params_from_iter(&row.key), |row| row.get(0))
+        .optional()?)
+}
+
 /// Rewrite (or delete) one scanned row; `false` when it changed since the
 /// scan and was left alone.
 fn rewrite_row(
@@ -1276,7 +1293,22 @@ fn rewrite_row(
         );
         let mut args: Vec<&dyn ToSql> = row.key.iter().map(|v| v as &dyn ToSql).collect();
         args.extend(old.iter().map(|v| v as &dyn ToSql));
-        return Ok(conn.execute(&sql, &args[..])? > 0);
+        let topic = if spec.table == "profile_candidates" && changed.iter().any(|(i, _)| *i == 0) {
+            profile_topic(conn, spec, row)?
+        } else {
+            None
+        };
+        let deleted = conn.execute(&sql, &args[..])? > 0;
+        if deleted && let Some(topic) = topic {
+            // The profile entry written from this statement copied its topic
+            // key. That row sits in the profile's own project, so it is found
+            // by the key, not by the run's scope.
+            conn.execute(
+                "DELETE FROM profile_entry_ledger WHERE topic_key = ?1",
+                params![topic],
+            )?;
+        }
+        return Ok(deleted);
     }
     let mut sets: Vec<String> = changed
         .iter()

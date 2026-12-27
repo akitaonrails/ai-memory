@@ -17735,6 +17735,21 @@ impl ReaderPool {
             .await
     }
 
+    /// Count the names (page paths, project names, harness ids and the like)
+    /// in `scope` that carry a credential, by column. A redaction (#3279)
+    /// never rewrites them.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn redact_names(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        sanitizer: ai_memory_core::Sanitizer,
+    ) -> StoreResult<Vec<crate::RedactNameMatch>> {
+        self.with_conn(move |conn| crate::redact_names::scan_names(conn, scope, &sanitizer))
+            .await
+    }
+
     /// Whether an applied redaction (#3279) still owes a compaction: its old
     /// bytes may sit in the database file or the WAL until one finishes.
     ///

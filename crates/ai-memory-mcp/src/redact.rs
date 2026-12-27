@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId};
 use ai_memory_store::{
-    PagePrecondition, REDACT_BATCH_ROWS, RedactBatch, RedactBatchOutcome, RedactHit, RedactTable,
-    StoreResult,
+    PagePrecondition, REDACT_BATCH_ROWS, RedactBatch, RedactBatchOutcome, RedactHit,
+    RedactNameMatch, RedactTable, StoreResult,
 };
 use ai_memory_wiki::{AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WritePageRequest};
 use axum::Json;
@@ -201,6 +201,9 @@ pub(crate) struct RedactReport {
     /// After an apply: what the scan after it still found.
     #[serde(skip_serializing_if = "Option::is_none")]
     remaining: Option<RedactRemaining>,
+    /// Paths, names and keys that carry a credential, counted by column.
+    /// This command never rewrites them (`names_match`).
+    names: Vec<RedactNameMatch>,
     uncovered: Vec<RedactUncovered>,
     uncovered_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,7 +211,8 @@ pub(crate) struct RedactReport {
     /// Why the value may still be stored, as stable codes:
     /// `matches_found` (a preview found some), `matches_remain` (an apply
     /// left some), `files_unreadable` (a project's ledgers or sidecars could
-    /// not be read), `git_history`, `git_history_unscanned`, `raw_segments`,
+    /// not be read), `names_match` (a path, a name or a key carries one),
+    /// `git_history`, `git_history_unscanned`, `raw_segments`,
     /// `free_pages` (the old bytes of rows this run or an earlier one
     /// rewrote stay in the database file until a compaction), `wal_busy` (a
     /// reader kept this run's compaction from finishing, so they are still
@@ -847,6 +851,16 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         incomplete.push("files_unreadable");
     }
 
+    // After the writes, so a row this run deleted is not counted.
+    let names = state
+        .reader
+        .redact_names(scope, sanitizer.clone())
+        .await
+        .map_err(store_err)?;
+    if !names.is_empty() {
+        incomplete.push("names_match");
+    }
+
     let mut uncovered = Vec::new();
     match wiki
         .scan_history_for_redaction(scope, HISTORY_SCAN_COMMITS)
@@ -981,6 +995,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         remaining,
         complete: incomplete.is_empty(),
         incomplete,
+        names,
         uncovered,
         uncovered_truncated,
         compaction,

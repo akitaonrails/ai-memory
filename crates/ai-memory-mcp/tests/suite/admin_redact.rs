@@ -995,6 +995,17 @@ async fn a_name_holding_the_value_is_masked_in_the_report_and_the_log() {
             report["uncovered"].to_string().contains("[REDACTED:name]"),
             "{report}"
         );
+        assert!(
+            incomplete(&report).iter().any(|r| r == "names_match"),
+            "{report}"
+        );
+        assert!(
+            report["names"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "table": "projects", "column": "name", "rows": 1 })),
+            "{report}"
+        );
         if report["dry_run"] == false {
             assert_eq!(
                 report["page_failures"][0]["path"], "ops/[REDACTED:name]",

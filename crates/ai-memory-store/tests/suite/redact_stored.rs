@@ -704,8 +704,15 @@ async fn plant_more(store: &Store, ws: WorkspaceId, proj: ProjectId) {
     let run = uuid();
     exec(
         "INSERT INTO auto_improve_runs (id, workspace_id, project_id, summary, \
-           proposal_actor_json, created_at) VALUES (?1, ?2, ?3, ?4, '{}', 1)",
-        &[&run, &w, &p, &c("summary")],
+           config_json, proposal_actor_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '{}', 1)",
+        &[
+            &run,
+            &w,
+            &p,
+            &c("summary"),
+            &serde_json::json!({ "eval_results": [{ "reason": c("stderr:") }], "limit": 3 })
+                .to_string(),
+        ],
     );
     let proposal = uuid();
     exec(
@@ -823,7 +830,7 @@ fn canary_rows_more(store: &Store, proj: Option<ProjectId>) -> Vec<(&'static str
         ),
         q(
             "auto_improve_runs",
-            "SELECT count(*) FROM auto_improve_runs WHERE summary LIKE ?1 AND project_id IS ?2",
+            "SELECT count(*) FROM auto_improve_runs WHERE (summary LIKE ?1 OR config_json LIKE ?1) AND project_id IS ?2",
         ),
         q(
             "auto_improve_proposals",
@@ -1170,4 +1177,160 @@ async fn a_rewrite_owes_a_reclaim_until_a_compaction() {
     let done = store.writer.compact().await.unwrap();
     assert!(done.wal_truncated);
     assert!(!owed().await);
+}
+
+/// A candidate's topic key, and the ledger row of the entry written from it,
+/// are the statement's own words in another order: redacting the statement
+/// alone would leave the credential's words in both.
+#[tokio::test]
+async fn a_matching_profile_candidate_goes_with_its_topic_words() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = scope(&store, "default", "alpha").await;
+    let profile = scope(&store, "_global", "profile").await;
+    let conn = raw(&store);
+    let topic = "0123456789 canary legacy login";
+    for (source, topic, statement, quote) in [
+        ("leaky", topic, format!("Login with {CANARY}"), "clean"),
+        ("clean", "pnpm use", "Use pnpm".to_string(), "clean"),
+        // Only the quote matches: the topic words are clean, so the entry
+        // written from them keeps its ledger row.
+        ("quoted", "rust use", "Use Rust".to_string(), CANARY),
+    ] {
+        conn.execute(
+            "INSERT INTO profile_candidates (workspace_id, project_id, source_kind, source_ref, \
+               topic_key, category, statement, quote, observed_at, generality) \
+             VALUES (?1, ?2, 'prompt', ?3, ?4, 'tooling', ?5, ?6, 1, 'project')",
+            params![
+                a.0.as_bytes(),
+                a.1.as_bytes(),
+                source,
+                topic,
+                statement,
+                quote
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO profile_entry_ledger (workspace_id, project_id, path, topic_key, \
+               written_at) VALUES (?1, ?2, ?3, ?4, 1)",
+            params![
+                profile.0.as_bytes(),
+                profile.1.as_bytes(),
+                format!("profile/{source}.md"),
+                topic
+            ],
+        )
+        .unwrap();
+    }
+
+    let out = walk(&store, RedactTable::ProfileCandidates, Some(a), true, 256).await;
+    assert_eq!(out.rows_redacted, 2);
+    let column = |sql: &str| -> Vec<String> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        column("SELECT topic_key FROM profile_candidates"),
+        ["pnpm use"]
+    );
+    assert_eq!(
+        column("SELECT topic_key FROM profile_entry_ledger ORDER BY topic_key"),
+        ["pnpm use", "rust use"]
+    );
+}
+
+/// Names are lookup keys, so a run never rewrites one, but it says which
+/// column holds a credential. A scoped run counts only its own project.
+#[tokio::test]
+async fn a_name_that_carries_a_credential_is_counted_by_column_and_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = scope(&store, "default", "alpha").await;
+    let b = scope(&store, "default", "beta").await;
+    let conn = raw(&store);
+    for (ws, proj) in [a, b] {
+        put_page(&store, ws, proj, "ops/.aws-setup.md", "clean").await;
+        session(&store, ws, proj).await;
+    }
+    let names = |scope| {
+        let reader = store.reader.clone();
+        async move {
+            reader
+                .redact_names(scope, new_rule())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.table, m.column, m.rows))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        names(None).await,
+        [],
+        "control: ordinary names do not count"
+    );
+
+    let leaky = format!("ops/{CANARY}.md");
+    put_page(&store, a.0, a.1, &leaky, "v1").await;
+    put_page(&store, a.0, a.1, &leaky, "v2").await;
+    let stream = uuid();
+    conn.execute(
+        "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
+           worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'r', 'w', ?4, '/r', 1, 1, 1)",
+        params![stream, a.0.as_bytes(), a.1.as_bytes(), CANARY],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO workstream_events (workstream_id, sequence, event_id, agent_kind, \
+           native_session_id, kind, role, content, metadata_json, created_at) \
+         VALUES (?1, 1, 'e1', 'codex', ?2, 'message', 'user', 'clean', '{}', 1)",
+        params![stream, format!("run-{CANARY}")],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE projects SET identity = ?1 WHERE id = ?2",
+        params![format!("git-{CANARY}"), a.1.as_bytes()],
+    )
+    .unwrap();
+
+    let alpha = names(Some(a)).await;
+    for want in [
+        ("pages", "path", 2),
+        ("projects", "identity", 1),
+        ("workstreams", "name", 1),
+        ("workstream_events", "native_session_id", 1),
+    ] {
+        assert!(alpha.contains(&want), "{want:?} missing: {alpha:?}");
+    }
+    assert_eq!(names(Some(b)).await, [], "beta holds none of them");
+    assert_eq!(names(None).await, alpha);
+    let paths: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pages WHERE path = ?1",
+            params![leaky],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(paths, 2, "a name is reported, never rewritten");
+}
+
+/// A name column whose table cannot be read, or whose scope clause is wrong,
+/// fails here on the migrated schema instead of in an operator's run.
+#[tokio::test]
+async fn every_name_column_can_be_read_with_and_without_a_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = scope(&store, "default", "alpha").await;
+    for scope in [None, Some(a)] {
+        assert_eq!(
+            store.reader.redact_names(scope, new_rule()).await.unwrap(),
+            []
+        );
+    }
 }

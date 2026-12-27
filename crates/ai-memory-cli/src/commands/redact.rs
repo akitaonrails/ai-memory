@@ -279,6 +279,25 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<i32> {
         )?;
     }
 
+    let names = report["names"].as_array().unwrap_or(&empty);
+    if !names.is_empty() {
+        outln!("{}", i18n.text("cli-redact-names-heading"))?;
+        for name in names {
+            outln!(
+                "{}",
+                format(
+                    i18n,
+                    "cli-redact-name-item",
+                    &[
+                        ("table", s(name, "table")),
+                        ("column", s(name, "column")),
+                        ("rows", n(name, "rows").to_string()),
+                    ],
+                )
+            )?;
+        }
+    }
+
     let uncovered = report["uncovered"].as_array().unwrap_or(&empty);
     if !uncovered.is_empty() {
         outln!("{}", i18n.text("cli-redact-uncovered-heading"))?;
@@ -342,6 +361,7 @@ fn reason_key(code: &str) -> Option<&'static str> {
         "matches_found" => "cli-redact-reason-matches-found",
         "matches_remain" => "cli-redact-reason-matches-remain",
         "files_unreadable" => "cli-redact-reason-files-unreadable",
+        "names_match" => "cli-redact-reason-names-match",
         "git_history" => "cli-redact-reason-git-history",
         "git_history_unscanned" => "cli-redact-reason-git-history-unscanned",
         "raw_segments" => "cli-redact-reason-raw-segments",
@@ -453,6 +473,7 @@ mod tests {
             "matches_found",
             "matches_remain",
             "files_unreadable",
+            "names_match",
             "git_history",
             "git_history_unscanned",
             "raw_segments",
