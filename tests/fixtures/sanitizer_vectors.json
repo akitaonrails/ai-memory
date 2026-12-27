@@ -98,9 +98,15 @@
     {"input": "deploy\u001b[0mAKIAFAKEFAKEFAKEFAKE done", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["deploy", " done"]},
     {"input": "key AKIAFAKEFAKEFAKEFAKE\u001b[0mnext", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["key ", "next"]},
     {"input": "id\u0007AKIAFAKEFAKE\u0007FAKEFAKE\u0007tail", "secret": "FAKEFAKE", "kept": ["id", "tail"]},
-    {"input": "user\u0007sk-leak-0123456789abcdef0123 end", "secret": "0123456789abcdef", "kept": ["user", " end"]},
+    {"input": "user\u0007sk-leak-0123456789abcdef0123 end", "secret": "sk-leak-0123456789abcdef", "kept": ["user", " end"]},
     {"input": "cfg\u001b[1mDB_PASS=FAKEfake0123456789 ok", "secret": "FAKEfake0123456789", "kept": ["cfg", " ok"]},
-    {"input": "run\u0007--password=Fake0123secret now", "secret": "Fake0123secret", "kept": ["run", " now"]}
+    {"input": "run\u0007--password=Fake0123secret now", "secret": "Fake0123secret", "kept": ["run", " now"]},
+    {"input": "x \u001bPASSWORD=FAKEfake0123456789 y", "secret": "FAKEfake0123456789", "kept": ["x ", " y"]},
+    {"input": "x \u001bAKIAFAKEFAKEFAKEFAKE y", "secret": "FAKEFAKEFAKEFAKE", "kept": ["x ", " y"]},
+    {"input": "x \u001bAIzaSy0123456789FAKEfakeFAKEfake0123 y", "secret": "0123456789FAKEfake", "kept": ["x ", " y"]},
+    {"input": "\u001b[AKIAFAKEFAKEFAKEFAKE end", "secret": "FAKEFAKEFAKEFAKE", "kept": [" end"]},
+    {"input": "\u001b[1;2AKIAFAKEFAKEFAKEFAKE end", "secret": "FAKEFAKEFAKEFAKE", "kept": [" end"]},
+    {"input": "AKIAFAKE\u001bFAKEFAKEFAKE end", "secret": "AKEFAKEFAKE", "kept": [" end"]}
   ],
   "invisibles": [
     "\u200b",

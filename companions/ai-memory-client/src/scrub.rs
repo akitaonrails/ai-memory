@@ -26,8 +26,82 @@ pub fn sanitize_external_text(input: &str) -> String {
 }
 
 pub(crate) fn sanitize_text_with(input: &str, rules: RuleSet) -> String {
-    let (mut out, mut boundaries) = strip_controls(input, rules);
+    if rules == RuleSet::Current && input.contains('\x1b') {
+        // An escape sequence's last byte can be the first character of a
+        // credential glued after it (`\x1bPASSWORD=…`, `\x1b[AKIA…`), so two
+        // more views are scrubbed: escapes losing only their control
+        // characters, as the 3.8.4 client did, and escapes keeping their final
+        // byte. Every character either redacts is redacted in the stored text
+        // as well.
+        let mut stored_origin = Vec::new();
+        let (stored, stored_bounds) =
+            strip_controls(input, rules, EscapeMode::Whole, Some(&mut stored_origin));
+        let views: Vec<_> = [EscapeMode::ControlsOnly, EscapeMode::KeepFinal]
+            .into_iter()
+            .map(|mode| {
+                let mut origin = Vec::new();
+                let (text, bounds) = strip_controls(input, rules, mode, Some(&mut origin));
+                (mode, text, bounds, origin)
+            })
+            .filter(|(_, text, ..)| *text != stored)
+            .collect();
+        if views.is_empty() {
+            return scrub_stripped(stored, stored_bounds, rules, None);
+        }
+        let mut stored_track = RedactionTracker::new(stored.len());
+        let out = scrub_stripped(stored, stored_bounds, rules, Some(&mut stored_track));
+        let mut in_stored = vec![false; input.len()];
+        for &at in &stored_origin {
+            in_stored[at] = true;
+        }
+        // For each input byte, the marker a view redacted it with.
+        let mut view_label: Vec<Option<&'static str>> = vec![None; input.len()];
+        for (mode, text, bounds, origin) in views {
+            let mut track = RedactionTracker::new(text.len());
+            let _ = scrub_stripped(text.clone(), bounds, rules, Some(&mut track));
+            let mut start = 0;
+            while start < text.len() {
+                let Some(label) = track.label[start] else {
+                    start += 1;
+                    continue;
+                };
+                let mut end = start;
+                while end < text.len() && track.label[end].is_some() {
+                    end += 1;
+                }
+                if mode == EscapeMode::ControlsOnly
+                    || escapes_sit_in_key(
+                        &text.as_bytes()[start..end],
+                        &origin[start..end],
+                        &in_stored,
+                    )
+                {
+                    for &at in &origin[start..end] {
+                        view_label[at].get_or_insert(label);
+                    }
+                }
+                start = end;
+            }
+        }
+        let missed: Vec<Option<&'static str>> = stored_track
+            .origin
+            .iter()
+            .map(|&at| view_label.get(*stored_origin.get(at)?).copied().flatten())
+            .collect();
+        return redact_missed_bytes(&out, &missed);
+    }
+    let (out, boundaries) = strip_controls(input, rules, EscapeMode::Whole, None);
+    scrub_stripped(out, boundaries, rules, None)
+}
 
+/// The redaction tiers over control-stripped `out`, optionally recording in
+/// `tracker` which of its bytes they redacted.
+fn scrub_stripped(
+    mut out: String,
+    mut boundaries: Vec<usize>,
+    rules: RuleSet,
+    mut tracker: Option<&mut RedactionTracker>,
+) -> String {
     let mut shadows = Shadows::of(&out);
     let mut separated = Separated::of(&out, &boundaries);
 
@@ -35,7 +109,13 @@ pub(crate) fn sanitize_text_with(input: &str, rules: RuleSet) -> String {
     for rule in private_key_patterns() {
         let spans = collect_rule_spans_all(&out, shadows.as_ref(), separated.as_ref(), rule);
         if !spans.is_empty() {
-            out = replace_spans(&out, spans, "[REDACTED PRIVATE KEY]", &mut boundaries);
+            out = replace_spans(
+                &out,
+                spans,
+                "[REDACTED PRIVATE KEY]",
+                &mut boundaries,
+                tracker.as_deref_mut(),
+            );
             drop(shadows.take());
             shadows = Shadows::of(&out);
             separated = Separated::of(&out, &boundaries);
@@ -61,7 +141,7 @@ pub(crate) fn sanitize_text_with(input: &str, rules: RuleSet) -> String {
         );
     }
     if !tier2_spans.is_empty() {
-        out = replace_credential_spans(&out, tier2_spans, &mut boundaries);
+        out = replace_credential_spans(&out, tier2_spans, &mut boundaries, tracker.as_deref_mut());
         drop(shadows.take());
         shadows = Shadows::of(&out);
         separated = Separated::of(&out, &boundaries);
@@ -86,7 +166,7 @@ pub(crate) fn sanitize_text_with(input: &str, rules: RuleSet) -> String {
         );
     }
     if !kv_spans.is_empty() {
-        out = replace_spans(&out, kv_spans, "[REDACTED]", &mut boundaries);
+        out = replace_spans(&out, kv_spans, "[REDACTED]", &mut boundaries, tracker);
     }
 
     out
@@ -100,6 +180,32 @@ const ESCAPE_SEQUENCES: &str =
 fn escape_sequences() -> &'static Regex {
     static RULE: OnceLock<Regex> = OnceLock::new();
     RULE.get_or_init(|| Regex::new(ESCAPE_SEQUENCES).unwrap())
+}
+
+/// How [`strip_controls`] treats a terminal escape sequence, as on the
+/// server: the stored text drops each one whole, and the scrub also matches
+/// the other two views, because an escape's last byte can be the first
+/// character of a credential glued after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeMode {
+    /// Drop the whole sequence (the stored text).
+    Whole,
+    /// Drop only its control characters, keeping the rest as text.
+    ControlsOnly,
+    /// Drop the sequence but keep a CSI or two-character escape's final byte.
+    KeepFinal,
+}
+
+/// The final byte [`EscapeMode::KeepFinal`] keeps: the last character of a
+/// CSI or two-character escape that is not itself a control character.
+fn keep_final_byte(sequence: &str) -> Option<char> {
+    if sequence.starts_with("\x1b]") {
+        return None;
+    }
+    sequence
+        .chars()
+        .next_back()
+        .filter(|c| !is_stripped_control(*c))
 }
 
 /// C0 and C1 controls except tab, newline and carriage return, and the bidi
@@ -117,9 +223,17 @@ fn is_stripped_control(ch: char) -> bool {
 /// two boundary-sensitive characters together, so a removed character still
 /// acts as a word boundary (`word\x07AKIA…`). The 3.7.5 rules keep that
 /// release's output exactly: no escape-sequence removal and no boundaries.
-fn strip_controls(input: &str, rules: RuleSet) -> (String, Vec<usize>) {
+///
+/// `mode` chooses how escape sequences go ([`EscapeMode`]); `origin` records
+/// each output byte's input offset.
+fn strip_controls(
+    input: &str,
+    rules: RuleSet,
+    mode: EscapeMode,
+    mut origin: Option<&mut Vec<usize>>,
+) -> (String, Vec<usize>) {
     let current = rules == RuleSet::Current;
-    let mut escapes = current
+    let mut escapes = (current && mode != EscapeMode::ControlsOnly)
         .then(|| escape_sequences().find_iter(input).peekable())
         .into_iter()
         .flatten()
@@ -138,6 +252,14 @@ fn strip_controls(input: &str, rules: RuleSet) -> (String, Vec<usize>) {
             if boundaries.last() != Some(&out.len()) {
                 boundaries.push(out.len());
             }
+            if mode == EscapeMode::KeepFinal
+                && let Some(last) = keep_final_byte(m.as_str())
+            {
+                out.push(last);
+                if let Some(origin) = origin.as_deref_mut() {
+                    origin.push(m.end() - 1);
+                }
+            }
             offset = m.end();
             escapes.next();
             continue;
@@ -149,6 +271,9 @@ fn strip_controls(input: &str, rules: RuleSet) -> (String, Vec<usize>) {
         if ch == '\u{1f3f4}' {
             let tags = emoji_tag_run_len(&input[next..]);
             out.push_str(&input[offset..next + tags]);
+            if let Some(origin) = origin.as_deref_mut() {
+                origin.extend(offset..next + tags);
+            }
             offset = next + tags;
             non_escape_offset += ch.len_utf8() + tags;
             continue;
@@ -160,6 +285,9 @@ fn strip_controls(input: &str, rules: RuleSet) -> (String, Vec<usize>) {
             }
         } else {
             out.push(ch);
+            if let Some(origin) = origin.as_deref_mut() {
+                origin.extend(offset..next);
+            }
         }
         offset = next;
         non_escape_offset += ch.len_utf8();
@@ -611,11 +739,104 @@ fn boundary_key_value_spans(text: &str, boundaries: &[usize]) -> Vec<(usize, usi
     out
 }
 
+/// Which bytes of a scrub's starting text each rewrite redacted, and with
+/// which marker: lets the scrub carry the redactions of one view of the input
+/// onto another. The server keeps the same structure.
+struct RedactionTracker {
+    /// For each byte of the current text, its offset in the starting text, or
+    /// [`RedactionTracker::MARKER`] for a byte of a redaction marker.
+    origin: Vec<usize>,
+    /// For each byte of the starting text, the marker that redacted it.
+    label: Vec<Option<&'static str>>,
+}
+
+impl RedactionTracker {
+    const MARKER: usize = usize::MAX;
+
+    fn new(len: usize) -> Self {
+        Self {
+            origin: (0..len).collect(),
+            label: vec![None; len],
+        }
+    }
+
+    /// Follow a rewrite that replaced each merged `(start, end, marker_len,
+    /// marker)` span of the current text.
+    fn rewrite(&mut self, merged: &[(usize, usize, usize, &'static str)]) {
+        let mut next = Vec::with_capacity(self.origin.len());
+        let mut copied = 0;
+        for &(start, end, marker_len, marker) in merged {
+            next.extend_from_slice(&self.origin[copied..start]);
+            for &at in &self.origin[start..end] {
+                if let Some(slot) = self.label.get_mut(at) {
+                    slot.get_or_insert(marker);
+                }
+            }
+            next.extend(std::iter::repeat_n(Self::MARKER, marker_len));
+            copied = end;
+        }
+        next.extend_from_slice(&self.origin[copied..]);
+        self.origin = next;
+    }
+}
+
+/// Whether every byte of a redacted `run` that only an escape sequence
+/// supplied (its input offset, from `origin`, is missing from the stored
+/// text) sits before the run's first `=` or `:`. Escape bytes inside a value
+/// would otherwise turn a placeholder (`DB_PASS=\x1b[0m(empty)`) into a
+/// secret. As on the server.
+fn escapes_sit_in_key(run: &[u8], origin: &[usize], in_stored: &[bool]) -> bool {
+    let key_end = run
+        .iter()
+        .position(|b| matches!(b, b'=' | b':'))
+        .unwrap_or(run.len());
+    origin[key_end..].iter().all(|&at| in_stored[at])
+}
+
+/// Replace each run of `text` bytes that `missed` marks (one entry per byte)
+/// with the run's first marker.
+fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
+    if missed.iter().all(Option::is_none) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let Some(marker) = missed.get(at).copied().flatten() else {
+            at += 1;
+            continue;
+        };
+        let mut end = at;
+        while end < text.len() && missed.get(end).copied().flatten().is_some() {
+            end += 1;
+        }
+        // Redacted bytes come in whole characters; widen defensively anyway.
+        let start = (0..=at)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(0);
+        let end = (end..=text.len())
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(text.len());
+        out.push_str(&text[copied..start]);
+        out.push_str(marker);
+        copied = end;
+        at = end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// Move `boundaries` across a rewrite that replaced each merged
 /// `(start, end, marker_len)` span: a boundary inside a replaced span goes,
 /// one after it shifts by the length change, and one the rewrite no longer
 /// leaves between two token characters is dropped.
-fn remap_boundaries(boundaries: &mut Vec<usize>, merged: &[(usize, usize, usize)], out: &str) {
+fn remap_boundaries(
+    boundaries: &mut Vec<usize>,
+    merged: &[(usize, usize, usize, &'static str)],
+    out: &str,
+) {
     if boundaries.is_empty() {
         return;
     }
@@ -623,14 +844,14 @@ fn remap_boundaries(boundaries: &mut Vec<usize>, merged: &[(usize, usize, usize)
     let mut next = 0;
     let mut shift: isize = 0;
     for &b in boundaries.iter() {
-        while let Some(&(start, end, marker_len)) = merged.get(next) {
+        while let Some(&(start, end, marker_len, _)) = merged.get(next) {
             if end > b {
                 break;
             }
             shift += marker_len as isize - (end - start) as isize;
             next += 1;
         }
-        if merged.get(next).is_some_and(|&(start, _, _)| start < b) {
+        if merged.get(next).is_some_and(|&(start, ..)| start < b) {
             continue;
         }
         let Ok(at) = usize::try_from(b as isize + shift) else {
@@ -889,8 +1110,9 @@ fn collect_key_value_spans(
 fn replace_spans(
     text: &str,
     spans: Vec<(usize, usize)>,
-    marker: &str,
+    marker: &'static str,
     boundaries: &mut Vec<usize>,
+    tracker: Option<&mut RedactionTracker>,
 ) -> String {
     let mut spans: Vec<_> = spans
         .into_iter()
@@ -911,11 +1133,14 @@ fn replace_spans(
         }
         out.push_str(&text[copied..start]);
         out.push_str(marker);
-        merged.push((start, end, marker.len()));
+        merged.push((start, end, marker.len(), marker));
         copied = end;
     }
     out.push_str(&text[copied..]);
     remap_boundaries(boundaries, &merged, &out);
+    if let Some(tracker) = tracker {
+        tracker.rewrite(&merged);
+    }
     out
 }
 
@@ -923,6 +1148,7 @@ fn replace_credential_spans(
     text: &str,
     spans: Vec<(usize, usize, bool)>,
     boundaries: &mut Vec<usize>,
+    tracker: Option<&mut RedactionTracker>,
 ) -> String {
     let mut spans: Vec<_> = spans
         .into_iter()
@@ -952,11 +1178,14 @@ fn replace_credential_spans(
         };
         out.push_str(&text[copied..start]);
         out.push_str(marker);
-        merged.push((start, end, marker.len()));
+        merged.push((start, end, marker.len(), marker));
         copied = end;
     }
     out.push_str(&text[copied..]);
     remap_boundaries(boundaries, &merged, &out);
+    if let Some(tracker) = tracker {
+        tracker.rewrite(&merged);
+    }
     out
 }
 
@@ -1430,7 +1659,8 @@ mod boundary_tests {
             let input: String = (0..len)
                 .map(|_| pieces[(next() % pieces.len() as u64) as usize])
                 .collect();
-            let (text, boundaries) = strip_controls(&input, RuleSet::Current);
+            let (text, boundaries) =
+                strip_controls(&input, RuleSet::Current, EscapeMode::Whole, None);
             let mut want = Vec::new();
             let mut idx = 0;
             while idx < boundaries.len() {
@@ -1485,7 +1715,8 @@ mod boundary_tests {
             let input: String = (0..len)
                 .map(|_| pieces[(next() % pieces.len() as u64) as usize])
                 .collect();
-            let (text, boundaries) = strip_controls(&input, RuleSet::Current);
+            let (text, boundaries) =
+                strip_controls(&input, RuleSet::Current, EscapeMode::Whole, None);
             let mut want = Vec::new();
             let mut idx = 0;
             while idx < boundaries.len() {
