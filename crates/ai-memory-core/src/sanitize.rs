@@ -1845,6 +1845,7 @@ impl Sanitizer {
                 literals,
                 ai_memory_key_path_pattern: Arc::clone(&self.inner.ai_memory_key_path_pattern),
                 anchored_patterns: Arc::clone(&self.inner.anchored_patterns),
+                folded_prefix_patterns: Arc::clone(&self.inner.folded_prefix_patterns),
             }),
         })
     }
@@ -7505,6 +7506,7 @@ mod tests {
                 patterns,
                 allowlist: s.inner.allowlist.clone(),
                 escapes: s.inner.escapes.clone(),
+                literals: s.inner.literals.clone(),
                 ai_memory_key_path_pattern: Arc::new(OnceLock::new()),
                 anchored_patterns: Arc::new(OnceLock::new()),
                 folded_prefix_patterns: Arc::new(OnceLock::new()),
