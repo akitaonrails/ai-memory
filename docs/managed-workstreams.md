@@ -1068,14 +1068,20 @@ Successful entries are removed, while failed entries remain with a bounded
 sanitized reason. Each journal request and the whole journal pass have time
 budgets. A spool pass that drops anything is reported incomplete and keeps all
 journal entries; correlated entries are quarantined before that pass and can
-only be deleted after a later clean pass and exact transcript replay. If the
-server is still unreachable, `recover` exits successfully
-and prints the remaining spool/journal counts and startup guidance.
+only be deleted after a later clean pass and exact transcript replay. By default,
+if the server is still unreachable, `recover` exits successfully and prints
+the remaining spool/journal counts and startup guidance.
 When the server is reachable but the journal is unreadable, `recover` still
 drains the hook spool. It preserves the journal for repair, reports its error
 alongside the spool counts, and exits with status 1.
 
-To restore the strict behavior (fail with the usual "could not reach …"
+Use `ai-memory recover --strict` before tearing down an ephemeral machine.
+It exits with status 1 if the server is unreachable, the spool drain is
+incomplete, any session failed, the journal could not be read, or any journal
+entries remain. The flag changes only the exit status. You can combine it
+with `--json` for the same report.
+
+To make `ai-memory run` require the server (fail with the usual "could not reach …"
 diagnosis and never start the agent), pass `--require-server`, set
 `run.require_server = true` in `config.toml`, or export
 `AI_MEMORY_RUN_REQUIRE_SERVER=true`.

@@ -399,6 +399,7 @@ cli-help-root-finalize-session-reopen-long-help = { "Re-finalize a session that 
 cli-help-root-finalize-session-json-help = { "Emit a JSON summary" }
 cli-help-root-recover-about = { "Recover history a server outage missed: drain the local hook spool, replay degraded-run transcripts through the hook backfill path, and finish managed runs whose transcript import failed. Safe to re-run" }
 cli-help-root-recover-json-help = { "Print the machine-readable report as JSON on stdout" }
+cli-help-root-recover-strict-help = { "Exit with status 1 if the server is unreachable or recovery is incomplete" }
 cli-help-root-pending-writes-about = { "Review, approve, or reject staged auto-improvement proposals" }
 cli-help-root-embed-about = { "Compute + store embeddings for every latest page (M9)" }
 cli-help-root-embed-dry-run-help = { "Report what would be embedded without actually mutating" }

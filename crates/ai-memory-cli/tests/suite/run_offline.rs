@@ -262,6 +262,22 @@ async fn fake_recovery_server_on(
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
 }
 
+#[tokio::test]
+async fn recovery_strict_requires_a_reachable_server_even_with_no_backlog() {
+    let fixture = Fixture::new();
+    let refusing = ai_memory_test_support::refusing_port();
+    let server = refusing.url();
+    let default = recover(&fixture, &server).await;
+    assert_eq!(default.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert_eq!(report["reachable"], false);
+    assert_eq!(report["journal_remaining"], 0);
+
+    let strict = run(&fixture, &server, &["recover", "--strict", "--json"]).await;
+    assert_eq!(strict.status.code(), Some(1));
+    assert_eq!(strict.stdout, default.stdout);
+}
+
 /// A closed port downgrades the launch: one loud warning, the harness runs,
 /// no run/workstream ids are attributed to the offline child, and the
 /// not-recorded line accounts for the (empty) local spool.
@@ -523,7 +539,7 @@ async fn recover_drains_spool_then_replays_exact_degraded_transcript_idempotentl
     );
 
     let before = requests.len();
-    let rerun = recover(&fixture, &server_url).await;
+    let rerun = run(&fixture, &server_url, &["recover", "--strict"]).await;
     assert!(rerun.status.success(), "{}", stderr_text(&rerun));
     assert_eq!(batches.lock().unwrap().len(), before);
     server.abort();

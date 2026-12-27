@@ -3096,6 +3096,9 @@ fn parse_finalizable_agent(s: &str) -> Result<ai_memory_core::AgentKind, String>
 /// Arguments for `recover`.
 #[derive(Debug, Args)]
 pub struct RecoverArgs {
+    /// Exit with status 1 if the server is unreachable or recovery is incomplete.
+    #[arg(long)]
+    pub strict: bool,
     /// Print the machine-readable report as JSON on stdout.
     #[arg(long)]
     pub json: bool,
