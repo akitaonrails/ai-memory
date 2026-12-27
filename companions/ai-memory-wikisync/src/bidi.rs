@@ -166,9 +166,10 @@ fn decide_with_legacy_export(
                 .map(|(old, current)| old == current);
             let server_is_base = base.is_some_and(|base| {
                 if base.pending_readback {
-                    // The submitted hash may differ from the canonical
-                    // bytes. Only a matching version proves no server edit.
+                    // The index may still return the acknowledged ID after a
+                    // wiki edit. Older state only has the submitted file hash.
                     same_version == Some(true)
+                        && base.pending_export_hash.as_ref().unwrap_or(&base.hash) == &server_hash
                 } else {
                     // The id comes from the index, which can lag a wiki edit.
                     // Allow a rendering change only for a known old export.
@@ -596,6 +597,7 @@ async fn build_plan(
                             etag,
                             page_id: current.and_then(|page| page.id),
                             pending_readback: false,
+                            pending_export_hash: None,
                         },
                     );
                 }
@@ -952,6 +954,7 @@ async fn apply_plan(
                 etag: None,
                 page_id: written,
                 pending_readback: true,
+                pending_export_hash: None,
             })
             .into_mut();
         match read_back_import(api, &scope, dest_root, import, entry).await {
@@ -965,6 +968,10 @@ async fn apply_plan(
                 applied.wrote_files |= rewrite == Rewrite::Wrote;
             }
             Err(error) => {
+                // An unchanged page may export with different quoting than
+                // the Git file. Compute the extra hash only on a failed read.
+                let expected = page_file::render(&import.meta, &import.body);
+                entry.pending_export_hash = Some(state::sha256_hex(expected.as_bytes()));
                 state::save(dest_root, &new_state)?;
                 return Err(error.context(format!(
                     "could not reconcile {} after import; the server accepted the write and the \
@@ -1003,6 +1010,7 @@ async fn apply_plan(
                 etag: export.etag.clone(),
                 page_id: export.page_id.clone(),
                 pending_readback: false,
+                pending_export_hash: None,
             },
         );
     }
@@ -1206,6 +1214,7 @@ async fn read_back_import(
         etag: read.etag,
         page_id: page.id,
         pending_readback: false,
+        pending_export_hash: None,
     };
     Ok(rewrite)
 }
@@ -1303,6 +1312,7 @@ mod tests {
             etag: Some("\"e\"".to_string()),
             page_id: Some("v1".to_string()),
             pending_readback: false,
+            pending_export_hash: None,
         }
     }
 
@@ -1533,6 +1543,29 @@ mod tests {
             decide(None, Some(&base(synced)), unchanged, deletes),
             Action::DeleteOnServer
         );
+    }
+
+    #[test]
+    fn an_older_pending_import_needs_matching_bytes_as_well_as_the_id() {
+        let pending = PageState {
+            etag: None,
+            pending_readback: true,
+            ..base(b"submitted")
+        };
+        for (body, expected) in [
+            (b"submitted".as_slice(), Action::Import { create: false }),
+            (b"wiki edit".as_slice(), Action::Conflict),
+        ] {
+            assert_eq!(
+                decide(
+                    Some(b"new repo edit"),
+                    Some(&pending),
+                    ServerSide::Rendered(body, Some("v1")),
+                    Policy::default(),
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

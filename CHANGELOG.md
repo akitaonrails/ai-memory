@@ -19,6 +19,23 @@ version in [`docs/changelog/`](docs/changelog/):
   now passes through `sanitize_external_text` before slugging, matching
   document and OMC imports. (#3325)
 
+- Fixed `ai-memory-relay` panicking when a pipeline closed stdout early.
+  The relay now keeps the command's exit code and reports delivery errors
+  on stderr. (#3329)
+
+- Fixed `ai-memory-wikisync sync` overwriting a wiki edit after an
+  accepted import failed to read back. A retry now checks the page
+  content as well as the version ID before an update or deletion. (#3322)
+
+- Stopped the TypeScript SDK's `pages.update` from erasing a whole YAML
+  frontmatter block when a page started with a scalar or list. The SDK
+  now refuses the update before calling the change function. (#3331)
+
+- Fixed the TypeScript SDK's `pages.update` silently dropping an extra
+  relation name or source-file key from hand-edited frontmatter. It now
+  raises `ProtocolError` unless the change replaces or clears that field.
+  (#3328)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed

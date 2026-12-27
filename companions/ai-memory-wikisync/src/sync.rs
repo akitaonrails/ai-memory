@@ -551,6 +551,7 @@ fn record_decision(
                         etag,
                         page_id,
                         pending_readback: false,
+                        pending_export_hash: None,
                     },
                 );
             }
@@ -571,6 +572,7 @@ fn record_decision(
                     etag: etag.clone(),
                     page_id: page_id.clone(),
                     pending_readback: false,
+                    pending_export_hash: None,
                 },
             );
             report.writes.push(PlannedWrite {
@@ -600,6 +602,7 @@ fn record_decision(
                             etag: etag.clone(),
                             page_id,
                             pending_readback: false,
+                            pending_export_hash: None,
                         },
                     );
                     report.writes.push(PlannedWrite {
@@ -734,6 +737,7 @@ mod tests {
             etag: etag.map(str::to_owned),
             page_id: None,
             pending_readback: false,
+            pending_export_hash: None,
         }
     }
 
