@@ -11,6 +11,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed three credential formats that were stored in clear: the password of a
+  `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
+  `config.json`. The server and the client companions now redact them.
+  An edited or line-numbered `.netrc` entry and `npm config set _auth VALUE`
+  are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
+  stay as written. (#3279)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
