@@ -8134,15 +8134,11 @@ impl AiMemoryServer {
                         .session_summary_scoped(ws, proj, activity.session_id, owner_filter)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?,
-                    // A resumed caller can still have a recorded end. Read
-                    // one extra row so it cannot hide the previous session.
                     None => self
                         .reader
-                        .sessions_for_scope(ws, proj, owner_filter, false, 2, 0)
+                        .latest_completed_session_in_scope(ws, proj, owner_filter, caller)
                         .await
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                        .into_iter()
-                        .find(|session| Some(session.session_id) != caller),
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?,
                 };
                 match summary {
                     Some(summary) => summary,
@@ -22261,6 +22257,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page["session"]["session_id"], old.to_string(), "{page}");
+    }
+
+    #[tokio::test]
+    async fn completed_fallback_reads_the_last_visible_session_to_end() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let caller = "resumed";
+        let last = SessionId::new();
+        let base = now_us() - 40 * 86_400_000_000;
+        // The longest session falls off the first two rows in start order.
+        // Only the caller and sessions outside Alice's view ended later.
+        for (id, project, user, start, end) in [
+            (last, proj, "alice", 0, 60),
+            (SessionId::new(), proj, "alice", 10, 50),
+            (SessionId::new(), proj, "alice", 20, 40),
+            (SessionId::new(), proj, "bob", 30, 70),
+            (SessionId::new(), other, "alice", 40, 80),
+            (SessionId::from_native(caller), proj, "alice", 50, 90),
+        ] {
+            seed_owned_session(
+                &store,
+                ws,
+                project,
+                id,
+                "/w/a",
+                Some(user),
+                base + start * 1_000_000,
+                false,
+            )
+            .await;
+            rusqlite::Connection::open(store.db_path())
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
+                    rusqlite::params![base + end * 1_000_000, id.as_bytes()],
+                )
+                .unwrap();
+        }
+
+        let page = default_session_read(&server, parts_with_caller(Some("alice"), caller))
+            .await
+            .unwrap();
+        assert_eq!(page["session"]["session_id"], last.to_string(), "{page}");
     }
 
     /// The default never reaches another operator's session or another
