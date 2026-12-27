@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped `ai-memory-wikisync sync` from overwriting or deleting a wiki
   edit when the index still reports the old page ID. A concurrent edit
-  or deletion in Git now triggers a conflict.
+  or deletion in Git now triggers a conflict. (#3317)
 
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
