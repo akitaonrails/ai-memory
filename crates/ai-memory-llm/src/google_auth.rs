@@ -309,6 +309,17 @@ fn read_credentials(path: &Path) -> LlmResult<AdcCredentials> {
     })
 }
 
+/// Resolve the token endpoint named by an ADC file, defaulting to Google's
+/// when the file names none. The refresh grant or signed assertion is POSTed
+/// there, so plain `http` is refused outside loopback for the same reason
+/// OIDC refuses its token endpoint in clear text.
+fn token_endpoint(token_uri: Option<String>) -> Result<String, String> {
+    let token_uri = token_uri.unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned());
+    crate::stored_token::credential_endpoint("Google ADC token_uri", &token_uri)
+        .map_err(|e| e.to_string())?;
+    Ok(token_uri)
+}
+
 fn parse_credentials(bytes: &[u8]) -> Result<AdcCredentials, String> {
     let FileKind { kind } =
         serde_json::from_slice(bytes).map_err(|e| format!("not a credentials file: {e}"))?;
@@ -319,9 +330,7 @@ fn parse_credentials(bytes: &[u8]) -> Result<AdcCredentials, String> {
             Ok(AdcCredentials::ServiceAccount {
                 client_email: file.client_email,
                 key_pair: Box::new(parse_private_key(&file.private_key)?),
-                token_uri: file
-                    .token_uri
-                    .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned()),
+                token_uri: token_endpoint(file.token_uri)?,
                 project_id: file.project_id.filter(|p| !p.trim().is_empty()),
             })
         }
@@ -332,9 +341,7 @@ fn parse_credentials(bytes: &[u8]) -> Result<AdcCredentials, String> {
                 client_id: file.client_id,
                 client_secret: SecretString::from(file.client_secret),
                 refresh_token: SecretString::from(file.refresh_token),
-                token_uri: file
-                    .token_uri
-                    .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned()),
+                token_uri: token_endpoint(file.token_uri)?,
                 quota_project_id: file.quota_project_id.filter(|p| !p.trim().is_empty()),
             })
         }
@@ -450,6 +457,39 @@ mod tests {
             panic!("expected authorized_user");
         };
         assert_eq!(token_uri, DEFAULT_TOKEN_URI);
+    }
+
+    #[test]
+    fn a_cleartext_token_uri_off_loopback_is_refused() {
+        let file = br#"{"type":"authorized_user","client_id":"id","client_secret":"secret",
+                      "refresh_token":"refresh","token_uri":"http://accounts.example/token"}"#;
+        let error = parse_credentials(file)
+            .err()
+            .expect("cleartext token_uri must be refused");
+        assert!(error.contains("https"), "{error}");
+    }
+
+    #[test]
+    fn an_https_or_loopback_token_uri_is_accepted() {
+        for token_uri in [
+            "https://oauth2.googleapis.com/token",
+            "http://127.0.0.1:8080/token",
+            "http://localhost:8080/token",
+        ] {
+            let file = format!(
+                r#"{{"type":"authorized_user","client_id":"id","client_secret":"secret",
+                  "refresh_token":"refresh","token_uri":"{token_uri}"}}"#
+            );
+            let credentials =
+                parse_credentials(file.as_bytes()).unwrap_or_else(|e| panic!("{token_uri}: {e}"));
+            let AdcCredentials::AuthorizedUser {
+                token_uri: parsed, ..
+            } = credentials
+            else {
+                panic!("expected authorized_user");
+            };
+            assert_eq!(parsed, token_uri);
+        }
     }
 
     #[test]
