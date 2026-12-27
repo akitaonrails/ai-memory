@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-wikisync sync` importing earlier pages before the
   server rejected an unknown `tier` in a later file. Sync now refuses
   the batch during planning and `--check` reports the refusal with exit
-  code 4.
+  code 4. (#3356)
 
 ## [3.8.5] - 2026-12-27
 
