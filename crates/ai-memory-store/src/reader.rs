@@ -17773,7 +17773,7 @@ impl ReaderPool {
     /// # Errors
     /// Propagates SQL or pool errors.
     pub async fn redact_reclaim_pending(&self) -> StoreResult<bool> {
-        self.with_conn(|conn| crate::maintenance::redact_reclaim_pending(conn))
+        self.with_conn(crate::maintenance::redact_reclaim_pending)
             .await
     }
 

@@ -85,6 +85,8 @@ pub(crate) fn remove(data_dir: &Path, relative: &[String]) -> (u64, Vec<String>)
     let mut deleted = 0;
     let mut failed = Vec::new();
     for path in relative {
+        // `raw/` is outside the wiki tree, so no commit has to stage this.
+        #[allow(clippy::disallowed_methods)]
         match std::fs::remove_file(data_dir.join("raw").join(path)) {
             Ok(()) => deleted += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -137,6 +139,7 @@ fn portable(path: &Path) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
