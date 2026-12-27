@@ -78,8 +78,9 @@ pub(crate) struct RedactRequest {
     /// Report without writing. Always wins over `confirm`.
     #[serde(default)]
     dry_run: bool,
-    /// After an apply that rewrote something, rebuild the FTS indexes and
-    /// `VACUUM`, so the old bytes leave the database file.
+    /// After an apply, rebuild the FTS indexes and `VACUUM` if this run or an
+    /// earlier one rewrote something, so the old bytes leave the database
+    /// file.
     #[serde(default)]
     compact: bool,
 }
@@ -206,9 +207,10 @@ pub(crate) struct RedactReport {
     /// `matches_found` (a preview found some), `matches_remain` (an apply
     /// left some), `files_unreadable` (a project's ledgers or sidecars could
     /// not be read), `git_history`, `git_history_unscanned`, `raw_segments`,
-    /// `free_pages` (rewritten rows' old bytes stay in the database file
-    /// until a compaction). Empty means nothing this server can see still
-    /// holds it.
+    /// `free_pages` (the old bytes of rows this run or an earlier one
+    /// rewrote stay in the database file until a compaction), `wal_busy` (a
+    /// reader kept this run's compaction from finishing, so they are still
+    /// there). Empty means nothing this server can see still holds it.
     incomplete: Vec<&'static str>,
     complete: bool,
     not_covered: &'static [&'static str],
@@ -872,13 +874,24 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
     let uncovered_truncated = uncovered.len() > MAX_LOCATIONS;
     uncovered.truncate(MAX_LOCATIONS);
 
-    let rewrote = apply && (pass.rows > 0 || pages_rewritten > 0);
+    // Asked of the store, not of this pass: the bytes an earlier run left
+    // behind are still in the file when this one finds nothing to rewrite.
+    let mut reclaim_owed = state
+        .reader
+        .redact_reclaim_pending()
+        .await
+        .map_err(store_err)?;
     let mut compaction = None;
-    if rewrote && want_compact {
+    if reclaim_owed && apply && want_compact {
         compaction = compact(&state).await;
+        reclaim_owed = compaction.as_ref().is_none_or(|done| !done.wal_truncated);
     }
-    if rewrote && compaction.is_none() {
-        incomplete.push("free_pages");
+    if reclaim_owed {
+        incomplete.push(if compaction.is_some() {
+            "wal_busy"
+        } else {
+            "free_pages"
+        });
     }
 
     let locations = std::mem::take(&mut pass.locations)

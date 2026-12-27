@@ -1212,6 +1212,9 @@ pub fn redact_stored_apply(conn: &Connection, plan: &RedactPlan) -> StoreResult<
             skipped += 1;
         }
     }
+    if skipped < plan.rewrites.len() as u64 {
+        crate::maintenance::owe_redact_reclaim(conn)?;
+    }
     if let Some((name, Some(watermark))) = cjk_watermark {
         // The CJK update triggers lowered the watermark to make the backfill
         // revisit these rows; `rewrite_row` already re-indexed them in this

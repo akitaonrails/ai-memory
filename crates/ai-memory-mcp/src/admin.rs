@@ -6384,6 +6384,10 @@ pub struct CompactReport {
     pub bytes_after: u64,
     /// Bytes returned to the filesystem (saturating at zero).
     pub bytes_reclaimed: u64,
+    /// Whether the WAL checkpoint finished. Not on the wire: a redaction
+    /// reports it as its `wal_busy` code.
+    #[serde(skip)]
+    pub(crate) wal_truncated: bool,
 }
 
 /// `POST /admin/compact` — rebuild the FTS indexes and `VACUUM`, deleting
@@ -6468,6 +6472,7 @@ pub(crate) fn spawn_compaction(
                     bytes_before: summary.bytes_before,
                     bytes_after: summary.bytes_after,
                     bytes_reclaimed: summary.bytes_reclaimed(),
+                    wal_truncated: summary.wal_truncated,
                 })
             },
         )

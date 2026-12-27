@@ -50,3 +50,39 @@ pub fn record_success(conn: &Connection, job: MaintenanceJob) -> StoreResult<()>
     )?;
     Ok(())
 }
+
+/// Key of the row that says a redaction still owes a reclaim. It shares the
+/// scheduler's table because it is the same kind of fact: maintenance state
+/// that must survive a restart. Its time is when the debt was last incurred.
+const REDACT_RECLAIM_PENDING: &str = "redact_reclaim_pending";
+
+/// Record that a redaction rewrote rows whose old bytes are still in free
+/// pages and FTS segments. Call it in the transaction that rewrites them, so
+/// a crash cannot lose the debt.
+pub(crate) fn owe_redact_reclaim(conn: &Connection) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO maintenance_scheduler_state (job, last_success_at) VALUES (?1, ?2) \
+         ON CONFLICT(job) DO UPDATE SET last_success_at = excluded.last_success_at",
+        params![REDACT_RECLAIM_PENDING, Timestamp::now().as_microsecond()],
+    )?;
+    Ok(())
+}
+
+/// Forget the debt, once an FTS rebuild, a `VACUUM` and a WAL checkpoint have
+/// all finished.
+pub(crate) fn clear_redact_reclaim(conn: &Connection) -> StoreResult<()> {
+    conn.execute(
+        "DELETE FROM maintenance_scheduler_state WHERE job = ?1",
+        params![REDACT_RECLAIM_PENDING],
+    )?;
+    Ok(())
+}
+
+/// Whether redacted text may still sit in the database file.
+pub(crate) fn redact_reclaim_pending(conn: &Connection) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM maintenance_scheduler_state WHERE job = ?1)",
+        params![REDACT_RECLAIM_PENDING],
+        |row| row.get(0),
+    )?)
+}

@@ -346,15 +346,17 @@ fn reason_key(code: &str) -> Option<&'static str> {
         "git_history_unscanned" => "cli-redact-reason-git-history-unscanned",
         "raw_segments" => "cli-redact-reason-raw-segments",
         "free_pages" => "cli-redact-reason-free-pages",
+        "wal_busy" => "cli-redact-reason-wal-busy",
         _ => return None,
     })
 }
 
-/// The command that applies this preview. `--allow-text` values are left out
+/// The command that applies this preview, compaction included: without it the
+/// old bytes stay in the database file. `--allow-text` values are left out
 /// on purpose: they would be echoed back into the terminal and its
 /// scrollback, and the operator already has them.
 fn apply_command(args: &RedactArgs) -> String {
-    let mut cmd = String::from("ai-memory redact --rescrub --confirm");
+    let mut cmd = String::from("ai-memory redact --rescrub --confirm --compact");
     if let (Some(ws), Some(proj)) = (&args.workspace, &args.project) {
         cmd.push_str(&format!(
             " --workspace {} --project {}",
@@ -455,6 +457,7 @@ mod tests {
             "git_history_unscanned",
             "raw_segments",
             "free_pages",
+            "wal_busy",
         ] {
             let key = reason_key(code).unwrap_or_else(|| panic!("{code} unmapped"));
             // The other catalogs are held to the same keys by the core

@@ -904,5 +904,6 @@ cli-redact-reason-git-history = { "  " }- wiki 的 git 历史仍保留旧文本�
 cli-redact-reason-git-history-unscanned = { "  " }- 无法完整扫描 wiki 的 git 历史
 cli-redact-reason-raw-segments = { "  " }- raw/ 下的受管运行对话记录片段包含匹配项
 cli-redact-reason-free-pages = { "  " }- 旧字节会保留在数据库文件中，直到执行压缩（--compact）
+cli-redact-reason-wal-busy = { "  " }- 有读取操作阻止了压缩完成，旧字节仍在数据库文件中；请再次使用 --compact 运行
 cli-redact-value-terminal = --value-stdin 从标准输入读取该值并拒绝终端输入，因此该值永远不会回显。请通过管道传入，例如从你的密码管理器传入。
 cli-redact-value-unreadable = --value-stdin 无法从标准输入读取该值。

@@ -891,3 +891,89 @@ async fn a_project_whose_files_cannot_be_read_is_never_complete() {
         );
     }
 }
+
+/// Raw bytes of the database file and its WAL.
+fn database_files_hold(store: &Store, needle: &str) -> bool {
+    let wal = std::path::PathBuf::from(format!("{}-wal", store.db_path().display()));
+    [store.db_path().to_path_buf(), wal].iter().any(|path| {
+        std::fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        })
+    })
+}
+
+/// An apply without `compact` leaves the old bytes in the database file. The
+/// next run finds no row to rewrite, and must still say so, and still
+/// compact when asked, until the bytes are really gone.
+#[tokio::test]
+async fn a_rerun_after_an_uncompacted_apply_is_incomplete_until_it_compacts() {
+    let tmp = TempDir::new().unwrap();
+    let (base, store) = make_state(&tmp);
+    plant(&base, "alpha").await;
+    let state = upgraded(&base);
+    let run = |body: serde_json::Value| {
+        let state = state.clone();
+        async move { body_json(post(state, "/admin/redact", body).await).await }
+    };
+
+    let applied = run(json!({ "mode": "rescrub", "confirm": true })).await;
+    assert_eq!(incomplete(&applied), ["free_pages"], "{applied}");
+    assert!(
+        database_files_hold(&store, CANARY),
+        "control: the old bytes are still in the file"
+    );
+
+    for body in [
+        json!({ "mode": "rescrub", "dry_run": true }),
+        json!({ "mode": "rescrub", "confirm": true }),
+    ] {
+        let again = run(body).await;
+        assert_eq!(incomplete(&again), ["free_pages"], "{again}");
+        assert_eq!(again["complete"], false);
+    }
+
+    let compacted = run(json!({ "mode": "rescrub", "confirm": true, "compact": true })).await;
+    assert!(compacted["compaction"].is_object(), "{compacted}");
+    assert_eq!(compacted["complete"], true, "{compacted}");
+    assert!(!database_files_hold(&store, CANARY));
+
+    // Nothing is owed any more, so `compact` has nothing to do.
+    let idle = run(json!({ "mode": "rescrub", "confirm": true, "compact": true })).await;
+    assert!(idle["compaction"].is_null(), "{idle}");
+    assert_eq!(idle["complete"], true, "{idle}");
+}
+
+/// Waits out the writer's five-second busy timeout.
+mod slow {
+    use super::*;
+
+    /// A reader holding an old snapshot keeps the WAL checkpoint from finishing,
+    /// so the database file keeps its old pages: the run must not call itself
+    /// complete because the `VACUUM` succeeded.
+    #[tokio::test]
+    async fn a_checkpoint_blocked_by_a_reader_is_reported() {
+        let tmp = TempDir::new().unwrap();
+        let (base, store) = make_state(&tmp);
+        plant(&base, "alpha").await;
+        let state = upgraded(&base);
+        let body = json!({ "mode": "rescrub", "confirm": true, "compact": true });
+
+        let blocker = rusqlite::Connection::open(store.db_path()).unwrap();
+        blocker
+            .execute_batch("BEGIN; SELECT count(*) FROM observations;")
+            .unwrap();
+        let report = body_json(post(state.clone(), "/admin/redact", body.clone()).await).await;
+        assert_eq!(incomplete(&report), ["wal_busy"], "{report}");
+        assert!(
+            database_files_hold(&store, CANARY),
+            "control: the reader really held the old bytes back"
+        );
+
+        blocker.execute_batch("COMMIT;").unwrap();
+        let report = body_json(post(state, "/admin/redact", body).await).await;
+        assert_eq!(report["complete"], true, "{report}");
+        assert!(!database_files_hold(&store, CANARY));
+    }
+}

@@ -937,5 +937,6 @@ cli-redact-reason-git-history = { "  " }- o histórico git da wiki mantém o tex
 cli-redact-reason-git-history-unscanned = { "  " }- não foi possível varrer todo o histórico git da wiki
 cli-redact-reason-raw-segments = { "  " }- segmentos de transcrição de execuções gerenciadas em raw/ contêm uma ocorrência
 cli-redact-reason-free-pages = { "  " }- os bytes antigos ficam no arquivo do banco até uma compactação (--compact)
+cli-redact-reason-wal-busy = { "  " }- um leitor impediu que a compactação terminasse, então os bytes antigos ainda estão no arquivo do banco; execute de novo com --compact
 cli-redact-value-terminal = --value-stdin lê o valor da entrada padrão e recusa um terminal, para que o valor nunca apareça. Passe-o por um pipe, por exemplo a partir do seu gerenciador de senhas.
 cli-redact-value-unreadable = --value-stdin não conseguiu ler o valor da entrada padrão.

@@ -9040,7 +9040,11 @@ const ALL_FTS_INDEXES: &[&str] = &[
 /// searchable after a purge, and the cost is dominated by the `VACUUM` that
 /// follows in every case. A `rebuild` is idempotent, so the extra work is a
 /// no-op for a scope that deleted nothing from that table.
-pub(crate) fn reclaim_freed_pages(conn: &Connection) -> StoreResult<()> {
+///
+/// Returns whether the WAL checkpoint finished. Until it does, the database
+/// file still holds the old pages, so a redaction that owes a reclaim keeps
+/// owing it (see [`crate::maintenance::redact_reclaim_pending`]).
+pub(crate) fn reclaim_freed_pages(conn: &Connection) -> StoreResult<bool> {
     let mut batch = String::new();
     for index in ALL_FTS_INDEXES {
         // Compile-time constants, never caller input; FTS5 has no
@@ -9049,8 +9053,13 @@ pub(crate) fn reclaim_freed_pages(conn: &Connection) -> StoreResult<()> {
     }
     batch.push_str("VACUUM;");
     conn.execute_batch(&batch)?;
-    truncate_wal_best_effort(conn, "vacuum");
-    Ok(())
+    let truncated = truncate_wal_best_effort(conn, "vacuum");
+    if truncated && let Err(error) = crate::maintenance::clear_redact_reclaim(conn) {
+        // The `VACUUM` has committed, so this must not fail its caller. The
+        // next redaction asks for one compaction too many instead.
+        tracing::warn!(%error, "could not record that redacted bytes were reclaimed");
+    }
+    Ok(truncated)
 }
 
 /// The `(busy, log, checkpointed)` row `PRAGMA wal_checkpoint` returns.
@@ -9095,9 +9104,12 @@ pub(crate) fn wal_checkpoint_truncate(conn: &Connection) -> StoreResult<WalCheck
 /// already committed, so a reader that holds the checkpoint back (or a failed
 /// checkpoint) must not turn it into an error. `journal_size_limit` and the
 /// next checkpoint reclaim the space once the reader is gone.
-pub(crate) fn truncate_wal_best_effort(conn: &Connection, after: &'static str) {
+///
+/// Returns whether the checkpoint finished, for a caller that promises the
+/// old bytes are gone.
+pub(crate) fn truncate_wal_best_effort(conn: &Connection, after: &'static str) -> bool {
     match wal_checkpoint_truncate(conn) {
-        Ok(WalCheckpoint { busy: 0, .. }) => {}
+        Ok(WalCheckpoint { busy: 0, .. }) => return true,
         Ok(WalCheckpoint {
             busy,
             log,
@@ -9115,6 +9127,7 @@ pub(crate) fn truncate_wal_best_effort(conn: &Connection, after: &'static str) {
             "WAL checkpoint(TRUNCATE) failed; the -wal file keeps its size until a later checkpoint"
         ),
     }
+    false
 }
 
 /// What one [`compact`] run reclaimed.
@@ -9124,6 +9137,9 @@ pub struct CompactSummary {
     pub bytes_before: u64,
     /// Database size in bytes afterwards.
     pub bytes_after: u64,
+    /// Whether the WAL checkpoint after the `VACUUM` finished. When a reader
+    /// held it back, the database file still holds the old pages.
+    pub wal_truncated: bool,
 }
 
 impl CompactSummary {
@@ -9155,11 +9171,12 @@ impl CompactSummary {
 /// Propagates the SQL error from the rebuild or the `VACUUM`.
 pub fn compact(conn: &mut Connection) -> StoreResult<CompactSummary> {
     let bytes_before = database_bytes(conn)?;
-    reclaim_freed_pages(conn)?;
+    let wal_truncated = reclaim_freed_pages(conn)?;
     let bytes_after = database_bytes(conn)?;
     Ok(CompactSummary {
         bytes_before,
         bytes_after,
+        wal_truncated,
     })
 }
 
@@ -14290,6 +14307,7 @@ pub(crate) mod tests {
         let grew = CompactSummary {
             bytes_before: 1_000,
             bytes_after: 1_200,
+            wal_truncated: true,
         };
         assert_eq!(grew.bytes_reclaimed(), 0);
     }
@@ -17147,6 +17165,7 @@ pub(crate) mod tests {
              DELETE FROM junk;",
         )
         .unwrap();
+        crate::maintenance::owe_redact_reclaim(&conn).unwrap();
         let wal = tmp.path().join("test.sqlite-wal");
 
         // A read transaction pins a snapshot older than the VACUUM's frames.
@@ -17157,9 +17176,14 @@ pub(crate) mod tests {
 
         let mut summary = None;
         let logs = capture_warnings(|| summary = Some(compact(&mut conn)));
-        summary
+        let summary = summary
             .unwrap()
             .expect("a blocked checkpoint must not fail the VACUUM that preceded it");
+        assert!(!summary.wal_truncated);
+        assert!(
+            crate::maintenance::redact_reclaim_pending(&conn).unwrap(),
+            "the file still holds the old pages, so the reclaim is still owed"
+        );
         // The subscriber colours field names; drop the escape sequences so
         // the `busy=1` below reads as plain text.
         let mut plain = String::new();
@@ -17188,6 +17212,10 @@ pub(crate) mod tests {
         let triple = wal_checkpoint_truncate(&conn).unwrap();
         assert_eq!(triple.busy, 0);
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+
+        // Control: an unblocked compaction settles what the redaction owes.
+        assert!(compact(&mut conn).unwrap().wal_truncated);
+        assert!(!crate::maintenance::redact_reclaim_pending(&conn).unwrap());
     }
 
     /// Control for the warning above: an unblocked checkpoint is silent, so a

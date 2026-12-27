@@ -937,5 +937,6 @@ cli-redact-reason-git-history = { "  " }- the wiki git history keeps the old tex
 cli-redact-reason-git-history-unscanned = { "  " }- the wiki git history could not be scanned completely
 cli-redact-reason-raw-segments = { "  " }- managed-run transcript segments under raw/ hold a match
 cli-redact-reason-free-pages = { "  " }- the old bytes stay in the database file until a compaction (--compact)
+cli-redact-reason-wal-busy = { "  " }- a reader kept the compaction from finishing, so the old bytes are still in the database file; run it again with --compact
 cli-redact-value-terminal = --value-stdin reads the value from standard input and refuses a terminal, so the value is never echoed. Pipe it in, for example from your password manager.
 cli-redact-value-unreadable = --value-stdin could not read the value from standard input.

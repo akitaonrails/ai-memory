@@ -1143,3 +1143,31 @@ async fn a_row_changed_after_the_scan_is_skipped_not_overwritten() {
     // The next pass picks the edited row up.
     assert_eq!(apply_all(&store, None).await, 1);
 }
+
+/// Deleted and rewritten bytes stay in the database file until a rebuild,
+/// `VACUUM` and WAL checkpoint have all finished. The store remembers that a
+/// redaction still owes one, across runs, so a rerun that finds no row left
+/// to rewrite cannot be mistaken for a clean database.
+#[tokio::test]
+async fn a_rewrite_owes_a_reclaim_until_a_compaction() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (a, _) = two_projects(&store).await;
+    let owed = || async { store.reader.redact_reclaim_pending().await.unwrap() };
+
+    walk(&store, RedactTable::Observations, None, false, 256).await;
+    assert!(
+        !owed().await,
+        "a preview rewrites nothing, so it owes nothing"
+    );
+
+    walk(&store, RedactTable::Observations, Some(a), true, 256).await;
+    assert!(owed().await, "a rewrite leaves its old bytes in free pages");
+    apply_all(&store, None).await;
+    assert_eq!(apply_all(&store, None).await, 0, "control: nothing left");
+    assert!(owed().await, "a rerun that finds nothing must not clear it");
+
+    let done = store.writer.compact().await.unwrap();
+    assert!(done.wal_truncated);
+    assert!(!owed().await);
+}

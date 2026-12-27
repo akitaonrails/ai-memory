@@ -17735,6 +17735,16 @@ impl ReaderPool {
             .await
     }
 
+    /// Whether an applied redaction (#3279) still owes a compaction: its old
+    /// bytes may sit in the database file or the WAL until one finishes.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn redact_reclaim_pending(&self) -> StoreResult<bool> {
+        self.with_conn(|conn| crate::maintenance::redact_reclaim_pending(conn))
+            .await
+    }
+
     /// Resolve the per-project authorization state (#708) from the read pool.
     ///
     /// An `open` project short-circuits without a grant lookup. Store failures
