@@ -523,7 +523,12 @@ async fn the_report_names_every_copy_left_and_only_a_clean_run_is_complete() {
     std::fs::write(tmp.path().join("outside.jsonl"), CANARY).unwrap();
     {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-        let wsid = ai_memory_core::WorkstreamId::new().as_bytes().to_vec();
+        let workstream = ai_memory_core::WorkstreamId::new();
+        // A segment that no event records, as a repeated upload leaves.
+        let own = format!("raw/workstreams/{workstream}/segments");
+        std::fs::create_dir_all(tmp.path().join(&own)).unwrap();
+        std::fs::write(tmp.path().join(&own).join("orphan.jsonl"), CANARY).unwrap();
+        let wsid = workstream.as_bytes().to_vec();
         conn.execute(
             "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
                worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
@@ -580,6 +585,7 @@ async fn the_report_names_every_copy_left_and_only_a_clean_run_is_complete() {
         uncovered.contains("raw/workstreams/w/segments/run.jsonl"),
         "{uncovered}"
     );
+    assert!(uncovered.contains("segments/orphan.jsonl"), "{uncovered}");
     assert!(
         !uncovered.contains("outside"),
         "a path outside raw/ was opened: {uncovered}"

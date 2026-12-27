@@ -17,11 +17,11 @@
 //! and `value` by [`ai_memory_core::Capability::LiteralRedaction`] on every
 //! install.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId};
+use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId, WorkstreamId};
 use ai_memory_store::{
     PagePrecondition, REDACT_BATCH_ROWS, RedactBatch, RedactBatchOutcome, RedactHit,
     RedactNameMatch, RedactTable, StoreResult,
@@ -325,30 +325,58 @@ async fn projects(
         .await
 }
 
-/// Managed-run transcript segments under `<data_dir>/raw/` for the scope,
-/// as the relative paths the events record.
+/// Managed-run transcript segments under `<data_dir>/raw/` for the scope, as
+/// relative paths: those the events record, and every file beside them. A
+/// repeated upload leaves a segment that no event records.
 async fn segment_paths(
     state: &AdminState,
     scope: Option<(WorkspaceId, ProjectId)>,
-) -> StoreResult<Vec<String>> {
+) -> StoreResult<BTreeSet<String>> {
     let (ws, proj) = match scope {
         Some((ws, proj)) => (Some(ws.as_bytes().to_vec()), Some(proj.as_bytes().to_vec())),
         None => (None, None),
     };
-    state
+    let (mut paths, workstreams) = state
         .reader
         .with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT e.segment_path FROM workstream_events e \
                  JOIN workstreams w ON w.id = e.workstream_id \
                  WHERE e.segment_path IS NOT NULL \
-                   AND (?1 IS NULL OR (w.workspace_id = ?1 AND w.project_id = ?2)) \
-                 ORDER BY e.segment_path",
+                   AND (?1 IS NULL OR (w.workspace_id = ?1 AND w.project_id = ?2))",
             )?;
-            let rows = stmt.query_map(rusqlite::params![ws, proj], |row| row.get(0))?;
-            Ok(rows.collect::<Result<Vec<String>, _>>()?)
+            let paths = stmt
+                .query_map(rusqlite::params![ws, proj], |row| row.get(0))?
+                .collect::<Result<BTreeSet<String>, _>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM workstreams \
+                 WHERE ?1 IS NULL OR (workspace_id = ?1 AND project_id = ?2)",
+            )?;
+            let mut workstreams = Vec::new();
+            let mut rows = stmt.query(rusqlite::params![ws, proj])?;
+            while let Some(row) = rows.next()? {
+                workstreams.push(WorkstreamId::from_slice(&row.get::<_, Vec<u8>>(0)?)?);
+            }
+            Ok((paths, workstreams))
         })
-        .await
+        .await?;
+    for workstream in workstreams {
+        let dir = format!("workstreams/{workstream}/segments");
+        match std::fs::read_dir(state.data_dir.join("raw").join(&dir)) {
+            Ok(entries) => paths.extend(
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| format!("{dir}/{}", entry.file_name().to_string_lossy())),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Opening the directory as a segment fails too, which lists it
+            // rather than call the run complete.
+            Err(_) => {
+                paths.insert(dir);
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Whether a raw segment holds text `sanitizer` would redact. A recorded
