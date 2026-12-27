@@ -1489,19 +1489,20 @@ impl Consolidator {
             // `build_update`. Skip that page like the `ensure_portable`
             // guard below does, rather than let one bad path fail every
             // other page of the batch (#848).
-            let (mut req, mut outcome) = match build_update(ws, proj, upd, false, &actor, author_id)
-            {
-                Ok(built) => built,
-                Err(ConsolidatorError::Memory(e)) => {
-                    warn!(
-                        path = %upd.path,
-                        error = %e,
-                        "skipped consolidation page update: path is invalid",
-                    );
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let sanitizer = self.wiki.sanitizer();
+            let (mut req, mut outcome) =
+                match build_update(ws, proj, upd, false, &actor, author_id, sanitizer) {
+                    Ok(built) => built,
+                    Err(ConsolidatorError::Memory(e)) => {
+                        warn!(
+                            path = %sanitizer.scrub(&upd.path),
+                            error = %e,
+                            "skipped consolidation page update: path is invalid",
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
             // Step 3 (#2164): refuse `_rules/` emission when every supporting
             // source observation is `tool_result` (no `operator_authored` or
             // `model_generated` rule backing). Downgrade to `gotchas/` so the
@@ -1511,8 +1512,17 @@ impl Consolidator {
                 && (upd.kind == crate::types::PageKind::Rule
                     || req.path.as_str().starts_with("_rules/"))
             {
-                let slug = slugify_for_rule(&outcome.new_title);
-                let downgraded = PagePath::new(format!("gotchas/{slug}.md"))?;
+                let slug = slugify_for_rule(&sanitizer.scrub(&outcome.new_title));
+                let Some(downgraded) = crate::path_sanitize::redact_credential_segments(
+                    &format!("gotchas/{slug}.md"),
+                    &outcome.new_title,
+                    &req.body,
+                    sanitizer,
+                ) else {
+                    warn!("skipped consolidation page update: path carries a credential");
+                    continue;
+                };
+                let downgraded = PagePath::new(downgraded)?;
                 warn!(
                     session = %session_id,
                     original_path = %req.path.as_str(),
@@ -1575,6 +1585,16 @@ impl Consolidator {
                         // the model's own tail was borderline (e.g. length);
                         // refuse rather than fall back to the shared slot
                         // everyone reads.
+                        // An operator name shaped like a key would carry it
+                        // into the path. Renaming the segment would move the
+                        // slot out of the operator's namespace, so refuse.
+                        if sanitizer.path_carries_credential(&personal) {
+                            warn!(
+                                "skipped slot update: the operator's namespaced path \
+                                 carries a credential",
+                            );
+                            continue;
+                        }
                         match PagePath::new(personal) {
                             Ok(path) => {
                                 req.path = path.clone();
@@ -1650,7 +1670,7 @@ impl Consolidator {
         // the first, silently dropping a rule. Rename the contested pages
         // before anything is written; identical titles keep the shared
         // path, so a restated rule still updates its own page.
-        resolve_rule_path_collisions(&mut requests, &mut outcomes_preview);
+        resolve_rule_path_collisions(&mut requests, &mut outcomes_preview, self.wiki.sanitizer());
 
         // #1943, second half: a page whose final path moved away from the
         // model's proposal (Rule routing to `_rules/<slug>`, the collision
@@ -3621,6 +3641,7 @@ fn build_update(
     dry_run: bool,
     actor: &ai_memory_core::ActorContext,
     author_id: Option<ai_memory_core::UserId>,
+    sanitizer: &ai_memory_core::Sanitizer,
 ) -> ConsolidatorResult<(WritePageRequest, ConsolidationOutcome)> {
     // Never store an empty title: when a proposal omits one, fall back to
     // the body's H1 (then the path stem), the same derivation the wiki
@@ -3637,7 +3658,9 @@ fn build_update(
         upd.title.clone()
     };
     let final_path = if upd.kind == crate::types::PageKind::Rule {
-        let slug = slugify_for_rule(&effective_title);
+        // Slugged from the scrubbed title: a rule path is a page key, and a
+        // secret in the title would otherwise reach it, or its digest (#3279).
+        let slug = slugify_for_rule(&sanitizer.scrub(&effective_title));
         format!("_rules/{slug}.md")
     } else {
         // The LLM sometimes echoes free text straight into a page path (a
@@ -3652,6 +3675,21 @@ fn build_update(
         // sees this one, consistent, sanitized value.
         slugify_page_path(&upd.path)
     };
+    // `Wiki::apply_batch` refuses a new page whose path carries a credential,
+    // aborting the whole batch on every retry; rename the carrying segment
+    // here, before `PagePath::new` and `ensure_portable`, whose errors repeat
+    // the path (#3279).
+    let final_path = crate::path_sanitize::redact_credential_segments(
+        &final_path,
+        &effective_title,
+        &upd.body_markdown,
+        sanitizer,
+    )
+    .ok_or_else(|| {
+        ai_memory_core::MemoryError::InvalidPagePath(
+            "the path carries a credential across segments".into(),
+        )
+    })?;
     let path = PagePath::new(final_path)?;
     let tier = upd.tier;
 
@@ -3756,6 +3794,7 @@ fn build_update(
 fn resolve_rule_path_collisions(
     requests: &mut [WritePageRequest],
     outcomes: &mut [ConsolidationOutcome],
+    sanitizer: &ai_memory_core::Sanitizer,
 ) {
     // path -> the distinct title keys claiming it, rules only. The kind
     // and title are read from the built frontmatter because that is where
@@ -3769,7 +3808,7 @@ fn resolve_rule_path_collisions(
             claimants
                 .entry(&req.path)
                 .or_default()
-                .insert(title_collision_key(title));
+                .insert(title_collision_key(&sanitizer.scrub(title)));
         }
     }
     let contested: HashSet<String> = claimants
@@ -3790,16 +3829,23 @@ fn resolve_rule_path_collisions(
         if !contested.contains(req.path.as_str()) {
             continue;
         }
-        let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
+        // The digest lands in the path, so it is taken over the scrubbed
+        // title, the same text the rule's slug came from.
+        let Some(title) = req
+            .frontmatter
+            .get("title")
+            .and_then(|t| t.as_str())
+            .map(|title| sanitizer.scrub(title))
+        else {
             continue;
         };
-        let claim = (req.path.clone(), title_collision_key(title));
+        let claim = (req.path.clone(), title_collision_key(&title));
         if let Some(path) = assigned.get(&claim) {
             req.path = path.clone();
             outcome.path = path.clone();
             continue;
         }
-        let Some(hex) = crate::slug_digest::title_digest_key(title)
+        let Some(hex) = crate::slug_digest::title_digest_key(&title)
             .as_deref()
             .map(crate::slug_digest::digest_hex8)
         else {
@@ -6932,13 +6978,18 @@ mod tests {
                     true,
                     &ai_memory_core::ActorContext::default(),
                     None,
+                    &ai_memory_core::Sanitizer::builtin(),
                 )
                 .expect("build_update")
             })
             .unzip();
         assert_eq!(requests[0].path, requests[1].path, "the slugs must collide");
 
-        resolve_rule_path_collisions(&mut requests, &mut outcomes);
+        resolve_rule_path_collisions(
+            &mut requests,
+            &mut outcomes,
+            &ai_memory_core::Sanitizer::builtin(),
+        );
 
         assert_ne!(requests[0].path, requests[1].path);
         assert_eq!(requests[0].path, requests[2].path);
@@ -6968,6 +7019,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::default(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .expect("build_update");
         req.frontmatter
@@ -7251,6 +7303,7 @@ mod tests {
                 false,
                 &ai_memory_core::ActorContext::anonymous(),
                 None,
+                &ai_memory_core::Sanitizer::builtin(),
             )
             .unwrap();
             if supplied.as_ref().is_some_and(|r| r.get("blames").is_some()) {
@@ -7298,6 +7351,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.frontmatter["slot_kind"], "state");
@@ -7328,6 +7382,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.path.as_str(), "decisions/smart-model-luna.md");
@@ -7359,6 +7414,7 @@ mod tests {
             false,
             &actor,
             Some(author),
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         // The write is attributed to the real operator (not the old anonymous).
@@ -7395,6 +7451,7 @@ mod tests {
             false,
             &ai_memory_core::ActorContext::default(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(
@@ -7432,6 +7489,7 @@ mod tests {
             false,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
 
@@ -7463,6 +7521,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.frontmatter["slot_kind"], "invariant");
@@ -9213,6 +9272,36 @@ mod tests {
             "the shared slot must survive: {}",
             shared.body
         );
+    }
+
+    /// An operator name shaped like a key puts it in the per-operator slot
+    /// path. Renaming the segment would move the slot out of the operator's
+    /// namespace, so the update is skipped and nothing carries the name.
+    #[tokio::test]
+    async fn key_shaped_operator_slot_path_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+        let name = "aim_fakefake0123456789fakefake0123456789fake";
+        let actor = actor_named(name);
+        assert!(segment_of(&actor).contains(name));
+        let outcomes = Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(batch_targeting(
+                "_slots/current-focus.md",
+                "focus",
+            ))),
+            ws,
+            proj,
+        )
+        .with_per_user_slots(true)
+        .consolidate_session_multi(session, false, actor, None, None)
+        .await
+        .unwrap();
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        let listed = store.reader.list_pages("default", "scratch").await.unwrap();
+        assert!(listed.iter().all(|p| !p.path.contains(name)), "{listed:?}");
     }
 
     /// The same run for an operator with an ordinary name writes their own

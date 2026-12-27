@@ -97,7 +97,7 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           # Path handling, file locking, git plumbing, and the hook bundle —
-          # the areas AGENTS.md calls out as needing Windows coverage.
+          # the areas docs/development.md calls out as needing Windows coverage.
           filters: |
             platform:
               - 'crates/ai-memory-wiki/**'

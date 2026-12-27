@@ -1654,7 +1654,7 @@ async fn a_second_accept_cannot_steal_an_accepted_handoff() {
 
     let id = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_agent: AgentKind::ClaudeCode,
@@ -1666,7 +1666,7 @@ async fn a_second_accept_cannot_steal_an_accepted_handoff() {
             files_touched: Vec::new(),
             cwd: None,
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -1742,7 +1742,7 @@ async fn concurrent_accept_race_on_single_handoff_yields_exactly_one_winner() {
 
     let id = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_agent: AgentKind::ClaudeCode,
@@ -1754,7 +1754,7 @@ async fn concurrent_accept_race_on_single_handoff_yields_exactly_one_winner() {
             files_touched: Vec::new(),
             cwd: None,
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -1901,7 +1901,7 @@ async fn handoff_accept_rejects_foreign_or_missing_receiver_session() {
 
     let id = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_agent: AgentKind::ClaudeCode,
@@ -1913,7 +1913,7 @@ async fn handoff_accept_rejects_foreign_or_missing_receiver_session() {
             files_touched: Vec::new(),
             cwd: None,
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2057,7 +2057,7 @@ async fn refused_foreign_receiver_keeps_its_sweep_marker() {
 
     let id = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_agent: AgentKind::Grok,
@@ -2069,7 +2069,7 @@ async fn refused_foreign_receiver_keeps_its_sweep_marker() {
             files_touched: Vec::new(),
             cwd: None,
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2176,7 +2176,7 @@ async fn an_owned_handoff_stays_with_its_owner_while_pages_stay_shared() {
 
     let id = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_agent: AgentKind::ClaudeCode,
@@ -2188,7 +2188,7 @@ async fn an_owned_handoff_stays_with_its_owner_while_pages_stay_shared() {
             files_touched: Vec::new(),
             cwd: None,
             owner_user: owner_stamp(Some(&IdentityKey::User("alice".into())), true),
-        })
+        }))
         .await
         .unwrap();
 
@@ -2231,7 +2231,7 @@ async fn accept_reopens_an_ended_receiver_session_but_keeps_claim_once() {
 
     let id = store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_agent: AgentKind::Grok,
@@ -2243,7 +2243,7 @@ async fn accept_reopens_an_ended_receiver_session_but_keeps_claim_once() {
             files_touched: Vec::new(),
             cwd: None,
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2353,7 +2353,7 @@ async fn accept_reopens_an_ended_kimi_receiver_but_keeps_every_guard() {
     store.writer.end_session(claude, None).await.unwrap();
     let claude_baton = store
         .writer
-        .insert_handoff(new_handoff("claude control"))
+        .insert_handoff(sanitized(new_handoff("claude control")))
         .await
         .unwrap();
     let err = store
@@ -2379,7 +2379,7 @@ async fn accept_reopens_an_ended_kimi_receiver_but_keeps_every_guard() {
 
     let id = store
         .writer
-        .insert_handoff(new_handoff("resume after restart"))
+        .insert_handoff(sanitized(new_handoff("resume after restart")))
         .await
         .unwrap();
     let claimed = store
@@ -2414,7 +2414,7 @@ async fn accept_reopens_an_ended_kimi_receiver_but_keeps_every_guard() {
     // second baton.
     let second = store
         .writer
-        .insert_handoff(new_handoff("a second baton"))
+        .insert_handoff(sanitized(new_handoff("a second baton")))
         .await
         .unwrap();
     let claimed_again = store
@@ -2437,7 +2437,7 @@ async fn accept_reopens_an_ended_kimi_receiver_but_keeps_every_guard() {
     let foreign = open_session(&store, ws, other_proj, AgentKind::KimiCode).await;
     let third = store
         .writer
-        .insert_handoff(new_handoff("foreign attempt"))
+        .insert_handoff(sanitized(new_handoff("foreign attempt")))
         .await
         .unwrap();
     let err = store
@@ -2477,14 +2477,14 @@ async fn parallel_live_sessions_keep_their_own_checkpoint_batons() {
     let beta = open_session(&store, ws, proj, AgentKind::OpenCode).await;
     let alpha_baton = store
         .writer
-        .checkpoint_session_handoff(baton(alpha, "alpha"))
+        .checkpoint_session_handoff(sanitized(baton(alpha, "alpha")))
         .await
         .unwrap()
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let beta_baton = store
         .writer
-        .checkpoint_session_handoff(baton(beta, "beta"))
+        .checkpoint_session_handoff(sanitized(baton(beta, "beta")))
         .await
         .unwrap()
         .unwrap();
@@ -2530,7 +2530,7 @@ async fn parallel_live_sessions_keep_their_own_checkpoint_batons() {
     let gamma = open_session(&store, ws, proj, AgentKind::OpenCode).await;
     store
         .writer
-        .checkpoint_session_handoff(baton(gamma, "gamma"))
+        .checkpoint_session_handoff(sanitized(baton(gamma, "gamma")))
         .await
         .unwrap()
         .unwrap();
@@ -2578,7 +2578,7 @@ async fn automatic_batons_supersede_only_within_their_conversation_lineage() {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id: ws,
                     project_id: proj,
                     from_session_id: Some(id),
@@ -2590,7 +2590,7 @@ async fn automatic_batons_supersede_only_within_their_conversation_lineage() {
                     next_steps: Vec::new(),
                     files_touched: Vec::new(),
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap()
         }
@@ -2740,7 +2740,7 @@ async fn startup_claim_rechecks_the_source_and_sweeps_only_quiet_open_batons() {
             .unwrap();
         let id = store
             .writer
-            .checkpoint_session_handoff(NewHandoff {
+            .checkpoint_session_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: Some(session),
@@ -2752,7 +2752,7 @@ async fn startup_claim_rechecks_the_source_and_sweeps_only_quiet_open_batons() {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap()
             .unwrap();
@@ -6998,7 +6998,7 @@ async fn interrupted_recovery_ignores_foreign_scope_work_and_batons_with_control
         .unwrap();
     store
         .writer
-        .insert_handoff(baton(unfinished, sibling))
+        .insert_handoff(sanitized(baton(unfinished, sibling)))
         .await
         .unwrap();
     assert_eq!(
@@ -7008,7 +7008,7 @@ async fn interrupted_recovery_ignores_foreign_scope_work_and_batons_with_control
     );
     store
         .writer
-        .insert_handoff(baton(unfinished, project))
+        .insert_handoff(sanitized(baton(unfinished, project)))
         .await
         .unwrap();
     assert_eq!(
@@ -7528,7 +7528,7 @@ async fn an_explicit_handoff_from_a_live_session_is_delivered_and_claimed_once()
     // Control: the busy session's automatic baton is not offered.
     store
         .writer
-        .checkpoint_session_handoff(baton("checkpoint"))
+        .checkpoint_session_handoff(sanitized(baton("checkpoint")))
         .await
         .unwrap()
         .unwrap();
@@ -7536,7 +7536,7 @@ async fn an_explicit_handoff_from_a_live_session_is_delivered_and_claimed_once()
 
     let explicit = store
         .writer
-        .insert_manual_handoff(baton("explicit"), false)
+        .insert_manual_handoff(sanitized(baton("explicit")), false)
         .await
         .unwrap();
     let offered = startup().await.unwrap().expect("the explicit handoff");
@@ -8799,4 +8799,9 @@ async fn a_native_session_finds_only_its_own_live_managed_launch() {
     )
     .unwrap();
     assert_eq!(found("thread-a", Some(alice)).await, None);
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

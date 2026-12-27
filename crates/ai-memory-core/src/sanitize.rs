@@ -71,12 +71,12 @@
 //! Look-alike characters (full-width `ｓｋ－…`, other confusables) are not
 //! folded: matching does not apply NFKC normalization.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use tracing::debug;
 
-use crate::NewObservation;
+use crate::{MessageEdit, NewAgentMessage, NewHandoff, NewObservation};
 
 /// Universal durable-body ceiling for lifecycle observations. Event adapters
 /// may impose smaller limits, but no sanitized observation can cross the store
@@ -492,6 +492,28 @@ const PRIVATE_KEY_TIER_END: usize = 2;
 /// through `url_credentials`, stopping before the first `password` rule) in
 /// [`BUILTIN_PATTERNS`].
 const CREDENTIAL_TIER_END: usize = 42;
+
+/// The label of the rules that match a credential's filesystem location
+/// rather than a secret; [`Sanitizer::path_carries_credential`] skips them.
+const CREDENTIAL_PATH_LABEL: &str = "credential_path";
+
+/// Tier 2 rules whose match is a value someone chose (a password, a URL that
+/// embeds one) rather than an issued token, so lowercase words are no sign of
+/// a name there.
+const CHOSEN_SECRET_LABELS: &[&str] = &[
+    "cli_password",
+    "url_credentials",
+    "url_signature",
+    "webhook_url",
+];
+
+/// Whether `matched` is only lowercase ASCII letters, `-`, `_` and `.`: a word
+/// slug, not an issued token, which carries digits or capitals.
+fn is_word_slug(matched: &str) -> bool {
+    matched
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_' | '.'))
+}
 
 /// The value half of the `env_secret` rules.
 ///
@@ -1102,6 +1124,10 @@ struct SanitizerInner {
     /// Exact values to remove before any rule runs, for one
     /// `redact --value-stdin` run (#3279). Never configured, never logged.
     literals: Vec<String>,
+    /// Token-boundary variants of the rules without a `secret` group, built
+    /// on the first page-path check ([`Sanitizer::path_carries_credential`]),
+    /// so a sanitizer that never checks a path never compiles them.
+    path_patterns: Arc<OnceLock<Vec<Option<Regex>>>>,
 }
 
 #[derive(Clone)]
@@ -1355,6 +1381,7 @@ impl Sanitizer {
                     .collect(),
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
                 literals: Vec::new(),
+                path_patterns: Arc::default(),
             }),
         })
     }
@@ -1399,6 +1426,7 @@ impl Sanitizer {
                 allowlist,
                 escapes: self.inner.escapes.clone(),
                 literals: self.inner.literals.clone(),
+                path_patterns: Arc::clone(&self.inner.path_patterns),
             }),
         }
     }
@@ -1434,6 +1462,7 @@ impl Sanitizer {
                 allowlist: self.inner.allowlist.clone(),
                 escapes: self.inner.escapes.clone(),
                 literals,
+                path_patterns: Arc::clone(&self.inner.path_patterns),
             }),
         })
     }
@@ -1787,6 +1816,92 @@ impl Sanitizer {
         crate::valid_file_path_key(path) && self.scrub(&rooted) == rooted
     }
 
+    /// Whether a wiki page path carries a credential, so a new page must not
+    /// be created at it: a path cannot be redacted the way a body can, and it
+    /// reaches rows, file names and git (#3279).
+    ///
+    /// The rules are the ones [`Self::scrub`] runs, `extra_patterns` and the
+    /// allowlist included, but a page path is a name rather than text, so a
+    /// match counts less often:
+    /// - A rule without a `secret` group must match at a token boundary: the
+    ///   start of the path or after a character that is not an ASCII letter
+    ///   or digit. The own-key rule is left-unanchored for text, which in a
+    ///   snake_case name matches `claim_handoff_…` or `teams_should_…`
+    ///   mid-word. The boundary is part of the searched pattern, so a real key
+    ///   later in the same word (`teams_aim_…`) is still found. A rule with a
+    ///   `secret` group keeps its own left anchor (`sk-` after a digit or a
+    ///   percent escape, `AKIA` after `%3D`).
+    /// - A token-prefix match (`sk-`, `ghp_`, `aim_`, …) made only of
+    ///   lowercase letters, `-`, `_` and `.` is a word slug such as
+    ///   `sk-learn-pipeline-tuning`. Issued keys mix in digits or capitals; the
+    ///   rules that match a chosen password or a URL are not exempted.
+    /// - The `credential_path` rules are skipped. They mark where credentials
+    ///   live on a filesystem (`/.ssh`, `/.aws`), which a page path such as
+    ///   `ops/.aws-setup.md` names without carrying any secret.
+    ///
+    /// The path is checked as written and with stripped and invisible
+    /// characters removed, so neither a key split by an invisible character
+    /// nor one placed after a character the strip removes gets through.
+    #[must_use]
+    pub fn path_carries_credential(&self, path: &str) -> bool {
+        let stripped = self.strip_control(path);
+        let fused: String = stripped
+            .chars()
+            .filter(|c| !is_default_ignorable(*c))
+            .collect();
+        let mut views = vec![path];
+        for view in [stripped.as_str(), fused.as_str()] {
+            if !views.contains(&view) {
+                views.push(view);
+            }
+        }
+        let path_patterns = self.inner.path_patterns.get_or_init(|| {
+            self.inner
+                .patterns
+                .iter()
+                .map(|pattern| {
+                    (!pattern.captures && pattern.label != CREDENTIAL_PATH_LABEL)
+                        .then(|| {
+                            Regex::new(&format!(
+                                "(?:^|[^A-Za-z0-9])(?P<path_match>(?:{}))",
+                                pattern.re.as_str()
+                            ))
+                            .ok()
+                        })
+                        .flatten()
+                })
+                .collect()
+        });
+        self.inner
+            .patterns
+            .iter()
+            .zip(path_patterns)
+            .enumerate()
+            .filter(|(_, (pattern, _))| pattern.label != CREDENTIAL_PATH_LABEL)
+            .any(|(index, (pattern, path_re))| {
+                let slug_exempt = (PRIVATE_KEY_TIER_END..CREDENTIAL_TIER_END).contains(&index)
+                    && !CHOSEN_SECRET_LABELS.contains(&pattern.label);
+                let counts = |matched: &str| {
+                    let exempt = self.allowlisted(pattern.label, matched)
+                        || (slug_exempt && is_word_slug(matched));
+                    !exempt
+                };
+                views.iter().any(|view| match path_re {
+                    Some(path_re) => path_re
+                        .captures_iter(view)
+                        .filter_map(|caps| caps.name("path_match"))
+                        .any(|m| counts(m.as_str())),
+                    // A rule kept whole (it has a `secret` group, or an
+                    // operator pattern whose boundary form did not compile)
+                    // counts wherever it matches.
+                    None => self
+                        .spans(view, None, pattern)
+                        .into_iter()
+                        .any(|(start, end)| !(slug_exempt && is_word_slug(&view[start..end]))),
+                })
+            })
+    }
+
     /// The spans of `text` one pattern matches, allowlisted matches left out:
     /// over `shadow` when there is one, each match mapped back to the span of
     /// `text` it covers, else over `text` itself.
@@ -1902,10 +2017,25 @@ impl<T> Sanitized<T> {
     }
 }
 
-impl Sanitized<NewObservation> {
-    /// Apply the privacy strip to an observation's title + body, then enforce
-    /// the universal durable-body ceiling and the title display cap after
-    /// redaction.
+/// A record carrying untrusted free text, scrubbed in place by
+/// [`Sanitized::new`].
+pub trait Scrub {
+    /// Apply the privacy strip to every free-text field.
+    fn scrub(&mut self, sanitizer: &Sanitizer);
+}
+
+impl<T: Scrub> Sanitized<T> {
+    /// Apply the privacy strip to `value` and seal it.
+    #[must_use]
+    pub fn new(mut value: T, sanitizer: &Sanitizer) -> Self {
+        value.scrub(sanitizer);
+        Self(value)
+    }
+}
+
+impl Scrub for NewObservation {
+    /// Scrub title and body, then enforce the universal durable-body ceiling
+    /// and the title display cap after redaction.
     ///
     /// Scrub-then-truncate, for both fields, in that order. Truncating first
     /// (as `ai-memory-hooks::payload` used to do for `title_hint`, before
@@ -1914,15 +2044,52 @@ impl Sanitized<NewObservation> {
     /// lands in the title unredacted. Scrubbing first also means a
     /// `[REDACTED:…]` marker is already in place before the length cap runs,
     /// same as the body.
-    #[must_use]
-    pub fn new(mut obs: NewObservation, sanitizer: &Sanitizer) -> Self {
-        obs.title = truncate_for_title(&sanitizer.scrub(&obs.title));
-        obs.body =
-            truncate_utf8_bytes_head_tail(&sanitizer.scrub(&obs.body), OBSERVATION_BODY_MAX_BYTES);
-        obs.file_path = obs
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.title = truncate_for_title(&sanitizer.scrub(&self.title));
+        self.body =
+            truncate_utf8_bytes_head_tail(&sanitizer.scrub(&self.body), OBSERVATION_BODY_MAX_BYTES);
+        self.file_path = self
             .file_path
+            .take()
             .filter(|path| sanitizer.admits_file_path(path));
-        Self(obs)
+    }
+}
+
+/// `cwd` and `owner_user` are routing keys matched against later sessions,
+/// not free text, and are stored as given.
+impl Scrub for NewHandoff {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.summary = sanitizer.scrub(&self.summary);
+        for items in [
+            &mut self.open_questions,
+            &mut self.next_steps,
+            &mut self.files_touched,
+        ] {
+            for item in items {
+                *item = sanitizer.scrub(item);
+            }
+        }
+    }
+}
+
+impl Scrub for NewAgentMessage {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.body = sanitizer.scrub(&self.body);
+        for text in [&mut self.subject, &mut self.evidence]
+            .into_iter()
+            .flatten()
+        {
+            *text = sanitizer.scrub(text);
+        }
+    }
+}
+
+impl Scrub for MessageEdit {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.body = sanitizer.scrub(&self.body);
+        if let Some(subject) = &mut self.subject {
+            *subject = sanitizer.scrub(subject);
+        }
     }
 }
 
@@ -2108,7 +2275,72 @@ fn head_tail_half(max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ObservationKind, ProjectId, SessionId, WorkspaceId};
+    use crate::{AgentKind, ObservationKind, ProjectId, SessionId, WorkspaceId};
+
+    fn canary() -> String {
+        format!("ghp_{}", "c4n4ry".repeat(6))
+    }
+
+    #[test]
+    fn sealing_a_handoff_scrubs_every_free_text_field() {
+        let token = canary();
+        let sealed = Sanitized::new(
+            NewHandoff {
+                workspace_id: WorkspaceId::new(),
+                project_id: ProjectId::new(),
+                from_session_id: None,
+                from_agent: AgentKind::Codex,
+                to_agent: None,
+                cwd: Some("/tmp/aim".into()),
+                summary: token.clone(),
+                open_questions: vec![token.clone()],
+                next_steps: vec![token.clone()],
+                files_touched: vec![token.clone()],
+                owner_user: None,
+            },
+            &s(),
+        )
+        .into_inner();
+        let text = format!(
+            "{} {:?} {:?} {:?}",
+            sealed.summary, sealed.open_questions, sealed.next_steps, sealed.files_touched
+        );
+        assert!(!text.contains(&token), "{text}");
+        assert_eq!(text.matches("[REDACTED:").count(), 4, "{text}");
+        assert_eq!(sealed.cwd, Some("/tmp/aim".into()));
+    }
+
+    #[test]
+    fn sealing_a_message_edit_scrubs_subject_and_body() {
+        let token = canary();
+        let sealed = Sanitized::new(
+            MessageEdit {
+                subject: Some(token.clone()),
+                body: token.clone(),
+            },
+            &s(),
+        )
+        .into_inner();
+        assert!(!sealed.body.contains(&token));
+        assert!(!sealed.subject.unwrap().contains(&token));
+    }
+
+    #[test]
+    fn scrubbing_capped_text_again_changes_nothing() {
+        let token = canary();
+        for input in [
+            format!("token {token} tail"),
+            format!("GITHUB_TOKEN={token}"),
+            format!("Authorization: Bearer {token}"),
+            format!("postgres://admin:hunter2@db.internal/prod {token}"),
+        ] {
+            let once = s().scrub(&input);
+            for cut in (0..=once.len()).filter(|cut| once.is_char_boundary(*cut)) {
+                let capped = format!("{}…[truncated]", &once[..cut]);
+                assert_eq!(s().scrub(&capped), capped, "cut {cut} of {once}");
+            }
+        }
+    }
 
     fn s() -> Sanitizer {
         Sanitizer::builtin()
@@ -5272,5 +5504,64 @@ mod tests {
         }
         let debug = format!("{:?}", base.with_literal("hunter2-secret-value").unwrap());
         assert!(!debug.contains("hunter2"), "{debug}");
+    }
+
+    /// Page paths (#3279): a credential in a name is refused, a name that
+    /// only resembles one is not. Each control was refused while the check
+    /// diffed `scrub` output.
+    #[test]
+    fn a_page_path_carries_a_credential_only_at_a_token_boundary() {
+        let s = Sanitizer::builtin();
+        let own_key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let github = format!("ghp_{}", "c4n4ry".repeat(6));
+        let aws = concat!("AKIA", "FAKEFAKE01234567");
+        for leaky in [
+            format!("notes/{own_key}.md"),
+            format!("notes/{github}.md"),
+            format!("notes/key-{aws}.md"),
+            format!("notes/x.{own_key}.md"),
+            format!("x/MY_TOKEN={}.md", "abcdef123456"),
+            format!("{own_key}/notes.md"),
+            // A mid-word match must not hide a real key later in the word.
+            format!("notes/teams_{own_key}.md"),
+            format!("notes/claim_{own_key}.md"),
+            format!("notes/params_for_{own_key}.md"),
+            // A character the strip removes still separates the key.
+            format!("notes/x\u{202C}{own_key}.md"),
+            format!("notes/x\u{85}{own_key}.md"),
+            format!("notes/x\u{200B}{own_key}.md"),
+            // Rules with their own left anchor keep it.
+            format!("notes/key%3D{aws}.md"),
+            format!("notes/q%3D{}.md", concat!("sk-", "proj-FAKEfake01234567")),
+            format!("notes/v2{}.md", concat!("sk-", "FAKEfake0123456789ab")),
+        ] {
+            assert!(s.path_carries_credential(&leaky), "{leaky}");
+        }
+        for name in [
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/Claim_Handoff_Before_Starting_Work_In_Parallel_Sessions_Now.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+            "dotfiles/.ssh/config.md",
+            "notes/.kube/contexts.md",
+        ] {
+            assert!(!s.path_carries_credential(name), "{name}");
+        }
+        // Text keeps every rule as it was: the same names still redact there.
+        assert_ne!(
+            s.scrub("claim_handoff_before_starting_work_in_parallel_sessions"),
+            "claim_handoff_before_starting_work_in_parallel_sessions"
+        );
+        assert_ne!(s.scrub("/.ssh/config"), "/.ssh/config");
+        // The configured allowlist and extra patterns apply to paths too.
+        let custom = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"PROJ-[0-9]{6}".into()],
+            allowlist: vec!["c4n4ry".into()],
+        })
+        .unwrap();
+        assert!(custom.path_carries_credential("notes/PROJ-123456.md"));
+        assert!(!custom.path_carries_credential(&format!("notes/{github}.md")));
     }
 }

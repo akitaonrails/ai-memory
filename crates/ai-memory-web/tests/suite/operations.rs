@@ -1052,6 +1052,32 @@ async fn operations_browser_messages_use_the_configured_sanitizer_and_admission(
         .unwrap();
     assert!(!mail[0].body.contains("PRIVATE_MARKER"));
     assert!(!mail[0].subject.as_ref().unwrap().contains("PRIVATE_MARKER"));
+    let app = router(store.reader.clone(), wiki.clone());
+    let id = mail[0].id.to_string();
+    let scope = json!({"workspace": "team", "project": "app"});
+    let mut saved = scope.clone();
+    saved["subject"] = json!("PRIVATE_MARKER");
+    saved["body"] = json!("Edited PRIVATE_MARKER safely");
+    for (action, payload) in [("edit", scope), ("save", saved)] {
+        let response = app
+            .clone()
+            .oneshot(
+                edit(&id, action)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{action}");
+    }
+    let mail = store
+        .reader
+        .list_messages(ws, project, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    assert!(mail[0].body.starts_with("Edited "));
+    assert!(!mail[0].body.contains("PRIVATE_MARKER"));
+    assert!(!mail[0].subject.as_ref().unwrap().contains("PRIVATE_MARKER"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/deny", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -1978,7 +2004,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         .unwrap();
     let id = store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: source,
             from_agent: AgentKind::Other,
@@ -1996,7 +2022,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap()
         .to_string();
@@ -2220,7 +2246,7 @@ type Coordinate = (ai_memory_core::WorkspaceId, ai_memory_core::ProjectId);
 async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String {
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: from.0,
             from_project_id: from.1,
             from_agent: AgentKind::Other,
@@ -2238,7 +2264,7 @@ async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String 
             intent: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap()
         .to_string()
@@ -2523,4 +2549,9 @@ async fn operations_inbox_and_outbox_tabs_keep_their_default_state_until_filtere
     assert!(all_html.contains("Claimed mailbox item"));
     assert!(tab_href(&all_html, "Received").ends_with("&state="));
     assert!(tab_href(&all_html, "Sent").ends_with("&state="));
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

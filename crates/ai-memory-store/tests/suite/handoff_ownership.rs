@@ -104,12 +104,12 @@ async fn one_operators_handoff_is_not_delivered_to_another() {
 
     store
         .writer
-        .insert_handoff(handoff(
+        .insert_handoff(sanitized(handoff(
             ws,
             proj,
             "resume the OAuth refactor",
             Some("alice"),
-        ))
+        )))
         .await
         .unwrap();
 
@@ -147,12 +147,22 @@ async fn latest_lookup_filters_foreign_rows_before_deserialization() {
 
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "alice's valid baton", Some("alice")))
+        .insert_handoff(sanitized(handoff(
+            ws,
+            proj,
+            "alice's valid baton",
+            Some("alice"),
+        )))
         .await
         .unwrap();
     let bob = store
         .writer
-        .insert_handoff(handoff(ws, proj, "bob's private baton", Some("bob")))
+        .insert_handoff(sanitized(handoff(
+            ws,
+            proj,
+            "bob's private baton",
+            Some("bob"),
+        )))
         .await
         .unwrap();
 
@@ -201,11 +211,17 @@ async fn ownership_writes_reject_malformed_identity_keys() {
     );
     let mut invalid_handoff = handoff(ws, proj, "invalid", None);
     invalid_handoff.owner_user = Some("user:   ".into());
-    assert!(store.writer.insert_handoff(invalid_handoff).await.is_err());
+    assert!(
+        store
+            .writer
+            .insert_handoff(sanitized(invalid_handoff))
+            .await
+            .is_err()
+    );
 
     let id = store
         .writer
-        .insert_handoff(handoff(ws, proj, "valid", Some("alice")))
+        .insert_handoff(sanitized(handoff(ws, proj, "valid", Some("alice"))))
         .await
         .unwrap();
     assert!(
@@ -277,7 +293,7 @@ async fn a_username_does_not_alias_an_equal_subject() {
     };
     let mut owned = handoff(ws, proj, "the subject's baton", None);
     owned.owner_user = owner_stamp(Some(&by_subject), true);
-    store.writer.insert_handoff(owned).await.unwrap();
+    store.writer.insert_handoff(sanitized(owned)).await.unwrap();
 
     // The USERNAME alice — same raw string, different name space.
     assert!(
@@ -318,7 +334,7 @@ async fn shared_handoffs_are_delivered_to_everyone() {
 
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "team baton", None))
+        .insert_handoff(sanitized(handoff(ws, proj, "team baton", None)))
         .await
         .unwrap();
 
@@ -351,7 +367,7 @@ async fn another_operator_cannot_claim_the_handoff() {
 
     let id = store
         .writer
-        .insert_handoff(handoff(ws, proj, "alice's baton", Some("alice")))
+        .insert_handoff(sanitized(handoff(ws, proj, "alice's baton", Some("alice"))))
         .await
         .unwrap();
 
@@ -417,7 +433,7 @@ async fn another_operators_refused_claim_keeps_the_receivers_sweep_marker() {
 
     let id = store
         .writer
-        .insert_handoff(handoff(ws, proj, "alice's baton", Some("alice")))
+        .insert_handoff(sanitized(handoff(ws, proj, "alice's baton", Some("alice"))))
         .await
         .unwrap();
 
@@ -525,7 +541,12 @@ async fn unattributed_readers_do_not_see_owned_handoffs() {
 
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "private context", Some("alice")))
+        .insert_handoff(sanitized(handoff(
+            ws,
+            proj,
+            "private context",
+            Some("alice"),
+        )))
         .await
         .unwrap();
 
@@ -567,7 +588,7 @@ async fn another_operator_cannot_cancel_the_handoff() {
 
     let id = store
         .writer
-        .insert_handoff(handoff(ws, proj, "alice's baton", Some("alice")))
+        .insert_handoff(sanitized(handoff(ws, proj, "alice's baton", Some("alice"))))
         .await
         .unwrap();
 
@@ -605,7 +626,7 @@ async fn destructive_handoff_updates_recheck_scope_atomically() {
         .unwrap();
     let id = store
         .writer
-        .insert_handoff(handoff(ws, proj, "scoped baton", Some("alice")))
+        .insert_handoff(sanitized(handoff(ws, proj, "scoped baton", Some("alice"))))
         .await
         .unwrap();
 
@@ -672,7 +693,7 @@ async fn ownership_is_checked_before_the_manual_cwd_shortcut() {
 
     let mut owned = handoff(ws, proj, "alice's manual baton", Some("alice"));
     owned.cwd = Some("/home/alice/src/team-app".into());
-    store.writer.insert_handoff(owned).await.unwrap();
+    store.writer.insert_handoff(sanitized(owned)).await.unwrap();
 
     // Bob asks from his own checkout; the manual short-circuit would have
     // matched regardless of cwd before ownership existed.
@@ -706,17 +727,17 @@ async fn handoff_listing_is_owner_scoped_and_covers_every_state() {
 
     let alice = store
         .writer
-        .insert_handoff(handoff(ws, proj, "alice's", Some("alice")))
+        .insert_handoff(sanitized(handoff(ws, proj, "alice's", Some("alice"))))
         .await
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "bob's", Some("bob")))
+        .insert_handoff(sanitized(handoff(ws, proj, "bob's", Some("bob"))))
         .await
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "team", None))
+        .insert_handoff(sanitized(handoff(ws, proj, "team", None)))
         .await
         .unwrap();
 
@@ -778,7 +799,7 @@ async fn paged_handoff_history_is_owner_scoped_read_only_and_keeps_single_claim(
     // one open (the baton the single-claim check consumes).
     let bob_accepted = store
         .writer
-        .insert_handoff(handoff(ws, proj, "bob accepted", Some("bob")))
+        .insert_handoff(sanitized(handoff(ws, proj, "bob accepted", Some("bob"))))
         .await
         .unwrap();
     assert!(
@@ -797,7 +818,7 @@ async fn paged_handoff_history_is_owner_scoped_read_only_and_keeps_single_claim(
     );
     let bob_expired = store
         .writer
-        .insert_handoff(handoff(ws, proj, "bob expired", Some("bob")))
+        .insert_handoff(sanitized(handoff(ws, proj, "bob expired", Some("bob"))))
         .await
         .unwrap();
     assert!(
@@ -809,12 +830,17 @@ async fn paged_handoff_history_is_owner_scoped_read_only_and_keeps_single_claim(
     );
     let bob_open = store
         .writer
-        .insert_handoff(handoff(ws, proj, "bob open", Some("bob")))
+        .insert_handoff(sanitized(handoff(ws, proj, "bob open", Some("bob"))))
         .await
         .unwrap();
     let alice_accepted = store
         .writer
-        .insert_handoff(handoff(ws, proj, "alice accepted", Some("alice")))
+        .insert_handoff(sanitized(handoff(
+            ws,
+            proj,
+            "alice accepted",
+            Some("alice"),
+        )))
         .await
         .unwrap();
     assert!(
@@ -833,7 +859,7 @@ async fn paged_handoff_history_is_owner_scoped_read_only_and_keeps_single_claim(
     );
     let shared_open = store
         .writer
-        .insert_handoff(handoff(ws, proj, "shared open", None))
+        .insert_handoff(sanitized(handoff(ws, proj, "shared open", None)))
         .await
         .unwrap();
 
@@ -950,17 +976,17 @@ async fn an_owner_name_with_a_quote_filters_like_any_other() {
 
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "quoted", Some(quoted)))
+        .insert_handoff(sanitized(handoff(ws, proj, "quoted", Some(quoted))))
         .await
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "bob's", Some("bob")))
+        .insert_handoff(sanitized(handoff(ws, proj, "bob's", Some("bob"))))
         .await
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff(ws, proj, "team", None))
+        .insert_handoff(sanitized(handoff(ws, proj, "team", None)))
         .await
         .unwrap();
 
@@ -1064,7 +1090,7 @@ async fn check_operator_supersession(first: &str, next: &str) {
             .unwrap();
         let id = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: Some(session_id),
@@ -1076,7 +1102,7 @@ async fn check_operator_supersession(first: &str, next: &str) {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: stamp,
-            })
+            }))
             .await
             .unwrap();
         store.writer.end_session(session_id, None).await.unwrap();
@@ -1287,7 +1313,7 @@ async fn a_session_start_claim_is_confirmed_only_to_its_own_live_session() {
 
     let id = store
         .writer
-        .insert_handoff(handoff(ws, proj, "alice's baton", Some("alice")))
+        .insert_handoff(sanitized(handoff(ws, proj, "alice's baton", Some("alice"))))
         .await
         .unwrap();
     let claimed = store
@@ -1387,12 +1413,12 @@ async fn startup_claim_snapshots_only_the_handoff_its_scope_owner_and_receiver_c
         .unwrap();
     let source = store
         .writer
-        .insert_handoff(handoff(
+        .insert_handoff(sanitized(handoff(
             ws,
             proj,
             "alice's current checkpoint",
             Some("alice"),
-        ))
+        )))
         .await
         .unwrap();
     let alice = SessionId::new();
@@ -1503,4 +1529,9 @@ async fn startup_claim_snapshots_only_the_handoff_its_scope_owner_and_receiver_c
         replay.handoff.is_none(),
         "a replay must not deliver the snapshot twice"
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

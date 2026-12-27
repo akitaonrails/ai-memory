@@ -9,7 +9,7 @@
 //! with a grant, and root carries none.
 
 use ai_memory_core::{ActorContext, AgentKind, AuthLevel, AuthorizedViewer, MessageId};
-use ai_memory_core::{OwnerFilter, ProjectId, SessionId, WorkspaceId};
+use ai_memory_core::{OwnerFilter, ProjectId, Sanitized, SessionId, WorkspaceId};
 use ai_memory_store::{
     ProjectAccess, ReaderPool, ResolvedScope, ScopeCaller, StoreError, WriterHandle,
     authorize_scope_for_caller, lookup_existing_scope,
@@ -416,7 +416,7 @@ pub(crate) async fn send(
     )
     .await?;
 
-    let sanitizer = ai_memory_core::Sanitizer::builtin();
+    let sanitizer = state.wiki.sanitizer();
     let mut truncated_fields = serde_json::Map::new();
     let mut cap = |field: &str, raw: &str, limit| {
         let scrubbed = sanitizer.scrub(raw);
@@ -538,7 +538,7 @@ pub(crate) async fn send(
                 (to_ws, to_proj, ProjectAccess::Write),
             ],
         )
-        .insert_message(message)
+        .insert_message(Sanitized::new(message, sanitizer))
         .await
         .map_err(store_err)?;
     if let Some(mut ctx) = admission {

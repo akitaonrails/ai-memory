@@ -303,7 +303,7 @@ async fn legacy_unowned_handoffs_stay_visible_to_everyone() {
     for i in 0..3 {
         h.store
             .writer
-            .insert_handoff(ai_memory_core::NewHandoff {
+            .insert_handoff(sanitized(ai_memory_core::NewHandoff {
                 workspace_id: h.ws,
                 project_id: h.proj,
                 from_session_id: None,
@@ -315,7 +315,7 @@ async fn legacy_unowned_handoffs_stay_visible_to_everyone() {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .expect("insert legacy handoff");
     }
@@ -538,7 +538,7 @@ async fn handoff_begin_records_only_the_callers_own_session() {
     let checkpoint = h
         .store
         .writer
-        .checkpoint_session_handoff(NewHandoff {
+        .checkpoint_session_handoff(sanitized(NewHandoff {
             workspace_id: h.ws,
             project_id: h.proj,
             from_session_id: Some(session),
@@ -550,7 +550,7 @@ async fn handoff_begin_records_only_the_callers_own_session() {
             next_steps: Vec::new(),
             files_touched: Vec::new(),
             owner_user: Some(owner.clone()),
-        })
+        }))
         .await
         .expect("checkpoint")
         .expect("a live session publishes its baton");
@@ -740,4 +740,9 @@ async fn a_blank_handoff_id_claims_no_baton() {
     .await;
     assert_eq!(latest["status"], "claimed", "{latest}");
     assert_eq!(latest["handoff"]["summary"], "newer-baton", "{latest}");
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

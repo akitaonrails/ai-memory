@@ -2878,7 +2878,7 @@ async fn api_workspace_overview_includes_open_handoff() {
 
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: None,
@@ -2890,7 +2890,7 @@ async fn api_workspace_overview_includes_open_handoff() {
             next_steps: vec!["next_step_marker".into()],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2949,7 +2949,7 @@ async fn api_project_overview_aggregates_handoff_briefing_health() {
 
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: None,
@@ -2961,7 +2961,7 @@ async fn api_project_overview_aggregates_handoff_briefing_health() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -3094,7 +3094,7 @@ async fn api_handoff_listing_serves_an_oidc_proxy_caller_their_own_rows() {
     ] {
         store
             .writer
-            .insert_handoff(handoff_for(ws, proj, summary, owner.as_ref()))
+            .insert_handoff(sanitized(handoff_for(ws, proj, summary, owner.as_ref())))
             .await
             .unwrap();
     }
@@ -3164,7 +3164,7 @@ async fn api_handoff_all_owners_is_root_only_and_returns_every_owner() {
     ] {
         store
             .writer
-            .insert_handoff(handoff_for(ws, proj, summary, owner.as_ref()))
+            .insert_handoff(sanitized(handoff_for(ws, proj, summary, owner.as_ref())))
             .await
             .unwrap();
     }
@@ -3244,12 +3244,12 @@ async fn api_workspace_overview_card_agrees_with_pending_count_for_owner() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(
+        .insert_handoff(sanitized(handoff_for(
             ws,
             proj,
             "owned_handoff_marker",
             Some(&user_key("alice")),
-        ))
+        )))
         .await
         .unwrap();
 
@@ -3292,12 +3292,12 @@ async fn api_workspace_overview_hides_owned_handoff_from_unnamed_caller() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(
+        .insert_handoff(sanitized(handoff_for(
             ws,
             proj,
             "owned_handoff_marker",
             Some(&user_key("alice")),
-        ))
+        )))
         .await
         .unwrap();
 
@@ -3333,7 +3333,12 @@ async fn api_handoff_listing_serves_body_when_auth_is_off() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(ws, proj, "shared_handoff_marker", None))
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
         .await
         .unwrap();
 
@@ -3386,7 +3391,12 @@ async fn api_handoff_listing_withholds_body_from_unnamed_nonroot_caller() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(ws, proj, "shared_handoff_marker", None))
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
         .await
         .unwrap();
 
@@ -3444,7 +3454,12 @@ async fn api_handoff_listing_serves_body_to_root_without_root_username() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(ws, proj, "shared_handoff_marker", None))
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
         .await
         .unwrap();
 
@@ -3512,7 +3527,11 @@ async fn api_handoff_listing_serves_body_to_named_caller() {
         handoff_for(ws, proj, "bob_handoff_marker", Some(&user_key("bob"))),
         handoff_for(ws, proj, "shared_handoff_marker", None),
     ] {
-        store.writer.insert_handoff(handoff).await.unwrap();
+        store
+            .writer
+            .insert_handoff(sanitized(handoff))
+            .await
+            .unwrap();
     }
 
     let app = api_router(store.reader.clone(), wiki.clone());
@@ -3588,7 +3607,11 @@ async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synth
 
     let mut with_sessions = handoff_for(ws, proj, "with_sessions", Some(&user_key("alice")));
     with_sessions.from_session_id = Some(author_session);
-    let hid_with = store.writer.insert_handoff(with_sessions).await.unwrap();
+    let hid_with = store
+        .writer
+        .insert_handoff(sanitized(with_sessions))
+        .await
+        .unwrap();
     assert!(
         store
             .writer
@@ -3608,12 +3631,12 @@ async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synth
 
     let hid_null = store
         .writer
-        .insert_handoff(handoff_for(
+        .insert_handoff(sanitized(handoff_for(
             ws,
             proj,
             "null_sessions",
             Some(&user_key("alice")),
-        ))
+        )))
         .await
         .unwrap();
     assert!(
@@ -6791,7 +6814,7 @@ async fn send_mail(
 ) {
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: from.0,
             from_project_id: from.1,
             from_agent: AgentKind::Other,
@@ -6809,7 +6832,7 @@ async fn send_mail(
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
 }
@@ -6871,7 +6894,7 @@ async fn web_inbox_marks_broadcast_mail() {
     assert!(!body.contains(note), "{body}");
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: sender,
             from_agent: AgentKind::Other,
@@ -6889,7 +6912,7 @@ async fn web_inbox_marks_broadcast_mail() {
             evidence: None,
             expires_at: None,
             broadcast: true,
-        })
+        }))
         .await
         .unwrap();
     let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
@@ -6923,7 +6946,7 @@ async fn web_inbox_shows_the_senders_declared_intent() {
     assert!(!body.contains("Sender intent:"), "{body}");
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: sender,
             from_agent: AgentKind::Other,
@@ -6941,7 +6964,7 @@ async fn web_inbox_shows_the_senders_declared_intent() {
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
     let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
@@ -6979,7 +7002,7 @@ async fn web_inbox_names_the_addressed_environment() {
     assert!(!body.contains("Only environment"), "{body}");
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: sender,
             from_agent: AgentKind::Other,
@@ -6997,7 +7020,7 @@ async fn web_inbox_names_the_addressed_environment() {
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
     let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
@@ -9463,4 +9486,9 @@ async fn web_inbox_resolves_project_alias_to_stored_name() {
     .unwrap();
     assert_eq!(edit_json["state"], "editing");
     assert_eq!(edit_json["subject"], "Composed via alias");
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

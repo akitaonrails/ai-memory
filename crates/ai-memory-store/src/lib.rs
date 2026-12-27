@@ -434,6 +434,11 @@ fn create_private_file_if_missing(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{
         ActorContext, AgentKind, HandoffAcceptance, HandoffId, HandoffState, LinkTarget,
@@ -3014,6 +3019,64 @@ mod tests {
         assert_eq!(scoped[0].snippet, *snippet);
     }
 
+    /// A long query's excerpt keeps snippet()'s 24-token budget instead of
+    /// a character window about 1.7 times longer on prose (#3258).
+    #[tokio::test]
+    async fn long_fts_query_excerpts_keep_the_snippet_token_budget() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let mut words: Vec<String> = (0..80).map(|i| format!("w{i:02}")).collect();
+        words[40] = "needle".into();
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "prose.md", &words.join(" ")))
+            .await
+            .unwrap();
+        let tokens = |snippet: &str| {
+            plain_snippet(snippet)
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .count()
+        };
+        let search = |query: &str| store.reader.search_pages(query.into(), 5, None);
+
+        let short = search("needle").await.unwrap();
+        let long = search("aa bb cc dd ee ff gg hh ii jj kk ll needle")
+            .await
+            .unwrap();
+        assert_eq!(long[0].id, short[0].id);
+        let html = highlighted_snippet_html(&long[0].snippet);
+        assert!(html.contains("<mark>needle</mark>"), "{html}");
+        // Six tokens of lead-in, as in a window that starts a quarter early.
+        assert!(html.starts_with("…w34 w35"), "{html}");
+        assert_eq!(tokens(&long[0].snippet), 24, "{html}");
+        assert!(tokens(&short[0].snippet) <= 24);
+        assert!(
+            long[0].snippet.chars().count() <= short[0].snippet.chars().count() + 2,
+            "long {html:?} vs short {:?}",
+            short[0].snippet
+        );
+
+        // A title-only hit gets the first 24 tokens of the body.
+        let title_only = search("aa bb cc dd ee ff gg hh ii jj kk ll test")
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_snippet(&title_only[0].snippet),
+            format!("{}…", words[..24].join(" "))
+        );
+    }
+
     /// The global `memory_query` path and the `as_of` path bound long-query
     /// excerpts like `search_pages` does (#3225).
     #[tokio::test]
@@ -3683,12 +3746,12 @@ mod tests {
         };
         let first = store
             .writer
-            .insert_handoff(new_handoff(AgentKind::ClaudeCode))
+            .insert_handoff(sanitized(new_handoff(AgentKind::ClaudeCode)))
             .await
             .unwrap();
         let second = store
             .writer
-            .insert_handoff(new_handoff(AgentKind::Codex))
+            .insert_handoff(sanitized(new_handoff(AgentKind::Codex)))
             .await
             .unwrap();
 
@@ -4967,7 +5030,11 @@ mod tests {
         assert!(
             store
                 .writer
-                .end_session_with_handoff(session_id, None, handoff(other, Some("user:alice")),)
+                .end_session_with_handoff(
+                    session_id,
+                    None,
+                    sanitized(handoff(other, Some("user:alice"))),
+                )
                 .await
                 .is_err(),
             "a mismatched handoff must reject the whole end transition"
@@ -4985,7 +5052,11 @@ mod tests {
         assert!(
             store
                 .writer
-                .end_session_with_handoff(session_id, None, handoff(proj, Some("user:bob")),)
+                .end_session_with_handoff(
+                    session_id,
+                    None,
+                    sanitized(handoff(proj, Some("user:bob"))),
+                )
                 .await
                 .is_err(),
             "a mismatched owner must reject the whole end transition"
@@ -5002,7 +5073,11 @@ mod tests {
 
         store
             .writer
-            .end_session_with_handoff(session_id, None, handoff(proj, Some("user:alice")))
+            .end_session_with_handoff(
+                session_id,
+                None,
+                sanitized(handoff(proj, Some("user:alice"))),
+            )
             .await
             .unwrap();
         let conn = Connection::open(store.db_path()).unwrap();
@@ -9865,7 +9940,7 @@ mod tests {
             .unwrap();
         let id = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -9877,7 +9952,7 @@ mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
@@ -9960,7 +10035,11 @@ mod tests {
             receiving_cwd,
         };
 
-        let first_handoff = store.writer.insert_handoff(insert_handoff()).await.unwrap();
+        let first_handoff = store
+            .writer
+            .insert_handoff(sanitized(insert_handoff()))
+            .await
+            .unwrap();
         let accepted = store
             .writer
             .accept_startup_context(
@@ -9987,7 +10066,11 @@ mod tests {
                 .is_none()
         );
 
-        let second_handoff = store.writer.insert_handoff(insert_handoff()).await.unwrap();
+        let second_handoff = store
+            .writer
+            .insert_handoff(sanitized(insert_handoff()))
+            .await
+            .unwrap();
         let rejected = store
             .writer
             .accept_startup_context(
@@ -10038,7 +10121,7 @@ mod tests {
                 .unwrap();
             store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id,
                     project_id,
                     from_session_id: Some(session_id),
@@ -10050,7 +10133,7 @@ mod tests {
                     next_steps: Vec::new(),
                     files_touched: Vec::new(),
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap()
         }
