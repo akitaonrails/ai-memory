@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `[run] launch_probe_timeout_ms` (env
+  `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
+  waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to
+  30000 is accepted. (#3338)
+
+- Added `[run] launch_probe_retries` (env `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES`)
+  to retry a managed launch's `/healthz` probe up to twice after it gets no
+  answer, waiting 100 ms and then 200 ms. The default is 0. Any HTTP answer
+  ends the retries, and the request that opens the workstream is never
+  retried. (#3347)
+
 - Added `ai-memory recover --strict` for scripts that retire ephemeral machines.
   It exits with status 1 if the server is unreachable or recovery leaves errors
   or pending work. The JSON report and default exit codes are unchanged.

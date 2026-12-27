@@ -49,7 +49,7 @@ use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
     ServerEndpoint, ServerProbe, ServerResponseError, UnreachableServer, get_json, post_empty,
-    post_json, post_json_no_content, probe_server,
+    post_json, post_json_no_content, probe_launch_server,
 };
 use crate::localization::diagnostic;
 
@@ -943,11 +943,20 @@ async fn run_once_with_wiring(
         None
     };
     // Probe before any server work: a homelab down for maintenance must
-    // downgrade (or, with --require-server, fail) in ~2s, not after a
-    // TCP-level timeout on the prepare POST. Any HTTP answer counts as
-    // reachable — including 404/405 from a server older than /healthz.
+    // downgrade (or, with --require-server, fail) within the probe deadline
+    // (2s unless `[run] launch_probe_timeout_ms` says otherwise, #3338), not
+    // after a TCP-level timeout on the prepare POST. Any HTTP answer counts as
+    // reachable — including 404/405 from a server older than /healthz. Only
+    // the probe is retried (`[run] launch_probe_retries`, #3347); the prepare
+    // below is sent once.
     let require_server = args.require_server || config.run.require_server || project_id.is_some();
-    if let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await {
+    if let ServerProbe::Unreachable(probe_error) = probe_launch_server(
+        &endpoint,
+        config.run.launch_probe_timeout(),
+        config.run.launch_probe_retries,
+    )
+    .await
+    {
         if require_server {
             return Err(required_server_unreachable(&endpoint, probe_error));
         }
@@ -4454,7 +4463,7 @@ fn jail_forwarded_names(config: &Config, resolved: &[(&'static str, String)]) ->
 
 /// Values this run resolved from config that the jailed re-run cannot resolve
 /// again because ai-jail's private home hides the data dir. These are routing
-/// values only. Authentication is forwarded solely when the operator supplied
+/// values and the launch probe settings only. Authentication is forwarded solely when the operator supplied
 /// `AI_MEMORY_AUTH_TOKEN` in the process environment; a config-file token must
 /// never be promoted into the managed harness's environment.
 fn jail_resolved_env(config: &Config) -> Vec<(&'static str, String)> {
@@ -4466,6 +4475,20 @@ fn jail_resolved_env(config: &Config) -> Vec<(&'static str, String)> {
     }
     if !config.base_path.is_empty() {
         env.push(("AI_MEMORY_BASE_PATH", config.base_path.clone()));
+    }
+    // The jailed re-run sends the launch probe, and its private home has no
+    // config to read these from (#3338, #3347). Defaults need no carrying.
+    if config.run.launch_probe_timeout_ms != crate::config::DEFAULT_LAUNCH_PROBE_TIMEOUT_MS {
+        env.push((
+            "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+            config.run.launch_probe_timeout_ms.to_string(),
+        ));
+    }
+    if config.run.launch_probe_retries != 0 {
+        env.push((
+            "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES",
+            config.run.launch_probe_retries.to_string(),
+        ));
     }
     env
 }
@@ -8462,6 +8485,31 @@ mod tests {
         );
     }
 
+    /// #3338, #3347: the jailed re-run sends the launch probe but cannot read
+    /// the host's config, so a non-default deadline or retry count is carried
+    /// into it and forwarded by name.
+    #[test]
+    fn jail_resolved_env_carries_non_default_launch_probe_settings() {
+        let mut config = Config::default();
+        config.run.launch_probe_timeout_ms = 6_000;
+        config.run.launch_probe_retries = 2;
+        let env = jail_resolved_env(&config);
+        assert_eq!(
+            env,
+            [
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "6000".to_owned()),
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            jail_forwarded_names(&config, &env),
+            [
+                "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+                "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES",
+            ]
+        );
+    }
+
     #[test]
     fn jail_resolved_env_is_empty_for_a_default_unauthenticated_install() {
         let mut config = Config::default();
@@ -12396,7 +12444,9 @@ mod tests {
     async fn required_server_failure_names_the_probed_healthz_url() {
         let endpoint =
             ServerEndpoint::from_pair(Some(format!("{}/memory", offline_server_url())), None);
-        let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await else {
+        let ServerProbe::Unreachable(probe_error) =
+            crate::http_client::probe_server(&endpoint).await
+        else {
             panic!("the no-answer endpoint is unreachable");
         };
         let error = format!("{:#}", required_server_unreachable(&endpoint, probe_error));
@@ -12420,7 +12470,8 @@ mod tests {
             ..Config::load(None, None).unwrap()
         })
         .await;
-        let ServerProbe::Unreachable(error) = probe_server(&endpoint).await else {
+        let ServerProbe::Unreachable(error) = crate::http_client::probe_server(&endpoint).await
+        else {
             panic!("the no-answer endpoint is unreachable");
         };
         let warning = offline_launch_warning(&endpoint, ManagedHarness::Claude, 8, error);
