@@ -288,7 +288,11 @@ An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
 A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
 A date or time cell reads as `2026-12-25`, `2026-12-25 14:30:00` or `14:30:00`,
-whatever date format the sheet uses. Date-only cells keep the calendar day
+whatever date format the sheet uses. Month and time formats such as
+`mmm hh:mm` and `mm hh:mm` keep the full date and time. In `hh:mm` and
+`mm:ss`, `mm` means minutes. Those formats and the time markers `AM/PM`
+and `A/P` on their own yield just the time.
+Date-only cells keep the calendar day
 even when a hidden time would round up to midnight; only a value within half a
 millisecond of midnight counts as the next day. Cells that display the
 time still round to the nearest second. Durations count past 24 hours. Dates before

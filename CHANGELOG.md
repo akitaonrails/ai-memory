@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` dropping the date from XLSX cells
+  formatted with a month and a time, such as `mmm hh:mm`. Two entries
+  at the same time in different months now keep their distinct dates.
+  The importer also recognizes `AM/PM` and `A/P` as time markers.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
