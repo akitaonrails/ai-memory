@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed **Download .md** in the web page view converting CRLF line endings
-  to LF. The downloaded body now keeps the line endings stored in the wiki.
+  to LF. The downloaded body now keeps the line endings stored in the wiki. (#3315)
 
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
