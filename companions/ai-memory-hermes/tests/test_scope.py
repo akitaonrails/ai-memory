@@ -63,6 +63,25 @@ def test_project_names_match_every_other_client(case):
         assert path_style_name(case["identity"]) == case["path_name"]
 
 
+def test_project_names_keep_what_rust_keeps_not_what_isalnum_keeps():
+    # #3340: str.isalnum() drops U+093E (a vowel sign); Rust keeps it. Both
+    # drop U+0301, a combining accent that is not Alphabetic.
+    assert not "\u093e".isalnum()
+    bharat = "\u092d\u093e\u0930\u0924"
+    assert path_style_name(f"lab.test/org/{bharat}") == f"org-{bharat}"
+    assert path_style_name("lab.test/org/cafe\u0301") == "org-cafe"
+
+
+def test_alphanumeric_table_is_sorted_and_agrees_with_ascii():
+    from ai_memory_hermes._alphanumeric import RANGES
+
+    assert all(start <= end for start, end in RANGES)
+    assert all(a[1] + 1 < b[0] for a, b in zip(RANGES, RANGES[1:], strict=False))
+    for cp in range(128):
+        assert scope_module._rust_alphanumeric(chr(cp)) == chr(cp).isalnum(), hex(cp)
+    assert not scope_module._rust_alphanumeric(chr(0x10FFFF))
+
+
 @pytest.mark.parametrize("case", IDENTITY_CASES["identity_style"])
 def test_identity_styles_match_every_other_client(case):
     assert identity_style(case["value"]) == case["style"]

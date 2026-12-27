@@ -1217,8 +1217,9 @@ pub struct HistoryScan {
     pub commits: u64,
     /// Distinct file versions read.
     pub blobs: u64,
-    /// Paths (relative to the wiki root, `/`-separated) with at least one
-    /// version that matched, sorted.
+    /// Paths (relative to the wiki root, `/`-separated) that matched, in
+    /// their name or in at least one version, then `commit <id>` for each
+    /// commit whose message matched. Sorted.
     pub paths: Vec<String>,
     /// Whether the walk stopped at its commit limit before the first commit.
     pub truncated: bool,
@@ -1231,6 +1232,10 @@ impl GitAdapter {
     /// some version. Read-only. Each version is read once however many
     /// commits carry it; bytes that are not UTF-8 are read lossily.
     ///
+    /// Git keeps names too, so `names` is asked about every path, and about
+    /// the message of every commit that changed something under `prefix`:
+    /// checkpoint messages repeat page paths and project names.
+    ///
     /// # Errors
     /// Propagates any underlying libgit2 error.
     pub fn scan_history(
@@ -1238,6 +1243,7 @@ impl GitAdapter {
         prefix: &Path,
         max_commits: usize,
         mut matches: impl FnMut(&str) -> bool,
+        names: impl Fn(&str) -> bool,
     ) -> WikiResult<HistoryScan> {
         let repo = open_validated_repository(&self.root).map_err(|error| match error {
             OpenRepositoryError::Git(error) => map_git_err(error),
@@ -1250,7 +1256,21 @@ impl GitAdapter {
         }
         let prefix_text = slash_path(prefix);
         let mut seen = std::collections::HashSet::new();
+        let mut seen_dirs = std::collections::HashSet::new();
+        let mut seen_paths = std::collections::HashSet::new();
         let mut paths = BTreeSet::new();
+        let mut messages = Vec::new();
+        let subtree = |commit: &git2::Commit<'_>| -> Result<Option<git2::Oid>, git2::Error> {
+            let tree = commit.tree()?;
+            if prefix_text.is_empty() {
+                return Ok(Some(tree.id()));
+            }
+            Ok(tree
+                .get_path(prefix)
+                .ok()
+                .filter(|entry| entry.kind() == Some(ObjectType::Tree))
+                .map(|entry| entry.id()))
+        };
         for oid in walk {
             if scan.commits as usize >= max_commits {
                 scan.truncated = true;
@@ -1258,23 +1278,51 @@ impl GitAdapter {
             }
             let oid = oid.map_err(map_git_err)?;
             scan.commits += 1;
-            let tree = repo
-                .find_commit(oid)
-                .and_then(|commit| commit.tree())
-                .map_err(map_git_err)?;
-            let tree = if prefix_text.is_empty() {
-                tree
-            } else {
-                match tree.get_path(prefix) {
-                    Ok(entry) if entry.kind() == Some(ObjectType::Tree) => {
-                        repo.find_tree(entry.id()).map_err(map_git_err)?
-                    }
-                    _ => continue,
-                }
+            let commit = repo.find_commit(oid).map_err(map_git_err)?;
+            let tree = subtree(&commit).map_err(map_git_err)?;
+            let before = match commit.parent(0) {
+                Ok(parent) => subtree(&parent).map_err(map_git_err)?,
+                Err(_) => None,
             };
+            if (prefix_text.is_empty() || tree != before)
+                && names(&String::from_utf8_lossy(commit.message_bytes()))
+            {
+                messages.push(format!("commit {oid}"));
+            }
+            let Some(tree) = tree else { continue };
+            let tree = repo.find_tree(tree).map_err(map_git_err)?;
             let mut failed = None;
             tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
-                if entry.kind() != Some(ObjectType::Blob) || !seen.insert(entry.id()) {
+                match entry.kind() {
+                    Some(ObjectType::Blob) => {}
+                    // The same directory at the same place in another commit:
+                    // nothing new. A renamed one keeps its id, so the place
+                    // counts too.
+                    Some(ObjectType::Tree)
+                        if !seen_dirs.insert((
+                            format!("{dir}{}", String::from_utf8_lossy(entry.name_bytes())),
+                            entry.id(),
+                        )) =>
+                    {
+                        return git2::TreeWalkResult::Skip;
+                    }
+                    _ => return git2::TreeWalkResult::Ok,
+                }
+                let path = {
+                    let name = String::from_utf8_lossy(entry.name_bytes());
+                    if prefix_text.is_empty() {
+                        format!("{dir}{name}")
+                    } else {
+                        format!("{prefix_text}/{dir}{name}")
+                    }
+                };
+                if !seen_paths.contains(&path) {
+                    if names(&path) {
+                        paths.insert(path.clone());
+                    }
+                    seen_paths.insert(path.clone());
+                }
+                if !seen.insert(entry.id()) {
                     return git2::TreeWalkResult::Ok;
                 }
                 let blob = match repo.find_blob(entry.id()) {
@@ -1288,12 +1336,6 @@ impl GitAdapter {
                 // Lossy: a version with a stray invalid byte must not hide
                 // the credential beside it.
                 if matches(&String::from_utf8_lossy(blob.content())) {
-                    let name = entry.name().unwrap_or("?");
-                    let path = if prefix_text.is_empty() {
-                        format!("{dir}{name}")
-                    } else {
-                        format!("{prefix_text}/{dir}{name}")
-                    };
                     paths.insert(path);
                 }
                 git2::TreeWalkResult::Ok
@@ -1303,7 +1345,8 @@ impl GitAdapter {
                 return Err(map_git_err(error));
             }
         }
-        scan.paths = paths.into_iter().collect();
+        messages.sort();
+        scan.paths = paths.into_iter().chain(messages).collect();
         Ok(scan)
     }
 }

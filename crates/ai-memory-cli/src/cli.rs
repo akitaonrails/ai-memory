@@ -392,7 +392,8 @@ pub enum Command {
     /// Permanently delete ONE session and everything derived from it.
     ///
     /// Removes the session row, its observations, the handoffs it authored,
-    /// its derived wiki page (every version) and their embeddings — scoped
+    /// the messages it sent, the transcript managed runs imported for it, its
+    /// derived wiki page (every version) and their embeddings — scoped
     /// strictly to the named workspace and project. Handoffs this session
     /// only *accepted* are left alone: their text belongs to the session that
     /// wrote them.

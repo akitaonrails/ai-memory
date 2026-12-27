@@ -30,6 +30,7 @@ mod profile;
 mod project_activity;
 mod project_authz;
 mod project_link_graph;
+mod purge_session_transcript;
 mod reader_pool_bounds;
 mod reclaim_ledger_versions;
 mod redact_stored;

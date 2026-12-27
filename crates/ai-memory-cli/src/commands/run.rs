@@ -48,8 +48,8 @@ use crate::commands::transcript_capture::{
 use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
-    ServerEndpoint, ServerProbe, ServerResponseError, augment_connect_error, get_json, post_empty,
-    post_json, post_json_no_content, probe_server,
+    ServerEndpoint, ServerProbe, ServerResponseError, UnreachableServer, get_json, post_empty,
+    post_json, post_json_no_content, probe_launch_server,
 };
 use crate::localization::diagnostic;
 
@@ -943,17 +943,22 @@ async fn run_once_with_wiring(
         None
     };
     // Probe before any server work: a homelab down for maintenance must
-    // downgrade (or, with --require-server, fail) in ~2s, not after a
-    // TCP-level timeout on the prepare POST. Any HTTP answer counts as
-    // reachable — including 404/405 from a server older than /healthz.
+    // downgrade (or, with --require-server, fail) within the probe deadline
+    // (2s unless `[run] launch_probe_timeout_ms` says otherwise, #3338), not
+    // after a TCP-level timeout on the prepare POST. Any HTTP answer counts as
+    // reachable — including 404/405 from a server older than /healthz. Only
+    // the probe is retried (`[run] launch_probe_retries`, #3347); the prepare
+    // below is sent once.
     let require_server = args.require_server || config.run.require_server || project_id.is_some();
-    if let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await {
+    if let ServerProbe::Unreachable(probe_error) = probe_launch_server(
+        &endpoint,
+        config.run.launch_probe_timeout(),
+        config.run.launch_probe_retries,
+    )
+    .await
+    {
         if require_server {
-            // Fail closed exactly like the prepare below would: same
-            // augmented diagnosis, same "the agent was not started" context.
-            let url = endpoint.build_url("/workstream/runs");
-            return Err(augment_connect_error(probe_error, &endpoint, &url)
-                .context("opening managed workstream; the agent was not started"));
+            return Err(required_server_unreachable(&endpoint, probe_error));
         }
         if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
             eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
@@ -2129,13 +2134,26 @@ struct DegradedLaunch<'a> {
     wire_overrides: &'a super::run_autowire::WireOverrides,
 }
 
+/// The `--require-server` failure for a launch whose health probe nothing
+/// answered. Fails closed with the same "the agent was not started" context
+/// the prepare request would add, but names the `/healthz` URL that was
+/// actually probed: the workstream route was never requested (#3335).
+fn required_server_unreachable(
+    endpoint: &ServerEndpoint,
+    probe_error: UnreachableServer,
+) -> anyhow::Error {
+    probe_error
+        .into_diagnosis(endpoint)
+        .context("opening managed workstream; the agent was not started")
+}
+
 /// Launch the harness without the server: warn loudly, do no server work at
 /// all, and return the child's exit code. See `docs/managed-workstreams.md`
 /// ("Degraded offline launches") for the exact lost/kept contract.
 async fn run_degraded_offline(
     config: &Config,
     launch: DegradedLaunch<'_>,
-    probe_error: reqwest::Error,
+    probe_error: UnreachableServer,
 ) -> Result<RunOutcome> {
     eprintln!(
         "{}",
@@ -2640,16 +2658,16 @@ fn spooled_events_note(spool: &super::hook_spool::SpoolHealth) -> String {
 }
 
 /// The loud one-time warning a degraded launch prints: what is lost, what
-/// still works, and how the local spool is bounded. Reuses
-/// [`augment_connect_error`]'s diagnosis so the operator sees the same
-/// server-URL explanation a hard failure would print.
+/// still works, and how the local spool is bounded. Reuses the probe's
+/// diagnosis, naming the `/healthz` URL it requested, so the operator sees the
+/// same server-URL explanation a hard failure would print.
 fn offline_launch_warning(
     endpoint: &ServerEndpoint,
     harness: ManagedHarness,
     spool_max_attempts: u32,
-    probe_error: reqwest::Error,
+    probe_error: UnreachableServer,
 ) -> String {
-    let diagnosis = augment_connect_error(probe_error, endpoint, &endpoint.build_url(""));
+    let diagnosis = probe_error.into_diagnosis(endpoint);
     format!(
         "ai-memory: WARNING: the ai-memory server at {} is unreachable — launching {} \
          WITHOUT server support.\n  {diagnosis:#}\n  Lost this run: no workstream lease or \
@@ -4445,7 +4463,7 @@ fn jail_forwarded_names(config: &Config, resolved: &[(&'static str, String)]) ->
 
 /// Values this run resolved from config that the jailed re-run cannot resolve
 /// again because ai-jail's private home hides the data dir. These are routing
-/// values only. Authentication is forwarded solely when the operator supplied
+/// values and the launch probe settings only. Authentication is forwarded solely when the operator supplied
 /// `AI_MEMORY_AUTH_TOKEN` in the process environment; a config-file token must
 /// never be promoted into the managed harness's environment.
 fn jail_resolved_env(config: &Config) -> Vec<(&'static str, String)> {
@@ -4457,6 +4475,20 @@ fn jail_resolved_env(config: &Config) -> Vec<(&'static str, String)> {
     }
     if !config.base_path.is_empty() {
         env.push(("AI_MEMORY_BASE_PATH", config.base_path.clone()));
+    }
+    // The jailed re-run sends the launch probe, and its private home has no
+    // config to read these from (#3338, #3347). Defaults need no carrying.
+    if config.run.launch_probe_timeout_ms != crate::config::DEFAULT_LAUNCH_PROBE_TIMEOUT_MS {
+        env.push((
+            "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+            config.run.launch_probe_timeout_ms.to_string(),
+        ));
+    }
+    if config.run.launch_probe_retries != 0 {
+        env.push((
+            "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES",
+            config.run.launch_probe_retries.to_string(),
+        ));
     }
     env
 }
@@ -8453,6 +8485,31 @@ mod tests {
         );
     }
 
+    /// #3338, #3347: the jailed re-run sends the launch probe but cannot read
+    /// the host's config, so a non-default deadline or retry count is carried
+    /// into it and forwarded by name.
+    #[test]
+    fn jail_resolved_env_carries_non_default_launch_probe_settings() {
+        let mut config = Config::default();
+        config.run.launch_probe_timeout_ms = 6_000;
+        config.run.launch_probe_retries = 2;
+        let env = jail_resolved_env(&config);
+        assert_eq!(
+            env,
+            [
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "6000".to_owned()),
+                ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            jail_forwarded_names(&config, &env),
+            [
+                "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+                "AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES",
+            ]
+        );
+    }
+
     #[test]
     fn jail_resolved_env_is_empty_for_a_default_unauthenticated_install() {
         let mut config = Config::default();
@@ -12346,11 +12403,12 @@ mod tests {
         );
         let full = format!("{error:#}");
         assert!(
-            full.contains("could not reach")
-                && full.contains("/workstream/runs")
-                && full.contains(&config.server_url),
+            full.contains("could not reach") && full.contains(&config.server_url),
             "the augmented connect diagnosis is reused verbatim: {full}"
         );
+        // The probe, not the workstream request, is what failed (#3335).
+        assert!(full.contains("/healthz"), "{full}");
+        assert!(!full.contains("/workstream/runs"), "{full}");
         assert!(
             !temp.path().join("repo").join("capture-harness").exists()
                 || std::fs::read_to_string(temp.path().join("captured-args")).is_err(),
@@ -12379,6 +12437,28 @@ mod tests {
         );
     }
 
+    /// #3335: a `--require-server` launch whose health probe nothing
+    /// answered names the probed `/healthz` URL, mount prefix included, not
+    /// the workstream route it never requested.
+    #[tokio::test]
+    async fn required_server_failure_names_the_probed_healthz_url() {
+        let endpoint =
+            ServerEndpoint::from_pair(Some(format!("{}/memory", offline_server_url())), None);
+        let ServerProbe::Unreachable(probe_error) =
+            crate::http_client::probe_server(&endpoint).await
+        else {
+            panic!("the no-answer endpoint is unreachable");
+        };
+        let error = format!("{:#}", required_server_unreachable(&endpoint, probe_error));
+
+        assert!(
+            error.contains(&format!("could not reach {}/memory/healthz", endpoint.url)),
+            "{error}"
+        );
+        assert!(!error.contains("/workstream/runs"), "{error}");
+        assert!(error.contains("the agent was not started"), "{error}");
+    }
+
     /// The degraded-launch warning names everything the operator needs: the
     /// server URL, what is unavailable, what remains recoverable, the bounded
     /// retention, and the opt-outs.
@@ -12390,13 +12470,18 @@ mod tests {
             ..Config::load(None, None).unwrap()
         })
         .await;
-        let ServerProbe::Unreachable(error) = probe_server(&endpoint).await else {
+        let ServerProbe::Unreachable(error) = crate::http_client::probe_server(&endpoint).await
+        else {
             panic!("the no-answer endpoint is unreachable");
         };
         let warning = offline_launch_warning(&endpoint, ManagedHarness::Claude, 8, error);
 
         assert!(warning.contains(&endpoint.url), "{warning}");
         assert!(warning.contains("could not reach"), "{warning}");
+        assert!(
+            warning.contains(&format!("could not reach {}/healthz", endpoint.url)),
+            "the diagnosis names the probed URL (#3335): {warning}"
+        );
         assert!(warning.contains("Lost this run"), "{warning}");
         assert!(warning.contains("Still works"), "{warning}");
         assert!(warning.contains("spool"), "{warning}");

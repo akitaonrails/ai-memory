@@ -99,4 +99,4 @@ common-error-admin = Acesso de administrador necessário
 common-error-password-length = Use pelo menos 12 caracteres.
 common-error-scope-pair = Informe o espaço de trabalho e o projeto
 common-error-session-required = O ID da sessão é obrigatório
-common-error-files-remain = A exclusão no banco foi concluída, mas alguns arquivos da wiki não puderam ser removidos. Peça a um administrador para verificar os logs do servidor.
+common-error-files-remain = A exclusão no banco foi concluída, mas alguns arquivos não puderam ser removidos. Peça a um administrador para verificar os logs do servidor.

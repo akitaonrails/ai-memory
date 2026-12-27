@@ -1086,6 +1086,31 @@ diagnosis and never start the agent), pass `--require-server`, set
 `run.require_server = true` in `config.toml`, or export
 `AI_MEMORY_RUN_REQUIRE_SERVER=true`.
 
+Both the warning and the `--require-server` error name the URL the probe
+requested, `<server>[<base path>]/healthz`. The client log records each probe
+with its URL, result and elapsed time: a failed probe at `warn`, so the default
+log level shows it, and an answered one at `debug`. A refused connection fails
+in milliseconds; a host that never answers takes the 2-second probe timeout
+and logs `timed_out=true`.
+
+Two client settings change the probe for a slow or flaky link (#3338, #3347):
+
+- `[run] launch_probe_timeout_ms` (or `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`)
+  sets how long the probe waits for an answer. The default is 2000. Values
+  from 100 to 30000 are accepted; anything else stops the command with an
+  error naming the key.
+- `[run] launch_probe_retries` (or `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES`) sends
+  up to two more probes after one gets no answer, waiting 100 ms before the
+  first retry and 200 ms before the second. The default is 0. Any HTTP answer
+  stops the retries. Only the probe is repeated: the request that opens the
+  workstream is sent once. A probe that will be retried logs at `debug` and
+  the retry at `info`, so only the last failure is a warning.
+
+With both at their limits, an unreachable server delays the launch by about
+90 seconds before it falls back or fails. A `--jail` launch passes values that
+differ from the defaults into the jailed re-run, which cannot read
+`config.toml`.
+
 ## Native identity privacy
 
 New managed bindings accept the exact original native identity only when it is
@@ -1782,6 +1807,11 @@ documented or observed local session formats. Provider credentials, encrypted
 content, system/developer prompt records, and hidden reasoning are not copied. The
 server sanitizer runs before both the SQLite FTS ledger and immutable files under
 `<data_dir>/raw/workstreams/<workstream-id>/segments/` are written.
+
+`ai-memory purge-session` clears the text of the events and deletes the segments
+that belong to the purged session. A later sync of that session still finishes
+the run but stores none of its transcript. The purge is refused while the run's
+lease is live; see [`lifecycle-ops.md`](lifecycle-ops.md#what-deleted-means-purge-session-purge-project-delete-workspace).
 
 The ledger carries operational continuity and does not replace the markdown
 wiki. Durable decisions, rules, procedures, and project facts still

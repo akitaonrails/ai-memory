@@ -166,11 +166,11 @@ pub(super) async fn submit(
         };
         super::render(view)
     } else if command.action == Action::Purge
-        && reply.data["files_failed"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
+        && ["files_failed", "transcript_segments_failed"]
+            .iter()
+            .any(|key| reply.data[key].as_array().is_some_and(|a| !a.is_empty()))
     {
-        super::failure(&i18n, StatusCode::OK,"Database deletion completed, but some wiki files could not be removed. Ask an Admin to check the server logs.".into())
+        super::failure(&i18n, StatusCode::OK,"Database deletion completed, but some files could not be removed. Ask an Admin to check the server logs.".into())
     } else {
         let destination =
             if command.action == Action::Login && reply.data["must_change_password"] == true {

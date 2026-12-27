@@ -148,3 +148,35 @@ describe("AdminClient restore and checkpoints", () => {
     });
   });
 });
+
+describe("AdminClient.purgeSession counts", () => {
+  it("reads messages and transcript, and 0 from a server that predates them", async () => {
+    const { server, admin } = setup();
+    const args = { workspace: "w", project: "p", sessionId: SESSION_ID };
+    server.routes.set("POST /admin/purge-session", () => json(sessionPreview));
+    const older = await admin.purgeSession(args);
+    assert.deepEqual(
+      [older.messagesDeleted, older.transcriptEventsCleared, older.transcriptSegmentsDeleted],
+      [0, 0, 0],
+    );
+    assert.equal(older.transcriptEventsSkipped, 0);
+    assert.deepEqual(older.transcriptSegmentsFailed, []);
+    server.routes.set("POST /admin/purge-session", () =>
+      json({
+        ...sessionPreview,
+        messages_deleted: 2,
+        transcript_events_cleared: 40,
+        transcript_segments_deleted: 3,
+        transcript_events_skipped: 5,
+        transcript_segments_failed: ["workstreams/w/segments/a.jsonl"],
+      }),
+    );
+    const current = await admin.purgeSession(args);
+    assert.deepEqual(
+      [current.messagesDeleted, current.transcriptEventsCleared, current.transcriptSegmentsDeleted],
+      [2, 40, 3],
+    );
+    assert.equal(current.transcriptEventsSkipped, 5);
+    assert.deepEqual(current.transcriptSegmentsFailed, ["workstreams/w/segments/a.jsonl"]);
+  });
+});

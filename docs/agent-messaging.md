@@ -329,6 +329,7 @@ once.
 
 Receipts belong to a message and to a session and leave with either, so a
 project purge, a session purge and the finished-mail purge leave no orphans.
+A session purge also deletes every message the session sent, read or not.
 Merging one project into another carries its broadcasts and their receipts,
 so a session that popped one before the merge does not get it again. The send
 result echoes `broadcast: true`; the CLI checks for it and, when an older

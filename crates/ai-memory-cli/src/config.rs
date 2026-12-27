@@ -2056,6 +2056,35 @@ pub struct RunSettings {
     /// `AI_MEMORY_RUN_REQUIRE_SERVER=true` request it per launch or per
     /// environment.
     pub require_server: bool,
+    /// How long the launch's `GET /healthz` reachability probe waits for an
+    /// answer, in milliseconds (#3338). `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`
+    /// overrides it. Bounded to [`LAUNCH_PROBE_TIMEOUT_MS_RANGE`].
+    pub launch_probe_timeout_ms: u64,
+    /// Extra launch probes after a transport failure, waiting 100 ms then
+    /// 200 ms (#3347). `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES` overrides it.
+    /// At most [`MAX_LAUNCH_PROBE_RETRIES`].
+    pub launch_probe_retries: u32,
+}
+
+/// The default launch probe deadline: short, so a launch whose server is down
+/// falls back (or fails) in about two seconds.
+pub const DEFAULT_LAUNCH_PROBE_TIMEOUT_MS: u64 = 2_000;
+
+/// Accepted `[run] launch_probe_timeout_ms` values. Below 100 ms even a
+/// loopback server can miss the deadline; above 30 s an unreachable server
+/// would hold the launch for longer than any operator waits for a prompt.
+pub const LAUNCH_PROBE_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 100..=30_000;
+
+/// The most `[run] launch_probe_retries` accepted, one per entry of
+/// `http_client::LAUNCH_PROBE_RETRY_DELAYS`.
+pub const MAX_LAUNCH_PROBE_RETRIES: u32 = 2;
+
+impl RunSettings {
+    /// The launch probe deadline as a [`std::time::Duration`].
+    #[must_use]
+    pub fn launch_probe_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.launch_probe_timeout_ms)
+    }
 }
 
 impl Default for RunSettings {
@@ -2064,8 +2093,32 @@ impl Default for RunSettings {
             exit_prompt: true,
             profiles: BTreeMap::new(),
             require_server: false,
+            launch_probe_timeout_ms: DEFAULT_LAUNCH_PROBE_TIMEOUT_MS,
+            launch_probe_retries: 0,
         }
     }
+}
+
+/// Refuse a launch probe deadline or retry count outside its bounds, naming
+/// the key or variable it came from.
+fn validate_launch_probe(run: &RunSettings) -> Result<()> {
+    if !LAUNCH_PROBE_TIMEOUT_MS_RANGE.contains(&run.launch_probe_timeout_ms) {
+        anyhow::bail!(
+            "run.launch_probe_timeout_ms (or AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS) must be \
+             between {} and {} milliseconds, got {}",
+            LAUNCH_PROBE_TIMEOUT_MS_RANGE.start(),
+            LAUNCH_PROBE_TIMEOUT_MS_RANGE.end(),
+            run.launch_probe_timeout_ms
+        );
+    }
+    if run.launch_probe_retries > MAX_LAUNCH_PROBE_RETRIES {
+        anyhow::bail!(
+            "run.launch_probe_retries (or AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES) must be between \
+             0 and {MAX_LAUNCH_PROBE_RETRIES}, got {}",
+            run.launch_probe_retries
+        );
+    }
+    Ok(())
 }
 
 /// One named managed-launch preset.
@@ -3275,6 +3328,22 @@ impl Config {
                 .and_then(|value| value.trim().parse().ok())
                 .context("AI_MEMORY_RUN_EXIT_PROMPT must be true or false")?;
         }
+        // Flat spellings for the same reason as AI_MEMORY_RUN_EXIT_PROMPT.
+        // A value that does not parse is an error, never a silent default.
+        if let Some(raw) = runtime_env.var_os("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS") {
+            config.run.launch_probe_timeout_ms = raw
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .context(
+                    "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS must be a whole number of milliseconds",
+                )?;
+        }
+        if let Some(raw) = runtime_env.var_os("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES") {
+            config.run.launch_probe_retries = raw
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .context("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES must be 0, 1 or 2")?;
+        }
 
         // Home is captured once in RuntimeEnv (config-read-path invariant);
         // threaded to the resolver guard and startup heal so neither reads the
@@ -3333,6 +3402,7 @@ impl Config {
             .unwrap_or_else(|| config.data_dir.clone());
 
         validate_run_profiles(&config.run)?;
+        validate_launch_probe(&config.run)?;
         if !(1..=ai_memory_core::INBOX_CAPACITY_CEILING).contains(&config.messaging.inbox_capacity)
         {
             anyhow::bail!(
@@ -7211,6 +7281,91 @@ mod tests {
                     .to_string()
                     .contains("AI_MEMORY_RUN_EXIT_PROMPT must be true or false")
             );
+        }
+    }
+
+    /// #3338, #3347: the launch probe deadline and retries default to 2 s
+    /// and none, come from `[run]`, and the flat environment variables
+    /// override the file.
+    #[test]
+    fn launch_probe_settings_default_read_the_file_and_yield_to_the_env() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let load = |env| Config::load_with_runtime_env(Some(&path), Some(tmp.path().into()), env);
+
+        let defaults = load(RuntimeEnv::default()).unwrap().run;
+        assert_eq!(defaults.launch_probe_timeout_ms, 2_000);
+        assert_eq!(
+            defaults.launch_probe_timeout(),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(defaults.launch_probe_retries, 0);
+
+        std::fs::write(
+            &path,
+            "[run]\nlaunch_probe_timeout_ms = 6000\nlaunch_probe_retries = 2\n",
+        )
+        .unwrap();
+        let from_file = load(RuntimeEnv::default()).unwrap().run;
+        assert_eq!(from_file.launch_probe_timeout_ms, 6_000);
+        assert_eq!(from_file.launch_probe_retries, 2);
+
+        let from_env = load(RuntimeEnv::with_process_env_for_tests(&[
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", " 150 "),
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "1"),
+        ]))
+        .unwrap()
+        .run;
+        assert_eq!(from_env.launch_probe_timeout_ms, 150);
+        assert_eq!(from_env.launch_probe_retries, 1);
+    }
+
+    /// #3338, #3347: out-of-range or unparsable values are refused with the
+    /// key's name, from the file and from the environment alike.
+    #[test]
+    fn launch_probe_settings_out_of_bounds_are_refused() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let load = |env| Config::load_with_runtime_env(Some(&path), Some(tmp.path().into()), env);
+
+        for body in [
+            "launch_probe_timeout_ms = 99",
+            "launch_probe_timeout_ms = 30001",
+            "launch_probe_timeout_ms = 0",
+            "launch_probe_timeout_ms = -1",
+            "launch_probe_timeout_ms = \"2000\"",
+            "launch_probe_retries = 3",
+            "launch_probe_retries = -1",
+        ] {
+            std::fs::write(&path, format!("[run]\n{body}\n")).unwrap();
+            let error = format!("{:#}", load(RuntimeEnv::default()).unwrap_err());
+            let key = body.split(' ').next().unwrap();
+            assert!(error.contains(key), "{body}: {error}");
+        }
+        // The bounds themselves are accepted.
+        std::fs::write(
+            &path,
+            "[run]\nlaunch_probe_timeout_ms = 30000\nlaunch_probe_retries = 2\n",
+        )
+        .unwrap();
+        load(RuntimeEnv::default()).unwrap();
+        std::fs::write(&path, "[run]\nlaunch_probe_timeout_ms = 100\n").unwrap();
+        load(RuntimeEnv::default()).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        for (name, value) in [
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "99"),
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "30001"),
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "2s"),
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", ""),
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "3"),
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "many"),
+        ] {
+            let error = format!(
+                "{:#}",
+                load(RuntimeEnv::with_process_env_for_tests(&[(name, value)])).unwrap_err()
+            );
+            assert!(error.contains(name), "{name}={value:?}: {error}");
         }
     }
 

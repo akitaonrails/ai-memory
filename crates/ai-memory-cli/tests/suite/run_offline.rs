@@ -820,3 +820,171 @@ async fn a_split_project_link_prints_the_rename_commands_off_a_terminal() {
     assert!(!fixture.claude_ran.exists(), "the agent must not start");
     assert_eq!(*cancels.lock().unwrap(), 1, "the refused run is released");
 }
+
+/// A server for the launch probe settings (#3338, #3347). Records each
+/// `GET /healthz` as `"probe"` and each workstream prepare as `"prepare"`, in
+/// order. The first `stalled` probes never answer in test time; the rest
+/// answer after `delay`. The prepare answers `503`, so the launch ends right
+/// after it: these tests only care what was sent before.
+async fn probe_settings_server(
+    stalled: usize,
+    delay: std::time::Duration,
+) -> (
+    String,
+    Arc<Mutex<Vec<&'static str>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let probes = events.clone();
+    let prepares = events.clone();
+    let app = Router::new()
+        .route(
+            "/healthz",
+            get(move || {
+                let earlier = {
+                    let mut events = probes.lock().unwrap();
+                    let earlier = events.iter().filter(|event| **event == "probe").count();
+                    events.push("probe");
+                    earlier
+                };
+                async move {
+                    let wait = if earlier < stalled {
+                        std::time::Duration::from_secs(30)
+                    } else {
+                        delay
+                    };
+                    tokio::time::sleep(wait).await;
+                    StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/workstream/runs",
+            post(move || {
+                prepares.lock().unwrap().push("prepare");
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), events, server)
+}
+
+async fn run_with_env(fixture: &Fixture, server: &str, env: &[(&str, &str)]) -> Output {
+    let mut command = command(fixture, server, &["run", "--no-autowire", "claude"]);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+        .await
+        .expect("ai-memory run finished")
+        .expect("spawn ai-memory")
+}
+
+/// The events up to and including the first prepare.
+fn until_prepare(events: &Mutex<Vec<&'static str>>) -> Vec<&'static str> {
+    let events = events.lock().unwrap();
+    let end = events
+        .iter()
+        .position(|event| *event == "prepare")
+        .map_or(events.len(), |index| index + 1);
+    events[..end].to_vec()
+}
+
+/// #3338: the probe deadline comes from `[run] launch_probe_timeout_ms` (here
+/// its environment override). A server answering in 400 ms is reachable at
+/// the 2 s default, and unreachable at 100 ms, which falls back to the
+/// degraded launch without a prepare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_launch_probe_deadline_is_configurable() {
+    let (server, events, handle) =
+        probe_settings_server(0, std::time::Duration::from_millis(400)).await;
+
+    let fixture = Fixture::new();
+    let output = run_with_env(&fixture, &server, &[]).await;
+    let output_stderr = stderr_text(&output);
+    assert_eq!(
+        until_prepare(&events),
+        ["probe", "prepare"],
+        "{output_stderr}"
+    );
+    assert!(
+        !output_stderr.contains("WITHOUT server support"),
+        "{output_stderr}"
+    );
+
+    events.lock().unwrap().clear();
+    let fixture = Fixture::new();
+    let output = run_with_env(
+        &fixture,
+        &server,
+        &[("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "100")],
+    )
+    .await;
+    let output_stderr = stderr_text(&output);
+    assert!(
+        output_stderr.contains("WITHOUT server support"),
+        "a 100 ms deadline misses the 400 ms answer:\n{output_stderr}"
+    );
+    assert_eq!(*events.lock().unwrap(), ["probe"], "{output_stderr}");
+    assert!(fixture.claude_ran.exists(), "{output_stderr}");
+    handle.abort();
+}
+
+/// #3347: with `launch_probe_retries`, a first probe that stalls is followed
+/// by a second one, and the prepare is sent exactly once after the answer.
+/// Without retries the same server is treated as unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_probe_retry_reaches_a_server_whose_first_probe_stalls() {
+    let (server, events, handle) = probe_settings_server(1, std::time::Duration::ZERO).await;
+    let fixture = Fixture::new();
+    let output = run_with_env(
+        &fixture,
+        &server,
+        &[
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "200"),
+            ("AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES", "1"),
+        ],
+    )
+    .await;
+    let output_stderr = stderr_text(&output);
+    assert_eq!(
+        until_prepare(&events),
+        ["probe", "probe", "prepare"],
+        "{output_stderr}"
+    );
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == "prepare")
+            .count(),
+        1,
+        "the workstream request is never retried:\n{output_stderr}"
+    );
+    assert!(
+        !output_stderr.contains("WITHOUT server support"),
+        "{output_stderr}"
+    );
+    handle.abort();
+
+    let (server, events, handle) = probe_settings_server(1, std::time::Duration::ZERO).await;
+    let fixture = Fixture::new();
+    let output = run_with_env(
+        &fixture,
+        &server,
+        &[("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "200")],
+    )
+    .await;
+    let output_stderr = stderr_text(&output);
+    assert!(
+        output_stderr.contains("WITHOUT server support"),
+        "{output_stderr}"
+    );
+    assert_eq!(*events.lock().unwrap(), ["probe"], "{output_stderr}");
+    handle.abort();
+}

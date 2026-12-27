@@ -83,6 +83,7 @@ fn store_error(e: StoreError) -> Response {
         StoreError::NotFound(_) => error(StatusCode::NOT_FOUND, "not found"),
         StoreError::Forbidden(message) => error(StatusCode::FORBIDDEN, message),
         StoreError::InvalidState(message) => error(StatusCode::CONFLICT, &message),
+        e @ StoreError::WorkstreamBusy(_) => error(StatusCode::CONFLICT, &e.to_string()),
         other => {
             tracing::warn!(error = %other, "management store operation failed");
             error(
@@ -285,7 +286,25 @@ async fn purge(
     }
     .map_err(store_error)?;
     if body.dry_run {
-        return Ok(Json(report(&preview, true, &[], &[])));
+        let segments = state
+            .wiki
+            .session_segments(id, preview.transcript_runs.clone())
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "transcript segments could not be listed");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "management operation failed",
+                )
+            })?;
+        return Ok(Json(report(
+            &preview,
+            true,
+            &[],
+            &[],
+            segments.owned.len() as u64,
+            &segments.unresolved,
+        )));
     }
     if !body.confirm {
         return Err(error(
@@ -348,7 +367,8 @@ async fn purge(
     })?;
     let mut dispatch = dispatch;
     if let Some(ctx) = dispatch.as_mut() {
-        ctx.partial_failure = !outcome.files_failed.is_empty();
+        ctx.partial_failure =
+            !(outcome.files_failed.is_empty() && outcome.segments_failed.is_empty());
     }
     state.wiki.dispatch_purge(dispatch.as_ref());
     if let Err(e) = state
@@ -363,6 +383,8 @@ async fn purge(
         false,
         &outcome.files_deleted,
         &outcome.files_failed,
+        outcome.segments_deleted,
+        &outcome.segments_failed,
     )))
 }
 
@@ -371,6 +393,8 @@ fn report(
     dry_run: bool,
     deleted: &[ai_memory_core::PagePath],
     failed: &[ai_memory_core::PagePath],
+    segments_deleted: u64,
+    segments_failed: &[String],
 ) -> Value {
-    json!({"dry_run": dry_run, "observations_deleted": s.observations_deleted, "handoffs_deleted": s.handoffs_deleted, "pages_deleted": s.pages_deleted, "auto_improve_runs_deleted": s.auto_improve_runs_deleted, "removed_paths": s.removed_paths, "collateral_observations_deleted": s.collateral_observations_deleted, "collateral_handoffs_denulled": s.collateral_handoffs_denulled, "files_deleted": deleted, "files_failed": failed})
+    json!({"dry_run": dry_run, "observations_deleted": s.observations_deleted, "handoffs_deleted": s.handoffs_deleted, "pages_deleted": s.pages_deleted, "auto_improve_runs_deleted": s.auto_improve_runs_deleted, "messages_deleted": s.messages_deleted, "transcript_events_cleared": s.transcript_events_cleared, "transcript_events_skipped": s.transcript_events_skipped, "transcript_segments_deleted": segments_deleted, "transcript_segments_failed": segments_failed, "removed_paths": s.removed_paths, "collateral_observations_deleted": s.collateral_observations_deleted, "collateral_handoffs_denulled": s.collateral_handoffs_denulled, "files_deleted": deleted, "files_failed": failed})
 }

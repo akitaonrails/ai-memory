@@ -279,6 +279,25 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<i32> {
         )?;
     }
 
+    let names = report["names"].as_array().unwrap_or(&empty);
+    if !names.is_empty() {
+        outln!("{}", i18n.text("cli-redact-names-heading"))?;
+        for name in names {
+            outln!(
+                "{}",
+                format(
+                    i18n,
+                    "cli-redact-name-item",
+                    &[
+                        ("table", s(name, "table")),
+                        ("column", s(name, "column")),
+                        ("rows", n(name, "rows").to_string()),
+                    ],
+                )
+            )?;
+        }
+    }
+
     let uncovered = report["uncovered"].as_array().unwrap_or(&empty);
     if !uncovered.is_empty() {
         outln!("{}", i18n.text("cli-redact-uncovered-heading"))?;
@@ -342,19 +361,22 @@ fn reason_key(code: &str) -> Option<&'static str> {
         "matches_found" => "cli-redact-reason-matches-found",
         "matches_remain" => "cli-redact-reason-matches-remain",
         "files_unreadable" => "cli-redact-reason-files-unreadable",
+        "names_match" => "cli-redact-reason-names-match",
         "git_history" => "cli-redact-reason-git-history",
         "git_history_unscanned" => "cli-redact-reason-git-history-unscanned",
         "raw_segments" => "cli-redact-reason-raw-segments",
         "free_pages" => "cli-redact-reason-free-pages",
+        "wal_busy" => "cli-redact-reason-wal-busy",
         _ => return None,
     })
 }
 
-/// The command that applies this preview. `--allow-text` values are left out
+/// The command that applies this preview, compaction included: without it the
+/// old bytes stay in the database file. `--allow-text` values are left out
 /// on purpose: they would be echoed back into the terminal and its
 /// scrollback, and the operator already has them.
 fn apply_command(args: &RedactArgs) -> String {
-    let mut cmd = String::from("ai-memory redact --rescrub --confirm");
+    let mut cmd = String::from("ai-memory redact --rescrub --confirm --compact");
     if let (Some(ws), Some(proj)) = (&args.workspace, &args.project) {
         cmd.push_str(&format!(
             " --workspace {} --project {}",
@@ -451,10 +473,12 @@ mod tests {
             "matches_found",
             "matches_remain",
             "files_unreadable",
+            "names_match",
             "git_history",
             "git_history_unscanned",
             "raw_segments",
             "free_pages",
+            "wal_busy",
         ] {
             let key = reason_key(code).unwrap_or_else(|| panic!("{code} unmapped"));
             // The other catalogs are held to the same keys by the core

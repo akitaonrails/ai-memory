@@ -9,7 +9,7 @@ on a homelab box where mistakes are harder to undo.
 | Command | Safe with server **running**? | Wipes data? | Reversible? | Notes |
 |---|---|---|---|---|
 | `purge-project --confirm` | ✅ yes | the one project's data, **plus** any observation stamped into a different project by one of this project's sessions (cascades regardless of the observation's own `project_id`), and it nulls (does not delete) the session reference on any handoff in a different project that this project's sessions authored or accepted | no | Deletes the UUID-namespaced wiki root and raw workstream segments. Refuses with `409` while a managed workstream under the project holds a live run lease; `--force` overrides. Logical delete by default; `--compact` additionally rebuilds the FTS indexes and `VACUUM`s (see below). Without `--confirm` it previews the same counts, including the cross-project ones, before refusing (see below). |
-| `purge-session --session-id --confirm` | ✅ yes | the one session's data, **plus** any observation stamped into a different project by this session (cascades regardless of the observation's own `project_id`), and it nulls (does not delete) the session reference on any handoff in a different project that this session authored or accepted | no | Deletes one session by UUID: its row, its observations, the handoffs it **authored**, its `sessions/<id>.md` page and every superseded version, their embeddings, and its auto-improve runs. Strictly scoped: a session that does not belong to the named workspace/project is a `404` and nothing is deleted. Handoffs the session only *accepted* are kept: that text belongs to the session that wrote it. Logical delete by default; `--compact` additionally rebuilds the FTS indexes and `VACUUM`s (see below). Without `--confirm` it previews the same counts, including the cross-project ones, before refusing (see below). |
+| `purge-session --session-id --confirm` | ✅ yes | the one session's data, **plus** any observation stamped into a different project by this session (cascades regardless of the observation's own `project_id`), and it nulls (does not delete) the session reference on any handoff in a different project that this session authored or accepted | no | Deletes one session by UUID: its row, its observations, the handoffs it **authored**, the messages it **sent**, the transcript text and raw segments that managed runs imported for it, its `sessions/<id>.md` page and every superseded version, their embeddings, and its auto-improve runs. A session that a live `ai-memory run` holds is refused with `409`. Strictly scoped: a session that does not belong to the named workspace/project is a `404` and nothing is deleted. Handoffs the session only *accepted* and messages it only *claimed* are kept: that text belongs to the session that wrote it. Logical delete by default; `--compact` additionally rebuilds the FTS indexes and `VACUUM`s (see below). Without `--confirm` it previews the same counts, including the cross-project ones, before refusing (see below). |
 | `handoffs --expire-all --confirm` | ✅ yes | no (state change only) | no (but nothing is destroyed) | Marks every **open** handoff in the scope `expired` so it stops being offered to an agent. Rows, summaries and provenance are kept and stay visible in the audit log. Unlike the automatic sweep it does **not** spare manual handoffs or ones from another directory. A leftover backlog is made of exactly those, so honouring the exemptions would clear nothing. `--older-than-days N` keeps recent batons. Owner-scoped: never touches another user's baton. |
 | `rename-project --from --to` | ✅ yes | no | yes (rename back) | Updates `projects.name` and re-resolves links naming the old or new project coordinate. The on-disk dir is keyed by `project_id` (UUID), so the rename never moves a file. Refuses reserved scopes (`_global`, `_profile`, `_profile.<user id>`) in both directions. |
 | `repair-split --project-id --from-project-id` | ✅ yes | no | partly (rename back; the identity stays moved) | Moves an empty project's repository identity onto the project holding the checkout's sessions and archives the empty one (#1993). Refuses when the empty one has sessions, pages or a live run. |
@@ -25,7 +25,7 @@ on a homelab box where mistakes are harder to undo.
 | `forget-sweep` event-ledger pass (`[decay] ledger_retention_months`) | ✅ yes | old hook event ledger *files* (`log-YYYY-MM.md`) from disk, nothing in the database | no ai-memory command restores a ledger (`restore-page` restores pages only); the content stays in the wiki's git history when a checkpoint captured it, recoverable with plain git until the repository is compacted | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `ledgers_prunable` and `ledger_bytes_prunable`. Online through the admin API. Only a file whose name is `log-YYYY-MM.md` **and** whose content opens with a ledger hook entry qualifies; `log.md`, the current month and the previous month are never deleted, whatever the setting. Each removal consults the blocking admission chain (`delete_event_ledger` op); a `reject`-policy webhook keeps the file and the report counts it in `ledgers_undeleted`. |
 | `forget-sweep` token-call tool pass (`[decay] token_call_tool_retention_days`) | ✅ yes | tool reference rows (`token_call_tools`) of old calls in closed sessions; `token_calls` and `session_usage` totals stay intact | no | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `token_call_tools_prunable`. Prunes only closed sessions in the selected workspace/project in bounded `observation_prune_batch` transactions. |
 | `reclaim-ledger-versions` | ✅ yes | superseded pre-#660 ledger page *versions* only | no (the latest page version stays) | Dry-run by default; needs `--confirm` to delete. Online through the writer actor, safe alongside the live writer. Content-gated: only non-latest, non-decay `log.md`/`log-YYYY-MM.md` versions whose body opens with a ledger hook entry are removed; a real page that merely shares the name is untouched. `--compact` additionally rebuilds FTS and `VACUUM`s to reclaim the freed bytes. |
-| `redact --rescrub [--confirm] [--compact] [--value-stdin]` / `POST /admin/redact` | ✅ yes | no rows or pages are deleted (matching entities excepted); credential text the current sanitizer, or one piped value, matches is replaced by `[REDACTED:<kind>]` in every stored text column, every page version, hook ledgers and proposal sidecars | no | Preview by default; `--confirm` writes. Raw history and page history are rewritten in place in writer batches; live pages get a new version through the wiki and one git checkpoint. Git history and managed-run segments are scanned, not rewritten; exit 3 while a copy may remain. Root-only on a multi-user server; `--value-stdin` root-only always. See [`redact`](#redact). |
+| `redact --rescrub [--confirm] [--compact] [--value-stdin]` / `POST /admin/redact` | ✅ yes | no rows or pages are deleted (matching entities and profile candidates excepted); credential text the current sanitizer, or one piped value, matches is replaced by `[REDACTED:<kind>]` in every stored text column, every page version, hook ledgers and proposal sidecars | no | Preview by default; `--confirm` writes. Raw history and page history are rewritten in place in writer batches; live pages get a new version through the wiki and one git checkpoint. Git history and managed-run segments are scanned, not rewritten; exit 3 while a copy may remain. Root-only on a multi-user server; `--value-stdin` root-only always. See [`redact`](#redact). |
 | `compact --confirm` / `POST /admin/compact` | ✅ yes | no (reclaims free SQLite pages only) | n/a | Rebuilds FTS5 indexes, runs `VACUUM` under an exclusive writer lock, and checkpoints `-wal`. `POST /admin/compact` accepts `"background": true` (`202` with a single-slot job polled via `GET /admin/compact`: `idle`, `running`, `succeeded`, `failed`). Root-only in multi-user mode. |
 | `delete-page --path <P> [--dry-run]` | ✅ yes | one current markdown page and its SQLite versions | yes (via `restore-page` / `memory_restore_page`) | Deletes one page through `POST /admin/delete-page`. `--dry-run` validates the path and resolves `(workspace, project)` locally, printing what would be deleted without contacting the server. |
 | `checkpoints` | ✅ yes | no | n/a | Lists recent wiki git checkpoints. Read-only. |
@@ -81,6 +81,26 @@ live wiki file. The session's query text goes too: its query signals and opt-in
 retrieval history are filed under the project it queried, so the purge deletes
 them in every project. `purge-project` and `delete-workspace` do the same for
 their sessions.
+
+Two more copies of the conversation go with it (#3279):
+
+- **Messages the session sent** are deleted in any state, including one that a
+  recipient project has not read yet. A message it only claimed stays.
+- **The transcript that [`ai-memory run`](managed-workstreams.md) imported**
+  is cleared. Its events are matched on the session id derived from the
+  harness's native id, plus the harness, the operator and the project. An
+  administrator's purge also takes runs that record no operator. The event
+  rows stay, empty, because deleting the newest ones would reuse sequence
+  numbers that another harness has already read past. The raw segment files
+  under `raw/workstreams/` that hold only this session are deleted. One that
+  cannot be read or removed is listed in `transcript_segments_failed`.
+  Events of the session that another project imported, or a run this purge may
+  not reach, keep their text and are counted in `transcript_events_skipped`.
+  `ai-memory redact` can still remove a credential from them.
+
+A later sync of the purged session stores nothing. While a managed run with an
+unexpired lease holds the session, the purge and its preview answer `409`:
+end the run first.
 
 ```bash
 ai-memory purge-session \
@@ -156,7 +176,9 @@ row is written, and neither checkpoint is taken. The reply carries
 Would purge session from default/my-app: 1063 observations, 0 handoffs, 1 pages, 0 auto-improve runs.
 ```
 
-(with a trailing "Plus N observations in other projects via this session" /
+(followed by "Plus N messages it sent." and "Plus the text of N transcript
+events and N transcript files." when there are any, by "N transcript events keep
+their text" when some are out of its reach, and with a trailing "Plus N observations in other projects via this session" /
 "Plus N handoffs ..." clause when either cross-project count is non-zero;
 note the session id itself is never printed: the caller already has it, and
 this command exists to make a session stop existing), then still refuses with
@@ -187,14 +209,12 @@ for one command.
 A handoff this session only *accepted* (did not author) keeps its row and
 its text either way, confirmed or previewed, and loses only its
 `accepted_by_session` pointer (`ON DELETE SET NULL`) once the session row is
-actually gone; it is never counted in `handoffs_deleted`. Two more places a
-purged session's id is referenced are neither counted nor previewed today,
-as a known follow-up: `agent_messages.from_session_id` /
-`claimed_by_session` (the cross-project mailbox, V64) and another project's
-`auto_improve_runs.session_id`, both `ON DELETE SET NULL` and out of scope
-for this preview's two `collateral_*` fields, which only cover observations
-and handoffs: the same set `purge-project`'s own preview covers, one level
-up.
+actually gone; it is never counted in `handoffs_deleted`. The same goes for a
+message it only *claimed*, which loses `claimed_by_session`. Another project's
+`auto_improve_runs.session_id` is neither counted nor previewed today, as a
+known follow-up: it is `ON DELETE SET NULL` and out of scope for this
+preview's two `collateral_*` fields, which only cover observations and
+handoffs: the same set `purge-project`'s own preview covers, one level up.
 
 ### The same is true of `purge-project` and `delete-workspace`
 
@@ -857,7 +877,10 @@ this names the destination explicitly and leaves the rest of the store
 alone. Sessions already rooted in the destination only get their stray rows
 re-homed: the `sessions` row stays, every row of theirs still lying in
 another scope is gathered into the destination, and the report says
-`session_moved: false` with the counts. The batch form therefore sees a
+`session_moved: false` with the counts. Messages the session sent and the
+transcript that `ai-memory run` imported stay filed under the old project; a
+later `purge-session` deletes the messages and counts the transcript events it
+leaves. The batch form therefore sees a
 session through a `sessions` row in the source OR observations stamped into
 it, which is what empties a phantom bucket that holds only observations of
 sessions rooted elsewhere (mid-session routing before sticky).
@@ -1067,7 +1090,8 @@ page feedback, and every page version. It also rewrites the hook event ledgers
 test fails when a new text column is neither walked nor excluded with a reason,
 so a future table cannot escape it. The preview lists counts per table, the
 kinds of redaction, and where they are: ids and page or file paths. It never
-prints the matched text.
+prints the matched text: a path or a name that holds the credential itself is
+shown with that part masked.
 
 - **Live pages** are read from their markdown file and written back through the
   wiki, so each gets a new version, keeps its trust class, and is embedded again
@@ -1081,6 +1105,10 @@ prints the matched text.
   (invariant #16): no version is lost, only the credential inside it.
 - **Entities** whose name matches are deleted; the next consolidation rebuilds
   what the pages still support.
+- **Profile candidates** that match are deleted, because their key repeats the
+  words of the statement.
+- **Names and keys** (page paths, project and workstream names, harness ids)
+  are scanned and never rewritten. A match is reported as `names_match`.
 - **Proposals.** A pending proposal's row is redacted, its body hash
   recomputed, and its sidecar re-rendered. One whose target page was redacted
   in the same run fails its stale-target check at approval: regenerate it.
@@ -1100,7 +1128,8 @@ prints the matched text.
   and may not hold `[`, `]` or the word `REDACTED`, or be part of a
   `[REDACTED:<kind>]` marker, so it can never corrupt the markers already
   stored. It needs the root bearer on every install, and it is never logged,
-  stored in the audit log or printed in the report.
+  stored in the audit log or printed in the report. JSON-escaped and
+  percent-encoded copies of the value are found too.
 - **Audit.** Each applied run writes one `audit_log` row (op
   `redact_rescrub`): the actor, the scope, whether a value was used, the
   counts and the `incomplete` codes. Never the value or `--allow-text`.
@@ -1111,8 +1140,8 @@ prints the matched text.
 
 **Exit status.** After an apply the command scans everything again in the same
 request and reports what is left. It exits 0 when nothing the server can see
-still matches its rules or the value (a copy stored encoded or split is not
-recognized), 3 when a copy may remain, and 1 on an error. The report's
+still matches its rules or the value (a copy stored as base64, compressed or
+split is not recognized), 3 when a copy may remain, and 1 on an error. The report's
 `incomplete` codes say why:
 
 | Code | What to do |
@@ -1120,21 +1149,24 @@ recognized), 3 when a copy may remain, and 1 on an error. The report's
 | `matches_found` | a preview found matches: run it with `--confirm` |
 | `matches_remain` | some were left (a page changed or its file was missing): run it again |
 | `files_unreadable` | a project's event ledgers or proposal sidecars could not be read (the report names the workspace and project): fix the permissions or the link in its wiki directory, then run it again |
-| `git_history` | old wiki commits hold the text: see below |
+| `git_history` | old wiki commits hold the text, in a file, a file name or their message: see below |
 | `git_history_unscanned` | the history scan stopped at 100,000 commits or failed |
+| `names_match` | a page path, a name or a key holds the text (`names` in the report says which column): rename the project, or delete the page, then run it again with `--compact` |
 | `raw_segments` | a managed-run transcript segment under `raw/` matches: see below |
-| `free_pages` | rewritten rows left old bytes in the database file: pass `--compact`, or run `ai-memory compact --confirm` |
+| `free_pages` | rows that a redaction rewrote, or that a purge, a page delete or a retention sweep deleted, left old bytes in the database file: pass `--compact`, or run `ai-memory compact --confirm` |
+| `wal_busy` | a reader kept the compaction from finishing: end long-running reads and run it again with `--compact` |
 
 What it scans but does not rewrite, and what is still yours to do:
 
 - **Rotate the credential.** Redaction removes copies; it does not make a
   leaked value safe.
 - **Wiki git history.** Every earlier commit keeps the old text; the report
-  lists the paths. Rewriting history breaks every clone, so it is your call:
-  stop the server, take a `backup`, and use `git filter-repo --replace-text`
-  on `<data-dir>/wiki` the way
+  lists the paths, and the ids of commits whose message holds it. Rewriting
+  history breaks every clone, so it is your call: stop the server, take a
+  `backup`, and use `git filter-repo --replace-text` on `<data-dir>/wiki` the way
   [the ledger section](#hook-event-ledgers-are-not-in-the-wikis-git-history)
-  describes for ledgers.
+  describes for ledgers. That option rewrites file contents only: add
+  `--replace-message` for commit messages and `--path-rename` for a file name.
 - **Managed-run transcript segments** (`raw/workstreams/<id>/segments/`). They
   are written outside the wiki, named by the hash of their bytes, and never
   read back; their indexed events are redacted. The report lists the segments
@@ -1874,7 +1906,9 @@ web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
 a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
 Version 4 also recovers links with escaped punctuation in a Markdown
 destination, such as `[plan](notes/plan\(draft\).md)`, which the web UI
-already opened as `notes/plan(draft).md`.
+already opened as `notes/plan(draft).md`. Version 5 recovers links whose
+label or destination wraps onto another line and links that use a Markdown
+reference definition. A definition alone does not create a backlink.
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and

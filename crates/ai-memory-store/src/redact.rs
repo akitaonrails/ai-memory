@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 
 use ai_memory_core::{PageId, ProjectId, Sanitizer, WorkspaceId};
-use rusqlite::{Connection, ToSql, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, params};
 use sha2::{Digest, Sha256};
 
 use crate::StoreResult;
@@ -55,7 +55,9 @@ pub enum RedactTable {
     /// `audit_log.detail`. Rows without a project are reached only by a run
     /// over every project.
     AuditLog,
-    /// `profile_candidates.statement`, `quote` and `applies_to`.
+    /// `profile_candidates.statement`, `quote` and `applies_to`. A matching
+    /// candidate is deleted: its `topic_key` is the statement's own words, so
+    /// a rewritten row would keep the credential's.
     ProfileCandidates,
     /// `auto_improve_runs.summary`, `warnings_json`,
     /// `rejected_candidates_json` and `config_json`, whose eval results
@@ -257,7 +259,7 @@ enum Key {
 enum OnMatch {
     /// Its changed columns are rewritten.
     Rewrite,
-    /// It is deleted: a derived row that is rebuilt from redacted text.
+    /// It is deleted: a derived row that is of no use redacted.
     Delete,
 }
 
@@ -447,6 +449,7 @@ const AUDIT_LOG: Spec = Spec {
 
 const PROFILE_CANDIDATES: Spec = Spec {
     from: aliased!("profile_candidates"),
+    on_match: OnMatch::Delete,
     ..spec(
         "profile_candidates",
         "'#' || t.id",
@@ -1160,13 +1163,21 @@ pub async fn redact_stored_apply_batch(
 /// `detail` is the caller's summary (actor, scope, counts, whether a value
 /// was searched for); it must never carry the value or `allow_text`.
 ///
+/// `names_match` says the run left a name that holds a credential. Renaming or
+/// deleting what it names frees those bytes outside any redaction, so the
+/// reclaim is owed from here.
+///
 /// # Errors
 /// Propagates SQL errors.
 pub fn record_redact_run(
     conn: &Connection,
     scope: Option<(WorkspaceId, ProjectId)>,
     detail: &str,
+    names_match: bool,
 ) -> StoreResult<()> {
+    if names_match {
+        crate::maintenance::owe_redact_reclaim(conn)?;
+    }
     let at = jiff::Timestamp::now().as_microsecond();
     conn.execute(
         "INSERT INTO audit_log (at, op, workspace_id, project_id, detail) \
@@ -1214,6 +1225,9 @@ pub fn redact_stored_apply(conn: &Connection, plan: &RedactPlan) -> StoreResult<
             skipped += 1;
         }
     }
+    if skipped < plan.rewrites.len() as u64 {
+        crate::maintenance::owe_redact_reclaim(conn)?;
+    }
     if let Some((name, Some(watermark))) = cjk_watermark {
         // The CJK update triggers lowered the watermark to make the backfill
         // revisit these rows; `rewrite_row` already re-indexed them in this
@@ -1257,6 +1271,18 @@ fn unchanged_clause(spec: &Spec, row: &Row, first: usize) -> (String, Vec<rusqli
     (parts.join(" AND "), values)
 }
 
+/// The topic key of a profile candidate about to be deleted: the words of
+/// its statement, credential included. `None` when it has none.
+fn profile_topic(conn: &Connection, spec: &Spec, row: &Row) -> StoreResult<Option<String>> {
+    let sql = format!(
+        "SELECT topic_key FROM profile_candidates WHERE {} AND topic_key <> ''",
+        key_clause(spec)
+    );
+    Ok(conn
+        .query_row(&sql, rusqlite::params_from_iter(&row.key), |row| row.get(0))
+        .optional()?)
+}
+
 /// Rewrite (or delete) one scanned row; `false` when it changed since the
 /// scan and was left alone.
 fn rewrite_row(
@@ -1275,7 +1301,26 @@ fn rewrite_row(
         );
         let mut args: Vec<&dyn ToSql> = row.key.iter().map(|v| v as &dyn ToSql).collect();
         args.extend(old.iter().map(|v| v as &dyn ToSql));
-        return Ok(conn.execute(&sql, &args[..])? > 0);
+        let topic = if spec.table == "profile_candidates" && changed.iter().any(|(i, _)| *i == 0) {
+            profile_topic(conn, spec, row)?
+        } else {
+            None
+        };
+        let deleted = conn.execute(&sql, &args[..])? > 0;
+        if deleted && let Some(topic) = topic {
+            // The profile entry written from this statement copied its topic
+            // key. That row sits in the profile's own project, so it is found
+            // by the key, not by the run's scope. It stays while another
+            // project's candidate has the same topic: it may be the record
+            // that a user removed the entry, and without it the next harvest
+            // would write that statement into a page again.
+            conn.execute(
+                "DELETE FROM profile_entry_ledger WHERE topic_key = ?1 \
+                   AND NOT EXISTS (SELECT 1 FROM profile_candidates WHERE topic_key = ?1)",
+                params![topic],
+            )?;
+        }
+        return Ok(deleted);
     }
     let mut sets: Vec<String> = changed
         .iter()

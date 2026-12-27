@@ -82,13 +82,25 @@ fn upgraded(state: &AdminState) -> AdminState {
 }
 
 async fn write(state: &AdminState, ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) {
+    let frontmatter = json!({ "title": "Deploy notes" });
+    write_with(state, ws, proj, path, body, frontmatter).await;
+}
+
+async fn write_with(
+    state: &AdminState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    path: &str,
+    body: &str,
+    frontmatter: serde_json::Value,
+) {
     state
         .wiki
         .write_page(WritePageRequest {
             workspace_id: ws,
             project_id: proj,
             path: PagePath::new(path).unwrap(),
-            frontmatter: json!({ "title": "Deploy notes" }),
+            frontmatter,
             body: body.into(),
             tier: Tier::Semantic,
             pinned: false,
@@ -523,7 +535,12 @@ async fn the_report_names_every_copy_left_and_only_a_clean_run_is_complete() {
     std::fs::write(tmp.path().join("outside.jsonl"), CANARY).unwrap();
     {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-        let wsid = ai_memory_core::WorkstreamId::new().as_bytes().to_vec();
+        let workstream = ai_memory_core::WorkstreamId::new();
+        // A segment that no event records, as a repeated upload leaves.
+        let own = format!("raw/workstreams/{workstream}/segments");
+        std::fs::create_dir_all(tmp.path().join(&own)).unwrap();
+        std::fs::write(tmp.path().join(&own).join("orphan.jsonl"), CANARY).unwrap();
+        let wsid = workstream.as_bytes().to_vec();
         conn.execute(
             "INSERT INTO workstreams (id, workspace_id, project_id, repo_fingerprint, \
                worktree_fingerprint, name, cwd, created_at, selected_at, updated_at) \
@@ -580,6 +597,7 @@ async fn the_report_names_every_copy_left_and_only_a_clean_run_is_complete() {
         uncovered.contains("raw/workstreams/w/segments/run.jsonl"),
         "{uncovered}"
     );
+    assert!(uncovered.contains("segments/orphan.jsonl"), "{uncovered}");
     assert!(
         !uncovered.contains("outside"),
         "a path outside raw/ was opened: {uncovered}"
@@ -889,5 +907,309 @@ async fn a_project_whose_files_cannot_be_read_is_never_complete() {
                 && !report.to_string().contains(&*tmp.path().to_string_lossy()),
             "no error text or local path in the report: {report}"
         );
+    }
+}
+
+/// Raw bytes of the database file and its WAL.
+fn database_files_hold(store: &Store, needle: &str) -> bool {
+    let wal = std::path::PathBuf::from(format!("{}-wal", store.db_path().display()));
+    [store.db_path().to_path_buf(), wal].iter().any(|path| {
+        std::fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        })
+    })
+}
+
+/// An apply without `compact` leaves the old bytes in the database file. The
+/// next run finds no row to rewrite, and must still say so, and still
+/// compact when asked, until the bytes are really gone.
+#[tokio::test]
+async fn a_rerun_after_an_uncompacted_apply_is_incomplete_until_it_compacts() {
+    let tmp = TempDir::new().unwrap();
+    let (base, store) = make_state(&tmp);
+    plant(&base, "alpha").await;
+    let state = upgraded(&base);
+    let run = |body: serde_json::Value| {
+        let state = state.clone();
+        async move { body_json(post(state, "/admin/redact", body).await).await }
+    };
+
+    let applied = run(json!({ "mode": "rescrub", "confirm": true })).await;
+    assert_eq!(incomplete(&applied), ["free_pages"], "{applied}");
+    assert!(
+        database_files_hold(&store, CANARY),
+        "control: the old bytes are still in the file"
+    );
+
+    for body in [
+        json!({ "mode": "rescrub", "dry_run": true }),
+        json!({ "mode": "rescrub", "confirm": true }),
+    ] {
+        let again = run(body).await;
+        assert_eq!(incomplete(&again), ["free_pages"], "{again}");
+        assert_eq!(again["complete"], false);
+    }
+
+    let compacted = run(json!({ "mode": "rescrub", "confirm": true, "compact": true })).await;
+    assert!(compacted["compaction"].is_object(), "{compacted}");
+    assert_eq!(compacted["complete"], true, "{compacted}");
+    assert!(!database_files_hold(&store, CANARY));
+
+    // Nothing is owed any more, with or without `compact`.
+    let idle = run(json!({ "mode": "rescrub", "confirm": true })).await;
+    assert_eq!(idle["complete"], true, "{idle}");
+}
+
+/// Page paths, project names and git paths are not rewritten, so one holding
+/// the credential stays; the report and the log must say where it is without
+/// printing it.
+#[tokio::test]
+async fn a_name_holding_the_value_is_masked_in_the_report_and_the_log() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _store) = make_state(&tmp);
+    let project = format!("app-{CANARY}");
+    let (ws, proj) = plant(&base, &project).await;
+    let leaky = format!("ops/{CANARY}.md");
+    write(&base, ws, proj, &leaky, &format!("k={CANARY}\n")).await;
+    base.wiki.commit_all_async("before the rule").await.unwrap();
+    // The rewrite of the leaky page fails, and is logged.
+    let file = base.wiki.project_root(ws, proj).join(&leaky);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let state = upgraded(&base);
+
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for body in [
+        json!({ "mode": "rescrub", "dry_run": true }),
+        json!({ "mode": "rescrub", "confirm": true,
+                "workspace": "default", "project": project }),
+    ] {
+        let report = body_json(post(state.clone(), "/admin/redact", body).await).await;
+        assert_eq!(report["complete"], false);
+        assert!(!report.to_string().contains(CANARY), "{report}");
+        let locations = report["locations"].as_array().unwrap();
+        assert!(
+            locations
+                .iter()
+                .any(|l| l["record"] == "ops/[REDACTED:name]" && l["project"] == "[REDACTED:name]"),
+            "the location still says where to look: {report}"
+        );
+        // Control: a name that carries nothing is printed whole.
+        assert!(
+            locations.iter().any(|l| l["record"] == "notes/deploy.md"),
+            "{report}"
+        );
+        assert!(
+            report["uncovered"].to_string().contains("[REDACTED:name]"),
+            "{report}"
+        );
+        assert!(
+            incomplete(&report).iter().any(|r| r == "names_match"),
+            "{report}"
+        );
+        assert!(
+            report["names"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "table": "projects", "column": "name", "rows": 1 })),
+            "{report}"
+        );
+        if report["dry_run"] == false {
+            assert_eq!(
+                report["page_failures"][0]["path"], "ops/[REDACTED:name]",
+                "{report}"
+            );
+        }
+    }
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let failure = logs
+        .lines()
+        .find(|line| line.contains("redact: page"))
+        .expect("the failed rewrite is logged");
+    assert!(!failure.contains(CANARY), "{failure}");
+}
+
+/// A page with neither a title nor a heading is titled after its file name.
+/// Rewriting it must not take the value back from the path, or every run finds
+/// the page again and stores one more version of it.
+#[tokio::test]
+async fn a_title_taken_from_a_path_that_holds_the_value_is_redacted_once() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _store) = make_state(&tmp);
+    let (ws, proj) = plant(&base, "alpha").await;
+    let path = format!("ops/{CANARY}.md");
+    write_with(&base, ws, proj, &path, "ordinary body\n", json!({})).await;
+    let state = upgraded(&base);
+    let apply = || async {
+        let body = json!({ "mode": "rescrub", "confirm": true, "compact": true });
+        body_json(post(state.clone(), "/admin/redact", body).await).await
+    };
+
+    let first = apply().await;
+    assert_eq!(first["pages_rewritten"], 2, "{first}");
+    // Git keeps the name as well, from the checkpoint of this very run.
+    assert_eq!(
+        incomplete(&first),
+        ["names_match", "git_history"],
+        "{first}"
+    );
+    assert_eq!(first["remaining"]["pages"], 0, "{first}");
+    let page = base
+        .wiki
+        .read_page(ws, proj, &PagePath::new(&path).unwrap())
+        .unwrap();
+    assert_eq!(page.frontmatter["title"], "[REDACTED:custom]");
+    // Control: a title that carries nothing is left as it was.
+    let clean = base
+        .wiki
+        .read_page(ws, proj, &PagePath::new("notes/deploy.md").unwrap())
+        .unwrap();
+    assert_eq!(clean.frontmatter["title"], "Deploy notes");
+
+    let second = apply().await;
+    assert_eq!(second["pages_rewritten"], 0, "{second}");
+    assert_eq!(
+        incomplete(&second),
+        ["names_match", "git_history"],
+        "{second}"
+    );
+}
+
+/// The report asks for the page a name match points at to be deleted. That
+/// frees the bytes of its path without removing them, so the next run must
+/// still ask for a compaction, and still say that git keeps the name.
+#[tokio::test]
+async fn deleting_the_page_a_name_match_points_at_still_owes_a_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let (base, store) = make_state(&tmp);
+    let (ws, proj) = plant(&base, "alpha").await;
+    let path = format!("ops/{CANARY}.md");
+    write(&base, ws, proj, &path, "ordinary body\n").await;
+    let state = upgraded(&base);
+    let run = |compact: bool| {
+        let state = state.clone();
+        let body = json!({ "mode": "rescrub", "confirm": true, "compact": compact });
+        async move { body_json(post(state, "/admin/redact", body).await).await }
+    };
+
+    let named = run(true).await;
+    assert!(
+        incomplete(&named).contains(&"names_match".into()),
+        "{named}"
+    );
+    state.wiki.commit_all_async("checkpoint").await.unwrap();
+    state
+        .wiki
+        .delete_page(ws, proj, &PagePath::new(&path).unwrap(), None, None)
+        .await
+        .unwrap();
+    assert!(database_files_hold(&store, CANARY), "control");
+
+    let deleted = run(false).await;
+    assert_eq!(
+        incomplete(&deleted),
+        ["git_history", "free_pages"],
+        "{deleted}"
+    );
+    let compacted = run(true).await;
+    assert_eq!(incomplete(&compacted), ["git_history"], "{compacted}");
+    assert!(
+        compacted["uncovered"]
+            .to_string()
+            .contains("ops/[REDACTED:name]"),
+        "{compacted}"
+    );
+    assert!(!database_files_hold(&store, CANARY));
+}
+
+/// Deleted text is still in the database file: a run that finds nothing to
+/// rewrite is not complete until a compaction, and `compact` runs one.
+#[tokio::test]
+async fn compact_runs_when_asked_even_if_nothing_matches() {
+    let tmp = TempDir::new().unwrap();
+    let (base, store) = make_state(&tmp);
+    let writer = &store.writer;
+    let ws = writer.get_or_create_workspace("default").await.unwrap();
+    let proj = writer
+        .get_or_create_project(ws, "alpha", None)
+        .await
+        .unwrap();
+    write(&base, ws, proj, "notes/deploy.md", &format!("k={CANARY}\n")).await;
+    let path = PagePath::new("notes/deploy.md").unwrap();
+    base.wiki
+        .delete_page(ws, proj, &path, None, None)
+        .await
+        .unwrap();
+    assert!(database_files_hold(&store, CANARY), "control");
+
+    // The delete itself owes the compaction, so a run without one says so.
+    for body in [
+        json!({ "mode": "rescrub", "dry_run": true }),
+        json!({ "mode": "rescrub", "confirm": true }),
+    ] {
+        let report = body_json(post(upgraded(&base), "/admin/redact", body).await).await;
+        assert_eq!(incomplete(&report), ["free_pages"], "{report}");
+    }
+
+    let body = json!({ "mode": "rescrub", "confirm": true, "compact": true });
+    let report = body_json(post(upgraded(&base), "/admin/redact", body).await).await;
+    assert!(report["compaction"].is_object(), "{report}");
+    assert!(!database_files_hold(&store, CANARY));
+}
+
+/// Collects what a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Waits out the writer's five-second busy timeout.
+mod slow {
+    use super::*;
+
+    /// A reader holding an old snapshot keeps the WAL checkpoint from finishing,
+    /// so the database file keeps its old pages: the run must not call itself
+    /// complete because the `VACUUM` succeeded.
+    #[tokio::test]
+    async fn a_checkpoint_blocked_by_a_reader_is_reported() {
+        let tmp = TempDir::new().unwrap();
+        let (base, store) = make_state(&tmp);
+        plant(&base, "alpha").await;
+        let state = upgraded(&base);
+        let body = json!({ "mode": "rescrub", "confirm": true, "compact": true });
+
+        let blocker = rusqlite::Connection::open(store.db_path()).unwrap();
+        blocker
+            .execute_batch("BEGIN; SELECT count(*) FROM observations;")
+            .unwrap();
+        let report = body_json(post(state.clone(), "/admin/redact", body.clone()).await).await;
+        assert_eq!(incomplete(&report), ["wal_busy"], "{report}");
+        assert!(
+            database_files_hold(&store, CANARY),
+            "control: the reader really held the old bytes back"
+        );
+
+        blocker.execute_batch("COMMIT;").unwrap();
+        let report = body_json(post(state, "/admin/redact", body).await).await;
+        assert_eq!(report["complete"], true, "{report}");
+        assert!(!database_files_hold(&store, CANARY));
     }
 }

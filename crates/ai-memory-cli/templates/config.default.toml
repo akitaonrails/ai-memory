@@ -892,9 +892,17 @@ brief_on_project_change = false
 # exit_prompt offers the switch and rerun menu after a successful interactive
 # session. On by default; `run --no-exit-prompt` skips it for one launch and
 # `AI_MEMORY_RUN_EXIT_PROMPT=false` for an environment.
+#
+# launch_probe_timeout_ms is how long the launch's /healthz probe waits for an
+# answer (100 to 30000; env `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`).
+# launch_probe_retries sends up to 2 more probes after one gets no answer,
+# 100 ms then 200 ms apart (env `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES`). The
+# request that opens the workstream is never retried.
 # [run]
 # require_server = false
 # exit_prompt = true
+# launch_probe_timeout_ms = 2000
+# launch_probe_retries = 0
 
 # Client-side hook spool retry policy. max_attempts is the number of failed
 # drain passes before a spooled hook event is dropped. 0 disables the limit.

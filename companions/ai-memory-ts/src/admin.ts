@@ -21,7 +21,7 @@
  */
 
 import { requireText } from "./core.js";
-import { array, num, optStr, record, str, strings } from "./decode.js";
+import { array, num, numOr, optStr, record, str, strings } from "./decode.js";
 import { ArgumentError, ProtocolError } from "./errors.js";
 import { validateScope } from "./scope.js";
 import { Transport, type CallOptions, type ConnectionOptions } from "./transport.js";
@@ -139,6 +139,26 @@ export interface PurgeSessionReport {
   readonly handoffsDeleted: number;
   /** Page rows deleted, superseded versions included. */
   readonly pagesDeleted: number;
+  /** Messages the session sent, deleted. 0 from a server older than 3.9. */
+  readonly messagesDeleted: number;
+  /**
+   * Transcript events imported by managed runs whose text was cleared. 0 from
+   * a server older than 3.9.
+   */
+  readonly transcriptEventsCleared: number;
+  /**
+   * Transcript events of the session that keep their text, because another
+   * project or another operator's run imported them. 0 from a server older
+   * than 3.9.
+   */
+  readonly transcriptEventsSkipped: number;
+  /** Raw transcript files removed. 0 from a server older than 3.9. */
+  readonly transcriptSegmentsDeleted: number;
+  /**
+   * Raw transcript files that could not be read or removed and may still hold
+   * the session's text. Empty from a server older than 3.9.
+   */
+  readonly transcriptSegmentsFailed: readonly string[];
   /** Distinct page paths whose rows were deleted. */
   readonly removedPaths: readonly string[];
   /** The server's decoded JSON (collateral counts, files, checkpoints). */
@@ -300,6 +320,14 @@ export class AdminClient {
       observationsDeleted: num(o, "observations_deleted", path),
       handoffsDeleted: num(o, "handoffs_deleted", path),
       pagesDeleted: num(o, "pages_deleted", path),
+      messagesDeleted: numOr(o, "messages_deleted", 0, path),
+      transcriptEventsCleared: numOr(o, "transcript_events_cleared", 0, path),
+      transcriptEventsSkipped: numOr(o, "transcript_events_skipped", 0, path),
+      transcriptSegmentsDeleted: numOr(o, "transcript_segments_deleted", 0, path),
+      transcriptSegmentsFailed:
+        o["transcript_segments_failed"] === undefined
+          ? []
+          : strings(o, "transcript_segments_failed", path),
       removedPaths: strings(o, "removed_paths", path),
       raw: o,
     };

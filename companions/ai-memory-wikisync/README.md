@@ -104,7 +104,12 @@ All local bookkeeping lives in one state file,
 `.ai-memory-wikisync/state.json` (mode 0600, atomically replaced after
 each successful write batch): per page, the SHA-256 of the bytes last
 written plus the server `ETag` and version id observed at that write.
-Nothing else is stored: no tokens and no server credentials.
+If the server accepts an import but reading it back fails, sync also
+records the hash of the expected export. Before applying another edit or
+propagating a deletion, it checks both the version ID and the exported
+bytes. A conflict leaves both copies intact for review. Older pending
+entries use the submitted file hash, so a formatting difference alone
+may require review. The state holds no page content or credentials.
 
 Mutating `export --apply` and `sync --apply` runs take an exclusive OS lock
 for the destination before loading this state and hold it through planning,
