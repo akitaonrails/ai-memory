@@ -17,7 +17,8 @@ version in [`docs/changelog/`](docs/changelog/):
   caller had already accepted or expired it during the request. (#3313)
 
 - Fixed `memory_patch_page` reporting success when an unclosed code fence
-  or HTML comment hid an `add_section` heading. The patch now fails without
+  or HTML comment hid an `add_section` heading, or when an append or
+  replacement hid the headings after it. The patch now fails without
   changing the page. (#3314)
 
 - Fixed three gaps where credentials could be stored. `POST /messages/send`

@@ -664,7 +664,8 @@ overlapping; submit those edits separately.
 Use `target: "end_of_page"` with no anchor to append at EOF. `add_section`
 requires an ATX level 2-6 heading such as `## Decisions` and rejects a heading
 that already exists after whitespace/case normalization. If an unclosed code
-fence or HTML comment would hide the new heading, the whole patch fails with
+fence or HTML comment would hide the new heading, or an append or replacement
+would hide a heading that follows it, the whole patch fails with
 `invalid_patch`. An `end_of_page` append in the same batch can close the block
 before the heading is added.
 
