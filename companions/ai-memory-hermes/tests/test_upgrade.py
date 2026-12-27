@@ -51,6 +51,19 @@ def test_a_split_prints_the_lossless_merge():
     ]
 
 
+def test_a_pending_git_rename_is_not_a_split():
+    # The project list can predate the rename. The old name still resolves
+    # to this directory's sessions after the rename, through its alias.
+    client = client_for(OLD[:1], HERE)
+    client.capture_params = {
+        "cwd": "/work/api",
+        "identity": "github.com/acme/api",
+        "identity_src": "git_remote",
+        "identity_style": "path",
+    }
+    assert notice(client) is None
+
+
 def test_another_workspace_is_moved_before_it_is_merged():
     text = notice(client_for(OLD, HERE, workspace="my work", project="platform"))
     assert commands(text) == [

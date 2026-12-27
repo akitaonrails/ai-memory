@@ -109,6 +109,10 @@ version in [`docs/changelog/`](docs/changelog/):
   release plugin needs the ai-memory executable there, and how to check that
   its hooks run. (#3273)
 
+- Stopped the Hermes plugin from suggesting a merge while the server was
+  renaming the same project after its Git remote. The project kept its
+  history and needed no merge.
+
 ## [3.8.3] - 2026-12-26
 
 ### Fixed
