@@ -179,6 +179,19 @@ describe("api listings and search", () => {
     assert.equal(observed.total, 1);
   });
 
+  it("omits null observation options but preserves a literal query and zero offset", async () => {
+    const { server, memory } = setup();
+    const id = payloads.SESSION_ID;
+    server.routes.set(`GET ${BASE}/sessions/${id}/observations`, () => json(payloads.observations));
+    const args = { query: null, kinds: null, order: null, limit: null, offset: null, bodyMaxChars: null };
+    // @ts-expect-error JavaScript callers can share nullable filters with the MCP tool.
+    await memory.api.observations(id, args);
+    assert.equal(server.requests[0]?.query.size, 0);
+    // @ts-expect-error Null options can also occur alongside real filters.
+    await memory.api.observations(id, { ...args, query: "null", offset: 0 });
+    assert.deepEqual(Object.fromEntries(server.requests[1]?.query ?? []), { q: "null", offset: "0" });
+  });
+
   it("short searches use GET for one project or global and POST for scopes", async () => {
     const { server, memory } = setup();
     const hit = {

@@ -148,6 +148,10 @@ Otherwise they use GET.
 `explore` writes prose only when the server has an LLM provider; otherwise it
 returns the briefing with `prose: null`.
 
+When JavaScript callers share observation filters between `observations`
+and `api.observations`, both methods treat `null` as an omitted filter or
+page option. Pass `query: "null"` to search for the word itself.
+
 ## Handoffs
 
 A handoff passes context from one run to the next: one run calls

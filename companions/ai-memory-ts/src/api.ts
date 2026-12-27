@@ -350,15 +350,16 @@ export class ApiNamespace {
     const scope = this.#core.scope(a.scope, where);
     requireText(sessionId, "sessionId", where);
     const path = `${projectPath(scope, where)}/sessions/${segment(sessionId, "sessionId", where)}/observations`;
+    // The MCP tool treats null as omitted. URLSearchParams would send "null".
     const body = await this.#get(
       path,
       {
-        limit: numberParam(a.limit),
-        offset: numberParam(a.offset),
-        order: a.order,
-        kinds: a.kinds === undefined ? undefined : a.kinds.join(","),
-        q: a.query,
-        body_max_chars: numberParam(a.bodyMaxChars),
+        limit: numberParam(a.limit ?? undefined),
+        offset: numberParam(a.offset ?? undefined),
+        order: a.order ?? undefined,
+        kinds: a.kinds?.join(","),
+        q: a.query ?? undefined,
+        body_max_chars: numberParam(a.bodyMaxChars ?? undefined),
       },
       options,
     );
