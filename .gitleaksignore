@@ -81,3 +81,4 @@ ecefa3d34991950ac4e6f7e8b8c1d17077e54b5a:crates/ai-memory-consolidate/tests/suit
 # Fake credentials in the client/server sanitizer test vectors (#3321).
 a243e8f4d5d9f6bfece08a4755926a0cdf9ea20e:companions/ai-memory-client/tests/suite/mod.rs:curl-auth-user:711
 a243e8f4d5d9f6bfece08a4755926a0cdf9ea20e:tests/fixtures/sanitizer_vectors.json:generic-api-key:101
+69efd7f6530a120715c21b136f4f8cf2a0599b8c:companions/ai-memory-client/src/scrub.rs:aws-access-token:1669

@@ -778,6 +778,11 @@ fn boundary_scrub_is_linear_on_one_long_line() {
         ("PWD\u{7}", "_PASS=/srv/data"),
         ("k-\u{7}", "=FAKEfake0123456789"),
         ("\u{1b}[AKIAFAKEFAKEFAKEFAKE \u{1b}PASSWORD=x ", ""),
+        // `.netrc` entries that never reach a password, and `_auth` runs
+        // without an encoded `:`.
+        ("machine a.example\n  # c\n login d ", ""),
+        ("\u{7}default login c password word ", ""),
+        ("_auth=\"auth\":QUFB", ""),
     ] {
         let time = |bytes: usize, runs: usize| {
             let payload = format!("{}{tail}", unit.repeat(bytes / unit.len()));
