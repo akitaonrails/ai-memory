@@ -13,6 +13,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `ai-memory recover --strict` for scripts that retire ephemeral machines.
+  It exits with status 1 if the server is unreachable or recovery leaves errors
+  or pending work. The JSON report and default exit codes are unchanged.
+  (#3308)
+
+- Added `AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1` for workers that kill background
+  processes when a native hook exits. At turn and session end the hook now
+  spends up to 750 ms trying to deliver queued events before it returns.
+  Other hooks keep their usual delivery behavior. (#3309)
+
 - Added a native Windows on Arm build. Releases publish
   `ai-memory-windows-aarch64.zip`, built and smoke-tested on GitHub's
   `windows-11-arm` runner and under the same signing policy as the x86_64 zip.
@@ -149,81 +159,50 @@ version in [`docs/changelog/`](docs/changelog/):
   them in the first checkout's or the root's project. Against a server without
   `GET /scope` the plugin keeps the project it resolved itself. (#3144)
 
-- Stopped `ai-memory-wikisync sync` from importing over a page when the
-  server's wiki file and index disagree about its pin. Deleting a page
-  pinned in either place now requires `--prefer repo`. (#3281)
+## [3.8.4] - 2026-12-27
 
-- Fixed page writes and message sends silently extending a time without a
-  UTC offset to the end of the day. New deadlines that include a time now
-  require an offset. Bare dates still expire at the end of the UTC day. Only
-  the `expires_at` argument of page writes and message sends is checked: an
-  `expires_at` in page frontmatter, including pages written before the
-  upgrade, keeps its end-of-day reading. (#3282)
+### Fixed
 
-- Fixed missing backlinks and graph edges for Markdown links with escaped
-  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
-  start repairs existing pages' link rows once in the background. (#3284)
+- Fixed `memory_handoff_cancel` reporting an open handoff when another
+  caller had already accepted or expired it during the request. (#3313)
 
-- Fixed project and session usage filters selecting the wrong calls or
-  rejecting valid ranges when timestamps included fractions of a microsecond.
-  Dashboard links now keep that precision when you change the sort order. (#3294)
+- Fixed `memory_patch_page` reporting success when an unclosed code fence
+  or HTML comment hid an `add_section` heading, or when an append or
+  replacement hid the headings after it. The patch now fails without
+  changing the page. (#3314)
 
-- Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
-  and distance constraints when spaces surrounded the colon. (#3295)
+- Fixed footnote links in the web UI jumping to a heading with the same ID.
+  The heading keeps its anchor and each reference reaches its footnote,
+  including a reference spelled in another case (`[^Note]` for `[^note]`). (#3312)
 
-- Fixed searches that missed a matching session when many observations from
-  one session filled the first results window. Search now checks up to 96
-  more matching observations for distinct sessions when it has too few. (#3274)
+- Fixed **Download .md** in the web page view converting CRLF line endings
+  to LF. The downloaded body now keeps the line endings stored in the wiki. (#3315)
 
-- Preserved `--project-strategy repo-root` when reinstalling or refreshing
-  DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
-  upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)
+- Fixed `ai-memory-importer document` shifting the first row to the left
+  when a DOCX document or PPTX slide started with a table whose first
+  cells were empty. (#3311)
 
-- Preserved `--project-strategy repo-root` when reapplying Cline hooks.
-  Each generated event script keeps its own setting until an explicit
-  `--project-strategy` changes it. (#3285)
+- Stopped `ai-memory-wikisync sync` from overwriting or deleting a wiki
+  edit when the index still reports the old page ID. A concurrent edit
+  or deletion in Git now triggers a conflict. (#3317)
 
-- Fixed `backup-agents --agents junie --scope project` skipping the project's
-  root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
+- Fixed auto-improve eval gate output scrubbing to use the configured
+  `[sanitize]` rules (`extra_patterns` and `allowlist`) instead of only the
+  built-in patterns across manual, MCP, admin, and scheduled per-session and
+  experience runs, covering both `eval_results[].reason` and eval rejection
+  evidence. (#3305)
 
-- Fixed `install-hooks --agent cline --scope project` exiting with an error
-  before previewing or writing anything. It now writes the nine Cline hook
-  files to `.cline/hooks` in the current checkout, as `--help` and the install
-  guide describe, and leaves `~/.cline/hooks` untouched. Like the Claude Code
-  project file, it warns while git does not ignore `.cline/hooks`. (#3280)
-
-- Fixed `message pop` claiming shared mail when given an empty or
-  whitespace-only `--agent`. The CLI now rejects the flag before sending a request. (#3296)
-
-- Fixed `message pop` losing a claimed message when stdout was closed. The
-  command exited with a panic after the server had claimed the message. It now
-  writes the message to stderr and exits 1 with the message id. `message send`,
-  `cancel`, `purge` and an empty `pop` finish normally when the reader closes
-  stdout, like the other reports. `api-key add`, `api-key rotate`, `user
-  add-human` and `user reset-password` exit 1 with the command that issues a new
-  secret instead of panicking, and never print the secret to stderr. (#3292)
-
-- Fixed the sanitizer storing several common credentials in clear. It now
-  redacts Hugging Face, SendGrid, Vault, DigitalOcean, Databricks, Shopify and
-  Atlassian tokens, Stripe test keys, Google `ya29.` access tokens and
-  `GOCSPX-` client secrets, `whsec_` signing secrets, age identities, Slack and
-  Discord webhook URLs, the signature of a presigned URL, URLs with a password
-  but no user (`redis://:pass@host`), `curl -u user:pass` (a later command's
-  `sudo -u` is kept), `--password VALUE`
-  and a bare `SECRET=`. The scrub in the relay and importer covers the same
-  formats. Text stored before the upgrade is not changed. (#3288, part of #3279)
-
-- Fixed passwords that the sanitizer stored in clear: a JSON or dict password
-  under 8 characters or with spaces, `*_PASS` and `*_PWD` assignments, an unquoted
-  `passphrase` or `pwd` value with a digit or symbol, and the `Pwd=` of a
-  connection string. Booleans, placeholders, code types, `pwd` paths and
-  function calls such as `SHADOW_PASS = createPass(gl)` are kept. A quoted `password` value that is ordinary text, such as a validation
-  message, is now redacted too. Text that is already stored is not changed
-  (#3290, part of #3279).
-
-- Clarified how Claude Projects loads plugins in cloud threads, that the
-  release plugin needs the ai-memory executable there, and how to check that
-  its hooks run. (#3273)
+- Tightened five sanitizer and page-path edge cases from the #3299 review.
+  Text scrubbing now treats removed control characters and terminal escapes as
+  matching boundaries for anchored rules (`sk-`, `AKIA`, `*_PASS`/`*_PWD`,
+  and similar rules) without reopening split-secret bypasses. The page-path
+  token-boundary exemption now applies only to `ai_memory_key`, so other keys
+  glued after a letter or digit are refused as text scrub redacts them.
+  Lowercase word-slug exemptions in page paths no longer swallow and hide a
+  following credential. The path check now inspects JSON-escaped views so
+  escaped keys in raw bootstrap paths are renamed before progress rows are
+  stored. Consolidation's pre-#1943 legacy rule lookup now derives its path
+  from the scrubbed title. (#3304)
 
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
@@ -253,6 +232,10 @@ version in [`docs/changelog/`](docs/changelog/):
   punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
   start repairs existing pages' link rows once in the background. (#3284)
 
+- Fixed `memory_read_session_observations` returning the wrong session when
+  no other session had recent activity. If sessions overlapped, the default
+  read now picks the one that ended last, even if it started first. (#3319)
+
 - Fixed project and session usage filters selecting the wrong calls or
   rejecting valid ranges when timestamps included fractions of a microsecond.
   Dashboard links now keep that precision when you change the sort order. (#3294)
@@ -278,6 +261,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved `--project-strategy repo-root` when reapplying Cline hooks.
   Each generated event script keeps its own setting until an explicit
   `--project-strategy` changes it. (#3285)
+
+- Fixed `ai-memory-importer document` advancing a date-only XLSX cell by a
+  day when its hidden time rounded up to midnight. (#3316)
 
 - Fixed `backup-agents --agents junie --scope project` skipping the project's
   root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
@@ -320,6 +306,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Clarified how Claude Projects loads plugins in cloud threads, that the
   release plugin needs the ai-memory executable there, and how to check that
   its hooks run. (#3273)
+
+- Stopped the Hermes plugin from suggesting a merge while the server was
+  renaming the same project after its Git remote. The project kept its
+  history and needed no merge. (#3318)
 
 ## [3.8.3] - 2026-12-26
 
@@ -10013,7 +10003,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...HEAD
+[3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
 [3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
 [3.8.2]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...v3.8.2
 [3.8.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.1

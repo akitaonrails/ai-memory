@@ -67,6 +67,8 @@ pub(crate) enum PatchError {
     DuplicateTarget(String),
     #[error("add_section anchor must be one ATX level 2-6 heading")]
     InvalidNewHeading,
+    #[error("patch would hide a heading inside an unclosed code fence or HTML comment")]
+    HiddenHeading,
     #[error("heading already exists: {0}")]
     HeadingExists(String),
     #[error(
@@ -101,7 +103,6 @@ struct Section {
 enum Placement {
     Section,
     EndOfPage,
-    NewSection,
 }
 
 #[derive(Debug)]
@@ -110,7 +111,7 @@ struct Change {
     replacement: String,
     placement: Placement,
     /// Where the heading of the existing section this edit writes into
-    /// starts; `None` for an `end_of_page` append and a new section.
+    /// starts; `None` for an `end_of_page` append.
     heading: Option<usize>,
 }
 
@@ -148,6 +149,7 @@ pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, Patch
 
     let mut targets = HashSet::new();
     let mut added = HashSet::new();
+    let mut new_sections = Vec::new();
     let mut changes = Vec::with_capacity(edits.len());
     let mut repaired_unterminated_heading = false;
     for edit in edits {
@@ -193,18 +195,12 @@ pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, Patch
             PagePatchEdit::AddSection { anchor, content } => {
                 let (level, title) = parse_single_heading(anchor)?;
                 let normalized = normalize_anchor(&title);
-                if by_anchor.contains_key(normalized.as_str()) || !added.insert(normalized.clone())
-                {
+                if by_anchor.contains_key(normalized.as_str()) || !added.insert(normalized) {
                     return Err(PatchError::HeadingExists(title));
                 }
-                targets.insert(format!("\0add:{normalized}"));
                 let heading = format!("{} {}", "#".repeat(level as usize), title);
-                Change {
-                    range: body.len()..body.len(),
-                    replacement: new_section(&heading, content, newline),
-                    placement: Placement::NewSection,
-                    heading: None,
-                }
+                new_sections.push(new_section(&heading, content, newline));
+                continue;
             }
             PagePatchEdit::ReplaceSection {
                 anchor,
@@ -307,24 +303,24 @@ pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, Patch
         return Err(PatchError::Overlapping);
     }
 
+    // Headings outside every replaced range must stay visible: an edit that
+    // opens a fence or comment would otherwise hide the sections after it.
+    let mut kept = HashMap::<&str, usize>::new();
+    for section in &sections {
+        if !changes
+            .iter()
+            .any(|change| change.range.contains(&section.whole.start))
+        {
+            *kept.entry(section.normalized.as_str()).or_default() += 1;
+        }
+    }
+
     changes.sort_by_key(|change| (change.range.start, change.range.end, change.placement));
     let mut merged: Vec<Change> = Vec::with_capacity(changes.len());
     for mut change in changes {
         let joins_previous = merged
             .last()
             .is_some_and(|previous| previous.range.is_empty() && change.range == previous.range);
-        if change.placement == Placement::NewSection {
-            // A heading needs a blank line before it (MD022), measured
-            // against whatever lands right before it: another insertion at
-            // the same offset, or the page text.
-            let preceding = match merged.last() {
-                Some(previous) if joins_previous => previous.replacement.as_str(),
-                _ => &body[..change.range.start],
-            };
-            change
-                .replacement
-                .insert_str(0, blank_line_before(preceding, page_crlf));
-        }
         if joins_previous && let Some(previous) = merged.last_mut() {
             // The section insertion now supplies the missing EOF separator;
             // an end-of-page append computed against the old body must not
@@ -361,17 +357,40 @@ pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, Patch
     // interpreted in context. Leave pre-existing duplicates alone.
     let mut scanner = HeadingScanner::default();
     let mut counts = HashMap::<String, usize>::new();
-    for (_, anchor) in result.lines().filter_map(|line| scanner.scan_line(line)) {
-        if anchor.is_empty() {
-            continue;
+    let scan = |part: &str, scanner: &mut HeadingScanner, counts: &mut HashMap<String, usize>| {
+        for (_, anchor) in part.lines().filter_map(|line| scanner.scan_line(line)) {
+            if anchor.is_empty() {
+                continue;
+            }
+            let normalized = normalize_anchor(&anchor);
+            let allowed = by_anchor.get(normalized.as_str()).map_or(1, Vec::len);
+            let count = counts.entry(normalized).or_default();
+            *count += 1;
+            if *count > allowed {
+                return Err(PatchError::HeadingExists(anchor));
+            }
         }
-        let normalized = normalize_anchor(&anchor);
-        let allowed = by_anchor.get(normalized.as_str()).map_or(1, Vec::len);
-        let count = counts.entry(normalized).or_default();
-        *count += 1;
-        if *count > allowed {
-            return Err(PatchError::HeadingExists(anchor));
+        Ok(())
+    };
+    scan(&result, &mut scanner, &mut counts)?;
+    // Every kept heading must still be seen as often as before the patch.
+    if kept
+        .iter()
+        .any(|(anchor, kept)| counts.get(*anchor).copied().unwrap_or(0) < *kept)
+    {
+        return Err(PatchError::HiddenHeading);
+    }
+    for section in &new_sections {
+        // New sections come last. Check the scanner at each insertion point:
+        // another edit may have opened or closed a block before the heading.
+        if !matches!(scanner, HeadingScanner::Body) {
+            return Err(PatchError::HiddenHeading);
         }
+        scan(section, &mut scanner, &mut counts)?;
+    }
+    for section in new_sections {
+        result.push_str(blank_line_before(&result, page_crlf));
+        result.push_str(&section);
     }
     Ok(result)
 }
@@ -589,8 +608,8 @@ fn appended(existing: &str, content: &str, newline: &str) -> String {
 }
 
 /// A new section's heading, a blank line, then its text (MD022). The blank
-/// line before the heading depends on what precedes it, so the merge step
-/// adds it. `newline` is the page's dominant line ending.
+/// line before it depends on the preceding text and is added at insertion
+/// time. `newline` is the page's dominant line ending.
 fn new_section(heading: &str, content: &str, newline: &str) -> String {
     let content = content.trim_start_matches(['\r', '\n']);
     if content.is_empty() {
@@ -1073,6 +1092,93 @@ mod tests {
         .unwrap();
         assert!(result.contains("~~~\n## LOG\n~~~"));
         assert!(result.contains("## Next steps"));
+    }
+
+    #[test]
+    fn add_section_requires_its_heading_to_be_visible_in_the_finished_page() {
+        let add = |name: &str, content: &str| PagePatchEdit::AddSection {
+            anchor: format!("## {name}"),
+            content: content.into(),
+        };
+        let append = |content: &str| PagePatchEdit::Append {
+            target: AppendTarget::EndOfPage,
+            anchor: None,
+            content: content.into(),
+        };
+        for opening in ["```sh", "~~~", "<!--"] {
+            assert!(apply(opening, &[add("Log", "entry")]).is_err());
+            assert!(apply("body", &[add("Log", "entry"), append(opening)]).is_err());
+            assert!(apply("body", &[add("One", opening), add("Two", "entry")]).is_err());
+        }
+        // A heading with the same name elsewhere cannot stand in for the hidden one.
+        assert!(apply("body", &[append("## Log\n```"), add("Log", "entry")]).is_err());
+
+        // The append closes the block before the heading, even when listed second.
+        for (opening, closing) in [("```sh", "```"), ("<!--", "-->")] {
+            let result = apply(opening, &[add("Log", "entry"), append(closing)]).unwrap();
+            assert_eq!(section_hashes(&result).0[0].anchor, "Log");
+        }
+    }
+
+    #[test]
+    fn edits_cannot_hide_a_later_existing_heading() {
+        let body = "## One\nold\n## Two\nother\n";
+        let one = |body: &str| {
+            section_hashes(body)
+                .0
+                .into_iter()
+                .find(|section| section.anchor == "One")
+                .unwrap()
+                .sha256
+        };
+        for opening in ["```sh", "~~~", "<!--"] {
+            let append = PagePatchEdit::Append {
+                target: AppendTarget::Section,
+                anchor: Some("One".into()),
+                content: opening.into(),
+            };
+            assert!(
+                matches!(apply(body, &[append]), Err(PatchError::HiddenHeading)),
+                "{opening}"
+            );
+            let replace = PagePatchEdit::ReplaceSection {
+                anchor: "One".into(),
+                section_sha256: one(body),
+                content: opening.into(),
+            };
+            assert!(
+                matches!(apply(body, &[replace]), Err(PatchError::HiddenHeading)),
+                "{opening}"
+            );
+        }
+        // Controls: a balanced block, a block opened in the last section,
+        // and a replacement that deletes the nested heading it would hide.
+        let fenced = PagePatchEdit::Append {
+            target: AppendTarget::Section,
+            anchor: Some("One".into()),
+            content: "```sh\nls\n```".into(),
+        };
+        let result = apply(body, &[fenced]).unwrap();
+        assert_eq!(section_hashes(&result).0.len(), 2);
+        let open_last = PagePatchEdit::Append {
+            target: AppendTarget::Section,
+            anchor: Some("Two".into()),
+            content: "```sh".into(),
+        };
+        assert!(apply(body, &[open_last]).is_ok());
+        let nested = "## One\nold\n### Child\nx\n## Two\nother\n";
+        let replace = PagePatchEdit::ReplaceSection {
+            anchor: "One".into(),
+            section_sha256: one(nested),
+            content: "```sh\nls\n```".into(),
+        };
+        let result = apply(nested, &[replace]).unwrap();
+        let anchors: Vec<_> = section_hashes(&result)
+            .0
+            .into_iter()
+            .map(|section| section.anchor)
+            .collect();
+        assert_eq!(anchors, ["One", "Two"]);
     }
 
     #[test]

@@ -60,7 +60,8 @@ pub enum RedactTable {
     /// a rewritten row would keep the credential's.
     ProfileCandidates,
     /// `auto_improve_runs.summary`, `warnings_json`,
-    /// `rejected_candidates_json` and `config_json`.
+    /// `rejected_candidates_json` and `config_json`, whose eval results
+    /// carry eval command output.
     AutoImproveRuns,
     /// The text of every auto-improve proposal, pending or decided. The
     /// caller re-renders a pending proposal's sidecar file from the row.
@@ -471,7 +472,6 @@ const AUTO_IMPROVE_RUNS: Spec = Spec {
             Column::Text("summary"),
             Column::Json("warnings_json"),
             Column::Json("rejected_candidates_json"),
-            // Settings, but also `eval_results[].reason`: command output.
             Column::Json("config_json"),
         ],
     )

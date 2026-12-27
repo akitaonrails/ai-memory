@@ -1872,6 +1872,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         .with_auto_improve_review_config(auto_improve_review_config_from_settings(
             &config.auto_improve,
             config.consolidation.output_language.clone(),
+            sanitizer.clone(),
         ))
         .with_active_project(active_project.clone())
         .with_sanitizer(sanitizer.clone())
@@ -2401,6 +2402,7 @@ async fn build_http_app(surface: HttpSurface<'_>) -> Result<HttpApp> {
             auto_improve_review_config: auto_improve_review_config_from_settings(
                 &config.auto_improve,
                 config.consolidation.output_language.clone(),
+                wiki.sanitizer().clone(),
             ),
             embedder: embedder.clone(),
             provider_health: provider_health.clone(),
@@ -3275,6 +3277,7 @@ async fn start_maintenance_scheduler(
             review: auto_improve_review_config_from_settings(
                 &auto_improve,
                 output_language.clone(),
+                wiki.sanitizer().clone(),
             ),
             require_approval: auto_improve.require_approval,
             require_approval_prefixes: auto_improve.require_approval_prefixes.clone(),
@@ -4124,6 +4127,7 @@ async fn run_scheduled_embedding_backfill_tick_with_cancel(
 fn auto_improve_review_config_from_settings(
     settings: &AutoImproveSettings,
     output_language: Option<String>,
+    sanitizer: Sanitizer,
 ) -> AutoImproveReviewConfig {
     AutoImproveReviewConfig {
         min_observations: settings.min_observations,
@@ -4156,6 +4160,7 @@ fn auto_improve_review_config_from_settings(
             targets: settings.eval.targets.clone(),
             min_delta: settings.eval.min_delta,
         },
+        sanitizer,
         output_language,
     }
 }

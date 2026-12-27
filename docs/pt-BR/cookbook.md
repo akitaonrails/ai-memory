@@ -902,6 +902,12 @@ exato.
   `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS=0` para que eventos enfileirados nunca sejam descartados
   pela contagem de tentativas de repetição.
 
+- **Antes de descartar uma máquina efêmera**, pare os agentes e execute
+  `ai-memory recover --strict --json`. Prossiga apenas se o código de saída
+  for 0. Em caso de falha, mantenha a máquina, consulte o relatório e tente
+  novamente após resolver o problema. Sem `--strict`, o comando retorna 0
+  mesmo quando o servidor está inacessível.
+
 - **Nada está sendo lembrado**: hooks podem não estar instalados. `ai-memory run
   <harness>` instala seus hooks + MCP na primeira inicialização por harness,
   versão do ai-memory e diretório de configuração, e novamente após `ai-memory uninstall`. Se esse harness

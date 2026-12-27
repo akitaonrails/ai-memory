@@ -440,6 +440,10 @@ mode before an event reaches the spool or network. Set
 compatibility path; the installer warns that path cannot enforce capture
 policy v1.
 
+If a worker kills background processes when hooks exit, set
+[`AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1`](docs/install.md#cloud-threads-in-claude-projects)
+to give the native hook up to 750 ms to send queued events at turn and session end.
+
 The examples use `docker`; replace it with `podman` on a Podman host. The
 wrapper automatically uses Podman when Docker is not installed. Set
 `AI_MEMORY_DOCKER=podman` to force Podman when both engines are available.
@@ -482,7 +486,8 @@ top of shared memory. Everything is idempotent and one-time per harness and
 config home. If the server is unreachable, `run` warns and launches anyway
 with local capture spooling; run `ai-memory recover` after the server returns
 (see [Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches)).
-Pass `--require-server` to fail closed instead.
+Pass `--require-server` to `run` to fail closed instead. Before discarding an
+ephemeral machine, run `ai-memory recover --strict` and require exit status 0.
 
 ```bash
 ai-memory run claude

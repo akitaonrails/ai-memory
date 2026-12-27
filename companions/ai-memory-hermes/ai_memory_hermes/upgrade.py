@@ -13,7 +13,7 @@ import os
 import shlex
 
 from .client import AiMemoryClient
-from .scope import DEFAULT_PROJECT, DEFAULT_WORKSPACE
+from .scope import DEFAULT_PROJECT, DEFAULT_WORKSPACE, path_style_name
 
 
 def split_notice(
@@ -37,16 +37,31 @@ def split_notice(
     new_workspace, new_project = client.workspace, client.project
     if (old_workspace, old_project) == (new_workspace, new_project):
         return None
-    old_projects = client.projects(old_workspace)
-    old_id = next(
-        (
-            row.get("project_id")
-            for row in old_projects
-            if row.get("project_name") == old_project
-        ),
-        None,
-    )
-    if not old_id or not client.has_hermes_sessions(old_workspace, old_project, cwd):
+    project_ids = {
+        row["project_name"]: row.get("project_id")
+        for row in client.projects(old_workspace)
+        if isinstance(row.get("project_name"), str)
+    }
+    old_id = project_ids.get(old_project)
+    if not old_id:
+        return None
+
+    # /hook can return 202 before the server renames the folder project in
+    # place. Its old name still lists the same sessions through an alias.
+    # Only suggest a merge into the Git name once both projects exist.
+    params = client.capture_params
+    identity = params.get("identity")
+    new_id = project_ids.get(new_project)
+    if (
+        old_workspace == new_workspace
+        and params.get("identity_src") == "git_remote"
+        and params.get("identity_style") == "path"
+        and identity
+        and path_style_name(identity) == new_project
+        and (not new_id or new_id == old_id)
+    ):
+        return None
+    if not client.has_hermes_sessions(old_workspace, old_project, cwd):
         return None
 
     old_id = shlex.quote(str(old_id))
@@ -58,7 +73,7 @@ def split_notice(
         taken = {str(row.get("project_name")) for row in client.projects(new_workspace)}
         taken.add(new_project)
         if old_project in taken:
-            taken.update(str(row.get("project_name")) for row in old_projects)
+            taken.update(project_ids)
             temporary = f"{old_project}-hermes-old"
             suffix = 2
             while temporary in taken:

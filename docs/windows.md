@@ -368,7 +368,7 @@ The release pipeline can ship an Authenticode-signed `ai-memory.exe`, with
 SignPath Foundation as the publisher (see the code-signing item under
 [the exit criteria](#support-tier-experimental--supported-exit-criteria)), and
 signed releases start once the Foundation issues its certificate. Releases up
-to and including 3.8.3 are unsigned. Smart App Control decides on an unsigned executable from Microsoft's cloud
+to and including 3.8.4 are unsigned. Smart App Control decides on an unsigned executable from Microsoft's cloud
 reputation for that file, so it can start blocking a binary that ran the day
 before. The block shows up as Code Integrity events 3033 and 3077 under
 `Microsoft-Windows-CodeIntegrity/Operational` with status `0xC0E90002`. A
@@ -544,7 +544,7 @@ service through WinSW, below, and pass `--no-service` to `setup`.
 
 Behaviour-based endpoint protection watches for programs that make
 themselves start at logon, and `ai-memory.exe` is unsigned in releases up to
-3.8.3. Bitdefender's
+3.8.4. Bitdefender's
 Advanced Threat Control has quarantined it after `setup` wrote the logon
 entry ([#1280](https://github.com/akitaonrails/ai-memory/issues/1280)).
 If you or your administrator are deciding whether to allow it, this is what
@@ -897,7 +897,10 @@ boundary before startup healing or cwd-prefix matching.
 
 The native hook spools events locally. Session start does a short bounded cleanup
 drain before fetching a handoff; session end starts a detached `hook-drain`
-helper so Claude Code and other agents are not kept open by a large backlog. The
+helper so Claude Code and other agents are not kept open by a large backlog.
+On [ephemeral workers](install.md#cloud-threads-in-claude-projects), set
+`AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1` to drain in-process for up to 750 ms at
+`stop` and `session-end`. The
 built-in timings stay short on agent-facing paths, but high-latency or
 large-backlog instances can raise them with whole-minute overrides. Unlike
 `AI_MEMORY_HOOK_PLATFORM`, these are read by the hook **at runtime**, so they
@@ -976,7 +979,7 @@ from what the repository actually ships today.
   pipeline signs `ai-memory.exe` through SignPath Foundation, whose private
   key stays in SignPath's hardware module, so CI holds only an API token.
   Signed releases start once the Foundation issues its certificate; releases
-  up to and including 3.8.3 are unsigned. The `build.rs` helper
+  up to and including 3.8.4 are unsigned. The `build.rs` helper
   executables Cargo emits when building from source remain unsigned. On
   machines enforcing **App Control for Business** or **Smart App Control**,
   unsigned binaries run from user-writable directories are blocked; this is the

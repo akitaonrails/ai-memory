@@ -399,6 +399,7 @@ cli-help-root-finalize-session-reopen-long-help = { "重新收尾已经结束的
 cli-help-root-finalize-session-json-help = { "输出 JSON 摘要" }
 cli-help-root-recover-about = { "恢复服务器中断期间遗漏的历史：排空本地钩子暂存队列，通过钩子回填路径重放降级运行的对话记录，并完成对话记录导入失败的受管运行。可以安全地重复运行" }
 cli-help-root-recover-json-help = { "以 JSON 在 stdout 上打印机器可读的报告" }
+cli-help-root-recover-strict-help = { "如果无法连接服务器或恢复未完成，则以状态码 1 退出" }
 cli-help-root-pending-writes-about = { "审核、批准或驳回已提交的自动改进提案" }
 cli-help-root-embed-about = { "为每个最新页面计算并存储嵌入（M9）" }
 cli-help-root-embed-dry-run-help = { "仅报告将生成嵌入的内容，不实际修改" }

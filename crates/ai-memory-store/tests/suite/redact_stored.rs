@@ -710,8 +710,8 @@ async fn plant_more(store: &Store, ws: WorkspaceId, proj: ProjectId) {
             &w,
             &p,
             &c("summary"),
-            &serde_json::json!({ "eval_results": [{ "reason": c("stderr:") }], "limit": 3 })
-                .to_string(),
+            // An eval command's output, kept with the run's settings (#3305).
+            &serde_json::json!({ "eval_results": [{ "reason": c("eval reason") }] }).to_string(),
         ],
     );
     let proposal = uuid();
@@ -830,7 +830,8 @@ fn canary_rows_more(store: &Store, proj: Option<ProjectId>) -> Vec<(&'static str
         ),
         q(
             "auto_improve_runs",
-            "SELECT count(*) FROM auto_improve_runs WHERE (summary LIKE ?1 OR config_json LIKE ?1) AND project_id IS ?2",
+            "SELECT count(*) FROM auto_improve_runs \
+             WHERE (summary LIKE ?1 OR config_json LIKE ?1) AND project_id IS ?2",
         ),
         q(
             "auto_improve_proposals",

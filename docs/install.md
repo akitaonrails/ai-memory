@@ -485,6 +485,15 @@ in the same worker. If both pass, the hook ran. If the marker is missing,
 check plugin loading, both flags, worker changes and write access to
 `$HOME`. Remove the plugin and flag, then discard the worker.
 
+**Deliver queued events before the worker exits.** If the worker kills
+background processes when a hook returns, set `AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1`
+in the worker environment inherited by `ai-memory hook`. Only the literal
+`1` enables it. Native hooks then drain the shared spool in the hook process
+on `stop` and `session-end`, including equivalent events such as `AfterAgent`.
+The 750 ms budget covers waiting for the spool lock and sending requests.
+Tool calls keep their usual behavior. If the server is offline, the hook
+still succeeds. Pending events can be retried only while the spool survives.
+
 ### Codex
 
 ```sh
@@ -1355,7 +1364,7 @@ TypeScript drains leave native OIDC entries untouched for `ai-memory hook-drain`
 to resolve or refresh credentials from `auth.json`. They continue with other
 eligible entries within the same bounded scan. Session start
 does a short bounded cleanup drain before fetching a handoff; cancellation-prone
-boundary events (`stop`, `pre-compact`, and `session-end`) start a detached
+boundary events (`stop`, `pre-compact`, and `session-end`) normally start a detached
 `hook-drain` helper so delivery does not depend on one shutdown hook surviving.
 The script bundles assign one idempotency key before their initial POST and
 keep that key if the event enters the spool. A server that processed an event
@@ -1379,6 +1388,12 @@ prompts and bounded tool and lifecycle metadata are always available. The latest
 assistant status appears only when Claude Code assistant capture was enabled as
 described above. Use `finalize-session` later, once you know the abandoned
 source is no longer live.
+
+On [ephemeral workers](#cloud-threads-in-claude-projects),
+`AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1` replaces the detached helper at `stop` and
+`session-end` with a fixed 750 ms in-process drain. The minute-based overrides
+below cannot extend this budget. Zero already drains in-process at session end
+and keeps its longer budget unless you enable this option.
 
 On Unix, the helper uses a trusted `setsid` launcher when available and falls
 back to a separate process group otherwise; Windows uses detached/breakaway

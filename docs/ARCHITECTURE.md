@@ -61,9 +61,10 @@ from hook paths.
    cleanup at session start, and hand
    session-end delivery to a detached lock-aware `hook-drain` helper (Zero,
    whose hook sandbox kills detached children, drains in-process within a
-   fixed 10-second budget instead);
-   high-latency operators can raise the drain/handoff/background caps with
-   minute-based env vars.
+   fixed 10-second budget instead). With `AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1`,
+   native hooks drain in-process on Stop and SessionEnd with a fixed 750 ms
+   budget, including lock contention and in-flight requests. Minute-based
+   overrides for other drains and handoffs cannot extend that budget.
    Agent hot paths never block on the network; saturated servers return HTTP
    429 instead of queueing unbounded work. A native spool drain pauses that
    endpoint for the rest of its pass without charging retry attempts; queued
@@ -380,7 +381,8 @@ days. It prefers the newest other session in the caller's working directory,
 then the newest other session in the scope. A client that forwards its hook
 session id gets that preference as soon as the session row records its cwd,
 even before the first prompt. If no other session has recent work, the tool
-falls back to the latest completed session other than the caller's.
+falls back to the other visible session that ended most recently, even if
+a shorter session started later and finished first.
 
 **Session-start project brief:** when the project's marker sets
 `[briefing] inject_on_session_start`, `GET /handoff` appends a brief of the
