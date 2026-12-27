@@ -36,6 +36,15 @@ version in [`docs/changelog/`](docs/changelog/):
   raises `ProtocolError` unless the change replaces or clears that field.
   (#3328)
 
+- Fixed `retrieval-compare` silently counting a question twice or dropping
+  a result when a report contained duplicate question IDs. The command now
+  identifies the report and repeated ID before comparing runs. (#3327)
+- Sped up web pages with many footnotes by looking up each label in a set
+  instead of scanning all definitions for every reference. (#3323)
+- Fixed `backup-agents` skipping the global and project skills that
+  `install-skills` writes for Hermes and WorkBuddy. `restore-agents` now
+  restores those skills using the receiving machine's agent homes. (#3334)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
