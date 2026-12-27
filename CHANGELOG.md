@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
   in clear text. `https` endpoints and loopback `http` endpoints still work,
-  and a file without `token_uri` still uses Google's default.
+  and a file without `token_uri` still uses Google's default. (#3354)
 
 ## [3.8.4] - 2026-12-27
 
