@@ -421,6 +421,68 @@ async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
 }
 
 #[tokio::test]
+async fn page_view_markdown_source_keeps_carriage_returns_as_references() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // HTML parsing turns a raw CR into LF, so only a character reference
+    // survives into textContent. Each segment between CRs stays escaped.
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/crlf.md",
+        "# Line Endings\r\n\r\nliteral &#13; <b>x</b>\r\nlf line\n",
+    ))
+    .await
+    .unwrap();
+    wiki.write_page(wiki_req(ws, proj, "notes/lf.md", "# Plain\n\nbody\n"))
+        .await
+        .unwrap();
+
+    let holder = |text: &str| {
+        let start = text
+            .find("<div data-page-markdown hidden>")
+            .expect("source holder");
+        text[start..start + text[start..].find("</div>").unwrap()].to_owned()
+    };
+    let app = router(store.reader.clone(), wiki.clone());
+    let mut holders = Vec::new();
+    for path in ["notes/crlf.md", "notes/lf.md"] {
+        let req = Request::builder()
+            .uri(format!("/w/default/scratch/p/{path}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        holders.push(holder(std::str::from_utf8(&body).unwrap()));
+    }
+
+    let crlf = &holders[0];
+    assert!(!crlf.contains('\r'), "{crlf:?}");
+    assert!(
+        crlf.contains(
+            "# Line Endings&#13;\n&#13;\nliteral &amp;#13; &lt;b&gt;x&lt;/b&gt;&#13;\nlf line\n"
+        ),
+        "{crlf:?}"
+    );
+    assert_eq!(
+        holders[1], "<div data-page-markdown hidden># Plain\n\nbody\n",
+        "an LF page is served unchanged"
+    );
+}
+
+#[tokio::test]
 async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
