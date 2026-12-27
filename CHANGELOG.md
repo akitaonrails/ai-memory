@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer agentmemory-vault` leaving credentials in
+  subdirectory or file names unredacted in planned wiki paths and rewritten
+  wikilinks when frontmatter provided a clean record ID. Each path segment
+  now passes through `sanitize_external_text` before slugging, matching
+  document and OMC imports. (#3325)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
