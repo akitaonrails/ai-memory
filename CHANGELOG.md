@@ -16,6 +16,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-relay` panicking when a pipeline closed stdout early.
   The relay now keeps the command's exit code and reports delivery errors
   on stderr. (#3329)
+- Fixed `ai-memory-wikisync sync` overwriting a wiki edit after an
+  accepted import failed to read back. A retry now checks the page
+  content as well as the version ID before an update or deletion. (#3322)
 
 ## [3.8.4] - 2026-12-27
 
