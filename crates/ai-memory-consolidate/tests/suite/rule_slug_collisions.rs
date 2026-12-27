@@ -892,3 +892,208 @@ async fn a_secret_in_a_rule_title_stays_out_of_its_path() {
         assert!(!path.contains(&aws.to_ascii_lowercase()), "{path}");
     }
 }
+
+/// Issue #3304 item 5: `keep_legacy_rule_path` must derive the pre-#1943 rule
+/// path and collision key from the scrubbed title, never switching to a raw
+/// secret path on disk while still updating legitimate legacy rules.
+#[tokio::test]
+async fn keep_legacy_rule_path_uses_the_scrubbed_title() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let aws = concat!("AKIA", "FAKEFAKE01234567");
+    let raw_secret_title = format!("Rotate {aws} 密钥");
+    let raw_legacy =
+        PagePath::new(format!("_rules/rotate-{}.md", aws.to_ascii_lowercase())).unwrap();
+    // Simulate a pre-existing legacy page on disk at the raw-title slug with
+    // the raw title in frontmatter: `keep_legacy_rule_path` must never look up
+    // or switch to it when consolidating the secret-bearing title.
+    let raw_disk_path = tmp
+        .path()
+        .join("wiki")
+        .join(ws.to_string())
+        .join(proj.to_string())
+        .join(raw_legacy.as_str());
+    std::fs::create_dir_all(raw_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &raw_disk_path,
+        format!("---\ntitle: \"{raw_secret_title}\"\nkind: rule\n---\nOld raw body.\n"),
+    )
+    .unwrap();
+
+    // Legitimate control: an ordinary pre-#1943 mixed-script rule on disk
+    // continues to update at its legacy path.
+    const ORDINARY_TITLE: &str = "ACME 客户周报的格式与范围";
+    let ordinary_legacy = PagePath::new("_rules/acme.md").unwrap();
+    wiki.write_page(WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: ordinary_legacy.clone(),
+        frontmatter: json!({"title": ORDINARY_TITLE, "kind": "rule", "consolidated": true}),
+        body: "Old ordinary body.".into(),
+        tier: Tier::Semantic,
+        pinned: false,
+        title: Some(ORDINARY_TITLE.into()),
+        admission_ctx: None,
+        author_id: None,
+        actor: ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    })
+    .await
+    .unwrap();
+
+    // Positive control for scrubbed legacy page: a pre-#1943 page written via
+    // normal scrubbing at `_rules/rotate-redacted-aws-key.md` is still matched
+    // when its title is restated with a different AWS key.
+    let scrubbed_legacy = PagePath::new("_rules/rotate-redacted-aws-key.md").unwrap();
+    wiki.write_page(WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: scrubbed_legacy.clone(),
+        frontmatter: json!({
+            "title": "Rotate [REDACTED:aws_key] 规则",
+            "kind": "rule",
+            "consolidated": true,
+        }),
+        body: "Old scrubbed rule body.".into(),
+        tier: Tier::Semantic,
+        pinned: false,
+        title: Some("Rotate [REDACTED:aws_key] 规则".into()),
+        admission_ctx: None,
+        author_id: None,
+        actor: ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    })
+    .await
+    .unwrap();
+
+    let paths = consolidate_rules(
+        &store,
+        &wiki,
+        session,
+        vec![
+            rule_update(&raw_secret_title, "New secret rule body.", &[]),
+            rule_update(ORDINARY_TITLE, "New ordinary body.", &[]),
+            rule_update(
+                &format!("Rotate {aws} 规则"),
+                "New scrubbed rule body.",
+                &[],
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(paths.len(), 3);
+    assert_ne!(
+        paths[0], raw_legacy,
+        "keep_legacy_rule_path must not switch to a raw secret path on disk"
+    );
+    assert!(
+        !paths[0]
+            .as_str()
+            .to_ascii_lowercase()
+            .contains(&aws.to_ascii_lowercase()),
+        "secret leaked into rule path: {}",
+        paths[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&raw_disk_path).unwrap(),
+        format!("---\ntitle: \"{raw_secret_title}\"\nkind: rule\n---\nOld raw body.\n"),
+        "the raw-secret file on disk must not be overwritten"
+    );
+    assert_eq!(paths[1], ordinary_legacy);
+    assert_eq!(
+        wiki.read_page(ws, proj, &ordinary_legacy)
+            .unwrap()
+            .body
+            .trim(),
+        "New ordinary body."
+    );
+    assert_eq!(paths[2], scrubbed_legacy);
+    assert_eq!(
+        wiki.read_page(ws, proj, &scrubbed_legacy)
+            .unwrap()
+            .body
+            .trim(),
+        "New scrubbed rule body."
+    );
+}
+
+/// Non-rule consolidation paths with JSON-escaped or ANSI-separated
+/// credentials must be renamed before `slugify_page_path` rewrites `\` and
+/// control characters into `-` and leaks the key tail into the filename
+/// (#3304).
+#[tokio::test]
+async fn json_escaped_and_ansi_credential_paths_in_a_batch_are_renamed() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let aim_tail = "FAKEfake0123456789FAKEfake0123456789FAKEf";
+    let ghp_tail = "01234567890123456789";
+    let aws = concat!("AKIA", "FAKEFAKE01234567");
+    let note = |path: String, title: &str, body: &str| {
+        json!({
+            "path": path,
+            "tier": "semantic",
+            "kind": "fact",
+            "title": title,
+            "body_markdown": body,
+            "tags": [],
+            "entities": [],
+        })
+    };
+    let response = json!({
+        "rationale": "escaped and ansi credential paths plus clean sibling",
+        "updates": [
+            note(format!(r"concepts/a\u0069m_{aim_tail}.md"), "Aim note", "aim body"),
+            note(format!(r"concepts/ghp\u005f{ghp_tail}.md"), "Ghp note", "ghp body"),
+            note(format!("concepts/word\x1b[31m{aws}.md"), "Aws note", "aws body"),
+            note("concepts/good.md".to_owned(), "Good note", "good body"),
+        ],
+    });
+    let outcomes = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        Arc::new(ScriptedLlm(response)),
+        ws,
+        proj,
+    )
+    .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+    .await
+    .expect("escaped and ansi credential paths must be renamed, not abort the batch");
+
+    let paths: Vec<&str> = outcomes.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    assert!(paths.contains(&"concepts/good.md"), "{paths:?}");
+    let renamed: Vec<&&str> = paths
+        .iter()
+        .filter(|p| p.starts_with("concepts/redacted-"))
+        .collect();
+    assert_eq!(renamed.len(), 3, "{paths:?}");
+    for secret in [aim_tail, ghp_tail, aws] {
+        assert!(
+            paths.iter().all(|p| !p.contains(secret)),
+            "secret tail {secret} leaked into consolidated path: {paths:?}"
+        );
+    }
+}
