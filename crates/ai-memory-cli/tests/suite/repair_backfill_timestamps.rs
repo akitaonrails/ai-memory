@@ -38,7 +38,13 @@ mod slow {
     #[tokio::test]
     async fn repair_reads_the_same_qwen_store_as_backfill() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
+        // Match the child process's cwd spelling. Resolve symlinks on Unix,
+        // but avoid the verbatim prefix canonicalize() adds on Windows.
+        let home = if cfg!(windows) {
+            tmp.path().to_path_buf()
+        } else {
+            tmp.path().canonicalize().unwrap()
+        };
         let cwd = home.join("repo");
         std::fs::create_dir(&cwd).unwrap();
         let id = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
@@ -100,7 +106,8 @@ mod slow {
             );
             serde_json::from_slice(&out.stdout).unwrap()
         };
-        assert_eq!(report("backfill")["imported_events"], 1);
+        let imported = report("backfill");
+        assert_eq!(imported["imported_events"], 1, "{imported}");
         let preview = report("repair-backfill-timestamps");
         assert_eq!(preview[0]["repaired"], json!([]), "{preview}");
         assert_eq!(
