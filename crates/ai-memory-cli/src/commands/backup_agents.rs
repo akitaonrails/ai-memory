@@ -1991,6 +1991,18 @@ mod tests {
     }
 
     #[test]
+    fn scrub_toml_preserves_multiline_inline_table_layout() {
+        let sc = test_sanitizer();
+        let secret = "ghp_FAKEfakeFAKEfakeFAKEfake012345678";
+        let input = format!(
+            "[mcp_servers.demo]\noptions = {{\n  retries  = 3,\n  # old token: {secret}\n}} # keep\n"
+        );
+        let (scrubbed, changed) = scrub_mcp_config(Path::new("config.toml"), &input, &sc).unwrap();
+        assert!(changed);
+        assert_eq!(scrubbed, input.replace(secret, &sc.scrub(secret)));
+    }
+
+    #[test]
     fn scrub_clean_configs_are_returned_verbatim() {
         let sc = test_sanitizer();
         let clean_json = r#"{"mcpServers":{"local":{"url":"http://127.0.0.1:49374/mcp"}}}"#;
