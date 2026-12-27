@@ -651,7 +651,7 @@ async function main() {
       assert(await cdp.evaluate(`document.querySelector('.mail-overview').textContent.includes('2 queued')&&document.querySelector('[data-mailbox-workspace="other"]').textContent.includes('1 queued')`), 'Collected messages must leave the queued counts');
     },
     async 'page-markdown'() {
-      const body = '\n# Page Markdown\n\n## Details\n\n*Notes* & examples.\n';
+      const body = '\n# Page Markdown\r\n\r\n## Details\n\n*Notes* & examples, including literal &#13;.\r\n';
       await request('/admin/write-page', {workspace: 'team', project: 'app', path: 'notes/share.md', body});
       await cdp.goto(project + '/p/notes/share.md', '[data-download-markdown]');
       await cdp.send('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: artifacts});

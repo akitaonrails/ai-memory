@@ -16,6 +16,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed footnote links in the web UI jumping to a heading with the same ID.
   The heading keeps its anchor and each reference reaches its footnote. (#3312)
 
+- Fixed **Download .md** in the web page view converting CRLF line endings
+  to LF. The downloaded body now keeps the line endings stored in the wiki. (#3315)
+
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
   and `allowlist`; it now uses the configured sanitizer. The store writer now
