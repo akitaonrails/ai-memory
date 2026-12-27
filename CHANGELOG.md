@@ -23,7 +23,13 @@ version in [`docs/changelog/`](docs/changelog/):
   after a removed control character or terminal escape sequence, such as
   `word\x07AKIA…`. The client scrub now treats a removed character as a word
   boundary and removes escape sequences whole, as the server does, and shared
-  test vectors hold both to it. (#3321)
+  test vectors hold both to it. A credential glued directly after an escape
+  sequence (`\x1bPASSWORD=…`, `\x1b[AKIA…`) stays redacted too. (#3321)
+- Fixed the server sanitizer keeping a credential glued directly after a
+  terminal escape sequence: the escape took the credential's first character
+  with it, so no rule matched what was left. The sanitizer now also matches the
+  text with the escape kept, and a test holds both sanitizers to everything
+  the 3.8.4 release redacted. (#3346)
 - Fixed a page path holding an AWS, Google OAuth client, Atlassian, age or
   SendGrid key that a slugifier had lowercased (`akia…`) being accepted as a
   new page name. Page paths are now also checked against those rules without

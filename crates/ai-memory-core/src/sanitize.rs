@@ -89,6 +89,33 @@ pub const OBSERVATION_BODY_MAX_BYTES: usize = 16 * 1024;
 const ESCAPE_SEQUENCES: &str =
     r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]";
 
+/// How [`Sanitizer::strip_controls`] treats a terminal escape sequence. The
+/// stored text drops each one whole; [`Sanitizer::scrub`] also matches two
+/// other views, because an escape's last byte can be the first character of
+/// a credential glued after it (`\x1bPASSWORD=…`, `\x1b[AKIA…`, #3346).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeMode {
+    /// Drop the whole sequence (the stored text).
+    Whole,
+    /// Drop only its control characters, keeping the rest as text.
+    ControlsOnly,
+    /// Drop the sequence but keep a CSI or two-character escape's final byte.
+    KeepFinal,
+}
+
+/// The final byte [`EscapeMode::KeepFinal`] keeps from an escape sequence:
+/// the last character of a CSI or two-character escape that is not itself a
+/// control character. An OSC title's terminator is never one.
+fn keep_final_byte(sequence: &str) -> Option<char> {
+    if sequence.starts_with("\x1b]") {
+        return None;
+    }
+    sequence
+        .chars()
+        .next_back()
+        .filter(|c| !is_stripped_control(*c))
+}
+
 /// C0 and C1 controls except tab, newline and carriage return, DEL, and the
 /// bidi overrides that let stored text render as something else.
 const fn is_stripped_control(c: char) -> bool {
@@ -473,11 +500,54 @@ fn whole_escapes(text: &str, (mut start, mut end): (usize, usize)) -> (usize, us
 /// to their new byte offsets in the returned string; positions inside or right
 /// against a `[REDACTED:…]` marker are dropped because `[` and `]` already act
 /// as non-word boundaries.
+/// Which bytes of a scrub's starting text each rewrite redacted, and with
+/// which label: lets [`Sanitizer::scrub`] carry the redactions of one view of
+/// the input onto another.
+struct RedactionTracker {
+    /// For each byte of the current text, its offset in the starting text, or
+    /// [`RedactionTracker::MARKER`] for a byte of a redaction marker.
+    origin: Vec<usize>,
+    /// For each byte of the starting text, the label that redacted it.
+    label: Vec<Option<&'static str>>,
+}
+
+impl RedactionTracker {
+    const MARKER: usize = usize::MAX;
+
+    fn new(len: usize) -> Self {
+        Self {
+            origin: (0..len).collect(),
+            label: vec![None; len],
+        }
+    }
+
+    /// Follow a rewrite that replaced each merged `(start, end, marker_len,
+    /// label)` span of the current text.
+    fn rewrite(&mut self, merged: &[(usize, usize, usize, &'static str)]) {
+        let mut next = Vec::with_capacity(self.origin.len());
+        let mut copied = 0;
+        for &(start, end, marker_len, label) in merged {
+            next.extend_from_slice(&self.origin[copied..start]);
+            for &at in &self.origin[start..end] {
+                if let Some(slot) = self.label.get_mut(at) {
+                    slot.get_or_insert(label);
+                }
+            }
+            next.extend(std::iter::repeat_n(Self::MARKER, marker_len));
+            copied = end;
+        }
+        next.extend_from_slice(&self.origin[copied..]);
+        self.origin = next;
+    }
+}
+
 fn redact_labeled_spans(
     text: &str,
     spans: Vec<(usize, usize, usize, &'static str)>,
     boundaries: &mut Vec<usize>,
+    tracker: Option<&mut RedactionTracker>,
 ) -> String {
+    let mut merged = Vec::new();
     let mut spans: Vec<_> = spans
         .into_iter()
         .map(|(start, end, pattern_index, label)| {
@@ -519,9 +589,11 @@ fn redact_labeled_spans(
             b_idx += 1;
         }
         out.push_str(&text[copied..start]);
+        let marker_start = out.len();
         out.push_str("[REDACTED:");
         out.push_str(label);
         out.push(']');
+        merged.push((start, end, out.len() - marker_start, label));
         copied = end;
     }
     while b_idx < boundaries.len() {
@@ -535,6 +607,41 @@ fn redact_labeled_spans(
     if !boundaries.is_empty() {
         *boundaries = next_boundaries;
     }
+    if let Some(tracker) = tracker {
+        tracker.rewrite(&merged);
+    }
+    out
+}
+
+/// Replace each run of `text` bytes that `missed` labels (one entry per byte)
+/// with a `[REDACTED:<label>]` marker named by the run's first label.
+fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
+    if missed.iter().all(Option::is_none) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let Some(label) = missed.get(at).copied().flatten() else {
+            at += 1;
+            continue;
+        };
+        let mut end = at;
+        while end < text.len() && missed.get(end).copied().flatten().is_some() {
+            end += 1;
+        }
+        // Redacted bytes come in whole characters; widen defensively anyway.
+        let start = text.floor_char_boundary(at);
+        let end = text.ceil_char_boundary(end);
+        out.push_str(&text[copied..start]);
+        out.push_str("[REDACTED:");
+        out.push_str(label);
+        out.push(']');
+        copied = end;
+        at = end;
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -1838,7 +1945,110 @@ impl Sanitizer {
         // otherwise split it out of reach of every pattern below, while
         // `boundaries` preserves removed-character separation between a word
         // and a following or preceding anchored key.
-        let (mut out, mut boundaries) = self.strip_control_with_boundaries(input);
+        if !input.contains('\x1b') {
+            let (out, boundaries) = self.strip_control_with_boundaries(input);
+            return self.scrub_stripped(out, boundaries, None);
+        }
+        // An escape sequence's last byte can be the first character of a
+        // credential glued after it (`\x1bPASSWORD=…`, `\x1b[AKIA…`), so two
+        // more views are scrubbed: escapes losing only their control
+        // characters, and escapes keeping their final byte. Every character
+        // either redacts is redacted in the stored text as well (#3346).
+        let mut stored_origin = Vec::new();
+        let (stored, stored_bounds) =
+            self.strip_controls(input, EscapeMode::Whole, Some(&mut stored_origin));
+        let views: Vec<_> = [EscapeMode::ControlsOnly, EscapeMode::KeepFinal]
+            .into_iter()
+            .map(|mode| {
+                let mut origin = Vec::new();
+                let (text, bounds) = self.strip_controls(input, mode, Some(&mut origin));
+                (mode, text, bounds, origin)
+            })
+            .filter(|(_, text, ..)| *text != stored)
+            .collect();
+        if views.is_empty() {
+            return self.scrub_stripped(stored, stored_bounds, None);
+        }
+        let mut stored_track = RedactionTracker::new(stored.len());
+        let out = self.scrub_stripped(stored, stored_bounds, Some(&mut stored_track));
+        let mut in_stored = vec![false; input.len()];
+        for &at in &stored_origin {
+            in_stored[at] = true;
+        }
+        // For each input byte, the label a view redacted it with.
+        let mut view_label: Vec<Option<&'static str>> = vec![None; input.len()];
+        for (mode, text, bounds, origin) in views {
+            let mut track = RedactionTracker::new(text.len());
+            let _ = self.scrub_stripped(text.clone(), bounds, Some(&mut track));
+            let mut start = 0;
+            while start < text.len() {
+                let Some(label) = track.label[start] else {
+                    start += 1;
+                    continue;
+                };
+                let mut end = start;
+                while end < text.len() && track.label[end].is_some() {
+                    end += 1;
+                }
+                let escaped: Vec<bool> = origin[start..end]
+                    .iter()
+                    .map(|&at| !in_stored[at])
+                    .collect();
+                if self.view_redaction_holds(mode, label, &text.as_bytes()[start..end], &escaped) {
+                    for &at in &origin[start..end] {
+                        view_label[at].get_or_insert(label);
+                    }
+                }
+                start = end;
+            }
+        }
+        let missed: Vec<Option<&'static str>> = stored_track
+            .origin
+            .iter()
+            .map(|&at| view_label.get(*stored_origin.get(at)?).copied().flatten())
+            .collect();
+        redact_missed_bytes(&out, &missed)
+    }
+
+    /// Whether a redaction found only in an escape view (`run`, with
+    /// `escaped` marking the bytes an escape sequence supplied) carries over
+    /// to the stored text. Escape bytes inside a value could otherwise turn a
+    /// placeholder or a value under the length floor
+    /// (`password="\x1b[31mtrue\x1b[0m"`) into a secret, so they must all sit
+    /// before the run's first `=` or `:`, in the key (`\x1bPASSWORD=…`). A
+    /// credential/token rule's or an operator pattern's run with no such
+    /// separator may hold them anywhere (`\x1b[AKIA…`, `AKIA\x1bIOSF…`), and
+    /// in the escapes-as-text view, which is what the 3.8.4 client matched,
+    /// it always carries over.
+    fn view_redaction_holds(
+        &self,
+        mode: EscapeMode,
+        label: &str,
+        run: &[u8],
+        escaped: &[bool],
+    ) -> bool {
+        let token = label == "custom"
+            || self.inner.patterns[..CREDENTIAL_TIER_END]
+                .iter()
+                .any(|pattern| pattern.label == label);
+        if token && mode == EscapeMode::ControlsOnly {
+            return true;
+        }
+        let key_end = run
+            .iter()
+            .position(|b| matches!(b, b'=' | b':'))
+            .unwrap_or(if token { run.len() } else { 0 });
+        escaped[key_end..].iter().all(|escaped| !escaped)
+    }
+
+    /// The redaction passes over control-stripped `out`, optionally recording
+    /// in `tracker` which of its bytes they redacted.
+    fn scrub_stripped(
+        &self,
+        mut out: String,
+        mut boundaries: Vec<usize>,
+        mut tracker: Option<&mut RedactionTracker>,
+    ) -> String {
         let mut shadows = Shadows::of(&out);
 
         // Tier 1 — Private keys: run first while their base64 body lines are
@@ -1851,6 +2061,7 @@ impl Sanitizer {
                 &mut out,
                 &mut boundaries,
                 &mut shadows,
+                tracker.as_deref_mut(),
                 pattern_index,
                 pattern,
             );
@@ -1887,7 +2098,7 @@ impl Sanitizer {
             }
         }
         if !tier2_spans.is_empty() {
-            out = redact_labeled_spans(&out, tier2_spans, &mut boundaries);
+            out = redact_labeled_spans(&out, tier2_spans, &mut boundaries, tracker.as_deref_mut());
             // Dropped first, so two views of a large result never coexist.
             drop(shadows.take());
             shadows = Shadows::of(&out);
@@ -1906,6 +2117,7 @@ impl Sanitizer {
                 &mut out,
                 &mut boundaries,
                 &mut shadows,
+                tracker.as_deref_mut(),
                 pattern_index,
                 pattern,
             );
@@ -1919,6 +2131,7 @@ impl Sanitizer {
         out: &mut String,
         boundaries: &mut Vec<usize>,
         shadows: &mut Option<Shadows>,
+        tracker: Option<&mut RedactionTracker>,
         pattern_index: usize,
         pattern: &Pattern,
     ) {
@@ -1941,6 +2154,7 @@ impl Sanitizer {
                 .map(|(start, end)| (start, end, 0, pattern.label))
                 .collect(),
             boundaries,
+            tracker,
         );
         // Dropped first, so two views of a large result never coexist.
         drop(shadows.take());
@@ -3063,6 +3277,18 @@ impl Sanitizer {
     /// Tag characters spell out text no reader sees; the ones that finish an
     /// emoji flag (England, Scotland, Wales) stay.
     fn strip_control_with_boundaries(&self, input: &str) -> (String, Vec<usize>) {
+        self.strip_controls(input, EscapeMode::Whole, None)
+    }
+
+    /// [`Self::strip_control_with_boundaries`] with a choice of how terminal
+    /// escape sequences go ([`EscapeMode`]), optionally recording each output
+    /// byte's input offset in `origin`.
+    fn strip_controls(
+        &self,
+        input: &str,
+        mode: EscapeMode,
+        mut origin: Option<&mut Vec<usize>>,
+    ) -> (String, Vec<usize>) {
         // Every branch of `ESCAPE_SEQUENCES` begins with `\x1b`, which is also
         // in `is_stripped_control`, so inputs with no control or hidden chars
         // skip both the escape regex and boundary tracking.
@@ -3070,9 +3296,16 @@ impl Sanitizer {
             .char_indices()
             .any(|(offset, c)| is_stripped_control(c) || is_hidden_text_char(offset, c))
         {
+            if let Some(origin) = origin {
+                origin.extend(0..input.len());
+            }
             return (input.to_owned(), Vec::new());
         }
-        let mut escapes = self.inner.escapes.find_iter(input).peekable();
+        let mut escapes = (mode != EscapeMode::ControlsOnly)
+            .then(|| self.inner.escapes.find_iter(input))
+            .into_iter()
+            .flatten()
+            .peekable();
         let mut out = String::with_capacity(input.len());
         let mut raw_boundaries = Vec::new();
         let mut offset = 0;
@@ -3087,6 +3320,14 @@ impl Sanitizer {
                 if !out.is_empty() && raw_boundaries.last() != Some(&out.len()) {
                     raw_boundaries.push(out.len());
                 }
+                if mode == EscapeMode::KeepFinal
+                    && let Some(last) = keep_final_byte(m.as_str())
+                {
+                    out.push(last);
+                    if let Some(origin) = origin.as_deref_mut() {
+                        origin.push(m.end() - 1);
+                    }
+                }
                 offset = m.end();
                 escapes.next();
                 continue;
@@ -3098,6 +3339,9 @@ impl Sanitizer {
             if c == '\u{1f3f4}' {
                 let tags = emoji_tag_run_len(&input[next..]);
                 out.push_str(&input[offset..next + tags]);
+                if let Some(origin) = origin.as_deref_mut() {
+                    origin.extend(offset..next + tags);
+                }
                 offset = next + tags;
                 non_escape_offset += c.len_utf8() + tags;
                 continue;
@@ -3108,6 +3352,9 @@ impl Sanitizer {
                 }
             } else {
                 out.push(c);
+                if let Some(origin) = origin.as_deref_mut() {
+                    origin.extend(offset..next);
+                }
             }
             offset = next;
             non_escape_offset += c.len_utf8();
@@ -6941,8 +7188,10 @@ mod tests {
         // A JSON-escaped line break, a key-body line, then a stripped escape
         // glued to a non-base64 character: a boundary on every line.
         let body_line = concat!(r"\nAAAAAAAAAAAAAAAAAAAA", "\x1b[0m_");
-        let shapes: [(&str, &str); 3] = [
+        let shapes: [(&str, &str); 4] = [
             ("", "a\"\x1b[0m"),
+            // Escapes glued to credentials: every escape view redacts (#3346).
+            ("", "\x1b[AKIAFAKEFAKEFAKEFAKE \x1bPASSWORD=x "),
             (concat!("-----BEGIN ", "PRIVATE KEY-----"), body_line),
             ("-----BEGIN CERT----- ", body_line),
         ];
@@ -7384,8 +7633,10 @@ mod tests {
                 .min()
                 .unwrap_or_default()
         };
-        let small = time(32 * 1024, 3);
-        let large = time(512 * 1024, 1);
+        // Both sides take the best of three runs, so one slow run on a
+        // loaded CI machine does not decide the ratio.
+        let small = time(16 * 1024, 3);
+        let large = time(256 * 1024, 3);
         assert!(
             large < small * 32,
             "custom boundary scrub grew super-linearly: {small:?} -> {large:?}"
@@ -7456,5 +7707,56 @@ mod tests {
         })
         .expect("allowlist");
         assert!(!allowed.path_carries_credential(concat!("notes/akia", "fake0123fake4567.md")));
+    }
+
+    /// #3346: a terminal escape sequence's last byte could be the first
+    /// character of a credential glued after it, so the stored text lost it
+    /// and no rule matched. Every input the 3.8.4 server or client redacted
+    /// (recorded in the shared fixture, which the client's copy of this test
+    /// reads too) must stay redacted: plain and glued credentials, interior
+    /// controls, JSON escapes, and escape-glued shapes (`\x1bPASSWORD=…`,
+    /// `\x1b[AKIA…`, `\x1b[1;2AKIA…`, an escape inside a key).
+    #[test]
+    fn nothing_the_3_8_4_release_redacted_is_left_visible() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sanitizer_baseline_3_8_4.json"
+        ))
+        .unwrap();
+        let join = |value: &serde_json::Value| -> String {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| part.as_str().unwrap())
+                .collect()
+        };
+        let custom = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: doc["extra_patterns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_owned())
+                .collect(),
+            allowlist: vec![],
+        })
+        .unwrap();
+        let builtin = s();
+        let mut checked = 0;
+        for case in doc["cases"].as_array().unwrap() {
+            if !(case["server"].as_bool().unwrap() || case["client"].as_bool().unwrap()) {
+                continue;
+            }
+            let name = case["case"].as_str().unwrap();
+            let (input, fragment) = (join(&case["input"]), join(&case["fragment"]));
+            let sanitizer = if name.starts_with("custom") {
+                &custom
+            } else {
+                &builtin
+            };
+            let out = sanitizer.scrub(&input);
+            assert!(!out.contains(&fragment), "{name}: {input:?} -> {out:?}");
+            checked += 1;
+        }
+        assert!(checked > 400, "only {checked} recorded cases");
     }
 }

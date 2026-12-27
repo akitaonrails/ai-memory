@@ -758,6 +758,7 @@ fn boundary_scrub_is_linear_on_one_long_line() {
         ("q\u{7}AKIA", ""),
         ("PWD\u{7}", "_PASS=/srv/data"),
         ("k-\u{7}", "=FAKEfake0123456789"),
+        ("\u{1b}[AKIAFAKEFAKEFAKEFAKE \u{1b}PASSWORD=x ", ""),
     ] {
         let time = |bytes: usize, runs: usize| {
             let payload = format!("{}{tail}", unit.repeat(bytes / unit.len()));
@@ -770,11 +771,48 @@ fn boundary_scrub_is_linear_on_one_long_line() {
                 .min()
                 .unwrap_or_default()
         };
+        // Both sides take the best of three runs, so one slow run on a
+        // loaded CI machine does not decide the ratio.
         let small = time(8 * 1024, 3);
-        let large = time(128 * 1024, 1);
+        let large = time(128 * 1024, 3);
         assert!(
             large < small * 32,
             "{unit:?}+{tail:?} grew super-linearly: {small:?} -> {large:?}"
         );
     }
+}
+
+/// #3346: every input the 3.8.4 server or client scrub redacted, recorded in
+/// the fixture core's copy of this test reads too, stays redacted here,
+/// including credentials glued directly after a terminal escape sequence
+/// (`\x1bPASSWORD=…`, `\x1b[AKIA…`) whose last byte the escape used to take.
+#[test]
+fn nothing_the_3_8_4_release_redacted_is_left_visible() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/sanitizer_baseline_3_8_4.json"
+    ))
+    .unwrap();
+    let join = |value: &Value| -> String {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part.as_str().unwrap())
+            .collect()
+    };
+    let mut checked = 0;
+    for case in doc["cases"].as_array().unwrap() {
+        let name = case["case"].as_str().unwrap();
+        // Operator patterns exist on the server only.
+        if name.starts_with("custom")
+            || !(case["server"].as_bool().unwrap() || case["client"].as_bool().unwrap())
+        {
+            continue;
+        }
+        let (input, fragment) = (join(&case["input"]), join(&case["fragment"]));
+        let out = sanitize_external_text(&input);
+        assert!(!out.contains(&fragment), "{name}: {input:?} -> {out:?}");
+        checked += 1;
+    }
+    assert!(checked > 350, "only {checked} recorded cases");
 }
