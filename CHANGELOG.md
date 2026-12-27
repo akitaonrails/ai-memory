@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `ai-memory-importer document` shifting the first row to the left
   when a DOCX document or PPTX slide started with a table whose first
-  cells were empty.
+  cells were empty. (#3311)
 
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
