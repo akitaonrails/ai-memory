@@ -3,9 +3,9 @@
 //! the shipped launcher and the real binary.
 //!
 //! A plugin is a fourth entry point beside the shell hooks, the native client
-//! and the generated TypeScript integrations. It stays safe only while the
-//! launcher adds no logic of its own, so every capture, scope and
-//! de-duplication guarantee is asserted here by piping recorded Claude Code
+//! and the generated TypeScript integrations. The curl path has a loopback
+//! test in tests/hooks/test_plugin_curl.py. We check native capture, scope
+//! and de-duplication by piping recorded Claude Code
 //! payloads through `plugins/claude-code/scripts/ai-memory-hook` into the
 //! built binary and reading the spool it writes. No server is contacted: the
 //! server URL is a dead endpoint, so events stay in the spool for inspection.
@@ -151,6 +151,13 @@ fn plugin_tree_carries_no_credentials() {
     let root = repo_root();
     for path in generated_files(&root) {
         let text = std::fs::read_to_string(root.join(&path)).unwrap();
+        // Only the launcher may construct the header from the runtime secret.
+        let text = if path.ends_with("/scripts/ai-memory-hook") {
+            text.replace("Authorization: Bearer ${AI_MEMORY_AUTH_TOKEN}\n", "")
+                .replace("${AI_MEMORY_AUTH_TOKEN:-}", "")
+        } else {
+            text
+        };
         for needle in ["Bearer ", "aim_", "sk-ant-", "ghp_", "AI_MEMORY_AUTH_TOKEN"] {
             assert!(!text.contains(needle), "{path} contains {needle:?}");
         }

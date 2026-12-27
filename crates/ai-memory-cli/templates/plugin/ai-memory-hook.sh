@@ -6,10 +6,8 @@
 #
 # Hands one lifecycle event to the installed ai-memory binary's native
 # `ai-memory hook` command, which owns capture policy (`ignore_paths`,
-# allowlist mode), marker scope, server profiles and spooling. This script
-# has no capture logic of its own, and it never blocks the agent: without a
-# binary it drains stdin, prints a JSON reply and exits 0. It sends nothing
-# anywhere itself.
+# allowlist mode), marker scope, server profiles and spooling. Disposable
+# workers can explicitly opt into direct delivery without the native client.
 agent="${1:-}"
 event="${2:-}"
 
@@ -22,6 +20,56 @@ reply_without_binary() {
     else
         printf '{}\n'
     fi
+    exit 0
+}
+
+# URL and token alone are also used by native clients. Never interpret them
+# as consent to send raw events without the native capture policy.
+curl_fallback() {
+    [ "${AI_MEMORY_HOOK_CURL_FALLBACK:-}" = 1 ] || return 1
+    [ -d /dev/fd ] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+    command -v ai-memory >/dev/null 2>&1 && return 1
+    case "${AI_MEMORY_AUTH_TOKEN:-}" in
+        ''|*[!a-zA-Z0-9._~+/=-]*) return 1 ;;
+    esac
+    case "$agent$event" in *[!a-z0-9-]*) return 1 ;; esac
+    base=${AI_MEMORY_SERVER_URL:-}
+    case "$base" in
+        *[[:space:]@?#]*) return 1 ;;
+        https://?*) ;;
+        http://127.0.0.1:*|http://localhost:*)
+            port=${base#http://*:}
+            case "${port%%/*}" in ''|*[!0-9]*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+
+    # A marker may restrict capture or select another server. Without the
+    # native parser, decline the entire checkout, including nested launches.
+    if [ -n "${HOME:-}" ] && { [ -e "$HOME/.ai-memory.toml" ] || [ -L "$HOME/.ai-memory.toml" ]; }; then
+        return 1
+    fi
+    dir=$(pwd -P) || return 1
+    while :; do
+        [ -x "$dir" ] || return 1
+        if [ -e "$dir/.ai-memory.toml" ] || [ -L "$dir/.ai-memory.toml" ]; then
+            return 1
+        fi
+        [ "$dir" != / ] || break
+        dir=${dir%/*}
+        dir=${dir:-/}
+    done
+
+    # Keep stdin for the original JSON (including cwd and session_id). Read
+    # the bearer separately, never from argv. Ignore curlrc and server output.
+    curl -q --silent --globoff --proxy '' --connect-timeout 0.5 --max-time 1.5 \
+        --header 'X-AI-Memory-Client: hook-sh' \
+        --header @/dev/fd/3 --header 'Content-Type: application/json' \
+        --data-binary @- --output /dev/null \
+        --url "${base%/}/hook?event=$event&agent=$agent" 3<<EOF || :
+Authorization: Bearer ${AI_MEMORY_AUTH_TOKEN}
+EOF
+    printf '{}\n'
     exit 0
 }
 
@@ -82,7 +130,7 @@ if [ -z "$bin" ]; then
     fi
 fi
 if [ -z "$bin" ] || [ ! -x "$bin" ]; then
-    reply_without_binary
+    curl_fallback 2>/dev/null || reply_without_binary
 fi
 
 # `hook` comes first so the Docker host wrapper can route it to its native

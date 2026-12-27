@@ -316,10 +316,25 @@ Every hook runs `scripts/ai-memory-hook`, a short POSIX script that finds
 the binary and hands it the event with `ai-memory hook`, the same native
 command `install-hooks` wires. Capture policy (`ignore_paths`, allowlist
 mode), marker scope and server profiles therefore apply exactly as they do
-for settings-file hooks. Without the binary the plugin captures nothing,
+for settings-file hooks. By default, without the binary the plugin captures nothing,
 prints one line at session start, and never blocks the agent. The plugins
 have no telemetry and hold no credentials: hooks and the MCP bridge use the
 credentials the CLI already stores (`ai-memory setup`, `auth login`).
+
+For disposable workers without the binary, set `AI_MEMORY_HOOK_CURL_FALLBACK=1`,
+`AI_MEMORY_SERVER_URL` and `AI_MEMORY_AUTH_TOKEN` in the worker environment.
+Use HTTPS for remote servers. Local tests can use HTTP on `127.0.0.1` or
+`localhost` with an explicit port. The launcher needs curl and `/dev/fd`.
+It posts the original JSON to `/hook` once, allows 500 ms to connect and
+1.5 s total, discards the response and returns `{}` even on failure.
+
+**Use this only on trusted workers where every hook payload may leave the
+machine.** Prompts, tool inputs and outputs reach the server before server-side
+sanitization. The launcher skips directories with a `.ai-memory.toml` in the
+working directory, its ancestors or the worker’s home directory.
+It cannot check other paths in the payload,
+apply local allowlists, route profiles, deduplicate settings hooks or spool
+failed events. MCP and startup context still require the binary.
 
 The catalogs pin each plugin to the release tag, so a marketplace add only
 installs released plugin content. Generated files live under `plugins/`
