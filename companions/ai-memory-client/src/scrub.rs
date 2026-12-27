@@ -787,6 +787,29 @@ fn credential_patterns() -> &'static [CredentialRule] {
                 is_credential: true,
                 added_after_3_7_5: true,
             },
+            // A `.netrc` entry.
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r#"(?:\bmachine\s+(?:[^\s"\\]+\s+login|localhost|[^\s"\\]*[.:][^\s"\\]*)"#,
+                    r"|(?m:^)[ \t]*default\s+login)\s+",
+                    r#"(?:[^\s"\\]+\s+(?:account\s+[^\s"\\]+\s+)?)?"#,
+                    r#"password\s+(?P<secret>(?P<value>\\*"[^"\\\r\n]+\\*"|[^\s"\\]+))"#,
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // npm's `_auth=` and Docker's `"auth"`: the base64 of `user:password`.
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r#"(?:(?:^|[^A-Za-z0-9])(?i:_auth)[ \t]*=[ \t]*(?:\\*"|')?|(?:\\*"|')auth(?:\\*"|')\s*(?:=>|:)\s*(?:\\*"|'))"#,
+                    r"(?P<secret>(?:[A-Za-z0-9+/]{4})*",
+                    r"(?:[A-Za-z0-9+/][DTjz][o-r][A-Za-z0-9+/=]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6|[A-Za-z0-9+/]{4}O[g-v][A-Za-z0-9+/][A-Za-z0-9+/=])",
+                    r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?)",
+                    r"(?:[^A-Za-z0-9+/=]|$)",
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
             CredentialRule {
                 rule: SpanRule::new(concat!(
                     r#"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?P<secret>(?P<value>"#,

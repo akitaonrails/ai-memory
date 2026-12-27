@@ -26,6 +26,12 @@ version in [`docs/changelog/`](docs/changelog/):
   can still be updated, deleted, restored and moved into another project.
   (#3279, #3299)
 
+- Fixed three credential formats that were stored in clear: the password of a
+  `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
+  `config.json`. The server and the client companions now redact them.
+  `"auth": true`, `"auth": "required"` and `_auth=${NPM_AUTH}` stay as written.
+  (#3279)
+
 - Stopped `ai-memory-wikisync sync` from importing over a page when the
   server's wiki file and index disagree about its pin. Deleting a page
   pinned in either place now requires `--prefer repo`. (#3281)

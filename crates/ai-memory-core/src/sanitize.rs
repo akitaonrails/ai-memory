@@ -969,6 +969,36 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#,
         "password",
     ),
+    // The password of a `.netrc` entry, on one line or spread over several, in
+    // either order with `login`. Without a `login` the machine needs to look
+    // like a host, and `default` has to start a line, so prose about a machine
+    // or a default login keeps its words.
+    // <https://www.gnu.org/software/inetutils/manual/html_node/The-_002enetrc-file.html>
+    (
+        concat!(
+            r#"(?:\bmachine\s+(?:[^\s"\\]+\s+login|localhost|[^\s"\\]*[.:][^\s"\\]*)"#,
+            r"|(?m:^)[ \t]*default\s+login)\s+",
+            r#"(?:[^\s"\\]+\s+(?:account\s+[^\s"\\]+\s+)?)?"#,
+            r#"password\s+(?P<secret>(?P<value>\\*"[^"\\\r\n]+\\*"|[^\s"\\]+))"#,
+        ),
+        "password",
+    ),
+    // npm's `_auth=` and the `"auth"` of a Docker `config.json`: the base64 of
+    // `user:password`. The value has to hold an encoded `:`, one alternative for
+    // each place it can take in a group of four characters, so `"auth":"required"`
+    // and `_auth = someProvider` stay.
+    // <https://docs.npmjs.com/cli/v11/configuring-npm/npmrc#auth-related-configuration>
+    // <https://docs.docker.com/reference/cli/docker/login/>
+    (
+        concat!(
+            r#"(?:(?:^|[^A-Za-z0-9])(?i:_auth)[ \t]*=[ \t]*(?:\\*"|')?|(?:\\*"|')auth(?:\\*"|')\s*(?:=>|:)\s*(?:\\*"|'))"#,
+            r"(?P<secret>(?:[A-Za-z0-9+/]{4})*",
+            r"(?:[A-Za-z0-9+/][DTjz][o-r][A-Za-z0-9+/=]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6|[A-Za-z0-9+/]{4}O[g-v][A-Za-z0-9+/][A-Za-z0-9+/=])",
+            r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?)",
+            r"(?:[^A-Za-z0-9+/=]|$)",
+        ),
+        "auth_header",
+    ),
     (
         r#"(?i)\b(?P<secret>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*\\*"(?:(?:basic|bearer|digest|token|apikey)\s+)?(?:[^\s"\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s"\\\[\]{}](?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s"\\\[\]{}]{8,}))\\*""#,
         "auth_header",
