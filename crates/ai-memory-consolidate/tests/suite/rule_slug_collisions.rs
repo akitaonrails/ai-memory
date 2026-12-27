@@ -684,3 +684,82 @@ async fn a_credential_path_in_a_batch_is_renamed_not_aborted() {
         .collect();
     assert!(listed.iter().all(|p| !p.contains(key)), "{listed:?}");
 }
+
+/// The rename happens before the pinned-page guard, so the guard sees the
+/// page the write would land on: a pinned renamed page is not overwritten
+/// when the same output is consolidated again (#3279).
+#[tokio::test]
+async fn a_pinned_renamed_page_is_not_overwritten() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+    let consolidator = |body: &'static str| {
+        let response = json!({
+            "rationale": "r",
+            "updates": [{
+                "path": format!("notes/{key}.md"),
+                "tier": "semantic",
+                "kind": "fact",
+                "title": "Leaky note",
+                "body_markdown": body,
+                "tags": [],
+                "entities": [],
+            }],
+        });
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(response)),
+            ws,
+            proj,
+        )
+    };
+    let first = consolidator("first body")
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    let renamed = first[0].path.clone();
+    assert!(
+        renamed.as_str().starts_with("notes/redacted-"),
+        "{renamed:?}"
+    );
+    wiki.write_page(WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: renamed.clone(),
+        frontmatter: json!({}),
+        body: "operator pinned body".into(),
+        tier: Tier::Semantic,
+        pinned: true,
+        title: Some("Leaky note".into()),
+        admission_ctx: None,
+        author_id: None,
+        actor: ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    })
+    .await
+    .unwrap();
+
+    consolidator("second body")
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    let stored = wiki.read_page(ws, proj, &renamed).unwrap();
+    assert!(
+        stored.body.contains("operator pinned body"),
+        "{}",
+        stored.body
+    );
+}

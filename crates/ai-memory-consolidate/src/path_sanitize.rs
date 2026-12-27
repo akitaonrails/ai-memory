@@ -10,13 +10,13 @@
 //! tolerant (see its doc comment) and does not catch this, so callers must
 //! sanitize the raw model path themselves before constructing a `PagePath`.
 
+use ai_memory_core::Sanitizer;
 /// Filename characters Windows refuses, mirroring
 /// `ai_memory_core::ids`'s reserved-char set, plus `\` — `PagePath::new`
 /// already rejects a literal backslash anywhere in the raw path (it reads as
 /// a separator), so a component containing one must be cleaned before
 /// `PagePath::new` ever sees it, not after.
 use ai_memory_core::ids::is_dos_device_name;
-use ai_memory_core::{PagePath, Sanitizer};
 use sha2::{Digest, Sha256};
 
 pub(crate) const PATH_ILLEGAL_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
@@ -104,71 +104,125 @@ fn make_component_portable(segment: String) -> String {
 ///
 /// `Wiki::apply_batch` refuses a new page at such a path, and one refused
 /// entry aborts the whole batch on every retry: the #847/#848 class
-/// [`slugify_page_path`] exists for. A carrying segment becomes `redacted-`
-/// and the first 8 hex digits of its SHA-256, keeping the directory layout,
-/// the `.md` extension and distinct pages apart. A page already stored at the
-/// original path is not updated through it, which is the point: the name
-/// stops spreading. Returns `None` when the path still carries a credential
-/// across segments, so the caller skips that one page.
+/// [`slugify_page_path`] exists for. Run it on the raw slug, before
+/// `PagePath::new` or `ensure_portable`, whose errors repeat the path.
+///
+/// A carrying segment becomes `redacted-` and 8 hex digits of a SHA-256 over
+/// the renamed path before it and the scrubbed page title. Nothing of the
+/// secret goes in, so the name cannot confirm a guessed password offline,
+/// and the same page from a retried model output lands on the same name.
+/// Two pages with one title in one directory share it, as two pages at one
+/// path would. A page already stored at the original path is not updated
+/// through it, which is the point: the name stops spreading. Returns `None`
+/// when the path still carries a credential across segments, so the caller
+/// skips that one page.
 pub(crate) fn redact_credential_segments(
-    path: PagePath,
+    path: &str,
+    title: &str,
     sanitizer: &Sanitizer,
-) -> Option<PagePath> {
-    if !sanitizer.path_carries_credential(path.as_str()) {
-        return Some(path);
+) -> Option<String> {
+    if !sanitizer.path_carries_credential(path) {
+        return Some(path.to_owned());
     }
-    let segments: Vec<&str> = path.as_str().split('/').collect();
+    let title = sanitizer.scrub(title);
+    let segments: Vec<&str> = path.split('/').collect();
     let last = segments.len() - 1;
-    let renamed: Vec<String> = segments
-        .iter()
-        .enumerate()
-        .map(|(index, segment)| {
-            if !sanitizer.path_carries_credential(segment) {
-                return (*segment).to_owned();
-            }
-            let digest = Sha256::digest(segment.as_bytes());
-            let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-            let extension = if index == last { ".md" } else { "" };
-            format!("redacted-{short}{extension}")
-        })
-        .collect();
-    PagePath::new(renamed.join("/"))
-        .ok()
-        .filter(|renamed| !sanitizer.path_carries_credential(renamed.as_str()))
+    let mut renamed: Vec<String> = Vec::with_capacity(segments.len());
+    for (index, segment) in segments.iter().enumerate() {
+        if !sanitizer.path_carries_credential(segment) {
+            renamed.push((*segment).to_owned());
+            continue;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"ai-memory redacted page path\0");
+        hasher.update(renamed.join("/").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(title.as_bytes());
+        let digest = hasher.finalize();
+        let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+        let extension = if index == last { ".md" } else { "" };
+        renamed.push(format!("redacted-{short}{extension}"));
+    }
+    let renamed = renamed.join("/");
+    (!sanitizer.path_carries_credential(&renamed)).then_some(renamed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{redact_credential_segments, slugify_page_path};
     use ai_memory_core::Sanitizer;
+    use ai_memory_core::ids::PagePath;
 
     #[test]
     fn redact_credential_segments_renames_only_the_carrying_segment() {
         let sanitizer = Sanitizer::builtin();
         let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
-        let path = PagePath::new(format!("decisions/{key}.md")).unwrap();
-        let renamed = redact_credential_segments(path, &sanitizer).unwrap();
-        let renamed = renamed.as_str();
+        let renamed =
+            redact_credential_segments(&format!("decisions/{key}.md"), "Title", &sanitizer)
+                .unwrap();
         assert!(renamed.starts_with("decisions/redacted-"), "{renamed}");
         assert!(
             renamed.ends_with(".md") && !renamed.contains(key),
             "{renamed}"
         );
-        assert!(PagePath::new(renamed).unwrap().ensure_portable().is_ok());
+        assert!(
+            PagePath::new(renamed.as_str())
+                .unwrap()
+                .ensure_portable()
+                .is_ok()
+        );
 
-        let dir = PagePath::new(format!("{key}/notes.md")).unwrap();
-        let dir = redact_credential_segments(dir, &sanitizer).unwrap();
-        assert!(dir.as_str().ends_with("/notes.md"), "{}", dir.as_str());
-        assert!(!dir.as_str().ends_with(".md/notes.md"), "{}", dir.as_str());
+        let dir =
+            redact_credential_segments(&format!("{key}/notes.md"), "Title", &sanitizer).unwrap();
+        assert!(
+            dir.starts_with("redacted-") && dir.ends_with("/notes.md"),
+            "{dir}"
+        );
+        assert!(!dir.ends_with(".md/notes.md"), "{dir}");
 
-        let clean =
-            PagePath::new("decisions/claim_handoff_before_starting_work_in_parallel.md").unwrap();
+        let clean = "decisions/claim_handoff_before_starting_work_in_parallel.md";
         assert_eq!(
-            redact_credential_segments(clean.clone(), &sanitizer),
+            redact_credential_segments(clean, "Title", &sanitizer).as_deref(),
             Some(clean)
         );
     }
-    use ai_memory_core::ids::PagePath;
+
+    /// The renamed segment must not be derived from the secret: a reader of
+    /// the wiki or its git history could otherwise confirm a guessed
+    /// low-entropy password offline. It is the page's, so a retried output
+    /// lands on the same name and a different page on another.
+    #[test]
+    fn redacted_segment_name_depends_on_the_page_not_the_secret() {
+        let sanitizer = Sanitizer::builtin();
+        let name =
+            |path: &str, title: &str| redact_credential_segments(path, title, &sanitizer).unwrap();
+        let first = name("notes/DB_PASSWORD=hunter22.md", "Database access");
+        assert!(first.starts_with("notes/redacted-"), "{first}");
+        assert_eq!(
+            first,
+            name("notes/DB_PASSWORD=correct-horse9.md", "Database access")
+        );
+        assert_eq!(
+            first,
+            name("notes/DB_PASSWORD=hunter22.md", "Database access")
+        );
+        assert_ne!(first, name("notes/DB_PASSWORD=hunter22.md", "Cache access"));
+        assert_ne!(
+            first,
+            name("gotchas/DB_PASSWORD=hunter22.md", "Database access")
+        );
+        // A secret in the title does not reach the name either.
+        assert_eq!(
+            name(
+                "notes/DB_PASSWORD=hunter22.md",
+                "DB_PASSWORD=hunter22 rotation"
+            ),
+            name(
+                "notes/DB_PASSWORD=hunter22.md",
+                "DB_PASSWORD=other999 rotation"
+            ),
+        );
+    }
 
     #[test]
     fn slugify_page_path_repairs_trailing_and_dos_device_components() {

@@ -1477,19 +1477,20 @@ impl Consolidator {
             // `build_update`. Skip that page like the `ensure_portable`
             // guard below does, rather than let one bad path fail every
             // other page of the batch (#848).
-            let (mut req, mut outcome) = match build_update(ws, proj, upd, false, &actor, author_id)
-            {
-                Ok(built) => built,
-                Err(ConsolidatorError::Memory(e)) => {
-                    warn!(
-                        path = %upd.path,
-                        error = %e,
-                        "skipped consolidation page update: path is invalid",
-                    );
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let sanitizer = self.wiki.sanitizer();
+            let (mut req, mut outcome) =
+                match build_update(ws, proj, upd, false, &actor, author_id, sanitizer) {
+                    Ok(built) => built,
+                    Err(ConsolidatorError::Memory(e)) => {
+                        warn!(
+                            path = %sanitizer.scrub(&upd.path),
+                            error = %e,
+                            "skipped consolidation page update: path is invalid",
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
             // Step 3 (#2164): refuse `_rules/` emission when every supporting
             // source observation is `tool_result` (no `operator_authored` or
             // `model_generated` rule backing). Downgrade to `gotchas/` so the
@@ -1500,7 +1501,15 @@ impl Consolidator {
                     || req.path.as_str().starts_with("_rules/"))
             {
                 let slug = slugify_for_rule(&outcome.new_title);
-                let downgraded = PagePath::new(format!("gotchas/{slug}.md"))?;
+                let Some(downgraded) = crate::path_sanitize::redact_credential_segments(
+                    &format!("gotchas/{slug}.md"),
+                    &outcome.new_title,
+                    sanitizer,
+                ) else {
+                    warn!("skipped consolidation page update: path carries a credential");
+                    continue;
+                };
+                let downgraded = PagePath::new(downgraded)?;
                 warn!(
                     session = %session_id,
                     original_path = %req.path.as_str(),
@@ -1563,6 +1572,12 @@ impl Consolidator {
                         // the model's own tail was borderline (e.g. length);
                         // refuse rather than fall back to the shared slot
                         // everyone reads.
+                        let personal = crate::path_sanitize::redact_credential_segments(
+                            &personal,
+                            &outcome.new_title,
+                            sanitizer,
+                        )
+                        .unwrap_or_default();
                         match PagePath::new(personal) {
                             Ok(path) => {
                                 req.path = path.clone();
@@ -1622,22 +1637,6 @@ impl Consolidator {
                     "skipped consolidation page update: path is not portable",
                 );
                 continue;
-            }
-            // `apply_batch` refuses a new page whose path carries a
-            // credential, which would abort the whole batch on every retry:
-            // rename the carrying segment instead. The path stays out of the
-            // log, since it is the credential.
-            let Some(path) = crate::path_sanitize::redact_credential_segments(
-                req.path.clone(),
-                self.wiki.sanitizer(),
-            ) else {
-                warn!("skipped consolidation page update: path carries a credential");
-                continue;
-            };
-            if path != req.path {
-                warn!("renamed a consolidation page whose path carried a credential");
-                req.path = path.clone();
-                outcome.path = path;
             }
             requests.push(req);
             outcomes_preview.push(outcome);
@@ -3625,6 +3624,7 @@ fn build_update(
     dry_run: bool,
     actor: &ai_memory_core::ActorContext,
     author_id: Option<ai_memory_core::UserId>,
+    sanitizer: &ai_memory_core::Sanitizer,
 ) -> ConsolidatorResult<(WritePageRequest, ConsolidationOutcome)> {
     // Never store an empty title: when a proposal omits one, fall back to
     // the body's H1 (then the path stem), the same derivation the wiki
@@ -3656,6 +3656,17 @@ fn build_update(
         // sees this one, consistent, sanitized value.
         slugify_page_path(&upd.path)
     };
+    // `Wiki::apply_batch` refuses a new page whose path carries a credential,
+    // aborting the whole batch on every retry; rename the carrying segment
+    // here, before `PagePath::new` and `ensure_portable`, whose errors repeat
+    // the path (#3279).
+    let final_path =
+        crate::path_sanitize::redact_credential_segments(&final_path, &effective_title, sanitizer)
+            .ok_or_else(|| {
+                ai_memory_core::MemoryError::InvalidPagePath(
+                    "the path carries a credential across segments".into(),
+                )
+            })?;
     let path = PagePath::new(final_path)?;
     let tier = upd.tier;
 
@@ -6936,6 +6947,7 @@ mod tests {
                     true,
                     &ai_memory_core::ActorContext::default(),
                     None,
+                    &ai_memory_core::Sanitizer::builtin(),
                 )
                 .expect("build_update")
             })
@@ -6972,6 +6984,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::default(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .expect("build_update");
         req.frontmatter
@@ -7255,6 +7268,7 @@ mod tests {
                 false,
                 &ai_memory_core::ActorContext::anonymous(),
                 None,
+                &ai_memory_core::Sanitizer::builtin(),
             )
             .unwrap();
             if supplied.as_ref().is_some_and(|r| r.get("blames").is_some()) {
@@ -7302,6 +7316,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.frontmatter["slot_kind"], "state");
@@ -7332,6 +7347,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.path.as_str(), "decisions/smart-model-luna.md");
@@ -7363,6 +7379,7 @@ mod tests {
             false,
             &actor,
             Some(author),
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         // The write is attributed to the real operator (not the old anonymous).
@@ -7399,6 +7416,7 @@ mod tests {
             false,
             &ai_memory_core::ActorContext::default(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(
@@ -7436,6 +7454,7 @@ mod tests {
             false,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
 
@@ -7467,6 +7486,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.frontmatter["slot_kind"], "invariant");

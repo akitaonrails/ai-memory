@@ -1830,6 +1830,23 @@ impl Wiki {
         Err(ai_memory_core::MemoryError::InvalidPagePath(message).into())
     }
 
+    /// Scrub the path a page-path validation error repeats. A path the
+    /// credential refusal let through (a page already stored there) can still
+    /// fail portability, the manifest check or confinement, and the error
+    /// reaches clients and logs.
+    fn scrub_path_error(&self, error: WikiError) -> WikiError {
+        match error {
+            WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(message)) => {
+                ai_memory_core::MemoryError::InvalidPagePath(self.sanitizer.scrub(&message)).into()
+            }
+            WikiError::Confinement { path, reason } => WikiError::Confinement {
+                path: PathBuf::from(self.sanitizer.scrub(&path.to_string_lossy())),
+                reason,
+            },
+            other => other,
+        }
+    }
+
     fn confined_page_path(
         &self,
         workspace_id: WorkspaceId,
@@ -3088,9 +3105,11 @@ impl Wiki {
 
         let path = detail.summary.target_path.clone();
         self.refuse_credential_path(workspace_id, project_id, &path, None)?;
-        path.ensure_portable()?;
-        refuse_scope_manifest(&path)?;
-        self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
+        path.ensure_portable()
+            .map_err(|e| self.scrub_path_error(e.into()))?;
+        refuse_scope_manifest(&path).map_err(|e| self.scrub_path_error(e))?;
+        self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)
+            .map_err(|e| self.scrub_path_error(e))?;
         let mut frontmatter = serde_json::json!({
             "kind": detail.summary.kind,
             "title": detail.summary.title,
@@ -4021,14 +4040,17 @@ impl Wiki {
         // supported platform, before anything is written.
         for (index, req) in requests.iter().enumerate() {
             self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, Some(index))?;
-            req.path.ensure_portable()?;
-            refuse_scope_manifest(&req.path)?;
+            req.path
+                .ensure_portable()
+                .map_err(|e| self.scrub_path_error(e.into()))?;
+            refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(e))?;
             self.confined_page_path(
                 req.workspace_id,
                 req.project_id,
                 &req.path,
                 Prepare::Inspect,
-            )?;
+            )
+            .map_err(|e| self.scrub_path_error(e))?;
         }
         // Pre-compute markdown for each request. Filesystem work happens only
         // after the mutation guard + project/workspace validation below.
@@ -4434,7 +4456,8 @@ impl Wiki {
             req.project_id,
             &req.path,
             Prepare::Inspect,
-        )?;
+        )
+        .map_err(|e| self.scrub_path_error(e))?;
         // Reject a path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
         //
@@ -4445,8 +4468,10 @@ impl Wiki {
         // catching it later leaves the worst outcome observed in #462 — a
         // page written successfully but uncheckpointable and undeletable
         // through the normal API.
-        req.path.ensure_portable()?;
-        refuse_scope_manifest(&req.path)?;
+        req.path
+            .ensure_portable()
+            .map_err(|e| self.scrub_path_error(e.into()))?;
+        refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(e))?;
 
         let WritePageRequest {
             workspace_id,
@@ -14000,6 +14025,27 @@ mod tests {
             "dotfiles/.ssh/config.md",
         ] {
             wiki.write_page(page(path)).await.unwrap();
+        }
+
+        // A stored credential path the refusal lets through must not be
+        // repeated by the next check that fails it (here: portability).
+        let unportable = format!("notes/{token}/page.md.");
+        let stored_unportable =
+            wiki.abs_path(ws, proj, &PagePath::new(unportable.clone()).unwrap());
+        std::fs::create_dir_all(stored_unportable.parent().unwrap()).unwrap();
+        std::fs::write(&stored_unportable, "old").unwrap();
+        for error in [
+            wiki.write_page(page(&unportable)).await.unwrap_err(),
+            wiki.apply_batch(vec![page(&unportable)]).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_))
+                ),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(&token), "{error}");
         }
 
         // A path stored before the rule existed stays writable, and a

@@ -71,7 +71,7 @@
 //! Look-alike characters (full-width `ｓｋ－…`, other confusables) are not
 //! folded: matching does not apply NFKC normalization.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use tracing::debug;
@@ -1117,6 +1117,10 @@ struct SanitizerInner {
     patterns: Vec<Pattern>,
     allowlist: Vec<String>,
     escapes: Regex,
+    /// Token-boundary variants of the rules without a `secret` group, built
+    /// on the first page-path check ([`Sanitizer::path_carries_credential`]),
+    /// so a sanitizer that never checks a path never compiles them.
+    path_patterns: Arc<OnceLock<Vec<Option<Regex>>>>,
 }
 
 #[derive(Clone)]
@@ -1318,6 +1322,7 @@ impl Sanitizer {
                     .filter(|entry| !entry.trim().is_empty())
                     .collect(),
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
+                path_patterns: Arc::default(),
             }),
         })
     }
@@ -1361,6 +1366,7 @@ impl Sanitizer {
                 patterns: self.inner.patterns.clone(),
                 allowlist,
                 escapes: self.inner.escapes.clone(),
+                path_patterns: Arc::clone(&self.inner.path_patterns),
             }),
         }
     }
@@ -1657,11 +1663,14 @@ impl Sanitizer {
     /// The rules are the ones [`Self::scrub`] runs, `extra_patterns` and the
     /// allowlist included, but a page path is a name rather than text, so a
     /// match counts less often:
-    /// - It must start at a token boundary: the start of the path or after a
-    ///   character that is not an ASCII letter or digit. The own-key rule is
-    ///   left-unanchored for text, which in a snake_case name matches
-    ///   `claim_handoff_…`, `teams_should_…` or `streams_merge_…` mid-word; a
-    ///   real key written into a file name follows `/`, `-`, `_` or `.`.
+    /// - A rule without a `secret` group must match at a token boundary: the
+    ///   start of the path or after a character that is not an ASCII letter
+    ///   or digit. The own-key rule is left-unanchored for text, which in a
+    ///   snake_case name matches `claim_handoff_…` or `teams_should_…`
+    ///   mid-word. The boundary is part of the searched pattern, so a real key
+    ///   later in the same word (`teams_aim_…`) is still found. A rule with a
+    ///   `secret` group keeps its own left anchor (`sk-` after a digit or a
+    ///   percent escape, `AKIA` after `%3D`).
     /// - A token-prefix match (`sk-`, `ghp_`, `aim_`, …) made only of
     ///   lowercase letters, `-`, `_` and `.` is a word slug such as
     ///   `sk-learn-pipeline-tuning`. Issued keys mix in digits or capitals; the
@@ -1669,28 +1678,67 @@ impl Sanitizer {
     /// - The `credential_path` rules are skipped. They mark where credentials
     ///   live on a filesystem (`/.ssh`, `/.aws`), which a page path such as
     ///   `ops/.aws-setup.md` names without carrying any secret.
+    ///
+    /// The path is checked as written and with stripped and invisible
+    /// characters removed, so neither a key split by an invisible character
+    /// nor one placed after a character the strip removes gets through.
     #[must_use]
     pub fn path_carries_credential(&self, path: &str) -> bool {
-        let text = self.strip_control(path);
-        let shadows = Shadows::of(&text);
-        let mut json_lines = JsonLines::new(&text);
+        let stripped = self.strip_control(path);
+        let fused: String = stripped
+            .chars()
+            .filter(|c| !is_default_ignorable(*c))
+            .collect();
+        let mut views = vec![path];
+        for view in [stripped.as_str(), fused.as_str()] {
+            if !views.contains(&view) {
+                views.push(view);
+            }
+        }
+        let path_patterns = self.inner.path_patterns.get_or_init(|| {
+            self.inner
+                .patterns
+                .iter()
+                .map(|pattern| {
+                    (!pattern.captures && pattern.label != CREDENTIAL_PATH_LABEL)
+                        .then(|| {
+                            Regex::new(&format!(
+                                "(?:^|[^A-Za-z0-9])(?P<path_match>(?:{}))",
+                                pattern.re.as_str()
+                            ))
+                            .ok()
+                        })
+                        .flatten()
+                })
+                .collect()
+        });
         self.inner
             .patterns
             .iter()
+            .zip(path_patterns)
             .enumerate()
-            .filter(|(_, pattern)| pattern.label != CREDENTIAL_PATH_LABEL)
-            .any(|(index, pattern)| {
+            .filter(|(_, (pattern, _))| pattern.label != CREDENTIAL_PATH_LABEL)
+            .any(|(index, (pattern, path_re))| {
                 let slug_exempt = (PRIVATE_KEY_TIER_END..CREDENTIAL_TIER_END).contains(&index)
                     && !CHOSEN_SECRET_LABELS.contains(&pattern.label);
-                self.pattern_spans(&text, shadows.as_ref(), &mut json_lines, pattern)
-                    .into_iter()
-                    .any(|(start, end)| {
-                        let at_boundary = !text[..start]
-                            .chars()
-                            .next_back()
-                            .is_some_and(|c| c.is_ascii_alphanumeric());
-                        at_boundary && !(slug_exempt && is_word_slug(&text[start..end]))
-                    })
+                let counts = |matched: &str| {
+                    let exempt = self.allowlisted(pattern.label, matched)
+                        || (slug_exempt && is_word_slug(matched));
+                    !exempt
+                };
+                views.iter().any(|view| match path_re {
+                    Some(path_re) => path_re
+                        .captures_iter(view)
+                        .filter_map(|caps| caps.name("path_match"))
+                        .any(|m| counts(m.as_str())),
+                    // A rule kept whole (it has a `secret` group, or an
+                    // operator pattern whose boundary form did not compile)
+                    // counts wherever it matches.
+                    None => self
+                        .spans(view, None, pattern)
+                        .into_iter()
+                        .any(|(start, end)| !(slug_exempt && is_word_slug(&view[start..end]))),
+                })
             })
     }
 
@@ -5248,6 +5296,18 @@ mod tests {
             format!("notes/x.{own_key}.md"),
             format!("x/MY_TOKEN={}.md", "abcdef123456"),
             format!("{own_key}/notes.md"),
+            // A mid-word match must not hide a real key later in the word.
+            format!("notes/teams_{own_key}.md"),
+            format!("notes/claim_{own_key}.md"),
+            format!("notes/params_for_{own_key}.md"),
+            // A character the strip removes still separates the key.
+            format!("notes/x\u{202C}{own_key}.md"),
+            format!("notes/x\u{85}{own_key}.md"),
+            format!("notes/x\u{200B}{own_key}.md"),
+            // Rules with their own left anchor keep it.
+            format!("notes/key%3D{aws}.md"),
+            format!("notes/q%3D{}.md", concat!("sk-", "proj-FAKEfake01234567")),
+            format!("notes/v2{}.md", concat!("sk-", "FAKEfake0123456789ab")),
         ] {
             assert!(s.path_carries_credential(&leaky), "{leaky}");
         }

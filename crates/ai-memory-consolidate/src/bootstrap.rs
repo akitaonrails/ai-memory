@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use crate::path_sanitize::slugify_page_path;
+use crate::path_sanitize::{redact_credential_segments, slugify_page_path};
 
 /// Rough characters-per-token estimate used for budget enforcement.
 /// 4 is the standard heuristic for English prose (cl100k, gpt-4
@@ -532,7 +532,7 @@ impl Bootstrap {
                     break;
                 }
                 let pages: Vec<BootstrapPage> = match serde_json::from_str(&record.pages_json) {
-                    Ok(pages) => pages,
+                    Ok(pages) => redact_bootstrap_page_paths(pages, self.wiki.sanitizer()),
                     Err(e) => {
                         warn!(
                             chunk = record.chunk_index,
@@ -632,7 +632,17 @@ impl Bootstrap {
             // `PagePath::new`, so it would enter the batch and only fail
             // later at `ensure_portable` inside `apply_batch` — which is
             // atomic and would then lose every other page in the run (#847).
-            let cleaned = slugify_page_path(&page.path);
+            // The credential rename already ran on the model's path when the
+            // chunk was scrubbed; run it again on the slug, before
+            // `PagePath::new` and `ensure_portable`, whose errors repeat it.
+            let Some(cleaned) = redact_credential_segments(
+                &slugify_page_path(&page.path),
+                &page.title,
+                self.wiki.sanitizer(),
+            ) else {
+                warn!("skipping bootstrap page whose path carries a credential");
+                continue;
+            };
             let path = match PagePath::new(&cleaned) {
                 Ok(p) => p,
                 Err(e) => {
@@ -647,15 +657,6 @@ impl Bootstrap {
                 warn!(path = %page.path, error = %e, "skipping bootstrap page with invalid path");
                 continue;
             }
-            // `apply_batch` refuses a new page whose path carries a
-            // credential and would lose every page of the run with it: rename
-            // the carrying segment. The path stays out of the log.
-            let Some(path) =
-                crate::path_sanitize::redact_credential_segments(path, self.wiki.sanitizer())
-            else {
-                warn!("skipping bootstrap page whose path carries a credential");
-                continue;
-            };
             written_paths.push(path.as_str().to_string());
             requests.push(WritePageRequest {
                 workspace_id: cfg.workspace_id,
@@ -1729,8 +1730,10 @@ fn parse_decision_serial(path: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Scrub every free-text field of a chunk's output. The path is left as the
-/// model wrote it: the page write keys on it and slugifies it later.
+/// Scrub every free-text field of a chunk's output. The path keeps the
+/// model's wording, since the page write keys on it and slugifies it later,
+/// but a segment that carries a credential is renamed
+/// ([`redact_bootstrap_page_paths`]).
 fn scrub_bootstrap_batch(mut batch: BootstrapBatch, sanitizer: &Sanitizer) -> BootstrapBatch {
     for page in &mut batch.pages {
         page.title = sanitizer.scrub(&page.title);
@@ -1739,8 +1742,30 @@ fn scrub_bootstrap_batch(mut batch: BootstrapBatch, sanitizer: &Sanitizer) -> Bo
             *tag = sanitizer.scrub(tag);
         }
     }
+    batch.pages = redact_bootstrap_page_paths(batch.pages, sanitizer);
     batch.rationale = sanitizer.scrub(&batch.rationale);
     batch
+}
+
+/// Rename the path segments that carry a credential before a page is
+/// recorded as durable progress, keyed, logged or written, and drop a page
+/// whose path carries one across segments. A progress row recorded before
+/// this rename existed passes through here again on resume.
+fn redact_bootstrap_page_paths(
+    pages: Vec<BootstrapPage>,
+    sanitizer: &Sanitizer,
+) -> Vec<BootstrapPage> {
+    pages
+        .into_iter()
+        .filter_map(|mut page| {
+            let Some(path) = redact_credential_segments(&page.path, &page.title, sanitizer) else {
+                warn!("skipping bootstrap page whose path carries a credential");
+                return None;
+            };
+            page.path = path;
+            Some(page)
+        })
+        .collect()
 }
 
 fn insert_bootstrap_page(
@@ -3176,6 +3201,53 @@ mod tests {
                 .pages_written
                 .contains(&"concepts/stale.md".to_string()),
             "the stale chunk-2 page across the gap must not be adopted"
+        );
+    }
+
+    /// Durable progress keys and stores the model's page path, so a segment
+    /// carrying a credential is renamed before the chunk is recorded, not
+    /// only at the page write (#3279).
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_renames_a_credential_path() {
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [{
+                    "path": format!("concepts/{key}.md"),
+                    "title": "leaky",
+                    "body_markdown": "body",
+                    "tags": [],
+                }],
+                "rationale": "r",
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources)
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(bootstrap_fingerprint(ws, proj, chunk_budget, &planned))
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            !recorded[0].pages_json.contains(key),
+            "{}",
+            recorded[0].pages_json
+        );
+        let pages: Vec<BootstrapPage> = serde_json::from_str(&recorded[0].pages_json).unwrap();
+        assert!(
+            pages[0].path.starts_with("concepts/redacted-"),
+            "{}",
+            pages[0].path
         );
     }
 
