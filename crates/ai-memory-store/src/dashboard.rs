@@ -121,7 +121,7 @@ impl ReaderPool {
             None,
             Some(agent.as_str().to_owned()),
             false,
-            false,
+            crate::reader::SessionOrder::Started,
         )
         .await
     }

@@ -539,14 +539,16 @@ async fn run_scheduled_auto_improve(
     ctx: &ScheduledAutoImproveContext<'_>,
     session_id: SessionId,
 ) -> Result<ScheduledAutoImproveOutcome> {
-    let cfg = ctx.settings.review.clone();
+    let mut cfg = ctx.settings.review.clone();
+    // Match stage_and_apply, which scrubs with ctx.wiki.sanitizer().
+    cfg.sanitizer = ctx.wiki.sanitizer().clone();
     let report = run_auto_improve_review(
         ctx.reader,
         &**ctx.llm,
         ctx.workspace_id,
         ctx.project_id,
         session_id,
-        cfg.clone(),
+        cfg,
     )
     .await?;
     stage_and_apply(ctx, Some(session_id), &report, "scheduler").await
@@ -558,7 +560,9 @@ async fn run_scheduled_experience(
     ctx: &ScheduledAutoImproveContext<'_>,
     experience: &crate::ExperienceConfig,
 ) -> Result<Option<ScheduledAutoImproveOutcome>> {
-    let cfg = ctx.settings.review.clone();
+    let mut cfg = ctx.settings.review.clone();
+    // Match stage_and_apply, which scrubs with ctx.wiki.sanitizer().
+    cfg.sanitizer = ctx.wiki.sanitizer().clone();
     let report = crate::run_experience_review(
         ctx.reader,
         &**ctx.llm,

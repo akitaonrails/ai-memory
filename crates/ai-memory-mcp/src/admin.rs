@@ -3080,6 +3080,7 @@ async fn handle_auto_improve(
         max_rule_page_tokens: req.max_rule_page_tokens,
         max_procedure_page_tokens: req.max_procedure_page_tokens,
         eval: state.auto_improve_review_config.eval.clone(),
+        sanitizer: state.wiki.sanitizer().clone(),
         output_language: state.auto_improve_review_config.output_language.clone(),
     };
 
@@ -15205,6 +15206,135 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    // The admin handler must hand the eval gate the server's configured
+    // sanitizer, not the built-in default left in the review config (#3305).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_improve_admin_scrubs_eval_reason_with_configured_sanitizer() {
+        let custom_secret = "ACME_INTERNAL_9F8E7D6C";
+        assert_eq!(Sanitizer::builtin().scrub(custom_secret), custom_secret);
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig {
+            extra_patterns: vec![r"ACME_INTERNAL_[A-Z0-9]{8}".into()],
+            allowlist: Vec::new(),
+        })
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_sanitizer(sanitizer.clone())
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Other,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: "focus changed and durable lesson".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &sanitizer,
+            ))
+            .await
+            .unwrap();
+        let script = tmp.path().join("eval.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{{\"passed\":false,\"reason\":\"saw {custom_secret}; control ok\"}}'\n"
+            ),
+        )
+        .unwrap();
+        let mut state =
+            admin_state_for_store_with_llm(&tmp, &store, wiki, Some(Arc::new(FakeAutoImproveLlm)));
+        state.auto_improve_review_config.eval = ai_memory_consolidate::AutoImproveEvalConfig {
+            enabled: true,
+            command: format!("sh {}", script.display()),
+            builtin: String::new(),
+            timeout_secs: 10,
+            targets: vec!["notes".into()],
+            min_delta: 0.0,
+        };
+        let resp = admin_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/auto-improve")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "workspace": "default",
+                            "project": "scratch",
+                            "session_id": session_id.to_string(),
+                            "min_observations": 1,
+                            "min_session_duration_secs": 0,
+                            "min_confidence": 0.75,
+                            "max_proposals_per_run": 5
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let run_id = json["run_id"]
+            .as_str()
+            .unwrap()
+            .parse::<ai_memory_core::AutoImproveRunId>()
+            .unwrap();
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let config: String = db
+            .query_row(
+                "SELECT config_json FROM auto_improve_runs WHERE id = ?1",
+                rusqlite::params![run_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!config.contains(custom_secret), "{config}");
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["eval_results"][0]["status"], "rejected");
+        let reason = config["eval_results"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("[REDACTED:"), "{reason}");
+        assert!(reason.contains("control ok"), "{reason}");
     }
 
     #[tokio::test]

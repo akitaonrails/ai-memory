@@ -73,3 +73,8 @@ a0e00d8cd971bb5089b69cd159a2ff3b68c698ea:crates/ai-memory-core/src/sanitize.rs:g
 547b0b821c6cd7c615ecf44e3a7b7518c15f9bd2:crates/ai-memory-wiki/src/wiki.rs:generic-api-key:7266
 547b0b821c6cd7c615ecf44e3a7b7518c15f9bd2:crates/ai-memory-core/src/sanitize.rs:generic-api-key:4392
 547b0b821c6cd7c615ecf44e3a7b7518c15f9bd2:crates/ai-memory-core/src/sanitize.rs:github-pat:4429
+# #3305 configured-sanitizer tests: `ACME_INTERNAL_9F8E7D6C` is a made-up
+# project-specific value that only a custom pattern matches. Never a credential.
+ecefa3d34991950ac4e6f7e8b8c1d17077e54b5a:crates/ai-memory-consolidate/src/auto_improve.rs:generic-api-key:4055
+ecefa3d34991950ac4e6f7e8b8c1d17077e54b5a:crates/ai-memory-consolidate/tests/suite/eval_results.rs:generic-api-key:285
+54f221605d13bc34d21c922f347c193c367a49ab:crates/ai-memory-mcp/src/admin.rs:generic-api-key:15216
