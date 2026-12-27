@@ -381,7 +381,8 @@ days. It prefers the newest other session in the caller's working directory,
 then the newest other session in the scope. A client that forwards its hook
 session id gets that preference as soon as the session row records its cwd,
 even before the first prompt. If no other session has recent work, the tool
-falls back to the latest completed session other than the caller's.
+falls back to the other visible session that ended most recently, even if
+a shorter session started later and finished first.
 
 **Session-start project brief:** when the project's marker sets
 `[briefing] inject_on_session_start`, `GET /handoff` appends a brief of the

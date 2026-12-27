@@ -1950,6 +1950,13 @@ pub enum ManagedRunLeaseState {
 /// risk naming one run while a second, unread run shares its native id.
 pub const MANAGED_RUN_LEASE_CANDIDATES_MAX: usize = 512;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SessionOrder {
+    Started,
+    Ended,
+    Events,
+}
+
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
 /// and [`ReaderPool::session_summary_scoped`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -7416,9 +7423,41 @@ impl ReaderPool {
             None,
             None,
             false,
-            false,
+            SessionOrder::Started,
         )
         .await
+    }
+
+    /// Return the visible session that ended last, excluding the caller.
+    /// A resumed session can still have an end on record. Read one extra
+    /// row so the caller cannot hide the previous session.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_completed_session_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        caller: Option<SessionId>,
+    ) -> StoreResult<Option<SessionSummary>> {
+        let sessions = self
+            .sessions_for_scope_filtered(
+                workspace_id,
+                project_id,
+                owner_filter,
+                false,
+                2,
+                0,
+                None,
+                None,
+                false,
+                SessionOrder::Ended,
+            )
+            .await?;
+        Ok(sessions
+            .into_iter()
+            .find(|session| Some(session.session_id) != caller))
     }
 
     /// List a filtered, optionally event-sorted view of a scope's sessions.
@@ -7445,7 +7484,11 @@ impl ReaderPool {
             None,
             None,
             open_only,
-            sort_events,
+            if sort_events {
+                SessionOrder::Events
+            } else {
+                SessionOrder::Started
+            },
         )
         .await
     }
@@ -7477,7 +7520,7 @@ impl ReaderPool {
                 Some(session_id),
                 None,
                 false,
-                false,
+                SessionOrder::Started,
             )
             .await?;
         Ok(sessions.pop())
@@ -7737,7 +7780,7 @@ impl ReaderPool {
         exact_session_id: Option<SessionId>,
         agent: Option<String>,
         open_only: bool,
-        sort_events: bool,
+        order: SessionOrder,
     ) -> StoreResult<Vec<SessionSummary>> {
         self.with_conn(move |conn| {
             let sql = sessions_for_scope_sql(
@@ -7745,7 +7788,7 @@ impl ReaderPool {
                 &owner_filter,
                 include_open,
                 open_only,
-                sort_events,
+                order,
             );
             let sql = if agent.is_some() {
                 sql.replace("WHERE 1 = 1", "WHERE s.agent_kind = :agent")
@@ -17992,7 +18035,7 @@ fn sessions_for_scope_sql(
     owner_filter: &OwnerFilter,
     include_open: bool,
     open_only: bool,
-    sort_events: bool,
+    order: SessionOrder,
 ) -> String {
     // The point lookup lets the primary key narrow first so the scope
     // test is one indexed probe; the listing materializes the scope's
@@ -18032,10 +18075,10 @@ fn sessions_for_scope_sql(
     } else {
         format!(" AND ({effective_end}) IS NOT NULL")
     };
-    let order = if sort_events {
-        "n DESC, s.started_at DESC, s.id DESC"
-    } else {
-        "s.started_at DESC, s.id DESC"
+    let order = match order {
+        SessionOrder::Started => "s.started_at DESC, s.id DESC",
+        SessionOrder::Ended => "s.ended_at DESC, s.started_at DESC, s.id DESC",
+        SessionOrder::Events => "n DESC, s.started_at DESC, s.id DESC",
     };
     format!(
         "SELECT s.id, s.cwd, s.agent_kind, s.started_at, {effective_end} AS ended_at, s.actor_user, \
@@ -21129,8 +21172,13 @@ mod tests {
                     if exact {
                         named.push((":sid", &sid_bytes));
                     }
-                    let sql =
-                        super::sessions_for_scope_sql(exact, owner, include_open, false, false);
+                    let sql = super::sessions_for_scope_sql(
+                        exact,
+                        owner,
+                        include_open,
+                        false,
+                        super::SessionOrder::Started,
+                    );
                     let label =
                         format!("sessions exact={exact} open={include_open} owner={owner:?}");
                     // The point lookup has two probes (count and membership);

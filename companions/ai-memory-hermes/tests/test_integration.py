@@ -196,6 +196,7 @@ def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_p
     )
     assert counts["observations"] >= 3
     provider.shutdown()
+    assert notices == []
 
 
 @pytest.mark.parametrize("workspace", ["default", "team", "occupied"])

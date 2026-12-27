@@ -201,7 +201,13 @@ def initialized(monkeypatch, scope=None, **kwargs):
                 raise scope
             return scope or httpx.Response(404)
         if request.url.path == "/api/v1/projects":
-            return httpx.Response(200, json=[{"project_name": "api", "project_id": "old-id"}])
+            return httpx.Response(
+                200,
+                json=[
+                    {"project_name": "api", "project_id": "old-id"},
+                    {"project_name": "acme-api", "project_id": "new-id"},
+                ],
+            )
         if request.url.path.endswith("/sessions"):
             session = {"agent_kind": "hermes", "cwd": kwargs.get("cwd")}
             return httpx.Response(200, json={"sessions": [session]})

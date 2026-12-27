@@ -3254,6 +3254,62 @@ mod tests {
         );
     }
 
+    /// Issue #3304 item 4: a JSON-escaped credential in a raw bootstrap page
+    /// path must be renamed before the chunk progress row is stored in SQLite.
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_renames_a_json_escaped_credential_path() {
+        let tail = "FAKEfake0123456789FAKEfake0123456789FAKEf";
+        let escaped_path = format!(r"concepts/a\u0069m_{tail}.md");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [
+                    {
+                        "path": escaped_path,
+                        "title": "escaped leaky",
+                        "body_markdown": "body",
+                        "tags": [],
+                    },
+                    {
+                        "path": "concepts/clean-guide.md",
+                        "title": "clean guide",
+                        "body_markdown": "clean body",
+                        "tags": [],
+                    },
+                ],
+                "rationale": "r",
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources)
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(bootstrap_fingerprint(ws, proj, chunk_budget, &planned))
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            !recorded[0].pages_json.contains(tail),
+            "escaped key leaked into stored progress row: {}",
+            recorded[0].pages_json
+        );
+        let pages: Vec<BootstrapPage> = serde_json::from_str(&recorded[0].pages_json).unwrap();
+        assert!(
+            pages[0].path.starts_with("concepts/redacted-"),
+            "{}",
+            pages[0].path
+        );
+        assert_eq!(pages[1].path, "concepts/clean-guide.md");
+    }
+
     /// Two pages with one title but different credential paths are two
     /// pages: the renamed names come from title and body, so neither is
     /// merged away, and the same output lands on the same names again.
