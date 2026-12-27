@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the TypeScript SDK's `api.observations` returning an empty timeline
   for `query: null`. Null filters and paging options from JavaScript now
-  use the server defaults.
+  use the server defaults. (#3357)
 
 ## [3.8.5] - 2026-12-27
 

@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed `api.observations` treating `query: null` as a search for the word
   `null`. It now omits null filters and paging options, including `kinds`,
-  which previously caused a `TypeError`.
+  which previously caused a `TypeError`. (#3357)
 
 - `pages.update` now refuses to drop a relation name or a source-file key
   that a write cannot carry, such as `depends_on` or a `lines` range. It
