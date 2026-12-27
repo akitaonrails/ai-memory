@@ -262,8 +262,9 @@ self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
 In DOCX and PPTX tables, a blank cell keeps its tab separator before
 the next value, including when the cell itself is self-closing or the
-cell contains an empty paragraph. Paragraphs and line breaks within
-cells containing text are preserved.
+cell contains an empty paragraph. This also applies to the first row
+when a document or slide starts with a table. Paragraphs and line breaks
+within cells containing text are preserved.
 PPTX speaker notes omit automatically generated slide numbers.
 When a DOCX or PPTX file stores several versions of a text box in
 `mc:AlternateContent`, the importer keeps the first version with text.
