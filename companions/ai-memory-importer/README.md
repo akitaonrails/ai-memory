@@ -285,7 +285,8 @@ self-closing.
 A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
 A date or time cell reads as `2026-12-25`, `2026-12-25 14:30:00` or `14:30:00`,
 whatever date format the sheet uses. Date-only cells keep the calendar day
-even when a hidden time would round up to midnight. Cells that display the
+even when a hidden time would round up to midnight; only a value within half a
+millisecond of midnight counts as the next day. Cells that display the
 time still round to the nearest second. Durations count past 24 hours. Dates before
 March 1900 stay the numbers the file stores, because spreadsheet applications
 disagree about them.

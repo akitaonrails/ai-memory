@@ -11,6 +11,7 @@ use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 
 const DAY_SECONDS: i64 = 86_400;
+const DAY_MILLIS: i64 = DAY_SECONDS * 1_000;
 /// Days from the 1900 date system to the 1904 one, an option from old Macs.
 const DATE_1904_OFFSET: i64 = 1_462;
 /// Days from 0000-03-01, where [`iso_date`] starts counting, to XLSX day 0.
@@ -66,8 +67,10 @@ impl XlsxDates {
         let seconds = (serial * DAY_SECONDS as f64).round() as i64;
         // A hidden time just before midnight must not round a date-only
         // cell into tomorrow. A displayed time can still roll over to 00:00.
+        // Rounding to the millisecond first keeps floating-point residue,
+        // such as a formula's 46387.999999999993 for 46388, on its own day.
         let day = if format == DateFormat::Date {
-            serial as i64
+            (serial * DAY_MILLIS as f64).round() as i64 / DAY_MILLIS
         } else {
             seconds / DAY_SECONDS
         };
@@ -267,6 +270,9 @@ mod tests {
             (0, "46387", Some("2026-12-31")),
             // The subsecond time is hidden by a date-only format.
             (0, "46387.99999768518", Some("2026-12-31")),
+            // Floating-point residue below midnight is still that midnight.
+            (0, "46387.999999999993", Some("2027-01-01")),
+            (0, "60.999999999993", Some("1900-03-01")),
             (1, "46387.99999768518", Some("2027-01-01 00:00:00")),
             (0, "46388", Some("2027-01-01")),
             (0, "2958465", Some("9999-12-31")),
