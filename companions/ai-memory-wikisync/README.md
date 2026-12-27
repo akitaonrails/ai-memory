@@ -208,6 +208,11 @@ Safety rules:
   Sync also refuses an import that would replace an explicit OKF `type`
   with the path family's default, such as changing a `Terminology` page
   under `notes/` to `Note`. These pages still export.
+- **Wiki edits can precede indexing.** After a successful export or
+  readback, sync compares the server content with the saved copy even
+  when the index still reports the old page ID. If the wiki file changed,
+  an edit in Git or a deletion with `--propagate-deletes` conflicts with
+  that edit.
 - **Every write is conditional.** Each import carries the page version the
   plan classified (`expected_page_id`), or `create_only` for a new page, and
   each delete carries the version too. An edited repository file triggers a
