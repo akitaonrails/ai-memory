@@ -18,6 +18,9 @@ version in [`docs/changelog/`](docs/changelog/):
   identifies the report and repeated ID before comparing runs. (#3327)
 - Sped up web pages with many footnotes by looking up each label in a set
   instead of scanning all definitions for every reference. (#3323)
+- Fixed `backup-agents` skipping the global and project skills that
+  `install-skills` writes for Hermes and WorkBuddy. `restore-agents` now
+  restores those skills using the receiving machine's agent homes. (#3334)
 
 ## [3.8.4] - 2026-12-27
 

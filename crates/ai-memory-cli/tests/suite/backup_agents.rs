@@ -41,6 +41,8 @@ fn command_with_env(home: &Path, cwd: &Path) -> Command {
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("HERMES_HOME")
+        .env_remove("HERMES_DATA_DIR_SUFFIX")
         .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
@@ -1018,6 +1020,58 @@ fn gemini_global_plugins_round_trip_through_backup_and_restore() {
     );
 }
 
+#[test]
+fn hermes_and_workbuddy_round_trip_global_and_project_skills() {
+    let _guard = cli_test_lock();
+    let hermes_default = if cfg!(windows) {
+        "AppData/Local/hermes-team"
+    } else {
+        ".hermes-team"
+    };
+    for (agent, global, local, destination) in [
+        ("hermes", hermes_default, ".hermes", "moved-hermes"),
+        ("workbuddy", ".workbuddy", ".workbuddy", ".workbuddy"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let personal = "skills/personal/SKILL.md";
+        let shared = "skills/shared/notes.md";
+        for (path, body) in [
+            (home.path().join(global).join(personal), "# Personal"),
+            (project.path().join(local).join(shared), "Supporting file"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+
+        let archive = project.path().join("skills.tar.gz");
+        let backup = command_with_env(home.path(), project.path())
+            .env("HERMES_DATA_DIR_SUFFIX", "-team")
+            .args(backup_agents_args(&archive, agent))
+            .output()
+            .unwrap();
+        assert_success(&backup, "backup");
+        assert!(archive.exists(), "{agent} skills missing from backup");
+
+        let new_home = tempfile::tempdir().unwrap();
+        let new_project = tempfile::tempdir().unwrap();
+        let restore = command_with_env(new_home.path(), new_project.path())
+            .env("HERMES_HOME", new_home.path().join("moved-hermes"))
+            .args(restore_agents_args(&archive, agent))
+            .output()
+            .unwrap();
+        assert_success(&restore, "restore");
+        assert_eq!(
+            fs::read_to_string(new_home.path().join(destination).join(personal)).unwrap(),
+            "# Personal"
+        );
+        assert_eq!(
+            fs::read_to_string(new_project.path().join(local).join(shared)).unwrap(),
+            "Supporting file"
+        );
+    }
+}
+
 /// Copilot CLI reads personal skills from `$COPILOT_HOME/skills` (default
 /// `~/.copilot/skills`) and repository skills from `.github/skills`, the
 /// roots `install-skills --agent copilot-cli` writes:
@@ -1310,27 +1364,29 @@ fn opencode_global_skills_round_trip_through_backup_and_restore() {
     );
 }
 
-/// The Copilot allowlist entries cover skills only: an archive cannot use
-/// them to reach Copilot's MCP or hook configuration, or other `.github`
-/// files such as workflows. The skill paths stay restorable as a control.
+/// The skill-only entries cover neither agent configuration nor workflows.
 #[test]
-fn restore_agents_limits_copilot_destinations_to_skill_roots() {
+fn restore_agents_limits_copilot_hermes_and_workbuddy_to_skill_roots() {
     let _guard = cli_test_lock();
     let refused = [
-        ("global", ".copilot/mcp-config.json"),
-        ("global", ".copilot/hooks/ai-memory.json"),
-        ("project", ".github/workflows/ci.yml"),
-        ("project", ".github/hooks/ai-memory.json"),
+        ("copilot-cli", "global", ".copilot/mcp-config.json"),
+        ("copilot-cli", "global", ".copilot/hooks/ai-memory.json"),
+        ("copilot-cli", "project", ".github/workflows/ci.yml"),
+        ("copilot-cli", "project", ".github/hooks/ai-memory.json"),
+        ("hermes", "global", ".hermes/config.yaml"),
+        ("hermes", "project", ".hermes/config.yaml"),
+        ("workbuddy", "global", ".workbuddy/mcp.json"),
+        ("workbuddy", "project", ".workbuddy/settings.json"),
     ];
-    for (scope, target) in refused {
+    for (agent, scope, target) in refused {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        let archive = project.path().join("copilot-evil.tar.gz");
+        let archive = project.path().join("refused.tar.gz");
         let body: &[u8] = b"payload";
         write_agent_archive(
             &archive,
             serde_json::json!([{
-                "agent": "copilot-cli",
+                "agent": agent,
                 "asset_kind": "skill",
                 "scope": scope,
                 "archive_path": "payload",
@@ -1340,7 +1396,7 @@ fn restore_agents_limits_copilot_destinations_to_skill_roots() {
             &[("payload", body)],
         );
         let restore = command_with_env(home.path(), project.path())
-            .args(restore_agents_args(&archive, "copilot-cli"))
+            .args(restore_agents_args(&archive, agent))
             .output()
             .unwrap();
         assert!(
