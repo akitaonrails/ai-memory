@@ -64,7 +64,14 @@ impl XlsxDates {
             return None;
         }
         let seconds = (serial * DAY_SECONDS as f64).round() as i64;
-        let day = seconds / DAY_SECONDS + if self.date_1904 { DATE_1904_OFFSET } else { 0 };
+        // A hidden time just before midnight must not round a date-only
+        // cell into tomorrow. A displayed time can still roll over to 00:00.
+        let day = if format == DateFormat::Date {
+            serial as i64
+        } else {
+            seconds / DAY_SECONDS
+        };
+        let day = day + if self.date_1904 { DATE_1904_OFFSET } else { 0 };
         let time = clock(seconds % DAY_SECONDS);
         match format {
             DateFormat::Time => Some(time),
@@ -258,6 +265,9 @@ mod tests {
             (0, "36585", Some("2000-02-29")),
             (0, "46381", Some("2026-12-25")),
             (0, "46387", Some("2026-12-31")),
+            // The subsecond time is hidden by a date-only format.
+            (0, "46387.99999768518", Some("2026-12-31")),
+            (1, "46387.99999768518", Some("2027-01-01 00:00:00")),
             (0, "46388", Some("2027-01-01")),
             (0, "2958465", Some("9999-12-31")),
             (1, "46384.604166666664", Some("2026-12-28 14:30:00")),
@@ -267,6 +277,7 @@ mod tests {
             (3, "1.10416666666667", Some("26:30:00")),
             // Not a day a sheet can show the same way everywhere, or at all.
             (0, "60", None),
+            (0, "60.99999768518", None),
             (0, "-1", None),
             (0, "2958466", None),
             (0, "NaN", None),
@@ -283,6 +294,10 @@ mod tests {
         let dates = dates(&["yyyy-mm-dd", "hh:mm"], true);
         assert_eq!(dates.text(Some(0), "44919").as_deref(), Some("2026-12-25"));
         assert_eq!(dates.text(Some(0), "0").as_deref(), Some("1904-01-01"));
+        assert_eq!(
+            dates.text(Some(0), "44925.99999768518").as_deref(),
+            Some("2026-12-31")
+        );
         assert_eq!(dates.text(Some(0), "2958465"), None);
         assert_eq!(dates.text(Some(1), "0.5").as_deref(), Some("12:00:00"));
         for (workbook, expected) in [
