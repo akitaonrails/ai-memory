@@ -223,8 +223,8 @@ fn prepare_near_query(raw: &str) -> Option<String> {
     }
 
     // Keep the same column sets as prepare_fts5_token, including on a
-    // sibling of the NEAR group. Leave unfamiliar column syntax to the
-    // normal quoting path. Colons inside a phrase are literal text.
+    // sibling of the NEAR group. Colons inside a phrase are literal text.
+    // Quote terms so one bad operand cannot collapse the group to OR-join.
     let mut query = String::new();
     for token in fts5_column_query_tokens(raw) {
         if !query.is_empty() {
@@ -241,12 +241,31 @@ fn prepare_near_query(raw: &str) -> Option<String> {
         } else {
             inner
         };
-        if term.split('"').step_by(2).any(|s| s.contains(':')) {
-            return None;
-        }
-        query.push_str(term);
+        query.push_str(&quote_near_term(term));
     }
     fts5_query_parses(&query).then_some(query)
+}
+
+/// Quote a NEAR operand FTS5 would reject bare, keeping the group tail
+/// (parens, `, K`) and a trailing `*` outside the quotes.
+fn quote_near_term(term: &str) -> Cow<'_, str> {
+    if term.contains('"') {
+        return Cow::Borrowed(term);
+    }
+    let (lead, rest) = match term.strip_prefix("NEAR(") {
+        Some(rest) => ("NEAR(", rest),
+        None => ("", term),
+    };
+    let (body, suffix) = split_near_tail(rest);
+    let (core, prefix) = split_prefix_operator(body);
+    if needs_phrase_quoting(core) {
+        Cow::Owned(format!(
+            "{lead}{}{prefix}{suffix}",
+            near_operand_phrase(core)
+        ))
+    } else {
+        Cow::Borrowed(term)
+    }
 }
 
 /// Keep an explicit column filter on every term in the parenthesized expression.
@@ -801,8 +820,7 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
         && let Some(columns) = content_column_set(column)
         && !term.is_empty()
     {
-        let term = if !token.contains('"') && (should_quote_fts5_token(term) || term.contains(':'))
-        {
+        let term = if !token.contains('"') && needs_phrase_quoting(term) {
             quote_fts5_token(term)
         } else {
             term.to_owned()
@@ -855,11 +873,64 @@ fn should_quote_fts5_token(token: &str) -> bool {
     core.chars().any(|c| c.is_ascii_punctuation() && c != ':')
 }
 
+/// Whether a quote-free term must be quoted as one phrase. A `:` counts too:
+/// left bare FTS5 reads the text after it as a column name and rejects it.
+fn needs_phrase_quoting(term: &str) -> bool {
+    let core = term.strip_suffix('*').unwrap_or(term);
+    core.chars().any(|c| c.is_ascii_punctuation())
+}
+
+/// Quote `token` as one FTS5 phrase, doubling literal `"`.
+fn quote_fts5_phrase(token: &str) -> String {
+    format!("\"{}\"", token.replace('"', "\"\""))
+}
+
+/// The phrase a NEAR operand is quoted with. `-` and `_` stay inside indexed
+/// content tokens, so their split form also reaches the `*_parts` twin.
+fn near_operand_phrase(token: &str) -> String {
+    let split = token.contains(['-', '_']).then(|| punctuation_split(token));
+    let body = split.as_deref().filter(|s| !s.is_empty()).unwrap_or(token);
+    quote_fts5_phrase(body)
+}
+
+/// Peel the group tail (closing parens and an explicit `, K` distance) off a
+/// token. A comma not followed by digits stays in the operand.
+fn split_near_tail(rest: &str) -> (&str, &str) {
+    let end = rest.trim_end_matches(')').len();
+    let (before_paren, tail) = rest.split_at(end);
+    if let Some((head, dist)) = before_paren.rsplit_once(',')
+        && dist.trim().bytes().all(|b| b.is_ascii_digit())
+    {
+        return (head, &rest[head.len()..]);
+    }
+    (before_paren, tail)
+}
+
+/// Split a trailing `*` prefix operator off a token; a bare `*` stays intact.
+fn split_prefix_operator(token: &str) -> (&str, &str) {
+    match token.strip_suffix('*') {
+        Some(core) if core.chars().any(char::is_alphanumeric) => (core, "*"),
+        _ => (token, ""),
+    }
+}
+
+/// `token` with every ASCII punctuation character replaced by a space,
+/// whitespace-collapsed. Empty when the token is punctuation only.
+fn punctuation_split(token: &str) -> String {
+    token
+        .chars()
+        .map(|c| if c.is_ascii_punctuation() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn quote_fts5_token(token: &str) -> String {
     // FTS5 escapes `"` by doubling it. A token carrying a literal quote is an
     // explicit-phrase fragment — keep the simple escaped form (don't expand it).
     if token.contains('"') {
-        return format!("\"{}\"", token.replace('"', "\"\""));
+        return quote_fts5_phrase(token);
     }
     // Otherwise emit BOTH the whole token and a punctuation-stripped sub-token
     // phrase, OR'd, because the content tokenizer and the path index disagree
@@ -887,15 +958,8 @@ fn quote_fts5_token(token: &str) -> String {
     // only a separator, so it moves outside each closing quote instead:
     // `ai-mem*` becomes `("ai-mem"* OR "ai mem"*)`, which FTS5 reads as a
     // prefix match on the phrase's last token.
-    let (token, prefix) = match token.strip_suffix('*') {
-        Some(core) if core.chars().any(char::is_alphanumeric) => (core, "*"),
-        _ => (token, ""),
-    };
-    let split = token
-        .chars()
-        .map(|c| if c.is_ascii_punctuation() { ' ' } else { c })
-        .collect::<String>();
-    let split = split.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (token, prefix) = split_prefix_operator(token);
+    let split = punctuation_split(token);
     if split.is_empty() || split == token {
         format!("\"{token}\"{prefix}")
     } else {
@@ -1048,6 +1112,75 @@ mod tests {
         );
         assert_eq!(prepare_cjk_fts5_query("NEAR(大阪"), Some("\"大阪\"".into()));
         assert_parses(&prepare_fts5_query("NEAR(大阪"));
+    }
+
+    /// Regression: a bare NEAR operand with literal punctuation made FTS5
+    /// reject the group, collapsing it to a bag-of-words OR-join.
+    #[test]
+    fn near_group_with_literal_punctuation_term_keeps_the_near_constraint() {
+        for (raw, expected) in [
+            ("NEAR(current.md beta)", r#"NEAR("current.md" beta)"#),
+            // `-`/`_` are inside tokens in the content index, so the operand is
+            // quoted with its punctuation stripped to reach the `*_parts` twin.
+            ("NEAR(ui-refresh scroll)", r#"NEAR("ui refresh" scroll)"#),
+            ("NEAR(ui_refresh scroll)", r#"NEAR("ui refresh" scroll)"#),
+            ("NEAR(a/b c)", r#"NEAR("a/b" c)"#),
+            ("NEAR(alpha:beta gamma)", r#"NEAR("alpha:beta" gamma)"#),
+            (
+                "NEAR(handoff.md deploy, 0)",
+                r#"NEAR("handoff.md" deploy, 0)"#,
+            ),
+            // A glued distance (`b,2)`) stays outside the quotes.
+            ("NEAR(a b,2)", "NEAR(a b,2)"),
+            (
+                "NEAR(ui-refresh scroll,3)",
+                r#"NEAR("ui refresh" scroll,3)"#,
+            ),
+            (
+                "title:NEAR(current.md beta)",
+                r#"{title title_parts}:NEAR("current.md" beta)"#,
+            ),
+        ] {
+            let prepared = prepare_fts5_query(raw);
+            assert_eq!(prepared, expected, "{raw}");
+            assert_parses(&prepared);
+        }
+
+        // The production tokenizer keeps `-`/`_` inside tokens and indexes the
+        // `*_parts` twins, so both spellings of a hyphenated operand match and
+        // the proximity constraint still holds. Only rows holding both terms
+        // match; the old OR-join matched all of them.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE fts USING fts5(title, body, title_parts, body_parts,
+                 tokenize=\"unicode61 remove_diacritics 2 tokenchars '_-'\");
+             INSERT INTO fts VALUES ('', 'current.md and beta together', '', 'current md and beta together');
+             INSERT INTO fts VALUES ('', 'current.md only', '', 'current md only');
+             INSERT INTO fts VALUES ('', 'beta only', '', 'beta only');
+             INSERT INTO fts VALUES ('', 'ui refresh scroll', '', 'ui refresh scroll');
+             INSERT INTO fts VALUES ('', 'ui-refresh scroll', '', 'ui refresh scroll');
+             INSERT INTO fts VALUES ('', 'scroll only', '', 'scroll only');",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1 ORDER BY rowid")
+            .unwrap();
+        let mut matches = |query: String| {
+            stmt.query_map([query], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<i64>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            matches(prepare_fts5_query("NEAR(current.md beta)")),
+            [1],
+            "NEAR must keep the proximity constraint"
+        );
+        assert_eq!(
+            matches(prepare_fts5_query("NEAR(ui-refresh scroll)")),
+            [4, 5],
+            "NEAR must keep the proximity constraint and reach both spellings"
+        );
     }
 
     #[test]

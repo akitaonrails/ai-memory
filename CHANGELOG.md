@@ -25,6 +25,13 @@ version in [`docs/changelog/`](docs/changelog/):
   one instead of failing the whole batch. A page already stored at such a path
   can still be updated, deleted, restored and moved into another project.
   (#3279, #3299)
+- Fixed `NEAR(...)` searches losing their proximity constraint when an operand
+  carried literal punctuation, such as `NEAR(current.md beta)` or
+  `NEAR(ui-refresh scroll)`. FTS5 rejected the bare punctuation term with a
+  syntax error, so the whole group fell back to a bag-of-words OR-join; the
+  operand is now quoted as a phrase and the NEAR group is preserved, with a
+  hyphenated or underscored operand matching a body that writes the words
+  separately as well. (#3303)
 
 - Stopped `ai-memory-wikisync sync` from importing over a page when the
   server's wiki file and index disagree about its pin. Deleting a page
