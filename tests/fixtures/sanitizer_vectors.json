@@ -122,7 +122,19 @@
     {"input": "AKIAFAKE\u001bFAKEFAKEFAKE end", "secret": "AKEFAKEFAKE", "kept": [" end"]},
     {"input": "word\u0007_auth=ZmFrZXVzZXI6RkFLRWZha2UwMTIz end", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["word", " end"]},
     {"input": "word\u0007machine git.example.com login ci password FAKEfake0123 end", "secret": "FAKEfake0123", "kept": ["word", "login ci", " end"]},
-    {"input": "word\u001b[0mdefault login ci password FAKEfake0123 end", "secret": "FAKEfake0123", "kept": ["word", "login ci", " end"]}
+    {"input": "word\u001b[0mdefault login ci password FAKEfake0123 end", "secret": "FAKEfake0123", "kept": ["word", "login ci", " end"]},
+    {"input": "machine git.example.com login ci password ab\"cdFAKE0123 end", "secret": "cdFAKE0123", "kept": ["login ci", " end"]},
+    {"input": "machine git.example.com login ci password ab\\cdFAKE0123 end", "secret": "cdFAKE0123", "kept": ["login ci", " end"]},
+    {"input": "machine git.example.com login ci password \"ab\\\"cdFAKE0123\" end", "secret": "cdFAKE0123", "kept": ["login ci", " end"]},
+    {"input": " machine git.example.com\n   login ci\n-  password OLDfake0123\n+  password FAKEfake0123\n end", "secret": "OLDfake0123", "kept": ["login ci", "\n+  password ", " end"]},
+    {"input": " machine git.example.com\n   login ci\n-  password OLDfake0123\n+  password FAKEfake0123\n end", "secret": "FAKEfake0123", "kept": ["login ci", "\n+  password ", " end"]},
+    {"input": "     1\tmachine git.example.com\n     2\t  login ci\n     3\t  password FAKEfake\n     4\tend", "secret": "FAKEfake", "kept": ["login ci", "\n     4\tend"]},
+    {"input": "machine git.example.com\n  # the CI account\n  login ci\n  password FAKEfake\n", "secret": "FAKEfake", "kept": ["# the CI account", "login ci"]},
+    {"input": "+default login ci password FAKEfake0123", "secret": "FAKEfake0123", "kept": ["+default login ci"]},
+    {"input": "machine localhost password FAKEfake0123 login ci", "secret": "FAKEfake0123", "kept": ["machine localhost password ", " login ci"]},
+    {"input": "machine myhost login ci password FAKEfake0123", "secret": "FAKEfake0123", "kept": ["machine myhost login ci"]},
+    {"input": "npm config set //registry.example.com/:_auth ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["npm config set //registry.example.com/:_auth "]},
+    {"input": "{\"_auth\":\"ZmFrZXVzZXI6RkFLRWZha2UwMTIz\",\"email\":\"ci@example.com\"}", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["\"email\":\"ci@example.com\""]}
   ],
   "invisibles": [
     "\u200b",
@@ -241,6 +253,15 @@
     "machine api.example.com login ci password $API_TOKEN",
     "machine api.example.com login ci password <token>",
     "machine learning password strength models",
-    "The default login page password field is empty."
+    "The default login page password field is empty.",
+    "{\"auth\": \"userOnly\"}",
+    "{\"auth\": \"userOrAdmin\"}",
+    "\"auth\": \"authOptional\"",
+    "self._auth = userOptions",
+    "this._auth = baseOptions;",
+    "The machine requires login password authentication",
+    "Log into the machine with login and password credentials",
+    "SSH to the machine 10.0.0.5:22 password authentication is off",
+    "default login admin password reset."
   ]
 }

@@ -1315,6 +1315,65 @@ fn private_key_patterns() -> &'static [SpanRule] {
     })
 }
 
+/// The space between two `.netrc` tokens. An entry can span lines, and captured
+/// text puts a diff marker or a line number before each one.
+macro_rules! netrc_gap {
+    () => {
+        r"(?:\s|\n[ \t]*(?:[+-]|[0-9]+(?:\t|→|:))|\n(?:[+-]|[ \t]*[0-9]+(?:\t|→|:))?[ \t]*#[^\r\n]*)+"
+    };
+}
+
+macro_rules! netrc_word {
+    () => {
+        r#"[^\s"\\]+"#
+    };
+}
+
+/// `machine <host>`, where the host has a dot or a port, or is `localhost`.
+macro_rules! netrc_host {
+    () => {
+        concat!(
+            r"\bmachine",
+            netrc_gap!(),
+            r#"(?:localhost|[^\s"\\]*[.:][^\s"\\]*)"#
+        )
+    };
+}
+
+/// `login <user>`, with the optional `account <name>`.
+macro_rules! netrc_login {
+    () => {
+        concat!(
+            netrc_gap!(),
+            "login",
+            netrc_gap!(),
+            netrc_word!(),
+            "(?:",
+            netrc_gap!(),
+            "account",
+            netrc_gap!(),
+            netrc_word!(),
+            ")?"
+        )
+    };
+}
+
+/// A `.netrc` password. A quote or backslash inside it belongs to it, unless it
+/// ends a JSON string or is an escaped line break.
+macro_rules! netrc_password {
+    () => {
+        r#"(?:"(?:[^"\\\r\n]|\\.)+"|\\+"[^"\\\r\n]+\\+"|(?:[^\s"\\]|\\*"[A-Za-z0-9]|\\+[^nrt"\\\s])+)"#
+    };
+}
+
+/// The first three characters of a base64 group that holds ASCII text. A word
+/// such as `userOnly` decodes to other bytes.
+macro_rules! base64_ascii {
+    () => {
+        "[I-Za-f][A-HQ-Xg-nw-z0-3][ABEFIJMNQRUVYZcdghklopstwx014589]"
+    };
+}
+
 fn credential_patterns() -> &'static [CredentialRule] {
     static RULES: OnceLock<Vec<CredentialRule>> = OnceLock::new();
     RULES.get_or_init(|| {
@@ -1581,23 +1640,75 @@ fn credential_patterns() -> &'static [CredentialRule] {
                 is_credential: true,
                 added_after_3_7_5: true,
             },
-            // A `.netrc` entry.
+            // A whole `.netrc` entry, on one line or several.
             CredentialRule {
                 rule: SpanRule::new(concat!(
-                    r#"(?:\bmachine\s+(?:[^\s"\\]+\s+login|localhost|[^\s"\\]*[.:][^\s"\\]*)"#,
-                    r"|(?m:^)[ \t]*default\s+login)\s+",
-                    r#"(?:[^\s"\\]+\s+(?:account\s+[^\s"\\]+\s+)?)?"#,
-                    r#"password\s+(?P<secret>(?P<value>\\*"[^"\\\r\n]+\\*"|[^\s"\\]+))"#,
+                    netrc_host!(),
+                    netrc_login!(),
+                    netrc_gap!(),
+                    "password",
+                    netrc_gap!(),
+                    "(?P<secret>(?P<value>",
+                    netrc_password!(),
+                    "))"
                 )),
                 is_credential: true,
                 added_after_3_7_5: true,
             },
-            // npm's `_auth=` and Docker's `"auth"`: the base64 of `user:password`.
+            // The new password of an edited `.netrc` entry, after the removed line.
             CredentialRule {
                 rule: SpanRule::new(concat!(
-                    r#"(?:(?:^|[^A-Za-z0-9])(?i:_auth)[ \t]*=[ \t]*(?:\\*"|')?|(?:\\*"|')auth(?:\\*"|')\s*(?:=>|:)\s*(?:\\*"|'))"#,
-                    r"(?P<secret>(?:[A-Za-z0-9+/]{4})*",
-                    r"(?:[A-Za-z0-9+/][DTjz][o-r][A-Za-z0-9+/=]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6|[A-Za-z0-9+/]{4}O[g-v][A-Za-z0-9+/][A-Za-z0-9+/=])",
+                    netrc_host!(),
+                    netrc_login!(),
+                    netrc_gap!(),
+                    "password",
+                    r"[ \t]+[^\r\n]+\r?\n\+[ \t]*password[ \t]+",
+                    "(?P<secret>(?P<value>",
+                    netrc_password!(),
+                    "))"
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // A `.netrc` entry with a bare host name, no `login`, or `default`. Prose reads
+            // the same, so the password needs more than letters.
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    "(?:",
+                    netrc_host!(),
+                    "(?:",
+                    netrc_gap!(),
+                    "account",
+                    netrc_gap!(),
+                    netrc_word!(),
+                    ")?",
+                    r"|\b(?:machine",
+                    netrc_gap!(),
+                    netrc_word!(),
+                    "|default)",
+                    netrc_login!(),
+                    ")",
+                    netrc_gap!(),
+                    "password",
+                    netrc_gap!(),
+                    r#"(?P<secret>(?P<value>[A-Za-z.,;:!?()'`*-]*[^\sA-Za-z.,;:!?()'`*"\\-]"#,
+                    netrc_password!(),
+                    "?))"
+                )),
+                is_credential: true,
+                added_after_3_7_5: true,
+            },
+            // npm's `_auth=` and Docker's `"auth"`: the base64 of `user:password`, with an
+            // ASCII user name.
+            CredentialRule {
+                rule: SpanRule::new(concat!(
+                    r#"(?:(?:^|[^A-Za-z0-9])(?i:_auth)(?:[ \t]*[=:][ \t]*|[ \t]+)(?:\\*"|')?|(?:\\*"|')_?auth(?:\\*"|')\s*(?:=>|:)\s*(?:\\*"|'))"#,
+                    "(?P<secret>(?:",
+                    base64_ascii!(),
+                    "[A-Za-z0-9+/])*",
+                    "(?:[I-Za-f][DTjz][o-r][A-Za-z0-9+/=]|[I-Za-f][A-HQ-Xg-nw-z0-3][AEIMQUYcgkosw048]6|",
+                    base64_ascii!(),
+                    r"[A-Za-z0-9+/]O[g-v][A-Za-z0-9+/][A-Za-z0-9+/=])",
                     r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?)",
                     r"(?:[^A-Za-z0-9+/=]|$)",
                 )),

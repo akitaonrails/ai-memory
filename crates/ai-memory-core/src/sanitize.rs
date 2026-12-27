@@ -25,6 +25,7 @@
 //! Databricks, Shopify and Atlassian tokens, Google ya29.…/GOCSPX-…,
 //! webhook signing secrets and Slack/Discord webhook URLs, age identities,
 //! presigned-URL signatures, `curl -u user:pass`, `--password VALUE`,
+//! `.netrc` passwords, npm's `_auth` and Docker's `"auth"`,
 //! dotless base64 JSON tokens (Cloudflare tunnel tokens), Rails' and
 //! Phoenix's `secret_key_base`, and anything
 //! matching the generic `*_(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|CREDENTIAL|
@@ -966,6 +967,65 @@ fn is_word_slug(matched: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_' | '.'))
 }
 
+/// The space between two `.netrc` tokens. An entry can span lines, and captured
+/// text puts a diff marker or a line number before each one.
+macro_rules! netrc_gap {
+    () => {
+        r"(?:\s|\n[ \t]*(?:[+-]|[0-9]+(?:\t|→|:))|\n(?:[+-]|[ \t]*[0-9]+(?:\t|→|:))?[ \t]*#[^\r\n]*)+"
+    };
+}
+
+macro_rules! netrc_word {
+    () => {
+        r#"[^\s"\\]+"#
+    };
+}
+
+/// `machine <host>`, where the host has a dot or a port, or is `localhost`.
+macro_rules! netrc_host {
+    () => {
+        concat!(
+            r"\bmachine",
+            netrc_gap!(),
+            r#"(?:localhost|[^\s"\\]*[.:][^\s"\\]*)"#
+        )
+    };
+}
+
+/// `login <user>`, with the optional `account <name>`.
+macro_rules! netrc_login {
+    () => {
+        concat!(
+            netrc_gap!(),
+            "login",
+            netrc_gap!(),
+            netrc_word!(),
+            "(?:",
+            netrc_gap!(),
+            "account",
+            netrc_gap!(),
+            netrc_word!(),
+            ")?"
+        )
+    };
+}
+
+/// A `.netrc` password. A quote or backslash inside it belongs to it, unless it
+/// ends a JSON string or is an escaped line break.
+macro_rules! netrc_password {
+    () => {
+        r#"(?:"(?:[^"\\\r\n]|\\.)+"|\\+"[^"\\\r\n]+\\+"|(?:[^\s"\\]|\\*"[A-Za-z0-9]|\\+[^nrt"\\\s])+)"#
+    };
+}
+
+/// The first three characters of a base64 group that holds ASCII text. A word
+/// such as `userOnly` decodes to other bytes.
+macro_rules! base64_ascii {
+    () => {
+        "[I-Za-f][A-HQ-Xg-nw-z0-3][ABEFIJMNQRUVYZcdghklopstwx014589]"
+    };
+}
+
 /// The value half of the `env_secret` rules.
 ///
 /// A quoted value ends at its closing quote, escapes inside it included:
@@ -1419,31 +1479,77 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#,
         "password",
     ),
-    // The password of a `.netrc` entry, on one line or spread over several, in
-    // either order with `login`. Without a `login` the machine needs to look
-    // like a host, and `default` has to start a line, so prose about a machine
-    // or a default login keeps its words.
     // <https://www.gnu.org/software/inetutils/manual/html_node/The-_002enetrc-file.html>
+    // A whole `.netrc` entry, on one line or several.
     (
         concat!(
-            r#"(?:\bmachine\s+(?:[^\s"\\]+\s+login|localhost|[^\s"\\]*[.:][^\s"\\]*)"#,
-            r"|(?m:^)[ \t]*default\s+login)\s+",
-            r#"(?:[^\s"\\]+\s+(?:account\s+[^\s"\\]+\s+)?)?"#,
-            r#"password\s+(?P<secret>(?P<value>\\*"[^"\\\r\n]+\\*"|[^\s"\\]+))"#,
+            netrc_host!(),
+            netrc_login!(),
+            netrc_gap!(),
+            "password",
+            netrc_gap!(),
+            "(?P<secret>(?P<value>",
+            netrc_password!(),
+            "))"
+        ),
+        "password",
+    ),
+    // The new password of an edited `.netrc` entry, after the removed line.
+    (
+        concat!(
+            netrc_host!(),
+            netrc_login!(),
+            netrc_gap!(),
+            "password",
+            r"[ \t]+[^\r\n]+\r?\n\+[ \t]*password[ \t]+",
+            "(?P<secret>(?P<value>",
+            netrc_password!(),
+            "))"
+        ),
+        "password",
+    ),
+    // A `.netrc` entry with a bare host name, no `login`, or `default`. Prose reads
+    // the same, so the password needs more than letters.
+    (
+        concat!(
+            "(?:",
+            netrc_host!(),
+            "(?:",
+            netrc_gap!(),
+            "account",
+            netrc_gap!(),
+            netrc_word!(),
+            ")?",
+            r"|\b(?:machine",
+            netrc_gap!(),
+            netrc_word!(),
+            "|default)",
+            netrc_login!(),
+            ")",
+            netrc_gap!(),
+            "password",
+            netrc_gap!(),
+            r#"(?P<secret>(?P<value>[A-Za-z.,;:!?()'`*-]*[^\sA-Za-z.,;:!?()'`*"\\-]"#,
+            netrc_password!(),
+            "?))"
         ),
         "password",
     ),
     // npm's `_auth=` and the `"auth"` of a Docker `config.json`: the base64 of
-    // `user:password`. The value has to hold an encoded `:`, one alternative for
-    // each place it can take in a group of four characters, so `"auth":"required"`
-    // and `_auth = someProvider` stay.
+    // `user:password`. The value has to hold an encoded `:` after an ASCII user
+    // name, one alternative for each place it can take in a group of four
+    // characters, so `"auth":"required"` and `_auth = userOptions` stay.
     // <https://docs.npmjs.com/cli/v11/configuring-npm/npmrc#auth-related-configuration>
     // <https://docs.docker.com/reference/cli/docker/login/>
     (
         concat!(
-            r#"(?:(?:^|[^A-Za-z0-9])(?i:_auth)[ \t]*=[ \t]*(?:\\*"|')?|(?:\\*"|')auth(?:\\*"|')\s*(?:=>|:)\s*(?:\\*"|'))"#,
-            r"(?P<secret>(?:[A-Za-z0-9+/]{4})*",
-            r"(?:[A-Za-z0-9+/][DTjz][o-r][A-Za-z0-9+/=]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6|[A-Za-z0-9+/]{4}O[g-v][A-Za-z0-9+/][A-Za-z0-9+/=])",
+            r#"(?:(?:^|[^A-Za-z0-9])(?i:_auth)(?:[ \t]*[=:][ \t]*|[ \t]+)(?:\\*"|')?|(?:\\*"|')_?auth(?:\\*"|')\s*(?:=>|:)\s*(?:\\*"|'))"#,
+            "(?P<secret>(?:",
+            base64_ascii!(),
+            "[A-Za-z0-9+/])*",
+            "(?:[I-Za-f][DTjz][o-r][A-Za-z0-9+/=]|[I-Za-f][A-HQ-Xg-nw-z0-3][AEIMQUYcgkosw048]6|",
+            base64_ascii!(),
+            r"[A-Za-z0-9+/]O[g-v][A-Za-z0-9+/][A-Za-z0-9+/=])",
             r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?)",
             r"(?:[^A-Za-z0-9+/=]|$)",
         ),
@@ -7478,6 +7584,8 @@ mod tests {
             ("password", RightQuoteDelimited),
             ("password", RightQuoteDelimited),
             ("password", None),
+            ("password", LeftAnchored),
+            ("password", LeftAnchored),
             ("password", LeftAnchored),
             ("auth_header", LeftAnchored),
             ("auth_header", AsciiRunStart),
