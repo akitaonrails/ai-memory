@@ -897,7 +897,10 @@ boundary before startup healing or cwd-prefix matching.
 
 The native hook spools events locally. Session start does a short bounded cleanup
 drain before fetching a handoff; session end starts a detached `hook-drain`
-helper so Claude Code and other agents are not kept open by a large backlog. The
+helper so Claude Code and other agents are not kept open by a large backlog.
+On [ephemeral workers](install.md#cloud-threads-in-claude-projects), set
+`AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1` to drain in-process for up to 750 ms at
+`stop` and `session-end`. The
 built-in timings stay short on agent-facing paths, but high-latency or
 large-backlog instances can raise them with whole-minute overrides. Unlike
 `AI_MEMORY_HOOK_PLATFORM`, these are read by the hook **at runtime**, so they

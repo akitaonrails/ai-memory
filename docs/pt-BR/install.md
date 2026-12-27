@@ -1350,6 +1350,7 @@ inteiros no ambiente do agente; nenhuma reexecução do `install-hooks` é neces
 | `AI_MEMORY_HOOK_HANDOFF_TIMEOUT_MINUTES` | 3 segundos | 60 minutos | o GET síncrono de handoff em `session-start` |
 | `AI_MEMORY_HOOK_START_BUDGET_MINUTES` | 3 segundos | 60 minutos | tempo total que `session-start` pode gastar aguardando o lock de drenagem e a limpeza |
 | `AI_MEMORY_HOOK_BACKGROUND_DRAIN_BUDGET_MINUTES` | 5 minutos | 60 minutos | tempo total que o assistente desacoplado `hook-drain` pode gastar após uma fronteira de drenagem em segundo plano |
+| `AI_MEMORY_HOOK_EPHEMERAL_DRAIN` | desativado | `1` | em workers efêmeros, o hook nativo tenta enviar o spool no próprio processo em `stop` e `session-end`, com 750 ms para obter o lock e enviar as requisições |
 | `AI_MEMORY_HOOK_INCREMENTAL_THRESHOLD` | 32 eventos | inteiro positivo | tamanho do backlog no spool que aciona uma drenagem incremental de 250 ms em `post-tool-use` |
 | `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS` | 8 passagens com falha | inteiro não negativo | passagens com falha na drenagem antes de descartar um evento; `0` desativa apenas descartes por contagem de tentativas |
 
