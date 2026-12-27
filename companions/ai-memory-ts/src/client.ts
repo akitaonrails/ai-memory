@@ -207,6 +207,10 @@ function metadataFromFrontmatter(frontmatter: Raw, change: PageChange): PageMeta
         checkOmission("relations", targets);
       }
     }
+    // A write accepts only the known relation names; an extra one would be lost.
+    for (const [name, targets] of Object.entries(relations)) {
+      if (!(RELATIONS as readonly string[]).includes(name)) checkOmission("relations", targets);
+    }
     if (Object.keys(kept).length > 0) meta.relations = kept;
   } else {
     checkOmission("relations", relations);
@@ -219,7 +223,11 @@ function metadataFromFrontmatter(frontmatter: Raw, change: PageChange): PageMeta
         item !== null &&
         typeof item === "object" &&
         typeof (item as Raw)["path"] === "string" &&
-        typeof (item as Raw)["commit"] === "string",
+        typeof (item as Raw)["commit"] === "string" &&
+        // A write takes only path and commit; any other key would be lost.
+        Object.entries(item as Raw).every(
+          ([key, value]) => key === "path" || key === "commit" || value === undefined || value === null,
+        ),
     )
   ) {
     meta.sourceFiles = (sourceFiles as Raw[]).map((item) => ({

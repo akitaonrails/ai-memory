@@ -466,6 +466,8 @@ describe("pages", () => {
       { relations: { fixes: ["notes/a.md"], causes: ["notes/b.md", 7] } },
       { source_files: [{ path: "deploy.sh", commit: "3f2a9c1" }, { path: "README.md" }] },
       { relations: ["notes/a.md"] },
+      { relations: { fixes: ["notes/a.md"], depends_on: ["notes/deps.md"] } },
+      { source_files: [{ path: "src/main.rs", commit: "abcd123", lines: "1-15" }] },
       { pinned: "yes" },
       { tier: "custom" },
       { title: 2026 },
@@ -499,6 +501,29 @@ describe("pages", () => {
       body: payloads.read.body,
       tags: ["rust", "2026"],
       tier: "working",
+      expected_page_id: payloads.PAGE_ID,
+    });
+  });
+
+  it("update can explicitly replace or clear relations and source files it cannot carry", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_read_page", () => ({
+      ...payloads.read,
+      frontmatter: {
+        relations: { fixes: ["notes/readme.md"], depends_on: ["notes/deps.md"] },
+        source_files: [{ path: "src/main.rs", commit: "abcd123", lines: "1-15" }],
+      },
+    }));
+    server.tools.set("memory_write_page", () => payloads.write);
+    await memory.pages.update("notes/retries.md", () => ({
+      relations: { fixes: ["notes/readme.md"] },
+      sourceFiles: null,
+    }));
+    assert.deepEqual(server.lastArgs(), {
+      ...SCOPE,
+      path: "notes/retries.md",
+      body: payloads.read.body,
+      relations: { fixes: ["notes/readme.md"] },
       expected_page_id: payloads.PAGE_ID,
     });
   });
