@@ -980,7 +980,8 @@ replaced). A version another write replaced stays listed; an expired one does
 not, and a page whose TTL has passed has no history. Next to that link,
 **Copy markdown** and **Download .md** share the Markdown body, including
 leading blank lines and the original heading, even when the page shows that
-heading only once as its title. They omit the YAML frontmatter. Copy needs
+heading only once as its title. They omit the YAML frontmatter. The download
+keeps the body's original line endings, including mixed LF and CRLF. Copy needs
 HTTPS or a loopback address, where browsers allow clipboard access. The project page
 lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
