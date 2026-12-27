@@ -11789,6 +11789,7 @@ fn page_patch_error(path: &PagePath, error: crate::page_patch::PatchError) -> Mc
         | PatchError::BatchTooLarge
         | PatchError::MissingAnchor
         | PatchError::UnexpectedAnchor
+        | PatchError::HiddenHeading
         | PatchError::InvalidNewHeading => ("invalid_patch", None),
     };
     McpError::invalid_params(
