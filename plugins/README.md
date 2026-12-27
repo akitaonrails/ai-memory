@@ -28,9 +28,10 @@ The script hands each lifecycle event to the installed binary's native
 `ai-memory hook` command, the same command `ai-memory install-hooks` wires.
 That command applies capture policy (`ignore_paths`, allowlist mode, server
 profiles) before the event is spooled or sent, and delivers it only to your
-ai-memory server. The script itself sends nothing. Without the binary it
-prints one line of guidance at session start and exits 0, so the agent is
-never blocked.
+ai-memory server. By default, a missing binary produces a session-start
+notice and no network traffic. Disposable workers can opt into
+[direct hook delivery](https://github.com/akitaonrails/ai-memory/blob/main/docs/install.md#marketplace-plugins)
+with curl. This sends raw events without native capture policy or spooling.
 
 No telemetry, and no credentials in any plugin file: hooks and the MCP bridge
 use the credentials the ai-memory CLI already stores.

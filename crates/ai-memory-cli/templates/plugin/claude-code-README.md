@@ -14,7 +14,7 @@ The plugin does not contain ai-memory. Install the binary once, separately,
 and run `ai-memory setup` (install script, Homebrew, AUR, RPM, the Docker
 wrapper or the macOS app; see the
 [install guide](https://github.com/akitaonrails/ai-memory#install)). Without
-the binary the plugin captures nothing: it says so once at session start and
+the binary the plugin captures nothing by default: it says so once at session start and
 never blocks Claude.
 
 The plugin needs ai-memory 3.0 or later. With an older binary the hooks

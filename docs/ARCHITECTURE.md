@@ -1301,9 +1301,9 @@ use, pinned to the binary's version and the `v<version>` tag (#1166). A CLI
 suite test fails when the committed tree differs from its output, and
 `bin/release` re-runs it after the version bump. Each plugin's hooks call one
 POSIX launcher that finds the installed binary and `exec`s the native `hook`
-with `AI_MEMORY_HOOK_ORIGIN=<agent>-plugin`; the launcher has no capture
-logic, so the plugin is a fourth front door that adds nothing to the trust
-surface. The origin lets `hook` drop a plugin copy that a Claude settings-file
+with `AI_MEMORY_HOOK_ORIGIN=<agent>-plugin`. A worker without the binary can
+[opt into direct curl delivery](install.md#marketplace-plugins) of raw events
+from an unmarked working directory. On the native path the origin lets `hook` drop a plugin copy that a Claude settings-file
 hook already delivers and skip folderless sessions
 (`commands/plugin_origin.rs`). `setup` and the `run` auto-wire leave an agent
 with an enabled plugin unwired; `doctor`, `upgrade` and `uninstall` read the

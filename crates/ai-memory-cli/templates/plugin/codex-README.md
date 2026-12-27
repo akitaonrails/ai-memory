@@ -11,7 +11,7 @@ This plugin is generated from the ai-memory repository
 The plugin does not contain ai-memory. Install the binary once, separately,
 and run `ai-memory setup` (see the
 [install guide](https://github.com/akitaonrails/ai-memory#install)). Without
-the binary the plugin captures nothing and never blocks Codex.
+the binary the plugin captures nothing by default and never blocks Codex.
 
 The plugin needs ai-memory 3.0 or later. With an older binary the hooks
 fall back to `http://127.0.0.1:49374` and print an upgrade hint, and the

@@ -11,8 +11,9 @@ change any file, setting or hook, and do not run any command other than the
 two below.
 
 1. Run `ai-memory --version`. If the command is not found, say that the
-   ai-memory binary is not installed (or not on `PATH`), that this session is
-   therefore not captured while the memory tools may still answer from an
+   ai-memory binary is not installed (or not on `PATH`), that capture is off by
+   default unless the worker opted into direct hook delivery, and that the
+   memory tools may still answer from an
    ai-memory server, and point to
    <https://github.com/akitaonrails/ai-memory#install>. Stop there.
 2. Run `ai-memory doctor` in the current project directory.

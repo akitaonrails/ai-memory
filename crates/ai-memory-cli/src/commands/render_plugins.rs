@@ -11,7 +11,7 @@
 //! being cut (#1166).
 //!
 //! The plugins stay thin: manifests, skills, and one POSIX launcher that hands
-//! each lifecycle event to the installed binary's native `hook` command. No
+//! events to the native `hook` command or an opt-in curl fallback. No
 //! build step, no bundled binary, no first-run download.
 
 use std::path::Path;
@@ -380,7 +380,7 @@ mod tests {
     /// The plugins never call the curl script bundle, which sits outside
     /// capture-policy v1, and never carry a credential.
     #[test]
-    fn plugins_use_only_the_native_hook_and_carry_no_credential() {
+    fn plugins_keep_credentials_out_of_manifests_and_gate_curl() {
         for file in render("1.0.0") {
             let lower = file.contents.to_ascii_lowercase();
             if file.path.ends_with(".json") {
@@ -396,7 +396,7 @@ mod tests {
         let files = render("1.0.0");
         let launcher = &file(&files, "plugins/claude-code/scripts/ai-memory-hook").contents;
         assert!(launcher.contains("exec \"$bin\" \"$@\""));
-        assert!(!launcher.contains("curl"));
+        assert!(launcher.contains(r#"[ "${AI_MEMORY_HOOK_CURL_FALLBACK:-}" = 1 ]"#));
         assert!(!launcher.contains("wget"));
     }
 

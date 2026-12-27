@@ -29,6 +29,7 @@ on:
       - "crates/ai-memory-core/src/routing_skills/**"
       - "crates/ai-memory-core/src/routing_skills.rs"
       - "tests/hooks/test_plugin_launcher.sh"
+      - "tests/hooks/test_plugin_curl.py"
       - "tests/e2e/claude_plugin_smoke.py"
       - "tests/e2e/codex_plugin_smoke.py"
       - "bin/ai-memory"
@@ -98,6 +99,7 @@ jobs:
             plugins/codex/scripts/ai-memory-hook \
             tests/hooks/test_plugin_launcher.sh
       - run: sh tests/hooks/test_plugin_launcher.sh
+      - run: python3 tests/hooks/test_plugin_curl.py
 
   e2e:
     name: sandboxed Claude Code and Codex runs

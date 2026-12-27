@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added opt-in curl delivery for marketplace hooks on disposable workers
+  without ai-memory. Set `AI_MEMORY_HOOK_CURL_FALLBACK=1`, a server URL and a
+  bearer token to send raw events from unmarked directories. (#1166)
+
 - Added a native Windows on Arm build. Releases publish
   `ai-memory-windows-aarch64.zip`, built and smoke-tested on GitHub's
   `windows-11-arm` runner and under the same signing policy as the x86_64 zip.
