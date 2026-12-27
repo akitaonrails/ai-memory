@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1` for workers that kill background
+  processes when a native hook exits. At turn and session end the hook now
+  spends up to 750 ms trying to deliver queued events before it returns.
+  Other hooks keep their usual delivery behavior. (#3273)
+
 - Added a native Windows on Arm build. Releases publish
   `ai-memory-windows-aarch64.zip`, built and smoke-tested on GitHub's
   `windows-11-arm` runner and under the same signing policy as the x86_64 zip.

@@ -8,7 +8,8 @@
 //! after enqueue it spawns a detached `hook-drain` process, whose stdout/stderr
 //! are redirected away from the agent, and that process drains under an
 //! exclusive spool lock with a longer bounded budget. Zero, whose hook sandbox
-//! kills detached children, drains in-process within a short fixed budget.
+//! kills detached children, drains in-process. Ephemeral workers can opt into
+//! a shorter in-process drain at both turn and session end.
 //!
 //! See `docs/windows.md#native-hook-command-claude-code-on-windows`.
 
@@ -65,6 +66,8 @@ const HANDOFF_TIMEOUT_ENV: &str = "AI_MEMORY_HOOK_HANDOFF_TIMEOUT_MINUTES";
 const START_BUDGET_ENV: &str = "AI_MEMORY_HOOK_START_BUDGET_MINUTES";
 const BACKGROUND_DRAIN_BUDGET_ENV: &str = "AI_MEMORY_HOOK_BACKGROUND_DRAIN_BUDGET_MINUTES";
 
+const EPHEMERAL_DRAIN_ENV: &str = "AI_MEMORY_HOOK_EPHEMERAL_DRAIN";
+const EPHEMERAL_DRAIN_BUDGET: Duration = Duration::from_millis(750);
 const INCREMENTAL_THRESHOLD_ENV: &str = "AI_MEMORY_HOOK_INCREMENTAL_THRESHOLD";
 const MANAGED_RUN_ENV: &str = "AI_MEMORY_RUN_ID";
 /// How a launcher started this session (#2180). An orchestrator sets
@@ -83,8 +86,8 @@ const LINEAGE_ENV: &str = "AI_MEMORY_LINEAGE";
 /// light session pays only a `read_dir`. Override via the env var above.
 const DEFAULT_INCREMENTAL_THRESHOLD: usize = 32;
 const MAX_BRIEFED_MARKERS: usize = 512;
-/// Total budget, lock wait included, for a `session-end` drained in-process
-/// ([`session_end_drains_in_process`]). Fixed rather than env-overridable:
+/// Default budget, lock wait included, for Zero's in-process `session-end`
+/// ([`in_process_drain_limits`]). Fixed rather than env-overridable:
 /// together with [`IN_PROCESS_SESSION_END_DEADLINE`] it has to stay inside
 /// Zero's 30-second hook timeout.
 const IN_PROCESS_SESSION_END_DRAIN_BUDGET: Duration = Duration::from_secs(10);
@@ -431,32 +434,57 @@ fn dispatch_backfill_close(
     }
 }
 
-/// Zero runs hooks in a sandbox started with `--die-with-parent`, which kills
-/// a detached drainer the moment the hook exits, so its `session-end` drains
-/// in-process within [`IN_PROCESS_SESSION_END_DRAIN_BUDGET`] instead (#1172).
-fn session_end_drains_in_process(agent: AgentKind, event: &str) -> bool {
-    agent == AgentKind::Zero && event == "session-end"
+struct DrainLimits {
+    per_event_timeout: Duration,
+    budget: Duration,
+    deadline: Duration,
 }
 
-/// Drain the spool from the hook process itself, for a harness that kills the
-/// detached drainer. Undelivered events stay spooled for the next boundary.
-async fn drain_session_end_in_process(
+fn in_process_drain_limits(
+    agent: AgentKind,
+    event: HookEvent,
+    runtime_env: &RuntimeEnv,
+) -> Option<DrainLimits> {
+    if matches!(event, HookEvent::Stop | HookEvent::SessionEnd)
+        && runtime_env
+            .var_os(EPHEMERAL_DRAIN_ENV)
+            .is_some_and(|v| v == "1")
+    {
+        return Some(DrainLimits {
+            per_event_timeout: EPHEMERAL_DRAIN_BUDGET,
+            budget: EPHEMERAL_DRAIN_BUDGET,
+            deadline: EPHEMERAL_DRAIN_BUDGET,
+        });
+    }
+    // Zero's --die-with-parent sandbox kills detached drainers (#1172).
+    (agent == AgentKind::Zero && event == HookEvent::SessionEnd).then(|| DrainLimits {
+        per_event_timeout: drain_event_timeout_from(|key| {
+            runtime_env.var_os(key).and_then(|v| v.into_string().ok())
+        })
+        .min(IN_PROCESS_SESSION_END_DRAIN_BUDGET),
+        budget: IN_PROCESS_SESSION_END_DRAIN_BUDGET,
+        deadline: IN_PROCESS_SESSION_END_DEADLINE,
+    })
+}
+
+async fn drain_boundary_in_process(
     spool: &Path,
     data_dir: &Path,
     max_attempts: hook_spool::MaxAttempts,
+    limits: DrainLimits,
 ) {
     let drain = hook_spool::drain_exclusive_within_budget(
         spool,
         data_dir,
-        IN_PROCESS_SESSION_END_DRAIN_BUDGET,
-        drain_event_timeout().min(IN_PROCESS_SESSION_END_DRAIN_BUDGET),
+        limits.budget,
+        limits.per_event_timeout,
         max_attempts,
     );
     // The budget stops new requests; this also stops one already in flight
     // (an old server's per-event fallback, a token refresh). Cancelling only
     // at an await point leaves every spool file whole: at worst an accepted
     // event is re-sent and the server's ingest key skips it.
-    let _ = tokio::time::timeout(IN_PROCESS_SESSION_END_DEADLINE, drain).await;
+    let _ = tokio::time::timeout(limits.deadline, drain).await;
 }
 
 fn session_id_state_path(data_dir: &Path, agent: AgentKind) -> PathBuf {
@@ -3922,12 +3950,12 @@ where
         .await;
     }
 
-    // Boundary drain trigger: enqueue first, then ask a detached native drainer
-    // to flush the shared spool. `session-end` remains the primary close path,
-    // but `stop` and `pre-compact` also trigger the helper so delivery does not
-    // rely on the single hook most likely to be cancelled during agent shutdown.
-    if !external_capture && session_end_drains_in_process(agent_kind, &args.event) {
-        drain_session_end_in_process(&spool, &dd, max_attempts).await;
+    // Drain only after enqueue. A worker that kills children on hook exit
+    // needs the delivery attempt to finish before we return.
+    if !external_capture
+        && let Some(limits) = in_process_drain_limits(agent_kind, hook_event, &runtime_env)
+    {
+        drain_boundary_in_process(&spool, &dd, max_attempts, limits).await;
     } else if !external_capture
         && (incremental_background_drain
             || should_spawn_background_drainer(&args.event)
@@ -5097,22 +5125,33 @@ mod tests {
     }
 
     #[test]
-    fn only_zero_session_end_drains_in_process() {
-        assert!(session_end_drains_in_process(
-            AgentKind::Zero,
-            "session-end"
-        ));
-        for event in ["session-start", "post-tool-use", "subagent-stop"] {
-            assert!(
-                !session_end_drains_in_process(AgentKind::Zero, event),
-                "{event}"
-            );
-        }
-        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Zcode] {
-            assert!(
-                !session_end_drains_in_process(agent, "session-end"),
-                "{agent:?}"
-            );
+    fn only_zero_session_end_drains_in_process_by_default() {
+        for vars in [
+            &[][..],
+            &[(EPHEMERAL_DRAIN_ENV, "0")],
+            &[(EPHEMERAL_DRAIN_ENV, "invalid")],
+        ] {
+            let env = RuntimeEnv::with_process_env_for_tests(vars);
+            for agent in [
+                AgentKind::Zero,
+                AgentKind::ClaudeCode,
+                AgentKind::Codex,
+                AgentKind::Zcode,
+            ] {
+                for event in [
+                    HookEvent::SessionStart,
+                    HookEvent::PostToolUse,
+                    HookEvent::SubagentStop,
+                    HookEvent::Stop,
+                    HookEvent::SessionEnd,
+                ] {
+                    assert_eq!(
+                        in_process_drain_limits(agent, event, &env).is_some(),
+                        agent == AgentKind::Zero && event == HookEvent::SessionEnd,
+                        "{agent:?} {event:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -6382,8 +6421,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_and_pre_compact_spawn_background_drainer_after_enqueue() {
-        for event in ["stop", "pre-compact"] {
+    async fn default_boundaries_spawn_background_drainer_after_enqueue() {
+        for event in ["stop", "pre-compact", "session-end"] {
             let tmp = tempfile::tempdir().unwrap();
             let data_dir = tmp.path().to_path_buf();
             let spool = hook_spool::spool_dir(&data_dir);
@@ -6402,7 +6441,7 @@ mod tests {
                 capture_mode: None,
             };
 
-            run_with_payload(
+            run_with_payload_in_home(
                 Some(data_dir.clone()),
                 args,
                 r#"{"session_id":"s","cwd":"/tmp"}"#.into(),
@@ -6413,6 +6452,8 @@ mod tests {
                     called.set(called.get() + 1);
                     Ok(())
                 },
+                None,
+                RuntimeEnv::with_process_env_for_tests(&[]),
             )
             .await
             .unwrap();
@@ -6641,6 +6682,69 @@ mod tests {
 
         assert_eq!(stdout, b"{}\n");
         assert_eq!(called.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_drain_delivers_pending_tools_only_at_turn_or_session_end() {
+        for boundary in ["stop", "session-end", "AfterAgent"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let spool = hook_spool::spool_dir(tmp.path());
+            let (base, mut requests) = serve_requests("200 OK", r#"{"accepted":2}"#).await;
+            for event in ["post-tool-use", boundary] {
+                let mut stdout = Vec::new();
+                run_with_payload_in_home(
+                    Some(tmp.path().to_owned()),
+                    claude_args(event, &base),
+                    serde_json::json!({"session_id":"s","cwd":tmp.path(),"tool_name":"Read"})
+                        .to_string(),
+                    &mut stdout,
+                    |_, _| panic!("unexpected detached drain on {event}"),
+                    None,
+                    RuntimeEnv::with_process_env_for_tests(&[(EPHEMERAL_DRAIN_ENV, "1")]),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stdout, b"{}\n");
+                if event == "post-tool-use" {
+                    assert_eq!(hook_spool::spool_len(&spool), 1);
+                    assert!(requests.try_recv().is_err());
+                }
+            }
+            let request = requests.try_recv().expect("batch sent before hook exit");
+            assert!(request.starts_with("POST /hook/batch"), "{request}");
+            assert_eq!(hook_spool::spool_len(&spool), 0, "{boundary}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ephemeral_drain_bounds_a_stalled_server_and_keeps_the_spool() {
+        let tmp = tempfile::tempdir().unwrap();
+        // TCP connects, but the server never sends an HTTP response.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut stdout = Vec::new();
+        let hook = run_with_payload_in_home(
+            Some(tmp.path().to_owned()),
+            claude_args("session-end", &base),
+            serde_json::json!({"session_id":"s","cwd":tmp.path()}).to_string(),
+            &mut stdout,
+            |_, _| panic!("unexpected detached drain"),
+            None,
+            RuntimeEnv::with_process_env_for_tests(&[
+                (EPHEMERAL_DRAIN_ENV, "1"),
+                (DRAIN_TIMEOUT_ENV, "60"),
+            ]),
+        );
+        tokio::time::timeout(Duration::from_millis(1500), hook)
+            .await
+            .expect("hook exceeded the short drain budget")
+            .unwrap();
+        assert_eq!(stdout, b"{}\n");
+        assert_eq!(hook_spool::spool_len(&hook_spool::spool_dir(tmp.path())), 1);
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .expect("delivery was attempted")
+            .unwrap();
     }
 
     fn zero_hook_args(event: &str, server_url: &str) -> HookArgs {

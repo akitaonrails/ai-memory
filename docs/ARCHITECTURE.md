@@ -61,9 +61,10 @@ from hook paths.
    cleanup at session start, and hand
    session-end delivery to a detached lock-aware `hook-drain` helper (Zero,
    whose hook sandbox kills detached children, drains in-process within a
-   fixed 10-second budget instead);
-   high-latency operators can raise the drain/handoff/background caps with
-   minute-based env vars.
+   fixed 10-second budget instead). With `AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1`,
+   native hooks drain in-process on Stop and SessionEnd with a fixed 750 ms
+   budget, including lock contention and in-flight requests. Minute-based
+   overrides for other drains and handoffs cannot extend that budget.
    Agent hot paths never block on the network; saturated servers return HTTP
    429 instead of queueing unbounded work. A native spool drain pauses that
    endpoint for the rest of its pass without charging retry attempts; queued
