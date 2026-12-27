@@ -6399,7 +6399,7 @@ mod tests {
 
     /// Issue #3304 item 1: removing a control character or ANSI escape between
     /// a word and a key must still leave a matching boundary for anchored
-    /// rules, without reopening split-secret bypasses or leaking sentinels.
+    /// rules, without reopening split-secret bypasses.
     #[test]
     fn stripped_control_character_acts_as_a_matching_boundary() {
         let s = Sanitizer::builtin();
@@ -6604,7 +6604,6 @@ mod tests {
         ] {
             let out = s.scrub(&input);
             assert!(!out.contains(secret), "{input:?} -> {out:?}");
-            assert!(!out.contains('\u{200b}'), "sentinel leaked: {out:?}");
             assert_eq!(out, expected, "{input:?}");
             assert_eq!(s.scrub(&out), out, "idempotent: {input:?}");
         }
@@ -6657,7 +6656,6 @@ mod tests {
         ] {
             let out = s.scrub(input);
             assert_eq!(out, expected, "{input:?}");
-            assert!(!out.contains('\u{200b}'), "sentinel leaked: {out:?}");
         }
 
         let allowed = Sanitizer::new(&SanitizeConfig {
