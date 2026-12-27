@@ -3576,11 +3576,28 @@ fn run_powershell_wrapper_with_fake_native(
     let docker = tmp.path().join("docker.cmd");
     std::fs::write(
         &docker,
+        // The wrapper reads the volume token from a created, never-started
+        // helper (#3124): `create` prints the container id, `cp` copies a
+        // volume file to the host path in %3, and `rm` removes the helper.
         concat!(
             "@echo off\r\n",
             ">>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\n",
-            "echo %* | findstr /c:\"auth-tokens/default\" >nul && echo test-volume-token\r\n",
-            "exit /b 0\r\n",
+            "if \"%~1\"==\"create\" (\r\n",
+            "  echo fake-helper-container\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "if not \"%~1\"==\"cp\" exit /b 0\r\n",
+            "echo %~2| findstr /c:\"/data/config.toml\" >nul\r\n",
+            "if not errorlevel 1 (\r\n",
+            "  >\"%~3\" echo bearer_token_file = \"auth-tokens/default\"\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "echo %~2| findstr /c:\"/data/auth-tokens/default\" >nul\r\n",
+            "if not errorlevel 1 (\r\n",
+            "  >\"%~3\" echo test-volume-token\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "exit /b 1\r\n",
         ),
     )
     .unwrap();
@@ -6088,6 +6105,10 @@ mod slow {
         assert!(
             docker_log.contains("auth-tokens/default"),
             "setup must read the configured bearer from the named volume; got {docker_log}"
+        );
+        assert!(
+            docker_log.contains("rm -f fake-helper-container"),
+            "the helper container must be removed after the copy; got {docker_log}"
         );
     }
 
