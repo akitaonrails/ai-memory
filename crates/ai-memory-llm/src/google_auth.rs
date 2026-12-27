@@ -461,12 +461,33 @@ mod tests {
 
     #[test]
     fn a_cleartext_token_uri_off_loopback_is_refused() {
-        let file = br#"{"type":"authorized_user","client_id":"id","client_secret":"secret",
-                      "refresh_token":"refresh","token_uri":"http://accounts.example/token"}"#;
-        let error = parse_credentials(file)
-            .err()
-            .expect("cleartext token_uri must be refused");
-        assert!(error.contains("https"), "{error}");
+        // Host names that only look like loopback, and a scheme other than
+        // http or https, are refused like any remote cleartext host.
+        for token_uri in [
+            "http://accounts.example/token",
+            "http://localhost.evil.example/token",
+            "http://127.0.0.1.nip.io/token",
+            "http://10.0.0.5/token",
+            "ftp://127.0.0.1/token",
+            "not a url",
+        ] {
+            for kind in ["authorized_user", "service_account"] {
+                let file = serde_json::json!({
+                    "type": kind,
+                    "client_id": "id",
+                    "client_secret": "secret",
+                    "refresh_token": "refresh",
+                    "client_email": "a@b.example",
+                    "private_key": include_str!("../tests/support/vertex_test_service_account_key.pem"),
+                    "token_uri": token_uri,
+                })
+                .to_string();
+                let error = parse_credentials(file.as_bytes())
+                    .err()
+                    .unwrap_or_else(|| panic!("{kind} {token_uri} must be refused"));
+                assert!(error.contains("token_uri"), "{kind} {token_uri}: {error}");
+            }
+        }
     }
 
     #[test]
@@ -474,6 +495,8 @@ mod tests {
         for token_uri in [
             "https://oauth2.googleapis.com/token",
             "http://127.0.0.1:8080/token",
+            "http://127.0.0.2:8080/token",
+            "http://[::1]:8080/token",
             "http://localhost:8080/token",
         ] {
             let file = format!(
