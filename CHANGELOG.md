@@ -18,7 +18,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `config.json`. The server and the client companions now redact them.
   An edited or line-numbered `.netrc` entry and `npm config set _auth VALUE`
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
-  stay as written. (#3279)
+  stay as written. (#3279, #3351)
 
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh

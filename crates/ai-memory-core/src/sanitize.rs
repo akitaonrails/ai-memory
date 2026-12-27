@@ -6474,6 +6474,60 @@ mod tests {
         }
     }
 
+    /// The `.netrc` rules repeat a multi-line gap between tokens and the
+    /// `_auth` rule scans a base64 run for an encoded `:`, so entries that
+    /// never reach a password and long base64 runs without a `:` are their
+    /// worst case. An 8x larger input may cost at most 32x the time.
+    #[test]
+    fn netrc_and_auth_rules_stay_linear_on_hostile_input() {
+        let sanitizer = s();
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 9] = [
+            ("entries without a password", |n| {
+                "machine a.example login c account d ".repeat(n / 36)
+            }),
+            ("hosts with comment gaps", |n| {
+                "machine a.example\n  # c\n".repeat(n / 23)
+            }),
+            ("numbered gaps", |n| "machine a.b\n 12\t login ".repeat(n / 24)),
+            ("letter-only passwords", |n| {
+                "default login c password word ".repeat(n / 30)
+            }),
+            ("edited entries without a new password", |n| {
+                format!(
+                    "machine a.b login c password x\n{}",
+                    "+ password\n".repeat(n / 12)
+                )
+            }),
+            ("unclosed quoted password", |n| {
+                format!("machine a.b login c password \"{}", "a ".repeat(n / 2))
+            }),
+            ("auth keys without a value", |n| "_auth=\"auth\":".repeat(n / 13)),
+            ("long base64 without a colon", |n| {
+                format!("\"auth\": \"{}", "QUFB".repeat(n / 4))
+            }),
+            ("repeated short base64", |n| "_auth=QUFB ".repeat(n / 11)),
+        ];
+        let fastest = |input: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let _ = sanitizer.scrub(input);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        for (name, shape) in shapes {
+            let small_time = fastest(&shape(32 * 1024));
+            let large_time = fastest(&shape(256 * 1024));
+            assert!(
+                large_time < small_time * 32 + std::time::Duration::from_millis(50),
+                "{name}: 32 KiB took {small_time:?}, 256 KiB took {large_time:?}"
+            );
+        }
+    }
+
     /// The quoted rules scan a value up to its closing quote, so input full of
     /// opened quotes that never close, or of keys whose values stop short of
     /// the floor, is the worst case for them. The scrub must stay linear in
