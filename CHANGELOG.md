@@ -43,7 +43,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `memory_read_session_observations` returning the wrong session when
   no other session had recent activity. If sessions overlapped, the default
-  read now picks the one that ended last, even if it started first.
+  read now picks the one that ended last, even if it started first. (#3319)
 
 - Fixed project and session usage filters selecting the wrong calls or
   rejecting valid ranges when timestamps included fractions of a microsecond.
