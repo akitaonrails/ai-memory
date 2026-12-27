@@ -6489,7 +6489,9 @@ mod tests {
             ("hosts with comment gaps", |n| {
                 "machine a.example\n  # c\n".repeat(n / 23)
             }),
-            ("numbered gaps", |n| "machine a.b\n 12\t login ".repeat(n / 24)),
+            ("numbered gaps", |n| {
+                "machine a.b\n 12\t login ".repeat(n / 24)
+            }),
             ("letter-only passwords", |n| {
                 "default login c password word ".repeat(n / 30)
             }),
@@ -6502,7 +6504,9 @@ mod tests {
             ("unclosed quoted password", |n| {
                 format!("machine a.b login c password \"{}", "a ".repeat(n / 2))
             }),
-            ("auth keys without a value", |n| "_auth=\"auth\":".repeat(n / 13)),
+            ("auth keys without a value", |n| {
+                "_auth=\"auth\":".repeat(n / 13)
+            }),
             ("long base64 without a colon", |n| {
                 format!("\"auth\": \"{}", "QUFB".repeat(n / 4))
             }),
