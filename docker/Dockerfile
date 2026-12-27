@@ -3,9 +3,10 @@
 # Multi-stage build for the ai-memory MCP server.
 # Builder: rust:1.95-slim with the release binary cached against
 #          BuildKit's cargo registry + target caches.
-# Runtime: debian:bookworm-slim with a non-root `ai-memory` user that
-#          owns /data. CA certificates included for outgoing HTTPS (LLM
-#          providers in M6+).
+# Runtime: gcr.io/distroless/cc-debian12 (no shell, no package manager) with
+#          tini, zlib and a non-root `ai-memory` user (UID 1000) that owns
+#          /data. CA certificates included for outgoing HTTPS (LLM
+#          providers). Design: docs/deploy.md#the-runtime-image.
 #
 # The default final target builds the binary from source. Release automation and
 # CI can target the prebuilt runtime stages after downloading native release
@@ -44,14 +45,39 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release -p ai-memory-cli --features "${AI_MEMORY_FEATURES}" \
  && cp target/release/ai-memory /usr/local/bin/ai-memory
 
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
+# The runtime is distroless (#3124): glibc, libgcc, OpenSSL, CA certificates
+# and tzdata. The shell, coreutils, apt, perl-base and the rest of Debian's
+# required set, which a slim base cannot drop and scanners report CVEs
+# against, are gone. `USER` below runs the server as UID 1000, not the
+# variant's 65532, so existing volumes keep their ownership.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime-distroless
+
+# Distroless has no shell, so everything the runtime needs beyond its base is
+# assembled here and copied in as one tree: `tini` (the init that reaps
+# orphaned helpers), zlib (the release binaries link `libz.so.1`, which
+# `cc-debian12` lacks), their dpkg records in the `status.d` layout distroless
+# uses so image scanners still see both packages, and the `ai-memory` user.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-rootfs
+COPY --from=runtime-distroless /etc/passwd /etc/group /rootfs/etc/
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates tini \
+ && apt-get install -y --no-install-recommends tini \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --system --uid 1000 --user-group --home-dir /data \
-         --shell /usr/sbin/nologin ai-memory \
- && mkdir -p /data \
- && chown -R ai-memory:ai-memory /data
+ && mkdir -p /rootfs/var/lib/dpkg/status.d /rootfs-data \
+ && for pkg in tini zlib1g; do \
+      files="$(dpkg -L "$pkg" | grep -E '^/usr/bin/tini$|/libz\.so\.1(\.[0-9.]+)?$|/copyright$')" \
+      && cp -a --parents $files /rootfs/ \
+      && dpkg-query -s "$pkg" > "/rootfs/var/lib/dpkg/status.d/$pkg" \
+      && md5="$(ls /var/lib/dpkg/info/"$pkg".md5sums /var/lib/dpkg/info/"$pkg":*.md5sums 2>/dev/null | head -n1)" \
+      && for f in $files; do awk -v p="${f#/}" '$2 == p' "$md5"; done \
+           > "/rootfs/var/lib/dpkg/status.d/$pkg.md5sums" \
+      || exit 1; \
+    done \
+ && echo 'ai-memory:x:1000:1000:ai-memory:/data:/sbin/nologin' >> /rootfs/etc/passwd \
+ && echo 'ai-memory:x:1000:' >> /rootfs/etc/group
+
+FROM runtime-distroless AS runtime-base
+COPY --from=runtime-rootfs /rootfs/ /
+COPY --from=runtime-rootfs --chown=1000:1000 /rootfs-data /data
 # Lifecycle-hook scripts bundled into the image so docker-only users
 # can `ai-memory setup-agent` without needing a repo checkout. The
 # scripts live on a path scanned by `install_hooks::resolve_hooks_dir`

@@ -229,12 +229,47 @@ function Update-VolumeToken {
         Use-VolumeToken
         return
     }
+    # The image has no shell (#3124), so the files are read with `cp` from a
+    # created, never-started helper container instead of `cat` inside one. The
+    # staging folder is restricted before anything is copied into it.
+    $Stage = Join-Path ([IO.Path]::GetTempPath()) ("ai-memory-token-" + [Guid]::NewGuid().ToString("N"))
+    # A folder it cannot restrict fails closed, like the copy below.
+    [IO.Directory]::CreateDirectory($Stage) | Out-Null
+    try {
+        Set-AiMemoryOwnerOnlyAcl -Path $Stage -Directory $true
+    } catch {
+        Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    $Container = $null
+    $Token = ""
+    $Succeeded = $false
     $PreviousErrorAction = $ErrorActionPreference
     $ErrorActionPreference = "SilentlyContinue"
     try {
-        $Token = (& $Docker run --rm -v "${DataVolume}:/data:ro" --entrypoint /bin/sh $Image -c 'if grep -qs ''^[[:space:]]*bearer_token_file[[:space:]]*=[[:space:]]*"auth-tokens/default"'' /data/config.toml; then cat /data/auth-tokens/default 2>/dev/null; fi; exit 0' 2>$null)
-        $Succeeded = $LASTEXITCODE -eq 0
+        $Container = [string](@(& $Docker create -v "${DataVolume}:/data:ro" $Image 2>$null) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Last 1)
+        $Container = $Container.Trim()
+        $Succeeded = ($LASTEXITCODE -eq 0) -and $Container
+        if ($Succeeded) {
+            $ConfigCopy = Join-Path $Stage "config.toml"
+            $TokenCopy = Join-Path $Stage "token"
+            & $Docker cp "${Container}:/data/config.toml" $ConfigCopy 2>$null | Out-Null
+            if (($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $ConfigCopy -PathType Leaf) -and
+                (Select-String -LiteralPath $ConfigCopy -Quiet -Pattern '^[ \t]*bearer_token_file[ \t]*=[ \t]*"auth-tokens/default"')) {
+                & $Docker cp "${Container}:/data/auth-tokens/default" $TokenCopy 2>$null | Out-Null
+                if (($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $TokenCopy -PathType Leaf)) {
+                    $Token = [IO.File]::ReadAllText($TokenCopy)
+                }
+            }
+        }
+    } catch {
+        $Succeeded = $false
     } finally {
+        if ($Container) {
+            & $Docker rm -f $Container 2>$null | Out-Null
+        }
+        Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
         $ErrorActionPreference = $PreviousErrorAction
     }
     if (-not $Succeeded) {

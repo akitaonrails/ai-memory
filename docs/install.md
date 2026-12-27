@@ -44,6 +44,9 @@ RPM, macOS menu bar app). This page covers everything else:
 
 The Docker image is published for `linux/amd64` and `linux/arm64`; Apple
 Silicon Macs and ARM64 Linux hosts should not need `--platform linux/amd64`.
+It is distroless: there is no shell inside, so run `ai-memory` subcommands
+directly (`docker exec ai-memory ai-memory status`). See
+[The runtime image](deploy.md#the-runtime-image).
 
 > **Podman.** The `bin/ai-memory` wrapper automatically uses rootless Podman
 > when Docker is not installed. It also works through the `podman-docker`
@@ -4354,8 +4357,9 @@ outcome.
 **Caveat: LLM-fabricated detail.** A bootstrap run can produce
 plausible-but-wrong pages (the LLM doesn't know your project, it's
 inferring from git history). The wiki is git-versioned precisely so
-this is recoverable: review what landed, `docker exec ai-memory git
--C /data/wiki diff HEAD~1`, and revert if it's off.
+this is recoverable: review what landed (`docker cp ai-memory:/data/wiki ./wiki-review`, then
+`git -C ./wiki-review diff HEAD~1` on the host; the image has no `git`), and
+revert if it's off.
 
 ## Logs and read-only sandboxes
 

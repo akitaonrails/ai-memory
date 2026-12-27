@@ -504,8 +504,9 @@ porque seu host já confia nessa raiz; o contêiner não.
    `SSL_CERT_FILE` *substitui* o arquivo padrão, portanto deve conter ambos:
 
    ```bash
-   docker run --rm --entrypoint cat ai-memory:latest \
-     /etc/ssl/certs/ca-certificates.crt > ca-bundle.crt
+   helper=$(docker create ai-memory:latest)
+   docker cp "$helper":/etc/ssl/certs/ca-certificates.crt ca-bundle.crt
+   docker rm "$helper"
    cat corp-root.crt >> ca-bundle.crt
    ```
 
