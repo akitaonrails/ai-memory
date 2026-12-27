@@ -20944,6 +20944,11 @@ mod tests {
                     "{label}: the observation probe must be bounded by session, not by \
                  project: {details:?}"
                 );
+                // No step may fall back to a full table scan either.
+                assert!(
+                    !details.iter().any(|detail| detail.starts_with("SCAN ")),
+                    "{label}: the plan scans a table: {details:?}"
+                );
                 (details, probes)
             };
         for owner in &owners {
