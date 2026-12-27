@@ -76,6 +76,10 @@ version in [`docs/changelog/`](docs/changelog/):
   refused, and consolidation writes its updates for such a page under a
   redacted name. (#3344)
 
+- Fixed `ai-memory-importer` using headings inside HTML comments as
+  page titles when importing OMC wikis and agentmemory vaults. Existing
+  pages keep their stored titles. (#3341)
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed
