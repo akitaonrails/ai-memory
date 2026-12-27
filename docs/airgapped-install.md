@@ -32,7 +32,7 @@ For details on the generated configuration, see the
 If you'd rather not build at all, tagged GitHub Releases publish prebuilt
 binaries for Linux (`linux/amd64`, `linux/arm64`), macOS
 (`ai-memory-macos-aarch64.tar.gz`, `ai-memory-macos-x86_64.tar.gz`), and
-Windows (`ai-memory-windows-x86_64.zip`), each with a SHA-256 checksum
+Windows (`ai-memory-windows-x86_64.zip`, `ai-memory-windows-aarch64.zip`), each with a SHA-256 checksum
 (`SECURITY.md`, "Published executable integrity"). Download once on a
 network-connected machine, verify the checksum, and transfer the artifact
 into the air-gapped environment.

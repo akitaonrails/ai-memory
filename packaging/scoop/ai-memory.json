@@ -1,5 +1,5 @@
 {
-  "##": "Template. The release workflow's scoop job pins version, url and hash from the tag's published .sha256 sidecar before pushing it to akitaonrails/scoop-bucket.",
+  "##": "Template. The release workflow's scoop job pins version, url and hash from the tag's published .sha256 sidecars, and adds the arm64 entry (no release before 3.9.0 has one), before pushing it to akitaonrails/scoop-bucket.",
   "version": "3.3.3",
   "description": "Long-term, cross-session memory for AI coding agents over MCP and lifecycle hooks",
   "homepage": "https://aimemory.sh",
@@ -22,6 +22,9 @@
     "architecture": {
       "64bit": {
         "url": "https://github.com/akitaonrails/ai-memory/releases/download/v$version/ai-memory-windows-x86_64.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/akitaonrails/ai-memory/releases/download/v$version/ai-memory-windows-aarch64.zip"
       }
     },
     "hash": {

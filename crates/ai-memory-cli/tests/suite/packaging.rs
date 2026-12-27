@@ -2002,6 +2002,52 @@ fn interval_expression_scanner_flags_quantifiers_only() {
     assert!(interval_expression("length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/").is_none());
 }
 
+/// Every Windows architecture the release builds reaches each consumer that
+/// picks a Windows zip by name: the release matrix, the reusable build
+/// workflow's runner choice, the Scoop pin, `install.ps1` and `upgrade` (#3139).
+/// Dropping an arch from one of them leaves its users on a 404 or on the
+/// emulated x86_64 build without any test noticing.
+#[test]
+fn windows_release_arches_reach_every_consumer() {
+    let release = read_repo(".github/workflows/release.yml");
+    let windows = read_repo(".github/workflows/windows-release.yml");
+    let installer = read_repo("install.ps1");
+    let upgrade = read_repo("crates/ai-memory-cli/src/commands/upgrade.rs");
+    let scoop = read_repo("packaging/scoop/ai-memory.json");
+
+    assert!(release.contains("arch: [x86_64, aarch64]"));
+    assert!(release.contains("arch: ${{ matrix.arch }}"));
+    assert!(windows.contains("RELEASE_ARTIFACT: ai-memory-windows-${{ inputs.arch }}"));
+    assert!(windows.contains("inputs.arch == 'aarch64' && 'windows-11-arm' || 'windows-latest'"));
+    // Both calls share release.yml's run, where artifact names must be unique.
+    assert!(windows.contains("name: unsigned-windows-exe-${{ inputs.arch }}"));
+    assert!(windows.contains("name: signed-windows-exe-${{ inputs.arch }}"));
+    assert!(
+        windows.contains("0xAA64"),
+        "the package job checks the exe's machine type"
+    );
+    for zip in [
+        "ai-memory-windows-x86_64.zip",
+        "ai-memory-windows-aarch64.zip",
+    ] {
+        assert!(
+            release.contains(&format!("=\"{zip}\"")),
+            "scoop job pins {zip}"
+        );
+        assert!(
+            installer.contains(&format!("'{zip}'")),
+            "install.ps1 installs {zip}"
+        );
+        assert!(
+            upgrade.contains(&format!("Some(\"{zip}\")")),
+            "upgrade selects {zip}"
+        );
+        assert!(scoop.contains(zip), "the Scoop template autoupdates {zip}");
+    }
+    // A pinned release from before the first ARM64 zip still installs.
+    assert!(installer.contains("[version]'3.9.0'"));
+}
+
 /// `install.ps1` runs only on Windows CI; these source checks keep its safety
 /// properties visible to every platform's gate: the checksum is compared
 /// before anything is unpacked, archive entries escaping the install dir are

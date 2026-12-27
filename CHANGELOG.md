@@ -13,6 +13,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added a native Windows on Arm build. Releases publish
+  `ai-memory-windows-aarch64.zip`, built and smoke-tested on GitHub's
+  `windows-11-arm` runner and under the same signing policy as the x86_64 zip.
+  `install.ps1` installs it on ARM64 machines, falling back to the emulated
+  x86_64 build for a pinned version before 3.9.0. `ai-memory upgrade` selects
+  it, and the Scoop manifest gains an `arm64` entry. The Windows test workflow
+  also runs on `windows-11-arm`. `docs/windows.md` explains how to move an
+  emulated x86_64 install to the native build. (#3139)
+
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)
