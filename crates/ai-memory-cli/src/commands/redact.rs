@@ -264,6 +264,21 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<i32> {
         outln!("  {}", apply_command(&args))?;
     }
 
+    for u in report["files_unreadable"].as_array().unwrap_or(&empty) {
+        outln!(
+            "{}",
+            format(
+                i18n,
+                "cli-redact-file-unreadable",
+                &[
+                    ("kind", s(u, "kind")),
+                    ("workspace", s(u, "workspace")),
+                    ("project", s(u, "project")),
+                ],
+            )
+        )?;
+    }
+
     let uncovered = report["uncovered"].as_array().unwrap_or(&empty);
     if !uncovered.is_empty() {
         outln!("{}", i18n.text("cli-redact-uncovered-heading"))?;
@@ -298,25 +313,18 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<i32> {
     } else {
         outln!("{}", i18n.text("cli-redact-incomplete-heading"))?;
         for reason in report["incomplete"].as_array().unwrap_or(&empty) {
-            let key = match reason.as_str().unwrap_or_default() {
-                "matches_found" => "cli-redact-reason-matches-found",
-                "matches_remain" => "cli-redact-reason-matches-remain",
-                "git_history" => "cli-redact-reason-git-history",
-                "git_history_unscanned" => "cli-redact-reason-git-history-unscanned",
-                "raw_segments" => "cli-redact-reason-raw-segments",
-                "free_pages" => "cli-redact-reason-free-pages",
+            let code = reason.as_str().unwrap_or_default();
+            let Some(key) = reason_key(code) else {
                 // A newer server's code: show it as sent.
-                other => {
-                    outln!(
-                        "{}",
-                        format(
-                            i18n,
-                            "cli-redact-not-covered-item",
-                            &[("item", other.to_string())]
-                        )
-                    )?;
-                    continue;
-                }
+                outln!(
+                    "{}",
+                    format(
+                        i18n,
+                        "cli-redact-not-covered-item",
+                        &[("item", code.to_string())]
+                    )
+                )?;
+                continue;
             };
             outln!("{}", i18n.text(key))?;
         }
@@ -325,6 +333,21 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<i32> {
         outln!("{}", i18n.text("cli-redact-rotate"))?;
     }
     Ok(status)
+}
+
+/// The catalog line for one `incomplete` code of the report, or `None` for
+/// a code this client does not know.
+fn reason_key(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "matches_found" => "cli-redact-reason-matches-found",
+        "matches_remain" => "cli-redact-reason-matches-remain",
+        "files_unreadable" => "cli-redact-reason-files-unreadable",
+        "git_history" => "cli-redact-reason-git-history",
+        "git_history_unscanned" => "cli-redact-reason-git-history-unscanned",
+        "raw_segments" => "cli-redact-reason-raw-segments",
+        "free_pages" => "cli-redact-reason-free-pages",
+        _ => return None,
+    })
 }
 
 /// The command that applies this preview. `--allow-text` values are left out
@@ -416,5 +439,28 @@ mod tests {
         with_flag.value_stdin = true;
         assert!(!apply_command(&with_flag).contains("hunter2"));
         assert!(apply_command(&with_flag).ends_with("--value-stdin"));
+    }
+
+    /// Every code the server sends has its own catalog line: an
+    /// unmapped one would print as a bare code, and `files_unreadable` is
+    /// the one that says a project's files were never checked.
+    #[test]
+    fn every_incomplete_code_has_a_catalog_line() {
+        let english = ai_memory_core::i18n::Localizer::new(ai_memory_core::i18n::Language::English);
+        for code in [
+            "matches_found",
+            "matches_remain",
+            "files_unreadable",
+            "git_history",
+            "git_history_unscanned",
+            "raw_segments",
+            "free_pages",
+        ] {
+            let key = reason_key(code).unwrap_or_else(|| panic!("{code} unmapped"));
+            // The other catalogs are held to the same keys by the core
+            // crate's catalog-parity test.
+            assert_ne!(english.text(key), key, "{code}: {key} missing");
+        }
+        assert_eq!(reason_key("some_future_code"), None);
     }
 }

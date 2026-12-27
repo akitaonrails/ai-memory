@@ -1094,6 +1094,7 @@ erro. Os códigos de `incomplete` no relatório dizem por quê:
 |---|---|
 | `matches_found` | a pré-visualização encontrou ocorrências: rode com `--confirm` |
 | `matches_remain` | algumas ficaram (uma página mudou ou o arquivo faltava): rode de novo |
+| `files_unreadable` | não foi possível ler os registros de eventos ou os arquivos de propostas de um projeto (o relatório nomeia o workspace e o projeto): corrija as permissões ou o link no diretório da wiki dele e rode de novo |
 | `git_history` | commits antigos da wiki contêm o texto: veja abaixo |
 | `git_history_unscanned` | a varredura do histórico parou em 100.000 commits ou falhou |
 | `raw_segments` | um segmento de transcrição de execução gerenciada em `raw/` coincide: veja abaixo |

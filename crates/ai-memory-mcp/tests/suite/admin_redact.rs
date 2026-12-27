@@ -810,3 +810,84 @@ async fn a_dropped_request_still_finishes_the_run() {
     assert_eq!(canary_rows(&store, proj), 0);
     assert!(!file_body(&state, ws, proj).contains(CANARY));
 }
+
+/// A project whose wiki files cannot be read must never let a run call
+/// itself complete: the run cannot know whether its ledgers hold a match.
+/// The project is named in the report (never the error text), on a preview
+/// and on an apply, scoped or not. A clean project is the control.
+#[tokio::test]
+async fn a_project_whose_files_cannot_be_read_is_never_complete() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _store) = make_state(&tmp);
+    let ws = base
+        .writer
+        .get_or_create_workspace("default".to_string())
+        .await
+        .unwrap();
+    let mut roots = Vec::new();
+    for name in ["clean", "broken"] {
+        let proj = base
+            .writer
+            .get_or_create_project(ws, name.to_string(), None)
+            .await
+            .unwrap();
+        roots.push(base.wiki.project_root(ws, proj));
+    }
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    // A file where the project directory should be: listing it fails with
+    // an error that is not "not found", on every platform.
+    std::fs::create_dir_all(roots[1].parent().unwrap()).unwrap();
+    std::fs::write(&roots[1], b"not a directory").unwrap();
+    let state = upgraded(&base);
+
+    let run = |body: serde_json::Value| {
+        let state = state.clone();
+        async move { body_json(post(state, "/admin/redact", body).await).await }
+    };
+    let scoped = |project: &str, apply: bool| {
+        if apply {
+            json!({ "mode": "rescrub", "confirm": true,
+                    "workspace": "default", "project": project })
+        } else {
+            json!({ "mode": "rescrub", "dry_run": true,
+                    "workspace": "default", "project": project })
+        }
+    };
+
+    // Control: the clean project, previewed and applied, is complete.
+    for apply in [false, true] {
+        let report = run(scoped("clean", apply)).await;
+        assert_eq!(report["complete"], true, "{report}");
+        assert_eq!(report["files_unreadable"], json!([]), "{report}");
+    }
+
+    for body in [
+        scoped("broken", false),
+        scoped("broken", true),
+        json!({ "mode": "rescrub", "dry_run": true }),
+        json!({ "mode": "rescrub", "confirm": true }),
+    ] {
+        let report = run(body.clone()).await;
+        assert_eq!(report["complete"], false, "{body}: {report}");
+        assert!(
+            incomplete(&report).iter().any(|r| r == "files_unreadable"),
+            "{body}: {report}"
+        );
+        let unreadable = report["files_unreadable"].as_array().unwrap();
+        assert!(
+            unreadable.contains(&json!({
+                "kind": "event_ledger", "workspace": "default", "project": "broken"
+            })),
+            "{body}: {report}"
+        );
+        assert!(
+            unreadable.iter().all(|u| u["project"] == "broken"),
+            "only the failing project is named: {report}"
+        );
+        assert!(
+            !report.to_string().contains("not a directory")
+                && !report.to_string().contains(&*tmp.path().to_string_lossy()),
+            "no error text or local path in the report: {report}"
+        );
+    }
+}

@@ -1119,6 +1119,7 @@ recognized), 3 when a copy may remain, and 1 on an error. The report's
 |---|---|
 | `matches_found` | a preview found matches: run it with `--confirm` |
 | `matches_remain` | some were left (a page changed or its file was missing): run it again |
+| `files_unreadable` | a project's event ledgers or proposal sidecars could not be read (the report names the workspace and project): fix the permissions or the link in its wiki directory, then run it again |
 | `git_history` | old wiki commits hold the text: see below |
 | `git_history_unscanned` | the history scan stopped at 100,000 commits or failed |
 | `raw_segments` | a managed-run transcript segment under `raw/` matches: see below |

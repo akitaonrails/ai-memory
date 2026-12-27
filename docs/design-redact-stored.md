@@ -116,6 +116,7 @@ is not detected. Otherwise `incomplete` names why, with stable codes:
 |---|---|
 | `matches_found` | a preview found matches |
 | `matches_remain` | the scan after an apply still found some (a page changed or whose file was missing, a write that failed) |
+| `files_unreadable` | a project's event ledgers or proposal sidecars could not be listed or read (a confinement refusal, an unreadable directory), so the run cannot tell whether they hold a match; `files_unreadable` in the report names the workspace, project and file kind |
 | `git_history` | a wiki commit still holds a match |
 | `git_history_unscanned` | the history scan stopped at its commit cap or failed |
 | `raw_segments` | a managed-run transcript segment holds a match |

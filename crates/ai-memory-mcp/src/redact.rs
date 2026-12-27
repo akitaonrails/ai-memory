@@ -129,6 +129,21 @@ pub(crate) struct RedactFile {
     kinds: BTreeMap<String, u64>,
 }
 
+/// A project whose ledgers or sidecars could not be listed or read, so the
+/// run cannot say whether they hold a match. Names only, never the error
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct RedactUnreadable {
+    /// `event_ledger` or `auto_improve_sidecar`.
+    kind: &'static str,
+    workspace: String,
+    project: String,
+}
+
+/// Projects whose wiki files a pass could not read, collected across every
+/// pass of a run.
+type Unreadable = std::collections::BTreeSet<RedactUnreadable>;
+
 /// A live page the run could not rewrite.
 #[derive(Debug, Serialize)]
 pub(crate) struct RedactPageFailure {
@@ -169,6 +184,9 @@ pub(crate) struct RedactReport {
     tables: Vec<RedactTableReport>,
     files: Vec<RedactFile>,
     files_truncated: bool,
+    /// Projects whose ledgers or sidecars could not be read
+    /// (`files_unreadable`).
+    files_unreadable: Vec<RedactUnreadable>,
     pages_rewritten: u64,
     page_failures: Vec<RedactPageFailure>,
     page_failures_truncated: bool,
@@ -186,7 +204,8 @@ pub(crate) struct RedactReport {
     compaction: Option<CompactReport>,
     /// Why the value may still be stored, as stable codes:
     /// `matches_found` (a preview found some), `matches_remain` (an apply
-    /// left some), `git_history`, `git_history_unscanned`, `raw_segments`,
+    /// left some), `files_unreadable` (a project's ledgers or sidecars could
+    /// not be read), `git_history`, `git_history_unscanned`, `raw_segments`,
     /// `free_pages` (rewritten rows' old bytes stay in the database file
     /// until a compaction). Empty means nothing this server can see still
     /// holds it.
@@ -515,9 +534,21 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Ledgers, or pending proposal sidecars, of every project in scope.
-    async fn files(&self, sidecars: bool, apply: bool) -> Vec<RedactFile> {
+    /// Ledgers, or pending proposal sidecars, of every project in scope. A
+    /// project whose files cannot be read goes into `unreadable`: the run
+    /// cannot tell whether they hold a match, so it must not count as clean.
+    async fn files(
+        &self,
+        sidecars: bool,
+        apply: bool,
+        unreadable: &mut Unreadable,
+    ) -> Vec<RedactFile> {
         let mut out = Vec::new();
+        let kind = if sidecars {
+            "auto_improve_sidecar"
+        } else {
+            "event_ledger"
+        };
         for (ws, proj, ws_name, proj_name) in self.in_scope() {
             let found = if sidecars {
                 self.wiki
@@ -529,17 +560,24 @@ impl Run<'_> {
             let found: Vec<(ai_memory_wiki::FileRescrub, bool)> = match found {
                 Ok(found) => found,
                 Err(e) => {
-                    warn!(error = %e, "redact: could not read a project's wiki files");
+                    warn!(
+                        error = %e,
+                        workspace = %ws_name,
+                        project = %proj_name,
+                        kind,
+                        "redact: could not read a project's wiki files"
+                    );
+                    unreadable.insert(RedactUnreadable {
+                        kind,
+                        workspace: ws_name,
+                        project: proj_name,
+                    });
                     continue;
                 }
             };
             for (file, rewritten) in found {
                 out.push(RedactFile {
-                    kind: if sidecars {
-                        "auto_improve_sidecar"
-                    } else {
-                        "event_ledger"
-                    },
+                    kind,
                     workspace: ws_name.clone(),
                     project: proj_name.clone(),
                     path: file.path,
@@ -708,7 +746,8 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
     run.tables(&RedactTable::RAW_HISTORY, apply, &mut pass)
         .await
         .map_err(store_err)?;
-    let mut files = run.files(true, apply).await;
+    let mut unreadable = Unreadable::new();
+    let mut files = run.files(true, apply, &mut unreadable).await;
 
     // Live pages: scanned on the reader, rewritten through the wiki.
     run.tables(&[RedactTable::LivePages], false, &mut pass)
@@ -756,7 +795,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
     run.tables(&RedactTable::AFTER_PAGES, apply, &mut pass)
         .await
         .map_err(store_err)?;
-    files.extend(run.files(false, apply).await);
+    files.extend(run.files(false, apply, &mut unreadable).await);
 
     let mut incomplete = Vec::new();
     let found = pass.rows > 0 || !pass.live.is_empty() || !files.is_empty();
@@ -768,7 +807,8 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         run.tables(&all, false, &mut verify)
             .await
             .map_err(store_err)?;
-        let left = run.files(true, false).await.len() + run.files(false, false).await.len();
+        let left = run.files(true, false, &mut unreadable).await.len()
+            + run.files(false, false, &mut unreadable).await.len();
         let remaining = RedactRemaining {
             rows: verify.rows,
             pages: verify.live.len() as u64,
@@ -784,6 +824,10 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         }
         None
     };
+
+    if !unreadable.is_empty() {
+        incomplete.push("files_unreadable");
+    }
 
     let mut uncovered = Vec::new();
     match wiki
@@ -858,6 +902,8 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
     let files_rewritten = files.iter().filter(|f| f.rewritten).count();
     let files_truncated = files.len() > MAX_LOCATIONS;
     files.truncate(MAX_LOCATIONS);
+    // One entry per project and kind, so bounded by the project count.
+    let files_unreadable: Vec<RedactUnreadable> = unreadable.into_iter().collect();
 
     if apply {
         // One row per applied run, written last so the run never scans it.
@@ -889,6 +935,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         tables: pass.tables,
         files,
         files_truncated,
+        files_unreadable,
         pages_rewritten,
         page_failures,
         page_failures_truncated,
