@@ -37,7 +37,8 @@ patching core. The plugin is a companion:
   target ecosystem requires it (the TypeScript SDK and the Swift app are the
   precedents);
 - it uses `POST /hook` for lifecycle capture and the read-only `/api/v1`
-  endpoints for recall and briefing. It never assumes a co-located binary.
+  endpoints for recall, briefing and the startup project check. It never
+  assumes a co-located binary.
 
 Hermes's own developer guide states that bundled first-party providers (those
 under Hermes's `plugins/memory/`) are closed to new additions, so the plugin is
@@ -76,7 +77,9 @@ plugin maps each onto a public ai-memory surface:
 
 The provider reads JSON over `httpx`. It uses `/api/v1/search` for recall
 and the project's `briefing` endpoint for rules, recent pages and counts
-of pending handoffs and messages.
+of pending handoffs and messages. At `initialize` it also reads the
+project and session lists to warn about memory stored under an older
+project name.
 
 `initialize` sends `event=session-start` to `POST /hook`. Each capture uses a
 separate request. A `202 Accepted` response can arrive before the observation
