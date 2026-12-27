@@ -763,3 +763,132 @@ async fn a_pinned_renamed_page_is_not_overwritten() {
         stored.body
     );
 }
+
+/// Two pages with one title but different credential paths in one batch
+/// are both stored: the renamed names come from title and body, never the
+/// secret, and the same output lands on the same names again (#3279).
+#[tokio::test]
+async fn same_titled_credential_paths_keep_both_pages() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let note = |path: String, body: &str| {
+        json!({
+            "path": path,
+            "tier": "semantic",
+            "kind": "fact",
+            "title": "",
+            "body_markdown": body,
+            "tags": [],
+            "entities": [],
+        })
+    };
+    let response = json!({
+        "rationale": "r",
+        "updates": [
+            note(
+                format!("notes/{}.md", concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf")),
+                "first body",
+            ),
+            note(
+                format!("notes/{}.md", concat!("aim_", "FAKEfake9876543210FAKEfake9876543210FAKEf")),
+                "second body",
+            ),
+        ],
+    });
+    let run = || {
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(response.clone())),
+            ws,
+            proj,
+        )
+    };
+    let paths = |outcomes: &[crate::ConsolidationOutcome]| {
+        let mut paths: Vec<String> = outcomes
+            .iter()
+            .map(|o| o.path.as_str().to_owned())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let first = run()
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    let first = paths(&first);
+    assert_eq!(first.len(), 2);
+    assert_ne!(first[0], first[1], "titleless pages must not share a name");
+    let mut bodies: Vec<String> = first
+        .iter()
+        .map(|p| {
+            wiki.read_page(ws, proj, &PagePath::new(p.as_str()).unwrap())
+                .unwrap()
+                .body
+        })
+        .collect();
+    bodies.sort();
+    assert!(bodies[0].contains("first body") && bodies[1].contains("second body"));
+    let again = run()
+        .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(first, paths(&again));
+}
+
+/// A rule's path is slugged from its title, so a secret in the title must
+/// not reach the path or the collision digest (#3279).
+#[tokio::test]
+async fn a_secret_in_a_rule_title_stays_out_of_its_path() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, session) = fixture(tmp.path()).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let aws = concat!("AKIA", "FAKEFAKE01234567");
+    let response = json!({
+        "rationale": "r",
+        "updates": [
+            rule_update("Staging DB_PASSWORD=hunter22", "Rule one.", &[]),
+            rule_update(&format!("Rotate {aws}"), "Rule two.", &[]),
+            rule_update(&format!("{LONG_PREFIX}DB_PASSWORD=hunter22 one"), "Three.", &[]),
+            rule_update(&format!("{LONG_PREFIX}DB_PASSWORD=hunter22 two"), "Four.", &[]),
+        ],
+    });
+    let outcomes = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        Arc::new(ScriptedLlm(response)),
+        ws,
+        proj,
+    )
+    .consolidate_session_multi(session, false, ActorContext::anonymous(), None, None)
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 4);
+    for outcome in &outcomes {
+        let path = outcome.path.as_str().to_ascii_lowercase();
+        assert!(path.starts_with("_rules/"), "{path}");
+        assert!(!path.contains("hunter22"), "{path}");
+        assert!(!path.contains(&aws.to_ascii_lowercase()), "{path}");
+    }
+}

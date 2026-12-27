@@ -638,6 +638,7 @@ impl Bootstrap {
             let Some(cleaned) = redact_credential_segments(
                 &slugify_page_path(&page.path),
                 &page.title,
+                &page.body_markdown,
                 self.wiki.sanitizer(),
             ) else {
                 warn!("skipping bootstrap page whose path carries a credential");
@@ -1758,7 +1759,9 @@ fn redact_bootstrap_page_paths(
     pages
         .into_iter()
         .filter_map(|mut page| {
-            let Some(path) = redact_credential_segments(&page.path, &page.title, sanitizer) else {
+            let Some(path) =
+                redact_credential_segments(&page.path, &page.title, &page.body_markdown, sanitizer)
+            else {
                 warn!("skipping bootstrap page whose path carries a credential");
                 return None;
             };
@@ -3248,6 +3251,123 @@ mod tests {
             pages[0].path.starts_with("concepts/redacted-"),
             "{}",
             pages[0].path
+        );
+    }
+
+    /// Two pages with one title but different credential paths are two
+    /// pages: the renamed names come from title and body, so neither is
+    /// merged away, and the same output lands on the same names again.
+    #[tokio::test]
+    async fn same_titled_credential_paths_keep_both_pages() {
+        let first_key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let second_key = concat!("aim_", "FAKEfake9876543210FAKEfake9876543210FAKEf");
+        let response = serde_json::json!({
+            "pages": [
+                {
+                    "path": format!("concepts/{first_key}.md"),
+                    "title": "Same title",
+                    "body_markdown": "first body",
+                    "tags": [],
+                },
+                {
+                    "path": format!("concepts/{second_key}.md"),
+                    "title": "Same title",
+                    "body_markdown": "second body",
+                    "tags": [],
+                },
+            ],
+            "rationale": "r",
+        });
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let tmp = tempfile::tempdir().unwrap();
+            let llm = Arc::new(SequencedLlm {
+                calls: AtomicUsize::new(0),
+                responses: vec![response.clone()],
+                fail_at: None,
+            });
+            let (_store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+            let sources = vec![BootstrapSource {
+                kind: SourceKind::Readme,
+                label: "readme".into(),
+                text: "hello".into(),
+            }];
+            let outcome = bootstrap
+                .process_sources(&resume_test_config(ws, proj, false), sources)
+                .await
+                .unwrap();
+            let mut renamed: Vec<String> = outcome
+                .pages_written
+                .into_iter()
+                .filter(|p| p.starts_with("concepts/redacted-"))
+                .collect();
+            renamed.sort();
+            assert_eq!(renamed.len(), 2, "{renamed:?}");
+            let mut bodies: Vec<String> = renamed
+                .iter()
+                .map(|p| {
+                    bootstrap
+                        .wiki
+                        .read_page(ws, proj, &PagePath::new(p.as_str()).unwrap())
+                        .unwrap()
+                        .body
+                })
+                .collect();
+            bodies.sort();
+            assert!(bodies[0].contains("first body") && bodies[1].contains("second body"));
+            runs.push(renamed);
+        }
+        assert_eq!(runs[0], runs[1], "the same output lands on the same names");
+    }
+
+    /// A progress row recorded before the rename existed holds the raw path;
+    /// resuming from it renames the path before it is keyed or written.
+    #[tokio::test]
+    async fn resumed_legacy_progress_row_renames_a_credential_path() {
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![page_response("concepts/b.md", "chunk1")],
+            fail_at: None,
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm.clone()).await;
+        let legacy = serde_json::json!([{
+            "path": format!("concepts/{key}.md"),
+            "title": "leaky",
+            "body_markdown": "legacy body",
+            "tags": [],
+        }]);
+        store
+            .writer
+            .record_bootstrap_chunk(
+                bootstrap_fingerprint(ws, proj, chunk_budget, &planned),
+                0,
+                legacy.to_string(),
+                "r".into(),
+            )
+            .await
+            .unwrap();
+        let outcome = bootstrap
+            .process_sources(&resume_test_config(ws, proj, true), sources)
+            .await
+            .expect("resume completes");
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1, "chunk 0 was resumed");
+        assert!(
+            outcome.pages_written.iter().all(|p| !p.contains(key)),
+            "{:?}",
+            outcome.pages_written
+        );
+        assert!(
+            outcome
+                .pages_written
+                .iter()
+                .any(|p| p.starts_with("concepts/redacted-")),
+            "{:?}",
+            outcome.pages_written
         );
     }
 

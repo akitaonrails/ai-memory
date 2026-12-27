@@ -108,23 +108,28 @@ fn make_component_portable(segment: String) -> String {
 /// `PagePath::new` or `ensure_portable`, whose errors repeat the path.
 ///
 /// A carrying segment becomes `redacted-` and 8 hex digits of a SHA-256 over
-/// the renamed path before it and the scrubbed page title. Nothing of the
-/// secret goes in, so the name cannot confirm a guessed password offline,
-/// and the same page from a retried model output lands on the same name.
-/// Two pages with one title in one directory share it, as two pages at one
-/// path would. A page already stored at the original path is not updated
+/// the renamed path before it and the page's scrubbed title and body. Nothing
+/// of the secret goes in, so the name cannot confirm a guessed password
+/// offline, and the same page from a retried model output lands on the same
+/// name. Two pages share a name only when their directory, title and body
+/// all match, which is one page written twice. A page already stored at the original path is not updated
 /// through it, which is the point: the name stops spreading. Returns `None`
 /// when the path still carries a credential across segments, so the caller
 /// skips that one page.
 pub(crate) fn redact_credential_segments(
     path: &str,
     title: &str,
+    body: &str,
     sanitizer: &Sanitizer,
 ) -> Option<String> {
     if !sanitizer.path_carries_credential(path) {
         return Some(path.to_owned());
     }
-    let title = sanitizer.scrub(title);
+    let page = Sha256::new()
+        .chain_update(sanitizer.scrub(title).as_bytes())
+        .chain_update(b"\0")
+        .chain_update(sanitizer.scrub(body).as_bytes())
+        .finalize();
     let segments: Vec<&str> = path.split('/').collect();
     let last = segments.len() - 1;
     let mut renamed: Vec<String> = Vec::with_capacity(segments.len());
@@ -137,7 +142,7 @@ pub(crate) fn redact_credential_segments(
         hasher.update(b"ai-memory redacted page path\0");
         hasher.update(renamed.join("/").as_bytes());
         hasher.update(b"\0");
-        hasher.update(title.as_bytes());
+        hasher.update(page);
         let digest = hasher.finalize();
         let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
         let extension = if index == last { ".md" } else { "" };
@@ -158,7 +163,7 @@ mod tests {
         let sanitizer = Sanitizer::builtin();
         let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
         let renamed =
-            redact_credential_segments(&format!("decisions/{key}.md"), "Title", &sanitizer)
+            redact_credential_segments(&format!("decisions/{key}.md"), "Title", "body", &sanitizer)
                 .unwrap();
         assert!(renamed.starts_with("decisions/redacted-"), "{renamed}");
         assert!(
@@ -173,7 +178,8 @@ mod tests {
         );
 
         let dir =
-            redact_credential_segments(&format!("{key}/notes.md"), "Title", &sanitizer).unwrap();
+            redact_credential_segments(&format!("{key}/notes.md"), "Title", "body", &sanitizer)
+                .unwrap();
         assert!(
             dir.starts_with("redacted-") && dir.ends_with("/notes.md"),
             "{dir}"
@@ -182,7 +188,7 @@ mod tests {
 
         let clean = "decisions/claim_handoff_before_starting_work_in_parallel.md";
         assert_eq!(
-            redact_credential_segments(clean, "Title", &sanitizer).as_deref(),
+            redact_credential_segments(clean, "Title", "body", &sanitizer).as_deref(),
             Some(clean)
         );
     }
@@ -194,8 +200,9 @@ mod tests {
     #[test]
     fn redacted_segment_name_depends_on_the_page_not_the_secret() {
         let sanitizer = Sanitizer::builtin();
-        let name =
-            |path: &str, title: &str| redact_credential_segments(path, title, &sanitizer).unwrap();
+        let name = |path: &str, title: &str| {
+            redact_credential_segments(path, title, "same body", &sanitizer).unwrap()
+        };
         let first = name("notes/DB_PASSWORD=hunter22.md", "Database access");
         assert!(first.starts_with("notes/redacted-"), "{first}");
         assert_eq!(
@@ -222,6 +229,14 @@ mod tests {
                 "DB_PASSWORD=other999 rotation"
             ),
         );
+        // Two pages with one title in one directory keep distinct names when
+        // their bodies differ, so neither is lost to the other.
+        let body = |body: &str| {
+            redact_credential_segments("notes/DB_PASSWORD=hunter22.md", "Same", body, &sanitizer)
+                .unwrap()
+        };
+        assert_ne!(body("first page"), body("second page"));
+        assert_eq!(body("first page"), body("first page"));
     }
 
     #[test]

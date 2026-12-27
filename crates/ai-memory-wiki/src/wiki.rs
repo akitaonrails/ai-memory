@@ -1833,8 +1833,12 @@ impl Wiki {
     /// Scrub the path a page-path validation error repeats. A path the
     /// credential refusal let through (a page already stored there) can still
     /// fail portability, the manifest check or confinement, and the error
-    /// reaches clients and logs.
-    fn scrub_path_error(&self, error: WikiError) -> WikiError {
+    /// reaches clients and logs. Only a path that carries a credential is
+    /// scrubbed, so an ordinary name (`sk-learn-…`) stays readable.
+    fn scrub_path_error(&self, path: &PagePath, error: WikiError) -> WikiError {
+        if !self.sanitizer.path_carries_credential(path.as_str()) {
+            return error;
+        }
         match error {
             WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(message)) => {
                 ai_memory_core::MemoryError::InvalidPagePath(self.sanitizer.scrub(&message)).into()
@@ -3106,10 +3110,10 @@ impl Wiki {
         let path = detail.summary.target_path.clone();
         self.refuse_credential_path(workspace_id, project_id, &path, None)?;
         path.ensure_portable()
-            .map_err(|e| self.scrub_path_error(e.into()))?;
-        refuse_scope_manifest(&path).map_err(|e| self.scrub_path_error(e))?;
+            .map_err(|e| self.scrub_path_error(&path, e.into()))?;
+        refuse_scope_manifest(&path).map_err(|e| self.scrub_path_error(&path, e))?;
         self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)
-            .map_err(|e| self.scrub_path_error(e))?;
+            .map_err(|e| self.scrub_path_error(&path, e))?;
         let mut frontmatter = serde_json::json!({
             "kind": detail.summary.kind,
             "title": detail.summary.title,
@@ -4042,15 +4046,15 @@ impl Wiki {
             self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, Some(index))?;
             req.path
                 .ensure_portable()
-                .map_err(|e| self.scrub_path_error(e.into()))?;
-            refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(e))?;
+                .map_err(|e| self.scrub_path_error(&req.path, e.into()))?;
+            refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(&req.path, e))?;
             self.confined_page_path(
                 req.workspace_id,
                 req.project_id,
                 &req.path,
                 Prepare::Inspect,
             )
-            .map_err(|e| self.scrub_path_error(e))?;
+            .map_err(|e| self.scrub_path_error(&req.path, e))?;
         }
         // Pre-compute markdown for each request. Filesystem work happens only
         // after the mutation guard + project/workspace validation below.
@@ -4457,7 +4461,7 @@ impl Wiki {
             &req.path,
             Prepare::Inspect,
         )
-        .map_err(|e| self.scrub_path_error(e))?;
+        .map_err(|e| self.scrub_path_error(&req.path, e))?;
         // Reject a path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
         //
@@ -4470,8 +4474,8 @@ impl Wiki {
         // through the normal API.
         req.path
             .ensure_portable()
-            .map_err(|e| self.scrub_path_error(e.into()))?;
-        refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(e))?;
+            .map_err(|e| self.scrub_path_error(&req.path, e.into()))?;
+        refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(&req.path, e))?;
 
         let WritePageRequest {
             workspace_id,
@@ -14047,6 +14051,12 @@ mod tests {
             );
             assert!(!error.to_string().contains(&token), "{error}");
         }
+
+        // An ordinary name the text rules would redact keeps its error
+        // readable: only a path that carries a credential is scrubbed.
+        let ordinary = "notes/sk-learn-pipeline-tuning-guide.md.";
+        let error = wiki.write_page(page(ordinary)).await.unwrap_err();
+        assert!(error.to_string().contains(ordinary), "{error}");
 
         // A path stored before the rule existed stays writable, and a
         // deleted one can be restored from its checkpoint.
