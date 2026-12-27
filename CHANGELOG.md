@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed Codex session totals stopping at the live batch limit or coming
   from a different copy of the rollout. The native hook now reads the
-  cumulative totals from the file named by the session-end event.
+  cumulative totals from the file named by the session-end event. (#3345)
 
 ## [3.8.4] - 2026-12-27
 
