@@ -222,33 +222,102 @@ fn prepare_near_query(raw: &str) -> Option<String> {
         return None;
     }
 
-    // Keep the same column sets as prepare_fts5_token, including on a
-    // sibling of the NEAR group. Colons inside a phrase are literal text.
-    // Quote terms so one bad operand cannot collapse the group to OR-join.
-    let mut query = String::new();
-    for token in fts5_column_query_tokens(raw) {
-        if !query.is_empty() {
-            query.push(' ');
-        }
+    // Reuse prepare_fts5_token's column sets, and quote operands so one bad
+    // term cannot collapse the group to the OR-join.
+    let tokens: Vec<_> = fts5_column_query_tokens(raw).collect();
+    let mut terms: Vec<(Cow<'_, str>, Cow<'_, str>, Option<usize>)> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut depth: i32 = 0;
+    let mut next_group: usize = 0;
+    for token in &tokens {
         let inner = token.trim_start_matches('(');
-        query.push_str(&token[..token.len() - inner.len()]);
-        let term = if let Some((column, term)) = inner.split_once(':')
+        let leading = &token[..token.len() - inner.len()];
+        let (prefix, term) = if let Some((column, term)) = inner.split_once(':')
             && let Some(columns) = content_column_set(column)
         {
-            query.push_str(columns);
-            query.push(':');
-            term
+            (
+                Cow::Owned(format!("{leading}{columns}:")),
+                Cow::Borrowed(term),
+            )
         } else {
-            inner
+            (Cow::Borrowed(leading), Cow::Borrowed(inner))
         };
-        query.push_str(&quote_near_term(term));
+        // Track the group's parenthesis balance across tokens: `NEAR(` opens
+        // one, and the token that brings it back to zero closes it.
+        if term.starts_with("NEAR(") || depth > 0 {
+            let delta = term.matches('(').count() as i32 - term.matches(')').count() as i32;
+            if term.starts_with("NEAR(") {
+                current = Some(next_group);
+                next_group += 1;
+                depth = delta;
+            } else {
+                depth += delta;
+            }
+        }
+        terms.push((prefix, term, current));
+        if depth <= 0 {
+            depth = 0;
+            current = None;
+        }
     }
-    fts5_query_parses(&query).then_some(query)
+
+    let build = |peel: Peel| -> String {
+        let mut query = String::new();
+        for (prefix, term, group) in &terms {
+            if !query.is_empty() {
+                query.push(' ');
+            }
+            query.push_str(prefix);
+            let peel_distance = match peel {
+                Peel::All => true,
+                Peel::Only(target) => *group != Some(target),
+                Peel::None => false,
+            };
+            query.push_str(&quote_near_term(term, peel_distance));
+        }
+        query
+    };
+
+    let query = build(Peel::All);
+    if fts5_query_parses(&query) {
+        return Some(query);
+    }
+    // Peeling a `, K` that was not the group's distance yields invalid syntax,
+    // collapsing the group to the OR-join. Retry one group at a time with its
+    // distance kept, then fall back to keeping every distance.
+    let mut tried = vec![query];
+    for group in 0..next_group {
+        let kept = build(Peel::Only(group));
+        // A group without a `, K` renders a string already tried; skip re-parsing.
+        if tried.contains(&kept) {
+            continue;
+        }
+        if fts5_query_parses(&kept) {
+            return Some(kept);
+        }
+        tried.push(kept);
+    }
+    let kept = build(Peel::None);
+    if !tried.contains(&kept) && fts5_query_parses(&kept) {
+        return Some(kept);
+    }
+    None
 }
 
-/// Quote a NEAR operand FTS5 would reject bare, keeping the group tail
-/// (parens, `, K`) and a trailing `*` outside the quotes.
-fn quote_near_term(term: &str) -> Cow<'_, str> {
+/// Which operands have their `, K` distance peeled off as a group tail.
+#[derive(Clone, Copy)]
+enum Peel {
+    /// Peel every operand.
+    All,
+    /// Peel every operand except one group's.
+    Only(usize),
+    /// Peel no operand.
+    None,
+}
+
+/// Quote a NEAR operand FTS5 would reject bare, keeping the group tail (parens,
+/// `, K`) and trailing `*` outside the quotes; `peel_distance` peels a `, K`.
+fn quote_near_term(term: &str, peel_distance: bool) -> Cow<'_, str> {
     if term.contains('"') {
         return Cow::Borrowed(term);
     }
@@ -256,7 +325,7 @@ fn quote_near_term(term: &str) -> Cow<'_, str> {
         Some(rest) => ("NEAR(", rest),
         None => ("", term),
     };
-    let (body, suffix) = split_near_tail(rest);
+    let (body, suffix) = split_near_tail(rest, peel_distance);
     let (core, prefix) = split_prefix_operator(body);
     if needs_phrase_quoting(core) {
         Cow::Owned(format!(
@@ -893,12 +962,27 @@ fn near_operand_phrase(token: &str) -> String {
     quote_fts5_phrase(body)
 }
 
-/// Peel the group tail (closing parens and an explicit `, K` distance) off a
-/// token. A comma not followed by digits stays in the operand.
-fn split_near_tail(rest: &str) -> (&str, &str) {
-    let end = rest.trim_end_matches(')').len();
+/// Peel the group tail: closing parens, and — with `peel_distance` — a trailing
+/// `, K`. A comma not followed by digits stays in the operand, and parens are
+/// peeled only while the operand's own stay balanced (`foo()` plus the group's `)`).
+fn split_near_tail(rest: &str, peel_distance: bool) -> (&str, &str) {
+    let mut end = rest.len();
+    if rest.ends_with(')') {
+        let opens = rest.matches('(').count();
+        let mut closes = rest.matches(')').count();
+        while end > 0 && rest.as_bytes()[end - 1] == b')' {
+            // Stop once the operand's own `(` outnumbers the remaining closers,
+            // so the group's `)` is peeled but the operand's own parens are not.
+            if opens > closes - 1 {
+                break;
+            }
+            closes -= 1;
+            end -= 1;
+        }
+    }
     let (before_paren, tail) = rest.split_at(end);
-    if let Some((head, dist)) = before_paren.rsplit_once(',')
+    if peel_distance
+        && let Some((head, dist)) = before_paren.rsplit_once(',')
         && dist.trim().bytes().all(|b| b.is_ascii_digit())
     {
         return (head, &rest[head.len()..]);
@@ -1120,8 +1204,7 @@ mod tests {
     fn near_group_with_literal_punctuation_term_keeps_the_near_constraint() {
         for (raw, expected) in [
             ("NEAR(current.md beta)", r#"NEAR("current.md" beta)"#),
-            // `-`/`_` are inside tokens in the content index, so the operand is
-            // quoted with its punctuation stripped to reach the `*_parts` twin.
+            // `-`/`_` stay in indexed tokens; the split form reaches the `*_parts` twin.
             ("NEAR(ui-refresh scroll)", r#"NEAR("ui refresh" scroll)"#),
             ("NEAR(ui_refresh scroll)", r#"NEAR("ui refresh" scroll)"#),
             ("NEAR(a/b c)", r#"NEAR("a/b" c)"#),
@@ -1140,16 +1223,31 @@ mod tests {
                 "title:NEAR(current.md beta)",
                 r#"{title title_parts}:NEAR("current.md" beta)"#,
             ),
+            // An operand's own parens are not the group's tail; they stay quoted.
+            ("NEAR(foo() bar)", r#"NEAR("foo()" bar)"#),
+            ("NEAR(foo())", r#"NEAR("foo()")"#),
+            // A `, K` that is not the group's distance stays inside the quotes.
+            ("NEAR(v1.2,3 beta)", r#"NEAR("v1.2,3" beta)"#),
+            // A `, K` wrong in one group must not force the others' genuine
+            // distances back inside the quotes: only the ambiguous group is retried.
+            (
+                "NEAR(a b,2) NEAR(v1.2,3 x)",
+                r#"NEAR(a b,2) NEAR("v1.2,3" x)"#,
+            ),
+            // Every group's `, K` misplaced: no single-group retry parses, so all stay quoted.
+            (
+                "NEAR(v1.2,3 x) NEAR(w4.5,6 y)",
+                r#"NEAR("v1.2,3" x) NEAR("w4.5,6" y)"#,
+            ),
         ] {
             let prepared = prepare_fts5_query(raw);
             assert_eq!(prepared, expected, "{raw}");
             assert_parses(&prepared);
         }
 
-        // The production tokenizer keeps `-`/`_` inside tokens and indexes the
-        // `*_parts` twins, so both spellings of a hyphenated operand match and
-        // the proximity constraint still holds. Only rows holding both terms
-        // match; the old OR-join matched all of them.
+        // The production tokenizer keeps `-`/`_` in tokens and indexes the `*_parts`
+        // twins, so both spellings match and the proximity constraint holds — only
+        // rows holding both terms match, unlike the old OR-join.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE VIRTUAL TABLE fts USING fts5(title, body, title_parts, body_parts,

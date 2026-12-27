@@ -33,6 +33,14 @@ version in [`docs/changelog/`](docs/changelog/):
   hyphenated or underscored operand matching a body that writes the words
   separately as well. (#3303)
 
+- Fixed `NEAR(...)` operands that carry their own parentheses or a comma
+  sequence dropping the group's proximity constraint. A `)` or a `, K` that
+  belongs to the operand rather than to the group is no longer peeled off as
+  the group's tail, so `NEAR(foo() bar)` and `NEAR(v1.2,3 beta)` keep their
+  constraint instead of collapsing to a bag-of-words OR-join. With several
+  NEAR groups, only the group whose `, K` is misplaced is retried, so a
+  genuine distance in the other groups stays peeled. (#3303)
+
 - Stopped `ai-memory-wikisync sync` from importing over a page when the
   server's wiki file and index disagree about its pin. Deleting a page
   pinned in either place now requires `--prefer repo`. (#3281)
