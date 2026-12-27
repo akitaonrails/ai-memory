@@ -16,6 +16,7 @@ mod ledger;
 mod markdown;
 pub mod migrations;
 mod okf_index;
+mod segments;
 mod watcher;
 mod wiki;
 
@@ -39,6 +40,7 @@ pub use markdown::{
 };
 pub use migrations::run_pending as run_wiki_migrations;
 pub use okf_index::{okf_directory_listing, regenerate_okf_bundle_index, render_okf_bundle_index};
+pub use segments::SessionSegments;
 pub use watcher::{DEBOUNCE_WINDOW, RECONCILE_INTERVAL, WatcherHandle};
 pub use wiki::{
     ConditionalBatchWrite, ConditionalWrite, EventLedgerFile, FileRescrub, MergeProjectFile,

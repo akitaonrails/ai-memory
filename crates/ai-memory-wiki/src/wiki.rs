@@ -36,6 +36,11 @@ pub struct PurgeSessionOutcome {
     pub files_deleted: Vec<PagePath>,
     /// Paths whose file cleanup failed after the database committed.
     pub files_failed: Vec<PagePath>,
+    /// Raw transcript segments of the session removed from disk.
+    pub segments_deleted: u64,
+    /// Raw transcript segments, relative to `<data_dir>/raw`, that may still
+    /// hold the session's text: they could not be read or removed.
+    pub segments_failed: Vec<String>,
 }
 
 /// One hook event ledger (`log-YYYY-MM.md`) found in a project's wiki
@@ -3248,11 +3253,45 @@ impl Wiki {
                 }
             }
         }
+        let segments = self
+            .session_segments(session_id, summary.transcript_runs.clone())
+            .await
+            // The rows are gone, so this must not fail the purge: say that
+            // nothing was looked through instead.
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "session purge could not list transcript segments");
+                crate::SessionSegments {
+                    owned: Vec::new(),
+                    unresolved: vec!["workstreams".into()],
+                }
+            });
+        let (segments_deleted, removal_failed) =
+            crate::segments::remove(self.data_dir(), &segments.owned);
+        let mut segments_failed = segments.unresolved;
+        segments_failed.extend(removal_failed);
         Ok(PurgeSessionOutcome {
             summary,
             files_deleted,
             files_failed,
+            segments_deleted,
+            segments_failed,
         })
+    }
+
+    /// The raw transcript segments a purge of `session_id` reaches, among
+    /// those `runs` wrote ([`PurgeSessionSummary::transcript_runs`]). Reads
+    /// only, so a preview can count them.
+    ///
+    /// # Errors
+    /// Fails only when the blocking task cannot run.
+    pub async fn session_segments(
+        &self,
+        session_id: SessionId,
+        runs: Vec<(ai_memory_core::WorkstreamId, ai_memory_core::ManagedRunId)>,
+    ) -> WikiResult<crate::SessionSegments> {
+        let data_dir = self.data_dir().to_path_buf();
+        Self::spawn_blocking_traced(move || Ok(crate::segments::find(&data_dir, session_id, &runs)))
+            .await
     }
 
     /// Dispatch non-blocking purge webhooks after the caller's purge has

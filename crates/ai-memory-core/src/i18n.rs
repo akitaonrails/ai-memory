@@ -50,7 +50,7 @@ const FIXED_ERRORS: &[(&str, &str)] = &[
     ),
     ("Session ID required", "common-error-session-required"),
     (
-        "Database deletion completed, but some wiki files could not be removed. Ask an Admin to check the server logs.",
+        "Database deletion completed, but some files could not be removed. Ask an Admin to check the server logs.",
         "common-error-files-remain",
     ),
 ];

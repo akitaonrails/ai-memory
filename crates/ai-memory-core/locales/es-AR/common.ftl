@@ -99,4 +99,4 @@ common-error-admin = Se requiere acceso de administrador
 common-error-password-length = Usá al menos 12 caracteres.
 common-error-scope-pair = Indicá el espacio de trabajo y el proyecto
 common-error-session-required = El ID de sesión es obligatorio
-common-error-files-remain = La eliminación en la base de datos se completó, pero algunos archivos de la wiki no se pudieron quitar. Pedile a un administrador que revise los logs del servidor.
+common-error-files-remain = La eliminación en la base de datos se completó, pero algunos archivos no se pudieron quitar. Pedile a un administrador que revise los logs del servidor.

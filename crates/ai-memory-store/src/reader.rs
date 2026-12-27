@@ -3953,6 +3953,23 @@ impl ReaderPool {
         .await
     }
 
+    /// Whether a native session was purged from the project this workstream
+    /// belongs to, so its transcript must not be stored again.
+    pub async fn native_session_purged(
+        &self,
+        workstream_id: ai_memory_core::WorkstreamId,
+        native_session_id: String,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            crate::session_transcript::native_session_purged(
+                conn,
+                workstream_id.as_bytes(),
+                &native_session_id,
+            )
+        })
+        .await
+    }
+
     /// Return the unseen portable range assigned to a managed SessionStart.
     pub async fn managed_run_context(
         &self,

@@ -9511,6 +9511,15 @@ pub struct PurgeSessionSummary {
     pub pages_deleted: u64,
     /// `auto_improve_runs` rows removed.
     pub auto_improve_runs_deleted: u64,
+    /// `agent_messages` rows removed — those this session *sent*, in any
+    /// state.
+    pub messages_deleted: u64,
+    /// `workstream_events` rows whose text was cleared: the transcript that
+    /// managed runs imported for this session.
+    pub transcript_events_cleared: u64,
+    /// The managed runs that may have written a raw segment file for this
+    /// session, for the caller to look through and unlink.
+    pub transcript_runs: Vec<(ai_memory_core::WorkstreamId, ai_memory_core::ManagedRunId)>,
     /// On-disk wiki paths whose rows are gone, for the caller to unlink. On a
     /// [`PurgeMode::Preview`] run these are the paths a confirmed purge
     /// *would* remove — nothing was actually deleted, so the caller must not
@@ -9566,7 +9575,11 @@ pub struct PurgeSessionSummary {
 /// belongs to the authoring session; accepting one does not transfer
 /// ownership, and removing it would destroy another session's record. Those
 /// rows keep their content and lose only the `accepted_by_session` pointer,
-/// via the existing `ON DELETE SET NULL`.
+/// via the existing `ON DELETE SET NULL`. Messages this session **claimed**
+/// stay for the same reason.
+///
+/// Transcript events that managed runs imported for the session keep their
+/// row and lose their text (`session_transcript::blank_events` says why).
 ///
 /// `mode = `[`PurgeMode::Preview`] runs every count above — including the two
 /// collateral ones — and returns without ever issuing a `DELETE`, the
@@ -9575,6 +9588,11 @@ pub struct PurgeSessionSummary {
 /// confirmed call itself decides what to delete — not a separately
 /// maintained estimate — but they are a snapshot, not a promise: a write
 /// between the preview and a later `--confirm` can change them.
+///
+/// # Errors
+/// [`StoreError::NotFound`] when the session is not in this scope, and
+/// [`StoreError::WorkstreamBusy`] while a managed run with an unexpired lease
+/// holds it, in both modes.
 #[allow(clippy::too_many_arguments)]
 pub fn purge_session(
     conn: &mut Connection,
@@ -9773,6 +9791,9 @@ pub(crate) fn purge_session_with_owner(
         ));
     }
 
+    let transcript =
+        crate::session_transcript::collect(&tx, workspace_id, project_id, session_id, owner)?;
+
     if mode == PurgeMode::Preview {
         // Same counts a confirmed purge would produce, read the same way it
         // decides what to delete — via `SELECT`, never a `DELETE` rolled
@@ -9790,12 +9811,21 @@ pub(crate) fn purge_session_with_owner(
             rusqlite::params![&sid[..], &wid[..], &pid[..]],
             |row| row.get(0),
         )?;
+        let messages_deleted: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM agent_messages \
+              WHERE from_session_id = ?1 AND from_workspace_id = ?2 AND from_project_id = ?3",
+            rusqlite::params![&sid[..], &wid[..], &pid[..]],
+            |row| row.get(0),
+        )?;
         tx.rollback()?;
         return Ok(PurgeSessionSummary {
             observations_deleted,
             handoffs_deleted,
             pages_deleted: page_ids.len() as u64,
             auto_improve_runs_deleted: run_ids.len() as u64,
+            messages_deleted,
+            transcript_events_cleared: transcript.events.len() as u64,
+            transcript_runs: transcript.runs,
             removed_paths,
             collateral_observations_deleted,
             collateral_handoffs_denulled,
@@ -9824,6 +9854,16 @@ pub(crate) fn purge_session_with_owner(
           WHERE from_session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
         rusqlite::params![&sid[..], &wid[..], &pid[..]],
     )? as u64;
+
+    // Sent only, whatever became of the message: the text is this session's.
+    let messages_deleted = tx.execute(
+        "DELETE FROM agent_messages \
+          WHERE from_session_id = ?1 AND from_workspace_id = ?2 AND from_project_id = ?3",
+        rusqlite::params![&sid[..], &wid[..], &pid[..]],
+    )? as u64;
+
+    let transcript_events_cleared =
+        crate::session_transcript::blank_events(&tx, &transcript.events)?;
 
     // Pages by id, scoped. Cascades `page_embeddings` and fires `pages_fts_ad`.
     let mut pages_deleted = 0u64;
@@ -9934,6 +9974,9 @@ pub(crate) fn purge_session_with_owner(
         handoffs_deleted,
         pages_deleted,
         auto_improve_runs_deleted,
+        messages_deleted,
+        transcript_events_cleared,
+        transcript_runs: transcript.runs,
         removed_paths,
         collateral_observations_deleted,
         collateral_handoffs_denulled,

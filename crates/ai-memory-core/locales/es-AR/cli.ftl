@@ -159,6 +159,7 @@ cli-purge-session-session-id-session-id-is-not-a-uuid-pass-the-full-sessions-id-
 cli-purge-session-purge-session-is-destructive-and-irreversible-re-run-with-confirm-to-proceed = purge-session es destructivo e irreversible.{ "\u000A" }Volvé a ejecutar con --confirm para continuar:{ "\u000A" }{ "\u000A" }  ai-memory purge-session --workspace { $value0 } --project { $value1 } --session-id { $value2 } --confirm
 cli-purge-session-wiki-pages-removed = Páginas de la wiki eliminadas:
 cli-purge-session-warning-wiki-page-file-s-could-not-be-removed-from-disk-db-rows-are-gone = Advertencia: no se pudieron eliminar del disco { $value0 } archivo(s) de páginas de la wiki (las filas de la base ya no están).
+cli-purge-session-warning-transcript-files-remain = Advertencia: no se pudieron leer o eliminar { $value0 } archivo(s) de transcripción, que pueden conservar texto de esta sesión:
 cli-purge-session-note-this-was-a-logical-delete-the-session-is-unreachable-through-the-api-an = Nota: fue un borrado lógico. La sesión ya no es accesible por la API ni por la búsqueda, pero sus bytes siguen en el archivo de la base de datos hasta que se reescriba. Volvé a ejecutar con --compact para recuperarlos (es lento) y consultá `docs/` para ver qué garantiza eso y qué no.
 cli-read-page-path-was-passed-empty-specify-the-wiki-page-path-to-read = se pasó --path vacío; indicá la ruta de la página de la wiki que querés leer
 cli-read-page-search-query-was-passed-empty-specify-a-query-or-path-wiki-path = la consulta de búsqueda está vacía; indicá una consulta o --path <ruta-wiki>

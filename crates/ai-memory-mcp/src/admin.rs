@@ -5088,6 +5088,16 @@ pub struct PurgeSessionReport {
     pub pages_deleted: u64,
     /// Number of auto-improvement runs deleted.
     pub auto_improve_runs_deleted: u64,
+    /// Number of messages this session sent that were deleted, in any state.
+    pub messages_deleted: u64,
+    /// Number of transcript events, imported by managed runs for this
+    /// session, whose text was cleared. The rows stay.
+    pub transcript_events_cleared: u64,
+    /// Number of raw transcript segment files removed from disk.
+    pub transcript_segments_deleted: u64,
+    /// Raw transcript segments that could not be read or removed, relative to
+    /// `<data_dir>/raw`. They may still hold this session's text.
+    pub transcript_segments_failed: Vec<String>,
     /// Distinct wiki page paths whose database rows were deleted.
     pub removed_paths: Vec<PagePath>,
     /// `observations` rows in a **different** project, deleted collaterally
@@ -5339,13 +5349,7 @@ async fn handle_purge_session(
         .await
     {
         Ok(_) => {}
-        Err(e @ StoreError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
-        Err(e) => return internal_err(e.to_string()),
+        Err(e) => return purge_session_err(&e),
     }
 
     // Admission runs before anything is deleted so a reject-policy webhook can
@@ -5389,12 +5393,7 @@ async fn handle_purge_session(
     {
         Ok(s) => s,
         // Absent from this scope (or already purged) is a 404, not a fault.
-        Err(WikiError::Store(e @ StoreError::NotFound(_))) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
+        Err(WikiError::Store(e)) => return purge_session_err(&e),
         Err(e) => return internal_err(e.to_string()),
     };
 
@@ -5402,8 +5401,10 @@ async fn handle_purge_session(
         summary,
         files_deleted,
         files_failed,
+        segments_deleted,
+        segments_failed,
     } = outcome;
-    if !files_failed.is_empty()
+    if !(files_failed.is_empty() && segments_failed.is_empty())
         && let Some(ref mut ctx) = dispatch_ctx
     {
         ctx.partial_failure = true;
@@ -5420,6 +5421,10 @@ async fn handle_purge_session(
         handoffs_deleted: summary.handoffs_deleted,
         pages_deleted: summary.pages_deleted,
         auto_improve_runs_deleted: summary.auto_improve_runs_deleted,
+        messages_deleted: summary.messages_deleted,
+        transcript_events_cleared: summary.transcript_events_cleared,
+        transcript_segments_deleted: segments_deleted,
+        transcript_segments_failed: segments_failed,
         removed_paths: summary.removed_paths,
         collateral_observations_deleted: summary.collateral_observations_deleted,
         collateral_handoffs_denulled: summary.collateral_handoffs_denulled,
@@ -5432,6 +5437,20 @@ async fn handle_purge_session(
     };
 
     (StatusCode::OK, Json(json_or_empty(&report)))
+}
+
+/// A session outside the scope is a 404 and one a managed run still holds is
+/// a 409, on a preview and on a confirmed purge alike.
+fn purge_session_err(error: &StoreError) -> (StatusCode, Json<serde_json::Value>) {
+    let status = match error {
+        StoreError::NotFound(_) => StatusCode::NOT_FOUND,
+        StoreError::WorkstreamBusy(_) => StatusCode::CONFLICT,
+        other => return internal_err(other.to_string()),
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": error.to_string() })),
+    )
 }
 
 /// Preview branch of `POST /admin/purge-session`: reached whenever `dry_run`
@@ -5491,12 +5510,15 @@ async fn purge_session_preview(
         Ok(s) => s,
         // Absent from this scope is a 404, not a fault — same as the
         // confirmed path.
-        Err(e @ StoreError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
+        Err(e) => return purge_session_err(&e),
+    };
+
+    let segments = match state
+        .wiki
+        .session_segments(session_id, summary.transcript_runs)
+        .await
+    {
+        Ok(segments) => segments,
         Err(e) => return internal_err(e.to_string()),
     };
 
@@ -5508,6 +5530,10 @@ async fn purge_session_preview(
         handoffs_deleted: summary.handoffs_deleted,
         pages_deleted: summary.pages_deleted,
         auto_improve_runs_deleted: summary.auto_improve_runs_deleted,
+        messages_deleted: summary.messages_deleted,
+        transcript_events_cleared: summary.transcript_events_cleared,
+        transcript_segments_deleted: segments.owned.len() as u64,
+        transcript_segments_failed: segments.unresolved,
         removed_paths: summary.removed_paths,
         collateral_observations_deleted: summary.collateral_observations_deleted,
         collateral_handoffs_denulled: summary.collateral_handoffs_denulled,

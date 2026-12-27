@@ -49,6 +49,19 @@ fn purge_summary_line(verb: &str, label: &str, report: &serde_json::Value) -> St
         "{verb} session from {label}: {observations} observations, {handoffs} handoffs, \
          {pages} pages, {auto_improve_runs} auto-improve runs."
     );
+    // What the session sent and what managed runs imported of it. Silent when
+    // zero, so the common line reads exactly as before.
+    let messages = report["messages_deleted"].as_u64().unwrap_or(0);
+    if messages > 0 {
+        line.push_str(&format!(" Plus {messages} messages it sent."));
+    }
+    let events = report["transcript_events_cleared"].as_u64().unwrap_or(0);
+    let segments = report["transcript_segments_deleted"].as_u64().unwrap_or(0);
+    if events > 0 || segments > 0 {
+        line.push_str(&format!(
+            " Plus the text of {events} transcript events and {segments} transcript files."
+        ));
+    }
     // The mirror of the incident `purge-project`'s own preview guards
     // against, one level down at session granularity: purging this session
     // also collaterally deletes/orphans rows that live in *other* projects,
@@ -189,6 +202,20 @@ pub async fn run(config: &Config, args: PurgeSessionArgs) -> Result<()> {
             println!("  - {}", super::show::terminal_text(path));
         }
     }
+    if let Some(failed) = report["transcript_segments_failed"].as_array()
+        && !failed.is_empty()
+    {
+        println!(
+            "{}",
+            i18n.format(
+                "cli-purge-session-warning-transcript-files-remain",
+                &[("value0", failed.len().to_string())]
+            )
+        );
+        for path in failed.iter().filter_map(serde_json::Value::as_str) {
+            println!("  - {}", super::show::terminal_text(path));
+        }
+    }
     if report["compacted"].as_bool().unwrap_or(false) {
         println!(
             "{}",
@@ -260,6 +287,22 @@ mod tests {
             purge_summary_line("Would purge", "default/x", &empty),
             "Would purge session from default/x: 0 observations, 0 handoffs, \
              0 pages, 0 auto-improve runs."
+        );
+    }
+
+    /// Messages and transcript events appear only when there are some.
+    #[test]
+    fn purge_summary_line_names_messages_and_transcript_when_present() {
+        let mut r = report(true);
+        assert!(!purge_summary_line("Would purge", "default/x", &r).contains("Plus"));
+        r["messages_deleted"] = serde_json::json!(3);
+        r["transcript_events_cleared"] = serde_json::json!(40);
+        r["transcript_segments_deleted"] = serde_json::json!(2);
+        let line = purge_summary_line("Would purge", "default/x", &r);
+        assert!(line.contains("Plus 3 messages it sent."), "{line}");
+        assert!(
+            line.contains("Plus the text of 40 transcript events and 2 transcript files."),
+            "{line}"
         );
     }
 

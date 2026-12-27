@@ -48,6 +48,7 @@ mod relink;
 mod retrieval_tuning;
 mod scope;
 mod session_consolidation;
+mod session_transcript;
 pub mod users;
 pub mod web_sessions;
 mod workstream;

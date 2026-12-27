@@ -150,6 +150,7 @@ cli-purge-session-session-id-session-id-is-not-a-uuid-pass-the-full-sessions-id-
 cli-purge-session-purge-session-is-destructive-and-irreversible-re-run-with-confirm-to-proceed = purge-session 具有破坏性且不可逆。{ "\u000A" }加上 --confirm 重新运行以继续：{ "\u000A" }{ "\u000A" }  ai-memory purge-session --workspace { $value0 } --project { $value1 } --session-id { $value2 } --confirm
 cli-purge-session-wiki-pages-removed = 已移除的 wiki 页面：
 cli-purge-session-warning-wiki-page-file-s-could-not-be-removed-from-disk-db-rows-are-gone = 警告：{ $value0 } 个 wiki 页面文件无法从磁盘移除（数据库行已删除）。
+cli-purge-session-warning-transcript-files-remain = 警告：{ $value0 } 个转录文件无法读取或移除，其中可能仍有该会话的文本：
 cli-purge-session-note-this-was-a-logical-delete-the-session-is-unreachable-through-the-api-an = 注意：这是逻辑删除。通过 API 和搜索已无法访问该会话，但在数据库文件被重写之前，其字节仍留在文件中。加上 --compact 重新运行可回收这些字节（较慢）；它能保证什么、不能保证什么，参见 `docs/`。
 cli-read-page-path-was-passed-empty-specify-the-wiki-page-path-to-read = --path 的值为空；请指定要读取的 wiki 页面路径
 cli-read-page-search-query-was-passed-empty-specify-a-query-or-path-wiki-path = 搜索查询为空；请指定查询内容或 --path <wiki-path>
