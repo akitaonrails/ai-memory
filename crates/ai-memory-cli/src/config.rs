@@ -2048,6 +2048,9 @@ pub struct RunSettings {
     /// On by default; `AI_MEMORY_RUN_EXIT_PROMPT=false` or
     /// `run --no-exit-prompt` disables it.
     pub exit_prompt: bool,
+    /// Deadline in milliseconds for the initial server reachability probe.
+    /// `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS` overrides the file.
+    pub launch_probe_timeout_ms: u64,
     /// Persisted env-only launch profiles, selected with `run --profile`.
     pub profiles: BTreeMap<String, RunProfile>,
     /// Fail a managed launch when the server is unreachable instead of
@@ -2058,10 +2061,15 @@ pub struct RunSettings {
     pub require_server: bool,
 }
 
+impl RunSettings {
+    const MAX_LAUNCH_PROBE_TIMEOUT_MS: u64 = 30_000;
+}
+
 impl Default for RunSettings {
     fn default() -> Self {
         Self {
             exit_prompt: true,
+            launch_probe_timeout_ms: 2_000,
             profiles: BTreeMap::new(),
             require_server: false,
         }
@@ -3275,6 +3283,14 @@ impl Config {
                 .and_then(|value| value.trim().parse().ok())
                 .context("AI_MEMORY_RUN_EXIT_PROMPT must be true or false")?;
         }
+        if let Some(raw) = runtime_env.var_os("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS") {
+            config.run.launch_probe_timeout_ms = raw
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .context(
+                    "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS must be an integer in milliseconds",
+                )?;
+        }
 
         // Home is captured once in RuntimeEnv (config-read-path invariant);
         // threaded to the resolver guard and startup heal so neither reads the
@@ -3333,6 +3349,15 @@ impl Config {
             .unwrap_or_else(|| config.data_dir.clone());
 
         validate_run_profiles(&config.run)?;
+        if !(1..=RunSettings::MAX_LAUNCH_PROBE_TIMEOUT_MS)
+            .contains(&config.run.launch_probe_timeout_ms)
+        {
+            anyhow::bail!(
+                "run.launch_probe_timeout_ms must be between 1 and {} milliseconds, got {}",
+                RunSettings::MAX_LAUNCH_PROBE_TIMEOUT_MS,
+                config.run.launch_probe_timeout_ms
+            );
+        }
         if !(1..=ai_memory_core::INBOX_CAPACITY_CEILING).contains(&config.messaging.inbox_capacity)
         {
             anyhow::bail!(
@@ -7210,6 +7235,63 @@ mod tests {
                 error
                     .to_string()
                     .contains("AI_MEMORY_RUN_EXIT_PROMPT must be true or false")
+            );
+        }
+    }
+
+    #[test]
+    fn launch_probe_timeout_uses_the_environment_over_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let load = |env| Config::load_with_runtime_env(Some(&path), Some(tmp.path().into()), env);
+        assert_eq!(
+            load(RuntimeEnv::default())
+                .unwrap()
+                .run
+                .launch_probe_timeout_ms,
+            2_000
+        );
+        std::fs::write(&path, "[run]\nlaunch_probe_timeout_ms = 30000\n").unwrap();
+        assert_eq!(
+            load(RuntimeEnv::default())
+                .unwrap()
+                .run
+                .launch_probe_timeout_ms,
+            30_000
+        );
+        let env = RuntimeEnv::with_process_env_for_tests(&[(
+            "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+            " 1 ",
+        )]);
+        assert_eq!(load(env).unwrap().run.launch_probe_timeout_ms, 1);
+    }
+
+    #[test]
+    fn launch_probe_timeout_rejects_bad_file_and_environment_values() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let load = |env| Config::load_with_runtime_env(Some(&path), Some(tmp.path().into()), env);
+        for value in ["-1", "0", "30001", "1.5", "\"bad\""] {
+            std::fs::write(&path, format!("[run]\nlaunch_probe_timeout_ms = {value}\n")).unwrap();
+            let error = load(RuntimeEnv::default()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("launch_probe_timeout_ms"),
+                "{error:#}"
+            );
+        }
+        std::fs::write(&path, "[run]\nlaunch_probe_timeout_ms = 2000\n").unwrap();
+        for value in ["", "-1", "0", "30001", "1.5", "bad"] {
+            let env = RuntimeEnv::with_process_env_for_tests(&[(
+                "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
+                value,
+            )]);
+            let error = load(env).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("launch_probe_timeout_ms"),
+                "{error:#}"
             );
         }
     }

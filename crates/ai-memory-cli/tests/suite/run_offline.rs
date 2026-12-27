@@ -13,6 +13,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -574,6 +575,94 @@ async fn require_server_fails_closed_when_offline() {
         !fixture.claude_ran.exists(),
         "the harness must not run:\n{output_stderr}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_launch_probe_waits_for_a_slow_healthy_server() {
+    let app = Router::new()
+        .route(
+            "/healthz",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(2_250)).await;
+                Json(json!({"status": "ok"}))
+            }),
+        )
+        .route(
+            "/workstream/runs",
+            post(|| async {
+                Json(json!({
+                    "workstream_id": "12345678-1234-4234-9234-123456789abd",
+                    "workstream_name": "fixture",
+                    "run_id": "12345678-1234-4234-9234-123456789abe",
+                    "resolved_agent": "claude-code",
+                    "sync_after": 0, "sync_through": 0,
+                    "may_adopt_existing_session": false,
+                }))
+            }),
+        )
+        .route(
+            "/workstream/runs/{run_id}/link",
+            post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/workstream/runs/{run_id}/finish",
+            post(|| async { Json(json!({"imported_events": 0, "latest_sequence": 0})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let default = Fixture::new();
+    let configured = Fixture::new();
+    let overridden = Fixture::new();
+    let recovery = Fixture::new();
+    let config_file = configured.home.join("config.toml");
+    fs::write(&config_file, "[run]\nlaunch_probe_timeout_ms = 6000\n").unwrap();
+    let config = ["--config", config_file.to_str().unwrap()];
+    let launch = ["run", "--no-autowire", "--require-server", "claude"];
+    let configured_launch = [config.as_slice(), launch.as_slice()].concat();
+    let recover_args = [config[0], config[1], "recover", "--json"];
+    let mut overridden_launch = command(&overridden, &url, &configured_launch);
+    overridden_launch.env("AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS", "100");
+    let (default_output, configured_output, overridden_output, recover_output) =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                run(&default, &url, &launch),
+                run(&configured, &url, &configured_launch),
+                overridden_launch.output(),
+                run(&recovery, &url, &recover_args),
+            )
+        })
+        .await
+        .expect("commands completed");
+    server.abort();
+
+    assert!(
+        configured_output.status.success(),
+        "{}",
+        stderr_text(&configured_output)
+    );
+    let child_env = fs::read_to_string(&configured.claude_env).unwrap();
+    assert!(
+        child_env
+            .lines()
+            .any(|line| line.starts_with("AI_MEMORY_RUN_ID="))
+    );
+    let overridden_output = overridden_output.expect("spawn ai-memory with environment override");
+    for (fixture, output) in [(&default, default_output), (&overridden, overridden_output)] {
+        let stderr = stderr_text(&output);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("could not reach"), "{stderr}");
+        assert!(!fixture.claude_ran.exists());
+    }
+
+    assert!(
+        recover_output.status.success(),
+        "{}",
+        stderr_text(&recover_output)
+    );
+    let report: Value = serde_json::from_slice(&recover_output.stdout).expect("recover JSON");
+    assert_eq!(report["reachable"], false);
 }
 
 /// Offline auto-wire installs the hooks (capture must spool locally) but

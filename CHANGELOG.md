@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `[run] launch_probe_timeout_ms` and its environment override
+  `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS` for slow server responses before a
+  managed launch. The default probe deadline is 2000 ms. (#3338)
+
 - Added `ai-memory recover --strict` for scripts that retire ephemeral machines.
   It exits with status 1 if the server is unreachable or recovery leaves errors
   or pending work. The JSON report and default exit codes are unchanged.

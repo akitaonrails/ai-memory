@@ -488,6 +488,8 @@ with local capture spooling; run `ai-memory recover` after the server returns
 (see [Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches)).
 Pass `--require-server` to `run` to fail closed instead. Before discarding an
 ephemeral machine, run `ai-memory recover --strict` and require exit status 0.
+Set `[run] launch_probe_timeout_ms` to give a slow server longer to answer the
+initial probe when `run`, `continue`, `resume`, or `show` starts a managed harness.
 
 ```bash
 ai-memory run claude

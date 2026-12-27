@@ -30,6 +30,7 @@ pub const FORWARDED_ENV_NAMES: &[&str] = &[
     "AI_MEMORY_JAIL_NEXT_RUN",
     "AI_MEMORY_JAIL_LEASE_OWNER",
     "AI_MEMORY_RUN_AUTOWIRE",
+    "AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS",
 ];
 
 /// The ai-jail binary the `--yolo` offer may re-exec under, or `None` when

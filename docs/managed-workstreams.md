@@ -1086,6 +1086,14 @@ diagnosis and never start the agent), pass `--require-server`, set
 `run.require_server = true` in `config.toml`, or export
 `AI_MEMORY_RUN_REQUIRE_SERVER=true`.
 
+The initial `/healthz` request has a 2000 ms deadline by default. If your server
+regularly takes longer to answer, set `launch_probe_timeout_ms` under `[run]`
+in `config.toml` or set `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS` to override
+the file. The value must be an integer from 1 to 30000 ms. The setting applies
+to the initial probe when `run`, `continue`, `resume`, or `show` starts a managed
+harness, including in ai-jail. Setup, recovery, and follow-up launch diagnostics
+use their own probe deadlines.
+
 ## Native identity privacy
 
 New managed bindings accept the exact original native identity only when it is

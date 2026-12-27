@@ -789,24 +789,24 @@ pub(crate) enum ServerProbe {
     Unreachable(reqwest::Error),
 }
 
-/// How long a reachability probe waits for an answer. Short on purpose: the
-/// probe sits on the launch hot path, so an unresponsive host (a homelab down
-/// for maintenance) must be classified in ~2s rather than the OS-level TCP
-/// timeout a plain request would pay.
+/// Deadline for setup, recovery and follow-up launch diagnostics.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// GET `{origin}{base}/healthz` with a short timeout to decide whether a
-/// managed launch may proceed without the server.
+/// Probe server reachability with the fixed setup and recovery deadline.
+pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
+    probe_server_with_timeout(endpoint, PROBE_TIMEOUT).await
+}
+
+/// GET `{origin}{base}/healthz` with the caller's reachability deadline.
 ///
 /// Any HTTP response — 200 or 404/405 from a pre-`/healthz` server — means
 /// `Reachable`; only connect errors and timeouts mean `Unreachable`. The
 /// probe never inspects the body, so it cannot be wrong about health vs
 /// absence, only about presence.
-pub(crate) async fn probe_server(endpoint: &ServerEndpoint) -> ServerProbe {
-    probe_server_with_timeout(endpoint, PROBE_TIMEOUT).await
-}
-
-async fn probe_server_with_timeout(endpoint: &ServerEndpoint, timeout: Duration) -> ServerProbe {
+pub(crate) async fn probe_server_with_timeout(
+    endpoint: &ServerEndpoint,
+    timeout: Duration,
+) -> ServerProbe {
     let client = http_client();
     let url = endpoint.build_url("/healthz");
     match client.get(&url).timeout(timeout).send().await {
@@ -2068,12 +2068,10 @@ mod tests {
         );
     }
 
-    /// The production probe stays bounded by design: a homelab down for
-    /// maintenance must be classified in ~2s, never by an OS TCP timeout.
+    /// The fixed deadline gives up in two seconds when the server goes silent.
     #[test]
-    fn probe_timeout_is_bounded_to_about_two_seconds() {
-        assert!(PROBE_TIMEOUT <= Duration::from_secs(2));
-        assert!(!PROBE_TIMEOUT.is_zero());
+    fn fixed_probe_timeout_is_two_seconds() {
+        assert_eq!(PROBE_TIMEOUT, Duration::from_secs(2));
     }
 
     /// A checkout whose marker selects a server profile, the profile

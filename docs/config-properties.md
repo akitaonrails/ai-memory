@@ -145,6 +145,7 @@ An array of tables, defined by `WebhookConfig` in `ai-memory-wiki`. The default 
 | --- | --- | --- | --- |
 | `require_server` | `false` | `AI_MEMORY_RUN_REQUIRE_SERVER` | Fail a managed launch when the server is unreachable. The variable can only turn it on. |
 | `exit_prompt` | `true` | `AI_MEMORY_RUN_EXIT_PROMPT` | Offer the switch and rerun menu after a successful interactive session. `ai-memory run --no-exit-prompt` skips it for one launch. |
+| `launch_probe_timeout_ms` | `2000` | `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS` | Initial reachability deadline in milliseconds for managed launches from `run`, `continue`, `resume`, or `show`. Accepts integers from 1 to 30000. The environment value overrides the config file. |
 | `profiles.<name>.env` | none | - | Named table of string environment overrides, selected with `ai-memory run --profile <name>`. |
 
 Profile names use 1 to 64 ASCII letters, digits, `.`, `_` or `-`. A config holds at most 128 profiles, each with at most 128 entries. A key is at most 256 bytes and a value at most 64 KiB.
