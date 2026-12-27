@@ -81,7 +81,9 @@ of being consumed by its creator's next model call.
 If an agent creates a handoff by mistake, cancel it immediately with
 `memory_handoff_cancel` and the `handoff_id` returned by
 `memory_handoff_begin`. Cancelling marks the handoff expired, so the next
-session-start hook will not consume stale context.
+session-start hook will not consume stale context. If another caller accepts or
+expires the handoff first, the cancel returns `cancelled: false` and the
+current `state` (`accepted` or `expired`).
 
 ### Offering instead of claiming at session start
 
@@ -661,10 +663,15 @@ overlapping; submit those edits separately.
 
 Use `target: "end_of_page"` with no anchor to append at EOF. `add_section`
 requires an ATX level 2-6 heading such as `## Decisions` and rejects a heading
-that already exists after whitespace/case normalization. Edits that land at the
-same place keep where they resolved in the page you read, whatever their order
-in `edits`: an append to the last section stays in that section, an
-`end_of_page` append follows it, and new sections come last. So
+that already exists after whitespace/case normalization. If an unclosed code
+fence or HTML comment would hide the new heading, or an append or replacement
+would hide a heading that follows it, the whole patch fails with
+`invalid_patch`. An `end_of_page` append in the same batch can close the block
+before the heading is added.
+
+Edits that land at the same place keep where they resolved in the page you
+read, whatever their order in `edits`. An append to the last section stays in
+that section, an `end_of_page` append follows it, and new sections come last. So
 `end_of_page` is the end of the page you read, before any section the same
 batch adds; text meant to follow a new heading goes in that `add_section`'s
 `content`. A new heading gets a blank line before and after it. Every boundary

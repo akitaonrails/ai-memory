@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `memory_handoff_cancel` reporting an open handoff when another
+  caller had already accepted or expired it during the request. (#3313)
+
+- Fixed `memory_patch_page` reporting success when an unclosed code fence
+  or HTML comment hid an `add_section` heading, or when an append or
+  replacement hid the headings after it. The patch now fails without
+  changing the page. (#3314)
+
 - Fixed three gaps where credentials could be stored. `POST /messages/send`
   scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
   and `allowlist`; it now uses the configured sanitizer. The store writer now
@@ -40,6 +48,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed missing backlinks and graph edges for Markdown links with escaped
   punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
   start repairs existing pages' link rows once in the background. (#3284)
+
+- Fixed `memory_read_session_observations` returning the wrong session when
+  no other session had recent activity. If sessions overlapped, the default
+  read now picks the one that ended last, even if it started first. (#3319)
 
 - Fixed project and session usage filters selecting the wrong calls or
   rejecting valid ranges when timestamps included fractions of a microsecond.
