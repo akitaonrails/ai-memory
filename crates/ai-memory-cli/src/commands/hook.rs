@@ -174,6 +174,13 @@ fn should_spawn_background_drainer(event: &str) -> bool {
 /// the session's rollout under the Codex home of the captured environment.
 /// Only token counts and the model name are read from it, within a bounded
 /// tail.
+/// Junie's home from the captured environment: `JUNIE_HOME`, else
+/// `~/.junie`.
+fn junie_home(runtime_env: &RuntimeEnv, home: Option<&Path>) -> Option<PathBuf> {
+    super::path_util::agent_config_home(runtime_env.var_os("JUNIE_HOME"))
+        .or_else(|| home.map(|home| home.join(".junie")))
+}
+
 fn codex_rollout(
     json: &serde_json::Value,
     session_id: Option<&str>,
@@ -230,7 +237,7 @@ fn compute_session_usage(
         }
         AgentKind::Junie => {
             let session_id = session_id?;
-            let junie_home = super::install_mcp::junie_home().ok()?;
+            let junie_home = junie_home(runtime_env, home)?;
             let events = super::session_usage::locate_junie_events(&junie_home, session_id)?;
             super::session_usage::extract_junie_usage(&events)
         }
@@ -345,14 +352,16 @@ fn compute_backfill_usage(
     agent_kind: AgentKind,
     old_session_id: &str,
     old_cwd: Option<&str>,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
     data_dir: &Path,
 ) -> Option<super::session_usage::SessionUsage> {
     match agent_kind {
         AgentKind::ClaudeCode => {
             let cwd = old_cwd?;
             let claude_config_dir =
-                super::path_util::claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
-                    .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+                super::path_util::claude_config_dir(runtime_env.var_os("CLAUDE_CONFIG_DIR"))
+                    .or_else(|| home.map(|home| home.join(".claude")))?;
             let path = super::session_usage::locate_claude_code_transcript(
                 &claude_config_dir,
                 cwd,
@@ -361,9 +370,10 @@ fn compute_backfill_usage(
             super::session_usage::extract_claude_code_usage(&path)
         }
         AgentKind::Codex => {
-            let codex_home = std::env::var_os("CODEX_HOME")
+            let codex_home = runtime_env
+                .var_os("CODEX_HOME")
                 .map(PathBuf::from)
-                .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+                .or_else(|| home.map(|home| home.join(".codex")))?;
             let rollout = super::session_usage::locate_codex_rollout(&codex_home, old_session_id)?;
             super::session_usage::extract_codex_usage(&rollout)
         }
@@ -371,7 +381,7 @@ fn compute_backfill_usage(
             super::session_usage::read_antigravity_usage(data_dir, old_session_id)
         }
         AgentKind::Junie => {
-            let junie_home = super::install_mcp::junie_home().ok()?;
+            let junie_home = junie_home(runtime_env, home)?;
             let events = super::session_usage::locate_junie_events(&junie_home, old_session_id)?;
             super::session_usage::extract_junie_usage(&events)
         }
@@ -390,6 +400,8 @@ fn compute_backfill_usage(
 /// swallowed; this must never delay or fail the real session-start hook.
 fn dispatch_backfill_close(
     candidate: &BackfillCandidate,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
     dd: &Path,
     server_url: &str,
     auth_token: Option<&str>,
@@ -399,6 +411,8 @@ fn dispatch_backfill_close(
         candidate.agent_kind,
         &candidate.session_id,
         candidate.cwd.as_deref(),
+        runtime_env,
+        home,
         dd,
     );
     let mut body = serde_json::json!({});
@@ -3449,6 +3463,8 @@ where
                 if let Some(candidate) = &backfill_candidate {
                     dispatch_backfill_close(
                         candidate,
+                        &runtime_env,
+                        home.as_deref(),
                         &dd,
                         &args.server_url,
                         effective_token,
@@ -4923,17 +4939,70 @@ mod tests {
     fn compute_backfill_usage_unsupported_agent_is_none() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(
-            compute_backfill_usage(AgentKind::Cursor, "some-session", Some("/proj"), tmp.path())
-                .is_none()
+            compute_backfill_usage(
+                AgentKind::Cursor,
+                "some-session",
+                Some("/proj"),
+                &RuntimeEnv::with_process_env_for_tests(&[]),
+                Some(tmp.path()),
+                tmp.path(),
+            )
+            .is_none()
         );
+    }
+
+    /// Backfill reads each harness home from the captured environment, not
+    /// the live process (invariant 1): an injected `CODEX_HOME` finds the old
+    /// session's rollout, and without it the home's `.codex` is searched.
+    #[test]
+    fn compute_backfill_usage_reads_the_captured_codex_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let day = codex_home.join("sessions/2026/12/27");
+        std::fs::create_dir_all(&day).unwrap();
+        let row = serde_json::json!({
+            "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 70, "output_tokens": 7}
+            }}
+        });
+        std::fs::write(
+            day.join("rollout-2026-12-27T00-00-00-old-session.jsonl"),
+            format!("{row}\n"),
+        )
+        .unwrap();
+        let empty_home = tmp.path().join("home");
+        let usage = |env: RuntimeEnv| {
+            compute_backfill_usage(
+                AgentKind::Codex,
+                "old-session",
+                None,
+                &env,
+                Some(&empty_home),
+                tmp.path(),
+            )
+            .map(|usage| usage.input_tokens)
+        };
+        let captured =
+            RuntimeEnv::with_process_env_for_tests(&[("CODEX_HOME", codex_home.to_str().unwrap())]);
+        assert_eq!(usage(captured), Some(70));
+        // Control: without the injected home, the empty home has no rollout.
+        let unset = RuntimeEnv::with_process_env_for_tests(&[]);
+        assert_eq!(usage(unset), None);
     }
 
     #[test]
     fn compute_backfill_usage_claude_code_without_cwd_is_none() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(
-            compute_backfill_usage(AgentKind::ClaudeCode, "some-session", None, tmp.path())
-                .is_none()
+            compute_backfill_usage(
+                AgentKind::ClaudeCode,
+                "some-session",
+                None,
+                &RuntimeEnv::with_process_env_for_tests(&[]),
+                Some(tmp.path()),
+                tmp.path(),
+            )
+            .is_none()
         );
     }
 
