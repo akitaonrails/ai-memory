@@ -55,6 +55,17 @@ version in [`docs/changelog/`](docs/changelog/):
   on both key lists. The label is trimmed and must be 1 to 128 characters.
   (#3257)
 
+- Added Simplified Chinese (`zh-CN`) as an interface language for the web UI
+  and human CLI output. Select it with `--language zh-CN`,
+  `AI_MEMORY_LANGUAGE=zh-CN`, `language = "zh-CN"` in `config.toml` or the web
+  language selector. Browser and locale tags `zh`, `zh-CN`, `zh-SG`, `zh-MY` and
+  `zh-Hans` get it. Traditional Chinese tags (`zh-TW`, `zh-HK`, `zh-Hant`) do
+  not, even when the browser adds a bare `zh` after them. Confirmation prompts
+  now also accept `是`, and the `--yolo` warning also declines `否`, `不` and
+  `取消`. The `doctor` agent table now measures text in terminal columns, so
+  Chinese text no longer misaligns it. The bundled web guides stay in English
+  under `zh-CN`. (#3076, refs #2567)
+
 ### Changed
 
 - Updated the CLI's TOML editor to `toml_edit` 0.25. The Codex and Grok

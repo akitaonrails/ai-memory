@@ -14,10 +14,17 @@ const TEXT: &str = "café\u{1b}[31mforged\r";
 const SAFE: &str = "café?[31mforged?";
 const ID: &str = "11111111-2222-4333-8444-555555555555";
 
+/// Whether `text` holds `word` on its own. Chinese puts no spaces around names,
+/// so words end at any character that is not an ASCII letter, digit or hyphen.
+fn names_word(text: &str, word: &str) -> bool {
+    text.split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+        .any(|candidate| candidate == word)
+}
+
 #[test]
 fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
     let temp = tempfile::tempdir().unwrap();
-    for language in ["en", "pt-BR", "es-AR"] {
+    for language in ["en", "pt-BR", "es-AR", "zh-CN"] {
         let installer = || {
             let mut command = super::e2e_support::hermetic(BIN);
             command
@@ -38,8 +45,7 @@ fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            section.contains("Antigravity CLI")
-                && section.split_whitespace().any(|word| word == "Pi"),
+            section.contains("Antigravity CLI") && names_word(&section, "Pi"),
             "{language}: --capture-assistant help missing Antigravity CLI or Pi: {section}"
         );
 
@@ -57,7 +63,7 @@ fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
                     .filter(
                         |line| line.contains("--capture-assistant") && line.contains("opencode2")
                     )
-                    .any(|line| line.split_whitespace().any(|word| word == "pi")),
+                    .any(|line| names_word(line, "pi")),
             "{language}: rejection missing antigravity-cli or pi: {stderr}"
         );
     }

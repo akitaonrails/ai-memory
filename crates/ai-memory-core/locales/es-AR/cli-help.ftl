@@ -1,7 +1,7 @@
 ## Ayuda de clap. Los IDs siguen las rutas de comandos/argumentos, nunca nombres de comandos traducidos.
 
 cli-help-root-about = { "Punto de entrada del binario `ai-memory`." }
-cli-help-root-language-help = { "Idioma de la salida para personas (en, pt-BR o es-AR)" }
+cli-help-root-language-help = { "Idioma de la salida para personas (en, pt-BR, es-AR o zh-CN)" }
 cli-help-root-data-dir-help = { "Sobrescribir el directorio de datos" }
 cli-help-root-data-dir-long-help = { "Sobrescribir el directorio de datos.\u000A\u000APor defecto, usa una ruta de la plataforma bajo `dirs::data_local_dir()`. El cargador de configuración también respeta `AI_MEMORY_DATA_DIR`." }
 cli-help-root-config-help = { "Ruta a un archivo de configuración explícito (por defecto, `<data_dir>/config.toml`)" }
