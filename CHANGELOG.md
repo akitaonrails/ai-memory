@@ -18,6 +18,24 @@ version in [`docs/changelog/`](docs/changelog/):
   the batch during planning and `--check` reports the refusal with exit
   code 4. (#3356)
 
+- Fixed three credential formats that were stored in clear: the password of a
+  `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
+  `config.json`. The server and the client companions now redact them.
+  An edited or line-numbered `.netrc` entry and `npm config set _auth VALUE`
+  are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
+  stay as written. (#3279, #3351)
+
+- Refused Vertex AI credentials files whose `token_uri` points at a plain
+  `http` host off loopback. The token exchange used to POST the refresh
+  token, client secret or signed assertion to whatever endpoint the file named,
+  in clear text. `https` endpoints and loopback `http` endpoints still work,
+  and a file without `token_uri` still uses Google's default. (#3354)
+
+- Clarified failed launch probes for projects selected by ID. The error now
+  names the project ID, says whether it came from `--project-id` or the
+  checkout's saved binding, and explains why that requires a reachable
+  server. (#3349)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
