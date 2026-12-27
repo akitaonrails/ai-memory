@@ -24,7 +24,7 @@ version in [`docs/changelog/`](docs/changelog/):
   version through the wiki, older versions are redacted in place.
   `--value-stdin` also removes one exact value no rule matches, read from a
   pipe and never echoed, logged or audited; it needs the root bearer on every
-  install. After an apply the command scans again and exits 3 while a copy may
+  install. Each applied run writes one audit-log row. After an apply the command scans again and exits 3 while a copy may
   remain (matches left, wiki git history, managed-run transcript segments, or
   old bytes in the database file, which `--compact` removes). Root-only on a
   multi-user server; see `docs/lifecycle-ops.md`. (#3279)

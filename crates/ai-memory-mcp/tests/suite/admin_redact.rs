@@ -516,11 +516,10 @@ async fn the_report_names_every_copy_left_and_only_a_clean_run_is_complete() {
     // leave `raw/`: the second must never be opened.
     let segments = tmp.path().join("raw/workstreams/w/segments");
     std::fs::create_dir_all(&segments).unwrap();
-    std::fs::write(
-        segments.join("run.jsonl"),
-        format!("{{\"content\":\"{CANARY}\"}}\n"),
-    )
-    .unwrap();
+    // An earlier line that is not UTF-8 must not end the scan.
+    let mut segment = b"{\"content\":\"\xff\xfe\"}\n".to_vec();
+    segment.extend_from_slice(format!("{{\"content\":\"{CANARY}\"}}\n").as_bytes());
+    std::fs::write(segments.join("run.jsonl"), segment).unwrap();
     std::fs::write(tmp.path().join("outside.jsonl"), CANARY).unwrap();
     {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
@@ -746,8 +745,20 @@ async fn a_value_is_root_only_never_echoed_and_removed_everywhere() {
         .unwrap()
         .body;
     assert!(file.contains("[REDACTED:literal]"), "{file}");
-    // The value is not a rule: a later plain run neither needs nor keeps it.
+    // The run is audited: one row per apply, counts and flags only.
     let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    let rows: Vec<String> = conn
+        .prepare("SELECT detail FROM audit_log WHERE op = 'redact_rescrub'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 1, "one row for the one apply: {rows:?}");
+    let detail: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+    assert_eq!(detail["literal"], true, "{detail}");
+    assert_eq!(detail["scope"], "all");
+    assert!(detail["pages_rewritten"].as_u64().unwrap() >= 1, "{detail}");
     let anywhere: i64 = conn
         .query_row(
             "SELECT count(*) FROM audit_log WHERE detail LIKE ?1 OR op LIKE ?1",
@@ -756,4 +767,46 @@ async fn a_value_is_root_only_never_echoed_and_removed_everywhere() {
         )
         .unwrap();
     assert_eq!(anywhere, 0, "the value reached the audit log");
+}
+
+/// A client that gives up (a disconnect, a proxy timeout) drops the request
+/// future at its first await. The run lives on its own task, so it still
+/// finishes: every page write completes and the audit row is written.
+#[tokio::test]
+async fn a_dropped_request_still_finishes_the_run() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp);
+    let (ws, proj) = plant(&state, "alpha").await;
+    let state = upgraded(&state);
+
+    let request = crate::redact::handle_redact(
+        axum::extract::State(std::sync::Arc::new(state.clone())),
+        None,
+        Some(axum::Extension(AuthLevel::Root)),
+        axum::http::HeaderMap::new(),
+        axum::Json(serde_json::from_value(json!({ "mode": "rescrub", "confirm": true })).unwrap()),
+    );
+    // Polled once, then dropped: the client is gone.
+    let dropped = tokio::time::timeout(std::time::Duration::ZERO, request).await;
+    assert!(dropped.is_err(), "the run should not finish in one poll");
+
+    let audited = || -> i64 {
+        rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM audit_log WHERE op = 'redact_rescrub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    for _ in 0..200 {
+        if audited() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(audited(), 1, "the run did not finish after the drop");
+    assert_eq!(canary_rows(&store, proj), 0);
+    assert!(!file_body(&state, ws, proj).contains(CANARY));
 }

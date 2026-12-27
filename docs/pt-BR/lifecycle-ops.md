@@ -1072,12 +1072,23 @@ ids e caminhos de páginas ou arquivos. Nunca imprime o texto encontrado.
   antes de qualquer regra e de qualquer entrada de allowlist. Ele é lido só da
   entrada padrão, nunca de um argumento, e um terminal é recusado para que o
   valor nunca apareça na tela. Deve ser uma linha de 8 a 4096 bytes sem espaços
-  em volta. Exige o bearer root em qualquer instalação e nunca é registrado em
-  log, gravado no log de auditoria nem impresso no relatório.
+  em volta, e não pode conter `[`, `]` nem a palavra `REDACTED`, nem ser parte
+  de um marcador `[REDACTED:<tipo>]`, para nunca corromper os marcadores já
+  armazenados. Exige o bearer root em qualquer instalação e nunca é registrado
+  em log, gravado no log de auditoria nem impresso no relatório.
+- **Auditoria.** Cada execução aplicada grava uma linha em `audit_log` (op
+  `redact_rescrub`): o ator, o escopo, se um valor foi usado, as contagens e os
+  códigos de `incomplete`. Nunca o valor nem o `--allow-text`.
+- **Gravações concorrentes.** As linhas são varridas num leitor e gravadas com
+  compare-and-set, então uma linha que mudou no meio do caminho é pulada
+  (`rows_skipped`) em vez de sobrescrita; rode o comando de novo. Um cliente que
+  desconecta não interrompe uma execução já iniciada.
 
 **Código de saída.** Depois de aplicar, o comando varre tudo de novo na mesma
 requisição e relata o que restou. Sai com 0 quando nada que o servidor enxerga
-ainda contém uma ocorrência, 3 quando uma cópia pode restar e 1 em caso de erro.
+ainda coincide com as regras dele ou com o valor (uma cópia guardada codificada
+ou dividida não é reconhecida), 3 quando uma cópia pode restar e 1 em caso de
+erro.
 Os códigos de `incomplete` no relatório dizem por quê:
 
 | Código | O que fazer |

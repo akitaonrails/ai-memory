@@ -662,6 +662,10 @@ pub struct RedactBatchOutcome {
     /// Rows where the scrub adds at least one redaction (rewritten unless a
     /// preview or [`RedactTable::LivePages`]).
     pub rows_redacted: u64,
+    /// Rows the scan matched that changed before the writer reached them, so
+    /// the compare-and-set skipped them. Not in `rows_redacted`; the re-scan
+    /// after the run finds them if they still match.
+    pub rows_skipped: u64,
     /// New redactions by kind (`[REDACTED:<kind>]`).
     pub kinds: BTreeMap<String, u64>,
     /// Locations, one per distinct record in this batch.
@@ -690,21 +694,75 @@ fn markers(text: &str) -> BTreeMap<&str, u64> {
 }
 
 /// The scrubbed form of one stored value, or `None` when it is unchanged.
+#[cfg(test)]
 fn scrub_column(sanitizer: &Sanitizer, column: Column, old: &str) -> Option<String> {
-    let new = match column {
-        Column::Text(_) => sanitizer.scrub(old),
-        Column::Json(_) => match serde_json::from_str::<serde_json::Value>(old) {
-            Ok(value) => {
-                let scrubbed = sanitizer.scrub_json(value.clone());
-                if scrubbed == value {
-                    return None;
-                }
-                serde_json::to_string(&scrubbed).ok()?
-            }
-            Err(_) => sanitizer.scrub(old),
-        },
-    };
-    (new != old).then_some(new)
+    scrub_column_checked(sanitizer, column, old).map(|(new, _)| new)
+}
+
+/// [`scrub_column`], and whether a rule (or the run's value) changed the
+/// text, as opposed to only stripping control characters. Decided by
+/// comparing against the control-stripped original, not by counting
+/// markers: a rule that swallows an old marker together with a new match
+/// removes a credential while the marker count stays level or drops.
+fn scrub_column_checked(
+    sanitizer: &Sanitizer,
+    column: Column,
+    old: &str,
+) -> Option<(String, bool)> {
+    if let Column::Json(_) = column
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(old)
+    {
+        let scrubbed = settle(value.clone(), |v| sanitizer.scrub_json(v.clone()));
+        if scrubbed == value {
+            return None;
+        }
+        let redacted = scrubbed != sanitizer.strip_controls_json(value);
+        return Some((serde_json::to_string(&scrubbed).ok()?, redacted));
+    }
+    let new = settle(old.to_string(), |text| sanitizer.scrub(text));
+    if new == old {
+        return None;
+    }
+    let redacted = new != sanitizer.strip_controls(old);
+    Some((new, redacted))
+}
+
+/// Scrub until the output stops changing (at most a few passes). A rule
+/// can match text an earlier pass produced (`token=` followed by a marker
+/// and more text), so one pass is not always a fixed point; writing the
+/// fixed point is what lets the re-scan after an apply find nothing.
+fn settle<T: PartialEq>(first: T, scrub: impl Fn(&T) -> T) -> T {
+    let mut current = scrub(&first);
+    for _ in 0..4 {
+        let next = scrub(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+/// The kinds a redaction adds, for the report. When the new text adds no
+/// marker (a rule merged an old one into a new match), each kind whose
+/// count moved is reported once, or `other` when none did.
+fn redaction_kinds(old: &str, new: &str) -> BTreeMap<String, u64> {
+    let added = added_markers(old, new);
+    if !added.is_empty() {
+        return added;
+    }
+    let before = markers(old);
+    let after = markers(new);
+    let mut moved: BTreeMap<String, u64> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|kind| before.get(*kind) != after.get(*kind))
+        .map(|kind| ((*kind).to_string(), 1))
+        .collect();
+    if moved.is_empty() {
+        moved.insert("other".to_string(), 1);
+    }
+    moved
 }
 
 /// New redactions `new` carries over `old`, by kind.
@@ -724,9 +782,11 @@ fn added_markers(old: &str, new: &str) -> BTreeMap<String, u64> {
 /// sanitizer adds none.
 #[must_use]
 pub fn rescrub_text(sanitizer: &Sanitizer, old: &str) -> Option<(String, BTreeMap<String, u64>)> {
-    let new = scrub_column(sanitizer, Column::Text(""), old)?;
-    let added = added_markers(old, &new);
-    (!added.is_empty()).then_some((new, added))
+    let (new, redacted) = scrub_column_checked(sanitizer, Column::Text(""), old)?;
+    redacted.then(|| {
+        let kinds = redaction_kinds(old, &new);
+        (new, kinds)
+    })
 }
 
 fn uuid_text(bytes: &[u8]) -> String {
@@ -819,6 +879,34 @@ struct PageRow {
     is_latest: bool,
     id: Vec<u8>,
     path_search: String,
+}
+
+/// One row a scan matched: the values it read and its scrubbed columns.
+struct Rewrite {
+    row: Row,
+    changed: Vec<(usize, String)>,
+}
+
+/// The rewrites one scanned batch needs, for [`redact_stored_apply`]. The
+/// scrub (the expensive part) runs on a reader; the writer only applies
+/// these, each conditional on the row still holding what was scanned.
+pub struct RedactPlan {
+    table: RedactTable,
+    rewrites: Vec<Rewrite>,
+}
+
+impl RedactPlan {
+    /// Rows the plan would rewrite.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rewrites.len()
+    }
+
+    /// Whether there is nothing to rewrite.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rewrites.is_empty()
+    }
 }
 
 /// Read the next batch, cut to [`BATCH_TEXT_BUDGET`]. The cursor is where
@@ -917,20 +1005,41 @@ fn is_detached_ledger(path: &str, body: Option<&str>) -> bool {
         })
 }
 
-/// Scan one batch and, when `apply`, rewrite the rows that gain a redaction.
-///
-/// `conn` must be a transaction when `apply` is set: the writer opens one per
-/// batch so the read, the update and the derived indexes commit together.
-/// [`RedactTable::LivePages`] is never rewritten here, whatever `apply` says.
+/// Scan one batch and, when `apply`, rewrite the rows that gain a redaction
+/// on the same connection: [`redact_stored_scan`] then
+/// [`redact_stored_apply`]. A preview (`apply: false`) never writes. The
+/// server runs the two halves on a reader and the writer instead (see
+/// [`crate::ReaderPool::redact_stored_scan`]); this form serves previews and
+/// tests.
 ///
 /// # Errors
-/// Propagates SQL errors; the caller's transaction rolls the batch back.
+/// Propagates SQL errors.
 pub fn redact_stored_batch(
     conn: &Connection,
     batch: &RedactBatch,
     sanitizer: &Sanitizer,
     apply: bool,
 ) -> StoreResult<RedactBatchOutcome> {
+    let (mut outcome, plan) = redact_stored_scan(conn, batch, sanitizer)?;
+    if apply {
+        let skipped = redact_stored_apply(conn, &plan)?;
+        outcome.rows_redacted -= skipped;
+        outcome.rows_skipped += skipped;
+    }
+    Ok(outcome)
+}
+
+/// Scan one batch: what the sanitizer would redact, and the plan that
+/// rewrites it. Read-only. [`RedactTable::LivePages`] plans nothing: live
+/// pages are rewritten through the wiki.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn redact_stored_scan(
+    conn: &Connection,
+    batch: &RedactBatch,
+    sanitizer: &Sanitizer,
+) -> StoreResult<(RedactBatchOutcome, RedactPlan)> {
     let spec = batch.table.spec();
     let (rows, next_after) = read_rows(conn, spec, batch)?;
     let mut outcome = RedactBatchOutcome {
@@ -938,21 +1047,9 @@ pub fn redact_stored_batch(
         next_after,
         ..RedactBatchOutcome::default()
     };
-    let apply = apply && batch.table != RedactTable::LivePages;
-    let cjk_watermark = if apply {
-        match batch.table {
-            RedactTable::Observations => Some((
-                "cjk_observations",
-                crate::ops::load_backfill_watermark(conn, "cjk_observations")?,
-            )),
-            RedactTable::PageHistory => Some((
-                "cjk_pages",
-                crate::ops::load_backfill_watermark(conn, "cjk_pages")?,
-            )),
-            _ => None,
-        }
-    } else {
-        None
+    let mut plan = RedactPlan {
+        table: batch.table,
+        rewrites: Vec::new(),
     };
 
     type HitKey = (Option<Vec<u8>>, Option<Vec<u8>>, String);
@@ -976,14 +1073,13 @@ pub fn redact_stored_batch(
             let Some(old) = row.values[i].as_deref() else {
                 continue;
             };
-            if let Some(new) = scrub_column(sanitizer, *column, old) {
-                let more = added_markers(old, &new);
-                if more.is_empty() {
+            if let Some((new, redacted)) = scrub_column_checked(sanitizer, *column, old) {
+                if !redacted {
                     // Only control characters went: not a redaction, and
                     // rewriting for it would make every run report noise.
                     continue;
                 }
-                for (kind, n) in more {
+                for (kind, n) in redaction_kinds(old, &new) {
                     *added.entry(kind).or_insert(0) += n;
                 }
                 changed.push((i, new));
@@ -1028,11 +1124,94 @@ pub fn redact_stored_batch(
         hit.rows += 1;
         hit.redactions += redactions;
 
-        if apply {
-            rewrite_row(conn, spec, &row, &changed)?;
+        if batch.table != RedactTable::LivePages {
+            plan.rewrites.push(Rewrite { row, changed });
         }
     }
+    outcome.hits = hits.into_values().collect();
+    Ok((outcome, plan))
+}
 
+/// Redact one batch the way the server does: scanned and scrubbed on a
+/// reader, then applied by the writer in one short transaction with
+/// compare-and-set. Rows that changed in between are counted in
+/// `rows_skipped`, not `rows_redacted`.
+///
+/// # Errors
+/// Propagates SQL, pool or writer errors.
+pub async fn redact_stored_apply_batch(
+    reader: &crate::ReaderPool,
+    writer: &crate::WriterHandle,
+    batch: RedactBatch,
+    sanitizer: Sanitizer,
+) -> StoreResult<RedactBatchOutcome> {
+    let (mut outcome, plan) = reader.redact_stored_scan(batch, sanitizer).await?;
+    if !plan.is_empty() {
+        let skipped = writer.redact_stored_apply(plan).await?;
+        outcome.rows_redacted -= skipped;
+        outcome.rows_skipped += skipped;
+    }
+    Ok(outcome)
+}
+
+/// Record one applied redaction run in `audit_log` (op `redact_rescrub`).
+/// `detail` is the caller's summary (actor, scope, counts, whether a value
+/// was searched for); it must never carry the value or `allow_text`.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn record_redact_run(
+    conn: &Connection,
+    scope: Option<(WorkspaceId, ProjectId)>,
+    detail: &str,
+) -> StoreResult<()> {
+    let at = jiff::Timestamp::now().as_microsecond();
+    conn.execute(
+        "INSERT INTO audit_log (at, op, workspace_id, project_id, detail) \
+         VALUES (?1, 'redact_rescrub', ?2, ?3, ?4)",
+        params![
+            at,
+            scope.map(|(ws, _)| ws.as_bytes().to_vec()),
+            scope.map(|(_, proj)| proj.as_bytes().to_vec()),
+            detail,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Apply a scanned plan and return how many rows it skipped. `conn` must be
+/// a transaction (the writer opens one per batch), so the rows, the FTS
+/// triggers and the CJK re-index commit together.
+///
+/// Each row is rewritten only if every walked column still holds what the
+/// scan read (and a page version is still as latest as it was): a row that
+/// changed in between is skipped and counted, never overwritten with a
+/// scrub of stale text.
+///
+/// # Errors
+/// Propagates SQL errors; the caller's transaction rolls the batch back.
+pub fn redact_stored_apply(conn: &Connection, plan: &RedactPlan) -> StoreResult<u64> {
+    let spec = plan.table.spec();
+    if plan.table == RedactTable::LivePages || plan.rewrites.is_empty() {
+        return Ok(0);
+    }
+    let cjk_watermark = match plan.table {
+        RedactTable::Observations => Some((
+            "cjk_observations",
+            crate::ops::load_backfill_watermark(conn, "cjk_observations")?,
+        )),
+        RedactTable::PageHistory => Some((
+            "cjk_pages",
+            crate::ops::load_backfill_watermark(conn, "cjk_pages")?,
+        )),
+        _ => None,
+    };
+    let mut skipped = 0;
+    for rewrite in &plan.rewrites {
+        if !rewrite_row(conn, spec, &rewrite.row, &rewrite.changed)? {
+            skipped += 1;
+        }
+    }
     if let Some((name, Some(watermark))) = cjk_watermark {
         // The CJK update triggers lowered the watermark to make the backfill
         // revisit these rows; `rewrite_row` already re-indexed them in this
@@ -1042,8 +1221,7 @@ pub fn redact_stored_batch(
             params![name, watermark],
         )?;
     }
-    outcome.hits = hits.into_values().collect();
-    Ok(outcome)
+    Ok(skipped)
 }
 
 /// `WHERE` clause addressing one row by its key, with parameters from `?1`.
@@ -1059,18 +1237,43 @@ fn key_clause(spec: &Spec) -> String {
     }
 }
 
+/// The compare-and-set half of a rewrite's `WHERE`: every walked column
+/// `IS` the value the scan read, and for a page version its `is_latest`,
+/// numbered from `?{first}`. Returns the clause and its values.
+fn unchanged_clause(spec: &Spec, row: &Row, first: usize) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    let mut parts = Vec::new();
+    let mut values = Vec::new();
+    for (i, column) in spec.columns.iter().enumerate() {
+        parts.push(format!("{} IS ?{}", column.name(), first + i));
+        values.push(row.values[i].clone().map_or(Value::Null, Value::Text));
+    }
+    if let Some(page) = &row.page {
+        parts.push(format!("is_latest = ?{}", first + values.len()));
+        values.push(Value::Integer(i64::from(page.is_latest)));
+    }
+    (parts.join(" AND "), values)
+}
+
+/// Rewrite (or delete) one scanned row; `false` when it changed since the
+/// scan and was left alone.
 fn rewrite_row(
     conn: &Connection,
     spec: &Spec,
     row: &Row,
     changed: &[(usize, String)],
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let keys = row.key.len();
     if spec.on_match == OnMatch::Delete {
-        let sql = format!("DELETE FROM {} WHERE {}", spec.table, key_clause(spec));
-        let args: Vec<&dyn ToSql> = row.key.iter().map(|v| v as &dyn ToSql).collect();
-        conn.execute(&sql, &args[..])?;
-        return Ok(());
+        let (unchanged, old) = unchanged_clause(spec, row, keys + 1);
+        let sql = format!(
+            "DELETE FROM {} WHERE {} AND {unchanged}",
+            spec.table,
+            key_clause(spec)
+        );
+        let mut args: Vec<&dyn ToSql> = row.key.iter().map(|v| v as &dyn ToSql).collect();
+        args.extend(old.iter().map(|v| v as &dyn ToSql));
+        return Ok(conn.execute(&sql, &args[..])? > 0);
     }
     let mut sets: Vec<String> = changed
         .iter()
@@ -1093,8 +1296,13 @@ fn rewrite_row(
         }
         _ => None,
     };
+    let (unchanged, old) = unchanged_clause(
+        spec,
+        row,
+        keys + changed.len() + usize::from(sha.is_some()) + 1,
+    );
     let sql = format!(
-        "UPDATE {} SET {} WHERE {}",
+        "UPDATE {} SET {} WHERE {} AND {unchanged}",
         spec.table,
         sets.join(", "),
         key_clause(spec)
@@ -1106,7 +1314,10 @@ fn rewrite_row(
     if let Some(sha) = &sha {
         args.push(sha);
     }
-    conn.execute(&sql, &args[..])?;
+    args.extend(old.iter().map(|v| v as &dyn ToSql));
+    if conn.execute(&sql, &args[..])? == 0 {
+        return Ok(false);
+    }
 
     // Both CJK-indexed tables put `title` and `body` first. Their update
     // triggers drop the derived row only when one of those changed, so only
@@ -1114,7 +1325,7 @@ fn rewrite_row(
     // safe whichever way a trigger is written.
     let text_changed = changed.iter().any(|(i, _)| *i < 2);
     let Some(rowid) = row.rowid() else {
-        return Ok(());
+        return Ok(true);
     };
     match spec.table {
         "observations" if text_changed => {
@@ -1155,7 +1366,7 @@ fn rewrite_row(
         }
         _ => {}
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1212,5 +1423,75 @@ mod tests {
         let once = s.scrub("token CANARY-old-1234 and ghp_FAKE0123456789ABCDEFGHIJ0123456789AB");
         assert!(once.contains("[REDACTED:"), "{once}");
         assert_eq!(scrub_column(&s, Column::Text("x"), &once), None);
+    }
+
+    /// Text around old markers, new matches and credential prefixes, mixed
+    /// at random (a fixed seed, so a failure reproduces): every change a
+    /// rule makes is reported, a control-only change never is, and a second
+    /// pass over the result finds nothing, so a run converges.
+    #[test]
+    fn every_rule_change_is_reported_and_a_second_pass_finds_nothing() {
+        let s = canary_sanitizer();
+        let pieces = [
+            "[REDACTED:custom]",
+            "[REDACTED:api_key]",
+            "[REDACTED:literal]",
+            "CANARY-a-1",
+            "password=",
+            "password: ",
+            " ",
+            "Bearer ",
+            "x",
+            "[",
+            "]",
+            ":",
+            "sk-",
+            "token=",
+            "\"",
+            "AKIA",
+            "ghp_",
+            "abcdefghijklmnopqrstuvwxyz0123456789ABCD",
+            "=",
+            "/",
+            "@",
+            "https://u:",
+            "\u{200b}",
+            "\u{1b}[31m",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..10_000 {
+            let n = 2 + (next() % 7) as usize;
+            let text: String = (0..n)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
+            let scrubbed = settle(text.clone(), |t| s.scrub(t));
+            let rule_changed = scrubbed != s.strip_controls(&text);
+            let reported = rescrub_text(&s, &text);
+            assert_eq!(reported.is_some(), rule_changed, "{text:?} -> {scrubbed:?}");
+            if let Some((new, kinds)) = reported {
+                assert_eq!(new, scrubbed);
+                assert!(!kinds.is_empty(), "{text:?}");
+                assert!(
+                    rescrub_text(&s, &new).is_none(),
+                    "a second pass changed {new:?}"
+                );
+            }
+        }
+        // The case marker counting missed: a URL-credential rule swallows an
+        // old marker with two new matches, so the count of markers drops.
+        let text = "https://u:=CANARY-a-1@[REDACTED:api_key]sk-CANARY-a-1CANARY-a-1";
+        let (new, kinds) = rescrub_text(&s, text).expect("reported");
+        assert!(!new.contains("CANARY"), "{new}");
+        assert!(
+            added_markers(text, &new).is_empty(),
+            "still the case it was"
+        );
+        assert!(!kinds.is_empty());
     }
 }

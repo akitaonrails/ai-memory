@@ -706,13 +706,19 @@ pub(crate) enum WriteCmd {
         compaction: crate::ops::Compaction,
         reply: oneshot::Sender<StoreResult<crate::ops::ReclaimLedgerVersionsSummary>>,
     },
-    /// Re-apply the current sanitizer to one batch of stored text and
-    /// rewrite the rows it now redacts (#3279). See
-    /// [`crate::redact::redact_stored_batch`].
-    RedactStoredBatch {
-        batch: crate::redact::RedactBatch,
-        sanitizer: ai_memory_core::Sanitizer,
-        reply: oneshot::Sender<StoreResult<crate::redact::RedactBatchOutcome>>,
+    /// Apply one scanned batch of a stored-text redaction (#3279), each row
+    /// conditional on still holding what was scanned. See
+    /// [`crate::redact::redact_stored_apply`].
+    RedactStoredApply {
+        plan: crate::redact::RedactPlan,
+        reply: oneshot::Sender<StoreResult<u64>>,
+    },
+    /// Record one applied redaction run in the audit log. See
+    /// [`crate::redact::record_redact_run`].
+    RecordRedactRun {
+        scope: Option<(WorkspaceId, ProjectId)>,
+        detail: String,
+        reply: oneshot::Sender<StoreResult<()>>,
     },
     /// Delete a workspace row (its `workspace_id` FKs cascade projects/pages/
     /// sessions/…). Refused when non-empty unless `force`.
@@ -3574,26 +3580,36 @@ impl WriterHandle {
         .await?;
         self.recv(rx).await?
     }
-
-    /// Redact one batch of stored text in place with `sanitizer`, in one
-    /// writer transaction (#3279). A batch that fails rolls back whole, so
-    /// rerunning the walk is the recovery. See
-    /// [`crate::redact::redact_stored_batch`].
+    /// Record one applied redaction run in the audit log (#3279). The
+    /// detail must never carry the value or `allow_text`.
     ///
     /// # Errors
     /// Propagates SQL errors or [`StoreError::WriterClosed`].
-    pub async fn redact_stored_batch(
+    pub async fn record_redact_run(
         &self,
-        batch: crate::redact::RedactBatch,
-        sanitizer: ai_memory_core::Sanitizer,
-    ) -> StoreResult<crate::redact::RedactBatchOutcome> {
+        scope: Option<(WorkspaceId, ProjectId)>,
+        detail: String,
+    ) -> StoreResult<()> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::RedactStoredBatch {
-            batch,
-            sanitizer,
+        self.send(WriteCmd::RecordRedactRun {
+            scope,
+            detail,
             reply: tx,
         })
         .await?;
+        self.recv(rx).await?
+    }
+
+    /// Apply one batch [`crate::ReaderPool::redact_stored_scan`] planned
+    /// (#3279) in one transaction, and return the rows skipped because they
+    /// changed after the scan.
+    ///
+    /// # Errors
+    /// Propagates SQL errors or [`StoreError::WriterClosed`].
+    pub async fn redact_stored_apply(&self, plan: crate::redact::RedactPlan) -> StoreResult<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RedactStoredApply { plan, reply: tx })
+            .await?;
         self.recv(rx).await?
     }
 
@@ -6534,19 +6550,22 @@ fn worker_loop(
                 let result = ops::compact(&mut conn);
                 send_or_warn(reply, result, "compact");
             }
-            WriteCmd::RedactStoredBatch {
-                batch,
-                sanitizer,
+            WriteCmd::RecordRedactRun {
+                scope,
+                detail,
                 reply,
             } => {
+                let result = crate::redact::record_redact_run(&conn, scope, &detail);
+                send_or_warn(reply, result, "record_redact_run");
+            }
+            WriteCmd::RedactStoredApply { plan, reply } => {
                 let result = (|| {
                     let tx = conn.transaction()?;
-                    let outcome =
-                        crate::redact::redact_stored_batch(&tx, &batch, &sanitizer, true)?;
+                    let skipped = crate::redact::redact_stored_apply(&tx, &plan)?;
                     tx.commit()?;
-                    Ok(outcome)
+                    Ok(skipped)
                 })();
-                send_or_warn(reply, result, "redact_stored_batch");
+                send_or_warn(reply, result, "redact_stored_apply");
             }
             WriteCmd::ReclaimLedgerVersions {
                 dry_run,

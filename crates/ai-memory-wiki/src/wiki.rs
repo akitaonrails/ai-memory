@@ -190,9 +190,9 @@ fn scan_lines(abs: &Path, visit: &mut impl FnMut(&str) -> Option<String>) -> Wik
         while matches!(line.last(), Some(b'\n' | b'\r')) {
             line.pop();
         }
-        if let Ok(text) = std::str::from_utf8(&line) {
-            visit(text);
-        }
+        // Lossy, as `rewrite_lines_checked` reads it: invalid bytes must not
+        // hide a credential beside them.
+        visit(&String::from_utf8_lossy(&line));
     }
 }
 

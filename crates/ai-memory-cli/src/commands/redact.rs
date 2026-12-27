@@ -199,6 +199,9 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<i32> {
                 )
             )?;
         }
+        if report["files_truncated"].as_bool().unwrap_or(false) {
+            outln!("{}", i18n.text("cli-redact-list-truncated"))?;
+        }
     }
 
     if !dry_run {
@@ -226,6 +229,9 @@ pub async fn run(config: &Config, args: RedactArgs) -> Result<i32> {
                     ],
                 )
             )?;
+        }
+        if report["page_failures_truncated"].as_bool().unwrap_or(false) {
+            outln!("{}", i18n.text("cli-redact-list-truncated"))?;
         }
         let remaining = &report["remaining"];
         if n(remaining, "rows") + n(remaining, "pages") + n(remaining, "files") > 0 {

@@ -60,17 +60,34 @@ The server gates `value` with `Capability::LiteralRedaction`, which is
 root-only on every install, single-user included (anonymous gets 401, a
 DB user 403): it can rewrite any stored text that contains the string, so
 it is not a capability a client token should carry. The value must be one
-line of 8 to 4096 bytes with no surrounding whitespace; a refusal says which
-rule failed and never quotes it. `Sanitizer::with_literal` replaces it with
+line of 8 to 4096 bytes with no surrounding whitespace, and it must not
+overlap the markers redaction writes: no `[` or `]`, not the word
+`REDACTED` in any case, and not part of any `[REDACTED:<kind>]` this
+sanitizer can write (`:literal`, `EDACTED:l`, `D:api_key`). Otherwise piping
+`REDACTED` would turn every stored `[REDACTED:api_key]` into
+`[[REDACTED:literal]:api_key]`. A refusal says which rule failed and never
+quotes the value. `Sanitizer::with_literal` replaces it with
 `[REDACTED:literal]` after control characters are stripped and before any
 rule runs, so no allowlist entry, configured or passed with `--allow-text`,
 can keep it. The value lives only in that request's sanitizer: it is never
 logged, written to the audit log, or echoed in the report.
 
+## Audit
+
+Every applied run writes one `audit_log` row (op `redact_rescrub`) through
+the writer, after its last write and its re-scan, so the run never scans
+its own row. The detail holds the actor's user and agent, whether the run
+was scoped (the row's `workspace_id`/`project_id` say which project),
+whether a value was searched for, how many `allow_text` entries were
+passed, the rows, pages and files rewritten, whether it compacted, and its
+`incomplete` codes. It never holds the value or the `allow_text` entries.
+Previews and refused requests are not recorded.
+
 ## What the report contains
 
-Per table: rows scanned, rows redacted (or that would be), and the number of
-new `[REDACTED:<kind>]` markers. A histogram of redaction kinds. A bounded
+Per table: rows scanned, rows redacted (or that would be), rows skipped
+because they changed between the scan and the write, and the number of new
+`[REDACTED:<kind>]` markers. A histogram of redaction kinds. A bounded
 list of locations: the table, workspace and project names, and a record that
 identifies where the value was (the session id for observations and
 retrieval history, the handoff or message id, the workstream id, the page
@@ -82,10 +99,18 @@ the copies it found but cannot rewrite, what is left after an apply, and
 the reasons a copy may remain, and it tells the operator to rotate the
 credential.
 
+Every list is capped at 500 entries with a `*_truncated` flag, and the cap
+applies while the run collects: a location past it is counted in the
+totals and never stored, so a store with millions of matching rows does
+not grow the server's memory with it. The one uncapped list is the work
+list of live pages to rewrite, one small entry per matching page.
+
 ### Exit status
 
-A run is `complete` only when nothing this server can see still holds a
-match. Otherwise `incomplete` names why, with stable codes:
+A run is `complete` only when nothing this server can see still matches
+its rules or the value. That is a statement about matches: a copy stored in
+a form the rules do not recognize (base64, split across lines, escaped) is
+not detected. Otherwise `incomplete` names why, with stable codes:
 
 | Code | Meaning |
 |---|---|
@@ -210,8 +235,9 @@ taken after the pages are written.
 
 Hook event ledgers (`log.md`, `log-YYYY-MM.md` whose content passes the
 shared ledger gate) are not indexed since #660, so their live rows are
-detached from the file. Those rows are redacted in place like history; the
-ledger files themselves are listed as not covered.
+detached from the file. Those rows are redacted in place like history, and
+the ledger files are rewritten line by line (see "Hook event ledgers"
+above), not through `write_page_if`.
 
 ### Page history is rewritten in place
 
@@ -238,11 +264,37 @@ left to a later background task (invariant #3).
 
 ## Batches, concurrency and recovery
 
-The scan walks each table by `rowid` in batches of 256. In apply mode each
-batch is one `WriteCmd` on the single writer, which reads the batch, scrubs
-it and updates it in one transaction, so a capture waits at most for one
-batch and no compare-and-swap is needed. A preview runs the same scan on the
-reader pool and never touches the writer.
+The scan walks each table by `rowid` in batches of 256. Each batch is read
+and scrubbed on the reader pool, the expensive part, and only the rows that
+change go to the single writer, as one `WriteCmd` and one transaction. Each
+`UPDATE` (or entity `DELETE`) is a compare-and-set: it applies only while
+every walked column still `IS` what the scan read, and for a page version
+while `is_latest` is unchanged. A row a capture or an edit changed in
+between is skipped and counted in `rows_skipped`, never overwritten with a
+scrub of stale text, and the re-scan after the run reports it if it still
+matches. The writer therefore holds a transaction only for the updates,
+not while up to 32 MiB of text is scrubbed. A preview is the scan alone.
+
+Whether a column changed is decided by comparing the scrubbed text with the
+original after control characters are stripped, not by counting markers: a
+rule can swallow an old marker together with new matches (a URL-credential
+rule spanning `[REDACTED:api_key]` and two new values), which removes a
+credential while the marker count drops. The scrub is also repeated until
+it stops changing (at most five passes), because a rule can match text an
+earlier pass produced (`token=` followed by a marker); writing the fixed
+point is what lets the re-scan after an apply find nothing. A seeded
+property test over mixed markers, matches and prefixes checks both.
+
+Files are read as bytes and scanned with invalid UTF-8 replaced, in ledgers,
+raw segments and git blobs alike, so a stray byte cannot end a scan early or
+hide the credential beside it. A ledger line rewritten this way keeps the
+replacement characters. One exception: the shared ledger gate treats a file
+whose first 8 KiB are not UTF-8 as "not a ledger" (#669), so such a file is
+not rewritten as a ledger.
+
+The apply runs on its own task. A client that disconnects, or a proxy that
+times out, drops only the request future: the run finishes, every page
+write completes whole, and the audit row is written.
 
 A batch also stops once its rows hold 32 MiB of text, measured with
 `length()` before the rows are loaded, and always takes at least one row. A

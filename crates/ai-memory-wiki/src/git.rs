@@ -1181,7 +1181,10 @@ impl GitAdapter {
                     usize::from(line.ends_with(b"\n"))
                 };
                 let (body, end) = line.split_at(line.len() - ending);
-                match std::str::from_utf8(body).ok().and_then(&mut rewrite) {
+                // A line that is not UTF-8 is scanned with its invalid bytes
+                // replaced, so a credential next to them is still found; only
+                // a line that matches is written back, in that lossy form.
+                match rewrite(&String::from_utf8_lossy(body)) {
                     Some(new) => {
                         changed += 1;
                         out.write_all(new.as_bytes())?;
@@ -1221,7 +1224,7 @@ impl GitAdapter {
     /// repository root; empty for all) in the history reachable from HEAD,
     /// newest commit first, and report the paths where `matches` holds for
     /// some version. Read-only. Each version is read once however many
-    /// commits carry it; a version that is not UTF-8 is skipped.
+    /// commits carry it; bytes that are not UTF-8 are read lossily.
     ///
     /// # Errors
     /// Propagates any underlying libgit2 error.
@@ -1277,9 +1280,9 @@ impl GitAdapter {
                     }
                 };
                 scan.blobs += 1;
-                if let Ok(text) = std::str::from_utf8(blob.content())
-                    && matches(text)
-                {
+                // Lossy: a version with a stray invalid byte must not hide
+                // the credential beside it.
+                if matches(&String::from_utf8_lossy(blob.content())) {
                     let name = entry.name().unwrap_or("?");
                     let path = if prefix_text.is_empty() {
                         format!("{dir}{name}")

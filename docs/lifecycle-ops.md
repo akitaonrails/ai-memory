@@ -1096,13 +1096,23 @@ prints the matched text.
 - **`--value-stdin`** removes one exact value as well, as `[REDACTED:literal]`,
   ahead of every rule and every allowlist entry. It is read from standard input
   only, never from an argument, and a terminal is refused so it is never
-  echoed. It must be one line of 8 to 4096 bytes without surrounding spaces. It
-  needs the root bearer on every install, and it is never logged, stored in the
-  audit log or printed in the report.
+  echoed. It must be one line of 8 to 4096 bytes without surrounding spaces,
+  and may not hold `[`, `]` or the word `REDACTED`, or be part of a
+  `[REDACTED:<kind>]` marker, so it can never corrupt the markers already
+  stored. It needs the root bearer on every install, and it is never logged,
+  stored in the audit log or printed in the report.
+- **Audit.** Each applied run writes one `audit_log` row (op
+  `redact_rescrub`): the actor, the scope, whether a value was used, the
+  counts and the `incomplete` codes. Never the value or `--allow-text`.
+- **Concurrent writes.** Rows are scrubbed on a reader and written with a
+  compare-and-set, so a row that changed meanwhile is skipped (`rows_skipped`)
+  rather than overwritten; run the command again. A client that disconnects
+  does not stop a run that has started.
 
 **Exit status.** After an apply the command scans everything again in the same
 request and reports what is left. It exits 0 when nothing the server can see
-still holds a match, 3 when a copy may remain, and 1 on an error. The report's
+still matches its rules or the value (a copy stored encoded or split is not
+recognized), 3 when a copy may remain, and 1 on an error. The report's
 `incomplete` codes say why:
 
 | Code | What to do |

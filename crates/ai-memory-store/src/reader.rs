@@ -3683,6 +3683,22 @@ impl ReaderPool {
         .await
     }
 
+    /// Scan one batch of a stored-text redaction (#3279) and plan its
+    /// rewrites, for [`crate::WriterHandle::redact_stored_apply`]. The scrub
+    /// runs here, on a reader, so the single writer only spends the time the
+    /// updates take.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn redact_stored_scan(
+        &self,
+        batch: crate::redact::RedactBatch,
+        sanitizer: ai_memory_core::Sanitizer,
+    ) -> StoreResult<(crate::redact::RedactBatchOutcome, crate::redact::RedactPlan)> {
+        self.with_conn(move |conn| crate::redact::redact_stored_scan(conn, &batch, &sanitizer))
+            .await
+    }
+
     /// The repository a managed run belongs to, or `None` when no such run
     /// exists.
     ///

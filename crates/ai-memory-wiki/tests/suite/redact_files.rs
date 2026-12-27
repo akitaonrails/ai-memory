@@ -241,3 +241,62 @@ async fn the_history_scan_finds_a_value_only_old_commits_still_hold() {
     let capped = fx.after.scan_history_for_redaction(None, 1).await.unwrap();
     assert!(capped.truncated, "a capped walk must say so");
 }
+
+/// A byte that is not UTF-8 must not hide a credential on the same line, in
+/// a ledger or in git history: either would let a run report `complete`
+/// while the value is still on disk.
+#[tokio::test]
+async fn a_line_with_invalid_utf8_is_still_scanned_and_redacted() {
+    let fx = fixture().await;
+    // Past the shared ledger gate's 8 KiB prefix, which (by design) treats
+    // invalid UTF-8 at the top of a file as "not a ledger".
+    let clean = ledger(&["clean"; 200]);
+    assert!(clean.len() > ai_memory_core::log_ledger::GATE_PREFIX_BYTES);
+    let mut body = clean.clone().into_bytes();
+    body.extend_from_slice(b"## [2025-01-03T10:00:00Z] user-prompt | \xff\xfe k=");
+    body.extend_from_slice(CANARY.as_bytes());
+    body.extend_from_slice(b"\n");
+    let path = fx
+        .before
+        .project_root(fx.ws, fx.proj)
+        .join("log-2025-01.md");
+    std::fs::write(&path, &body).unwrap();
+
+    let found = fx
+        .after
+        .rescrub_event_ledgers(fx.ws, fx.proj, false)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].lines, 1);
+
+    fx.after
+        .rescrub_event_ledgers(fx.ws, fx.proj, true)
+        .await
+        .unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert!(
+        !after.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&after)
+    );
+    assert!(String::from_utf8_lossy(&after).contains("[REDACTED:custom]"));
+    // The clean line keeps its bytes.
+    assert!(after.starts_with(clean.as_bytes()));
+
+    // Git history: a committed version with an invalid byte beside the value.
+    let page = fx.before.project_root(fx.ws, fx.proj).join("notes.md");
+    let mut bytes = b"\xff\xfe ".to_vec();
+    bytes.extend_from_slice(CANARY.as_bytes());
+    std::fs::write(&page, bytes).unwrap();
+    fx.before.commit_all_async("binary-ish").await.unwrap();
+    let scan = fx
+        .after
+        .scan_history_for_redaction(Some((fx.ws, fx.proj)), 1000)
+        .await
+        .unwrap();
+    assert!(
+        scan.paths.iter().any(|p| p.ends_with("notes.md")),
+        "{scan:?}"
+    );
+}

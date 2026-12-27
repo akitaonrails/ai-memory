@@ -175,11 +175,14 @@ async fn walk(
             limit,
         };
         let out = if apply {
-            store
-                .writer
-                .redact_stored_batch(batch, new_rule())
-                .await
-                .unwrap()
+            ai_memory_store::redact_stored_apply_batch(
+                &store.reader,
+                &store.writer,
+                batch,
+                new_rule(),
+            )
+            .await
+            .unwrap()
         } else {
             store
                 .reader
@@ -473,19 +476,19 @@ async fn a_run_cut_short_is_finished_by_the_next_one() {
     let sid = session(&store, ws.0, ws.1).await;
     observe(&store, ws.0, ws.1, sid, &format!("second {CANARY}")).await;
 
-    let first = store
-        .writer
-        .redact_stored_batch(
-            RedactBatch {
-                table: RedactTable::Observations,
-                scope: None,
-                after: None,
-                limit: 1,
-            },
-            new_rule(),
-        )
-        .await
-        .unwrap();
+    let first = ai_memory_store::redact_stored_apply_batch(
+        &store.reader,
+        &store.writer,
+        RedactBatch {
+            table: RedactTable::Observations,
+            scope: None,
+            after: None,
+            limit: 1,
+        },
+        new_rule(),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.rows_redacted, 1);
     assert!(first.next_after.is_some(), "the walk was not finished");
     // The "crash": the walk is abandoned here.
@@ -1090,4 +1093,53 @@ fn every_text_column_is_redacted_or_excluded_with_a_reason() {
         stale.is_empty(),
         "listed columns that do not exist: {stale:?}"
     );
+}
+
+/// The writer applies what a reader scanned, each row only if it still holds
+/// the scanned text: a row a capture or an edit changed in between is
+/// skipped and counted, never overwritten with a scrub of stale text.
+#[tokio::test]
+async fn a_row_changed_after_the_scan_is_skipped_not_overwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = scope(&store, "default", "alpha").await;
+    let sid = session(&store, ws.0, ws.1).await;
+    observe(&store, ws.0, ws.1, sid, &format!("first {CANARY}")).await;
+    observe(&store, ws.0, ws.1, sid, &format!("second {CANARY}")).await;
+    let batch = RedactBatch {
+        table: RedactTable::Observations,
+        scope: None,
+        after: None,
+        limit: 256,
+    };
+    let (outcome, plan) = store
+        .reader
+        .redact_stored_scan(batch, new_rule())
+        .await
+        .unwrap();
+    assert_eq!(outcome.rows_redacted, 2);
+    assert_eq!(plan.len(), 2);
+
+    // Between the scan and the write, one row is edited.
+    let edited = format!("edited meanwhile {CANARY}");
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    conn.execute(
+        "UPDATE observations SET body = ?1 WHERE body LIKE 'second%'",
+        params![edited],
+    )
+    .unwrap();
+
+    let skipped = store.writer.redact_stored_apply(plan).await.unwrap();
+    assert_eq!(skipped, 1);
+    let bodies: Vec<String> = conn
+        .prepare("SELECT body FROM observations ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(bodies[0].contains("[REDACTED:custom]"), "{bodies:?}");
+    assert_eq!(bodies[1], edited, "the newer text was not overwritten");
+    // The next pass picks the edited row up.
+    assert_eq!(apply_all(&store, None).await, 1);
 }

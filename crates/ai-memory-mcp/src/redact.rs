@@ -90,6 +90,9 @@ pub(crate) struct RedactTableReport {
     table: &'static str,
     rows_scanned: u64,
     rows_redacted: u64,
+    /// Rows that changed between the scan and the write and were left for
+    /// the next run.
+    rows_skipped: u64,
     redactions: u64,
 }
 
@@ -165,8 +168,10 @@ pub(crate) struct RedactReport {
     project: Option<String>,
     tables: Vec<RedactTableReport>,
     files: Vec<RedactFile>,
+    files_truncated: bool,
     pages_rewritten: u64,
     page_failures: Vec<RedactPageFailure>,
+    page_failures_truncated: bool,
     kinds: Vec<RedactKind>,
     locations: Vec<RedactLocation>,
     locations_truncated: bool,
@@ -224,11 +229,17 @@ async fn walk(
             after,
             limit: REDACT_BATCH_ROWS,
         };
+        // An apply scrubs on a reader and sends only the changed rows to the
+        // writer, compare-and-set, so the single writer never holds a
+        // transaction open while 32 MiB of text is scrubbed.
         let out = if apply {
-            state
-                .writer
-                .redact_stored_batch(batch, sanitizer.clone())
-                .await?
+            ai_memory_store::redact_stored_apply_batch(
+                &state.reader,
+                &state.writer,
+                batch,
+                sanitizer.clone(),
+            )
+            .await?
         } else {
             state
                 .reader
@@ -237,6 +248,7 @@ async fn walk(
         };
         total.rows_scanned += out.rows_scanned;
         total.rows_redacted += out.rows_redacted;
+        total.rows_skipped += out.rows_skipped;
         for (kind, n) in out.kinds {
             *total.kinds.entry(kind).or_insert(0) += n;
         }
@@ -317,13 +329,31 @@ fn segment_matches(data_dir: &Path, relative: &str, sanitizer: &Sanitizer) -> bo
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return false;
     }
-    let Ok(file) = std::fs::File::open(data_dir.join("raw").join(rel)) else {
-        return false;
+    let file = match std::fs::File::open(data_dir.join("raw").join(rel)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        // A segment that exists but cannot be read may still hold the value:
+        // list it rather than call the run complete.
+        Err(_) => return true,
     };
-    std::io::BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .any(|line| ai_memory_store::rescrub_text(sanitizer, &line).is_some())
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return false,
+            // Lossy, so an invalid byte cannot end the scan early or hide a
+            // credential beside it.
+            Ok(_) => {
+                if ai_memory_store::rescrub_text(sanitizer, &String::from_utf8_lossy(&line))
+                    .is_some()
+                {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
 }
 
 /// Rewrite one live page from its file through the wiki, conditional on the
@@ -387,12 +417,20 @@ async fn rewrite_live_page(
     }
 }
 
+/// Where matches were found, merged by record and capped at
+/// [`MAX_LOCATIONS`] as they arrive: a record past the cap is counted in the
+/// totals but never stored.
+type LocationKey = (RedactTable, String, String);
+
 /// Accumulates one pass over the stores.
 #[derive(Default)]
 struct Pass {
     tables: Vec<RedactTableReport>,
     kinds: BTreeMap<String, u64>,
-    hits: Vec<RedactHit>,
+    locations: BTreeMap<LocationKey, RedactHit>,
+    locations_truncated: bool,
+    /// Live pages to rewrite: the work list, so it is not capped. One small
+    /// entry per matching live page.
     live: Vec<RedactHit>,
     rows: u64,
 }
@@ -412,9 +450,22 @@ impl Pass {
             table: table.as_str(),
             rows_scanned: out.rows_scanned,
             rows_redacted: out.rows_redacted,
+            rows_skipped: out.rows_skipped,
             redactions,
         });
-        self.hits.extend(out.hits);
+        // A record that spans batches arrives once per batch; report it once.
+        for hit in out.hits {
+            let project = hit.project_id.map(|p| p.to_string()).unwrap_or_default();
+            let key = (hit.table, project, hit.record.clone());
+            if let Some(seen) = self.locations.get_mut(&key) {
+                seen.rows += hit.rows;
+                seen.redactions += hit.redactions;
+            } else if self.locations.len() < MAX_LOCATIONS {
+                self.locations.insert(key, hit);
+            } else {
+                self.locations_truncated = true;
+            }
+        }
     }
 }
 
@@ -580,14 +631,70 @@ pub(crate) async fn handle_redact(
             )
         })?;
     }
-    let custom = !req.allow_text.is_empty() || req.value.is_some();
-    let run_wiki;
-    let wiki = if custom {
-        run_wiki = state.wiki.clone().with_sanitizer(sanitizer.clone());
-        &run_wiki
-    } else {
-        &state.wiki
+    let actor = actor_ext
+        .map(|axum::Extension(actor)| actor)
+        .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
+    let job = Job {
+        wiki: if !req.allow_text.is_empty() || req.value.is_some() {
+            state.wiki.clone().with_sanitizer(sanitizer.clone())
+        } else {
+            state.wiki.clone()
+        },
+        state,
+        sanitizer,
+        scope,
+        apply,
+        compact: req.compact,
+        literal: req.value.is_some(),
+        allow_text: req.allow_text.len(),
+        workspace,
+        project,
+        skip_webhooks: skip_webhooks_for_admin_request(level_ext, &headers),
+        actor,
     };
+    // The run finishes on its own task: a client that disconnects or a proxy
+    // that times out drops this future, never a page write half done, and
+    // the audit row is still written.
+    tokio::spawn(execute(job))
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+        .map(Json)
+}
+
+/// Everything a run needs, owned, so it can run on its own task.
+struct Job {
+    state: Arc<AdminState>,
+    wiki: Wiki,
+    sanitizer: Sanitizer,
+    scope: Option<(WorkspaceId, ProjectId)>,
+    apply: bool,
+    compact: bool,
+    literal: bool,
+    /// How many `allow_text` entries were passed; the entries themselves
+    /// never leave the request.
+    allow_text: usize,
+    workspace: Option<String>,
+    project: Option<String>,
+    skip_webhooks: Vec<String>,
+    actor: ai_memory_core::ActorContext,
+}
+
+async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
+    let Job {
+        state,
+        wiki,
+        sanitizer,
+        scope,
+        apply,
+        compact: want_compact,
+        literal,
+        allow_text,
+        workspace,
+        project,
+        skip_webhooks,
+        actor,
+    } = job;
+    let wiki = &wiki;
     let store_err = |e: ai_memory_store::StoreError| internal_err(e.to_string());
     let run = Run {
         state: &state,
@@ -612,12 +719,9 @@ pub(crate) async fn handle_redact(
         .map_err(store_err)?;
     let mut pages_rewritten = 0;
     let mut page_failures = Vec::new();
+    let mut page_failures_truncated = false;
     let mut checkpoint = None;
     if apply {
-        let actor = actor_ext
-            .map(|axum::Extension(actor)| actor)
-            .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
-        let skip_webhooks = skip_webhooks_for_admin_request(level_ext, &headers);
         for hit in &pass.live {
             let admission_ctx = Some(AdmissionContext {
                 op: AdmissionOp::WritePage,
@@ -626,6 +730,7 @@ pub(crate) async fn handle_redact(
             });
             match rewrite_live_page(wiki, hit, &actor, admission_ctx).await {
                 Ok(()) => pages_rewritten += 1,
+                Err(_) if page_failures.len() >= MAX_LOCATIONS => page_failures_truncated = true,
                 Err(reason) => {
                     let (ws, proj) = run.names(hit.project_id);
                     page_failures.push(RedactPageFailure {
@@ -728,29 +833,15 @@ pub(crate) async fn handle_redact(
 
     let rewrote = apply && (pass.rows > 0 || pages_rewritten > 0);
     let mut compaction = None;
-    if rewrote && req.compact {
+    if rewrote && want_compact {
         compaction = compact(&state).await;
     }
     if rewrote && compaction.is_none() {
         incomplete.push("free_pages");
     }
 
-    // A record that spans batches arrives once per batch; report it once.
-    let mut merged: BTreeMap<(RedactTable, String, String), RedactHit> = BTreeMap::new();
-    for hit in pass.hits {
-        let project = hit.project_id.map(|p| p.to_string()).unwrap_or_default();
-        merged
-            .entry((hit.table, project, hit.record.clone()))
-            .and_modify(|seen| {
-                seen.rows += hit.rows;
-                seen.redactions += hit.redactions;
-            })
-            .or_insert(hit);
-    }
-    let locations_truncated = merged.len() > MAX_LOCATIONS;
-    let locations = merged
+    let locations = std::mem::take(&mut pass.locations)
         .into_values()
-        .take(MAX_LOCATIONS)
         .map(|hit| {
             let (ws, proj) = run.names(hit.project_id);
             RedactLocation {
@@ -767,23 +858,49 @@ pub(crate) async fn handle_redact(
     for (kind, n) in files.iter().flat_map(|file| file.kinds.iter()) {
         *kinds.entry(kind.clone()).or_insert(0) += n;
     }
+    let files_rewritten = files.iter().filter(|f| f.rewritten).count();
+    let files_truncated = files.len() > MAX_LOCATIONS;
+    files.truncate(MAX_LOCATIONS);
 
-    Ok(Json(RedactReport {
+    if apply {
+        // One row per applied run, written last so the run never scans it.
+        // Counts and flags only: never the value or the `allow_text` entries.
+        let detail = serde_json::json!({
+            "actor_user": actor.user,
+            "actor_agent": actor.agent,
+            "scope": if scope.is_some() { "project" } else { "all" },
+            "literal": literal,
+            "allow_text_entries": allow_text,
+            "rows_redacted": pass.rows,
+            "pages_rewritten": pages_rewritten,
+            "files_rewritten": files_rewritten,
+            "compacted": compaction.is_some(),
+            "incomplete": &incomplete,
+        })
+        .to_string();
+        if let Err(e) = state.writer.record_redact_run(scope, detail).await {
+            warn!(error = %e, "redact: the audit row could not be written");
+        }
+    }
+
+    Ok(RedactReport {
         mode: "rescrub",
         dry_run: !apply,
-        literal: req.value.is_some(),
+        literal,
         workspace,
         project,
         tables: pass.tables,
         files,
+        files_truncated,
         pages_rewritten,
         page_failures,
+        page_failures_truncated,
         kinds: kinds
             .into_iter()
             .map(|(kind, count)| RedactKind { kind, count })
             .collect(),
         locations,
-        locations_truncated,
+        locations_truncated: pass.locations_truncated,
         checkpoint,
         remaining,
         complete: incomplete.is_empty(),
@@ -792,7 +909,7 @@ pub(crate) async fn handle_redact(
         uncovered_truncated,
         compaction,
         not_covered: NOT_COVERED,
-    }))
+    })
 }
 
 /// Run one compaction in the shared single-flight slot and wait for it.
@@ -817,5 +934,57 @@ async fn compact(state: &AdminState) -> Option<CompactReport> {
             None
         }
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(record: usize) -> RedactHit {
+        RedactHit {
+            table: RedactTable::Observations,
+            workspace_id: None,
+            project_id: None,
+            record: format!("r{record}"),
+            page_id: None,
+            rows: 1,
+            redactions: 2,
+        }
+    }
+
+    /// Locations are merged and capped as they arrive, so a store with
+    /// millions of matching records never holds them all in memory; the
+    /// totals still count every one.
+    #[test]
+    fn locations_are_capped_as_they_arrive_and_totals_stay_exact() {
+        let mut pass = Pass::default();
+        for chunk in 0..3 {
+            let hits: Vec<RedactHit> = (chunk * 400..(chunk + 1) * 400).map(hit).collect();
+            pass.add(
+                RedactTable::Observations,
+                RedactBatchOutcome {
+                    rows_scanned: 400,
+                    rows_redacted: 400,
+                    kinds: BTreeMap::from([("custom".to_string(), 800)]),
+                    hits,
+                    ..RedactBatchOutcome::default()
+                },
+            );
+        }
+        assert_eq!(pass.locations.len(), MAX_LOCATIONS);
+        assert!(pass.locations_truncated);
+        assert_eq!(pass.rows, 1200);
+        assert_eq!(pass.kinds["custom"], 2400);
+        // A record already kept still merges past the cap.
+        pass.add(
+            RedactTable::Observations,
+            RedactBatchOutcome {
+                hits: vec![hit(0)],
+                ..RedactBatchOutcome::default()
+            },
+        );
+        let first = pass.locations.values().find(|h| h.record == "r0").unwrap();
+        assert_eq!(first.rows, 2);
     }
 }

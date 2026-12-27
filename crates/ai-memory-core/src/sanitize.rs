@@ -1144,6 +1144,10 @@ pub enum LiteralError {
     TooLong,
     /// Holds a line break.
     MultiLine,
+    /// Holds `[` or `]`, the word `REDACTED`, or is part of a
+    /// `[REDACTED:<kind>]` marker: removing it would corrupt every marker
+    /// already stored instead of a credential.
+    MarkerText,
 }
 
 impl LiteralError {
@@ -1157,6 +1161,11 @@ impl LiteralError {
             ),
             Self::TooLong => format!("the value must be at most {MAX_LITERAL_BYTES} bytes"),
             Self::MultiLine => "the value must be a single line".to_string(),
+            // Worded without the marker itself, so a refused value that is
+            // part of one is never echoed back by its own message.
+            Self::MarkerText => "the value overlaps the markers redaction writes (square \
+                                 brackets, the marker word, or part of a marker)"
+                .to_string(),
         }
     }
 }
@@ -1414,6 +1423,9 @@ impl Sanitizer {
         if value.len() > MAX_LITERAL_BYTES {
             return Err(LiteralError::TooLong);
         }
+        if self.overlaps_markers(value) {
+            return Err(LiteralError::MarkerText);
+        }
         let mut literals = self.inner.literals.clone();
         literals.push(value.to_string());
         Ok(Self {
@@ -1424,6 +1436,22 @@ impl Sanitizer {
                 literals,
             }),
         })
+    }
+
+    /// Whether replacing `value` could rewrite a redaction marker rather than
+    /// a credential: it holds a bracket or `REDACTED`, or it is part of the
+    /// marker of any kind this sanitizer writes (`[REDACTED:<label>]`,
+    /// `custom`, `literal`), such as `:literal` or `EDACTED:l`.
+    fn overlaps_markers(&self, value: &str) -> bool {
+        if value.contains(['[', ']']) || value.to_ascii_uppercase().contains("REDACTED") {
+            return true;
+        }
+        self.inner
+            .patterns
+            .iter()
+            .map(|pattern| pattern.label)
+            .chain(["custom", "literal"])
+            .any(|label| format!("[REDACTED:{label}]").contains(value))
     }
 
     /// What exempting `entries` changes when `texts` are scrubbed: the entries
@@ -1659,6 +1687,49 @@ impl Sanitizer {
                         }
                         other => self.scrub_json(other),
                     };
+                    let mut unique = key.clone();
+                    let mut n = 1;
+                    while out.contains_key(&unique) {
+                        n += 1;
+                        unique = format!("{key}#{n}");
+                    }
+                    out.insert(unique, item);
+                }
+                Value::Object(out)
+            }
+            other => other,
+        }
+    }
+
+    /// `input` with only the control and hidden characters [`Self::scrub`]
+    /// strips, and no rule applied: what `scrub` returns for text holding no
+    /// credential. Comparing the two tells a redaction from a control-only
+    /// cleanup without counting markers, which a rule that swallows an old
+    /// marker together with a new match would defeat.
+    #[must_use]
+    pub fn strip_controls(&self, input: &str) -> String {
+        self.strip_control(input)
+    }
+
+    /// [`Self::strip_controls`] over a JSON value, shaped exactly like
+    /// [`Self::scrub_json`] (keys included, colliding keys suffixed the same
+    /// way), so the two compare equal when no rule matched.
+    #[must_use]
+    pub fn strip_controls_json(&self, value: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => Value::String(self.strip_control(&text)),
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| self.strip_controls_json(item))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, item) in map {
+                    let key = self.strip_control(&key);
+                    let item = self.strip_controls_json(item);
                     let mut unique = key.clone();
                     let mut n = 1;
                     while out.contains_key(&unique) {
@@ -5179,6 +5250,26 @@ mod tests {
         }
         let long = "x".repeat(MAX_LITERAL_BYTES + 1);
         assert_eq!(base.with_literal(&long).unwrap_err(), LiteralError::TooLong);
+        // Part of a marker: removing it would corrupt every stored marker.
+        for value in [
+            "REDACTED",
+            "literal]",
+            ":literal",
+            "EDACTED:l",
+            "redacted-anything",
+            "[bracketed-value",
+            "ACTED:private_ke",
+            "D:api_key",
+        ] {
+            let err = base.with_literal(value).unwrap_err();
+            assert_eq!(err, LiteralError::MarkerText, "{value}");
+            assert!(!err.to_string().contains(value), "{err}");
+        }
+        // Controls: ordinary values pass, including one that shares letters
+        // with a marker without being part of one.
+        for value in ["hunter2-secret-value", "literal-password", "colon:literal1"] {
+            assert!(base.with_literal(value).is_ok(), "{value}");
+        }
         let debug = format!("{:?}", base.with_literal("hunter2-secret-value").unwrap());
         assert!(!debug.contains("hunter2"), "{debug}");
     }
