@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer` using headings inside HTML comments as
+  page titles when importing OMC wikis and agentmemory vaults. Existing
+  pages keep their stored titles.
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed

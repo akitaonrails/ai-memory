@@ -23,6 +23,10 @@ directories. It reads only top-level `*.md` files, skips `index.md` and
 `omc/<slug>.md`. File names that share a slug because it drops their non-ASCII
 letters get a digest suffix, `omc/<slug>-<hash>.md`.
 
+When choosing a page title from the first `#` heading, both `omc-wiki` and
+`agentmemory-vault` skip fenced code and HTML comment blocks. The comments
+remain in the page body. An explicit OMC frontmatter title takes precedence.
+
 ### Generic external conversations
 
 `external-conversation` accepts one deliberately small interchange format from a
