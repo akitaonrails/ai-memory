@@ -1640,6 +1640,74 @@ async fn sync_protects_wiki_edits_before_the_index_gets_a_new_version_id() {
     }
 }
 
+/// Both edits survive the conflict an index-lagged wiki edit raises: the
+/// repository file and the server page are untouched, nothing is written
+/// twice, and a later `--prefer repo` replaces the page once, conditionally
+/// on the version it saw, leaving one page at the path.
+#[tokio::test]
+async fn a_conflict_from_a_lagging_index_loses_and_duplicates_no_edit() {
+    for delete in [false, true] {
+        let mut page = decision();
+        page.pinned = false;
+        page.explicit_title = false;
+        let path = page.path.clone();
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        sync(addr, &dest).await.expect("first sync");
+        let file = dest.join(&path);
+        let repo_edit = fs::read_to_string(&file)
+            .unwrap()
+            .replace("Postgres", "MySQL");
+        if delete {
+            fs::remove_file(&file).unwrap();
+        } else {
+            fs::write(&file, &repo_edit).unwrap();
+        }
+        fixture.pages.lock().unwrap()[0].body = "# DB\nUse SQLite.\n".into();
+        let lagging_id = fixture.page(&path).unwrap().id;
+
+        for _ in 0..2 {
+            bidi::run(&deleting_args(addr, &dest, None), SyncMode::Apply)
+                .await
+                .expect_err("conflict");
+        }
+        if delete {
+            assert!(!file.exists(), "a conflict must not restore the file");
+        } else {
+            assert_eq!(fs::read_to_string(&file).unwrap(), repo_edit);
+        }
+        let pages = fixture.pages.lock().unwrap().clone();
+        assert_eq!(pages.len(), 1, "delete={delete}");
+        assert_eq!(pages[0].body, "# DB\nUse SQLite.\n");
+        assert_eq!(pages[0].id, lagging_id);
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.mcp_deletes.load(Ordering::SeqCst), 0);
+
+        bidi::run(
+            &deleting_args(addr, &dest, Some(Prefer::Repo)),
+            SyncMode::Apply,
+        )
+        .await
+        .expect("prefer repo");
+        let calls = fixture.mcp_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "delete={delete}");
+        assert_eq!(
+            calls[0]["arguments"]["expected_page_id"],
+            lagging_id.as_str()
+        );
+        if delete {
+            assert_eq!(fixture.mcp_deletes.load(Ordering::SeqCst), 1);
+            assert!(fixture.page(&path).is_none());
+        } else {
+            assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+            let pages = fixture.pages.lock().unwrap().clone();
+            assert_eq!(pages.len(), 1);
+            assert!(pages[0].body.contains("Use MySQL."), "{}", pages[0].body);
+            assert!(!pages[0].body.contains("Use SQLite."));
+        }
+    }
+}
+
 #[tokio::test]
 async fn sync_conflicts_until_a_side_is_preferred() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;

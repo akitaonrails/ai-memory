@@ -1502,6 +1502,39 @@ mod tests {
         );
     }
 
+    /// The index can report the old version id after the wiki file changed.
+    /// Without a known old export, different bytes under that id are a
+    /// server edit: neither a repository edit nor a repository delete may
+    /// replace it. Control: the bytes the last sync saw still import.
+    #[test]
+    fn an_unchanged_version_id_does_not_hide_a_wiki_edit() {
+        let synced = b"---\n---\n# DB\nUse Postgres.\n".as_slice();
+        let wiki_edit = b"---\n---\n# DB\nUse SQLite.\n".as_slice();
+        let repo = b"---\n---\n# DB\nUse MySQL.\n".as_slice();
+        let deletes = Policy {
+            propagate_deletes: true,
+            ..Policy::default()
+        };
+        let lagging = ServerSide::Rendered(wiki_edit, Some("v1"));
+        assert_eq!(
+            decide(Some(repo), Some(&base(synced)), lagging, deletes),
+            Action::Conflict
+        );
+        assert_eq!(
+            decide(None, Some(&base(synced)), lagging, deletes),
+            Action::Conflict
+        );
+        let unchanged = ServerSide::Rendered(synced, Some("v1"));
+        assert_eq!(
+            decide(Some(repo), Some(&base(synced)), unchanged, deletes),
+            Action::Import { create: false }
+        );
+        assert_eq!(
+            decide(None, Some(&base(synced)), unchanged, deletes),
+            Action::DeleteOnServer
+        );
+    }
+
     #[test]
     fn a_pending_import_requires_both_version_ids_to_accept_a_new_repo_edit() {
         let submitted = b"submitted file";
