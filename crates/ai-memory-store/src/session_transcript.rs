@@ -26,6 +26,9 @@ pub(crate) const EVENT_HAS_TEXT: &str = "NOT (content = '' AND metadata_json = '
 pub(crate) struct SessionTranscript {
     /// `(workstream_id, sequence)` of every event the session produced.
     pub(crate) events: Vec<(Vec<u8>, i64)>,
+    /// How many more events of the session still hold text this purge leaves
+    /// alone: another project imported them, or a run of another operator.
+    pub(crate) skipped: u64,
     /// Every run that may have written a raw segment for the session.
     pub(crate) runs: Vec<(WorkstreamId, ManagedRunId)>,
 }
@@ -80,44 +83,46 @@ pub(crate) fn collect(
         }
         runs.insert(run, workstream);
     }
-    if runs.is_empty() {
-        return Ok(SessionTranscript::default());
-    }
     let workstreams: HashSet<WorkstreamId> = runs.values().copied().collect();
 
+    // Every workstream, not only this project's: what a moved session or
+    // another operator's run leaves behind has to be counted.
     let mut natives = conn.prepare(
-        "SELECT DISTINCT native_session_id FROM workstream_events \
-         WHERE workstream_id = ?1 AND agent_kind = ?2",
+        "SELECT DISTINCT workstream_id, native_session_id FROM workstream_events \
+         WHERE agent_kind = ?1",
     )?;
-    let mut by_native = conn.prepare(
-        "SELECT sequence, segment_path FROM workstream_events \
+    let mut by_native = conn.prepare(&format!(
+        "SELECT sequence, segment_path, {EVENT_HAS_TEXT} FROM workstream_events \
          WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3",
-    )?;
+    ))?;
     let mut events = Vec::new();
-    for workstream in workstreams {
-        let id = workstream.as_bytes();
-        let found: Vec<String> = natives
-            .query_map(params![id, agent_kind], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for native in found.iter().filter(|native| is_session(native)) {
-            let mut rows = by_native.query(params![id, agent_kind, native])?;
-            while let Some(row) = rows.next()? {
-                // The segment is named after the run that imported the event,
-                // which is where its operator is recorded. An event without
-                // one can only be placed by its workstream.
-                let segment: Option<String> = row.get(1)?;
-                let ours = segment
+    let mut skipped = 0;
+    let found: Vec<(Vec<u8>, String)> = natives
+        .query_map(params![agent_kind], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, native) in found.iter().filter(|(_, native)| is_session(native)) {
+        let in_scope = workstreams.contains(&WorkstreamId::from_slice(id)?);
+        let mut rows = by_native.query(params![id, agent_kind, native])?;
+        while let Some(row) = rows.next()? {
+            // The segment is named after the run that imported the event,
+            // which is where its operator is recorded. An event without
+            // one can only be placed by its workstream.
+            let segment: Option<String> = row.get(1)?;
+            let ours = in_scope
+                && segment
                     .as_deref()
                     .and_then(segment_run)
                     .is_none_or(|run| runs.contains_key(&run));
-                if ours {
-                    events.push((id.to_vec(), row.get(0)?));
-                }
+            if ours {
+                events.push((id.clone(), row.get(0)?));
+            } else if row.get::<_, bool>(2)? {
+                skipped += 1;
             }
         }
     }
     Ok(SessionTranscript {
         events,
+        skipped,
         runs: runs.into_iter().map(|(run, ws)| (ws, run)).collect(),
     })
 }

@@ -62,6 +62,13 @@ fn purge_summary_line(verb: &str, label: &str, report: &serde_json::Value) -> St
             " Plus the text of {events} transcript events and {segments} transcript files."
         ));
     }
+    let kept = report["transcript_events_skipped"].as_u64().unwrap_or(0);
+    if kept > 0 {
+        line.push_str(&format!(
+            " {kept} transcript events keep their text: another project or another \
+             operator's run imported them."
+        ));
+    }
     // The mirror of the incident `purge-project`'s own preview guards
     // against, one level down at session granularity: purging this session
     // also collaterally deletes/orphans rows that live in *other* projects,
@@ -302,6 +309,13 @@ mod tests {
         assert!(line.contains("Plus 3 messages it sent."), "{line}");
         assert!(
             line.contains("Plus the text of 40 transcript events and 2 transcript files."),
+            "{line}"
+        );
+        assert!(!line.contains("keep their text"), "{line}");
+        r["transcript_events_skipped"] = serde_json::json!(5);
+        let line = purge_summary_line("Would purge", "default/x", &r);
+        assert!(
+            line.contains("5 transcript events keep their text"),
             "{line}"
         );
     }

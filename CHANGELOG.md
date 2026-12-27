@@ -47,8 +47,9 @@ version in [`docs/changelog/`](docs/changelog/):
   writes one audit-log row. After an apply the command scans again and exits 3
   while a copy may remain: matches left, a page path or project name that holds
   the value, wiki git history (contents, file names and commit messages),
-  managed-run transcript segments, or old bytes in the database file. Those
-  bytes are reported by every later run until `--compact`, or another
+  managed-run transcript segments, or old bytes in the database file from a
+  redaction, a purge, a page delete or a retention sweep. Those bytes are
+  reported by every later run until `--compact`, or another
   compaction, removes them. Root-only on a multi-user
   server; see `docs/lifecycle-ops.md`. (#3279)
 
@@ -144,7 +145,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - `ai-memory purge-session` now also removes the messages the session sent and
   the transcript that `ai-memory run` imported for it. It used to leave both.
   The preview, the report, the CLI line, the web console and the TypeScript SDK
-  count them. A purge is refused with `409` while a managed run holds the
+  count them, along with the transcript events a purge has to leave because
+  another project or another operator's run imported them. A purge is refused with `409` while a managed run holds the
   session, and a later sync of a purged session stores nothing. A message that
   another project has not read yet is deleted too. (#3279)
 

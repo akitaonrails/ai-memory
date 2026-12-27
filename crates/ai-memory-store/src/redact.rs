@@ -1310,9 +1310,13 @@ fn rewrite_row(
         if deleted && let Some(topic) = topic {
             // The profile entry written from this statement copied its topic
             // key. That row sits in the profile's own project, so it is found
-            // by the key, not by the run's scope.
+            // by the key, not by the run's scope. It stays while another
+            // project's candidate has the same topic: it may be the record
+            // that a user removed the entry, and without it the next harvest
+            // would write that statement into a page again.
             conn.execute(
-                "DELETE FROM profile_entry_ledger WHERE topic_key = ?1",
+                "DELETE FROM profile_entry_ledger WHERE topic_key = ?1 \
+                   AND NOT EXISTS (SELECT 1 FROM profile_candidates WHERE topic_key = ?1)",
                 params![topic],
             )?;
         }

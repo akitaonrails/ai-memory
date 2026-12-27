@@ -251,6 +251,29 @@ async fn the_history_scan_finds_a_value_only_old_commits_still_hold() {
     assert!(capped.truncated, "a capped walk must say so");
 }
 
+/// A renamed directory keeps its git tree id, so the scan must not take the
+/// old name for a directory it has already read.
+#[tokio::test]
+async fn the_history_scan_finds_a_value_in_the_old_name_of_a_renamed_directory() {
+    let fx = fixture().await;
+    let root = fx.before.project_root(fx.ws, fx.proj);
+    std::fs::create_dir_all(root.join("notes").join(CANARY)).unwrap();
+    std::fs::write(root.join("notes").join(CANARY).join("a.md"), "clean\n").unwrap();
+    fx.before.commit_all_async("first").await.unwrap();
+    std::fs::rename(root.join("notes").join(CANARY), root.join("notes/clean")).unwrap();
+    fx.before.commit_all_async("renamed").await.unwrap();
+
+    let found = fx
+        .after
+        .scan_history_for_redaction(Some((fx.ws, fx.proj)), 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.paths,
+        [format!("{}/{}/notes/{CANARY}/a.md", fx.ws, fx.proj)]
+    );
+}
+
 /// Git also keeps names: the path of a page, and the checkpoint message that
 /// repeats it, outlive the page itself. A scoped scan reports neither for
 /// another project.

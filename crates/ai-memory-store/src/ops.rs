@@ -6363,6 +6363,7 @@ fn delete_page_inner(
         ],
     )?;
     if rows > 0 {
+        crate::maintenance::owe_redact_reclaim(&tx)?;
         tx.execute(
             "DELETE FROM entities \
              WHERE workspace_id = ?1 AND project_id = ?2 \
@@ -6506,6 +6507,7 @@ pub fn hard_delete_decayed_page_chain(
         ],
     )?;
     if n > 0 {
+        crate::maintenance::owe_redact_reclaim(&tx)?;
         tx.execute(
             "DELETE FROM entities \
              WHERE workspace_id = ?1 AND project_id = ?2 \
@@ -6701,6 +6703,7 @@ pub fn prune_consolidated_observations(
     let mut sessions_touched = Vec::with_capacity(sessions.len());
     let mut sessions_resynced = 0usize;
     if deleted > 0 {
+        crate::maintenance::owe_redact_reclaim(&tx)?;
         for session_id in &sessions {
             sessions_touched.push(SessionId::from_slice(session_id)?);
             sessions_resynced += tx.execute(
@@ -8286,6 +8289,7 @@ pub fn purge_finished_messages(
                 params.as_slice(),
             )? as u64;
             if removed > 0 {
+                crate::maintenance::owe_redact_reclaim(&tx)?;
                 audit_with_detail(
                     &tx,
                     "purge_messages",
@@ -8341,6 +8345,7 @@ pub fn purge_expired_messages(
                 params,
             )? as u64;
             if removed > 0 {
+                crate::maintenance::owe_redact_reclaim(&tx)?;
                 audit_with_detail(
                     &tx,
                     "expire_messages",
@@ -9054,10 +9059,20 @@ pub(crate) fn reclaim_freed_pages(conn: &Connection) -> StoreResult<bool> {
     batch.push_str("VACUUM;");
     conn.execute_batch(&batch)?;
     let truncated = truncate_wal_best_effort(conn, "vacuum");
-    if truncated && let Err(error) = crate::maintenance::clear_redact_reclaim(conn) {
-        // The `VACUUM` has committed, so this must not fail its caller. The
-        // next redaction asks for one compaction too many instead.
-        tracing::warn!(%error, "could not record that redacted bytes were reclaimed");
+    if truncated {
+        match crate::maintenance::clear_redact_reclaim(conn) {
+            // That write opened the WAL again. It holds no removed text, so
+            // the answer above stands even if a reader blocks this one.
+            Ok(true) => {
+                truncate_wal_best_effort(conn, "vacuum");
+            }
+            Ok(false) => {}
+            // The `VACUUM` has committed, so this must not fail its caller. The
+            // next redaction asks for one compaction too many instead.
+            Err(error) => {
+                tracing::warn!(%error, "could not record that removed bytes were reclaimed");
+            }
+        }
     }
     Ok(truncated)
 }
@@ -9490,6 +9505,7 @@ fn delete_pages_without_fts_retokenizing(
         }
     }
 
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     crate::relink::settle(&tx, relink)?;
     tx.commit()?;
 
@@ -9517,6 +9533,9 @@ pub struct PurgeSessionSummary {
     /// `workstream_events` rows whose text was cleared: the transcript that
     /// managed runs imported for this session.
     pub transcript_events_cleared: u64,
+    /// `workstream_events` rows of this session that keep their text: another
+    /// project imported them, or a run this purge may not reach.
+    pub transcript_events_skipped: u64,
     /// The managed runs that may have written a raw segment file for this
     /// session, for the caller to look through and unlink.
     pub transcript_runs: Vec<(ai_memory_core::WorkstreamId, ai_memory_core::ManagedRunId)>,
@@ -9812,9 +9831,8 @@ pub(crate) fn purge_session_with_owner(
             |row| row.get(0),
         )?;
         let messages_deleted: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM agent_messages \
-              WHERE from_session_id = ?1 AND from_workspace_id = ?2 AND from_project_id = ?3",
-            rusqlite::params![&sid[..], &wid[..], &pid[..]],
+            "SELECT COUNT(*) FROM agent_messages WHERE from_session_id = ?1",
+            rusqlite::params![&sid[..]],
             |row| row.get(0),
         )?;
         tx.rollback()?;
@@ -9825,6 +9843,7 @@ pub(crate) fn purge_session_with_owner(
             auto_improve_runs_deleted: run_ids.len() as u64,
             messages_deleted,
             transcript_events_cleared: transcript.events.len() as u64,
+            transcript_events_skipped: transcript.skipped,
             transcript_runs: transcript.runs,
             removed_paths,
             collateral_observations_deleted,
@@ -9856,10 +9875,11 @@ pub(crate) fn purge_session_with_owner(
     )? as u64;
 
     // Sent only, whatever became of the message: the text is this session's.
+    // Not scoped to this project: `move-session` leaves a message filed under
+    // the project it was sent from, and a session id names one session.
     let messages_deleted = tx.execute(
-        "DELETE FROM agent_messages \
-          WHERE from_session_id = ?1 AND from_workspace_id = ?2 AND from_project_id = ?3",
-        rusqlite::params![&sid[..], &wid[..], &pid[..]],
+        "DELETE FROM agent_messages WHERE from_session_id = ?1",
+        rusqlite::params![&sid[..]],
     )? as u64;
 
     let transcript_events_cleared =
@@ -9952,6 +9972,7 @@ pub(crate) fn purge_session_with_owner(
         rusqlite::params![&sid[..], &wid[..], &pid[..]],
     )?;
 
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     audit(
         &tx,
         "purge_session",
@@ -9976,6 +9997,7 @@ pub(crate) fn purge_session_with_owner(
         auto_improve_runs_deleted,
         messages_deleted,
         transcript_events_cleared,
+        transcript_events_skipped: transcript.skipped,
         transcript_runs: transcript.runs,
         removed_paths,
         collateral_observations_deleted,
@@ -10471,6 +10493,7 @@ pub fn purge_project(
     // Attributed audit trail for the destructive purge. `page_id` is None
     // (the whole project is gone); the operator identity comes from the
     // authenticated request (NULL when single-user / unauthenticated).
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     audit(
         &tx,
         "purge_project",
@@ -10740,6 +10763,7 @@ pub fn delete_workspace(
         return Err(StoreError::NotFound("workspace".into()));
     }
 
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     // Whole-workspace tombstone (#607): a 16-byte all-zero project id marks the
     // entire workspace as purged so `reindex` cannot recreate it — or any of
     // its projects — from on-disk `_meta.md` that the post-commit directory

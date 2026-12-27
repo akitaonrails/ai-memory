@@ -105,7 +105,7 @@ and the value is never accepted as an argument.
 
 A name can hold the credential itself: a page called `notes/<token>.md`, or a
 project named after one. In the report and in the server log, the path
-segments that carry it are printed as `[REDACTED:<kind>]` and the others stay
+segments that carry it are printed as `[REDACTED:name]` and the others stay
 readable. `Sanitizer::mask_name` applies the check that refuses such a path
 for a new page, plus the piped value. A plain `scrub` would also hide
 ordinary names like `ops/.aws-setup.md`.
@@ -141,7 +141,7 @@ string escapes, one less than the search for a piped value. Otherwise `incomplet
 | `git_history_unscanned` | the history scan stopped at its commit cap or failed |
 | `names_match` | a path, a name or a key carries a match; `names` says which column |
 | `raw_segments` | a managed-run transcript segment holds a match |
-| `free_pages` | old bytes of rows that this run or an earlier one rewrote, or of a name one of them reported, are still in the database file, and no compaction ran in this request |
+| `free_pages` | old bytes of rows that a redaction rewrote, or that a purge, a page delete or a retention sweep deleted, are still in the database file, and no compaction ran in this request |
 | `wal_busy` | the compaction ran, but a reader kept the WAL from being truncated, so the old bytes may still be there |
 
 The CLI exits 0 for a complete run, 3 when a copy may remain, and 1 on an
@@ -157,17 +157,18 @@ another compaction holds the slot, `free_pages` is reported.
 
 The store remembers that a compaction is owed. Each batch that rewrites rows
 sets the row `redact_reclaim_pending` in `maintenance_scheduler_state` in the
-same transaction, and only an FTS rebuild, a `VACUUM` and a WAL checkpoint
-that no reader blocked clear it. Any compaction counts, not only one that
+same transaction. So does every session, project, workspace and message purge,
+every page delete, and every retention sweep that deletes rows. Only an FTS rebuild, a `VACUUM` and a WAL checkpoint
+that no reader blocked clears it. Any compaction counts, not only one that
 `redact` started. While the row is set, every run reports `free_pages`,
 previews included. Otherwise a second run would find no matches and
 call the store complete while the old bytes were still in the file.
 
 An apply that reports `names_match` sets the row too, after its own
 compaction: renaming or deleting what the name points at frees those bytes
-later, outside any redaction. An apply with `--compact` always compacts, even
-when it finds nothing to rewrite, because a page deleted before the first run
-left bytes that nothing recorded.
+later. An apply with `--compact` always compacts, even when it finds nothing to
+rewrite, because rows deleted by a version older than 3.9 left bytes that
+nothing recorded.
 
 ## Stores covered
 
@@ -226,7 +227,10 @@ pages still support.
 A candidate's `topic_key` is built from the sorted words of its statement, so
 it keeps the words of a credential after the statement is redacted. The
 candidate is deleted, and so is the `profile_entry_ledger` row with the same
-key when the match was in the statement. A ledger row whose candidate was
+key when the match was in the statement and no other candidate has that key.
+While another project's candidate has it, the ledger row may be the record that
+a user removed the entry, and deleting it would let the next harvest write that
+statement into a page again. A ledger row whose candidate was
 already gone keeps its key, and the run cannot recognize a credential in it.
 
 ### Names and keys

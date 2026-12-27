@@ -1131,8 +1131,8 @@ async fn deleting_the_page_a_name_match_points_at_still_owes_a_compaction() {
     assert!(!database_files_hold(&store, CANARY));
 }
 
-/// A row deleted before the first run was never counted, so an explicit
-/// `compact` runs even when the scan finds nothing.
+/// Deleted text is still in the database file: a run that finds nothing to
+/// rewrite is not complete until a compaction, and `compact` runs one.
 #[tokio::test]
 async fn compact_runs_when_asked_even_if_nothing_matches() {
     let tmp = TempDir::new().unwrap();
@@ -1150,6 +1150,15 @@ async fn compact_runs_when_asked_even_if_nothing_matches() {
         .await
         .unwrap();
     assert!(database_files_hold(&store, CANARY), "control");
+
+    // The delete itself owes the compaction, so a run without one says so.
+    for body in [
+        json!({ "mode": "rescrub", "dry_run": true }),
+        json!({ "mode": "rescrub", "confirm": true }),
+    ] {
+        let report = body_json(post(upgraded(&base), "/admin/redact", body).await).await;
+        assert_eq!(incomplete(&report), ["free_pages"], "{report}");
+    }
 
     let body = json!({ "mode": "rescrub", "confirm": true, "compact": true });
     let report = body_json(post(upgraded(&base), "/admin/redact", body).await).await;

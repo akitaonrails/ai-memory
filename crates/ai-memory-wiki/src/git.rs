@@ -1256,6 +1256,7 @@ impl GitAdapter {
         }
         let prefix_text = slash_path(prefix);
         let mut seen = std::collections::HashSet::new();
+        let mut seen_dirs = std::collections::HashSet::new();
         let mut seen_paths = std::collections::HashSet::new();
         let mut paths = BTreeSet::new();
         let mut messages = Vec::new();
@@ -1294,8 +1295,15 @@ impl GitAdapter {
             tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
                 match entry.kind() {
                     Some(ObjectType::Blob) => {}
-                    // The same directory in an earlier commit: nothing new.
-                    Some(ObjectType::Tree) if !seen.insert(entry.id()) => {
+                    // The same directory at the same place in another commit:
+                    // nothing new. A renamed one keeps its id, so the place
+                    // counts too.
+                    Some(ObjectType::Tree)
+                        if !seen_dirs.insert((
+                            format!("{dir}{}", String::from_utf8_lossy(entry.name_bytes())),
+                            entry.id(),
+                        )) =>
+                    {
                         return git2::TreeWalkResult::Skip;
                     }
                     _ => return git2::TreeWalkResult::Ok,

@@ -9,7 +9,7 @@
 //! project is never touched, and a run cut short finishes on the next one.
 
 use ai_memory_core::{NewPage, PagePath, ProjectId, SanitizeConfig, Sanitizer, Tier, WorkspaceId};
-use ai_memory_store::{RedactBatch, RedactBatchOutcome, RedactTable, Store};
+use ai_memory_store::{Compaction, PurgeMode, RedactBatch, RedactBatchOutcome, RedactTable, Store};
 use rusqlite::params;
 
 use super::{observe, scope, session};
@@ -1180,6 +1180,47 @@ async fn a_rewrite_owes_a_reclaim_until_a_compaction() {
     assert!(!owed().await);
 }
 
+/// A purge deletes text without erasing its bytes, so it owes the same
+/// compaction a redaction does. A preview deletes nothing and owes nothing.
+#[tokio::test]
+async fn every_purge_owes_a_reclaim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (a, _) = two_projects(&store).await;
+    let id = session(&store, a.0, a.1).await;
+    for purge in ["session", "project", "workspace"] {
+        for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+            let writer = &store.writer;
+            match purge {
+                "session" => {
+                    writer
+                        .purge_session(a.0, a.1, id, None, Compaction::Skip, mode)
+                        .await
+                        .unwrap();
+                }
+                "project" => {
+                    writer
+                        .purge_project(a.0, a.1, "alpha", None, true, Compaction::Skip, mode)
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    writer
+                        .delete_workspace(a.0, true, Compaction::Skip, mode)
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                store.reader.redact_reclaim_pending().await.unwrap(),
+                mode == PurgeMode::Commit,
+                "{purge} {mode:?}"
+            );
+        }
+        store.writer.compact().await.unwrap();
+    }
+}
+
 /// A candidate's topic key, and the ledger row of the entry written from it,
 /// are the statement's own words in another order: redacting the statement
 /// alone would leave the credential's words in both.
@@ -1243,6 +1284,49 @@ async fn a_matching_profile_candidate_goes_with_its_topic_words() {
         column("SELECT topic_key FROM profile_entry_ledger ORDER BY topic_key"),
         ["pnpm use", "rust use"]
     );
+}
+
+/// A ledger row can belong to a profile another project feeds, where it may
+/// record that a user removed the entry. A scoped run keeps it while that
+/// project's candidate still has the topic, and the last candidate takes it.
+#[tokio::test]
+async fn a_ledger_row_stays_while_another_project_has_its_topic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = scope(&store, "default", "alpha").await;
+    let b = scope(&store, "team-b", "beta").await;
+    let profile = scope(&store, "team-b", "profile").await;
+    let conn = raw(&store);
+    for (ws, proj) in [a, b] {
+        conn.execute(
+            "INSERT INTO profile_candidates (workspace_id, project_id, source_kind, source_ref, \
+               topic_key, category, statement, quote, observed_at, generality) \
+             VALUES (?1, ?2, 'prompt', 's', 'canary login', 'tooling', ?3, 'q', 1, 'project')",
+            params![
+                ws.as_bytes(),
+                proj.as_bytes(),
+                format!("Login with {CANARY}")
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO profile_entry_ledger (workspace_id, project_id, path, topic_key, written_at) \
+         VALUES (?1, ?2, 'profile/login.md', 'canary login', 1)",
+        params![profile.0.as_bytes(), profile.1.as_bytes()],
+    )
+    .unwrap();
+    let left = || -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM profile_entry_ledger", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+
+    walk(&store, RedactTable::ProfileCandidates, Some(a), true, 256).await;
+    assert_eq!(left(), 1, "beta's candidate still has the topic");
+    walk(&store, RedactTable::ProfileCandidates, None, true, 256).await;
+    assert_eq!(left(), 0);
 }
 
 /// Names are lookup keys, so a run never rewrites one, but it says which

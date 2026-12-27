@@ -364,11 +364,12 @@ async fn segment_paths(
     for workstream in workstreams {
         let dir = format!("workstreams/{workstream}/segments");
         match std::fs::read_dir(state.data_dir.join("raw").join(&dir)) {
-            Ok(entries) => paths.extend(
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| format!("{dir}/{}", entry.file_name().to_string_lossy())),
-            ),
+            // An entry that cannot be listed stands for the directory, which
+            // fails to open as a segment, like the case below.
+            Ok(entries) => paths.extend(entries.map(|entry| match entry {
+                Ok(entry) => format!("{dir}/{}", entry.file_name().to_string_lossy()),
+                Err(_) => dir.clone(),
+            })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // Opening the directory as a segment fails too, which lists it
             // rather than call the run complete.

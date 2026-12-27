@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `AdminClient.purgeSession` reports `messagesDeleted`,
-  `transcriptEventsCleared` and `transcriptSegmentsDeleted`; each is `0` from a
-  server that predates them. (#3279)
+  `transcriptEventsCleared`, `transcriptEventsSkipped` and
+  `transcriptSegmentsDeleted`, each `0` from a server that predates them, and
+  `transcriptSegmentsFailed`, empty from one. (#3279)
 - `api.search` and `api.searchExplain` accept `kind`, `tier`, `pathPrefix`
   and `tag` on scoped searches. The server filters pages before ranking. (#3209)
 - `briefing` accepts `includeLeaseState`; each recent session then

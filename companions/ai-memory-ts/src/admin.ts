@@ -146,8 +146,19 @@ export interface PurgeSessionReport {
    * a server older than 3.9.
    */
   readonly transcriptEventsCleared: number;
+  /**
+   * Transcript events of the session that keep their text, because another
+   * project or another operator's run imported them. 0 from a server older
+   * than 3.9.
+   */
+  readonly transcriptEventsSkipped: number;
   /** Raw transcript files removed. 0 from a server older than 3.9. */
   readonly transcriptSegmentsDeleted: number;
+  /**
+   * Raw transcript files that could not be read or removed and may still hold
+   * the session's text. Empty from a server older than 3.9.
+   */
+  readonly transcriptSegmentsFailed: readonly string[];
   /** Distinct page paths whose rows were deleted. */
   readonly removedPaths: readonly string[];
   /** The server's decoded JSON (collateral counts, files, checkpoints). */
@@ -311,7 +322,12 @@ export class AdminClient {
       pagesDeleted: num(o, "pages_deleted", path),
       messagesDeleted: numOr(o, "messages_deleted", 0, path),
       transcriptEventsCleared: numOr(o, "transcript_events_cleared", 0, path),
+      transcriptEventsSkipped: numOr(o, "transcript_events_skipped", 0, path),
       transcriptSegmentsDeleted: numOr(o, "transcript_segments_deleted", 0, path),
+      transcriptSegmentsFailed:
+        o["transcript_segments_failed"] === undefined
+          ? []
+          : strings(o, "transcript_segments_failed", path),
       removedPaths: strings(o, "removed_paths", path),
       raw: o,
     };

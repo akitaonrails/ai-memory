@@ -11,8 +11,8 @@ use ai_memory_core::{
     NewWorkstreamEvent, ProjectId, Sanitized, SessionId, WorkspaceId, WorkstreamEventKind,
 };
 use ai_memory_store::{
-    Compaction, FinishWorkstreamRun, ManagedRunAuthority, PrepareWorkstreamRun, PurgeMode,
-    PurgeSessionSummary, Store, StoreError, StoreResult, WorkstreamSelection,
+    Compaction, FinishWorkstreamRun, ManagedRunAuthority, PagesMode, PrepareWorkstreamRun,
+    PurgeMode, PurgeSessionSummary, Store, StoreError, StoreResult, WorkstreamSelection,
 };
 use rusqlite::{Connection, params};
 
@@ -138,6 +138,46 @@ impl Fixture {
             .unwrap()
     }
 
+    async fn send(&self, from: ProjectId, to: ProjectId, session: Option<SessionId>, body: &str) {
+        let message = NewAgentMessage {
+            from_workspace_id: self.ws,
+            from_project_id: from,
+            from_agent: AgentKind::Codex,
+            from_session_id: session,
+            from_owner_user: None,
+            to_workspace_id: self.ws,
+            to_project_id: to,
+            to_agent: None,
+            to_session: None,
+            subject: None,
+            body: body.into(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: false,
+        };
+        self.store
+            .writer
+            .insert_message(Sanitized::new(
+                message,
+                &ai_memory_core::Sanitizer::default(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    fn message_bodies(&self) -> Vec<String> {
+        self.sql()
+            .prepare("SELECT body FROM agent_messages ORDER BY body")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     fn set_owner(&self, run: ManagedRunId, owner: Option<&str>) {
         self.sql()
             .execute(
@@ -207,6 +247,10 @@ async fn a_purge_clears_the_transcript_of_its_session_and_of_no_neighbour() {
 
     let purged = f.purge(id, PurgeMode::Commit).await.unwrap();
     assert_eq!(purged.transcript_events_cleared, 1);
+    assert_eq!(
+        purged.transcript_events_skipped, 1,
+        "the same session in the other project"
+    );
     assert_eq!(f.event("purged"), blank());
     for (event, before) in kept {
         assert_eq!(f.event(event), before, "{event} must keep its text");
@@ -245,6 +289,85 @@ async fn a_purge_clears_the_transcript_of_its_session_and_of_no_neighbour() {
         .map(|event| event.event_id)
         .collect();
     assert_eq!(listed, ["other-agent", "sibling"]);
+    let older: Vec<String> = f
+        .store
+        .reader
+        .workstream_events_before(
+            workstream,
+            i64::MAX,
+            10,
+            ai_memory_core::Sanitizer::default(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(older.len(), 2, "{older:?}");
+    assert!(!older.contains(&"purged".to_string()), "{older:?}");
+    // Nor does the next run get it as context.
+    let next = f.prepare(f.proj, AgentKind::ClaudeCode).await;
+    let context = f
+        .store
+        .reader
+        .managed_run_context(next, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!context.events.is_empty(), "control: the run gets context");
+    assert!(
+        context
+            .events
+            .iter()
+            .all(|event| event.event_id != "purged"),
+        "{context:?}"
+    );
+}
+
+/// `move-session` leaves messages and transcript filed under the project they
+/// came from. The messages are the session's own and go; the transcript of
+/// another project stays, and the report says so.
+#[tokio::test]
+async fn a_moved_session_takes_its_messages_and_counts_the_transcript_left_behind() {
+    let f = fixture().await;
+    let target = f
+        .store
+        .writer
+        .get_or_create_project(f.ws, "target", None)
+        .await
+        .unwrap();
+    let id = f.session(NATIVE, AgentKind::Codex, None).await;
+    let sibling = f.session("native-sibling", AgentKind::Codex, None).await;
+    f.run(f.proj, AgentKind::Codex, NATIVE, "before-move").await;
+    f.run(f.proj, AgentKind::Codex, "native-sibling", "sibling")
+        .await;
+    for (session, body) in [(id, "moved"), (sibling, "sibling")] {
+        f.send(f.proj, target, Some(session), body).await;
+    }
+    f.sql()
+        .execute(
+            "UPDATE sessions SET ended_at = started_at WHERE id = ?1",
+            params![id.as_bytes()],
+        )
+        .unwrap();
+    f.store
+        .writer
+        .move_session(id, f.ws, target, PagesMode::Move, None, true)
+        .await
+        .unwrap();
+
+    for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+        let purged = f
+            .store
+            .writer
+            .purge_session(f.ws, target, id, None, Compaction::Skip, mode)
+            .await
+            .unwrap();
+        assert_eq!(purged.messages_deleted, 1, "{mode:?}");
+        assert_eq!(purged.transcript_events_cleared, 0, "{mode:?}");
+        assert_eq!(purged.transcript_events_skipped, 1, "{mode:?}");
+    }
+    assert_eq!(f.message_bodies(), ["sibling"]);
 }
 
 /// Deleting the newest row would give its sequence number to the next event,
@@ -371,9 +494,11 @@ async fn the_operator_of_the_run_must_match() {
         .await
         .unwrap();
     assert_eq!(own.transcript_events_cleared, 1);
+    assert_eq!(own.transcript_events_skipped, 2);
 
     let admin = f.purge(id, PurgeMode::Commit).await.unwrap();
     assert_eq!(admin.transcript_events_cleared, 2);
+    assert_eq!(admin.transcript_events_skipped, 1);
     assert_eq!(f.event("alice"), blank());
     assert_eq!(f.event("nobody"), blank());
     assert_ne!(f.event("bob"), blank());
@@ -390,38 +515,7 @@ async fn a_purge_deletes_messages_the_session_sent_and_keeps_those_it_claimed() 
         .unwrap();
     let id = f.session(NATIVE, AgentKind::Codex, None).await;
     let sibling = f.session("native-sibling", AgentKind::Codex, None).await;
-    let send = |from: ProjectId, to: ProjectId, session: Option<SessionId>, body: &str| {
-        let message = NewAgentMessage {
-            from_workspace_id: f.ws,
-            from_project_id: from,
-            from_agent: AgentKind::Codex,
-            from_session_id: session,
-            from_owner_user: None,
-            to_workspace_id: f.ws,
-            to_project_id: to,
-            to_agent: None,
-            to_session: None,
-            subject: None,
-            body: body.into(),
-            nature: ai_memory_core::MessageNature::Unknown,
-            intent: None,
-            to_environment: None,
-            evidence: None,
-            expires_at: None,
-            broadcast: false,
-        };
-        let writer = f.store.writer.clone();
-        async move {
-            writer
-                .insert_message(Sanitized::new(
-                    message,
-                    &ai_memory_core::Sanitizer::default(),
-                ))
-                .await
-                .unwrap()
-        }
-    };
-    send(f.proj, peer, Some(id), "sent, claimed").await;
+    f.send(f.proj, peer, Some(id), "sent, claimed").await;
     let claim = |ws, proj, session_id| MessageClaim {
         workspace_id: ws,
         project_id: proj,
@@ -436,9 +530,9 @@ async fn a_purge_deletes_messages_the_session_sent_and_keeps_those_it_claimed() 
         .await
         .unwrap()
         .expect("the peer claims the first message");
-    send(f.proj, peer, Some(id), "sent, pending").await;
-    send(f.proj, peer, Some(sibling), "sibling").await;
-    send(peer, f.proj, None, "received").await;
+    f.send(f.proj, peer, Some(id), "sent, pending").await;
+    f.send(f.proj, peer, Some(sibling), "sibling").await;
+    f.send(peer, f.proj, None, "received").await;
     f.store
         .writer
         .pop_message(claim(f.ws, f.proj, Some(id)), None)
@@ -450,13 +544,5 @@ async fn a_purge_deletes_messages_the_session_sent_and_keeps_those_it_claimed() 
     assert_eq!(preview.messages_deleted, 2);
     let purged = f.purge(id, PurgeMode::Commit).await.unwrap();
     assert_eq!(purged.messages_deleted, 2);
-    let conn = f.sql();
-    let left: Vec<String> = conn
-        .prepare("SELECT body FROM agent_messages ORDER BY body")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(left, ["received", "sibling"]);
+    assert_eq!(f.message_bodies(), ["received", "sibling"]);
 }

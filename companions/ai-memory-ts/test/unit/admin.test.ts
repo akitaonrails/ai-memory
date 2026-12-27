@@ -159,12 +159,16 @@ describe("AdminClient.purgeSession counts", () => {
       [older.messagesDeleted, older.transcriptEventsCleared, older.transcriptSegmentsDeleted],
       [0, 0, 0],
     );
+    assert.equal(older.transcriptEventsSkipped, 0);
+    assert.deepEqual(older.transcriptSegmentsFailed, []);
     server.routes.set("POST /admin/purge-session", () =>
       json({
         ...sessionPreview,
         messages_deleted: 2,
         transcript_events_cleared: 40,
         transcript_segments_deleted: 3,
+        transcript_events_skipped: 5,
+        transcript_segments_failed: ["workstreams/w/segments/a.jsonl"],
       }),
     );
     const current = await admin.purgeSession(args);
@@ -172,5 +176,7 @@ describe("AdminClient.purgeSession counts", () => {
       [current.messagesDeleted, current.transcriptEventsCleared, current.transcriptSegmentsDeleted],
       [2, 40, 3],
     );
+    assert.equal(current.transcriptEventsSkipped, 5);
+    assert.deepEqual(current.transcriptSegmentsFailed, ["workstreams/w/segments/a.jsonl"]);
   });
 });

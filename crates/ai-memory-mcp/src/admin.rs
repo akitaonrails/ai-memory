@@ -5094,6 +5094,9 @@ pub struct PurgeSessionReport {
     /// Number of transcript events, imported by managed runs for this
     /// session, whose text was cleared. The rows stay.
     pub transcript_events_cleared: u64,
+    /// Number of transcript events of this session that keep their text:
+    /// another project imported them, or a run this purge may not reach.
+    pub transcript_events_skipped: u64,
     /// Number of raw transcript segment files removed from disk.
     pub transcript_segments_deleted: u64,
     /// Raw transcript segments that could not be read or removed, relative to
@@ -5424,6 +5427,7 @@ async fn handle_purge_session(
         auto_improve_runs_deleted: summary.auto_improve_runs_deleted,
         messages_deleted: summary.messages_deleted,
         transcript_events_cleared: summary.transcript_events_cleared,
+        transcript_events_skipped: summary.transcript_events_skipped,
         transcript_segments_deleted: segments_deleted,
         transcript_segments_failed: segments_failed,
         removed_paths: summary.removed_paths,
@@ -5533,6 +5537,7 @@ async fn purge_session_preview(
         auto_improve_runs_deleted: summary.auto_improve_runs_deleted,
         messages_deleted: summary.messages_deleted,
         transcript_events_cleared: summary.transcript_events_cleared,
+        transcript_events_skipped: summary.transcript_events_skipped,
         transcript_segments_deleted: segments.owned.len() as u64,
         transcript_segments_failed: segments.unresolved,
         removed_paths: summary.removed_paths,

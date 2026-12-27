@@ -86,7 +86,10 @@ Mais duas cópias da conversa saem junto (#3279):
   dos eventos ficam, vazias, porque excluir as mais novas reutilizaria números
   de sequência que outro harness já leu. Os segmentos brutos em
   `raw/workstreams/` que contêm só esta sessão são excluídos. Um que não possa
-  ser lido ou removido aparece em `transcript_segments_failed`.
+  ser lido ou removido aparece em `transcript_segments_failed`. Os eventos da
+  sessão importados por outro projeto, ou por uma execução que este expurgo não
+  alcança, mantêm o texto e são contados em `transcript_events_skipped`. O
+  `ai-memory redact` ainda pode remover uma credencial deles.
 
 Uma sincronização posterior da sessão expurgada não armazena nada. Enquanto uma
 execução gerenciada com lease vigente retém a sessão, o expurgo e sua
@@ -167,7 +170,8 @@ Would purge session from default/my-app: 1063 observations, 0 handoffs, 1 pages,
 ```
 
 (seguida de "Plus N messages it sent." e "Plus the text of N transcript events
-and N transcript files." quando houver, e com uma cláusula final "Plus N observations in other projects via this session" /
+and N transcript files." quando houver, de "N transcript events keep their text"
+quando alguns ficam fora do alcance, e com uma cláusula final "Plus N observations in other projects via this session" /
 "Plus N handoffs ..." quando qualquer uma das contagens entre projetos não for zero;
 observe que o próprio id da sessão nunca é impresso: o chamador já o tem, e
 este comando existe para fazer uma sessão deixar de existir), recusando em seguida com
@@ -1126,7 +1130,7 @@ erro. Os códigos de `incomplete` no relatório dizem por quê:
 | `names_match` | um caminho de página, um nome ou uma chave contém o texto (`names` no relatório diz qual coluna): renomeie o projeto, ou exclua a página, e rode de novo com `--compact` |
 | `raw_segments` | um segmento de transcrição de execução gerenciada em `raw/` coincide: veja abaixo |
 | `wal_busy` | um leitor impediu a compactação de terminar: encerre leituras longas e rode de novo com `--compact` |
-| `free_pages` | linhas regravadas por esta execução ou por uma anterior, ou um nome que uma delas relatou, deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
+| `free_pages` | linhas que uma redação regravou, ou que um expurgo, a exclusão de uma página ou uma varredura de retenção excluiu, deixaram bytes antigos no arquivo do banco: passe `--compact` ou rode `ai-memory compact --confirm` |
 
 O que ele varre mas não regrava, e o que continua por sua conta:
 

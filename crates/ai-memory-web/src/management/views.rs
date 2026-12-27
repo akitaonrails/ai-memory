@@ -325,6 +325,7 @@ impl ConsoleView {
             ("Review runs", "auto_improve_runs_deleted"),
             ("Messages sent", "messages_deleted"),
             ("Transcript events", "transcript_events_cleared"),
+            ("Transcript events kept", "transcript_events_skipped"),
             ("Transcript files", "transcript_segments_deleted"),
             (
                 "Events in other projects",

@@ -94,6 +94,9 @@ Two more copies of the conversation go with it (#3279):
   numbers that another harness has already read past. The raw segment files
   under `raw/workstreams/` that hold only this session are deleted. One that
   cannot be read or removed is listed in `transcript_segments_failed`.
+  Events of the session that another project imported, or a run this purge may
+  not reach, keep their text and are counted in `transcript_events_skipped`.
+  `ai-memory redact` can still remove a credential from them.
 
 A later sync of the purged session stores nothing. While a managed run with an
 unexpired lease holds the session, the purge and its preview answer `409`:
@@ -174,7 +177,8 @@ Would purge session from default/my-app: 1063 observations, 0 handoffs, 1 pages,
 ```
 
 (followed by "Plus N messages it sent." and "Plus the text of N transcript
-events and N transcript files." when there are any, and with a trailing "Plus N observations in other projects via this session" /
+events and N transcript files." when there are any, by "N transcript events keep
+their text" when some are out of its reach, and with a trailing "Plus N observations in other projects via this session" /
 "Plus N handoffs ..." clause when either cross-project count is non-zero;
 note the session id itself is never printed: the caller already has it, and
 this command exists to make a session stop existing), then still refuses with
@@ -873,7 +877,10 @@ this names the destination explicitly and leaves the rest of the store
 alone. Sessions already rooted in the destination only get their stray rows
 re-homed: the `sessions` row stays, every row of theirs still lying in
 another scope is gathered into the destination, and the report says
-`session_moved: false` with the counts. The batch form therefore sees a
+`session_moved: false` with the counts. Messages the session sent and the
+transcript that `ai-memory run` imported stay filed under the old project; a
+later `purge-session` deletes the messages and counts the transcript events it
+leaves. The batch form therefore sees a
 session through a `sessions` row in the source OR observations stamped into
 it, which is what empties a phantom bucket that holds only observations of
 sessions rooted elsewhere (mid-session routing before sticky).
@@ -1146,7 +1153,7 @@ split is not recognized), 3 when a copy may remain, and 1 on an error. The repor
 | `git_history_unscanned` | the history scan stopped at 100,000 commits or failed |
 | `names_match` | a page path, a name or a key holds the text (`names` in the report says which column): rename the project, or delete the page, then run it again with `--compact` |
 | `raw_segments` | a managed-run transcript segment under `raw/` matches: see below |
-| `free_pages` | rows rewritten by this run or an earlier one, or a name one of them reported, left old bytes in the database file: pass `--compact`, or run `ai-memory compact --confirm` |
+| `free_pages` | rows that a redaction rewrote, or that a purge, a page delete or a retention sweep deleted, left old bytes in the database file: pass `--compact`, or run `ai-memory compact --confirm` |
 | `wal_busy` | a reader kept the compaction from finishing: end long-running reads and run it again with `--compact` |
 
 What it scans but does not rewrite, and what is still yours to do:
