@@ -2150,7 +2150,7 @@ mod tests {
         let origin = ai_memory_test_support::dead_http_endpoint();
         let endpoint = ServerEndpoint::from_pair(
             Some(origin.replace("http://", "http://probe-user:probe-secret@") + "/memory"),
-            None,
+            Some("probe-bearer".into()),
         );
         let log = CapturedLog::default();
         let guard = log.install();
@@ -2169,6 +2169,7 @@ mod tests {
         elapsed_ms_field(line);
         assert!(!line.contains("probe-secret"), "{line}");
         assert!(!line.contains("probe-user"), "{line}");
+        assert!(!line.contains("probe-bearer"), "{line}");
     }
 
     /// #3336: a probe that waits out its timeout says so, with the wait.
@@ -2197,14 +2198,18 @@ mod tests {
     }
 
     /// #3336: an answered probe logs at debug only, with the status, so the
-    /// default (info) log stays quiet on a healthy launch.
+    /// default (info) log stays quiet on a healthy launch. The server URL's
+    /// user information and the bearer stay out of the line.
     #[tokio::test]
     async fn answered_probe_logs_at_debug_with_status_and_elapsed_time() {
         let app = axum::Router::new().fallback(axum::routing::get(|| async { "ok" }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let endpoint = ServerEndpoint::from_pair(
+            Some(format!("http://probe-user:probe-secret@{address}/memory")),
+            Some("probe-bearer".into()),
+        );
         let log = CapturedLog::default();
         let guard = log.install();
         let probe = probe_server(&endpoint).await;
@@ -2221,7 +2226,15 @@ mod tests {
             lines[0]
         );
         assert!(lines[0].contains("status=200"), "{}", lines[0]);
+        assert!(
+            lines[0].contains(&format!("http://{address}/memory/healthz")),
+            "{}",
+            lines[0]
+        );
         elapsed_ms_field(&lines[0]);
+        for credential in ["probe-user", "probe-secret", "probe-bearer"] {
+            assert!(!lines[0].contains(credential), "{}", lines[0]);
+        }
     }
 
     /// A caller polling for a server to come up expects failures; they stay
