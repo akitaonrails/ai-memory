@@ -2036,8 +2036,16 @@ impl Sanitizer {
             .map(|s| s.map_boundaries(&stripped_boundaries))
             .unwrap_or_default();
 
-        let candidates: [Option<(&str, &[usize])>; 7] = [
+        // The invisible-free view without JSON decoding: decoding can glue a
+        // key to the decoded character before it (`\u0041sk-…`), which this
+        // view leaves as a non-letter.
+        let invisible_free: String = stripped
+            .chars()
+            .filter(|c| !is_default_ignorable(*c))
+            .collect();
+        let candidates: [Option<(&str, &[usize])>; 8] = [
             Some((path, &[])),
+            Some((invisible_free.as_str(), &[])),
             raw_shadows
                 .as_ref()
                 .map(|s| (s.fused.text.as_str(), &[][..])),
@@ -2628,6 +2636,11 @@ impl Sanitizer {
             }
             BoundaryMode::RightQuoteDelimited => {
                 let mut scan_from = 0;
+                // The current line's start is tracked incrementally: searching
+                // back from `scan_from` at every boundary is quadratic on a
+                // long line full of quote boundaries (`a"\x1b[0m` repeated).
+                let mut nl_cursor = 0;
+                let mut last_line_start = 0;
                 for &b in boundaries {
                     let Some(&quote) = view.as_bytes()[..b].last() else {
                         continue;
@@ -2635,9 +2648,13 @@ impl Sanitizer {
                     if !matches!(quote, b'"' | b'\'') {
                         continue;
                     }
-                    let line_start = view[scan_from..b]
-                        .rfind('\n')
-                        .map_or(scan_from, |nl| scan_from + nl + 1);
+                    if b > nl_cursor {
+                        if let Some(nl) = view[nl_cursor..b].rfind('\n') {
+                            last_line_start = nl_cursor + nl + 1;
+                        }
+                        nl_cursor = b;
+                    }
+                    let line_start = last_line_start.max(scan_from);
                     let window_start = quoted_password_window_start(view, line_start, b, quote);
                     let mut matched_any = false;
                     for caps in pattern.re.captures_iter(&view[window_start..b]) {
@@ -2673,9 +2690,18 @@ impl Sanitizer {
                 if !view.contains("-----BEGIN ") {
                     return out;
                 }
+                const HEADER: &str = "-----BEGIN ";
                 let bytes = view.as_bytes();
                 let mut scan_from = 0;
-                let mut failed_line_start: Option<usize> = None;
+                // The latest header is found incrementally (each byte searched
+                // once, plus a header-length overlap), and a header whose
+                // block failed to match is not retried: a later boundary only
+                // adds lines after the one that already failed, so it fails
+                // too. Re-searching and re-matching from the header at every
+                // boundary is quadratic on one long truncated block.
+                let mut header_cursor: usize = 0;
+                let mut last_header: Option<usize> = None;
+                let mut dead_header: Option<usize> = None;
                 for &b in boundaries {
                     if b <= scan_from {
                         continue;
@@ -2692,30 +2718,25 @@ impl Sanitizer {
                     if !ends_with_pem_body_line(view, b) {
                         continue;
                     }
-                    let line_start = view[scan_from..b]
-                        .rfind('\n')
-                        .map_or(scan_from, |nl| scan_from + nl + 1);
-                    if failed_line_start == Some(line_start) {
-                        continue;
+                    let from =
+                        view.floor_char_boundary(header_cursor.saturating_sub(HEADER.len() - 1));
+                    if let Some(rel) = view[from..b].rfind(HEADER) {
+                        last_header = Some(from + rel);
                     }
-                    let Some(begin_rel) = view[scan_from..b].rfind("-----BEGIN ") else {
-                        failed_line_start = Some(line_start);
+                    header_cursor = b;
+                    let Some(begin) = last_header.filter(|&begin| begin >= scan_from) else {
                         continue;
                     };
-                    let begin = scan_from + begin_rel;
+                    if dead_header == Some(begin) {
+                        continue;
+                    }
                     match self.match_slice(&view[begin..b], &pattern.re, pattern) {
                         SliceMatch::Matched { start, end, .. } => {
                             out.push((begin + start, begin + end));
                             scan_from = b;
-                            failed_line_start = None;
                         }
-                        SliceMatch::Exempt { .. } => {
-                            scan_from = b;
-                            failed_line_start = None;
-                        }
-                        SliceMatch::None => {
-                            failed_line_start = Some(line_start);
-                        }
+                        SliceMatch::Exempt { .. } => scan_from = b,
+                        SliceMatch::None => dead_header = Some(begin),
                     }
                 }
             }
@@ -6683,6 +6704,45 @@ mod tests {
         );
     }
 
+    /// One long line full of stripped boundaries must not make the quoted
+    /// `password` or truncated `private_key` boundary pass search back to the
+    /// line start or the key header at every boundary. Before the fix both
+    /// were quadratic (about 2.5 s and 4 s per MiB in a release build). Wall
+    /// time is too noisy to bound alone, so this compares growth: sixteen times
+    /// the input may take about sixteen times as long, not 256 (measured
+    /// in a debug build: 16 to 19 after the fix, 46 to 99 before it).
+    #[test]
+    fn boundary_scrub_is_linear_on_one_long_line() {
+        let s = Sanitizer::builtin();
+        // A JSON-escaped line break, a key-body line, then a stripped escape
+        // glued to a non-base64 character: a boundary on every line.
+        let body_line = concat!(r"\nAAAAAAAAAAAAAAAAAAAA", "\x1b[0m_");
+        let shapes: [(&str, &str); 3] = [
+            ("", "a\"\x1b[0m"),
+            (concat!("-----BEGIN ", "PRIVATE KEY-----"), body_line),
+            ("-----BEGIN CERT----- ", body_line),
+        ];
+        let time = |head: &str, unit: &str, bytes: usize, runs: usize| {
+            let payload = format!("{head}{}", unit.repeat(bytes / unit.len()));
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = s.scrub(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        for (head, unit) in shapes {
+            let small = time(head, unit, 32 * 1024, 3);
+            let large = time(head, unit, 512 * 1024, 1);
+            assert!(
+                large < small * 32,
+                "boundary scrub grew super-linearly for {unit:?}: {small:?} -> {large:?}"
+            );
+        }
+    }
+
     /// Issue #3304 item 2: only the ai-memory own-key rule needs the path
     /// token-boundary requirement; other unanchored rules refuse keys glued
     /// after a letter or digit just like `scrub()` redacts them.
@@ -6824,6 +6884,10 @@ mod tests {
             ),
             "notes/word\x1b[31ms\\u006b-FAKEfake0123456789ab.md".into(),
             concat!("notes/word\u{202c}sk-", "\u{200b}FAKEfake0123456789ab.md").into(),
+            // A literal escape before a key split by an invisible character:
+            // decoding glues the key to `A`, so only the undecoded
+            // invisible-free view sees it.
+            concat!(r"notes/\u0041sk", "\u{200b}-FAKEfake0123456789ab.md").into(),
             // JSON-escaped control characters splitting a key.
             r"concepts/ghp_\u000001234567890123456789.md".into(),
             r"concepts/AKIA\u001b[31mFAKEFAKE01234567.md".into(),
