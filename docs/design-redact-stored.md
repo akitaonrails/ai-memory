@@ -158,7 +158,9 @@ another compaction holds the slot, `free_pages` is reported.
 The store remembers that a compaction is owed. Each batch that rewrites rows
 sets the row `redact_reclaim_pending` in `maintenance_scheduler_state` in the
 same transaction. So does every session, project, workspace and message purge,
-every page delete, and every retention sweep that deletes rows. Only an FTS rebuild, a `VACUUM` and a WAL checkpoint
+every page delete, and every retention sweep that deletes rows. Migration V132
+sets it once on a store upgraded with data in it, because nothing recorded
+the rows deleted before then. Only an FTS rebuild, a `VACUUM` and a WAL checkpoint
 that no reader blocked clears it. Any compaction counts, not only one that
 `redact` started. While the row is set, every run reports `free_pages`,
 previews included. Otherwise a second run would find no matches and

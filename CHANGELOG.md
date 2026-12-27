@@ -54,7 +54,8 @@ version in [`docs/changelog/`](docs/changelog/):
   while a copy may remain: matches left, a page path or project name that holds
   the value, wiki git history (contents, file names and commit messages),
   managed-run transcript segments, or old bytes in the database file from a
-  redaction, a purge, a page delete or a retention sweep. Those bytes are
+  redaction, a purge, a page delete or a retention sweep (migration V132 counts
+  those of a store upgraded with data as owed once). Those bytes are
   reported by every later run until `--compact`, or another
   compaction, removes them. Root-only on a multi-user
   server; see `docs/lifecycle-ops.md`. (#3279)
