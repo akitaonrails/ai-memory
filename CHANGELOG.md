@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `backup-agents` skipping the global and project skills that
+  `install-skills` writes for Hermes and WorkBuddy. `restore-agents` now
+  restores those skills using the receiving machine's agent homes.
+
 ## [3.8.4] - 2026-12-27
 
 ### Fixed

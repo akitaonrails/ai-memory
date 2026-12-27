@@ -98,6 +98,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         devin_user_config_dir_in(config.runtime_env.var_os("APPDATA"), None, cfg!(windows));
     let gemini_override = agent_config_home(config.runtime_env.var_os("GEMINI_CLI_HOME"));
     let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
+    let hermes_home = crate::commands::path_util::hermes_home(&config.runtime_env, Some(&home));
     let junie_override = agent_config_home(config.runtime_env.var_os("JUNIE_HOME"));
     let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
     let qwen_override = agent_config_home(config.runtime_env.var_os("QWEN_HOME"));
@@ -113,6 +114,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         devin: devin_override.as_deref(),
         gemini: gemini_override.as_deref(),
         grok: grok_override.as_deref(),
+        hermes: hermes_home.as_deref(),
         junie: junie_override.as_deref(),
         kiro: kiro_override.as_deref(),
         qwen: qwen_override.as_deref(),
@@ -404,6 +406,8 @@ struct TargetOverrides<'a> {
     gemini: Option<&'a Path>,
     /// `GROK_HOME`.
     grok: Option<&'a Path>,
+    /// `HERMES_HOME` or the receiving platform's Hermes home.
+    hermes: Option<&'a Path>,
     /// `JUNIE_HOME`.
     junie: Option<&'a Path>,
     /// `KIRO_HOME`.
@@ -497,6 +501,12 @@ fn resolve_target(
         && let Some(relative) = entry.target_relative.strip_prefix(".grok/")
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::Hermes
+        && let Some(dir) = overrides.hermes
+        && let Some(relative) = entry.target_relative.strip_prefix(".hermes/")
+    {
+        return Ok((dir.to_path_buf(), dir.join(relative)));
     }
     if entry.agent == AgentKind::Junie
         && let Some(custom_dir) = overrides.junie
@@ -850,6 +860,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".minimax/",
                 ".junie/",
                 ".copilot/skills/",
+                ".hermes/skills/",
+                ".workbuddy/skills/",
             ];
             let allowed = matches!(
                 rel_path,
@@ -885,6 +897,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".devin/skills/",
                 ".grok/skills/",
                 ".github/skills/",
+                ".hermes/skills/",
+                ".workbuddy/skills/",
                 ".junie/skills/",
                 ".junie/rules/",
             ];
@@ -1006,6 +1020,7 @@ mod tests {
                 devin,
                 gemini: None,
                 grok: None,
+                hermes: None,
                 junie: None,
                 kiro: None,
                 qwen: None,

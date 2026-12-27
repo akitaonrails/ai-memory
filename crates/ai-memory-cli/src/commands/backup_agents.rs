@@ -10,7 +10,9 @@ use ai_memory_core::agent_backup::{
 };
 use ai_memory_core::ids::AgentKind;
 use ai_memory_core::lower_hex;
-use ai_memory_core::routing_skills::{COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, SKILLS_DIR};
+use ai_memory_core::routing_skills::{
+    COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, HERMES_SKILL_DIR, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+};
 use ai_memory_core::sanitize::{SanitizeConfig, Sanitizer};
 use anyhow::{Context, Result};
 use flate2::Compression;
@@ -1147,6 +1149,45 @@ pub fn discover_assets(
                 &cwd.join(GITHUB_SKILL_DIR).join(SKILLS_DIR),
                 ".github/skills",
                 "project/copilot-cli/skills",
+            )?;
+        }
+    }
+
+    // Keep portable skill paths even when Hermes uses a different home.
+    for (agent, root) in [
+        (AgentKind::Hermes, HERMES_SKILL_DIR),
+        (AgentKind::WorkBuddy, WORKBUDDY_SKILL_DIR),
+    ] {
+        if !filter_agent(agent) {
+            continue;
+        }
+        let target = format!("{root}/{SKILLS_DIR}");
+        if want_global {
+            let dir = if agent == AgentKind::Hermes {
+                crate::commands::path_util::hermes_home(env, Some(home))
+                    .unwrap_or_else(|| home.join(root))
+            } else {
+                home.join(root)
+            };
+            collect_dir_assets(
+                &mut assets,
+                agent,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Global,
+                &dir.join(SKILLS_DIR),
+                &target,
+                &format!("{}/skills", agent.as_str()),
+            )?;
+        }
+        if want_project {
+            collect_dir_assets(
+                &mut assets,
+                agent,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Project,
+                &cwd.join(&target),
+                &target,
+                &format!("project/{}/skills", agent.as_str()),
             )?;
         }
     }
