@@ -32,7 +32,7 @@ version in [`docs/changelog/`](docs/changelog/):
   server. (#3349)
 
 - Fixed `rename-workstream` panicking if stdout closed after the server
-  accepted the rename, in both text and JSON modes.
+  accepted the rename, in both text and JSON modes. (#3410)
 
 ## [3.8.5] - 2026-12-27
 
