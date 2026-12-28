@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed OpenCode subagent briefs showing up as your own preferences with
+  `harvest_prompts = "interactive"`. The generated plugins mark child
+  sessions as automation and keep capturing their prompts. The default
+  `"all"` still harvests them. (#3416)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
