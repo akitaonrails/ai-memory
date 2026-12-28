@@ -13,10 +13,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Fixed Codex token counts when a rollout contains a usage record with
-  no numeric counters. An empty record could make the next response
-  count earlier tokens again or hide the last measured session total.
-
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -34,6 +30,10 @@ version in [`docs/changelog/`](docs/changelog/):
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
+
+- Fixed Codex token counts when a rollout contains a usage record with
+  no numeric counters. An empty record could make the next response
+  count earlier tokens again or hide the last measured session total. (#3377)
 
 ## [3.8.5] - 2026-12-27
 
