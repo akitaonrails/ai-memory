@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed broken links and mismatched numbers in web footnotes when labels
-  differ by Unicode case folding, such as `[^STRASSE]` and `[^straße]`.
+  differ by Unicode case folding, such as `[^STRASSE]` and `[^straße]`. (#3406)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
