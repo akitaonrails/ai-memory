@@ -392,6 +392,12 @@ Output: a per-slice table on stdout plus
 provenance (commit, dataset sha, hardware, per-question scores).
 When publishing a baseline, copy the markdown into `docs/benchmarks/`.
 
+For server runs, `--concurrency` limits how many questions can be in flight
+at once (default 8). Zero runs one question at a time. Both sides of an A/B
+run record the effective limit in `ingest.concurrency`, so a zero in an older
+report means one. Values above Tokio's semaphore limit fail before the
+dataset loads. The grep and Raw-RAG engines ignore this option.
+
 `--embeddings local` runs keep haystack document vectors in
 `evals/.cache/embeddings/` (gitignored) and reuse them on the next run, so a
 repeat run skips most of its embedding work; query embeddings stay live.
