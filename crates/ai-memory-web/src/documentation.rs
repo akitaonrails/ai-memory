@@ -31,9 +31,7 @@ impl Document {
             Language::English
             | Language::SpanishArgentina
             | Language::ChineseSimplified
-            | Language::Turkish => {
-                self.body
-            }
+            | Language::Turkish => self.body,
         }
     }
 
@@ -44,9 +42,7 @@ impl Document {
             Language::English
             | Language::SpanishArgentina
             | Language::ChineseSimplified
-            | Language::Turkish => {
-                self.source
-            }
+            | Language::Turkish => self.source,
         }
     }
 }

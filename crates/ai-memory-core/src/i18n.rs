@@ -591,9 +591,7 @@ fn bundle(language: Language) -> FluentBundle<FluentResource> {
         Language::ChineseSimplified => {
             unic_langid::LanguageIdentifier::from_str("zh-CN").unwrap_or_default()
         }
-        Language::Turkish => {
-            unic_langid::LanguageIdentifier::from_str("tr").unwrap_or_default()
-        }
+        Language::Turkish => unic_langid::LanguageIdentifier::from_str("tr").unwrap_or_default(),
     };
     let mut bundle = FluentBundle::new_concurrent(vec![tag]);
     // Paths, flags and identifiers must remain copyable in terminal output.

@@ -3300,8 +3300,18 @@ fn jail_decision(
 fn yolo_decision(confirmed_line: &str) -> bool {
     !matches!(
         confirmed_line.trim().to_lowercase().as_str(),
-        "n" | "no" | "não" | "nao" | "否" | "不" | "不是" | "不要" | "取消" | "h" | "hayır"
-        | "hayir" | "iptal"
+        "n" | "no"
+            | "não"
+            | "nao"
+            | "否"
+            | "不"
+            | "不是"
+            | "不要"
+            | "取消"
+            | "h"
+            | "hayır"
+            | "hayir"
+            | "iptal"
     )
 }
 
@@ -8666,7 +8676,9 @@ mod tests {
         assert!(!yolo_decision("não"));
         assert!(!yolo_decision("NÃO\n"));
         assert!(!yolo_decision("nao"));
-        for refusal in ["否", "不\n", "不是", "不要", "取消", "h", "H", "hayır", "HAYIR\n", "hayir", "iptal"] {
+        for refusal in [
+            "否", "不\n", "不是", "不要", "取消", "h", "H", "hayır", "HAYIR\n", "hayir", "iptal",
+        ] {
             assert!(!yolo_decision(refusal), "{refusal:?}");
         }
         assert!(yolo_decision("是"));
