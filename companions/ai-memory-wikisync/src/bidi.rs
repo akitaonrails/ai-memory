@@ -718,6 +718,16 @@ fn file_pin(page: &ApiPage) -> Option<bool> {
     page.frontmatter.get("pinned").and_then(Value::as_bool)
 }
 
+// The server's tag list, only when every entry is a string. Non-string tags
+// stay rejected by the metadata guard below (#2893).
+fn server_string_tags(frontmatter: &Value) -> Option<Vec<String>> {
+    let items = frontmatter.get("tags")?.as_array()?;
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
 fn plan_import(
     plan: &mut Plan,
     path: String,
@@ -726,7 +736,9 @@ fn plan_import(
     base_is_old_export: bool,
     current: Option<&ApiPage>,
 ) {
-    let (mut meta, body) = match page_file::parse(&disk) {
+    let server_tags = current.and_then(|page| server_string_tags(&page.frontmatter));
+    let (mut meta, body) = match page_file::parse_with_existing_tags(&disk, server_tags.as_deref())
+    {
         Ok(parsed) => parsed,
         Err(error) => {
             plan.refused.push(Refusal {

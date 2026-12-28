@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `ai-memory-wikisync sync` refusing body-only edits to exported pages
+  whose server frontmatter carried a blank tag (such as `""`, spaces, a tab
+  or a nonbreaking space). An import now accepts a blank tag only when the
+  file's tag list matches the server's string tag list verbatim, order and
+  whitespace included; new files, modified tag lists and non-string server
+  tags stay refused. (#3355)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
