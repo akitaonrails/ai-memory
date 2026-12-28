@@ -31,6 +31,12 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Ran the local reranker's forward passes on a dedicated rayon pool of at
+  most four threads. Each of a search's scoring workers used to fan candle's
+  matrix multiplications out over the global pool sized to every core, so on
+  a many-core host the workers of one search contended for all of them.
+  `RAYON_NUM_THREADS` is no longer needed to cap the reranker. (#3386)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
