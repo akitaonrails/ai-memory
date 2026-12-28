@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Added `X-Content-Type-Options: nosniff` to every `/web` and `/api/v1`
   response, matching the management console. The headers already sent the
   anti-framing pair (`X-Frame-Options: DENY`, `frame-ancestors 'none'`).
-  (#0000)
+  (#3402)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
