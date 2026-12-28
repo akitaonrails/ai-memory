@@ -269,6 +269,10 @@ the next value, including when the cell itself is self-closing or the
 cell contains an empty paragraph. This also applies to the first row
 when a document or slide starts with a table. Paragraphs and line breaks
 within cells containing text are preserved.
+A horizontally merged DOCX cell (`w:gridSpan`) keeps a separator for
+each column it spans, so the next value stays in its column. As with
+XLSX gaps, a span covering more than 32 extra columns keeps a single
+separator.
 PPTX speaker notes omit automatically generated slide numbers.
 When a DOCX or PPTX file stores several versions of a text box in
 `mc:AlternateContent`, the importer keeps the first version with text.

@@ -42,10 +42,10 @@ const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SHEETS: usize = 64;
 const MAX_SPREADSHEET_CELLS: usize = 100_000;
 const MAX_SHARED_STRINGS: usize = MAX_SPREADSHEET_CELLS;
-/// Blank cells omitted from the worksheet stay in place up to this gap.
+/// Keep omitted columns in a spreadsheet or merged Word cell up to this gap.
 /// A wider jump, such as A to XFD, keeps one separator: expanding it would
 /// materialize the empty rectangle and blow the extraction budget.
-const MAX_XLSX_OMITTED_COLUMNS: u32 = 32;
+const MAX_OFFICE_OMITTED_COLUMNS: u32 = 32;
 
 /// Extract one supported local document into one attributed wiki page.
 #[derive(Parser, Debug, Clone)]
@@ -1058,13 +1058,13 @@ fn xlsx_cell_meta(tag: &quick_xml::events::BytesStart<'_>) -> Result<XlsxCellMet
 /// How many omitted columns to emit before this cell.
 ///
 /// Cells without a reference stay sequential. A backwards or duplicate
-/// reference emits nothing extra. A gap past [`MAX_XLSX_OMITTED_COLUMNS`]
+/// reference emits nothing extra. A gap past [`MAX_OFFICE_OMITTED_COLUMNS`]
 /// stays a single separator.
 fn xlsx_omitted_columns(expected: u32, column: u32) -> u32 {
     let Some(gap) = column.checked_sub(expected) else {
         return 0;
     };
-    if gap > MAX_XLSX_OMITTED_COLUMNS {
+    if gap > MAX_OFFICE_OMITTED_COLUMNS {
         0
     } else {
         gap
@@ -1571,6 +1571,40 @@ fn is_markup_compatibility(reader: &NsReader<&[u8]>, name: QName<'_>) -> Result<
     Ok(uri == "http://schemas.openxmlformats.org/markup-compatibility/2006")
 }
 
+fn is_word_namespace(namespace: ResolveResult<'_>) -> Result<bool> {
+    let ResolveResult::Bound(namespace) = namespace else {
+        return Ok(false);
+    };
+    let uri = quick_xml::escape::unescape(namespace.as_ref())
+        .context("decode WordprocessingML namespace")?;
+    Ok(matches!(
+        uri.as_ref(),
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            | "http://purl.oclc.org/ooxml/wordprocessingml/main"
+    ))
+}
+
+/// Word can store a horizontal merge as one cell occupying several grid columns.
+/// https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.gridspan
+fn docx_cell_span(
+    reader: &NsReader<&[u8]>,
+    tag: &quick_xml::events::BytesStart<'_>,
+) -> Result<u32> {
+    for attribute in tag.attributes() {
+        let attribute = attribute.context("parse Word grid span")?;
+        let (namespace, name) = reader.resolver().resolve_attribute(attribute.key);
+        if name.as_ref() == "val" && is_word_namespace(namespace)? {
+            let value = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+            if let Ok(width) = value.trim().parse::<u32>()
+                && (1..=MAX_OFFICE_OMITTED_COLUMNS + 1).contains(&width)
+            {
+                return Ok(width);
+            }
+        }
+    }
+    Ok(1)
+}
+
 fn xml_text(xml: &str) -> Result<String> {
     xml_text_part(xml, false)
 }
@@ -1586,7 +1620,8 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
     // picture or paragraph separators alone must not hide a readable fallback.
     let mut alternatives = Vec::new();
     let mut last_text_end = 0;
-    let mut cell_start = None;
+    // A nested table must not overwrite its enclosing cell's span.
+    let mut cells = Vec::new();
     let mut starts_with_table = None;
     loop {
         let before = output.len();
@@ -1622,20 +1657,12 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             // Word puts the pronunciation in w:rt before the text in w:rubyBase.
             // Including both can split a single word across several readings.
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.ruby
-            Event::Start(tag) if tag.local_name().as_ref() == "rt" => {
-                if let (ResolveResult::Bound(namespace), _) =
-                    reader.resolver().resolve_element(tag.name())
-                {
-                    let uri = quick_xml::escape::unescape(namespace.as_ref())
-                        .context("decode WordprocessingML namespace")?;
-                    if matches!(
-                        uri.as_ref(),
-                        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-                            | "http://purl.oclc.org/ooxml/wordprocessingml/main"
-                    ) {
-                        skipped_depth = 1;
-                    }
-                }
+            // A tracked cell property change also carries the old grid span.
+            Event::Start(tag)
+                if matches!(tag.local_name().as_ref(), "rt" | "tcPrChange")
+                    && is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
+            {
+                skipped_depth = 1;
             }
             // These tab lists define paragraph layout, not tab characters:
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tabs
@@ -1683,7 +1710,14 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
                         if matches!(event, Event::Empty(_)) {
                             push_bounded(&mut output, "\t")?;
                         } else {
-                            cell_start = Some(output.len());
+                            cells.push((output.len(), 1));
+                        }
+                    }
+                    "gridSpan"
+                        if is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
+                    {
+                        if let Some((_, width)) = cells.last_mut() {
+                            *width = docx_cell_span(&reader, tag)?;
                         }
                     }
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
@@ -1702,14 +1736,16 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
                     // An empty <p></p> emits a newline that <p/> does not.
                     // Left in a blank cell, it makes normalize_text trim the
                     // preceding tab and shifts the next value one column left.
-                    if let Some(start) = cell_start.take()
-                        && output
-                            .get(start..)
-                            .is_some_and(|cell| cell.trim().is_empty())
+                    let (start, width) = cells.pop().unwrap_or((output.len(), 1));
+                    if output
+                        .get(start..)
+                        .is_some_and(|cell| cell.trim().is_empty())
                     {
                         output.truncate(start);
                     }
-                    push_bounded(&mut output, "\t")?;
+                    for _ in 0..width {
+                        push_bounded(&mut output, "\t")?;
+                    }
                 }
                 _ => {}
             },
@@ -2466,6 +2502,56 @@ mod tests {
                 "Price list\n\t\tOwner\n\nWidget\n\t\tPat",
                 "{empty}"
             );
+        }
+    }
+
+    #[test]
+    fn docx_merged_cells_keep_the_next_value_in_its_column() {
+        let xml = r#"<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc>
+                <w:tc><w:p><w:r><w:t>Ada</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"></w:gridSpan></w:tcPr>
+                <w:p><w:r><w:t>Overnight</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>Ben</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc/><w:tc/><w:tc><w:p><w:r><w:t>Cal</w:t></w:r></w:p></w:tc></w:tr>
+        </w:tbl>"#;
+        assert_eq!(
+            xml_text(xml).unwrap(),
+            "\t\tAda\n\nOvernight\n\t\tBen\n\n\t\tCal"
+        );
+    }
+
+    #[test]
+    fn a_nested_table_keeps_its_enclosing_docx_cell_span() {
+        let xml = r#"<w:tr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>
+                <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>
+            </w:tc><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p></w:tc>
+        </w:tr>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Inner\n\n\t\tOuter");
+    }
+
+    #[test]
+    fn docx_grid_span_uses_only_the_current_bounded_word_value() {
+        for (span, tabs) in [
+            ("3", 3),
+            ("33", 33),
+            ("34", 1),
+            ("0", 1),
+            ("invalid", 1),
+            ("4294967295", 1),
+        ] {
+            let xml = format!(
+                r#"<x:tr xmlns:x="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:z="urn:other">
+                    <x:tc><x:tcPr>
+                        <x:gridSpan z:val="7" x:val="{span}"/>
+                        <z:gridSpan x:val="6"/>
+                        <x:tcPrChange><x:tcPr><x:gridSpan x:val="5"/></x:tcPr></x:tcPrChange>
+                    </x:tcPr><x:p></x:p></x:tc>
+                    <x:tc><x:p><x:r><x:t>Pat</x:t></x:r></x:p></x:tc>
+                </x:tr>"#
+            );
+            assert_eq!(xml_text(&xml).unwrap(), format!("{}Pat", "\t".repeat(tabs)));
         }
     }
 
