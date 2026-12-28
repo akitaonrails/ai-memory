@@ -1059,6 +1059,7 @@ async fn overview_handler(
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path(workspace): Path<String>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, Response> {
@@ -1101,6 +1102,7 @@ async fn overview_handler(
     // that stamps an owner, while `pending_handoff_count` in the briefing beside
     // it — which does apply the actor's filter — kept counting the same row.
     let owner_filter = owner_filter_for(actor);
+    let with_body = serves_handoff_body(&owner_filter, auth);
     let handoff = match state
         .reader
         .latest_open_handoff_for_workspace(workspace_id, owner_filter.clone(), caller)
@@ -1118,9 +1120,10 @@ async fn overview_handler(
                 agent: h.origin.from_agent.as_str().to_owned(),
                 at: h.lifecycle.created_at.to_string(),
                 project,
-                summary: h.content.summary,
-                open_questions: h.content.open_questions,
-                next_steps: h.content.next_steps,
+                summary: with_body.then_some(h.content.summary),
+                open_questions: with_body.then_some(h.content.open_questions),
+                next_steps: with_body.then_some(h.content.next_steps),
+                redacted: !with_body,
             })
         }
         None => None,
@@ -1430,6 +1433,7 @@ async fn project_overview_handler(
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, Response> {
@@ -1440,6 +1444,7 @@ async fn project_overview_handler(
     // Same scoping as `overview_handler`; computed once and reused for the
     // briefing below so both halves of the response agree on visibility.
     let owner_filter = owner_filter_for(actor);
+    let with_body = serves_handoff_body(&owner_filter, auth);
     let handoff = state
         .reader
         .latest_open_handoff(workspace_id, project_id, None, owner_filter.clone())
@@ -1449,9 +1454,10 @@ async fn project_overview_handler(
             agent: h.origin.from_agent.as_str().to_owned(),
             at: h.lifecycle.created_at.to_string(),
             project: project.clone(),
-            summary: h.content.summary,
-            open_questions: h.content.open_questions,
-            next_steps: h.content.next_steps,
+            summary: with_body.then_some(h.content.summary),
+            open_questions: with_body.then_some(h.content.open_questions),
+            next_steps: with_body.then_some(h.content.next_steps),
+            redacted: !with_body,
         });
 
     let briefing = state
@@ -2054,14 +2060,21 @@ struct ApiOverview {
     health: ApiHealth,
 }
 
+/// The pending-handoff card on the workspace and project overviews. Same
+/// body gate as [`ApiHandoffEntry`]: `summary`, `open_questions` and
+/// `next_steps` are prompt-derived and absent when `redacted` is true.
 #[derive(Debug, Serialize)]
 struct ApiHandoff {
     agent: String,
     at: String,
     project: String,
-    summary: String,
-    open_questions: Vec<String>,
-    next_steps: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_questions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_steps: Option<Vec<String>>,
+    redacted: bool,
 }
 
 #[derive(Debug, Serialize)]
