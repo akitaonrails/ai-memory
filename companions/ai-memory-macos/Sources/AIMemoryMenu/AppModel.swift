@@ -10,7 +10,10 @@ final class AppModel {
     var report: StatusReport?
     var launchd: LaunchdState = .notInstalled
     var icon: IconState = .unknown
-    var lastError: String?
+    // A health poll must not erase the diagnostic from an explicit command.
+    var lastError: String? { commandError ?? healthError }
+    private var healthError: String?
+    private var commandError: String?
     var statusOutput: String = ""
     var isBusy = false
     var runtimeMissing = false
@@ -163,7 +166,7 @@ final class AppModel {
         case .success(let fetched):
             report = fetched
             fetchFailed = false
-            lastError = nil
+            healthError = nil
         case .failure(let error):
             report = nil
             fetchFailed = true
@@ -171,7 +174,7 @@ final class AppModel {
                 lastHTTPStatus = code
                 fetchFailed = code != 401 && code != 403
             }
-            lastError = StartFailure.message(
+            healthError = StartFailure.message(
                 health: (error as? HealthError).map(Self.describe) ?? error.localizedDescription,
                 launchd: launchd,
                 logURL: logURL,
@@ -295,8 +298,10 @@ final class AppModel {
         // The keychain write and the binding are committed together: a failed
         // write must not leave the retained old bearer bound and resent.
         if settings.commitTokenEdit(clearToken: clearToken, token: token, to: tokenStore) != nil {
-            lastError = "Couldn't update the saved token in the keychain. "
+            commandError = "Couldn't update the saved token in the keychain. "
                 + "Re-check the bearer in Settings."
+        } else {
+            commandError = nil
         }
         settings.save()
         tokenConfigured = tokenStore.read()?.isEmpty == false
@@ -309,7 +314,8 @@ final class AppModel {
         startingDeadline = Date().addingTimeInterval(45)
         icon = .starting
         report = nil
-        lastError = nil
+        healthError = nil
+        commandError = nil
         latestPoll = nil
         pollTask?.cancel()
         pollTask = nil
@@ -317,7 +323,7 @@ final class AppModel {
     }
 
     private func clearStartingIfFailed() {
-        if lastError != nil {
+        if commandError != nil {
             startingDeadline = nil
         }
     }
@@ -339,12 +345,11 @@ final class AppModel {
         defer { isBusy = false }
         do {
             try work()
-            lastError = nil
+            commandError = nil
         } catch {
-            lastError = error.localizedDescription
+            commandError = error.localizedDescription
             if let cli = error as? CliError, case .failed(_, let output) = cli {
                 statusOutput = output
-                lastError = output
             }
         }
     }

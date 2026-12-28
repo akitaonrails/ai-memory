@@ -4,6 +4,34 @@ import Testing
 @testable import AIMemoryMenu
 
 struct HealthPollingTests {
+    @Test(arguments: [false, true])
+    @MainActor
+    func failedStopRemainsVisibleAfterHealthRefresh(healthFails: Bool) async {
+        let model = AppModel(
+            settings: AppSettings(
+                dataDirOverride: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            ),
+            tokenStore: MemoryTokenStore(),
+            runner: FakeRunningAgent(bootoutFails: true),
+            fetchHealth: { _, _ in
+                if healthFails { throw HealthError.http(503) }
+                return StatusReport(
+                    version: "healthy",
+                    counts: StatusCounts(pagesLatest: 0, pagesAll: 0, sessions: 0, observations: 0)
+                )
+            },
+            pollAutomatically: false
+        )
+
+        await model.stop()
+        #expect(model.lastError == "bootout refused")
+        #expect(model.lastHTTPStatus == (healthFails ? 503 : nil))
+        #expect(model.report?.version == (healthFails ? nil : "healthy"))
+
+        await model.poll()
+        #expect(model.lastError == "bootout refused")
+    }
+
     @Test(arguments: [false, true], [false, true])
     @MainActor
     func latePollDoesNotReplaceCurrentServerStatus(oldRequestFails: Bool, changesServer: Bool) async throws {
@@ -62,7 +90,12 @@ private actor PollOrder {
 }
 
 private struct FakeRunningAgent: CommandRunning {
+    var bootoutFails = false
+
     func run(binary: URL, arguments: [String], extraEnv: [String: String]) throws -> ProcessResult {
-        ProcessResult(exitCode: 0, stdout: "state = running", stderr: "")
+        if bootoutFails && arguments.first == "bootout" {
+            return ProcessResult(exitCode: 3, stdout: "", stderr: "bootout refused")
+        }
+        return ProcessResult(exitCode: 0, stdout: "state = running", stderr: "")
     }
 }

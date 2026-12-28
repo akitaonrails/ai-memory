@@ -31,6 +31,9 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Kept macOS menu bar command errors visible during health polling, so
+  failed service actions still show their LaunchAgent diagnostic.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
