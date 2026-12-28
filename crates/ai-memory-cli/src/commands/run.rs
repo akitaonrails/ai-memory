@@ -5232,11 +5232,22 @@ fn unknown_run_profile(run: &crate::config::RunSettings, name: &str) -> anyhow::
 /// list applied to the spawned harness, preserving file order but letting a
 /// `--env` entry override a same-key `--env-file` line. Values are taken
 /// literally; neither source is expanded or interpreted.
+///
+/// A `--env-file` is read with the same bounds a `[run.profiles.*.env]`
+/// table gets at config load: at most 128 entries, a key of at most 256
+/// bytes, a value of at most 64 KiB, and no NUL byte in either. A file that
+/// exceeds them is refused with the same wording, so a hand-edited or runaway
+/// file fails like a broken profile instead of reaching the child environment
+/// unbounded.
 fn resolve_run_env(
     profile: Option<&crate::config::RunProfile>,
     env_file: Option<&Path>,
     env_args: &[(String, String)],
 ) -> Result<Vec<(String, String)>> {
+    const MAX_ENV_FILE_ENTRIES: usize = 128;
+    const MAX_ENV_KEY: usize = 256;
+    const MAX_ENV_VALUE: usize = 64 * 1024;
+
     let mut merged: Vec<(String, String)> = Vec::new();
     if let Some(profile) = profile {
         for (key, value) in &profile.env {
@@ -5249,6 +5260,7 @@ fn resolve_run_env(
         // A BOM is not whitespace to `trim`, and would become part of the
         // first line's key.
         let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let mut entries = 0_usize;
         for (line_number, line) in contents.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -5256,6 +5268,34 @@ fn resolve_run_env(
             }
             let (key, value) = crate::cli::parse_env_kv(trimmed)
                 .map_err(|error| anyhow!("{}:{}: {error}", path.display(), line_number + 1))?;
+            if key.is_empty() || key.len() > MAX_ENV_KEY || key.contains(['=', '\0']) {
+                let message = format!(
+                    "{}:{}: invalid environment key {key:?}",
+                    path.display(),
+                    line_number + 1
+                );
+                anyhow::bail!("{message}");
+            }
+            if value.len() > MAX_ENV_VALUE || value.contains('\0') {
+                let message = format!(
+                    "{}:{}: environment value for {key:?} is invalid or exceeds {MAX_ENV_VALUE} bytes",
+                    path.display(),
+                    line_number + 1
+                );
+                anyhow::bail!("{message}");
+            }
+            if !merged.iter().any(|(existing, _)| {
+                environment_keys_equal(OsStr::new(existing), OsStr::new(&key), cfg!(windows))
+            }) {
+                entries += 1;
+                if entries > MAX_ENV_FILE_ENTRIES {
+                    let message = format!(
+                        "{}: at most {MAX_ENV_FILE_ENTRIES} environment entries",
+                        path.display()
+                    );
+                    anyhow::bail!("{message}");
+                }
+            }
             upsert_env(&mut merged, key, value);
         }
     }
@@ -11411,6 +11451,43 @@ mod tests {
                 ("SECOND".to_string(), "two".to_string()),
             ]
         );
+    }
+
+    /// `--env-file` gets the same bounds as a `[run.profiles.*.env]` table:
+    /// 128 entries, 64 KiB per value. Controls: a 128-entry file with a value
+    /// exactly at the cap still loads.
+    #[test]
+    fn resolve_run_env_bounds_the_env_file_like_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+
+        let mut at_cap = String::new();
+        for i in 0..127 {
+            at_cap.push_str(&format!("K{i}=v\n"));
+        }
+        at_cap.push_str(&format!("BIG={}\n", "x".repeat(64 * 1024)));
+        let loaded = resolve_run_env(None, Some(&write("at-cap.env", &at_cap)), &[]).unwrap();
+        assert_eq!(loaded.len(), 128);
+        assert_eq!(loaded[127].1.len(), 64 * 1024);
+
+        let mut over = at_cap.clone();
+        over.push_str("ONE_MORE=1\n");
+        let error = resolve_run_env(None, Some(&write("over.env", &over)), &[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("at most 128 environment entries"),
+            "{error}"
+        );
+
+        let oversize = format!("BIG={}\n", "x".repeat(64 * 1024 + 1));
+        let error =
+            resolve_run_env(None, Some(&write("oversize.env", &oversize)), &[]).unwrap_err();
+        assert!(error.to_string().contains("exceeds 65536 bytes"), "{error}");
     }
 
     #[test]
