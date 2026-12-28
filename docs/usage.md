@@ -974,7 +974,8 @@ ranking" box shows each hit's stream ranks, RRF contributions, authority and rer
 When a footnote label matches a heading's anchor, the heading keeps its
 anchor and the numbered footnote links jump to the definition. A reference
 uses the exact spelling of a label when available. Otherwise it links to
-the first definition that matches when case is ignored.
+the first definition that matches under Unicode case folding. For example,
+`[^STRASSE]` can refer to `[^straße]:` and both get the same number.
 
 Root also gets `/web/workstreams`: a bounded, attention-first overview of
 managed workstreams across projects. It derives `active`, `interrupted`,

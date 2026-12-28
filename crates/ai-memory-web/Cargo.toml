@@ -37,6 +37,7 @@ tower-http.workspace = true
 askama.workspace = true
 mermaid-rs-renderer.workspace = true
 pulldown-cmark = { workspace = true, features = ["html"] }
+unicase.workspace = true
 
 [build-dependencies]
 anyhow.workspace = true
