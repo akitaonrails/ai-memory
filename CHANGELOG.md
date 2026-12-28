@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped `ai-memory-relay` from reloading a deferred session's oldest pending
   event for every later batch in the same flush. This reduces the work needed
-  to deliver other sessions after a partial acknowledgment.
+  to deliver other sessions after a partial acknowledgment. (#3432)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
