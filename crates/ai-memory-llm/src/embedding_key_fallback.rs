@@ -31,6 +31,49 @@ use crate::fallback::CIRCUIT_COOLDOWN;
 /// The longest a rate-limit hint may keep a key out.
 const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 
+/// How long a key that reported exhausted credit or quota stays out.
+///
+/// Same rule as the LLM chain's quota circuit: a reset hint stretches the
+/// cooldown, never shortens it, so a key whose provider says "back in two
+/// hours" is not re-probed every `quota_cooldown` until then. Shared with the
+/// `gemini-decisions` key rotation.
+pub(crate) fn quota_key_hold(retry_after: Option<Duration>, quota_cooldown: Duration) -> Duration {
+    retry_after
+        .unwrap_or(quota_cooldown)
+        .max(quota_cooldown)
+        .min(MAX_RATE_LIMIT_COOLDOWN.max(quota_cooldown))
+}
+
+/// How long a rate-limited key stays out: the provider's retry hint, kept
+/// between [`CIRCUIT_COOLDOWN`] and one hour.
+pub(crate) fn rate_limit_key_hold(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or(CIRCUIT_COOLDOWN)
+        .clamp(CIRCUIT_COOLDOWN, MAX_RATE_LIMIT_COOLDOWN)
+}
+
+/// Hold a key out until `now + cooldown`, returning the hold in force. An
+/// overlapping failure can extend the hold, but must not end it early.
+pub(crate) fn extend_key_hold(
+    cooling_until: &Mutex<Option<Instant>>,
+    now: Instant,
+    cooldown: Duration,
+) -> Instant {
+    let deadline = now + cooldown;
+    let mut current = cooling_until.lock().unwrap_or_else(|e| e.into_inner());
+    let until = current.map_or(deadline, |current| current.max(deadline));
+    *current = Some(until);
+    until
+}
+
+/// Whether a key set aside by [`extend_key_hold`] is still cooling down.
+pub(crate) fn key_is_cooling(cooling_until: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    cooling_until
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|until| until > now)
+}
+
 struct EmbeddingKeyEntry {
     embedder: Arc<dyn Embedder>,
     cooling_until: Mutex<Option<Instant>>,
@@ -101,13 +144,7 @@ impl EmbeddingKeyFallback {
     fn eligible_positions(&self) -> Vec<usize> {
         let now = Instant::now();
         let eligible: Vec<usize> = (0..self.entries.len())
-            .filter(|&position| {
-                let until = self.entries[position]
-                    .cooling_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                until.is_none_or(|until| until <= now)
-            })
+            .filter(|&position| !key_is_cooling(&self.entries[position].cooling_until, now))
             .collect();
         if eligible.is_empty() {
             vec![0]
@@ -119,36 +156,17 @@ impl EmbeddingKeyFallback {
     /// The cooldown a failure earns, or `None` when another key cannot help.
     fn cooldown_for(&self, err: &LlmError) -> Option<Duration> {
         if err.is_quota_exhausted() {
-            // Same rule as the LLM chain's quota circuit: a reset hint
-            // stretches the cooldown, never shortens it, so a key whose
-            // provider says "back in two hours" is not re-probed every
-            // `quota_cooldown` until then.
-            let hint = err.retry_after().unwrap_or(self.quota_cooldown);
-            return Some(
-                hint.max(self.quota_cooldown)
-                    .min(MAX_RATE_LIMIT_COOLDOWN.max(self.quota_cooldown)),
-            );
+            return Some(quota_key_hold(err.retry_after(), self.quota_cooldown));
         }
         if err.http_status() == Some(429) {
-            let hint = err.retry_after().unwrap_or(CIRCUIT_COOLDOWN);
-            return Some(hint.clamp(CIRCUIT_COOLDOWN, MAX_RATE_LIMIT_COOLDOWN));
+            return Some(rate_limit_key_hold(err.retry_after()));
         }
         None
     }
 
     fn set_aside(&self, position: usize, cooldown: Duration, err: &LlmError) {
         let now = Instant::now();
-        let deadline = now + cooldown;
-        let until = {
-            let mut current = self.entries[position]
-                .cooling_until
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // An overlapping failure can extend the hold, but must not end it early.
-            let until = current.map_or(deadline, |current| current.max(deadline));
-            *current = Some(until);
-            until
-        };
+        let until = extend_key_hold(&self.entries[position].cooling_until, now, cooldown);
         // Redacted fields only: a provider error's `Display` carries the
         // upstream body. The key itself is never logged, only its position.
         warn!(

@@ -179,6 +179,16 @@ log_level = "info"
 # `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
 # rerank_candidate_window = false
 
+# Extra Gemini API keys for reranker = "gemini-decisions", by environment-
+# variable name, after GEMINI_API_KEY / GOOGLE_API_KEY (or after
+# rerank_endpoint.api_key_env on a gateway, which must then be set). Searches
+# take turns across the keys; a key that is rate-limited (429), out of quota,
+# refused (401/403) or failing (5xx) hands the same search to the next key and
+# sits out a cooldown. A listed variable that is unset stops `serve`; other
+# rerankers ignore the list.
+# See docs/llm-providers.md#security-and-gotchas.
+#   gemini_decisions_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+
 # --- LLM provider (consolidation, auto-improve, reranker) -----------------
 # With no global or per-task provider, session pages are written heuristically
 # and search needs no provider. A task profile can enable its own LLM features

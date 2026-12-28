@@ -117,10 +117,13 @@ pub mod types;
 mod api_key_file;
 mod auth_file;
 mod codex_responses;
+mod gemini_decisions_key_rotation;
 mod quota;
 mod redirect;
 mod response;
 mod stored_token;
+#[cfg(test)]
+mod test_log_capture;
 mod text;
 
 pub use anthropic::AnthropicProvider;

@@ -10,11 +10,16 @@
 //! highest level index (`3.0`), yielding calibrated per-candidate relevance
 //! scores compatible with `min_relevance`.
 //!
+//! With extra keys (`gemini_decisions_api_key_envs`), searches take turns
+//! across them and a rate-limited, exhausted or refused key hands the same
+//! search to the next one inside `rerank_timeout_secs` (the rotation lives in
+//! the private `gemini_decisions_key_rotation` module).
+//!
 //! Reference: <https://aistudio.google.com/docs/decisions-api>.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -22,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::ProviderAuth;
 use crate::decisions::{RerankRecording, direct_client, invalid, unit};
+use crate::gemini_decisions_key_rotation::{GeminiDecisionsKeyRotation, KeyFailure};
 use crate::rerank_api::explicit_endpoint;
 use crate::reranker::{
     QUERY_BUDGET_BYTES, RERANK_MAX_CANDIDATES, SNIPPET_BUDGET_BYTES, TITLE_BUDGET_BYTES,
@@ -65,12 +71,15 @@ const SCORE_CRITERIA: [&str; 4] = [
     "Directly answers the query.",
 ];
 const MAX_SCORE_LEVEL: f64 = 3.0;
+/// The only body a failed response leaves the adapter with: an upstream body
+/// can echo request content, so it is read for classification and dropped.
+const FAILED_REQUEST_BODY: &str = "Gemini Decisions request failed";
 
 /// One typed Gemini Decisions `score` batch per eligible rerank, without a
 /// generative provider.
 pub struct GeminiDecisionsReranker {
     client: reqwest::Client,
-    api_key: Option<SecretString>,
+    keys: GeminiDecisionsKeyRotation,
     model: String,
     base_url: String,
     /// Explicitly configured gateway endpoint; `None` keeps the canonical
@@ -99,7 +108,7 @@ impl GeminiDecisionsReranker {
         }
         Ok(Self {
             client: direct_client()?,
-            api_key: Some(api_key),
+            keys: GeminiDecisionsKeyRotation::single(Some(api_key)),
             model,
             base_url: crate::gemini::DEFAULT_BASE_URL.into(),
             gateway: None,
@@ -142,7 +151,7 @@ impl GeminiDecisionsReranker {
         }
         Ok(Self {
             client: direct_client()?,
-            api_key,
+            keys: GeminiDecisionsKeyRotation::single(api_key),
             model,
             base_url: String::new(),
             gateway: Some(url),
@@ -160,7 +169,30 @@ impl GeminiDecisionsReranker {
         self
     }
 
-    /// Set the direct deadline; the stage retains its own outer deadline.
+    /// Take turns across `extra` API keys after the primary credential, one
+    /// key per search; a key that is rate-limited, out of quota or refused
+    /// hands the same search to the next one. `quota_cooldown` is how long an
+    /// exhausted or refused key stays out (`llm_quota_cooldown_secs`).
+    ///
+    /// ```ignore
+    /// let reranker = GeminiDecisionsReranker::new(auth, GEMINI_DECISIONS_DEFAULT_MODEL)?
+    ///     .with_extra_api_keys(vec![reserve_key], DEFAULT_QUOTA_COOLDOWN)?;
+    /// ```
+    ///
+    /// # Errors
+    /// [`LlmError::NotConfigured`] for a keyless gateway (it would start
+    /// sending credentials) or a blank key.
+    pub fn with_extra_api_keys(
+        mut self,
+        extra: Vec<SecretString>,
+        quota_cooldown: Duration,
+    ) -> LlmResult<Self> {
+        self.keys = self.keys.with_extra_keys(extra, quota_cooldown)?;
+        Ok(self)
+    }
+
+    /// Set the deadline for one search, every key it tries included; the
+    /// stage retains its own outer deadline.
     #[must_use]
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout = Duration::from_secs(secs);
@@ -269,29 +301,66 @@ impl GeminiDecisionsReranker {
         Ok((url, canonical))
     }
 
-    async fn execute(
+    /// Try the keys in `order` until one answers, a failure another key
+    /// cannot fix ends the search, or `deadline` passes.
+    async fn execute_rotating(
         &self,
-        bytes: Vec<u8>,
+        bytes: &[u8],
+        order: Vec<usize>,
         candidates: &[RerankCandidate],
+        deadline: Instant,
         reported_usage: &mut Option<Usage>,
     ) -> LlmResult<Vec<RerankScore>> {
+        let mut last_error = None;
+        for position in order {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let attempt = Attempt {
+                api_key: self.keys.api_key(position),
+                bytes: bytes.to_vec(),
+                timeout: remaining,
+            };
+            let failure = match self.execute(attempt, candidates, reported_usage).await {
+                Ok(scores) => return Ok(scores),
+                Err(failure) => failure,
+            };
+            let Some(kind) = failure.next_key_can_help else {
+                return Err(failure.error);
+            };
+            self.keys
+                .set_aside(position, kind, failure.error.retry_after());
+            last_error = Some(failure.error);
+        }
+        Err(last_error
+            .unwrap_or_else(|| invalid("Gemini Decisions deadline passed before any request")))
+    }
+
+    async fn execute(
+        &self,
+        attempt: Attempt<'_>,
+        candidates: &[RerankCandidate],
+        reported_usage: &mut Option<Usage>,
+    ) -> Result<Vec<RerankScore>, KeyAttemptFailure> {
         let (url, send_credentials) = self.destination()?;
-        let mut request = self.client.post(url).timeout(self.timeout);
-        if send_credentials && let Some(api_key) = &self.api_key {
+        let mut request = self.client.post(url).timeout(attempt.timeout);
+        if send_credentials && let Some(api_key) = attempt.api_key {
             request = request.header("x-goog-api-key", api_key.expose_secret());
         }
         let response = request
             .header("content-type", "application/json")
-            .body(bytes)
+            .body(attempt.bytes)
             .send()
             .await
-            .map_err(|_| invalid("Gemini Decisions transport failed"))?;
+            .map_err(|error| KeyAttemptFailure {
+                error: invalid("Gemini Decisions transport failed"),
+                // An attempt's timeout is what is left of the search deadline,
+                // so a timeout ends the search without blaming the key.
+                next_key_can_help: (!error.is_timeout()).then_some(KeyFailure::Unavailable),
+            })?;
         if !response.status().is_success() {
-            return Err(LlmError::Provider {
-                status: response.status().as_u16(),
-                body: "Gemini Decisions request failed".into(),
-                retry_after: None,
-            });
+            return Err(KeyAttemptFailure::from_failed_response(response).await);
         }
         let bytes = crate::response::response_bytes_limited(response, MAX_RESPONSE_BYTES)
             .await
@@ -309,13 +378,13 @@ impl GeminiDecisionsReranker {
             .and_then(|feedback| feedback.block_reason.as_deref())
             .is_some()
         {
-            return Err(invalid("Gemini Decisions prompt blocked"));
+            return Err(invalid("Gemini Decisions prompt blocked").into());
         }
         // Decode answers after the trusted usage envelope, so a blocked or
         // malformed answer still records valid reported usage.
         let answers: HashMap<String, Answer> = serde_json::from_value(response.answers)
             .map_err(|_| invalid("invalid Gemini Decisions answers"))?;
-        Self::scores(&answers, candidates)
+        Ok(Self::scores(&answers, candidates)?)
     }
 
     fn scores(
@@ -373,16 +442,78 @@ impl Reranker for GeminiDecisionsReranker {
             Some(scheduler) => Some(scheduler.acquire(LlmWorkload::Rerank, None).await),
             None => None,
         };
+        let deadline = Instant::now() + self.timeout;
         let mut recording = RerankRecording::start(self.health.as_ref());
         let result = async {
             let bytes = self.request(query, candidates)?;
+            let order = self.keys.attempt_order();
+            if order.is_empty() {
+                // Every key is sitting out a cooldown: send nothing, so the
+                // stage keeps the fused order without spending a key.
+                return Err(LlmError::CapacityBusy("Gemini Decisions API key"));
+            }
             recording.estimate_input(&bytes);
-            self.execute(bytes, candidates, &mut recording.reported_usage)
-                .await
+            self.execute_rotating(
+                &bytes,
+                order,
+                candidates,
+                deadline,
+                &mut recording.reported_usage,
+            )
+            .await
         }
         .await;
         recording.finish(&result);
         result
+    }
+}
+
+/// One request with one key, bounded by what is left of the search deadline.
+struct Attempt<'a> {
+    api_key: Option<&'a SecretString>,
+    bytes: Vec<u8>,
+    timeout: Duration,
+}
+
+/// One key's failed attempt: the redacted error, and why the next key could
+/// answer the same search (`None` ends the search).
+struct KeyAttemptFailure {
+    error: LlmError,
+    next_key_can_help: Option<KeyFailure>,
+}
+
+impl From<LlmError> for KeyAttemptFailure {
+    fn from(error: LlmError) -> Self {
+        Self {
+            error,
+            next_key_can_help: None,
+        }
+    }
+}
+
+impl KeyAttemptFailure {
+    /// Classify from the bounded, scrubbed body (quota markers, a refused
+    /// key) and keep only the status and retry hint (`Retry-After` or
+    /// Google's `RetryInfo`).
+    async fn from_failed_response(response: reqwest::Response) -> Self {
+        let scrubbed = crate::response::provider_error(response).await;
+        let next_key_can_help = KeyFailure::classify(&scrubbed);
+        let error = match scrubbed {
+            LlmError::Provider {
+                status,
+                retry_after,
+                ..
+            } => LlmError::Provider {
+                status,
+                body: FAILED_REQUEST_BODY.into(),
+                retry_after,
+            },
+            _ => invalid(FAILED_REQUEST_BODY),
+        };
+        Self {
+            error,
+            next_key_can_help,
+        }
     }
 }
 
@@ -638,5 +769,131 @@ mod tests {
             })
             .collect();
         assert!(adapter.request("q", &escaped_pool).is_err());
+    }
+
+    /// Built at run time so no key-shaped literal sits next to an API-key
+    /// header: gitleaks' `generic-api-key` rule flags that shape, and
+    /// `.gitleaks.toml` takes no new exemptions.
+    fn rotation_key(idx: usize) -> String {
+        format!("SYNTHETIC_ROTATION_KEY_{idx}")
+    }
+
+    fn rotating_gateway(origin: &str, keys: usize) -> GeminiDecisionsReranker {
+        let primary = ProviderAuth::optional_api_key_from_env(
+            "rerank_endpoint.api_key_env",
+            Some(SecretString::from(rotation_key(0))),
+        );
+        let extra = (1..keys)
+            .map(|idx| SecretString::from(rotation_key(idx)))
+            .collect();
+        GeminiDecisionsReranker::gateway(
+            primary,
+            DEFAULT_MODEL,
+            &format!("{origin}/v1beta/decisions"),
+        )
+        .unwrap()
+        .with_extra_api_keys(extra, Duration::from_secs(900))
+        .unwrap()
+    }
+
+    fn two_candidates() -> Vec<RerankCandidate> {
+        ["pv-a", "pv-b"]
+            .into_iter()
+            .map(|id| RerankCandidate {
+                id: id.into(),
+                title: "t".into(),
+                snippet: "s".into(),
+            })
+            .collect()
+    }
+
+    fn scored_body() -> serde_json::Value {
+        let answer = serde_json::json!({
+            "type": "score",
+            "score": 1.5,
+            "confidence": 0.8,
+            "probabilities": { "0": 0.1, "1": 0.4, "2": 0.4, "3": 0.1 }
+        });
+        serde_json::json!({ "answers": { "c1": answer, "c2": answer } })
+    }
+
+    async fn keys_sent(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| {
+                request
+                    .headers
+                    .get("x-goog-api-key")
+                    .map_or_else(String::new, |key| key.to_str().unwrap().to_owned())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn one_search_stops_trying_keys_once_its_deadline_passes() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).set_delay(Duration::from_millis(250)))
+            .mount(&server)
+            .await;
+        let mut adapter = rotating_gateway(&server.uri(), 3);
+        adapter.timeout = Duration::from_millis(400);
+
+        let started = Instant::now();
+        assert!(adapter.rerank("q", &two_candidates()).await.is_err());
+        let elapsed = started.elapsed();
+
+        // The first key answers 429 at 250 ms; the second gets the 150 ms left
+        // and times out; the third is never asked.
+        assert_eq!(keys_sent(&server).await, [rotation_key(0), rotation_key(1)]);
+        assert!(elapsed < Duration::from_millis(900), "took {elapsed:?}");
+        // Only the rate-limited key sits out: the one cut off by the search
+        // deadline is not blamed for it.
+        let next = adapter.keys.attempt_order();
+        assert!(!next.contains(&0) && next.contains(&1), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn a_set_aside_key_is_logged_by_position_and_never_by_value() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method},
+        };
+
+        let (log, _guard, _companion) = crate::test_log_capture::capture_info_logs();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("x-goog-api-key", rotation_key(0).as_str()))
+            .respond_with(ResponseTemplate::new(403).set_body_string(format!(
+                "Your API key {} was reported as leaked.",
+                rotation_key(0)
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(header("x-goog-api-key", rotation_key(1).as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(scored_body()))
+            .mount(&server)
+            .await;
+
+        let scores = rotating_gateway(&server.uri(), 2)
+            .rerank("q", &two_candidates())
+            .await
+            .unwrap();
+        assert_eq!(scores.len(), 2);
+
+        let text = log.text();
+        assert!(
+            text.contains("Gemini Decisions API key set aside")
+                && text.contains("key_position=0")
+                && text.contains("key-rejected"),
+            "{text}"
+        );
+        assert!(!text.contains("SYNTHETIC_ROTATION_KEY"), "{text}");
     }
 }

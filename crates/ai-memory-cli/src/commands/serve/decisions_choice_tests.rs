@@ -962,3 +962,99 @@ async fn gemini_decisions_model_is_ignored_with_a_warning_by_other_rerankers() {
         );
     }
 }
+
+const GEMINI_RESERVE_SENTINEL: &str = "SYNTHETIC_GEMINI_RESERVE_KEY_SENTINEL";
+
+fn gemini_gateway_with_listed_keys(url: &str, listed: &[&str]) -> Config {
+    Config {
+        gemini_decisions_api_key_envs: listed.iter().map(|name| (*name).to_string()).collect(),
+        runtime_env: RuntimeEnv::with_process_env_for_tests(&[
+            ("GATEWAY_TEST_KEY", GATEWAY_SENTINEL),
+            ("GEMINI_RESERVE_KEY", GEMINI_RESERVE_SENTINEL),
+        ])
+        .and_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        ..endpoint_config(
+            "gemini-decisions",
+            format!("{url}/v1beta/decisions"),
+            "gemini-decision-2",
+        )
+    }
+}
+
+/// Searches take turns across `rerank_endpoint.api_key_env` and the keys
+/// `gemini_decisions_api_key_envs` lists; `GEMINI_API_KEY` stays unsent.
+#[tokio::test]
+async fn gemini_decisions_gateway_takes_turns_across_the_listed_keys() {
+    let (url, seen) = gemini_decisions_responder().await;
+    let config = gemini_gateway_with_listed_keys(&url, &["GEMINI_RESERVE_KEY"]);
+    let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
+    let stage = setup.server.rerank_stage().unwrap();
+
+    for _ in 0..3 {
+        assert_eq!(rank(&stage).await, ["c", "b", "a"]);
+    }
+
+    let keys: Vec<Option<String>> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect();
+    let expected = [GATEWAY_SENTINEL, GEMINI_RESERVE_SENTINEL, GATEWAY_SENTINEL];
+    assert_eq!(keys, expected.map(|key| Some(key.to_owned())));
+}
+
+#[tokio::test]
+async fn gemini_decisions_listed_keys_refuse_startup_when_unset_or_without_a_primary() {
+    let unset = gemini_gateway_with_listed_keys(
+        "http://127.0.0.1:9",
+        &["GEMINI_RESERVE_KEY", "GEMINI_RESERVE_MISSING"],
+    );
+    let keyless_gateway = Config {
+        rerank_endpoint: crate::config::RerankEndpointSettings {
+            api_key_env: None,
+            ..unset.rerank_endpoint.clone()
+        },
+        ..gemini_gateway_with_listed_keys("http://127.0.0.1:9", &["GEMINI_RESERVE_KEY"])
+    };
+    let direct_unset = Config {
+        reranker: Some("gemini-decisions".into()),
+        gemini_decisions_api_key_envs: vec!["GEMINI_RESERVE_MISSING".into()],
+        runtime_env: RuntimeEnv::with_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        ..Config::default()
+    };
+    for (config, needle) in [
+        (unset, "GEMINI_RESERVE_MISSING"),
+        (
+            keyless_gateway,
+            "needs a primary Gemini Decisions credential",
+        ),
+        (direct_unset, "GEMINI_RESERVE_MISSING"),
+    ] {
+        let error = match configure(&config, fixture().await, &ProviderHealth::default()) {
+            Ok(_) => panic!("{needle}: startup must refuse"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains(needle), "{error}");
+        for secret in [GATEWAY_SENTINEL, GEMINI_RESERVE_SENTINEL, GEMINI_SENTINEL] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    let direct = Config {
+        gemini_decisions_api_key_envs: vec!["GEMINI_RESERVE_KEY".into()],
+        runtime_env: RuntimeEnv::with_process_env_for_tests(&[(
+            "GEMINI_RESERVE_KEY",
+            GEMINI_RESERVE_SENTINEL,
+        )])
+        .and_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        reranker: Some("gemini-decisions".into()),
+        ..Config::default()
+    };
+    let setup = configure(&direct, fixture().await, &ProviderHealth::default())
+        .expect("the direct path accepts listed keys next to GEMINI_API_KEY");
+    assert_eq!(
+        setup.server.rerank_stage().unwrap().reranker().name(),
+        "gemini-decisions"
+    );
+}

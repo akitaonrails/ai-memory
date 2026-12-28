@@ -844,6 +844,19 @@ pub struct Config {
     /// ahead of the page body prefix separated by a blank line. Set with
     /// `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
     pub rerank_candidate_window: bool,
+    /// `gemini_decisions_api_key_envs`: names of environment variables
+    /// holding extra Gemini API keys for `reranker = "gemini-decisions"`.
+    /// Searches take turns across the primary key (`GEMINI_API_KEY` /
+    /// `GOOGLE_API_KEY`, or `rerank_endpoint.api_key_env` on a gateway) and
+    /// these, one key per search, and a key that is rate-limited, out of
+    /// quota or refused hands the same search to the next key, then sits out
+    /// a cooldown, so one key that cannot answer no longer costs the search
+    /// its rerank. Each name is read once from the
+    /// environment snapshot `Config::load` takes; a missing or empty one
+    /// stops `serve`. Other rerankers ignore the list with a startup warning.
+    /// Empty (the default) keeps the single key. TOML only, no `AI_MEMORY_*`
+    /// equivalent.
+    pub gemini_decisions_api_key_envs: Vec<String>,
     /// Optional embedding provider (`openai`, `voyage`, `google` / `gemini`,
     /// or `openai-compat`).
     pub embedding_provider: Option<String>,
@@ -2075,6 +2088,7 @@ impl Default for Config {
             rerank_overfetch: ai_memory_llm::reranker::RERANK_OVERFETCH,
             rerank_candidate_chars: None,
             rerank_candidate_window: false,
+            gemini_decisions_api_key_envs: Vec::new(),
             embedding_provider: None,
             embedding_model: None,
             embedding_dim: None,
@@ -4414,7 +4428,9 @@ impl Config {
 
     /// How long any chain, the default or a workload's, skips a candidate
     /// that reported exhausted credit or quota.
-    fn llm_quota_cooldown(&self) -> std::time::Duration {
+    /// `llm_quota_cooldown_secs`: how long a credential that reported
+    /// exhausted credit or quota is skipped, for every keyed chain.
+    pub(crate) fn llm_quota_cooldown(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.llm_quota_cooldown_secs)
     }
 
@@ -4742,14 +4758,26 @@ impl Config {
         }
         self.embedding_fallback_api_key_envs
             .iter()
-            .map(|name| self.resolve_embedding_fallback_key(name))
+            .map(|name| self.resolve_listed_api_key("embedding_fallback_api_key_envs", name))
+            .collect()
+    }
+
+    /// The extra keys `gemini_decisions_api_key_envs` names, in declared
+    /// order, for the `gemini-decisions` reranker's key rotation.
+    ///
+    /// # Errors
+    /// Names a listed variable that is missing or empty.
+    pub fn gemini_decisions_api_keys(&self) -> LlmResult<Vec<SecretString>> {
+        self.gemini_decisions_api_key_envs
+            .iter()
+            .map(|name| self.resolve_listed_api_key("gemini_decisions_api_key_envs", name))
             .collect()
     }
 
     /// Read once from the environment snapshot taken by `Config::load`, like
     /// `[[llm_fallbacks]].api_key_env`; a listed name that resolves to
-    /// nothing fails startup instead of silently shortening the chain.
-    fn resolve_embedding_fallback_key(&self, name: &str) -> LlmResult<SecretString> {
+    /// nothing fails startup instead of silently shortening the list.
+    fn resolve_listed_api_key(&self, setting: &str, name: &str) -> LlmResult<SecretString> {
         let value = self
             .runtime_env
             .var_os(name)
@@ -4758,7 +4786,7 @@ impl Config {
             .map(|value| SecretString::from(value.to_string()))
             .ok_or_else(|| {
                 LlmError::NotConfigured(format!(
-                    "embedding_fallback_api_key_envs names {name}, but that environment \
+                    "{setting} names {name}, but that environment \
                      variable is missing or empty"
                 ))
             })
@@ -10346,6 +10374,67 @@ input_token_safety_margin = {margin}
         )
         .unwrap();
         assert!(unset.embedding_fallback_api_key_envs.is_empty());
+    }
+
+    #[test]
+    fn gemini_decisions_api_key_envs_parse_from_toml_and_resolve_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(&dd).unwrap();
+        let config_path = dd.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "reranker = \"gemini-decisions\"\n\
+             gemini_decisions_api_key_envs = [\"GEMINI_KEY_C\", \"GEMINI_KEY_B\"]\n",
+        )
+        .unwrap();
+        let runtime_env = RuntimeEnv::with_process_env_for_tests(&[
+            ("GEMINI_KEY_B", "key-b"),
+            ("GEMINI_KEY_C", "key-c"),
+        ]);
+        let cfg = Config::load_with_runtime_env(Some(&config_path), Some(dd), runtime_env).unwrap();
+        assert_eq!(
+            cfg.gemini_decisions_api_key_envs,
+            ["GEMINI_KEY_C", "GEMINI_KEY_B"]
+        );
+        let keys: Vec<String> = cfg
+            .gemini_decisions_api_keys()
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-c", "key-b"]);
+
+        let unset = Config::load_with_runtime_env(
+            None,
+            Some(tmp.path().join("other")),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert!(unset.gemini_decisions_api_keys().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gemini_decisions_api_key_env_that_is_unset_or_empty_names_the_variable() {
+        for (name, process_env) in [
+            ("GEMINI_KEY_MISSING", vec![("GEMINI_KEY_A", "key-a")]),
+            (
+                "GEMINI_KEY_EMPTY",
+                vec![("GEMINI_KEY_A", "key-a"), ("GEMINI_KEY_EMPTY", "  ")],
+            ),
+        ] {
+            let cfg = Config {
+                gemini_decisions_api_key_envs: vec!["GEMINI_KEY_A".into(), name.into()],
+                runtime_env: RuntimeEnv::with_process_env_for_tests(&process_env),
+                ..Config::default()
+            };
+            let err = cfg.gemini_decisions_api_keys().unwrap_err().to_string();
+            assert!(
+                err.contains("gemini_decisions_api_key_envs names") && err.contains(name),
+                "{err}"
+            );
+            assert!(!err.contains("key-a"), "{err}");
+        }
     }
 
     #[test]

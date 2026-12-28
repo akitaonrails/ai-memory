@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{header, method, path},
 };
 
 const SENTINEL: &str = "SYNTHETIC_GEMINI_CREDENTIAL_SENTINEL";
@@ -634,4 +634,257 @@ async fn unsafe_gateway_destinations_are_refused_before_transport() {
         .is_err()
     );
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+const ROTATION_KEYS: [&str; 3] = [
+    "SYNTHETIC_ROTATION_KEY_0",
+    "SYNTHETIC_ROTATION_KEY_1",
+    "SYNTHETIC_ROTATION_KEY_2",
+];
+/// A per-minute free-tier limit with Google's `RetryInfo` hint, shaped after
+/// the documented `429 RESOURCE_EXHAUSTED` error.
+const PER_MINUTE_LIMIT: &str = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/input_token_count","quotaId":"InputTokensPerModelPerMinute-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"32s"}]}}"#;
+const BAD_KEY_400: &str = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}"#;
+const BILLING_DISABLED_400: &str = r#"{"error":{"code":400,"message":"Billing is disabled for this project.","status":"FAILED_PRECONDITION"}}"#;
+const BAD_REQUEST_400: &str = r#"{"error":{"code":400,"message":"Invalid JSON payload received.","status":"INVALID_ARGUMENT"}}"#;
+
+/// A loopback gateway (which, unlike the direct loopback origin, receives
+/// credentials) with the primary key and `keys - 1` extra keys.
+fn rotating_gateway(server: &MockServer, keys: usize) -> GeminiDecisionsReranker {
+    GeminiDecisionsReranker::gateway(
+        gateway_auth(Some(ROTATION_KEYS[0])),
+        GEMINI_DECISIONS_DEFAULT_MODEL,
+        &format!("{}/v1beta/decisions", server.uri()),
+    )
+    .unwrap()
+    .with_extra_api_keys(
+        ROTATION_KEYS[1..keys]
+            .iter()
+            .map(|key| SecretString::from(*key))
+            .collect(),
+        Duration::from_secs(900),
+    )
+    .unwrap()
+}
+
+async fn answer_key(server: &MockServer, key: &str, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(header("x-goog-api-key", key))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+fn scored() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(scored_response())
+}
+
+fn failing(status: u16, body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body.to_owned(), "application/json")
+}
+
+async fn keys_sent(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .headers
+                .get("x-goog-api-key")
+                .map_or_else(String::new, |key| key.to_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn searches_take_turns_across_the_configured_keys() {
+    let server = MockServer::start().await;
+    mount(&server, scored_response()).await;
+    let adapter = rotating_gateway(&server, 3);
+
+    for _ in 0..6 {
+        adapter.rerank("q", &candidates()).await.unwrap();
+    }
+
+    let [k0, k1, k2] = ROTATION_KEYS;
+    assert_eq!(keys_sent(&server).await, [k0, k1, k2, k0, k1, k2]);
+}
+
+#[tokio::test]
+async fn a_rate_limited_key_hands_the_same_search_to_the_next_key_and_sits_out() {
+    let server = MockServer::start().await;
+    let [k0, k1, _] = ROTATION_KEYS;
+    answer_key(&server, k0, failing(429, PER_MINUTE_LIMIT)).await;
+    answer_key(&server, k1, scored()).await;
+    let adapter = rotating_gateway(&server, 2);
+
+    for _ in 0..3 {
+        let scores = adapter.rerank("q", &candidates()).await.unwrap();
+        assert!((scores[1].relevance - 0.9).abs() < 1e-6);
+    }
+
+    // The 429 moved the first search on; its 32 s RetryInfo keeps the key out.
+    assert_eq!(keys_sent(&server).await, [k0, k1, k1, k1]);
+}
+
+#[tokio::test]
+async fn a_refused_key_is_skipped_and_the_search_still_reranks() {
+    let [k0, k1, _] = ROTATION_KEYS;
+    for (status, body) in [
+        (401, "{}"),
+        (403, "{}"),
+        (400, BAD_KEY_400),
+        (400, BILLING_DISABLED_400),
+    ] {
+        let server = MockServer::start().await;
+        answer_key(&server, k0, failing(status, body)).await;
+        answer_key(&server, k1, scored()).await;
+        let adapter = rotating_gateway(&server, 2);
+
+        adapter.rerank("q", &candidates()).await.unwrap();
+        adapter.rerank("q", &candidates()).await.unwrap();
+
+        assert_eq!(keys_sent(&server).await, [k0, k1, k1], "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_error_moves_the_search_to_the_next_key() {
+    let server = MockServer::start().await;
+    let [k0, k1, _] = ROTATION_KEYS;
+    answer_key(&server, k0, failing(503, "{}")).await;
+    answer_key(&server, k1, scored()).await;
+
+    rotating_gateway(&server, 2)
+        .rerank("q", &candidates())
+        .await
+        .unwrap();
+
+    assert_eq!(keys_sent(&server).await, [k0, k1]);
+}
+
+#[tokio::test]
+async fn a_bad_request_ends_the_search_without_trying_another_key() {
+    let server = MockServer::start().await;
+    let [k0, k1, _] = ROTATION_KEYS;
+    answer_key(&server, k0, failing(400, BAD_REQUEST_400)).await;
+    answer_key(&server, k1, scored()).await;
+    let adapter = rotating_gateway(&server, 2);
+
+    let err = adapter.rerank("q", &candidates()).await.unwrap_err();
+    assert_eq!(err.http_status(), Some(400));
+    assert!(!format!("{err:?} {err}").contains("Invalid JSON payload"));
+    assert_eq!(keys_sent(&server).await, [k0]);
+
+    // The key was not set aside: the next turns still reach it.
+    adapter.rerank("q", &candidates()).await.unwrap();
+    assert!(adapter.rerank("q", &candidates()).await.is_err());
+    assert_eq!(keys_sent(&server).await, [k0, k1, k0]);
+}
+
+#[tokio::test]
+async fn every_key_failing_keeps_the_fused_order_then_sends_nothing_while_they_sit_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(failing(429, PER_MINUTE_LIMIT))
+        .mount(&server)
+        .await;
+    let stage = RerankStage::new(Arc::new(rotating_gateway(&server, 3)));
+
+    assert_eq!(
+        stage_order(&stage, Duration::from_secs(2)).await,
+        ["pv-7f3a", "pv-9c2e"]
+    );
+    assert_eq!(keys_sent(&server).await, ROTATION_KEYS);
+
+    // Every key is cooling down: the next search sends nothing.
+    assert_eq!(
+        stage_order(&stage, Duration::from_secs(2)).await,
+        ["pv-7f3a", "pv-9c2e"]
+    );
+    assert_eq!(keys_sent(&server).await.len(), 3);
+}
+
+#[tokio::test]
+async fn one_search_records_one_rerank_call_across_its_attempts() {
+    let server = MockServer::start().await;
+    let [k0, k1, _] = ROTATION_KEYS;
+    answer_key(&server, k0, failing(429, PER_MINUTE_LIMIT)).await;
+    answer_key(&server, k1, scored()).await;
+    let health = ProviderHealth::default();
+
+    rotating_gateway(&server, 2)
+        .with_health(health.clone())
+        .rerank("q", &candidates())
+        .await
+        .unwrap();
+
+    let stats = row(&health);
+    assert_eq!(
+        (
+            stats.calls,
+            stats.successes,
+            stats.errors,
+            stats.reported_input_tokens
+        ),
+        (1, 1, 0, 152)
+    );
+}
+
+#[tokio::test]
+async fn a_single_rate_limited_key_still_asks_on_every_search() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(failing(429, PER_MINUTE_LIMIT))
+        .mount(&server)
+        .await;
+    let adapter = reranker(&server);
+
+    for _ in 0..2 {
+        let err = adapter.rerank("q", &candidates()).await.unwrap_err();
+        assert_eq!(err.http_status(), Some(429));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(32)));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn direct_path_rotates_within_a_search_and_still_withholds_keys_from_loopback() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(failing(429, PER_MINUTE_LIMIT))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount(&server, scored_response()).await;
+    let adapter = reranker(&server)
+        .with_extra_api_keys(
+            vec![SecretString::from(ROTATION_KEYS[1])],
+            Duration::from_secs(900),
+        )
+        .unwrap();
+
+    adapter.rerank("q", &candidates()).await.unwrap();
+
+    assert_eq!(keys_sent(&server).await, ["", ""]);
+}
+
+#[tokio::test]
+async fn extra_keys_are_refused_on_a_keyless_gateway() {
+    let keyless = GeminiDecisionsReranker::gateway(
+        gateway_auth(None),
+        GEMINI_DECISIONS_DEFAULT_MODEL,
+        "http://127.0.0.1:8080/v1beta/decisions",
+    )
+    .unwrap();
+    assert!(
+        keyless
+            .with_extra_api_keys(
+                vec![SecretString::from(ROTATION_KEYS[1])],
+                Duration::from_secs(900)
+            )
+            .is_err()
+    );
 }

@@ -37,6 +37,18 @@ version in [`docs/changelog/`](docs/changelog/):
   covering all 3,524 messages), with regional tag folding (`tr-*`), web
   selector option (`Türkçe`), and Turkish confirmation/refusal words
   (`e`/`evet`, `h`/`hayır`/`hayir`/`iptal`). (#3429)
+- Added `gemini_decisions_api_key_envs`, a list of environment variables with
+  extra Gemini API keys for `reranker = "gemini-decisions"`, on the direct path
+  and through a `[rerank_endpoint]` gateway. Searches take turns across the
+  primary key and the listed ones. When a key is rate-limited (`429`), out of
+  quota, refused (`401`, `403`, or a `400` naming an invalid key or
+  `FAILED_PRECONDITION`) or fails with a `5xx`, the same search moves to the
+  next key within `rerank_timeout_secs`, so one key that cannot answer no longer
+  costs the search its rerank. The failed key then sits out for the provider's
+  retry hint (at least 30 s), or for `llm_quota_cooldown_secs` when it is out of
+  quota or refused, and a search finding every key sitting out keeps the fused
+  order without a request. Any other `400` still keeps the fused order at once.
+  The list is empty by default, and one key behaves as before. (#3384)
 - Added `[run] launch_probe_timeout_ms` (env
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to

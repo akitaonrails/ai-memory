@@ -435,6 +435,32 @@ which use no API key, and also when `embedding_provider` is unset, because the
 keyless local default would otherwise run and ignore the keys. The list lives
 in `config.toml`, like the other fallback lists. The server log names a key only by its position, never by its value.
 
+## Gemini Decisions API key failover
+
+Issue: #3384
+
+`reranker = "gemini-decisions"` also has no provider chain, so a key that is
+rate-limited, out of quota, refused or failing costs a search its rerank.
+`gemini_decisions_api_key_envs` lists environment variables with extra API keys
+that take over those searches, after the primary one (`GEMINI_API_KEY` /
+`GOOGLE_API_KEY`, or `rerank_endpoint.api_key_env` on a gateway):
+
+```toml
+reranker = "gemini-decisions"
+gemini_decisions_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+Unlike the embedding fallback, the keys take turns: search *n* starts at live
+key *n* and tries the others in order. A `429`, exhausted quota, a refused key
+or project (`401`, `403`, or a `400` naming an invalid key or
+`FAILED_PRECONDITION`), a `5xx` or a transport error moves the same search to
+the next key within `rerank_timeout_secs`, and that key sits out for the retry
+hint (at least 30 seconds) or `llm_quota_cooldown_secs`. Any other `400` keeps
+the fused order at once. When every key is sitting out, the search sends nothing
+and keeps the fused order. One key behaves as before. The cooldown rules are the
+embedding fallback's (`EmbeddingKeyFallback`), the log names a key only by its
+position, and the full behavior is in [`llm-providers.md`](llm-providers.md).
+
 ## Health reporting
 
 `ProviderHealth` preserves the global LLM role and its candidate list.

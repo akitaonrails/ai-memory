@@ -438,6 +438,33 @@ definido, porque o padrão local sem chave rodaria e ignoraria as chaves. A list
 fallback. O log do servidor identifica uma chave só pela posição, nunca pelo
 valor.
 
+## Failover de chaves de API do Gemini Decisions
+
+Issue: #3384
+
+`reranker = "gemini-decisions"` também não tem cadeia de provedores, então uma
+chave limitada, sem cota, recusada ou falhando faz a busca perder o rerank.
+`gemini_decisions_api_key_envs` lista variáveis de ambiente com chaves de API
+extras que assumem essas buscas, depois da principal (`GEMINI_API_KEY` /
+`GOOGLE_API_KEY`, ou `rerank_endpoint.api_key_env` num gateway):
+
+```toml
+reranker = "gemini-decisions"
+gemini_decisions_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+Diferente do fallback dos embeddings, as chaves se revezam: a busca *n* começa
+na chave viva *n* e tenta as outras em ordem. Um `429`, cota esgotada, chave ou
+projeto recusado (`401`, `403`, ou um `400` que aponta chave inválida ou
+`FAILED_PRECONDITION`), um `5xx` ou erro de transporte passa a mesma busca para
+a chave seguinte dentro de `rerank_timeout_secs`, e essa chave fica de fora pela
+dica de nova tentativa (no mínimo 30 segundos) ou por `llm_quota_cooldown_secs`.
+Qualquer outro `400` mantém a ordem fundida na hora. Com todas as chaves de
+fora, a busca não envia nada e mantém a ordem fundida. Uma chave só se comporta
+como antes. As regras de espera são as do fallback dos embeddings
+(`EmbeddingKeyFallback`), o log identifica a chave só pela posição, e o
+comportamento completo está em [`llm-providers.md`](llm-providers.md).
+
 ## Relatório de integridade
 
 `ProviderHealth` preserva o papel global de LLM e sua lista de candidatos.
