@@ -2962,6 +2962,38 @@ fn snapshot(root: &std::path::Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[tokio::test]
+async fn git_hints_keep_the_destination_literal_for_exports_and_deletes() {
+    // Quoting protects the brackets from the shell, but Git itself can
+    // also match wiki[1]/decisions/db.md against wiki1/decisions/db.md.
+    let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+    let (_tmp, dest) = temp_dest();
+    let dest = dest.with_file_name("wiki[1]");
+    let mut args = check_args(addr, &dest, &[]);
+    args[0] = "export".into();
+    args[1] = "--apply".into();
+    let (code, export) = wikisync(args.clone(), vec![]).await;
+    assert_eq!(code, 0, "{export}");
+
+    fixture.remove("decisions/db.md");
+    args[0] = "sync".into();
+    args.push("--propagate-deletes".into());
+    let (code, sync) = wikisync(args, vec![]).await;
+    assert_eq!(code, 0, "{sync}");
+
+    let path = dest.to_str().unwrap();
+    let quote = ai_memory_wikisync::paths::posix_shell_quote;
+    let add = format!("git --literal-pathspecs add -- {}", quote(path));
+    let rm = format!(
+        "git --literal-pathspecs rm --quiet --ignore-unmatch -- {}",
+        quote(&format!("{path}/decisions/db.md"))
+    );
+    assert!(
+        export.contains(&add) && sync.contains(&rm),
+        "{export}\n{sync}"
+    );
+}
+
+#[tokio::test]
 async fn sync_check_exit_codes_and_writes_nothing() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();

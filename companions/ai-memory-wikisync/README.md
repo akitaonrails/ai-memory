@@ -63,7 +63,9 @@ ai-memory-wikisync sync ... --apply --propagate-deletes
   The tool never runs git, never commits, and never pushes. The printed
   commands are quoted for a POSIX shell (`/bin/sh`, or Git Bash on Windows),
   so a `--dest` containing spaces or an apostrophe stays a single argument
-  when copied.
+  when copied. The suggested `git add` and `git rm` commands use
+  `--literal-pathspecs` so Git treats a directory like `wiki[1]` literally
+  and leaves a neighboring `wiki1` alone.
 - `--include FAMILY` is a strict, explicit allowlist of top-level wiki
   families: a directory (`_rules`, `decisions`, …) or the exact filename of a
   top-level Markdown page (`--include roadmap.md` selects `roadmap.md`;
