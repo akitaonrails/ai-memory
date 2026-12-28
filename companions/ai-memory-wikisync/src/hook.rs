@@ -80,24 +80,26 @@ fn quote(arg: &str) -> Result<String> {
     Ok(format!("'{}'", arg.replace('\'', r"'\''")))
 }
 
+/// Shell quoting keeps the value together, but the CLI can still read a
+/// leading dash as another option unless the value follows an equals sign.
+fn option(flag: &str, value: &str) -> Result<String> {
+    let separator = if value.starts_with('-') { "=" } else { " " };
+    Ok(format!("{flag}{separator}{}", quote(value)?))
+}
+
 /// The marked block, ending in a newline.
 fn render_block(spec: &HookSpec, dest_arg: &str) -> Result<String> {
     let families = sync::validate_allowlist(&spec.include)?;
-    let mut args: Vec<String> = vec![
-        "--workspace".into(),
-        quote(&spec.workspace)?,
-        "--project".into(),
-        quote(&spec.project)?,
-        "--dest".into(),
-        quote(dest_arg)?,
+    let mut args = vec![
+        option("--workspace", &spec.workspace)?,
+        option("--project", &spec.project)?,
+        option("--dest", dest_arg)?,
     ];
     for family in &families {
-        args.push("--include".into());
-        args.push(quote(family)?);
+        args.push(option("--include", family)?);
     }
     if let Some(server) = &spec.server {
-        args.push("--server".into());
-        args.push(quote(server)?);
+        args.push(option("--server", server)?);
     }
     if spec.on_merge == OnMerge::Apply {
         args.push("--apply".into());
@@ -436,6 +438,25 @@ mod tests {
         assert!(quote("a\nb").is_err());
         assert!(quote("a\0b").is_err());
         assert!(quote("a\rb").is_err());
+    }
+
+    #[test]
+    fn leading_dashes_stay_attached_to_their_options() {
+        let (_tmp, root) = repo();
+        let mut args = install_args(&root.join("-team's wiki"));
+        args.spec.workspace = "-demo".into();
+        args.spec.project = "--apply".into();
+        args.spec.include.push("-notes".into());
+        install(&args).unwrap();
+
+        let hook = fs::read_to_string(hook_of(&root)).unwrap();
+        assert!(
+            hook.contains(concat!(
+                "--workspace='-demo' --project='--apply' ",
+                r"--dest='-team'\''s wiki' --include 'decisions' --include='-notes'"
+            )),
+            "{hook}"
+        );
     }
 
     #[test]
