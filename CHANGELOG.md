@@ -13,6 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `consolidate-backfill` to preview existing rule-based session
+  summaries and queue selected IDs for LLM consolidation. (#3388)
 - Added `[run] launch_probe_timeout_ms` (env
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to

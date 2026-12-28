@@ -18,6 +18,7 @@ on a homelab box where mistakes are harder to undo.
 | `move-project --confirm` | ✅ yes | source only in the merge case (a `Reject`-policy `purge_project` webhook can still abort the source teardown leaving everything intact) | no | Fresh destination → lossless **true move** (re-stamp `workspace_id`, keep `project_id`, rename the dir): sessions/observations/handoffs + history all survive. Destination with a same-named project → **copy+purge merge**: only latest pages migrate.  An existing same-named destination project makes this a **copy+purge merge**, which deletes the source's sessions, observations, handoffs and older page versions: it now needs `--allow-lossy-merge` as well, and without it the server answers `409` naming the counts it would discard (#1713). |
 | `merge-project [--confirm]` | ✅ yes | no | no | Same-workspace, lossless identity repair. The default is a writer-transaction dry run. `--confirm` re-stamps every history-bearing row and removes the source only after the target files are installed; open sessions and live managed runs refuse. Same-path bodies are appended into a new stale-flagged target version while both histories remain reachable. |
 | `move-session <id> --to --confirm` | ✅ yes | no | yes (move it back) | Re-stamps one session (or every session touching `--from-project`) into another project: `sessions`, `observations`, its `handoffs`, consolidation jobs and map-reduce checkpoints, auto-improve runs/claims, profile prompt candidates, ingest keys, its `retrieval_history` rows and its `sessions/<id>.md` page (along with its page feedback, query signals, entity links, and resolved page links under `--pages move`), one transaction per session; the page file moves with it (`--pages move`, default) or is retired for regeneration. Without `--confirm` it is a real dry run (rolled back). Refuses with `409` an open session or a pending consolidation job unless `--force`. |
+| [`consolidate-backfill`](#consolidate-backfill) | ✅ yes | queues confirmed session IDs | no | Preview is read-only. Confirmed work can send session data to the configured LLM. |
 | `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ yes | writes rule-based `sessions/<id>.md` pages, their session summary pointers and observation watermarks | no (a later consolidation or end replaces the pointer; raw capture stays until the forget sweep) | Preview by default: a bounded, read-only selection. Only `--confirm` writes, one per-session CAS; sessions whose capture, page or eligibility changed after selection are skipped. Root-only in multi-user mode. |
 | `repair-backfill-timestamps --project --confirm` | ✅ yes | no | yes, if the operator kept the audit row or the CLI's before/after report (nothing else) | Corrects `sessions.started_at`/`ended_at` for sessions an older `backfill` imported before it carried the transcript's own event time. The CLI reads the operator's local transcripts read-only and posts candidate `(session_id, started_at, ended_at)` tuples to `POST /admin/repair-session-times`, which validates each one against `(workspace, project)` (a candidate outside that scope is `not_found` and untouched), only rewrites a row whose `started_at` postdates the candidate's own end (`not_flattened` otherwise, so a correctly hook-captured session or a re-run is a no-op), refuses negative/inverted/future-dated times, and never assigns an end time to a session still open. Without `--confirm` the server validates and reports inside a rolled-back transaction, so it is a real dry run; a confirmed run writes one `audit_log` row per request with the before/after times. Touches only the two timestamp columns of rows already in scope; `observations` and pages (including the session's own page frontmatter) are untouched. |
 | `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball of the SQLite snapshot and wiki tree. The database stays writable, but hooks can wait for ledger appends during staging. |
@@ -1253,6 +1254,31 @@ per-session receipts (`agent_message_receipts`) go with it. A receipt also
 leaves with its session (`purge-session`) and with its message under
 `message purge` and `purge-project`; `merge-project` carries receipts along
 with their messages.
+
+### `consolidate-backfill`
+
+If you enabled an LLM after capturing sessions, you can review one project's
+rule-based summaries and choose which sessions to consolidate. Run as root
+against a running server. Previewing returns only IDs and a count, oldest
+first. It makes no provider calls.
+
+```bash
+ai-memory consolidate-backfill --workspace default --project demo --min-observations 8 --limit 20
+# Replace UUID with an ID you reviewed. Repeat --confirm UUID to select more.
+ai-memory consolidate-backfill --workspace default --project demo --confirm UUID
+```
+
+Confirmation lets the worker send session evidence to the configured
+consolidation provider and write a new summary version. Provider charges may
+apply. The JSON count on confirmation measures queued sessions. Check
+`ai-memory status --json` for queue progress.
+
+The minimum defaults to 8 retained observations and must be positive.
+The limit defaults to 20 and ranges from 1 to 100. Use the same settings
+when confirming. The server rechecks each ID and skips open or purged
+sessions, changed observation counts, pinned, expired or replaced pages, and
+sessions with any existing queue history. It never substitutes another ID.
+Use `backfill-session-summaries` below for sessions missing a summary.
 
 ### `backfill-session-summaries`
 

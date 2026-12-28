@@ -30,6 +30,7 @@
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
 //! - `POST /admin/messages/purge` — delete finished (claimed or cancelled)
 //!   agent messages older than a cutoff; a preview unless `confirm` is set.
+//! - `POST /admin/sessions/consolidate-backfill` — queue selected heuristic summaries.
 //! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
@@ -828,6 +829,10 @@ pub fn admin_router_with_token_tool_retention(
         .route(
             "/admin/sessions/backfill-summaries",
             post(handle_session_summary_backfill),
+        )
+        .route(
+            "/admin/sessions/consolidate-backfill",
+            post(handle_consolidate_backfill),
         )
         .route("/admin/rename-project", post(handle_rename_project))
         .route(
@@ -5135,6 +5140,69 @@ pub struct PurgeSessionReport {
     /// was touched, no admission webhook ran, and no audit row was written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+}
+
+/// Preview a project or enqueue only the session IDs explicitly confirmed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidateBackfillRequest {
+    /// Exact workspace name.
+    pub workspace: String,
+    /// Exact project name.
+    pub project: String,
+    /// Minimum retained observation count.
+    pub min_observations: u32,
+    /// Maximum batch size (1 to 100).
+    pub limit: u32,
+    /// Empty for preview. Rechecked at enqueue time.
+    #[serde(default)]
+    pub confirm: Vec<SessionId>,
+}
+
+async fn handle_consolidate_backfill(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<ConsolidateBackfillRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if req.workspace.trim().is_empty()
+        || req.project.trim().is_empty()
+        || !(1..=100).contains(&req.limit)
+        || req.min_observations == 0
+        || req.confirm.len() > req.limit as usize
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({"error":"expected a workspace, project, positive min_observations and at most limit (1..100) IDs"}),
+            ),
+        ));
+    }
+    let (ws, project) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
+    let preview = req.confirm.is_empty();
+    let ids = if preview {
+        state
+            .reader
+            .heuristic_consolidation_candidates(ws, project, req.min_observations, req.limit)
+            .await
+    } else {
+        if state
+            .llm_providers
+            .get(LlmWorkload::Consolidation)
+            .is_none()
+        {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"no consolidation provider configured"})),
+            ));
+        }
+        state
+            .writer
+            .enqueue_heuristic(ws, project, req.min_observations, req.confirm)
+            .await
+    }
+    .map_err(|_| internal_err("could not select heuristic summaries"))?;
+    Ok(Json(
+        serde_json::json!({"preview":preview,"count":ids.len(),"session_ids":ids}),
+    ))
 }
 
 /// Request for `POST /admin/sessions/backfill-summaries`.
@@ -18119,6 +18187,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consolidate_backfill_previews_without_a_provider_and_refuses_writes() {
+        let (tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let (_, _, ids) = seed_summary_backfill_cursor_fixture(&store, 1).await;
+        let (status, _) = admin_call(
+            &router,
+            "POST",
+            BACKFILL_ROUTE,
+            "root-token",
+            Some(serde_json::json!({"ended_before_days": 30, "confirm": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let post = |body| {
+            admin_call(
+                &router,
+                "POST",
+                "/admin/sessions/consolidate-backfill",
+                "root-token",
+                Some(body),
+            )
+        };
+        let mut body = serde_json::json!({"workspace":"default","project":"backfill","min_observations":1,"limit":1});
+        let (status, preview) = post(body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            preview,
+            serde_json::json!({"preview":true,"count":1,"session_ids":ids})
+        );
+        body["confirm"] = serde_json::json!(ids);
+        assert_eq!(post(body.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let configured = admin_router(admin_state_for_store_with_llm(
+            &tmp,
+            &store,
+            wiki,
+            Some(Arc::new(FakeAutoImproveLlm)),
+        ));
+        for expected in [1, 0] {
+            let (status, result) = admin_call(
+                &configured,
+                "POST",
+                "/admin/sessions/consolidate-backfill",
+                "root-token",
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["preview"], false);
+            assert_eq!(result["count"], expected);
+        }
+        body["limit"] = 0.into();
+        assert_eq!(post(body).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn summary_backfill_cursor_crosses_a_full_lifecycle_batch_with_tied_times() {
         let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
         let (ws, proj, ids) = seed_summary_backfill_cursor_fixture(&store, 23).await;
@@ -18721,6 +18844,11 @@ mod tests {
                 "POST",
                 "/admin/purge-project",
                 serde_json::json!({"workspace": "default", "project": "scratch", "confirm": true}),
+            ),
+            (
+                "POST",
+                "/admin/sessions/consolidate-backfill",
+                serde_json::json!({"workspace":"default","project":"scratch","min_observations":1,"limit":1}),
             ),
             (
                 "POST",

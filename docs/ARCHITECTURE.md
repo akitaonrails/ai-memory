@@ -1258,6 +1258,7 @@ purge-project               rename-project       move-project
 merge-project               move-session          uninstall
 upgrade                     auth                  user
 completions                 handoffs             purge-session
+consolidate-backfill
 backfill-session-summaries
 compact                     api-key              export-okf
 message                     doctor               backfill

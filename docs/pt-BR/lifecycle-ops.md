@@ -18,6 +18,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `move-project --confirm` | ✅ sim | origem apenas no caso de mesclagem (um webhook `purge_project` com política `Reject` ainda pode abortar a desmontagem de origem deixando tudo intacto) | não | Destino novo → **movimentação real** sem perdas (recarimbar `workspace_id`, manter `project_id`, renomear o diretório): sessões/observações/handoffs + histórico sobrevivem. Destino com um projeto de mesmo nome → **mesclagem com cópia e expurgo (copy+purge merge)**: apenas as páginas mais recentes migram. Um projeto de destino existente com o mesmo nome torna isso uma **mesclagem com cópia e expurgo**, o que exclui as sessões, observações, handoffs e versões de página mais antigas da origem: agora também precisa de `--allow-lossy-merge`, e sem ele o servidor responde `409` nomeando as contagens que descartaria (#1713). |
 | `merge-project [--confirm]` | ✅ sim | não | não | Reparação de identidade sem perdas no mesmo espaço de trabalho. O padrão é uma simulação (dry run) na transação do escritor. `--confirm` recarimba cada linha que carrega histórico e remove a origem somente após os arquivos de destino serem instalados; sessões abertas e execuções gerenciadas ativas recusam. Corpos no mesmo caminho são anexados em uma nova versão de destino sinalizada como obsoleta (stale) enquanto ambos os históricos permanecem acessíveis. |
 | `move-session <id> --to --confirm` | ✅ sim | não | sim (mover de volta) | Recarimba uma sessão (ou cada sessão que toca `--from-project`) em outro projeto: `sessions`, `observations`, seus `handoffs`, tarefas de consolidação e checkpoints de map-reduce, execuções/reivindicações de auto-aprimoramento, candidatos a prompt de perfil, chaves de ingestão, suas linhas de `retrieval_history` e sua página `sessions/<id>.md` (junto com feedback de página, sinais de consulta, links de entidades e links de páginas resolvidos sob `--pages move`), uma transação por sessão; o arquivo da página move-se com ela (`--pages move`, padrão) ou é aposentado para regeneração. Sem `--confirm`, é uma simulação real (com rollback). Recusa com `409` uma sessão aberta ou uma tarefa de consolidação pendente, a menos que `--force` seja usado. |
+| [`consolidate-backfill`](#consolidate-backfill) | ✅ sim | enfileira os IDs confirmados | não | A prévia só lê. A confirmação pode enviar dados das sessões ao LLM configurado. |
 | `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ sim | grava páginas `sessions/<id>.md` determinísticas, os ponteiros de resumo das sessões e os watermarks de observações | não (uma consolidação ou término posterior substitui o ponteiro; a captura bruta só sai na varredura de esquecimento) | Prévia por padrão: seleção limitada e somente leitura. Só `--confirm` grava, com um CAS por sessão; sessões cuja captura, página ou elegibilidade mudou após a seleção são ignoradas. Exclusiva para root com múltiplos usuários. |
 | `repair-backfill-timestamps --project --confirm` | ✅ sim | não | sim, se o operador manteve a linha de auditoria ou o relatório de antes/depois da CLI (nada mais) | Corrige `sessions.started_at`/`ended_at` para sessões que um `backfill` mais antigo importou antes de carregar o horário do próprio evento da transcrição. A CLI lê as transcrições locais do operador em modo somente leitura e envia tuplas candidatas `(session_id, started_at, ended_at)` para `POST /admin/repair-session-times`, que valida cada uma contra `(workspace, project)` (um candidato fora desse escopo é `not_found` e não é tocado), só reescreve uma linha cujo `started_at` seja posterior ao próprio término do candidato (`not_flattened` caso contrário, portanto, uma sessão capturada corretamente por hook ou uma reexecução é uma não-operação), recusa horários negativos/invertidos/com datas futuras e nunca atribui um horário de término a uma sessão ainda aberta. Sem `--confirm`, o servidor valida e relata dentro de uma transação revertida (rollback), portanto é uma simulação real; uma execução confirmada grava uma linha em `audit_log` por solicitação com os horários de antes/depois. Toca apenas nas duas colunas de timestamp de linhas já no escopo; `observations` e páginas (incluindo o frontmatter da própria página da sessão) não são tocadas. |
 | `backup --to` | ✅ sim | não | n/a | Transmite um tarball compactado com gzip a partir do `sqlite3 .backup` online do servidor mais a árvore da wiki. Seguro junto ao escritor ativo. |
@@ -1233,6 +1234,31 @@ retiraram, e os recibos por sessão (`agent_message_receipts`) vão junto. Um
 recibo também sai com sua sessão (`purge-session`) e com sua mensagem no
 `message purge` e no `purge-project`; o `merge-project` leva os recibos junto
 com as mensagens.
+
+### `consolidate-backfill`
+
+Se você ativou um LLM depois de capturar sessões, pode consultar os resumos
+gerados por regras e escolher quais sessões consolidar. Use a credencial
+raiz com o servidor em execução. A prévia retorna somente a contagem e os
+IDs, dos mais antigos aos mais recentes, sem chamar o provedor.
+
+```bash
+ai-memory consolidate-backfill --workspace default --project demo --min-observations 8 --limit 20
+# Substitua UUID pelo ID revisado. Repita --confirm UUID para incluir mais sessões.
+ai-memory consolidate-backfill --workspace default --project demo --confirm UUID
+```
+
+Ao confirmar, você autoriza o envio de dados da sessão ao provedor de
+consolidação e a gravação de uma nova versão do resumo. O provedor pode
+cobrar pelo uso. A contagem no JSON indica quantas sessões entraram na fila.
+Acompanhe o andamento com `ai-memory status --json`.
+
+O mínimo de observações retidas é 8 por padrão e deve ser positivo. O limite
+padrão é 20 e aceita valores de 1 a 100. Use os mesmos parâmetros ao confirmar.
+O servidor verifica cada ID novamente e ignora sessões abertas ou expurgadas,
+contagens alteradas, páginas fixadas, expiradas ou substituídas e sessões que
+já passaram pela fila. Nenhum outro ID entra no lugar delas. Para sessões sem
+resumo, use `backfill-session-summaries`, descrito a seguir.
 
 ### `backfill-session-summaries`
 
