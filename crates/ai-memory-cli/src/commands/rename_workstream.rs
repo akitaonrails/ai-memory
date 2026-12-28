@@ -8,6 +8,7 @@ use super::show::terminal_text;
 use crate::cli::RenameWorkstreamArgs;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, post_json};
+use crate::terminal::{out, outln};
 
 /// Retitle one workstream selectable from this checkout.
 pub async fn run(config: &Config, args: RenameWorkstreamArgs) -> Result<()> {
@@ -59,10 +60,10 @@ pub async fn run(config: &Config, args: RenameWorkstreamArgs) -> Result<()> {
     )
     .await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&renamed)?);
+        outln!("{}", serde_json::to_string_pretty(&renamed)?)?;
         return Ok(());
     }
-    print!("{}", render_human(&config.i18n, &renamed));
+    out!("{}", render_human(i18n, &renamed))?;
     Ok(())
 }
 
