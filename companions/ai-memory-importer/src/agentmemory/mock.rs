@@ -46,6 +46,8 @@ pub(crate) struct MockState {
     pub(crate) batch: bool,
     pub(crate) batch_calls: usize,
     pub(crate) hook_batches: Vec<Value>,
+    /// Answer HTTP 500 to the next `/hook/batch` request without recording it.
+    pub(crate) fail_hook_batch: bool,
     next_id: usize,
 }
 
@@ -108,6 +110,10 @@ fn handle(state: &Mutex<MockState>, path: &str, body: &[u8]) -> (&'static str, V
     state.requests.push(path.to_owned());
     let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if path.starts_with("/hook/batch") {
+        if state.fail_hook_batch {
+            state.fail_hook_batch = false;
+            return ("500 Internal Server Error", json!({"accepted": 0}));
+        }
         let accepted = request.as_array().map_or(0, Vec::len);
         state.hook_batches.push(request);
         return ("200 OK", json!({"accepted": accepted}));

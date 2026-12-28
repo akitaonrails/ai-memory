@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Printed the source session id through `display_session_id` in the
+  `ai-memory-importer` agentmemory replay failure message, as the plan
+  output already does, so a long id is bounded to 64 characters plus `...`.
+  The raw id could make the error line arbitrarily long. (#0000)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

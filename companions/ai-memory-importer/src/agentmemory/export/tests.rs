@@ -588,3 +588,33 @@ async fn a_partial_export_page_needs_allow_partial() {
     partial.allow_partial = true;
     run(partial).await.unwrap();
 }
+
+/// A failed `/hook/batch` names the session through `display_session_id`,
+/// like the plan print: a long source id is bounded.
+#[tokio::test]
+async fn a_failed_hook_batch_names_the_session_bounded() {
+    let long_id = format!("ses_{}", "x".repeat(100));
+    let mut export = fixture_export();
+    export["sessions"].as_array_mut().unwrap().push(json!({
+        "id": long_id, "project": "api", "cwd": "/work/acme/api", "startedAt": "2026-03-04T10:00:00.000Z",
+        "status": "completed", "observationCount": 1
+    }));
+    export["observations"] = json!({
+        long_id.as_str(): [
+            {"id": "obs_long", "sessionId": long_id, "timestamp": "2026-03-04T10:20:00.000Z", "type": "edit",
+             "title": "Bounded the queue", "facts": [], "narrative": "Set a bound.",
+             "concepts": [], "files": [], "importance": 6}
+        ]
+    });
+    let fixture = fixture_files(&export, &fixture_mapping());
+    let server = MockServer::start(&[]);
+    server.state().fail_hook_batch = true;
+    let mut replay = args(&fixture, &server.url);
+    replay.replay_observations = true;
+    let error = run(replay).await.unwrap_err().to_string();
+    assert!(error.contains("returned HTTP 500"), "{error}");
+    let expected = display_session_id(&long_id);
+    assert!(error.contains(&expected), "{error}");
+    assert!(expected.ends_with("...") && expected.chars().count() <= 67);
+    assert!(!error.contains(&"x".repeat(70)), "unbounded id: {error}");
+}
