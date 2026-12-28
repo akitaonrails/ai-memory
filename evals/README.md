@@ -376,6 +376,11 @@ The evaluator applies `--question-id`, then `--sample`, excludes abstention
 questions, and finally applies `--stratify`. If no questions remain, it exits
 with an error before starting a server or writing a report.
 
+Each `--ks` cutoff must be positive. Server runs, including A/B comparisons,
+accept values up to 100 because `memory_query` returns at most 100 hits.
+Raw-RAG limits cutoffs to `--raw-rag-top-k`. The grep baseline ranks the
+whole haystack and has no upper limit.
+
 The dataset (278 MB) is NOT committed; it downloads to
 `evals/datasets/` (gitignored) with a pinned sha256 that fails loudly
 on upstream drift.

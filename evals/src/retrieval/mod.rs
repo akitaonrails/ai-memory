@@ -111,7 +111,8 @@ pub struct RetrievalArgs {
     #[arg(long)]
     reachability: bool,
 
-    /// Cutoffs for hit@k / recall@k / recall-all@k.
+    /// Positive cutoffs for hit@k / recall@k / recall-all@k. The server
+    /// supports up to 100 hits and Raw-RAG uses --raw-rag-top-k.
     #[arg(long, value_delimiter = ',', default_values_t = vec![1, 3, 5, 10])]
     ks: Vec<usize>,
 
@@ -521,6 +522,14 @@ fn parse_query_args(
 }
 
 pub async fn run(args: RetrievalArgs) -> Result<()> {
+    if args.ks.is_empty() || args.ks.contains(&0) {
+        bail!("--ks must be a nonempty list of positive cutoffs");
+    }
+    // memory_query silently clamps the requested limit to 100. A report
+    // labeled hit@150 would still only have the first 100 hits to score.
+    if args.engine == Engine::Server && args.ks.iter().any(|&k| k > 100) {
+        bail!("server --ks must be within 1..=100, the memory_query result limit");
+    }
     if args.engine != Engine::RawRag && !args.raw_rag.is_default() {
         bail!("--raw-rag-* options require --engine raw-rag");
     }

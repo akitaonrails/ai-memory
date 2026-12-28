@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed `ai-memory-eval retrieval` reporting scores for cutoffs the server
+  could never reach. Server runs now reject `--ks` values above 100, and
+  all engines reject zero.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
