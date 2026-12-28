@@ -257,8 +257,8 @@ fn scope_relative_link<'a>(
 
 /// Convert `[[target]]` / `[[target|label]]` spans into `[label](href)`
 /// markdown links, skipping code (fenced and indented code blocks and
-/// inline-code spans) and raw HTML blocks. Targets that aren't internal pages (external
-/// schemes, traversal, empty) are left as literal `[[…]]`.
+/// inline-code spans), raw HTML blocks and comments. External schemes,
+/// traversal and empty targets stay as literal `[[…]]`.
 ///
 /// What counts as code is what the renderer's own parser reads as code,
 /// not a guess from indentation: four spaces open a code block only where
@@ -282,9 +282,9 @@ fn preprocess_wikilinks(body: &str, workspace: &str, project: &str) -> String {
 }
 
 /// Byte ranges of `body` the renderer shows verbatim (fenced and indented
-/// code blocks, inline-code spans, raw HTML blocks) as its parser reads
-/// them, in document order and without overlap. The wiki's link index and
-/// export rewriter read code from the same scan (#3041).
+/// code blocks, inline-code spans, raw HTML blocks and comments), in
+/// document order and without overlap. The wiki's link index and export
+/// rewriter use the same scan (#3041).
 fn literal_ranges(body: &str) -> Vec<Range<usize>> {
     ai_memory_wiki::literal_ranges(body)
         .into_iter()
@@ -1493,6 +1493,17 @@ mod tests {
         let comment = render("<!-- see [[notes/foo]] -->", "default", "scratch");
         assert!(comment.contains("see [[notes/foo]]"), "comment: {comment}");
         assert!(!comment.contains("/p/notes/foo.md"), "comment: {comment}");
+
+        let status = render(
+            "**Status:** accepted <!-- superseded by [[decisions/other]] --> See [[live]].",
+            "default",
+            "scratch",
+        );
+        assert!(status.contains("[[decisions/other]]"), "{status}");
+        assert!(
+            status.contains(r#"href="w/default/scratch/p/live.md""#),
+            "{status}"
+        );
 
         let div = render("<div>\n[[notes/foo|Foo]]\n</div>", "default", "scratch");
         assert!(div.contains("[[notes/foo|Foo]]"), "div: {div}");

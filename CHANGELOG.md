@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped counting examples in HTML comments and raw HTML blocks as page
+  links. OKF export and the web view now leave those examples as written.
+  Startup removes the old link rows without editing the pages.
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
