@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   follow the link and rewrite whatever file it named, which a repository could
   point at another user-writable JSON config. `uninstall` skips the same link
   with a warning instead of rewriting it. The user-level
-  `~/.claude/settings.json` dotfile symlink still works as before. (#0000)
+  `~/.claude/settings.json` dotfile symlink still works as before. (#3399)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
