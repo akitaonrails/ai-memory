@@ -134,7 +134,24 @@
     {"input": "machine localhost password FAKEfake0123 login ci", "secret": "FAKEfake0123", "kept": ["machine localhost password ", " login ci"]},
     {"input": "machine myhost login ci password FAKEfake0123", "secret": "FAKEfake0123", "kept": ["machine myhost login ci"]},
     {"input": "npm config set //registry.example.com/:_auth ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["npm config set //registry.example.com/:_auth "]},
-    {"input": "{\"_auth\":\"ZmFrZXVzZXI6RkFLRWZha2UwMTIz\",\"email\":\"ci@example.com\"}", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["\"email\":\"ci@example.com\""]}
+    {"input": "{\"_auth\":\"ZmFrZXVzZXI6RkFLRWZha2UwMTIz\",\"email\":\"ci@example.com\"}", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["\"email\":\"ci@example.com\""]},
+    {"input": "{\"stdout\":\"deploy\\u001b[0mAKIAFAKEFAKEFAKEFAKE done\"}", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["deploy\\u001b[0m", " done"]},
+    {"input": "{\"stdout\":\"deploy\\\\u001b[0mAKIAFAKEFAKEFAKEFAKE done\"}", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["deploy\\\\u001b[0m", " done"]},
+    {"input": "x \\u001bAKIAFAKEFAKEFAKEFAKE y", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["x \\u001b", " y"]},
+    {"input": "x \\\\u001bAKIAFAKEFAKEFAKEFAKE y", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["x \\\\u001b", " y"]},
+    {"input": "x \\x1b[0mAKIAFAKEFAKEFAKEFAKE y", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["x \\x1b[0m", " y"]},
+    {"input": "x \\033[32mDB_PASS=FAKEfake0123456789 y", "secret": "FAKEfake0123456789", "kept": ["x \\033[32m", " y"]},
+    {"input": "x \\e[0msk-leak-0123456789abcdef0123 y", "secret": "sk-leak-0123456789abcdef", "kept": ["x \\e[0m", " y"]},
+    {"input": "x \\eapi_key=FAKEfake0123456789 y", "secret": "FAKEfake0123456789", "kept": ["x ", " y"]},
+    {"input": "x \\x1bPASSWORD=FAKEfake0123456789 y", "secret": "FAKEfake0123456789", "kept": ["x ", " y"]},
+    {"input": "x \\x1b[1;2AKIAFAKEFAKEFAKEFAKE y", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["x \\x1b[1;2", " y"]},
+    {"input": "x \\u0007AKIAFAKEFAKEFAKEFAKE y", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["x \\u0007", " y"]},
+    {"input": "x \\x07DB_PASS=FAKEfake0123456789 y", "secret": "FAKEfake0123456789", "kept": ["x \\x07", " y"]},
+    {"input": "x ^[[0mAKIAFAKEFAKEFAKEFAKE y", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["x ^[[0m", " y"]},
+    {"input": "x \\x1b[0m_auth=ZmFrZXVzZXI6RkFLRWZha2UwMTIz y", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["x \\x1b[0m", " y"]},
+    {"input": "x \\u001b[0mmachine git.example.com login ci password FAKEfake0123 y", "secret": "FAKEfake0123", "kept": ["x \\u001b[0m", "login ci", " y"]},
+    {"input": "x \u001b\\\\u001b[0mAKIAFAKEFAKEFAKEFAKE y", "secret": "AKIAFAKEFAKEFAKEFAKE", "kept": ["x ", " y"]},
+    {"input": "x \u001b\\\\ePASSWORD=FAKEfake0123456789 y", "secret": "FAKEfake0123456789", "kept": ["x ", " y"]}
   ],
   "invisibles": [
     "\u200b",
@@ -262,6 +279,12 @@
     "The machine requires login password authentication",
     "Log into the machine with login and password credentials",
     "SSH to the machine 10.0.0.5:22 password authentication is off",
-    "default login admin password reset."
+    "default login admin password reset.",
+    "{\"stdout\":\"deploy\\u001b[0mhello world\"}",
+    "{\"stdout\":\"deploy\\\\u001b[0mhello world\"}",
+    "printf '\\x1b[32mbuild ok\\x1b[0m'",
+    "printf '\\033[1;31merror\\033[0m'",
+    "echo -e '\\e[34minfo\\e[0m \\example'",
+    "{\"stdout\":\"\\u001b\\nnormal line after json escape\"}"
   ]
 }

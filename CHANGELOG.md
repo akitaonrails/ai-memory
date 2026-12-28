@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the server sanitizer and client scrub missing credentials glued after
+  written-out terminal escapes (`\u001b`, `\\u001b`, `\x1b`, `\033`, `\e`,
+  `\u0007`, `\x07` and `^[[…` CSI sequences). Both now treat spelled escapes as
+  token boundaries without rewriting text, keep redaction markers whole across
+  re-scrub and client-to-server passes, and preserve whole-value redaction for
+  secret-keyed JSON entries even after a first-pass marker is inserted. (#3365)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

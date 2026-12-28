@@ -175,6 +175,9 @@ struct Shadow {
     /// The start in `text` of the character or escape each view byte was
     /// decoded from; its end is re-derived, which halves the view's size.
     origin: Vec<usize>,
+    /// Sorted byte offsets inside `text` where a JSON-decoded ESC sequence
+    /// (such as `\u001b\u005b0m`) ends before a glued token character.
+    decoded_boundaries: Vec<usize>,
 }
 
 /// Transport views of `text` built once per snapshot:
@@ -230,15 +233,19 @@ impl Shadows {
                 dec_origin.extend(std::iter::repeat_n(index, c.len_utf8()));
                 index += len;
             }
+            let decoded_boundaries = raw_escape_boundaries(&dec_text);
             Shadow {
                 text: dec_text,
                 origin: dec_origin,
+                decoded_boundaries,
             }
         });
+        let fused_decoded_boundaries = raw_escape_boundaries(&fused_text);
         Some(Self {
             fused: Shadow {
                 text: fused_text,
                 origin: fused_origin,
+                decoded_boundaries: fused_decoded_boundaries,
             },
             decoded_only,
         })
@@ -264,15 +271,20 @@ impl Shadow {
     /// multi-byte character shares one `origin` value, so `partition_point`
     /// always lands on a valid char boundary.
     fn map_boundaries(&self, boundaries: &[usize]) -> Vec<usize> {
-        if boundaries.is_empty() {
+        if boundaries.is_empty() && self.decoded_boundaries.is_empty() {
             return Vec::new();
         }
-        let mut mapped = Vec::with_capacity(boundaries.len());
+        let mut mapped = Vec::with_capacity(boundaries.len() + self.decoded_boundaries.len());
         for &b in boundaries {
             let sb = self.origin.partition_point(|&orig| orig < b);
             if sb > 0 && sb < self.text.len() && mapped.last() != Some(&sb) {
                 mapped.push(sb);
             }
+        }
+        if !self.decoded_boundaries.is_empty() {
+            mapped.extend_from_slice(&self.decoded_boundaries);
+            mapped.sort_unstable();
+            mapped.dedup();
         }
         mapped
     }
@@ -542,17 +554,89 @@ impl RedactionTracker {
     }
 }
 
+/// End byte offset of a server or client redaction marker starting at `start`
+/// (`[REDACTED]`, `[REDACTED CREDENTIAL]`, `[REDACTED PRIVATE KEY]`, or
+/// `[REDACTED:<label>]`), or `None`.
+fn redaction_marker_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start..)?.strip_prefix(b"[REDACTED")?;
+    if rest.starts_with(b"]") {
+        return Some(start + 10);
+    }
+    if rest.starts_with(b" CREDENTIAL]") {
+        return Some(start + 21);
+    }
+    if rest.starts_with(b" PRIVATE KEY]") {
+        return Some(start + 22);
+    }
+    if let Some(after_colon) = rest.strip_prefix(b":") {
+        let label_len = after_colon
+            .iter()
+            .take_while(|b| b.is_ascii_lowercase() || **b == b'_')
+            .count();
+        if label_len > 0 && after_colon.get(label_len) == Some(&b']') {
+            return Some(start + 9 + 1 + label_len + 1);
+        }
+    }
+    None
+}
+
+/// Sorted, non-overlapping spans of existing redaction markers in `text`.
+fn collect_redaction_markers(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains("[REDACTED") {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut markers = Vec::new();
+    let mut at = 0;
+    while let Some(rel) = text[at..].find("[REDACTED") {
+        let start = at + rel;
+        if let Some(end) = redaction_marker_end(bytes, start) {
+            markers.push((start, end));
+            at = end;
+        } else {
+            at = start + 1;
+        }
+    }
+    markers
+}
+
+/// Widen `span` so neither endpoint cuts through an existing redaction marker.
+fn whole_markers(
+    markers: &[(usize, usize)],
+    (mut start, mut end): (usize, usize),
+) -> (usize, usize) {
+    if markers.is_empty() || start >= end {
+        return (start, end);
+    }
+    let si = markers.partition_point(|&(_, m_end)| m_end <= start);
+    if let Some(&(m_start, m_end)) = markers.get(si)
+        && m_start < start
+        && start < m_end
+    {
+        start = m_start;
+    }
+    let ei = markers.partition_point(|&(m_start, _)| m_start < end);
+    if let Some(&(m_start, m_end)) = ei.checked_sub(1).and_then(|i| markers.get(i))
+        && m_start < end
+        && end < m_end
+    {
+        end = m_end;
+    }
+    (start, end)
+}
+
 fn redact_labeled_spans(
     text: &str,
     spans: Vec<(usize, usize, usize, &'static str)>,
     boundaries: &mut Vec<usize>,
     tracker: Option<&mut RedactionTracker>,
 ) -> String {
+    let markers = collect_redaction_markers(text);
     let mut merged = Vec::new();
     let mut spans: Vec<_> = spans
         .into_iter()
         .map(|(start, end, pattern_index, label)| {
-            let (start, end) = whole_escapes(text, (start, end));
+            let (start, end) = whole_escapes(text, whole_markers(&markers, (start, end)));
             (start, end, pattern_index, label)
         })
         .collect();
@@ -620,8 +704,8 @@ fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
     if missed.iter().all(Option::is_none) {
         return text.to_owned();
     }
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
+    let markers = collect_redaction_markers(text);
+    let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
     let mut at = 0;
     while at < text.len() {
         let Some(label) = missed.get(at).copied().flatten() else {
@@ -635,12 +719,24 @@ fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
         // Redacted bytes come in whole characters; widen defensively anyway.
         let start = text.floor_char_boundary(at);
         let end = text.ceil_char_boundary(end);
+        let (start, end) = whole_markers(&markers, (start, end));
+        if let Some(last) = spans.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            spans.push((start, end, label));
+        }
+        at = end;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end, label) in spans {
         out.push_str(&text[copied..start]);
         out.push_str("[REDACTED:");
         out.push_str(label);
         out.push(']');
         copied = end;
-        at = end;
     }
     out.push_str(&text[copied..]);
     out
@@ -668,6 +764,365 @@ fn glues_boundary(text: &str, pos: usize) -> bool {
     };
     (is_boundary_gluing_char(prev) || matches!(prev, '"' | '\''))
         && (is_boundary_gluing_char(next) || next == '\\')
+}
+
+/// Byte length of a textual escape introducer at `bytes[at..]` (`\u001b`,
+/// `\x1b`, `\033`, `\e` for ESC; `\u0007`, `\x07`, `\007` for BEL), and
+/// whether it spells ESC (which can introduce a CSI or two-character sequence).
+fn spelled_escape_introducer(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
+    if bytes.get(at) != Some(&b'\\') {
+        return None;
+    }
+    match bytes.get(at + 1)? {
+        b'e' => Some((2, true)),
+        b'x' => {
+            let hi = *bytes.get(at + 2)?;
+            let lo = *bytes.get(at + 3)?;
+            if hi == b'1' && matches!(lo, b'b' | b'B') {
+                Some((4, true))
+            } else if hi == b'0' && lo == b'7' {
+                Some((4, false))
+            } else {
+                None
+            }
+        }
+        b'0' => {
+            if bytes.get(at + 2..at + 4) == Some(b"33") {
+                Some((4, true))
+            } else if bytes.get(at + 2..at + 4) == Some(b"07") {
+                Some((4, false))
+            } else {
+                None
+            }
+        }
+        b'u' => {
+            if bytes.get(at + 2..at + 5) == Some(b"001")
+                && matches!(bytes.get(at + 5), Some(b'b' | b'B'))
+            {
+                Some((6, true))
+            } else if bytes.get(at + 2..at + 6) == Some(b"0007") {
+                Some((6, false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Push candidate token boundaries after an ESC introducer ending at
+/// `intro_end`: immediately after the introducer, around a CSI final byte,
+/// after a charset designation (`\x1b(B`), or after a two-character escape
+/// (`\x1bM`, `\x1b7`). Never consumes a following `\`, so JSON escapes and
+/// chained spelled escapes stay intact.
+fn push_esc_follower_boundaries(bytes: &[u8], intro_end: usize, out: &mut Vec<usize>) {
+    out.push(intro_end);
+    match bytes.get(intro_end) {
+        Some(&b'[') => {
+            let mut p = intro_end + 1;
+            while p < bytes.len() && matches!(bytes[p], b'0'..=b'9' | b';' | b'?') {
+                p += 1;
+            }
+            while p < bytes.len() && (0x20..=0x2f).contains(&bytes[p]) {
+                p += 1;
+            }
+            if let Some(&final_byte) = bytes.get(p)
+                && (0x40..=0x7e).contains(&final_byte)
+                && final_byte != b'\\'
+            {
+                out.push(p);
+                out.push(p + 1);
+            }
+        }
+        Some(b'(' | b')' | b'*' | b'+')
+            if bytes
+                .get(intro_end + 1)
+                .is_some_and(u8::is_ascii_alphanumeric) =>
+        {
+            out.push(intro_end + 2);
+        }
+        Some(b'@'..=b'Z' | b'^' | b'_' | b'7' | b'8') => {
+            out.push(intro_end + 1);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `pos` sits immediately before a caret-notation CSI sequence
+/// (`^[[…`) and right after a quote or token/base64 character that may end a
+/// right-delimited credential (`"hunt3r"^[[0m`, PEM body line `…AAAA^[[0m`).
+fn glues_caret_csi_boundary(text: &str, pos: usize) -> bool {
+    text[pos..].starts_with("^[[")
+        && text[..pos].chars().next_back().is_some_and(|prev| {
+            is_boundary_gluing_char(prev) || matches!(prev, '"' | '\'' | '+' | '/' | '=')
+        })
+}
+
+/// Bitmask of the valid `.netrc` prefix state `line` finishes at before a line
+/// break, or `0` if `line` cannot legally continue across the line break (so a
+/// failing unrelated `machine` token never poisons later valid boundaries on
+/// the same line or comment block). Lazy: inspects at most 7 tokens (O(1))
+/// once the caller confirms whitespace follows the 7-byte keyword.
+fn netrc_eol_prefix_mask(line: &str) -> u16 {
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else {
+        return 0;
+    };
+    let is_dotted = |host: &str| host == "localhost" || host.contains('.') || host.contains(':');
+    let (dotted, mut state) = if first == "machine" {
+        let Some(host) = parts.next() else {
+            return 0;
+        };
+        if host.contains('"') || host.contains('\\') {
+            return 0;
+        }
+        (is_dotted(host), 0u8)
+    } else if first == "default" {
+        (false, 0u8)
+    } else {
+        return 0;
+    };
+    let mut has_login = false;
+    while let Some(tok) = parts.next() {
+        match (state, tok) {
+            (0, "login") => {
+                let Some(user) = parts.next() else {
+                    return 0;
+                };
+                if user.contains('"') || user.contains('\\') {
+                    return 0;
+                }
+                has_login = true;
+                state = 1;
+            }
+            (0, "account") if dotted => {
+                let Some(acct) = parts.next() else {
+                    return 0;
+                };
+                if acct.contains('"') || acct.contains('\\') {
+                    return 0;
+                }
+                state = 2;
+            }
+            (1, "account") => {
+                let Some(acct) = parts.next() else {
+                    return 0;
+                };
+                if acct.contains('"') || acct.contains('\\') {
+                    return 0;
+                }
+                state = 2;
+            }
+            (0..=2, "password") if dotted || has_login => {
+                if parts.next().is_none() {
+                    return if dotted && has_login { 1 << 7 } else { 1 << 8 };
+                }
+                return if dotted && has_login { 1 << 9 } else { 0 };
+            }
+            _ => return 0,
+        }
+    }
+    match (dotted, has_login, state == 2) {
+        (true, false, false) => 1 << 0,
+        (true, false, true) => 1 << 1,
+        (false, false, false) => 1 << 2,
+        (true, true, false) => 1 << 3,
+        (true, true, true) => 1 << 4,
+        (false, true, false) => 1 << 5,
+        (false, true, true) => 1 << 6,
+        (false, false, true) => 0,
+    }
+}
+
+/// Byte offset of the next `\n` at or after `from`, or `text.len()`.
+fn line_end(text: &str, from: usize) -> usize {
+    text[from..].find('\n').map_or(text.len(), |rel| from + rel)
+}
+
+/// Starting at `after_eol` (expected to point at `\n`), advance past any
+/// contiguous blank lines or `.netrc` `#`-comment lines (with optional diff or
+/// line-number prefixes) and return the byte offset where the block ends.
+fn netrc_comment_block_end(text: &str, after_eol: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = after_eol;
+    while pos < bytes.len() && bytes[pos] == b'\n' {
+        let line_start = pos + 1;
+        let next_eol = line_end(text, line_start);
+        let mut p = line_start;
+        // Optional diff marker (`+`/`-`) or line-number prefix (`123\t`, `123→`, `123:`).
+        if bytes.get(p).is_some_and(|&b| matches!(b, b'+' | b'-')) {
+            p += 1;
+        } else {
+            let mut q = p;
+            while q < next_eol && matches!(bytes[q], b' ' | b'\t') {
+                q += 1;
+            }
+            let d0 = q;
+            while q < next_eol && bytes[q].is_ascii_digit() {
+                q += 1;
+            }
+            if q > d0 {
+                if bytes.get(q).is_some_and(|&b| matches!(b, b'\t' | b':')) {
+                    p = q + 1;
+                } else if text[q..next_eol].starts_with('→') {
+                    p = q + '→'.len_utf8();
+                }
+            }
+        }
+        while p < next_eol && matches!(bytes[p], b' ' | b'\t' | b'\r') {
+            p += 1;
+        }
+        if p == next_eol || bytes[p] == b'#' {
+            pos = next_eol;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Sorted byte offsets in `text` where a textual terminal escape spelling
+/// (`\u001b`, `\\u001b`, `\x1b`, `\033`, `\e`, `\u0007`, `\x07`, `^[[…`)
+/// glues onto an adjacent token character (#3365). Strictly O(N): CSI scans
+/// only cross `[0-9;? -/]` and never pass a `\` or `^`.
+fn spelled_escape_boundaries(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.iter().any(|&b| b == b'\\' || b == b'^') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some((len, is_esc)) = spelled_escape_introducer(bytes, i) {
+                let intro_end = i + len;
+                if is_esc {
+                    push_esc_follower_boundaries(bytes, intro_end, &mut out);
+                } else {
+                    out.push(intro_end);
+                }
+                i = intro_end;
+                continue;
+            }
+        } else if bytes[i] == b'^' && bytes.get(i + 1..i + 3) == Some(b"[[") {
+            let mut p = i + 3;
+            while p < bytes.len() && matches!(bytes[p], b'0'..=b'9' | b';' | b'?') {
+                p += 1;
+            }
+            while p < bytes.len() && (0x20..=0x2f).contains(&bytes[p]) {
+                p += 1;
+            }
+            if let Some(&final_byte) = bytes.get(p)
+                && (0x40..=0x7e).contains(&final_byte)
+                && final_byte != b'\\'
+            {
+                out.push(i);
+                out.push(p);
+                out.push(p + 1);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.retain(|&pos| {
+        pos > 0
+            && pos < text.len()
+            && text.is_char_boundary(pos)
+            && (glues_boundary(text, pos) || glues_caret_csi_boundary(text, pos))
+    });
+    out
+}
+
+/// Sorted byte offsets in a JSON-decoded `Shadow` text where a decoded raw
+/// `\x1b` sequence (e.g. from `\u001b\u005b0m`) glues onto a following token.
+fn raw_escape_boundaries(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0x1b {
+            push_esc_follower_boundaries(bytes, i + 1, &mut out);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.retain(|&pos| {
+        pos > 0 && pos < text.len() && text.is_char_boundary(pos) && glues_boundary(text, pos)
+    });
+    out
+}
+
+fn merge_boundaries(base: &mut Vec<usize>, extra: Vec<usize>) {
+    if extra.is_empty() {
+        return;
+    }
+    base.extend(extra);
+    base.sort_unstable();
+    base.dedup();
+}
+
+/// Extract the value of `key` from a scrubbed `{key: value}` JSON pair,
+/// falling back to the value's first `[REDACTED:…]` marker when a key/value
+/// rule redacted across the JSON punctuation.
+fn extract_json_pair_value(key: &str, scrubbed_pair: &str) -> String {
+    if let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(scrubbed_pair)
+        && let Some(serde_json::Value::String(value)) = map.get(key)
+    {
+        return value.clone();
+    }
+    // Markers already in the key come first and do not describe the value.
+    scrubbed_pair
+        .match_indices("[REDACTED:")
+        .nth(key.matches("[REDACTED:").count())
+        .and_then(|(start, _)| {
+            let rest = &scrubbed_pair[start..];
+            rest.find(']').map(|end| rest[..=end].to_owned())
+        })
+        .unwrap_or_else(|| "[REDACTED:custom]".to_owned())
+}
+
+/// Whether `value` is already fully redacted: a single redaction marker, or an
+/// auth scheme keyword (`Basic`, `Bearer`, `Digest`, `Token`, `ApiKey`) plus a
+/// single redaction marker.
+fn is_fully_redacted_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if redaction_marker_end(bytes, 0) == Some(bytes.len()) {
+        return true;
+    }
+    if let Some((scheme, rest)) = value.split_once(char::is_whitespace) {
+        let rest = rest.trim_start();
+        let is_scheme = ["basic", "bearer", "digest", "token", "apikey"]
+            .iter()
+            .any(|kw| scheme.eq_ignore_ascii_case(kw));
+        if is_scheme && redaction_marker_end(rest.as_bytes(), 0) == Some(rest.len()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Replace every redaction marker in `value` with a benign alphanumeric token
+/// for testing whether a secret-keyed JSON pair still redacts the whole value.
+fn neutralize_redaction_markers(value: &str) -> String {
+    let markers = collect_redaction_markers(value);
+    if markers.is_empty() {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut copied = 0;
+    for (start, end) in markers {
+        out.push_str(&value[copied..start]);
+        out.push_str("REDACTED");
+        copied = end;
+    }
+    out.push_str(&value[copied..]);
+    out
 }
 
 /// Byte offset immediately after the character starting at `at`, or `s.len()`.
@@ -2189,6 +2644,7 @@ impl Sanitizer {
         mut boundaries: Vec<usize>,
         mut tracker: Option<&mut RedactionTracker>,
     ) -> String {
+        merge_boundaries(&mut boundaries, spelled_escape_boundaries(&out));
         let mut shadows = Shadows::of(&out);
 
         // Tier 1 — Private keys: run first while their base64 body lines are
@@ -2413,24 +2869,31 @@ impl Sanitizer {
         }
         let pair = serde_json::json!({ key: &scrubbed }).to_string();
         let scrubbed_pair = self.scrub(&pair);
-        if scrubbed_pair == pair {
-            return scrubbed;
+        let result = if scrubbed_pair == pair {
+            scrubbed
+        } else {
+            extract_json_pair_value(key, &scrubbed_pair)
+        };
+        // A marker inserted by the first scrub (`[REDACTED:…]`) can prevent a
+        // secret-keyed JSON entry (e.g. `"password"`) from redacting the rest
+        // of the value (#3365 R1). Retry the pair with markers neutralized to a
+        // benign token, accepting whole-value redaction only when the key
+        // itself triggers it (not when the neutralized value redacts on its
+        // own).
+        if !is_fully_redacted_value(&result) && result.contains("[REDACTED") {
+            let probe = neutralize_redaction_markers(&result);
+            if probe != result && !is_fully_redacted_value(&self.scrub(&probe)) {
+                let probe_pair = serde_json::json!({ key: &probe }).to_string();
+                let scrubbed_probe = self.scrub(&probe_pair);
+                if scrubbed_probe != probe_pair {
+                    let candidate = extract_json_pair_value(key, &scrubbed_probe);
+                    if is_fully_redacted_value(&candidate) {
+                        return candidate;
+                    }
+                }
+            }
         }
-        if let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_str::<serde_json::Value>(&scrubbed_pair)
-            && let Some(serde_json::Value::String(value)) = map.get(key)
-        {
-            return value.clone();
-        }
-        // Markers already in the key come first and do not describe the value.
-        scrubbed_pair
-            .match_indices("[REDACTED:")
-            .nth(key.matches("[REDACTED:").count())
-            .and_then(|(start, _)| {
-                let rest = &scrubbed_pair[start..];
-                rest.find(']').map(|end| rest[..=end].to_owned())
-            })
-            .unwrap_or_else(|| "[REDACTED:custom]".to_owned())
+        result
     }
 
     /// Whether `path` may be stored as a file index key: a valid key
@@ -2489,7 +2952,11 @@ impl Sanitizer {
                     .any(|(offset, c)| is_stripped_control(c) || is_hidden_text_char(offset, c))
             })
             .map(|s| self.strip_control_with_boundaries(&s.fused.text));
-        let (stripped, stripped_boundaries) = self.strip_control_with_boundaries(path);
+        let (stripped, mut stripped_boundaries) = self.strip_control_with_boundaries(path);
+        merge_boundaries(
+            &mut stripped_boundaries,
+            spelled_escape_boundaries(&stripped),
+        );
         let stripped_shadows = (stripped != path).then(|| Shadows::of(&stripped)).flatten();
         let stripped_fused_bounds = stripped_shadows
             .as_ref()
@@ -2860,6 +3327,108 @@ impl Sanitizer {
                 };
                 let is_curl =
                     pattern.label == "cli_password" && pattern.re.as_str().starts_with(r"\bcurl");
+                let is_netrc =
+                    pattern.label == "password" && pattern.re.as_str().contains(r"\bmachine");
+                if is_netrc {
+                    let Some(last_pw) = view.rfind("password") else {
+                        return out;
+                    };
+                    let is_edited = pattern.re.as_str().contains(r"\r?\n\+");
+                    if is_edited && !view.contains("\n+") {
+                        return out;
+                    }
+                    let mut dead_comment_end = 0usize;
+                    let mut dead_comment_mask = 0u16;
+                    let mut dead_edit_line_end = 0usize;
+                    let mut cached_block = (0usize, 0usize);
+                    let mut cur_eol = 0usize;
+                    let mut idx = 0;
+                    while idx < boundaries.len() {
+                        let b = boundaries[idx];
+                        if b > last_pw {
+                            break;
+                        }
+                        if !(view[b..].starts_with("machine") || view[b..].starts_with("default"))
+                            || !view[b + 7..]
+                                .chars()
+                                .next()
+                                .is_some_and(char::is_whitespace)
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        if is_edited && b < dead_edit_line_end {
+                            idx += 1;
+                            continue;
+                        }
+                        if b >= cur_eol {
+                            cur_eol = line_end(view, b);
+                        }
+                        let eol = cur_eol;
+                        if b >= dead_comment_end {
+                            dead_comment_mask = 0;
+                        }
+                        let prefix_mask = netrc_eol_prefix_mask(&view[b..eol]);
+                        let comment_dead = b < dead_comment_end
+                            && prefix_mask != 0
+                            && (dead_comment_mask & prefix_mask) != 0;
+                        let slice = if comment_dead {
+                            &view[b..eol]
+                        } else {
+                            &view[b..]
+                        };
+                        match self.match_slice(slice, anchored, pattern) {
+                            SliceMatch::Matched {
+                                start,
+                                end,
+                                whole_end,
+                            } => {
+                                out.push((b + start, b + end));
+                                let skip_before =
+                                    (b + whole_end).saturating_sub(SLUG_OVERLAP_BACKTRACK);
+                                idx += 1;
+                                while idx < boundaries.len() && boundaries[idx] < skip_before {
+                                    idx += 1;
+                                }
+                            }
+                            SliceMatch::Exempt { whole_end } => {
+                                let skip_before =
+                                    (b + whole_end).saturating_sub(SLUG_OVERLAP_BACKTRACK);
+                                idx += 1;
+                                while idx < boundaries.len() && boundaries[idx] < skip_before {
+                                    idx += 1;
+                                }
+                            }
+                            SliceMatch::None => {
+                                if is_edited && prefix_mask == (1 << 9) {
+                                    dead_edit_line_end = dead_edit_line_end.max(eol);
+                                }
+                                if !comment_dead && (prefix_mask & ((1 << 9) - 1)) != 0 {
+                                    let block_end = if eol >= cached_block.0 && eol < cached_block.1
+                                    {
+                                        cached_block.1
+                                    } else {
+                                        let end = netrc_comment_block_end(view, eol);
+                                        if end > eol {
+                                            cached_block = (eol, end);
+                                        }
+                                        end
+                                    };
+                                    if block_end > eol {
+                                        if block_end > dead_comment_end {
+                                            dead_comment_end = block_end;
+                                            dead_comment_mask = prefix_mask;
+                                        } else {
+                                            dead_comment_mask |= prefix_mask;
+                                        }
+                                    }
+                                }
+                                idx += 1;
+                            }
+                        }
+                    }
+                    return out;
+                }
                 let mut idx = 0;
                 while idx < boundaries.len() {
                     let b = boundaries[idx];
@@ -3363,7 +3932,9 @@ impl Sanitizer {
                 None => (m.start(), m.end()),
             })
             .collect();
-        if !boundaries.is_empty() && pattern.boundary_mode != BoundaryMode::None {
+        let has_bounds =
+            !boundaries.is_empty() || shadow.is_some_and(|s| !s.decoded_boundaries.is_empty());
+        if has_bounds && pattern.boundary_mode != BoundaryMode::None {
             let mapped: Vec<usize>;
             let view_bounds = match shadow {
                 Some(shadow) => {
@@ -7960,5 +8531,396 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 400, "only {checked} recorded cases");
+    }
+
+    /// #3365: textual escape spellings (`\u001b`, `\\u001b`, `\x1b`, `\033`,
+    /// `\e`, `\u0007`, `\x07`, `^[[0m`) act as token boundaries without
+    /// rewriting text, leaving credential-free text untouched, markers whole
+    /// under re-scrub and `scrub_json`, and secret-keyed JSON values redacted
+    /// whole even after a first scrub inserts a marker.
+    #[test]
+    fn spelled_escapes_act_as_boundaries_without_rewriting_or_regressions() {
+        let s = s();
+        let aws = concat!("AKIA", "FAKEFAKEFAKEFAKE");
+        let sk = concat!("sk-leak-", "0123456789abcdef0123");
+        let pass = "FAKEfake0123456789";
+
+        for (input, secret) in [
+            (format!(r#"{{"stdout":"ok\u001b[0m{aws} end"}}"#), aws),
+            (format!(r#"{{"stdout":"ok\\u001b[0m{aws} end"}}"#), aws),
+            (format!(r#"{{"stdout":"ok\u001b\u005b0m{aws} end"}}"#), aws),
+            (format!(r#"ok\u001b{aws} end"#), aws),
+            (format!(r#"ok\\u001b{aws} end"#), aws),
+            (format!(r#"ok\x1b[0m{aws} end"#), aws),
+            (format!(r#"ok\x1B[31m{sk} end"#), sk),
+            (format!(r#"ok\033[1;32mDB_PASS={pass} end"#), pass),
+            (format!(r#"ok\e[0m--password={pass} end"#), pass),
+            (format!(r#"ok\eapi_key={pass} end"#), pass),
+            (format!(r#"ok\x1bPASSWORD={pass} end"#), pass),
+            (format!(r#"ok\x1b[1;2{aws} end"#), aws),
+            (format!(r#"ok\u0007{aws} end"#), aws),
+            (format!(r#"ok\x07DB_PASS={pass} end"#), pass),
+            (format!(r#"ok^[[0m{aws} end"#), aws),
+            (format!(r#"ok\x1b[1\x1b[0m{aws} end"#), aws),
+            // Raw ESC + backslash right before a spelled escape (#3365 R2).
+            (format!("ok\x1b\\u001b[0m{aws} end"), aws),
+            (format!("ok\x1b\\x1b[0m{aws} end"), aws),
+            (format!("ok\x1b\\ePASSWORD={pass} end"), pass),
+            // An old client's marker glued right after a secret (#3365 R2).
+            (format!(r#"ok\x1b[0m{aws}[REDACTED]"#), aws),
+            (format!(r#"ok\eDB_PASS={pass}[REDACTED CREDENTIAL]"#), pass),
+            (format!(r#"ok\eapi_key={pass}[REDACTED CREDENTIAL]"#), pass),
+            // Right-delimited credentials glued before caret-CSI `^[[0m`.
+            (r#"{"password":"hunt3r"^[[0m}"#.to_owned(), "hunt3r"),
+            (
+                r#"{"password":"my secret pass"^[[0m}"#.to_owned(),
+                "my secret pass",
+            ),
+            (r#"{'password': 'k#9Lm$2q'^[[0m}"#.to_owned(), "k#9Lm$2q"),
+            (
+                concat!(
+                    "-----BEGIN ",
+                    "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA^[[0m"
+                )
+                .to_owned(),
+                "b3BlbnNzaC1rZXktdjEAAAAA",
+            ),
+            // Decoded `\u001b\u005b0m` followed by a `Default_Ignorable` char and split secret.
+            (
+                format!(
+                    "ok\\u001b\\u005b0m\u{200b}AK\u{200b}IA{}",
+                    "FAKEFAKEFAKEFAKE"
+                ),
+                "FAKEFAKEFAKEFAKE",
+            ),
+        ] {
+            let out = s.scrub(&input);
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+            assert_eq!(s.scrub(&out), out, "not idempotent: {input:?} -> {out:?}");
+            assert!(
+                !out.contains(" CREDENTIAL]") || out.contains("[REDACTED CREDENTIAL]"),
+                "broken marker: {input:?} -> {out:?}"
+            );
+        }
+
+        // Earlier failing `.netrc` prefixes must never poison a later valid entry.
+        for (input, secret) in [
+            (
+                "a\\emachine foo a\\emachine real.example.com login ci password OLDfake0123\n+password NEWsecret999",
+                "NEWsecret999",
+            ),
+            (
+                "a\x07machine foo a\x07machine real.example.com login ci password OLDfake0123\n+password NEWsecret999",
+                "NEWsecret999",
+            ),
+            (
+                "a\\emachine bad host\n# a\\emachine real.example.com\nlogin ci\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\x07machine bad host\n# a\x07machine real.example.com\nlogin ci\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\\emachine bad login ci\n# a\\emachine real.example.com login ci\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\x07machine bad login ci\n# a\x07machine real.example.com login ci\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\\emachine a.b account ops\n# a\\emachine b.c\nlogin ci\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\x07machine a.b account ops\n# a\x07machine b.c\nlogin ci\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\\emachine a.b login ci account ops\n# a\\emachine b.c login ci\naccount ops\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\x07machine a.b login ci account ops\n# a\x07machine b.c login ci\naccount ops\npassword secretpassword",
+                "secretpassword",
+            ),
+            (
+                "a\\edefault password\n# a\\emachine a.b password\nFAKEfake0123",
+                "FAKEfake0123",
+            ),
+            (
+                "a\x07default password\n# a\x07machine a.b password\nFAKEfake0123",
+                "FAKEfake0123",
+            ),
+        ] {
+            let out = s.scrub(input);
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+            assert_eq!(s.scrub(&out), out, "not idempotent: {input:?} -> {out:?}");
+        }
+
+        // Lone spelled ESC before a backslash keeps the backslash intact (#3365 R2).
+        for clean in [
+            r#"{"stdout":"\u001b\nplain line"}"#,
+            r#"{"stdout":"\\u001b\\nplain line"}"#,
+            r#"printf '\x1b[32mhello\x1b[0m\n'"#,
+            r#"echo -e '\e[34mstatus ok\e[0m \example'"#,
+            r#"echo '\033[0mnormal text'"#,
+            r#"\Qprefix\Ebearer something123"#,
+            r#"C:\Esk-learn-pipeline-tuning"#,
+            "SHADOW_PASS = createPass(^[[0mgl)",
+        ] {
+            assert_eq!(
+                s.scrub(clean),
+                clean,
+                "changed credential-free text: {clean:?}"
+            );
+        }
+
+        // R2: client-style markers after a spelled escape stay whole when server runs.
+        for client_out in [
+            r#"ok\eapi_key=[REDACTED]"#,
+            r#"ok\eapi_key=[REDACTED CREDENTIAL]"#,
+            r#"ok\eapi_key=[REDACTED PRIVATE KEY]"#,
+            r#"ok\x1b[0mOPENAI_API_KEY=[REDACTED CREDENTIAL]"#,
+            r#"ok\u001b[0mDB_PASS=[REDACTED CREDENTIAL]"#,
+        ] {
+            let out = s.scrub(client_out);
+            assert_eq!(
+                s.scrub(&out),
+                out,
+                "re-scrub changed: {client_out:?} -> {out:?}"
+            );
+            assert!(
+                !out.contains(" CREDENTIAL]") || out.contains("[REDACTED CREDENTIAL]"),
+                "split client marker: {client_out:?} -> {out:?}"
+            );
+            assert!(
+                !out.contains(" PRIVATE KEY]") || out.contains("[REDACTED PRIVATE KEY]"),
+                "split client marker: {client_out:?} -> {out:?}"
+            );
+        }
+
+        // R1: secret-keyed JSON values keep whole-value redaction regardless of
+        // markers inserted by the first scrub, while non-secret keys stay intact.
+        for (key, val, leaked) in [
+            (
+                "password",
+                format!(r#"password=\e{pass} tailsecret"#),
+                "tailsecret",
+            ),
+            ("password", format!(r#"{aws} tailsecret"#), "tailsecret"),
+            ("password", format!(r#"headsecret \e{aws}"#), "headsecret"),
+            ("db_password", format!(r#"{aws} tailsecret"#), "tailsecret"),
+        ] {
+            let out = s.scrub_json(serde_json::json!({ key: val }));
+            let rendered = out[key].as_str().unwrap();
+            assert!(!rendered.contains(leaked), "{key}: {rendered:?}");
+            assert!(
+                rendered.starts_with("[REDACTED:") && rendered.ends_with(']'),
+                "{key} not whole-redacted: {rendered:?}"
+            );
+            assert_eq!(s.scrub_json(out.clone()), out, "scrub_json not idempotent");
+        }
+        let non_secret = s.scrub_json(serde_json::json!({
+            "note": format!(r#"prefix \e{aws} keepme"#),
+            "pwd": format!(r#"/home/{aws}"#),
+        }));
+        assert!(non_secret["note"].as_str().unwrap().contains("keepme"));
+        assert!(!non_secret["note"].as_str().unwrap().contains(aws));
+        assert!(non_secret["pwd"].as_str().unwrap().starts_with("/home/"));
+
+        // Custom SplitLead operator pattern works after a spelled escape too.
+        let key = concat!("acme_", "0123456789abcdef");
+        let op = custom(&[r"\bacme_[a-z0-9]{16}"]);
+        let out = op.scrub(&format!(r#"deploy\x1b[0m{key} done"#));
+        assert!(!out.contains(key), "{out:?}");
+        assert_eq!(op.scrub(&out), out);
+
+        // Wiki page paths reject spelled-escape-glued credentials too.
+        assert!(s.path_carries_credential(&format!(r#"notes/\u001b[0m{aws}.md"#)));
+    }
+
+    /// #3365: randomized combinations of spelled escapes, raw escapes, JSON
+    /// wrappers, credentials, existing server/client markers and multi-byte
+    /// UTF-8 must never panic, break any marker, or lose idempotency under
+    /// `scrub(scrub(x))` or `scrub_json(scrub_json(x))`.
+    #[test]
+    fn spelled_escape_fuzz_preserves_markers_and_idempotency() {
+        let s = s();
+        let pieces = [
+            r#"\u001b"#,
+            r#"\\u001b"#,
+            r#"\u001B"#,
+            r#"\u0007"#,
+            r#"\x1b"#,
+            r#"\x07"#,
+            r#"\033"#,
+            r#"\e"#,
+            "[0m",
+            "[31m",
+            "[1;2",
+            "^[[0m",
+            "\x1b",
+            "\x1b\\",
+            "\x1b[0m",
+            "\\",
+            "\\\\",
+            "\"",
+            " ",
+            "\n",
+            "é",
+            "日本",
+            "password=",
+            "api_key=",
+            "DB_PASS=",
+            "token=",
+            "FAKEfake0123456789",
+            "0123456789abcdef0123456789abcdef",
+            concat!("AKIA", "FAKEFAKEFAKEFAKE"),
+            concat!("sk-leak-", "0123456789abcdef0123"),
+            "[REDACTED]",
+            "[REDACTED CREDENTIAL]",
+            "[REDACTED PRIVATE KEY]",
+            "[REDACTED:aws_key]",
+            "tail",
+        ];
+        let mut seed: u64 = 0x3365_cafe_babe_0001;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let assert_markers_whole = |label: &str, input: &str, out: &str, check_tails: bool| {
+            if check_tails {
+                assert!(
+                    !out.contains(" CREDENTIAL]") || out.contains("[REDACTED CREDENTIAL]"),
+                    "{label} dangling CREDENTIAL]: {input:?} -> {out:?}"
+                );
+                assert!(
+                    !out.contains(" PRIVATE KEY]") || out.contains("[REDACTED PRIVATE KEY]"),
+                    "{label} dangling PRIVATE KEY]: {input:?} -> {out:?}"
+                );
+            }
+            let mut at = 0;
+            while let Some(rel) = out[at..].find("[REDACTED") {
+                let start = at + rel;
+                let end = redaction_marker_end(out.as_bytes(), start);
+                assert!(
+                    end.is_some(),
+                    "{label} broken marker at {start}: {input:?} -> {out:?}"
+                );
+                at = end.unwrap();
+            }
+        };
+        for _ in 0..4_000 {
+            let len = 1 + (next() % 10) as usize;
+            let input: String = (0..len)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
+            let has_raw_esc = input.contains('\x1b');
+            let once = s.scrub(&input);
+            let twice = s.scrub(&once);
+            assert_markers_whole("scrub once", &input, &once, !has_raw_esc);
+            assert_markers_whole("scrub twice", &once, &twice, !has_raw_esc);
+            // Nothing redacted on the first pass may become visible on re-scrub.
+            for secret in [
+                "FAKEfake0123456789",
+                "0123456789abcdef0123456789abcdef",
+                concat!("AKIA", "FAKEFAKEFAKEFAKE"),
+                concat!("sk-leak-", "0123456789abcdef0123"),
+            ] {
+                if !once.contains(secret) {
+                    assert!(
+                        !twice.contains(secret),
+                        "secret reappeared on re-scrub: {input:?} -> {once:?} -> {twice:?}"
+                    );
+                }
+            }
+        }
+        // Without raw ESC (the shape re-scrub and client->server always see),
+        // every pre-existing client/server marker must stay whole unconditionally.
+        let no_raw_pieces: Vec<&str> = pieces
+            .iter()
+            .copied()
+            .filter(|p| !p.contains('\x1b'))
+            .collect();
+        for _ in 0..4_000 {
+            let len = 1 + (next() % 10) as usize;
+            let input: String = (0..len)
+                .map(|_| no_raw_pieces[(next() % no_raw_pieces.len() as u64) as usize])
+                .collect();
+            let once = s.scrub(&input);
+            let twice = s.scrub(&once);
+            assert_markers_whole("no-raw once", &input, &once, true);
+            assert_markers_whole("no-raw twice", &once, &twice, true);
+        }
+        for _ in 0..1_000 {
+            let len = 1 + (next() % 6) as usize;
+            let val: String = (0..len)
+                .map(|_| no_raw_pieces[(next() % no_raw_pieces.len() as u64) as usize])
+                .collect();
+            let doc = serde_json::json!({ "password": val, "note": val });
+            let once = s.scrub_json(doc.clone());
+            let twice = s.scrub_json(once.clone());
+            for k in ["password", "note"] {
+                let r1 = once[k].as_str().unwrap();
+                let r2 = twice[k].as_str().unwrap();
+                assert_markers_whole("scrub_json once", &val, r1, true);
+                assert_markers_whole("scrub_json twice", r1, r2, true);
+                for secret in [
+                    "FAKEfake0123456789",
+                    "0123456789abcdef0123456789abcdef",
+                    concat!("AKIA", "FAKEFAKEFAKEFAKE"),
+                    concat!("sk-leak-", "0123456789abcdef0123"),
+                ] {
+                    if !r1.contains(secret) {
+                        assert!(
+                            !r2.contains(secret),
+                            "scrub_json secret reappeared on re-scrub ({k}): {doc} -> {once} -> {twice}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// #3365: spelled-escape boundary scanning and matching stay linear on
+    /// worst-case long lines.
+    #[test]
+    fn spelled_escape_boundary_pass_is_linear_on_one_long_line() {
+        let s = custom(&["[a-z]+_key", r"\b[a-z]+_key"]);
+        for (unit, tail) in [
+            (r#"a\x1b[0m"#, ""),
+            (r#"a\u001b[0m"#, ""),
+            (r#"a\e"#, ""),
+            (r#"\x1b[0"#, ""),
+            (r#"A\033[1m"#, ""),
+            ("a\\emachine a.b\n# ", ""),
+            ("a\\edefault\n# ", ""),
+            ("a\\emachine a.b login ci password $PASS ", ""),
+            ("a\\emachine ", " password"),
+            ("a\\emachine ", "x\n+password"),
+            ("a\\emachine", " password"),
+        ] {
+            let time = |bytes: usize, runs: usize| {
+                let payload = format!("{}{tail}", unit.repeat(bytes / unit.len()));
+                (0..runs)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        let _ = s.scrub(&payload);
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap_or_default()
+            };
+            let small = time(8 * 1024, 3);
+            let large = time(128 * 1024, 3);
+            assert!(
+                large < small * 32,
+                "spelled-escape scrub for {unit:?}+{tail:?} grew super-linearly: {small:?} -> {large:?}"
+            );
+        }
     }
 }

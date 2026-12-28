@@ -102,7 +102,13 @@ fn scrub_stripped(
     rules: RuleSet,
     mut tracker: Option<&mut RedactionTracker>,
 ) -> String {
+    if rules == RuleSet::Current {
+        merge_boundaries(&mut boundaries, spelled_escape_boundaries(&out));
+    }
     let mut shadows = Shadows::of(&out);
+    if rules == RuleSet::Current {
+        merge_decoded_escape_boundaries(&out, shadows.as_ref(), &mut boundaries);
+    }
     let mut separated = Separated::of(&out, &boundaries);
 
     // Tier 1 — Private keys: run first while base64 body lines are intact.
@@ -118,6 +124,9 @@ fn scrub_stripped(
             );
             drop(shadows.take());
             shadows = Shadows::of(&out);
+            if rules == RuleSet::Current {
+                merge_decoded_escape_boundaries(&out, shadows.as_ref(), &mut boundaries);
+            }
             separated = Separated::of(&out, &boundaries);
         }
     }
@@ -144,6 +153,9 @@ fn scrub_stripped(
         out = replace_credential_spans(&out, tier2_spans, &mut boundaries, tracker.as_deref_mut());
         drop(shadows.take());
         shadows = Shadows::of(&out);
+        if rules == RuleSet::Current {
+            merge_decoded_escape_boundaries(&out, shadows.as_ref(), &mut boundaries);
+        }
         separated = Separated::of(&out, &boundaries);
     }
 
@@ -398,7 +410,26 @@ fn collect_rule_spans_all(
         spans.extend(
             collect_rule_spans(&separated.text, separated.shadows.as_ref(), rule)
                 .into_iter()
-                .map(|(start, end)| separated.original_span(text, start, end)),
+                .filter_map(|(start, end)| {
+                    let (orig_start, orig_end) = separated.original_span(text, start, end);
+                    // A synthetic `\n` injected by `Separated` can split a
+                    // function-call value (`SHADOW_PASS = createPass(^[[0mgl)`)
+                    // before its closing `)`, defeating `is_pass_call`. Check
+                    // the unsplit token in `text` before accepting the span.
+                    if rule.captures
+                        && end < separated.text.len()
+                        && separated.inserted.binary_search(&end).is_ok()
+                        && orig_end < text.len()
+                    {
+                        let token_end = text[orig_start..]
+                            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                            .map_or(text.len(), |rel| orig_start + rel);
+                        if is_pass_call(&text[..orig_start], &text[orig_start..token_end]) {
+                            return None;
+                        }
+                    }
+                    Some((orig_start, orig_end))
+                }),
         );
     }
     spans
@@ -420,6 +451,10 @@ enum BoundaryKind {
     /// `\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)`: every start inside one uppercase run
     /// shares the run's end, so one attempt answers the run.
     UpperRun,
+    /// `.netrc` entries starting with `machine` or `default`.
+    Netrc,
+    /// npm `_auth` / Docker `"auth"` rules.
+    Auth,
 }
 
 fn boundary_kind(pattern: &str) -> Option<BoundaryKind> {
@@ -429,6 +464,10 @@ fn boundary_kind(pattern: &str) -> Option<BoundaryKind> {
         Some(BoundaryKind::Curl)
     } else if pattern.starts_with(r"\b[A-Z][A-Z0-9_]*_(?:PASS|PWD)") {
         Some(BoundaryKind::UpperRun)
+    } else if pattern.starts_with(r"\bmachine") || pattern.starts_with(r"(?:\bmachine") {
+        Some(BoundaryKind::Netrc)
+    } else if pattern.starts_with(r"(?:(?:^|[^A-Za-z0-9])(?i:_auth)") {
+        Some(BoundaryKind::Auth)
     } else if pattern.starts_with(r"(?:^|[^A-Za-z]|%")
         || pattern.starts_with(r"(?:^|[\s")
         || pattern.starts_with(r"\b\d{6,10}:")
@@ -521,6 +560,88 @@ fn boundary_rule_spans(
         return out;
     };
     let captures = rule.rule.captures;
+    if *kind == BoundaryKind::Netrc {
+        let Some(last_pw) = text.rfind("password") else {
+            return out;
+        };
+        let is_edited = rule.rule.regex.as_str().contains(r"\r?\n\+");
+        if is_edited && !text.contains("\n+") {
+            return out;
+        }
+        let mut dead_comment_end = 0usize;
+        let mut dead_comment_mask = 0u16;
+        let mut dead_edit_line_end = 0usize;
+        let mut cached_block = (0usize, 0usize);
+        let mut cur_eol = 0usize;
+        let mut idx = 0;
+        while idx < boundaries.len() {
+            let b = boundaries[idx];
+            if b > last_pw {
+                break;
+            }
+            if !(text[b..].starts_with("machine") || text[b..].starts_with("default"))
+                || !text[b + 7..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+            {
+                idx += 1;
+                continue;
+            }
+            if is_edited && b < dead_edit_line_end {
+                idx += 1;
+                continue;
+            }
+            if b >= cur_eol {
+                cur_eol = line_end(text, b);
+            }
+            let eol = cur_eol;
+            if b >= dead_comment_end {
+                dead_comment_mask = 0;
+            }
+            let prefix_mask = netrc_eol_prefix_mask(&text[b..eol]);
+            let comment_dead =
+                b < dead_comment_end && prefix_mask != 0 && (dead_comment_mask & prefix_mask) != 0;
+            let slice = if comment_dead {
+                &text[b..eol]
+            } else {
+                &text[b..]
+            };
+            if let Some((start, end, whole_end)) = anchored_match(anchored, slice, captures) {
+                out.push((b + start, b + end));
+                let skip_to = b + whole_end;
+                idx += 1;
+                while idx < boundaries.len() && boundaries[idx] < skip_to {
+                    idx += 1;
+                }
+            } else {
+                if is_edited && prefix_mask == (1 << 9) {
+                    dead_edit_line_end = dead_edit_line_end.max(eol);
+                }
+                if !comment_dead && (prefix_mask & ((1 << 9) - 1)) != 0 {
+                    let block_end = if eol >= cached_block.0 && eol < cached_block.1 {
+                        cached_block.1
+                    } else {
+                        let end = netrc_comment_block_end(text, eol);
+                        if end > eol {
+                            cached_block = (eol, end);
+                        }
+                        end
+                    };
+                    if block_end > eol {
+                        if block_end > dead_comment_end {
+                            dead_comment_end = block_end;
+                            dead_comment_mask = prefix_mask;
+                        } else {
+                            dead_comment_mask |= prefix_mask;
+                        }
+                    }
+                }
+                idx += 1;
+            }
+        }
+        return out;
+    }
     let bytes = text.as_bytes();
     let mut idx = 0;
     while idx < boundaries.len() {
@@ -612,6 +733,18 @@ fn boundary_rule_spans(
                         skip_to = b + whole.end();
                     }
                     (None, _) => skip_to = run_end,
+                }
+            }
+            BoundaryKind::Netrc => unreachable!("handled above"),
+            BoundaryKind::Auth => {
+                if !matches!(bytes[b], b'_' | b'"' | b'\'' | b'\\') {
+                    continue;
+                }
+                if let Some((start, end, whole_end)) =
+                    anchored_match(anchored, &text[b..], captures)
+                {
+                    out.push((b + start, b + end));
+                    skip_to = b + whole_end;
                 }
             }
         }
@@ -796,14 +929,378 @@ fn escapes_sit_in_key(run: &[u8], origin: &[usize], in_stored: &[bool]) -> bool 
     origin[key_end..].iter().all(|&at| in_stored[at])
 }
 
+/// Byte length of a textual escape introducer at `bytes[at..]` (`\u001b`,
+/// `\x1b`, `\033`, `\e` for ESC; `\u0007`, `\x07`, `\007` for BEL), and
+/// whether it spells ESC. Mirrors the server.
+fn spelled_escape_introducer(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
+    if bytes.get(at) != Some(&b'\\') {
+        return None;
+    }
+    match bytes.get(at + 1)? {
+        b'e' => Some((2, true)),
+        b'x' => {
+            let hi = *bytes.get(at + 2)?;
+            let lo = *bytes.get(at + 3)?;
+            if hi == b'1' && matches!(lo, b'b' | b'B') {
+                Some((4, true))
+            } else if hi == b'0' && lo == b'7' {
+                Some((4, false))
+            } else {
+                None
+            }
+        }
+        b'0' => {
+            if bytes.get(at + 2..at + 4) == Some(b"33") {
+                Some((4, true))
+            } else if bytes.get(at + 2..at + 4) == Some(b"07") {
+                Some((4, false))
+            } else {
+                None
+            }
+        }
+        b'u' => {
+            if bytes.get(at + 2..at + 5) == Some(b"001")
+                && matches!(bytes.get(at + 5), Some(b'b' | b'B'))
+            {
+                Some((6, true))
+            } else if bytes.get(at + 2..at + 6) == Some(b"0007") {
+                Some((6, false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn push_esc_follower_boundaries(bytes: &[u8], intro_end: usize, out: &mut Vec<usize>) {
+    out.push(intro_end);
+    match bytes.get(intro_end) {
+        Some(&b'[') => {
+            let mut p = intro_end + 1;
+            while p < bytes.len() && matches!(bytes[p], b'0'..=b'9' | b';' | b'?') {
+                p += 1;
+            }
+            while p < bytes.len() && (0x20..=0x2f).contains(&bytes[p]) {
+                p += 1;
+            }
+            if let Some(&final_byte) = bytes.get(p)
+                && (0x40..=0x7e).contains(&final_byte)
+                && final_byte != b'\\'
+            {
+                out.push(p);
+                out.push(p + 1);
+            }
+        }
+        Some(b'(' | b')' | b'*' | b'+')
+            if bytes
+                .get(intro_end + 1)
+                .is_some_and(u8::is_ascii_alphanumeric) =>
+        {
+            out.push(intro_end + 2);
+        }
+        Some(b'@'..=b'Z' | b'^' | b'_' | b'7' | b'8') => {
+            out.push(intro_end + 1);
+        }
+        _ => {}
+    }
+}
+
+fn glues_caret_csi_boundary(text: &str, pos: usize) -> bool {
+    text[pos..].starts_with("^[[")
+        && text[..pos].chars().next_back().is_some_and(|prev| {
+            is_boundary_gluing_char(prev) || matches!(prev, '"' | '\'' | '+' | '/' | '=')
+        })
+}
+
+fn netrc_eol_prefix_mask(line: &str) -> u16 {
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else {
+        return 0;
+    };
+    let is_dotted = |host: &str| host == "localhost" || host.contains('.') || host.contains(':');
+    let (dotted, mut state) = if first == "machine" {
+        let Some(host) = parts.next() else {
+            return 0;
+        };
+        if host.contains('"') || host.contains('\\') {
+            return 0;
+        }
+        (is_dotted(host), 0u8)
+    } else if first == "default" {
+        (false, 0u8)
+    } else {
+        return 0;
+    };
+    let mut has_login = false;
+    while let Some(tok) = parts.next() {
+        match (state, tok) {
+            (0, "login") => {
+                let Some(user) = parts.next() else {
+                    return 0;
+                };
+                if user.contains('"') || user.contains('\\') {
+                    return 0;
+                }
+                has_login = true;
+                state = 1;
+            }
+            (0, "account") if dotted => {
+                let Some(acct) = parts.next() else {
+                    return 0;
+                };
+                if acct.contains('"') || acct.contains('\\') {
+                    return 0;
+                }
+                state = 2;
+            }
+            (1, "account") => {
+                let Some(acct) = parts.next() else {
+                    return 0;
+                };
+                if acct.contains('"') || acct.contains('\\') {
+                    return 0;
+                }
+                state = 2;
+            }
+            (0..=2, "password") if dotted || has_login => {
+                if parts.next().is_none() {
+                    return if dotted && has_login { 1 << 7 } else { 1 << 8 };
+                }
+                return if dotted && has_login { 1 << 9 } else { 0 };
+            }
+            _ => return 0,
+        }
+    }
+    match (dotted, has_login, state == 2) {
+        (true, false, false) => 1 << 0,
+        (true, false, true) => 1 << 1,
+        (false, false, false) => 1 << 2,
+        (true, true, false) => 1 << 3,
+        (true, true, true) => 1 << 4,
+        (false, true, false) => 1 << 5,
+        (false, true, true) => 1 << 6,
+        (false, false, true) => 0,
+    }
+}
+
+fn line_end(text: &str, from: usize) -> usize {
+    text[from..].find('\n').map_or(text.len(), |rel| from + rel)
+}
+
+fn netrc_comment_block_end(text: &str, after_eol: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = after_eol;
+    while pos < bytes.len() && bytes[pos] == b'\n' {
+        let line_start = pos + 1;
+        let next_eol = line_end(text, line_start);
+        let mut p = line_start;
+        if bytes.get(p).is_some_and(|&b| matches!(b, b'+' | b'-')) {
+            p += 1;
+        } else {
+            let mut q = p;
+            while q < next_eol && matches!(bytes[q], b' ' | b'\t') {
+                q += 1;
+            }
+            let d0 = q;
+            while q < next_eol && bytes[q].is_ascii_digit() {
+                q += 1;
+            }
+            if q > d0 {
+                if bytes.get(q).is_some_and(|&b| matches!(b, b'\t' | b':')) {
+                    p = q + 1;
+                } else if text[q..next_eol].starts_with('→') {
+                    p = q + '→'.len_utf8();
+                }
+            }
+        }
+        while p < next_eol && matches!(bytes[p], b' ' | b'\t' | b'\r') {
+            p += 1;
+        }
+        if p == next_eol || bytes[p] == b'#' {
+            pos = next_eol;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn merge_decoded_escape_boundaries(
+    out: &str,
+    shadows: Option<&Shadows>,
+    boundaries: &mut Vec<usize>,
+) {
+    let Some(shadow) = shadows else {
+        return;
+    };
+    let decoded = raw_escape_boundaries(&shadow.fused.text);
+    if decoded.is_empty() {
+        return;
+    }
+    let mapped: Vec<usize> = decoded
+        .into_iter()
+        .filter_map(|sb| shadow.fused.origin.get(sb).copied())
+        .filter(|&pos| pos > 0 && pos < out.len() && out.is_char_boundary(pos))
+        .collect();
+    merge_boundaries(boundaries, mapped);
+}
+
+fn spelled_escape_boundaries(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.iter().any(|&b| b == b'\\' || b == b'^') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some((len, is_esc)) = spelled_escape_introducer(bytes, i) {
+                let intro_end = i + len;
+                if is_esc {
+                    push_esc_follower_boundaries(bytes, intro_end, &mut out);
+                } else {
+                    out.push(intro_end);
+                }
+                i = intro_end;
+                continue;
+            }
+        } else if bytes[i] == b'^' && bytes.get(i + 1..i + 3) == Some(b"[[") {
+            let mut p = i + 3;
+            while p < bytes.len() && matches!(bytes[p], b'0'..=b'9' | b';' | b'?') {
+                p += 1;
+            }
+            while p < bytes.len() && (0x20..=0x2f).contains(&bytes[p]) {
+                p += 1;
+            }
+            if let Some(&final_byte) = bytes.get(p)
+                && (0x40..=0x7e).contains(&final_byte)
+                && final_byte != b'\\'
+            {
+                out.push(i);
+                out.push(p);
+                out.push(p + 1);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.retain(|&pos| {
+        pos > 0
+            && pos < text.len()
+            && text.is_char_boundary(pos)
+            && (glues_boundary(text, pos) || glues_caret_csi_boundary(text, pos))
+    });
+    out
+}
+
+fn raw_escape_boundaries(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0x1b {
+            push_esc_follower_boundaries(bytes, i + 1, &mut out);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.retain(|&pos| {
+        pos > 0 && pos < text.len() && text.is_char_boundary(pos) && glues_boundary(text, pos)
+    });
+    out
+}
+
+fn merge_boundaries(base: &mut Vec<usize>, extra: Vec<usize>) {
+    if extra.is_empty() {
+        return;
+    }
+    base.extend(extra);
+    base.sort_unstable();
+    base.dedup();
+}
+
+/// End byte offset of a client or server redaction marker starting at `start`,
+/// or `None`. Mirrors the server.
+fn redaction_marker_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start..)?.strip_prefix(b"[REDACTED")?;
+    if rest.starts_with(b"]") {
+        return Some(start + 10);
+    }
+    if rest.starts_with(b" CREDENTIAL]") {
+        return Some(start + 21);
+    }
+    if rest.starts_with(b" PRIVATE KEY]") {
+        return Some(start + 22);
+    }
+    if let Some(after_colon) = rest.strip_prefix(b":") {
+        let label_len = after_colon
+            .iter()
+            .take_while(|b| b.is_ascii_lowercase() || **b == b'_')
+            .count();
+        if label_len > 0 && after_colon.get(label_len) == Some(&b']') {
+            return Some(start + 9 + 1 + label_len + 1);
+        }
+    }
+    None
+}
+
+fn collect_redaction_markers(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains("[REDACTED") {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut markers = Vec::new();
+    let mut at = 0;
+    while let Some(rel) = text[at..].find("[REDACTED") {
+        let start = at + rel;
+        if let Some(end) = redaction_marker_end(bytes, start) {
+            markers.push((start, end));
+            at = end;
+        } else {
+            at = start + 1;
+        }
+    }
+    markers
+}
+
+fn whole_markers(
+    markers: &[(usize, usize)],
+    (mut start, mut end): (usize, usize),
+) -> (usize, usize) {
+    if markers.is_empty() || start >= end {
+        return (start, end);
+    }
+    let si = markers.partition_point(|&(_, m_end)| m_end <= start);
+    if let Some(&(m_start, m_end)) = markers.get(si)
+        && m_start < start
+        && start < m_end
+    {
+        start = m_start;
+    }
+    let ei = markers.partition_point(|&(m_start, _)| m_start < end);
+    if let Some(&(m_start, m_end)) = ei.checked_sub(1).and_then(|i| markers.get(i))
+        && m_start < end
+        && end < m_end
+    {
+        end = m_end;
+    }
+    (start, end)
+}
+
 /// Replace each run of `text` bytes that `missed` marks (one entry per byte)
 /// with the run's first marker.
 fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
     if missed.iter().all(Option::is_none) {
         return text.to_owned();
     }
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
+    let markers = collect_redaction_markers(text);
+    let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
     let mut at = 0;
     while at < text.len() {
         let Some(marker) = missed.get(at).copied().flatten() else {
@@ -822,10 +1319,22 @@ fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
         let end = (end..=text.len())
             .find(|&i| text.is_char_boundary(i))
             .unwrap_or(text.len());
+        let (start, end) = whole_markers(&markers, (start, end));
+        if let Some(last) = spans.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            spans.push((start, end, marker));
+        }
+        at = end;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end, marker) in spans {
         out.push_str(&text[copied..start]);
         out.push_str(marker);
         copied = end;
-        at = end;
     }
     out.push_str(&text[copied..]);
     out
@@ -863,7 +1372,10 @@ fn remap_boundaries(
         remapped.push(at);
     }
     remapped.retain(|&pos| {
-        pos > 0 && pos < out.len() && out.is_char_boundary(pos) && glues_boundary(out, pos)
+        pos > 0
+            && pos < out.len()
+            && out.is_char_boundary(pos)
+            && (glues_boundary(out, pos) || glues_caret_csi_boundary(out, pos))
     });
     *boundaries = remapped;
 }
@@ -1117,9 +1629,10 @@ fn replace_spans(
     boundaries: &mut Vec<usize>,
     tracker: Option<&mut RedactionTracker>,
 ) -> String {
+    let markers = collect_redaction_markers(text);
     let mut spans: Vec<_> = spans
         .into_iter()
-        .map(|span| whole_escapes(text, span))
+        .map(|span| whole_escapes(text, whole_markers(&markers, span)))
         .collect();
     spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
@@ -1153,10 +1666,11 @@ fn replace_credential_spans(
     boundaries: &mut Vec<usize>,
     tracker: Option<&mut RedactionTracker>,
 ) -> String {
+    let markers = collect_redaction_markers(text);
     let mut spans: Vec<_> = spans
         .into_iter()
         .map(|(start, end, is_credential)| {
-            let (start, end) = whole_escapes(text, (start, end));
+            let (start, end) = whole_escapes(text, whole_markers(&markers, (start, end)));
             (start, end, is_credential)
         })
         .collect();

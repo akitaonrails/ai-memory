@@ -821,3 +821,258 @@ fn nothing_the_3_8_4_release_redacted_is_left_visible() {
     }
     assert!(checked > 350, "only {checked} recorded cases");
 }
+
+/// #3365: client scrub treats spelled terminal escapes as token boundaries,
+/// preserves keys (no R2 truncation) and markers on re-scrub, and stays linear.
+#[test]
+fn spelled_escapes_act_as_client_boundaries_and_preserve_keys() {
+    let aws = concat!("AKIA", "FAKEFAKEFAKEFAKE");
+    let pass = "FAKEfake0123456789";
+
+    // R2: client keeps the key intact (`\eapi_key=[REDACTED]`, not `…_key=…`).
+    let api_in = format!(r#"prefix \eapi_key={pass} suffix"#);
+    let api_out = sanitize_external_text(&api_in);
+    assert!(!api_out.contains(pass), "{api_out:?}");
+    assert!(api_out.contains(r#"\eapi_key=[REDACTED]"#), "{api_out:?}");
+    assert_eq!(sanitize_external_text(&api_out), api_out);
+
+    for (input, secret) in [
+        (format!(r#"{{"stdout":"ok\u001b[0m{aws}"}}"#), aws),
+        (format!(r#"{{"stdout":"ok\\u001b[0m{aws}"}}"#), aws),
+        (format!(r#"{{"stdout":"ok\u001b\u005b0m{aws}"}}"#), aws),
+        (format!(r#"ok\x1b[1;2{aws} end"#), aws),
+        (format!(r#"ok\033[32mDB_PASS={pass} end"#), pass),
+        (format!(r#"ok\x1bPASSWORD={pass} end"#), pass),
+        (format!("ok\x1b\\u001b[0m{aws} end"), aws),
+        (format!("ok\x1b\\ePASSWORD={pass} end"), pass),
+        (format!(r#"ok\x1b[0m{aws}[REDACTED]"#), aws),
+        // Right-delimited credentials glued before caret-CSI `^[[0m`.
+        (r#"{"password":"hunt3r"^[[0m}"#.to_owned(), "hunt3r"),
+        (
+            r#"{"password":"my secret pass"^[[0m}"#.to_owned(),
+            "my secret pass",
+        ),
+        (r#"{'password': 'k#9Lm$2q'^[[0m}"#.to_owned(), "k#9Lm$2q"),
+        (
+            concat!(
+                "-----BEGIN ",
+                "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA^[[0m"
+            )
+            .to_owned(),
+            "b3BlbnNzaC1rZXktdjEAAAAA",
+        ),
+        // Decoded `\u001b\u005b0m` followed by `Default_Ignorable` + split credential.
+        (
+            format!(
+                "ok\\u001b\\u005b0m\u{200b}AK\u{200b}IA{}",
+                "FAKEFAKEFAKEFAKE"
+            ),
+            "FAKEFAKEFAKEFAKE",
+        ),
+        (
+            format!(
+                "ok\\u001b\\u005b0m\u{200b}sk-leak-\u{200b}{}",
+                "0123456789abcdef0123"
+            ),
+            "0123456789abcdef0123",
+        ),
+        // Earlier failing `.netrc` prefix must never poison a later valid entry.
+        (
+            "a\\emachine foo a\\emachine real.example.com login ci password OLDfake0123\n+password NEWsecret999"
+                .to_owned(),
+            "NEWsecret999",
+        ),
+        (
+            "a\x07machine foo a\x07machine real.example.com login ci password OLDfake0123\n+password NEWsecret999"
+                .to_owned(),
+            "NEWsecret999",
+        ),
+        (
+            "a\\emachine bad host\n# a\\emachine real.example.com\nlogin ci\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\x07machine bad host\n# a\x07machine real.example.com\nlogin ci\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\\emachine bad login ci\n# a\\emachine real.example.com login ci\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\x07machine bad login ci\n# a\x07machine real.example.com login ci\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\\emachine a.b account ops\n# a\\emachine b.c\nlogin ci\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\x07machine a.b account ops\n# a\x07machine b.c\nlogin ci\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\\emachine a.b login ci account ops\n# a\\emachine b.c login ci\naccount ops\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\x07machine a.b login ci account ops\n# a\x07machine b.c login ci\naccount ops\npassword secretpassword"
+                .to_owned(),
+            "secretpassword",
+        ),
+        (
+            "a\\edefault password\n# a\\emachine a.b password\nFAKEfake0123".to_owned(),
+            "FAKEfake0123",
+        ),
+        (
+            "a\x07default password\n# a\x07machine a.b password\nFAKEfake0123".to_owned(),
+            "FAKEfake0123",
+        ),
+    ] {
+        let out = sanitize_external_text(&input);
+        assert!(!out.contains(secret), "{input:?} -> {out:?}");
+        let twice = sanitize_external_text(&out);
+        assert!(!twice.contains(secret), "re-scrub leaked: {twice:?}");
+        assert_eq!(
+            sanitize_external_text(&twice),
+            twice,
+            "did not stabilize: {twice:?}"
+        );
+    }
+
+    // Credential-free controls must stay byte-for-byte intact.
+    for clean in [
+        "SHADOW_PASS = createPass(^[[0mgl)",
+        "FIRST_PASS = auto(^[[0m)",
+        r#"\Qprefix\Ebearer something123"#,
+        r#"C:\Esk-learn-pipeline-tuning"#,
+    ] {
+        assert_eq!(sanitize_external_text(clean), clean, "{clean:?}");
+    }
+
+    // Linear timing on spelled escapes (including hostile `.netrc` inputs).
+    for (unit, tail) in [
+        (r#"a\x1b[0m"#, "=FAKEfake0123456789"),
+        (r#"a\u001b[0m"#, "=FAKEfake0123456789"),
+        (r#"a\e"#, "=FAKEfake0123456789"),
+        (r#"\x1b[0"#, "=FAKEfake0123456789"),
+        ("a\\emachine a.b\n# ", ""),
+        ("a\\edefault\n# ", ""),
+        ("a\\emachine a.b login ci password $PASS ", ""),
+        ("a\\emachine ", " password"),
+        ("a\\emachine ", "x\n+password"),
+        ("a\\emachine", " password"),
+    ] {
+        let time = |bytes: usize, runs: usize| {
+            let payload = format!("{}{tail}", unit.repeat(bytes / unit.len()));
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = sanitize_external_text(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        let small = time(8 * 1024, 3);
+        let large = time(128 * 1024, 3);
+        assert!(
+            large < small * 32,
+            "client spelled-escape scrub for {unit:?}+{tail:?} grew super-linearly: {small:?} -> {large:?}"
+        );
+    }
+
+    // Fuzz: spelled escapes + raw escapes + markers + UTF-8 stay panic-free,
+    // idempotent, and keep markers whole.
+    let pieces = [
+        r#"\u001b"#,
+        r#"\\u001b"#,
+        r#"\u0007"#,
+        r#"\x1b"#,
+        r#"\x07"#,
+        r#"\033"#,
+        r#"\e"#,
+        "[0m",
+        "[1;2",
+        "^[[0m",
+        "\x1b",
+        "\x1b\\",
+        "\x1b[0m",
+        "\\",
+        " ",
+        "é",
+        "password=",
+        "api_key=",
+        "DB_PASS=",
+        "FAKEfake0123456789",
+        concat!("AKIA", "FAKEFAKEFAKEFAKE"),
+        concat!("sk-leak-", "0123456789abcdef0123"),
+        "[REDACTED]",
+        "[REDACTED CREDENTIAL]",
+        "tail",
+    ];
+    let mut seed: u64 = 0x3365_c11e_0001;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let assert_client_markers_whole = |input: &str, out: &str, check_tails: bool| {
+        if check_tails {
+            assert!(
+                !out.contains(" CREDENTIAL]") || out.contains("[REDACTED CREDENTIAL]"),
+                "dangling CREDENTIAL]: {input:?} -> {out:?}"
+            );
+            assert!(
+                !out.contains(" PRIVATE KEY]") || out.contains("[REDACTED PRIVATE KEY]"),
+                "dangling PRIVATE KEY]: {input:?} -> {out:?}"
+            );
+        }
+        let mut at = 0;
+        while let Some(rel) = out[at..].find("[REDACTED") {
+            let start = at + rel;
+            let rest = &out[start + "[REDACTED".len()..];
+            let len = if rest.starts_with(']') {
+                1
+            } else if rest.starts_with(" CREDENTIAL]") {
+                " CREDENTIAL]".len()
+            } else if rest.starts_with(" PRIVATE KEY]") {
+                " PRIVATE KEY]".len()
+            } else {
+                panic!("broken client marker at {start}: {input:?} -> {out:?}");
+            };
+            at = start + "[REDACTED".len() + len;
+        }
+    };
+    for _ in 0..4_000 {
+        let len = 1 + (next() % 10) as usize;
+        let input: String = (0..len)
+            .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+            .collect();
+        let has_raw_esc = input.contains('\x1b');
+        let once = sanitize_external_text(&input);
+        let twice = sanitize_external_text(&once);
+        assert_client_markers_whole(&input, &once, !has_raw_esc);
+        assert_client_markers_whole(&once, &twice, !has_raw_esc);
+        for secret in [
+            "FAKEfake0123456789",
+            concat!("AKIA", "FAKEFAKEFAKEFAKE"),
+            concat!("sk-leak-", "0123456789abcdef0123"),
+        ] {
+            if !once.contains(secret) {
+                assert!(
+                    !twice.contains(secret),
+                    "secret reappeared on client re-scrub: {input:?} -> {once:?} -> {twice:?}"
+                );
+            }
+        }
+    }
+}
