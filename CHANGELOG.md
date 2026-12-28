@@ -22,7 +22,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the `ai-memory-wikisync` post-merge hook skipping sync when a
   workspace, project, destination or included family started with a dash.
-  Run `install-hook` again to update an affected hook.
+  Run `install-hook` again to update an affected hook. (#3395)
 
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
