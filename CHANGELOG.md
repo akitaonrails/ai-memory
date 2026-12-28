@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   at most 128 entries, a key of at most 256 bytes, a value of at most 64 KiB
   and no NUL byte in either. The file used to be loaded without any limit
   and passed straight into the child environment. A file that exceeds a
-  bound is refused before the harness starts. (#0000)
+  bound is refused before the harness starts. (#3419)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
