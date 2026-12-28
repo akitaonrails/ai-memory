@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added Turkish FTS5 retrieval and hook heuristics: fold Turkish dotted `'İ'`
+  (`i\u{0307}`) in `FtsStopwords`, expand literal `'ı'` query terms with
+  dotless/dotted variants, add opt-in `[search.fts] turkish_fold`
+  (`AI_MEMORY_SEARCH__FTS__TURKISH_FOLD`, default `false`) for zero-migration
+  ASCII-to-Turkish query matching, and recognize Turkish session-recall
+  prompts and acknowledgment phrases.
 - Added `[run] launch_probe_timeout_ms` (env
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to
