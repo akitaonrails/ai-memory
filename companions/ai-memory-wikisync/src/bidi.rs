@@ -787,10 +787,7 @@ fn plan_import(
         // as `title:`. Sending it back would pin the title. Only a base that
         // is that export proves the line was not typed in Git: a person who
         // adds `title:` sets an explicit title, even one equal to the heading.
-        if base_is_old_export
-            && page.frontmatter.get("title").is_none()
-            && meta.title.as_deref() == Some(&page.title)
-        {
+        if base_is_old_export && meta.title.as_deref() == Some(&page.title) {
             meta.title = None;
         }
     }

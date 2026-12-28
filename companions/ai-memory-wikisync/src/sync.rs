@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 
 use crate::atomic;
 use crate::client::{ApiClient, ApiPage, PageSummary};
@@ -244,8 +245,15 @@ pub fn render_page(page: &ApiPage) -> Result<String> {
 /// the server does not, so rewriting it is lossless. `None` when the page
 /// sets its own title (or has none), because both builds render it alike.
 pub fn derived_title_export(page: &ApiPage) -> Option<String> {
-    if page.frontmatter.get("title").is_some() || page.title.is_empty() {
+    if page.title.is_empty() {
         return None;
+    }
+    // The server also derives a title for null and blank YAML values.
+    // Keep other non-string values out of this upgrade.
+    match page.frontmatter.get("title") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(title)) if title.trim().is_empty() => {}
+        _ => return None,
     }
     let mut meta = PageMeta::from_server(&page.tier, page.pinned, &page.frontmatter);
     meta.title = Some(page.title.clone());
