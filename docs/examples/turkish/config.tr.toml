@@ -1,0 +1,67 @@
+# Turkish-optimized ai-memory configuration template (no secrets).
+#
+# Copy the sections you need into your local config.toml (keeping any existing
+# LLM provider settings and leaving `[auth]` last in the file).
+#
+# Interface language: "tr" (Turkish), "en", "pt-BR", "es-AR" or "zh-CN".
+language = "tr"
+
+bind = "127.0.0.1:49374"
+allowed_hosts = ["localhost", "127.0.0.1", "::1"]
+log_level = "info"
+
+# --- Multilingual Embedding Model ----------------------------------------
+# Default: local Ollama bge-m3 (1024 dims, no query prefix required).
+# Setup: `ollama pull bge-m3`
+embedding_provider = "openai-compat"
+embedding_base_url = "http://127.0.0.1:11434/v1"
+embedding_model    = "bge-m3"
+embedding_dim      = 1024
+
+# Alternative (built-in local multilingual model without Ollama, 384 dims):
+# embedding_provider = "local"
+# embedding_model    = "multilingual-e5-small"
+# embedding_dim      = 384
+
+# --- Consolidation -------------------------------------------------------
+[consolidation]
+# Turkish agglutinative morphology produces denser tokens per character than
+# English; a 0.65 safety margin prevents context-window overflows.
+input_token_safety_margin = 0.65
+output_language = "Turkish"
+
+# --- Retrieval Signals ---------------------------------------------------
+[retrieval]
+abstract_vectors = true
+query_intent = true
+observation_stream = true
+
+# --- Full-Text Search (FTS5) Turkish Tuning ------------------------------
+[search.fts]
+# Opt-in query-time dotless ı <-> i/I folding (no database migration needed).
+turkish_fold = true
+
+# High-frequency Turkish + English function words filtered before BM25 scoring.
+# Includes both accented Turkish and ASCII spellings.
+stopwords = [
+    "ve", "veya", "ile", "için", "icin", "bir", "bu", "şu", "su", "o",
+    "da", "de", "ki", "mi", "mı", "mu", "mü", "ne", "ya", "ama",
+    "fakat", "ancak", "gibi", "daha", "çok", "cok", "en", "her", "hem",
+    "ise", "olarak", "olan", "kadar", "sonra", "önce", "once", "göre", "gore",
+    "karşı", "karsi", "var", "yok", "ben", "sen", "biz", "siz", "onlar",
+    "bana", "sana", "bunu", "şunu", "sunu", "böyle", "boyle", "şöyle", "soyle",
+    "nasıl", "nasil", "neden", "niçin", "nicin", "hangi", "kim", "nerede",
+    "tüm", "tum", "bütün", "butun", "diğer", "diger", "bazı", "bazi",
+    "şey", "sey", "artık", "artik", "bile", "sadece", "yalnız", "yalniz",
+    "üzere", "uzere", "dolayı", "dolayi", "rağmen", "ragmen",
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by",
+    "can", "could", "did", "do", "does", "for", "from", "had", "has", "have",
+    "how", "i", "if", "in", "is", "it", "its", "me", "my", "of",
+    "on", "or", "our", "should", "so", "that", "the", "their", "them", "they",
+    "this", "to", "was", "we", "were", "what", "when", "where", "which", "who",
+    "why", "will", "with", "would", "you", "your"
+]
+
+# NOTE: keep `[auth]` as the final table in config.toml.
+[auth]
+secure_cookie = false
