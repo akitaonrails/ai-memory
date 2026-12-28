@@ -6720,7 +6720,11 @@ function spawnNativeHook(event: string, payload: Record<string, unknown>, profil
     const child = spawn(NATIVE_HOOK, args, {{
       stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
-      env: {{ ...process.env, AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "" }},
+      env: {{
+        ...process.env,
+        AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "",
+        ...(isSubagentSession(payload) ? {{ AI_MEMORY_SESSION_ORIGIN: "automation" }} : {{}}),
+      }},
       timeout: 5000,
     }});
     child.on("error", () => {{}});
@@ -6774,11 +6778,23 @@ function spawnNativeHandoff(cwd: string, id: string | undefined, profile: string
   }});
 }}
 
+// A subagent runs in a child session whose prompt is the parent agent's brief,
+// not the user's words, so the session is stamped as automation and
+// `harvest_prompts = "interactive"` skips it (#3416). Only a child session is
+// marked: the OpenCode server hosts the user's sessions too, so
+// `AI_MEMORY_SESSION_ORIGIN` cannot tell them apart
+// (https://opencode.ai/docs/agents/#subagents).
+function isSubagentSession(payload: Record<string, unknown>): boolean {{
+  if (typeof payload.agent_id === "string" && payload.agent_id) return true;
+  return typeof payload.sessionID === "string" && sessionParents.has(payload.sessionID);
+}}
+
 function postHook(event: string, payload: Record<string, unknown>): void {{
   const url = new URL(`${{SERVER}}/hook`);
   url.searchParams.set("event", event);
   url.searchParams.set("agent", AGENT);
   if (!applyMarkerParams(url, typeof payload.cwd === "string" ? payload.cwd : undefined)) return;
+  if (isSubagentSession(payload)) url.searchParams.set("session_origin", "automation");
   const policy = capturePolicy(payload, typeof payload.cwd === "string" ? payload.cwd : undefined, event);
   if (policy.disposition === "drop") {{
     // A drop *because the repository is server-routed* (#2122) goes to the
@@ -17006,9 +17022,10 @@ model = "gpt-5"
             .find("fetchHandoff(")
             .expect("the transform still claims for a top-level session");
         assert!(guard < claim, "a subagent must return before the claim");
-        // Capture is untouched: besides this claim, only the post-compaction
-        // note and anchor (#1983), both delivery, consult the parent map.
-        assert_eq!(plugin.matches("sessionParents.has(").count(), 3);
+        // Besides this claim, only the post-compaction note and anchor
+        // (#1983) and the automation stamp on a child session's hooks
+        // (#3416) consult the parent map. Capture still records the child.
+        assert_eq!(plugin.matches("sessionParents.has(").count(), 4);
     }
 
     #[test]
@@ -17037,6 +17054,12 @@ model = "gpt-5"
         // only when it is a real string (root sessions stay unmarked).
         assert!(plugin.contains("agent_id: session.parentID"));
         assert!(plugin.contains("if (!session || session.parentID) return"));
+        // #3416: the shared delivery path stamps a child session's hooks as
+        // automation from that marker.
+        let post = &plugin[plugin.find("function postHook(").unwrap()..];
+        assert!(post.contains(
+            "if (isSubagentSession(payload)) url.searchParams.set(\"session_origin\", \"automation\");"
+        ));
         // V2 hooks, from `@opencode/plugin@2.0.10`.
         assert!(plugin.contains("ctx.event.subscribe"));
         assert!(plugin.contains("ctx.session.hook(\"prompt\""));
@@ -17435,6 +17458,9 @@ process.exit(0);
             assert!(!helper.contains("--capture-assistant"));
             assert!(!helper.contains("AI_MEMORY_AUTH_TOKEN: profile"));
             assert!(helper.contains("windowsHide: true,"));
+            assert!(helper.contains(
+                "...(isSubagentSession(payload) ? { AI_MEMORY_SESSION_ORIGIN: \"automation\" } : {}),"
+            ));
             assert!(helper.contains("child.stdin.end(JSON.stringify(payload));"));
         }
     }
@@ -18821,7 +18847,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const project = process.argv[2]!;
 const claims: string[] = [];
-const hooks: { event: string; sessionID: unknown; agent_id: unknown }[] = [];
+const hooks: { event: string; sessionID: unknown; agent_id: unknown; origin: unknown }[] = [];
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   let body = "";
@@ -18840,6 +18866,7 @@ const server = createServer((req, res) => {
         event: url.searchParams.get("event") ?? "",
         sessionID: payload.sessionID ?? null,
         agent_id: payload.agent_id ?? null,
+        origin: url.searchParams.get("session_origin"),
       });
     }
     res.writeHead(204);
@@ -18950,6 +18977,33 @@ process.stdout.write(JSON.stringify({ claims, delivered, hooks }) + "\n", (error
                 [serde_json::json!("root")],
                 "{run}"
             );
+            // A subagent's brief is not the user's words: every event of the
+            // child session stamps it as automation, so `harvest_prompts =
+            // "interactive"` skips its prompts (#3416). The resumed child is
+            // known from its first `session.updated` on, which stamps the
+            // session before it ends.
+            let origins = |id: &str| -> Vec<serde_json::Value> {
+                hooks
+                    .iter()
+                    .filter(|hook| hook["sessionID"] == id)
+                    .map(|hook| hook["origin"].clone())
+                    .collect()
+            };
+            assert!(
+                origins("task").iter().all(|origin| origin == "automation"),
+                "{run}"
+            );
+            assert_eq!(
+                origins("resumed").last(),
+                Some(&serde_json::json!("automation")),
+                "{run}"
+            );
+            for id in ["root", "continued"] {
+                assert!(
+                    origins(id).iter().all(serde_json::Value::is_null),
+                    "a top-level session is the user's own: {id}: {run}"
+                );
+            }
             // The top-level sessions stay unmarked, their ends included.
             for id in ["root", "continued"] {
                 assert_eq!(

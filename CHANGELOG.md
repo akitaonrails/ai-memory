@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- The OpenCode plugins now mark a subagent's child session as automation, so
+  `[profile] harvest_prompts = "interactive"` no longer harvests the brief the
+  parent agent wrote as your own preference. Setting
+  `AI_MEMORY_SESSION_ORIGIN=automation` could not do this, because one OpenCode
+  server hosts both your sessions and its subagents. Top-level sessions keep no
+  origin. `ai-memory upgrade` regenerates the plugin; sessions stored before
+  that stay in the harvest. (#3416)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

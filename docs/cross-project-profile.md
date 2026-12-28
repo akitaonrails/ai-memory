@@ -530,6 +530,12 @@ interactive session you start by hand in the same project still contributes.
 That is unlike `contribute = false`, which takes the whole project out for
 everyone.
 
+The OpenCode plugins mark a subagent's child session as automation on their
+own, since the brief the parent agent writes arrives there as the session's
+prompt. `AI_MEMORY_SESSION_ORIGIN` cannot do that for OpenCode: one OpenCode
+server hosts your sessions and its subagents alike. Sessions stored before
+the plugin was regenerated keep no origin and stay in the harvest.
+
 ## Privacy and isolation
 
 - A private profile (`share = "user"`) is a restricted project: another
