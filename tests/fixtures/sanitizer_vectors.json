@@ -136,6 +136,15 @@
     {"input": "npm config set //registry.example.com/:_auth ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["npm config set //registry.example.com/:_auth "]},
     {"input": "{\"_auth\":\"ZmFrZXVzZXI6RkFLRWZha2UwMTIz\",\"email\":\"ci@example.com\"}", "secret": "ZmFrZXVzZXI6RkFLRWZha2UwMTIz", "kept": ["\"email\":\"ci@example.com\""]}
   ],
+  "stored_json_fields": [
+    {"input": "{\"stdout\":\"id\\u0007AKIAFAKEFAKE\\u0007FAKEFAKE\\u0007tail\"}", "secret": "FAKEFAKE", "kept": ["{\"stdout\":\"id\\u0007", "tail\"}"]},
+    {"input": "{\"stdout\":\"AKIAFAKE\\u001bFAKEFAKEFAKE end\"}", "secret": "FAKEFAKE", "kept": ["{\"stdout\":\"", " end\"}"]},
+    {"input": "{\"stdout\":\"x AKIAFAKE\\u001b[0mFAKEFAKEFAKE end\"}", "secret": "FAKEFAKE", "kept": ["{\"stdout\":\"x ", " end\"}"]},
+    {"input": "{\"stdout\":\"\\\"Bearer ABCDEFGHIJ\\\\u200bBearer a\\\\u0069m_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZA=YYYYYYY\\\"\"}", "secret": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ", "kept": ["{\"stdout\":\"\\\""]},
+    {"input": "{\"stdout\":\"{\\\"command\\\":\\\"curl --user \\\\\\\"admin:FAKEfake0123456789\\\\\\\" https://example.test\\\"}\"}", "secret": "FAKEfake0123456789", "kept": ["curl --user ", " https://example.test\\\"}\"}"]},
+    {"input": "{\"stdout\":\"{\\\"stdout\\\":\\\"machine git.example.com\\\\n  login ci\\\\n  password FAKEfake0123\\\\n\\\",\\\"code\\\":0}\"}", "secret": "FAKEfake0123", "kept": ["machine git.example.com", "login ci", "\\\"code\\\":0}\"}"]},
+    {"input": "{\"stdout\":\"{\\\"stdout\\\":\\\"{\\\\\\\"db_password\\\\\\\":\\\\\\\"FAKEfake0123456789\\\\\\\"}\\\",\\\"code\\\":0}\"}", "secret": "FAKEfake0123456789", "kept": ["\\\"code\\\":0}\"}"]}
+  ],
   "invisibles": [
     "\u200b",
     "\u200c",
@@ -262,6 +271,9 @@
     "The machine requires login password authentication",
     "Log into the machine with login and password credentials",
     "SSH to the machine 10.0.0.5:22 password authentication is off",
-    "default login admin password reset."
+    "default login admin password reset.",
+    "{\"stdout\":\"{\\\"path\\\":\\\"C:\\\\\\\\new\\\\\\\\table\\\\\\\\readme.txt\\\",\\\"line\\\":\\\"a\\\\tb\\\\nc\\\"}\"}",
+    "{\"stdout\":\"{\\\"stdout\\\":\\\"\\\\u001b[32mbuild ok\\\\u001b[0m\\\\nkey: value\\\"}\"}",
+    "{\"stdout\":\"\\u001b[1mtotal\\u001b[0m 12\\u0007\"}"
   ]
 }
