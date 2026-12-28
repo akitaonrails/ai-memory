@@ -20918,9 +20918,13 @@ mod tests {
         };
         // A bare ORDER BY rank delegates the sort to FTS5. Only the
         // outer SQLite sort increments this statement's sort counter.
-        let short = "alpha OR beta";
-        assert_eq!(run(short, super::page_fts_order(short)).1, 0);
-        let long = [short; 64].join(" OR ");
+        // Both prompts have 128 words. The stopword and inserted ORs
+        // must not push the first query past 127 searchable terms.
+        let prefix = ["alpha"; 127].join(" ");
+        let stopwords = super::FtsStopwords::default();
+        let short = super::normalize_fts_query(&format!("{prefix} the"), &stopwords);
+        assert_eq!(run(&short, super::page_fts_order(&short)).1, 0);
+        let long = super::normalize_fts_query(&format!("{prefix} beta"), &stopwords);
         let (expected, _) = run(&long, "pages_fts.rank");
         let (actual, sorts) = run(&long, super::page_fts_order(&long));
         assert_eq!(actual.len(), 20);
