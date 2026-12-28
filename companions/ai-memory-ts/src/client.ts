@@ -586,7 +586,9 @@ export class PagesNamespace {
    * If the first body is truncated and fits within 64,000 characters, read
    * it once more with that cap. A body that still cannot be read in full
    * causes {@link ProtocolError} before `change` is called. The same applies
-   * when the page has scalar or list frontmatter instead of a YAML mapping.
+   * when the page has scalar or list frontmatter instead of a YAML mapping,
+   * or carries `consolidated_by: "agent"` (an agent-curated session summary
+   * whose marker `pages.write` cannot preserve; use `pages.patch` instead).
    *
    * Calls `memory_read_page`, then `memory_write_page`.
    */
@@ -623,6 +625,15 @@ export class PagesNamespace {
       (typeof frontmatter !== "object" || Array.isArray(frontmatter))
     ) {
       throw new ProtocolError("pages.update cannot preserve scalar or list frontmatter. Use a YAML mapping.");
+    }
+    // An agent-curated session summary carries `consolidated_by: "agent"`,
+    // which keeps automatic SessionEnd consolidation from overwriting it.
+    // `pages.write` cannot preserve that marker, so refuse before calling
+    // `change` and point the caller to `pages.patch`.
+    if (current.frontmatter["consolidated_by"] === "agent") {
+      throw new ProtocolError(
+        "pages.update cannot preserve consolidated_by: agent on an agent-curated session summary. Use pages.patch instead.",
+      );
     }
     const delta = await change(current);
     if (delta === null || typeof delta !== "object" || Array.isArray(delta)) {

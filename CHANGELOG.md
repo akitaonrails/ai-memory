@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the TypeScript SDK's `pages.update` dropping `consolidated_by: "agent"`
+  on agent-curated session summaries, which let automatic `SessionEnd`
+  consolidation overwrite the edit. It now raises `ProtocolError` before
+  calling the change function and directs callers to `pages.patch`. (#3369)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
