@@ -36,6 +36,16 @@ struct DiffResponse {
     diff: String,
 }
 
+/// The `/admin/pending-writes` path for `id`. The id is one URL segment, so
+/// it is percent-encoded: an unencoded `/`, `?` or `#` in an operator-supplied
+/// id must not change the path or the query.
+fn proposal_path(id: &str, suffix: &str) -> String {
+    format!(
+        "/admin/pending-writes/{}{suffix}",
+        super::user::url_encode(id)
+    )
+}
+
 pub async fn run(config: &Config, args: PendingWritesArgs) -> Result<()> {
     let ep = ServerEndpoint::for_checkout(config).await?;
     match args.command {
@@ -94,7 +104,7 @@ async fn show(config: &Config, ep: &ServerEndpoint, args: PendingWriteIdArgs) ->
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let detail: ProposalDetail = get_json(
         ep,
-        &format!("/admin/pending-writes/{}", args.id),
+        &proposal_path(&args.id, ""),
         &[
             ("workspace", workspace.as_str()),
             ("project", project.as_str()),
@@ -129,7 +139,7 @@ async fn diff(config: &Config, ep: &ServerEndpoint, args: PendingWriteIdArgs) ->
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let resp: DiffResponse = get_json(
         ep,
-        &format!("/admin/pending-writes/{}/diff", args.id),
+        &proposal_path(&args.id, "/diff"),
         &[
             ("workspace", workspace.as_str()),
             ("project", project.as_str()),
@@ -150,7 +160,7 @@ async fn approve(config: &Config, ep: &ServerEndpoint, args: PendingWriteIdArgs)
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let resp: serde_json::Value = post_json_with_query(
         ep,
-        &format!("/admin/pending-writes/{}/approve", args.id),
+        &proposal_path(&args.id, "/approve"),
         &[
             ("workspace", workspace.as_str()),
             ("project", project.as_str()),
@@ -178,7 +188,7 @@ async fn reject(config: &Config, ep: &ServerEndpoint, args: PendingWriteRejectAr
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let resp: serde_json::Value = post_json_with_query(
         ep,
-        &format!("/admin/pending-writes/{}/reject", args.id),
+        &proposal_path(&args.id, "/reject"),
         &[
             ("workspace", workspace.as_str()),
             ("project", project.as_str()),
@@ -198,4 +208,26 @@ async fn reject(config: &Config, ep: &ServerEndpoint, args: PendingWriteRejectAr
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proposal_path;
+
+    #[test]
+    fn proposal_ids_are_one_encoded_path_segment() {
+        assert_eq!(proposal_path("pw-123", ""), "/admin/pending-writes/pw-123");
+        assert_eq!(
+            proposal_path("pw-123", "/diff"),
+            "/admin/pending-writes/pw-123/diff"
+        );
+        assert_eq!(
+            proposal_path("../users?x=1#f", "/approve"),
+            "/admin/pending-writes/..%2Fusers%3Fx%3D1%23f/approve"
+        );
+        assert_eq!(
+            proposal_path("a/b", "/reject"),
+            "/admin/pending-writes/a%2Fb/reject"
+        );
+    }
 }

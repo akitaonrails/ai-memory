@@ -154,12 +154,22 @@ fn pad_cell(value: &str, width: usize) -> String {
     format!("{value}{}", " ".repeat(padding))
 }
 
+/// One `/admin/api-credentials` path segment for `id`, percent-encoded so an
+/// operator-supplied id containing `/`, `?` or `#` cannot change the request.
+fn credential_action_path(id: &str, action: &str) -> String {
+    format!(
+        "/admin/api-credentials/{}/{}",
+        super::user::url_encode(id.trim()),
+        action
+    )
+}
+
 async fn rotate(ep: &ServerEndpoint, args: ApiKeyRotateArgs) -> Result<()> {
     let i18n = &ep.i18n;
     if !args.yes {
         confirm(&i18n.one("cli-api-key-confirm-rotate", &args.id))?;
     }
-    let path = format!("/admin/api-credentials/{}/rotate", args.id.trim());
+    let path = credential_action_path(&args.id, "rotate");
     let resp: CredentialWithToken = post_json(ep, &path, &serde_json::json!({}))
         .await
         .context(i18n.text("cli-api-key-rotating-api-credential"))?;
@@ -171,7 +181,7 @@ async fn revoke(ep: &ServerEndpoint, args: ApiKeyRevokeArgs) -> Result<()> {
     if !args.yes {
         confirm(&i18n.one("cli-api-key-confirm-revoke", &args.id))?;
     }
-    let path = format!("/admin/api-credentials/{}/revoke", args.id.trim());
+    let path = credential_action_path(&args.id, "revoke");
     let _: serde_json::Value = post_json(ep, &path, &serde_json::json!({}))
         .await
         .context(i18n.text("cli-api-key-revoking-api-credential"))?;
@@ -308,5 +318,17 @@ mod tests {
         for line in ascii.lines().skip(1) {
             assert_eq!(cell_column(line, "active"), Some(ascii_status), "{ascii}");
         }
+    }
+
+    #[test]
+    fn credential_action_paths_encode_the_id_segment() {
+        assert_eq!(
+            credential_action_path("  cred-1 ", "rotate"),
+            "/admin/api-credentials/cred-1/rotate"
+        );
+        assert_eq!(
+            credential_action_path("a/b?c#d", "revoke"),
+            "/admin/api-credentials/a%2Fb%3Fc%23d/revoke"
+        );
     }
 }
