@@ -1,7 +1,7 @@
 ## Clap help. IDs follow command/argument paths, never translated command names.
 
 cli-help-root-about = { "`ai-memory` 二进制入口。" }
-cli-help-root-language-help = { "人类可读输出的语言（en、pt-BR、es-AR 或 zh-CN）" }
+cli-help-root-language-help = { "面向用户的输出语言（en、pt-BR、es-AR、zh-CN 或 tr）" }
 cli-help-root-data-dir-help = { "覆盖数据目录" }
 cli-help-root-data-dir-long-help = { "覆盖数据目录。\u000A\u000A默认为 `dirs::data_local_dir()` 下的平台路径。配置加载器也支持 `AI_MEMORY_DATA_DIR`。" }
 cli-help-root-config-help = { "明确指定配置文件的路径（默认为 `<data_dir>/config.toml`）" }

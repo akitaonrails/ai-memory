@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added Turkish (`tr`) interface language across the CLI, help, diagnostics,
+  and built-in web UI (`crates/ai-memory-core/locales/tr/`, 5 Fluent catalogs
+  covering all 3,524 messages), with regional tag folding (`tr-*`), web
+  selector option (`Türkçe`), and Turkish confirmation/refusal words
+  (`e`/`evet`, `h`/`hayır`/`hayir`/`iptal`).
 - Added `[run] launch_probe_timeout_ms` (env
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to

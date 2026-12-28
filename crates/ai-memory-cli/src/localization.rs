@@ -117,13 +117,13 @@ pub(crate) fn diagnostic(i18n: &Localizer, text: impl std::fmt::Display) -> Stri
 }
 
 /// Whether a confirmation answer means yes in any shipped interface language:
-/// `y`/`yes`, Portuguese `s`/`sim`, Spanish `s`/`si`/`sí`, or Chinese
-/// `是`/`是的`, ignoring case and surrounding whitespace. One list keeps every
-/// prompt accepting the same words whatever language rendered it.
+/// `y`/`yes`, Portuguese `s`/`sim`, Spanish `s`/`si`/`sí`, Chinese `是`/`是的`,
+/// or Turkish `e`/`evet`, ignoring case and surrounding whitespace. One list
+/// keeps every prompt accepting the same words whatever language rendered it.
 pub(crate) fn is_affirmative(answer: &str) -> bool {
     matches!(
         answer.trim().to_lowercase().as_str(),
-        "y" | "yes" | "s" | "sim" | "si" | "sí" | "是" | "是的"
+        "y" | "yes" | "s" | "sim" | "si" | "sí" | "是" | "是的" | "e" | "evet"
     )
 }
 
@@ -260,7 +260,7 @@ mod tests {
     fn is_affirmative_accepts_yes_in_every_shipped_language() {
         for yes in [
             "y", "Y", "yes", "YES\n", " Yes ", "s", "S", "sim", "SIM", "si", "Si", "sí", "Sí",
-            "SÍ\n", "是", "是的\n",
+            "SÍ\n", "是", "是的\n", "e", "E", "evet", "EVET\n",
         ] {
             assert!(is_affirmative(yes), "{yes:?}");
         }

@@ -24,7 +24,7 @@ fn names_word(text: &str, word: &str) -> bool {
 #[test]
 fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
     let temp = tempfile::tempdir().unwrap();
-    for language in ["en", "pt-BR", "es-AR", "zh-CN"] {
+    for language in ["en", "pt-BR", "es-AR", "zh-CN", "tr"] {
         let installer = || {
             let mut command = super::e2e_support::hermetic(BIN);
             command

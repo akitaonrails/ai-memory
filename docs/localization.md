@@ -1,11 +1,12 @@
 # Interface languages
 
 The built-in web interface and human CLI output support English (`en`),
-Brazilian Portuguese (`pt-BR`), Argentine Spanish (`es-AR`) and Simplified
-Chinese (`zh-CN`). English remains the CLI default. A regional tag selects its
+Brazilian Portuguese (`pt-BR`), Argentine Spanish (`es-AR`), Simplified
+Chinese (`zh-CN`) and Turkish (`tr`). English remains the CLI default. A regional tag selects its
 language's one catalog, wherever a language is read: `en-AU` or `en_CA.UTF-8`
-gives English, `pt-PT` gives Brazilian Portuguese, and every Spanish locale
-(`es`, `es-MX`, `es_ES.UTF-8` and so on) gets the `es-AR` catalog.
+gives English, `pt-PT` gives Brazilian Portuguese, every Spanish locale
+(`es`, `es-MX`, `es_ES.UTF-8` and so on) gets the `es-AR` catalog, and every
+Turkish locale (`tr`, `tr-TR`, `tr-CY`, `tr_TR.UTF-8`) gets the `tr` catalog.
 
 Chinese is the exception, because its regions write two scripts and only
 Simplified has a catalog. `zh`, `zh-CN`, `zh-SG`, `zh-MY` and any `zh-Hans` tag
@@ -49,9 +50,9 @@ Localize application-owned interface text, accessible labels, human reports,
 confirmation questions, help, and explanatory error messages. Keep command
 names, flags, identifiers, paths and copied commands intact. Confirmation
 prompts accept the same answers in every language: `y`/`yes`, Portuguese
-`s`/`sim`, Spanish `s`/`si`/`sí` and Chinese `是`/`是的`, in any case. A prompt
+`s`/`sim`, Spanish `s`/`si`/`sí`, Chinese `是`/`是的` and Turkish `e`/`evet`, in any case. A prompt
 that must recognize a refusal, such as the `--yolo` warning, also declines
-`não`/`nao` and `否`/`不`/`不是`/`不要`/`取消` next to `n`/`no`, which already
+`não`/`nao`, `否`/`不`/`不是`/`不要`/`取消` and `h`/`hayır`/`hayir`/`iptal` next to `n`/`no`, which already
 covers Spanish.
 
 Do not translate JSON keys or values, MCP payloads, stored pages, conversation
@@ -73,7 +74,7 @@ session history always stay verbatim.
 
 ### Known gaps
 
-These strings still appear in English under `pt-BR`, `es-AR` and `zh-CN`:
+These strings still appear in English under `pt-BR`, `es-AR`, `zh-CN` and `tr`:
 
 - Text assembled at runtime and passed along by value, so it never reaches the
   catalog as a known template. The `--jail` summary and the web's invalid-URL
@@ -83,7 +84,7 @@ These strings still appear in English under `pt-BR`, `es-AR` and `zh-CN`:
   under `--agent`. The help catalog covers commands and arguments only.
 - Log output (`tracing`), by design.
 - The bundled guides in the web documentation pages. They have a Portuguese
-  version but no Spanish or Chinese one, so `es-AR` and `zh-CN` show the English
+  version but no Spanish, Chinese or Turkish one, so `es-AR`, `zh-CN` and `tr` show the English
   text.
 
 ## Catalogs and ownership

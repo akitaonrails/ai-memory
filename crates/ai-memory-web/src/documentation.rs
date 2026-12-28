@@ -28,7 +28,10 @@ impl Document {
     pub fn body_for(&self, language: Language) -> &'static str {
         match language {
             Language::PortugueseBrazil => self.body_pt_br.unwrap_or(self.body),
-            Language::English | Language::SpanishArgentina | Language::ChineseSimplified => {
+            Language::English
+            | Language::SpanishArgentina
+            | Language::ChineseSimplified
+            | Language::Turkish => {
                 self.body
             }
         }
@@ -38,7 +41,10 @@ impl Document {
     pub fn source_for(&self, language: Language) -> &'static str {
         match language {
             Language::PortugueseBrazil => self.source_pt_br.unwrap_or(self.source),
-            Language::English | Language::SpanishArgentina | Language::ChineseSimplified => {
+            Language::English
+            | Language::SpanishArgentina
+            | Language::ChineseSimplified
+            | Language::Turkish => {
                 self.source
             }
         }

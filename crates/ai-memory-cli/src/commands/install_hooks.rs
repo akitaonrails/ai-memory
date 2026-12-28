@@ -16013,7 +16013,11 @@ model = "gpt-5"
         assert!(err.contains("project-local .cline/hooks instead"), "{err}");
         assert!(!err.contains(".claude"), "{err}");
         assert!(!hooks.exists(), "no hook may be written on refusal");
-        for language in [Language::PortugueseBrazil, Language::SpanishArgentina] {
+        for language in [
+            Language::PortugueseBrazil,
+            Language::SpanishArgentina,
+            Language::Turkish,
+        ] {
             let refusal = error.to_string();
             let localized = Localizer::new(language).diagnostic(&refusal);
             assert_ne!(localized, refusal, "{language:?} has no matching template");

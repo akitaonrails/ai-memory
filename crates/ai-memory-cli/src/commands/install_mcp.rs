@@ -7637,6 +7637,7 @@ mod tests {
             Language::English,
             Language::PortugueseBrazil,
             Language::SpanishArgentina,
+            Language::Turkish,
         ] {
             let i18n = Localizer::new(language);
             let text = crate::localization::format(
