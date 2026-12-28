@@ -678,6 +678,7 @@ cli-status-server-reachable-forbidden = server reachable at { $url }, but status
 cli-status-server-reachable-error = server reachable at { $url }, returned status { $status }
 cli-status-server-reachable-unprocessed = server reachable at { $url }, but the response could not be processed
 cli-uninstall-warning-skipping-the-active-omp-profile-error = warning: skipping the active OMP profile: { $value0 }
+cli-uninstall-warning-skipping-symlinked-claude-settings = warning: skipping symlinked Claude Code settings: { $value0 }
 cli-uninstall-getting-cwd-for-hook-removal = getting CWD for hook removal
 cli-uninstall-getting-cwd-for-instruction-removal = getting CWD for instruction removal
 cli-uninstall-getting-cwd-for-skill-removal = getting CWD for skill removal
