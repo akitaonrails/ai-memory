@@ -1388,7 +1388,10 @@ that touch the relevant area.
    cognee #2840.)
 8. **`{provider, model, dim}` denormalised next to every embedding.**
    Warn and ignore stale vectors on mismatch until re-embedding completes.
-   (agentmemory #469.)
+   (agentmemory #469.) A model rename the provider documents as keeping the
+   embedding space is not a mismatch: the table in `ai-memory-llm::google`
+   (`gemini-embedding-2-preview` -> `gemini-embedding-2`) lets `serve` relabel
+   those rows through the writer at startup instead of re-embedding them.
 9. **Live-process check before direct-disk lifecycle ops.** `ai-memory reset`,
    `restore`, `reindex`, and `uninstall --purge-data` consult `sysinfo`; the
    uninstall guard is conditional on `--purge-data`. `backup` is a thin HTTP

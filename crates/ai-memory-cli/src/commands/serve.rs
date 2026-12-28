@@ -4284,6 +4284,14 @@ async fn configure_embedder(
     // actually stored under, which a configured document prefix changes.
     // See `Embedder::model_identity`.
     let configured_model_identity = embedder.model_identity();
+    warn_on_renamed_embedding_model(embedder.provider(), &configured_model_identity);
+    relabel_renamed_embedding_model(
+        store,
+        embedder.provider(),
+        &configured_model_identity,
+        embedder.dim(),
+    )
+    .await;
     let mismatch = store
         .reader
         .embedding_meta_for_mismatch(
@@ -4339,6 +4347,75 @@ async fn configure_embedder(
         None => embedder,
     };
     Ok((wiki.with_embedder(embedder.clone()), Some(embedder)))
+}
+
+/// Point an operator still configured with a retired embedding model name at
+/// its successor. The provider keeps answering the old name, so nothing breaks
+/// today; the switch is free because the next start relabels the vectors.
+fn warn_on_renamed_embedding_model(provider: &str, model_identity: &str) {
+    let Some(successor) =
+        ai_memory_llm::google::renamed_embedding_model_successor(provider, model_identity)
+    else {
+        return;
+    };
+    tracing::warn!(
+        configured_model = model_identity,
+        successor,
+        "the configured embedding model is deprecated: Google routes its requests to \
+         the successor, which keeps the same embedding space. Set embedding_model to \
+         the successor; the next start relabels the stored vectors without \
+         re-embedding (https://aistudio.google.com/docs/models/gemini-embedding-2-preview)"
+    );
+}
+
+/// Adopt vectors stored under a retired name of the configured model, when the
+/// provider documents the rename as keeping the embedding space. Without this,
+/// switching to the new name would make every stored vector stale and the
+/// backfill would pay to re-embed the whole corpus into the same space.
+///
+/// Runs on every start, before the embedder reaches the wiki, the watcher or
+/// the backfill, so a restored backup or a partly re-embedded store is
+/// repaired the same way. A failure leaves the old labels in place, which the
+/// mismatch warning that follows already explains, so it does not stop the
+/// server.
+async fn relabel_renamed_embedding_model(
+    store: &Store,
+    provider: &str,
+    model_identity: &str,
+    dim: u32,
+) {
+    let retired =
+        ai_memory_llm::google::renamed_embedding_model_predecessors(provider, model_identity);
+    if retired.is_empty() {
+        return;
+    }
+    let relabeled = store
+        .writer
+        .relabel_embedding_model(
+            provider.to_string(),
+            retired.clone(),
+            model_identity.to_string(),
+            dim,
+        )
+        .await;
+    match relabeled {
+        Ok(0) => {}
+        Ok(count) => info!(
+            count,
+            from = ?retired,
+            to = model_identity,
+            dim,
+            "relabeled stored embeddings to the renamed model; the provider documents \
+             the same embedding space, so nothing is re-embedded"
+        ),
+        Err(error) => tracing::warn!(
+            error = %error,
+            from = ?retired,
+            to = model_identity,
+            "relabeling stored embeddings to the renamed model failed; they stay \
+             stale until re-embedded"
+        ),
+    }
 }
 
 fn start_watcher(args: &ServeArgs, wiki: &Wiki) -> Result<Option<WatcherHandle>> {
@@ -10906,6 +10983,150 @@ mod tests {
             provider_health.snapshot().embedding.status,
             ai_memory_llm::ProviderHealthStatus::Unknown
         );
+    }
+
+    const RETIRED_GEMINI_EMBEDDING: &str = "models/gemini-embedding-2-preview";
+
+    /// A generated stand-in: no network call is made, but the Google embedder
+    /// refuses to build without a key.
+    fn fake_gemini_key(index: u8) -> String {
+        format!("SYNTHETIC_KEY_{index}")
+    }
+
+    /// A page with a body vector stored under the retired Gemini name, the
+    /// state an install embedding with `gemini-embedding-2-preview` left.
+    async fn store_with_retired_gemini_vector(
+        tmp: &TempDir,
+    ) -> (
+        Store,
+        ai_memory_core::WorkspaceId,
+        ai_memory_core::ProjectId,
+    ) {
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let page = wiki
+            .write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new("notes/preview-vector.md").unwrap(),
+                frontmatter: serde_json::json!({"title": "preview vector"}),
+                body: "embedded under the preview name".into(),
+                tier: Tier::Semantic,
+                pinned: false,
+                title: None,
+                admission_ctx: None,
+                author_id: None,
+                actor: ai_memory_core::ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .store_embedding(
+                page,
+                vec![0u8; 768 * 4],
+                "google".into(),
+                RETIRED_GEMINI_EMBEDDING.into(),
+                768,
+            )
+            .await
+            .unwrap();
+        (store, ws, proj)
+    }
+
+    fn gemini_embedding_config(tmp: &TempDir, model: &str) -> Config {
+        Config {
+            data_dir: tmp.path().to_path_buf(),
+            embedding_provider: Some("gemini".into()),
+            embedding_model: Some(model.into()),
+            runtime_env: crate::config::RuntimeEnv::with_gemini_api_key_for_tests(fake_gemini_key(
+                1,
+            )),
+            ..Config::default()
+        }
+    }
+
+    /// Google documents `gemini-embedding-2` as the same embedding space as
+    /// the retired preview name, so switching the config to it must keep the
+    /// stored vectors: the first start relabels them and the backfill finds
+    /// nothing to pay for.
+    #[tokio::test]
+    async fn switching_to_the_renamed_gemini_model_keeps_the_stored_vectors() {
+        let tmp = TempDir::new().unwrap();
+        let (store, ws, proj) = store_with_retired_gemini_vector(&tmp).await;
+        let cfg = gemini_embedding_config(&tmp, "gemini-embedding-2");
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        let (wiki, embedder) = configure_embedder(&cfg, &store, wiki, &ProviderHealth::default())
+            .await
+            .unwrap();
+        let embedder = embedder.expect("configured embedder should be enabled");
+        assert_eq!(embedder.model_identity(), "models/gemini-embedding-2");
+
+        let mismatch = store
+            .reader
+            .embedding_meta_for_mismatch(
+                embedder.provider().into(),
+                embedder.model_identity(),
+                embedder.dim(),
+            )
+            .await
+            .unwrap();
+        assert!(mismatch.is_empty(), "stale after the rename: {mismatch:?}");
+        let counts = run_embedding_backfill(
+            &store.reader,
+            &store.writer,
+            &wiki,
+            &embedder,
+            ws,
+            proj,
+            EmbedBackfillOptions {
+                dry_run: true,
+                ..EmbedBackfillOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.would_embed, 0, "{counts:?}");
+    }
+
+    /// Control: an install still configured with the retired name keeps its
+    /// labels, since relabeling only ever moves toward the successor.
+    #[tokio::test]
+    async fn the_retired_gemini_model_keeps_its_vectors_under_its_own_name() {
+        let tmp = TempDir::new().unwrap();
+        let (store, _ws, _proj) = store_with_retired_gemini_vector(&tmp).await;
+        let cfg = gemini_embedding_config(&tmp, "gemini-embedding-2-preview");
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        let (_wiki, embedder) = configure_embedder(&cfg, &store, wiki, &ProviderHealth::default())
+            .await
+            .unwrap();
+        let embedder = embedder.expect("configured embedder should be enabled");
+        assert_eq!(embedder.model_identity(), RETIRED_GEMINI_EMBEDDING);
+
+        let mismatch = store
+            .reader
+            .embedding_meta_for_mismatch(
+                embedder.provider().into(),
+                embedder.model_identity(),
+                embedder.dim(),
+            )
+            .await
+            .unwrap();
+        assert!(mismatch.is_empty(), "{mismatch:?}");
     }
 
     #[test]

@@ -625,6 +625,13 @@ pub(crate) enum WriteCmd {
         dim: u32,
         reply: oneshot::Sender<StoreResult<u64>>,
     },
+    RelabelEmbeddingModel {
+        provider: String,
+        from_models: Vec<String>,
+        to_model: String,
+        dim: u32,
+        reply: oneshot::Sender<StoreResult<u64>>,
+    },
     /// Delete a project's rows (pages, sessions, observations, handoffs,
     /// embeddings) in one transaction. Returns the paths of every page file
     /// that must be removed from disk by the caller.
@@ -3033,6 +3040,35 @@ impl WriterHandle {
             project_id,
             provider,
             model,
+            dim,
+            reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
+    }
+
+    /// Relabel every stored body and abstract vector from `from_models` to
+    /// `to_model` for one provider and dimension, in one transaction, without
+    /// touching the vectors. Returns the rows relabeled.
+    ///
+    /// Used at server start when the provider documents an embedding model
+    /// rename that keeps the embedding space (`gemini-embedding-2-preview` ->
+    /// `gemini-embedding-2`), so the corpus is not re-embedded for a label.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn relabel_embedding_model(
+        &self,
+        provider: String,
+        from_models: Vec<String>,
+        to_model: String,
+        dim: u32,
+    ) -> StoreResult<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RelabelEmbeddingModel {
+            provider,
+            from_models,
+            to_model,
             dim,
             reply: tx,
         })
@@ -6486,6 +6522,22 @@ fn worker_loop(
                     dim,
                 );
                 send_or_warn(reply, result, "delete_stale_page_embeddings");
+            }
+            WriteCmd::RelabelEmbeddingModel {
+                provider,
+                from_models,
+                to_model,
+                dim,
+                reply,
+            } => {
+                let result = ops::relabel_embedding_model(
+                    &mut conn,
+                    &provider,
+                    &from_models,
+                    &to_model,
+                    dim,
+                );
+                send_or_warn(reply, result, "relabel_embedding_model");
             }
             WriteCmd::PurgeProject {
                 workspace_id,
