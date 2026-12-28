@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed the TypeScript SDK silently dropping `appliesTo` and `enforcedBy`
+  when a single-page input was reused in `pages.writeBatch`. The SDK now
+  rejects the batch before it can erase profile metadata.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
