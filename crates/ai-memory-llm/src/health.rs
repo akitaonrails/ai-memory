@@ -1149,13 +1149,19 @@ pub fn error_status_and_message(err: &LlmError) -> (Option<u16>, String) {
     match err {
         LlmError::Http(e) => (
             e.status().map(|status| status.as_u16()),
-            truncate_error_message(&e.to_string()),
+            truncate_error_message(&scrub_provider_body(&e.to_string())),
         ),
         LlmError::Provider { status, body, .. } => (
             Some(*status),
             truncate_error_message(&scrub_provider_body(body)),
         ),
-        _ => (None, truncate_error_message(&err.to_string())),
+        // Every other variant renders through `Display`: a transport error's
+        // URL can carry `user:password@host` and an `Auth` message can quote
+        // a credential, so the same scrub runs here too.
+        _ => (
+            None,
+            truncate_error_message(&scrub_provider_body(&err.to_string())),
+        ),
     }
 }
 
@@ -1598,6 +1604,35 @@ mod tests {
             message.contains("Invalid API key"),
             "the actionable text must survive redaction: {message}"
         );
+    }
+
+    /// The other arms of `error_status_and_message` render through `Display`:
+    /// an HTTP transport error's URL can carry `user:password@host`, and an
+    /// `Auth` message can quote a credential. Both are scrubbed like a
+    /// provider body, and ordinary text survives.
+    #[tokio::test]
+    async fn http_and_auth_error_messages_are_scrubbed_before_they_reach_the_snapshot() {
+        let (_, auth) = error_status_and_message(&LlmError::Auth(
+            "token exchange failed for client_secret=hunter2-secret at https://id.example/token"
+                .into(),
+        ));
+        assert!(!auth.contains("hunter2-secret"), "{auth}");
+        assert!(auth.contains("token exchange failed"), "{auth}");
+
+        let url = "http://alice:hunter2-pass@127.0.0.1:9/v1/chat";
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let http_err = client
+            .get(url)
+            .send()
+            .await
+            .expect_err("a closed port must fail to connect");
+        let llm_err = LlmError::Http(http_err);
+        let (status, message) = error_status_and_message(&llm_err);
+        assert_eq!(status, None);
+        assert!(!message.contains("hunter2-pass"), "{message}");
     }
 
     /// #1981: the counters say when they started, the value holds while they
