@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   writes the hook credential pair (0700 on Unix, an owner-only ACL on
   Windows), as the other private directories already are. It used to take the
   process umask (0755 on a typical setup). The token files themselves were
-  already 0600. (#0000)
+  already 0600. (#3413)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
