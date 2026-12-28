@@ -725,6 +725,45 @@ fn selection_does_not_decode_bodies_behind_a_session_head() {
 }
 
 #[test]
+fn selection_does_not_decode_expired_or_deferred_session_heads() {
+    let root = fixture("held-heads");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let expired = valid("old", "codex", "session-start", "s-a");
+    let deferred = valid("later", "codex", "session-start", "s-b");
+    let ready = valid("ready", "codex", "session-start", "s-c");
+    queue
+        .enqueue(&[expired.clone(), deferred.clone(), ready], 100)
+        .unwrap();
+    queue.stamp_attempt(&[expired.ingest_key], 200).unwrap();
+    let now = 200 + identity::RETRY_WINDOW_MS;
+    queue.stamp_attempt(&[deferred.ingest_key], now).unwrap();
+
+    // As with a session tail, a BLOB makes an unnecessary text read fail.
+    let conn = rusqlite::Connection::open(queue.path()).unwrap();
+    conn.execute_batch(
+        "UPDATE pending SET body_json = CAST(body_json AS BLOB) WHERE session_id IN ('s-a', 's-b')",
+    )
+    .unwrap();
+    let held = HashSet::from([("codex".to_owned(), "s-b".to_owned())]);
+    let batch = queue.select_batch(3, 1024, now, &held, |_| 1).unwrap();
+    assert_eq!(batch.blocked_sessions, 1);
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].event_id, "ready");
+
+    conn.execute_batch(
+        "UPDATE pending SET body_json = CAST(body_json AS TEXT) WHERE session_id = 's-b'",
+    )
+    .unwrap();
+    let batch = queue
+        .select_batch(3, 1024, now, &HashSet::new(), |_| 1)
+        .unwrap();
+    assert_eq!(batch.items.len(), 2);
+    assert_eq!(batch.items[0].body_json, deferred.body_json);
+    assert_eq!(batch.items[1].event_id, "ready");
+}
+
+#[test]
 fn a_failed_head_defers_its_own_session_without_stalling_an_untried_one() {
     let root = fixture("poison-head");
     let server = stub(vec![

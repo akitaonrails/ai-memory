@@ -26,6 +26,10 @@ version in [`docs/changelog/`](docs/changelog/):
   in clear text. `https` endpoints and loopback `http` endpoints still work,
   and a file without `token_uri` still uses Google's default. (#3354)
 
+- Stopped `ai-memory-relay` from reloading a deferred session's oldest pending
+  event for every later batch in the same flush. This reduces the work needed
+  to deliver other sessions after a partial acknowledgment.
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
