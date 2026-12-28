@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `memory_patch_page` accepting edits that hid a later heading inside
   a code fence or HTML comment when the edit repeated the heading or the
-  heading had no title. (#3314)
+  heading had no title. (#3379)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
