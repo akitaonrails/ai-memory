@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `backup` and `export-okf` replacing a usable archive with a gzipped
+  error page or a truncated tar entry. Both commands now check the tar
+  records before replacing the destination.
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
