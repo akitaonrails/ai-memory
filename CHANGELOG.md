@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed the document importer accepting a PPTX whose only text was
+  automatically generated slide numbers. Decks with other text still
+  keep visible slide numbers and the original slide order.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
