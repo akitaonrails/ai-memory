@@ -421,6 +421,11 @@
     {"case": "cli_pw/esc_inside", "input": ["x --pa", "ssword", "=F\u001bake", "0123se", "cret y"], "fragment": ["Fake01", "23secr", "et"], "server": true, "client": true},
     {"case": "cli_pw/csi_inside", "input": ["x --pa", "ssword", "=F\u001b[ak", "e0123s", "ecret ", "y"], "fragment": ["Fake01", "23secr", "et"], "server": true, "client": true},
     {"case": "cli_pw/esc_word_glued", "input": ["word\u001b-", "-passw", "ord=Fa", "ke0123", "secret", " y"], "fragment": ["Fake01", "23secr", "et"], "server": true, "client": true},
-    {"case": "cli_pw/osc_title", "input": ["x \u001b]0;", "--pass", "word=F", "ake012", "3secre", "t\u0007 y"], "fragment": ["Fake01", "23secr", "et"], "server": true, "client": true}
+    {"case": "cli_pw/osc_title", "input": ["x \u001b]0;", "--pass", "word=F", "ake012", "3secre", "t\u0007 y"], "fragment": ["Fake01", "23secr", "et"], "server": true, "client": true},
+    {"case": "glued/short_csi_semi_pw", "input": ["passwo", "rd=abc", ".\u001b[1;3", "1mpass", "word: ", "FAKEfa", "ke0123", "456789", "two en", "d"], "fragment": ["FAKEfa", "ke0123", "456789", "two"], "server": false, "client": true},
+    {"case": "glued/pw_csi_semi_pw", "input": ["passwo", "rd=FAK", "Efake0", "123456", "789one", ".\u001b[1;3", "1mpass", "word: ", "FAKEfa", "ke0123", "456789", "two en", "d"], "fragment": ["FAKEfa", "ke0123", "456789", "two"], "server": false, "client": true},
+    {"case": "glued/token_csi_semi_api", "input": ["token=", "FAKEfa", "ke0123", "456789", "one.\u001b[", "1;31ma", "pi-key", ": FAKE", "fake01", "234567", "89two ", "end"], "fragment": ["FAKEfa", "ke0123", "456789", "two"], "server": false, "client": true},
+    {"case": "glued/sk_csi_pw", "input": ["sk-lea", "k-0123", "456789", "abcdef", "0123\u001b[", "0mpass", "word: ", "FAKEfa", "ke0123", "456789", "two en", "d"], "fragment": ["FAKEfa", "ke0123", "456789", "two"], "server": false, "client": true},
+    {"case": "glued/bearer_csi_pw", "input": ["Bearer", " FAKEf", "ake012", "345678", "9one\u001b[", "0mpass", "word: ", "FAKEfa", "ke0123", "456789", "two en", "d"], "fragment": ["FAKEfa", "ke0123", "456789", "two"], "server": false, "client": true}
   ]
 }

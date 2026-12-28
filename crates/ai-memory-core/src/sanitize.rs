@@ -90,6 +90,760 @@ pub const OBSERVATION_BODY_MAX_BYTES: usize = 16 * 1024;
 const ESCAPE_SEQUENCES: &str =
     r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]";
 
+/// How a built-in rule's match can swallow an immediately following recognised
+/// key when no separator sits between them (#3353).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmbeddedKeyTrim {
+    None,
+    /// Unquoted key/value, bearer or password rule whose value class can run
+    /// straight into another key (`password=secret1password: secret2`).
+    UnquotedValue,
+    /// Open-ended vendor token (`sk-…`, `ghp_…`, …) whose character class does
+    /// not include `:`/`=` but can swallow a glued key name directly before
+    /// its delimiter (`sk-…password: secret2`).
+    TrailingKeyAtEnd,
+}
+
+fn classify_embedded_key_trim(raw_pattern: &str, label: &str, is_custom: bool) -> EmbeddedKeyTrim {
+    if is_custom {
+        return EmbeddedKeyTrim::None;
+    }
+    match label {
+        "bearer_token" | "cli_password" | "env_secret" => EmbeddedKeyTrim::UnquotedValue,
+        "password"
+            if raw_pattern.contains(r"\bmachine")
+                || raw_pattern.starts_with(r#"(?i)(?:passphrase|pwd)"#) =>
+        {
+            EmbeddedKeyTrim::UnquotedValue
+        }
+        "auth_header"
+            if !raw_pattern.contains("(?i:_auth)")
+                && !raw_pattern.ends_with(r#"\\*""#)
+                && !raw_pattern.ends_with('\'') =>
+        {
+            EmbeddedKeyTrim::UnquotedValue
+        }
+        "api_key" | "stripe_key" | "github_token" | "bedrock_key" | "gitlab_token"
+        | "npm_token" | "pypi_token" | "ai_memory_key" | "google_api_key" | "google_oauth"
+        | "meta_token" | "slack_token" | "huggingface_token" | "webhook_secret"
+        | "sendgrid_key" | "vault_token" | "databricks_token" | "atlassian_token" | "age_key" => {
+            EmbeddedKeyTrim::TrailingKeyAtEnd
+        }
+        _ => EmbeddedKeyTrim::None,
+    }
+}
+
+/// Closing quote sitting at the start of `slice` before a key delimiter, if
+/// any.
+fn closing_quote_before_delim(slice: &str) -> Option<u8> {
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while matches!(bytes.get(i), Some(b'\\')) {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(&q @ (b'"' | b'\'')) => Some(q),
+        _ => None,
+    }
+}
+
+fn ends_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len()
+        && haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
+}
+
+fn is_recognised_quoted_key_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("auth") || name.eq_ignore_ascii_case("_auth") {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    const EXACT: &[&[u8]] = &[
+        b"aws_bearer_token_bedrock",
+        b"secret_key_base",
+        b"authentication",
+        b"authorization",
+        b"credentials",
+        b"credential",
+        b"passphrase",
+        b"accountkey",
+        b"authtoken",
+        b"password",
+        b"passwd",
+        b"apikey",
+        b"secret",
+        b"token",
+        b"pwd",
+    ];
+    if EXACT.iter().any(|kw| bytes.eq_ignore_ascii_case(kw)) {
+        return true;
+    }
+    let starts = unquoted_key_starts_before(bytes, 0);
+    starts[0].is_some() || starts[1].is_some()
+}
+
+/// Up to two candidate key start offsets (relative to `base`, the start of
+/// `tail`) for a recognised unquoted key ending at the end of `tail`. Mirrors
+/// `companions/ai-memory-client/src/scrub.rs`.
+fn unquoted_key_starts_before(tail: &[u8], base: usize) -> [Option<usize>; 2] {
+    let len = tail.len();
+    let mut cand_a: Option<usize> = None;
+
+    const LONG_KEYWORDS: &[&[u8]] = &[
+        b"aws_bearer_token_bedrock",
+        b"secret_key_base",
+        b"authentication",
+        b"authorization",
+        b"credentials",
+        b"credential",
+        b"passphrase",
+        b"accountkey",
+        b"authtoken",
+        b"password",
+        b"passwd",
+        b"apikey",
+        b"_auth",
+    ];
+    for kw in LONG_KEYWORDS {
+        if ends_with_ascii_ci(tail, kw) {
+            cand_a = Some(base + len - kw.len());
+            break;
+        }
+    }
+
+    if cand_a.is_none() {
+        const SUFFIXES: &[&[u8]] = &[b"secret", b"token", b"key"];
+        const AUTH_WORDS: &[&[u8]] = &[
+            b"subscription",
+            b"security",
+            b"consumer",
+            b"private",
+            b"session",
+            b"refresh",
+            b"access",
+            b"secret",
+            b"client",
+            b"bearer",
+            b"auth",
+            b"api",
+            b"app",
+        ];
+        'auth: for suf in SUFFIXES {
+            if !ends_with_ascii_ci(tail, suf) {
+                continue;
+            }
+            let mut pre = &tail[..len - suf.len()];
+            if pre.last().is_some_and(|&b| b == b'-' || b == b'_') {
+                pre = &pre[..pre.len() - 1];
+            }
+            for word in AUTH_WORDS {
+                if ends_with_ascii_ci(pre, word) {
+                    cand_a = Some(base + pre.len() - word.len());
+                    break 'auth;
+                }
+            }
+        }
+    }
+
+    if cand_a.is_none() {
+        for kw in [b"secret".as_slice(), b"token".as_slice(), b"pwd".as_slice()] {
+            if ends_with_ascii_ci(tail, kw) {
+                cand_a = Some(base + len - kw.len());
+                break;
+            }
+        }
+    }
+
+    let mut cand_b: Option<usize> = None;
+    const ENV_CI_SUFFIXES: &[&[u8]] = &[
+        b"_private_key",
+        b"_credentials",
+        b"_credential",
+        b"_password",
+        b"_passwd",
+        b"_secret",
+        b"_token",
+        b"_key",
+    ];
+    const ENV_UPPER_SUFFIXES: &[&[u8]] = &[
+        b"_SIGNING_KEY",
+        b"_PASSPHRASE",
+        b"_KEY_ID",
+        b"_PEPPER",
+        b"_SALT",
+        b"_PASS",
+        b"_PWD",
+    ];
+    for suf in ENV_CI_SUFFIXES {
+        if ends_with_ascii_ci(tail, suf) {
+            let mut p = len - suf.len();
+            while p > 0 && (tail[p - 1].is_ascii_digit() || tail[p - 1] == b'_') {
+                p -= 1;
+            }
+            if p > 0 && tail[p - 1].is_ascii_alphabetic() {
+                cand_b = Some(base + p - 1);
+            }
+            break;
+        }
+    }
+    if cand_b.is_none() {
+        for suf in ENV_UPPER_SUFFIXES {
+            if tail.ends_with(suf) {
+                let mut p = len - suf.len();
+                while p > 0 && (tail[p - 1].is_ascii_digit() || tail[p - 1] == b'_') {
+                    p -= 1;
+                }
+                if p > 0 && tail[p - 1].is_ascii_uppercase() {
+                    cand_b = Some(base + p - 1);
+                }
+                break;
+            }
+        }
+    }
+
+    if cand_b == cand_a {
+        cand_b = None;
+    }
+    if cand_a.is_none() {
+        [cand_b, None]
+    } else {
+        [cand_a, cand_b]
+    }
+}
+
+/// Byte length of one or more consecutive client or server redaction markers
+/// at the start of `rest` (`[REDACTED]`, `[REDACTED CREDENTIAL]`,
+/// `[REDACTED PRIVATE KEY]`, `[REDACTED:<label>]`).
+fn leading_redacted_markers_len(mut rest: &str) -> usize {
+    let mut consumed = 0;
+    loop {
+        if let Some(marker) = [
+            "[REDACTED CREDENTIAL]",
+            "[REDACTED PRIVATE KEY]",
+            "[REDACTED]",
+        ]
+        .into_iter()
+        .find(|m| rest.starts_with(m))
+        {
+            consumed += marker.len();
+            rest = &rest[marker.len()..];
+            continue;
+        }
+        if rest.starts_with("[REDACTED:")
+            && let Some(close) = rest.find(']')
+            && close > "[REDACTED:".len()
+            && rest["[REDACTED:".len()..close]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            consumed += close + 1;
+            rest = &rest[close + 1..];
+            continue;
+        }
+        break;
+    }
+    consumed
+}
+
+/// Whether `name` is an exact known key name or an all-uppercase env key
+/// (`OPENAI_API_KEY`, `DB_PASS`, …) without arbitrary leading junk.
+fn is_exact_unquoted_key_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("auth") || name.eq_ignore_ascii_case("_auth") {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "aws_bearer_token_bedrock",
+        "secret_key_base",
+        "authentication",
+        "authorization",
+        "credentials",
+        "credential",
+        "passphrase",
+        "accountkey",
+        "authtoken",
+        "password",
+        "passwd",
+        "apikey",
+        "secret",
+        "token",
+        "pwd",
+    ];
+    if EXACT.iter().any(|kw| name.eq_ignore_ascii_case(kw)) {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_uppercase)
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        const SUFS: &[&[u8]] = &[
+            b"_PRIVATE_KEY",
+            b"_CREDENTIALS",
+            b"_CREDENTIAL",
+            b"_SIGNING_KEY",
+            b"_PASSPHRASE",
+            b"_PASSWORD",
+            b"_PASSWD",
+            b"_SECRET",
+            b"_KEY_ID",
+            b"_PEPPER",
+            b"_TOKEN",
+            b"_SALT",
+            b"_PASS",
+            b"_KEY",
+            b"_PWD",
+        ];
+        if SUFS
+            .iter()
+            .any(|suf| bytes.len() > suf.len() && bytes.ends_with(suf))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `name` is a short all-uppercase env key (prefix before `_SUFFIX`
+/// strictly shorter than the 6-char secret floor, e.g. `DB_PASS`, `MY_KEY`),
+/// so an assignment like `DB_PASS=DB_PASS=[REDACTED:…]` never splits `DB_PASS`
+/// into `D` + `B_PASS`.
+fn is_short_upper_env_key(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_uppercase)
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    const SUFS: &[&[u8]] = &[
+        b"_PRIVATE_KEY",
+        b"_CREDENTIALS",
+        b"_CREDENTIAL",
+        b"_SIGNING_KEY",
+        b"_PASSPHRASE",
+        b"_PASSWORD",
+        b"_PASSWD",
+        b"_SECRET",
+        b"_KEY_ID",
+        b"_PEPPER",
+        b"_TOKEN",
+        b"_SALT",
+        b"_PASS",
+        b"_KEY",
+        b"_PWD",
+    ];
+    SUFS.iter()
+        .any(|suf| bytes.ends_with(suf) && bytes.len() > suf.len() && bytes.len() - suf.len() < 6)
+}
+
+fn embedded_key_starts_before(
+    view: &str,
+    val_start: usize,
+    key_end: usize,
+    closing_quote: Option<u8>,
+) -> [Option<usize>; 2] {
+    if key_end <= val_start {
+        return [None, None];
+    }
+    let bytes = view.as_bytes();
+    let mlen = leading_redacted_markers_len(&view[val_start..key_end]);
+    if mlen > 0 {
+        let after = val_start + mlen;
+        if after < key_end && is_exact_unquoted_key_name(&view[after..key_end]) {
+            return [Some(after), None];
+        }
+    }
+    if closing_quote.is_none()
+        && is_short_upper_env_key(&view[val_start..key_end])
+        && embedded_redacted_marker_end(&view[val_start..]).is_some()
+    {
+        return [Some(val_start), None];
+    }
+    if let Some(q) = closing_quote {
+        let mut name_start = key_end;
+        let floor = key_end.saturating_sub(128).max(val_start);
+        while name_start > floor
+            && (bytes[name_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[name_start - 1], b'_' | b'-'))
+        {
+            name_start -= 1;
+        }
+        if name_start < key_end && name_start > val_start && bytes[name_start - 1] == q {
+            let mut open_start = name_start - 1;
+            if q == b'"' {
+                while open_start > val_start && bytes[open_start - 1] == b'\\' {
+                    open_start -= 1;
+                }
+            }
+            if is_recognised_quoted_key_name(&view[name_start..key_end]) {
+                return [Some(open_start), None];
+            }
+            return [None, None];
+        }
+    }
+    unquoted_key_starts_before(&bytes[val_start..key_end], val_start)
+}
+
+struct EmbeddedKeySite {
+    starts: [Option<usize>; 2],
+    delim_pos: usize,
+}
+
+fn find_embedded_key_sites(
+    view: &str,
+    val_start: usize,
+    val_end: usize,
+    include_val_end: bool,
+) -> Vec<EmbeddedKeySite> {
+    let bytes = view.as_bytes();
+    let mut sites = Vec::new();
+    for (rel, &b) in bytes[val_start..val_end].iter().enumerate() {
+        if b != b'=' && b != b':' {
+            continue;
+        }
+        let i = val_start + rel;
+        let (key_end, closing_quote) = if i > val_start && bytes[i - 1] == b'\'' {
+            (i - 1, Some(b'\''))
+        } else if i > val_start && bytes[i - 1] == b'"' {
+            let mut q_start = i - 1;
+            while q_start > val_start && bytes[q_start - 1] == b'\\' {
+                q_start -= 1;
+            }
+            (q_start, Some(b'"'))
+        } else {
+            (i, None)
+        };
+        let starts = embedded_key_starts_before(view, val_start, key_end, closing_quote);
+        if starts[0].is_some() {
+            sites.push(EmbeddedKeySite {
+                starts,
+                delim_pos: i,
+            });
+        }
+    }
+    if include_val_end && val_end < view.len() {
+        if starts_with_key_delimiter(&view[val_end..]) {
+            let closing_quote = closing_quote_before_delim(&view[val_end..]);
+            let starts = embedded_key_starts_before(view, val_start, val_end, closing_quote);
+            if starts[0].is_some() {
+                sites.push(EmbeddedKeySite {
+                    starts,
+                    delim_pos: val_end,
+                });
+            }
+        } else if ends_with_ascii_ci(&bytes[val_start..val_end], b"bearer")
+            && bytes[val_end].is_ascii_whitespace()
+        {
+            sites.push(EmbeddedKeySite {
+                starts: [Some(val_end - "bearer".len()), None],
+                delim_pos: val_end,
+            });
+        }
+    }
+    sites
+}
+
+fn leading_key_quote_len(slice: &str) -> usize {
+    let bytes = slice.as_bytes();
+    if bytes.first() == Some(&b'\'')
+        && bytes
+            .get(1)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return 1;
+    }
+    let mut i = 0;
+    while matches!(bytes.get(i), Some(b'\\')) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'"')
+        && bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return i + 1;
+    }
+    0
+}
+
+/// If `slice` begins with `<key><sep>[REDACTED…]` (an already-redacted client
+/// or server marker), return the byte end of that marker so an earlier key's
+/// value stops before the marker without absorbing it.
+fn embedded_redacted_marker_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let i = if slice.len() > "bearer".len()
+        && bytes[.."bearer".len()].eq_ignore_ascii_case(b"bearer")
+        && bytes["bearer".len()].is_ascii_whitespace()
+    {
+        let mut j = "bearer".len();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    } else {
+        let inner_off = leading_key_quote_len(slice);
+        let mut j = inner_off;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+        {
+            j += 1;
+        }
+        if j == inner_off {
+            return None;
+        }
+        while matches!(bytes.get(j), Some(b'\\')) {
+            j += 1;
+        }
+        if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+            j += 1;
+        }
+        while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+            j += 1;
+        }
+        match bytes.get(j) {
+            Some(b'=') => {
+                j += 1;
+                if bytes.get(j) == Some(&b'>') {
+                    j += 1;
+                }
+            }
+            Some(b':') => j += 1,
+            _ => return None,
+        }
+        while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+            j += 1;
+        }
+        while matches!(bytes.get(j), Some(b'\\')) {
+            j += 1;
+        }
+        if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+            j += 1;
+        }
+        j
+    };
+    let mlen = leading_redacted_markers_len(&slice[i..]);
+    if mlen == 0 {
+        return None;
+    }
+    let mut after = i + mlen;
+    while matches!(bytes.get(after), Some(b'\\')) {
+        after += 1;
+    }
+    if matches!(bytes.get(after), Some(b'"' | b'\'')) {
+        after += 1;
+    }
+    if bytes.get(after).is_none_or(|b| {
+        b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'"' | b'\'' | b']' | b'}' | b')')
+    }) {
+        return Some(after);
+    }
+    None
+}
+
+struct AnchoredKvRule {
+    pattern_index: usize,
+    re: Regex,
+    keeps_quote: bool,
+    uppercase_only: bool,
+    requires_token_prefix: bool,
+    requires_skb_prefix: bool,
+    requires_auth_prefix: bool,
+    requires_bearer_prefix: bool,
+}
+
+fn anchored_kv_rules() -> &'static [AnchoredKvRule] {
+    static RULES: OnceLock<Vec<AnchoredKvRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        BUILTIN_PATTERNS
+            .iter()
+            .enumerate()
+            .filter_map(|(pattern_index, (raw, label))| {
+                if *label == "bearer_token" {
+                    let re = Regex::new(&format!(r"\A(?:{raw})")).ok()?;
+                    return Some(AnchoredKvRule {
+                        pattern_index,
+                        re,
+                        keeps_quote: false,
+                        uppercase_only: false,
+                        requires_token_prefix: false,
+                        requires_skb_prefix: false,
+                        requires_auth_prefix: false,
+                        requires_bearer_prefix: true,
+                    });
+                }
+                if pattern_index < CREDENTIAL_TIER_END
+                    || !matches!(*label, "password" | "auth_header" | "env_secret")
+                {
+                    return None;
+                }
+                if raw.starts_with("(?i);") || raw.contains(r"\bmachine") {
+                    return None;
+                }
+                let keeps_quote = raw.contains("(?i:_auth)");
+                let uppercase_only = raw.starts_with(r"\b");
+                let requires_token_prefix =
+                    *label == "auth_header" && raw.contains("(?P<secret>token");
+                let requires_skb_prefix = raw.starts_with(r"(?i)\bsecret_key_base");
+                let requires_auth_prefix = keeps_quote;
+                let re = Regex::new(&format!(r"\A(?:{raw})")).ok()?;
+                Some(AnchoredKvRule {
+                    pattern_index,
+                    re,
+                    keeps_quote,
+                    uppercase_only,
+                    requires_token_prefix,
+                    requires_skb_prefix,
+                    requires_auth_prefix,
+                    requires_bearer_prefix: false,
+                })
+            })
+            .collect()
+    })
+}
+
+/// Start of the unquoted value (or glued tail after a closing quote) inside a
+/// server match `view[whole_start..whole_end]`, or `None` when the match is
+/// cleanly enclosed in quotes and cannot swallow a following key.
+fn server_unquoted_scan_start(
+    view: &str,
+    pattern: &Pattern,
+    whole_start: usize,
+    whole_end: usize,
+    secret_start: usize,
+    value_start: Option<usize>,
+) -> Option<usize> {
+    if pattern.label == "bearer_token" {
+        let mut i = whole_start + "bearer".len();
+        let bytes = view.as_bytes();
+        while i < whole_end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        return (i < whole_end).then_some(i);
+    }
+    if pattern.label == "cli_password" {
+        if pattern.re.as_str().starts_with(r"\bcurl") {
+            let raw = &view[secret_start..whole_end];
+            if raw.starts_with(['"', '\'']) {
+                return None;
+            }
+            let colon = raw.find(':')?;
+            let after = secret_start + colon + 1;
+            let pass = &view[after..whole_end];
+            if pass.starts_with('\'') || pass.trim_start_matches('\\').starts_with('"') {
+                return None;
+            }
+            return (after < whole_end).then_some(after);
+        }
+        let raw = &view[secret_start..whole_end];
+        if raw.starts_with('\'') || raw.trim_start_matches('\\').starts_with('"') {
+            return None;
+        }
+        return (secret_start < whole_end).then_some(secret_start);
+    }
+    if let Some(vs) = value_start {
+        let raw = &view[vs..whole_end];
+        if raw.starts_with('\'') || raw.trim_start_matches('\\').starts_with('"') {
+            return None;
+        }
+        return (vs < whole_end).then_some(vs);
+    }
+    // `auth_header` unquoted, bare `token` unquoted, or `env_secret` with
+    // `env_secret_value!()`: locate the first `=`/`:` after the key name.
+    let bytes = view.as_bytes();
+    let mut i = whole_start;
+    while i < whole_end && bytes[i] != b'=' && bytes[i] != b':' {
+        i += 1;
+    }
+    if i >= whole_end {
+        return None;
+    }
+    if bytes[i] == b'=' && bytes.get(i + 1) == Some(&b'>') {
+        i += 2;
+    } else {
+        i += 1;
+    }
+    while i < whole_end && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= whole_end {
+        return None;
+    }
+    if pattern.label == "env_secret" {
+        let rest = &view[i..whole_end];
+        // Double-quoted `env_secret_value!()`: skip the quoted body; only scan
+        // a shell-concatenated tail after the closing quote (if any).
+        let bs = rest.bytes().take_while(|&b| b == b'\\').count();
+        if rest.as_bytes().get(bs) == Some(&b'"') {
+            let mut j = i + bs + 1;
+            while j < whole_end {
+                if bytes[j] == b'\\' && j + 1 < whole_end {
+                    j += 2;
+                } else if bytes[j] == b'"' {
+                    return (j + 1 < whole_end).then_some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return None;
+        }
+        // Single-quoted `env_secret_value!()`: skip the quoted body; only scan
+        // a glued tail after the closing quote.
+        if bytes[i] == b'\'' {
+            let mut j = i + 1;
+            while j < whole_end {
+                if bytes[j] == b'\\' && j + 1 < whole_end {
+                    j += 2;
+                } else if bytes[j] == b'\'' {
+                    // Check POSIX `'\''` or `'"'"'` inner quote escapes.
+                    let after_q = &view[j + 1..whole_end];
+                    let slash_run = after_q.bytes().take_while(|&b| b == b'\\').count();
+                    if slash_run > 0
+                        && after_q.as_bytes().get(slash_run..slash_run + 2) == Some(b"''")
+                    {
+                        j += 1 + slash_run + 2;
+                        continue;
+                    }
+                    return (j + 1 < whole_end).then_some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return None;
+        }
+        return Some(i);
+    }
+    // `auth_header` / bare `token` unquoted: skip optional leading quote and
+    // optional HTTP auth scheme keyword.
+    let bs = bytes[i..whole_end]
+        .iter()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    if bytes.get(i + bs) == Some(&b'"') {
+        i += bs + 1;
+    } else if bytes.get(i) == Some(&b'\'') {
+        i += 1;
+    }
+    if pattern.label == "auth_header" {
+        for scheme in ["basic", "bearer", "digest", "token", "apikey"] {
+            if view[i..whole_end].len() > scheme.len()
+                && view.as_bytes()[i..i + scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+                && bytes[i + scheme.len()].is_ascii_whitespace()
+            {
+                i += scheme.len();
+                while i < whole_end && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                break;
+            }
+        }
+    }
+    if bytes.get(i) == Some(&b'"') {
+        i += 1;
+    }
+    (i < whole_end).then_some(i)
+}
+
 /// How [`Sanitizer::strip_controls`] treats a terminal escape sequence. The
 /// stored text drops each one whole; [`Sanitizer::scrub`] also matches two
 /// other views, because an escape's last byte can be the first character of
@@ -510,6 +1264,11 @@ struct RedactionTracker {
     origin: Vec<usize>,
     /// For each byte of the starting text, the label that redacted it.
     label: Vec<Option<&'static str>>,
+    /// Distinct monotonic run ID for each replaced span so adjacent redactions
+    /// (such as two glued key/value secrets) are checked independently by
+    /// [`Sanitizer::view_redaction_holds`].
+    run_id: Vec<u32>,
+    next_run: u32,
 }
 
 impl RedactionTracker {
@@ -519,6 +1278,8 @@ impl RedactionTracker {
         Self {
             origin: (0..len).collect(),
             label: vec![None; len],
+            run_id: vec![0; len],
+            next_run: 1,
         }
     }
 
@@ -528,10 +1289,15 @@ impl RedactionTracker {
         let mut next = Vec::with_capacity(self.origin.len());
         let mut copied = 0;
         for &(start, end, marker_len, label) in merged {
+            let id = self.next_run;
+            self.next_run = self.next_run.wrapping_add(1).max(1);
             next.extend_from_slice(&self.origin[copied..start]);
             for &at in &self.origin[start..end] {
-                if let Some(slot) = self.label.get_mut(at) {
-                    slot.get_or_insert(label);
+                if let Some(slot) = self.label.get_mut(at)
+                    && slot.is_none()
+                {
+                    *slot = Some(label);
+                    self.run_id[at] = id;
                 }
             }
             next.extend(std::iter::repeat_n(Self::MARKER, marker_len));
@@ -546,6 +1312,7 @@ fn redact_labeled_spans(
     text: &str,
     spans: Vec<(usize, usize, usize, &'static str)>,
     boundaries: &mut Vec<usize>,
+    earlier_cuts: Option<&mut Vec<(usize, usize)>>,
     tracker: Option<&mut RedactionTracker>,
 ) -> String {
     let mut merged = Vec::new();
@@ -608,10 +1375,52 @@ fn redact_labeled_spans(
     if !boundaries.is_empty() {
         *boundaries = next_boundaries;
     }
+    if let Some(cuts) = earlier_cuts {
+        remap_earlier_cuts(cuts, &merged, out.len());
+    }
     if let Some(tracker) = tracker {
         tracker.rewrite(&merged);
     }
     out
+}
+
+/// Remap pending earlier-rule cut offsets across a rewrite. Unlike ordinary
+/// control-strip `boundaries`, a cut sitting right at a redacted span's `end`
+/// is kept and mapped directly after the inserted marker so the earlier rule
+/// still redacts the glued second key.
+fn remap_earlier_cuts(
+    cuts: &mut Vec<(usize, usize)>,
+    merged: &[(usize, usize, usize, &'static str)],
+    out_len: usize,
+) {
+    if cuts.is_empty() {
+        return;
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut remapped = Vec::with_capacity(cuts.len());
+    let mut next = 0;
+    let mut shift: isize = 0;
+    for &(k, pat_idx) in cuts.iter() {
+        while let Some(&(start, end, marker_len, _)) = merged.get(next) {
+            if end > k {
+                break;
+            }
+            shift += marker_len as isize - (end - start) as isize;
+            next += 1;
+        }
+        if merged.get(next).is_some_and(|&(start, ..)| start < k) {
+            continue;
+        }
+        if let Ok(at) = usize::try_from(k as isize + shift)
+            && at < out_len
+        {
+            remapped.push((at, pat_idx));
+        }
+    }
+    remapped.sort_unstable();
+    remapped.dedup();
+    *cuts = remapped;
 }
 
 /// Replace each run of `text` bytes that `missed` labels (one entry per byte)
@@ -844,6 +1653,7 @@ enum SliceMatch {
         start: usize,
         end: usize,
         whole_end: usize,
+        value_start: Option<usize>,
     },
     Exempt {
         whole_end: usize,
@@ -1639,7 +2449,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
             r#"\b(?:SECRET|[A-Z][A-Z0-9_]*_(?:PASS|PWD))(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?:(?P<value>"#,
             r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
             r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
-            r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,})|(?:\[REDACTED:[a-z_]+\])+[^\s"'\\,;}\])]+)"#,
+            r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,})|(?:\[REDACTED:[a-z_]+\])+[^\s"'\\,;}\])\[]+(?:[^\s"'\\,;}\])\[]|(?:\[REDACTED:[a-z_]+\]))*)"#,
         ),
         "env_secret",
     ),
@@ -1741,6 +2551,9 @@ struct Pattern {
     /// group is checked by [`is_placeholder_value`].
     captures: bool,
     boundary_mode: BoundaryMode,
+    /// How this rule trims unquoted values or token tails that run straight
+    /// into a following recognised key (#3353).
+    trim: EmbeddedKeyTrim,
     /// Set exactly when `boundary_mode` is [`BoundaryMode::SplitLead`].
     split: Option<Arc<SplitPattern>>,
 }
@@ -1908,11 +2721,13 @@ impl Sanitizer {
                 .capture_names()
                 .any(|name| matches!(name, Some("secret" | "value")));
             let boundary_mode = classify_boundary_mode(p, label, false);
+            let trim = classify_embedded_key_trim(p, label, false);
             patterns.push(Pattern {
                 re,
                 label,
                 captures,
                 boundary_mode,
+                trim,
                 split: None,
             });
         }
@@ -1929,6 +2744,7 @@ impl Sanitizer {
                 label: "custom",
                 captures: false,
                 boundary_mode,
+                trim: EmbeddedKeyTrim::None,
                 split,
             });
         }
@@ -2126,8 +2942,10 @@ impl Sanitizer {
                     start += 1;
                     continue;
                 };
+                let run_id = track.run_id[start];
                 let mut end = start;
-                while end < text.len() && track.label[end].is_some() {
+                while end < text.len() && track.label[end].is_some() && track.run_id[end] == run_id
+                {
                     end += 1;
                 }
                 let escaped: Vec<bool> = origin[start..end]
@@ -2193,6 +3011,7 @@ impl Sanitizer {
 
         // Tier 1 — Private keys: run first while their base64 body lines are
         // intact for the credential rules below to leave alone.
+        let mut earlier_cuts: Vec<(usize, usize)> = Vec::new();
         for (pattern_index, pattern) in self.inner.patterns[..PRIVATE_KEY_TIER_END]
             .iter()
             .enumerate()
@@ -2200,6 +3019,7 @@ impl Sanitizer {
             self.apply_sequential_pattern(
                 &mut out,
                 &mut boundaries,
+                &mut earlier_cuts,
                 &mut shadows,
                 tracker.as_deref_mut(),
                 pattern_index,
@@ -2215,6 +3035,7 @@ impl Sanitizer {
         // (e.g. `sk-…` inside `aim_…`, or `aim_…` inside `Bearer aim_…<tail>`),
         // breaking the outer rule and leaving prefix/suffix fragments in clear.
         let mut tier2_spans = Vec::new();
+        let mut tier2_cuts = Vec::new();
         {
             let mut json_lines = JsonLines::new(&out);
             for (offset, pattern) in self.inner.patterns[PRIVATE_KEY_TIER_END..CREDENTIAL_TIER_END]
@@ -2229,6 +3050,7 @@ impl Sanitizer {
                     &mut json_lines,
                     pattern_index,
                     pattern,
+                    &mut tier2_cuts,
                 );
                 tier2_spans.extend(
                     spans
@@ -2237,18 +3059,57 @@ impl Sanitizer {
                 );
             }
         }
+        if !tier2_cuts.is_empty() {
+            let mut cut_bounds: Vec<usize> = tier2_cuts
+                .into_iter()
+                .map(|(k, _)| k)
+                .filter(|&k| k > 0 && k < out.len() && out.is_char_boundary(k))
+                .collect();
+            cut_bounds.sort_unstable();
+            cut_bounds.dedup();
+            if !cut_bounds.is_empty() {
+                let mut more_cuts = Vec::new();
+                for (offset, pattern) in self.inner.patterns
+                    [PRIVATE_KEY_TIER_END..CREDENTIAL_TIER_END]
+                    .iter()
+                    .enumerate()
+                {
+                    let pattern_index = PRIVATE_KEY_TIER_END + offset;
+                    let extra = self.boundary_view_spans(
+                        &out,
+                        &cut_bounds,
+                        pattern_index,
+                        pattern,
+                        &mut more_cuts,
+                    );
+                    tier2_spans.extend(
+                        extra
+                            .into_iter()
+                            .map(|(start, end)| (start, end, pattern_index, pattern.label)),
+                    );
+                }
+                boundaries.extend(cut_bounds);
+                boundaries.sort_unstable();
+                boundaries.dedup();
+            }
+        }
         if !tier2_spans.is_empty() {
-            out = redact_labeled_spans(&out, tier2_spans, &mut boundaries, tracker.as_deref_mut());
+            out = redact_labeled_spans(
+                &out,
+                tier2_spans,
+                &mut boundaries,
+                None,
+                tracker.as_deref_mut(),
+            );
             // Dropped first, so two views of a large result never coexist.
             drop(shadows.take());
             shadows = Shadows::of(&out);
         }
 
         // Tier 3 — Structured password/key/header/env/path rules (the first
-        // `password` rule onward) and Tier 4 — Operator `extra_patterns`: run
-        // sequentially on the Tier-2 output so a key rule such as
-        // `auth_header` does not re-eat `[REDACTED:…]`.
-        for (offset, pattern) in self.inner.patterns[CREDENTIAL_TIER_END..]
+        // `password` rule onward): run sequentially on the Tier-2 output so a
+        // key rule such as `auth_header` does not re-eat `[REDACTED:…]`.
+        for (offset, pattern) in self.inner.patterns[CREDENTIAL_TIER_END..BUILTIN_PATTERNS.len()]
             .iter()
             .enumerate()
         {
@@ -2256,6 +3117,37 @@ impl Sanitizer {
             self.apply_sequential_pattern(
                 &mut out,
                 &mut boundaries,
+                &mut earlier_cuts,
+                &mut shadows,
+                tracker.as_deref_mut(),
+                pattern_index,
+                pattern,
+            );
+        }
+
+        // Follow up on any glued key unlocked by a later Tier-3 rule whose own
+        // rule already ran earlier (e.g. `OPENAI_API_KEY=…token: …`, or a
+        // trailing `aws_key` ending right before a cut offset).
+        if !earlier_cuts.is_empty() {
+            self.resolve_earlier_cuts(
+                &mut out,
+                &mut boundaries,
+                &mut earlier_cuts,
+                &mut shadows,
+                tracker.as_deref_mut(),
+            );
+        }
+
+        // Tier 4 — Operator `extra_patterns`.
+        for (offset, pattern) in self.inner.patterns[BUILTIN_PATTERNS.len()..]
+            .iter()
+            .enumerate()
+        {
+            let pattern_index = BUILTIN_PATTERNS.len() + offset;
+            self.apply_sequential_pattern(
+                &mut out,
+                &mut boundaries,
+                &mut earlier_cuts,
                 &mut shadows,
                 tracker.as_deref_mut(),
                 pattern_index,
@@ -2266,16 +3158,19 @@ impl Sanitizer {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_sequential_pattern(
         &self,
         out: &mut String,
         boundaries: &mut Vec<usize>,
+        earlier_cuts: &mut Vec<(usize, usize)>,
         shadows: &mut Option<Shadows>,
         tracker: Option<&mut RedactionTracker>,
         pattern_index: usize,
         pattern: &Pattern,
     ) {
         let mut json_lines = JsonLines::new(out);
+        let mut discovered = Vec::new();
         let spans = self.pattern_spans(
             out,
             boundaries,
@@ -2283,7 +3178,33 @@ impl Sanitizer {
             &mut json_lines,
             pattern_index,
             pattern,
+            &mut discovered,
         );
+        for (k, target_idx) in discovered {
+            if k >= out.len() || !out.is_char_boundary(k) {
+                continue;
+            }
+            if target_idx < pattern_index {
+                earlier_cuts.push((k, target_idx));
+            } else if target_idx > pattern_index && target_idx < BUILTIN_PATTERNS.len() && k > 0 {
+                boundaries.push(k);
+            }
+            // A cut after a dropped value can also restore a trailing `\b` for
+            // an `aws_key` ending directly at `k` (`passphrase=AKIA…token: …`).
+            if k >= 20
+                && out.is_char_boundary(k - 20)
+                && (out[k - 20..k].starts_with("AKIA") || out[k - 20..k].starts_with("ASIA"))
+                && let Some(aws_idx) = self.inner.patterns[..CREDENTIAL_TIER_END]
+                    .iter()
+                    .position(|p| p.label == "aws_key")
+            {
+                earlier_cuts.push((k, aws_idx));
+            }
+        }
+        if !boundaries.is_empty() {
+            boundaries.sort_unstable();
+            boundaries.dedup();
+        }
         if spans.is_empty() {
             return;
         }
@@ -2294,6 +3215,7 @@ impl Sanitizer {
                 .map(|(start, end)| (start, end, 0, pattern.label))
                 .collect(),
             boundaries,
+            Some(earlier_cuts),
             tracker,
         );
         // Dropped first, so two views of a large result never coexist.
@@ -2301,10 +3223,126 @@ impl Sanitizer {
         *shadows = Shadows::of(out);
     }
 
+    /// Redact glued keys unlocked at cut offsets whose matching Tier-3 rule
+    /// had already run earlier in the sequential pass. Each cut only queues
+    /// strictly later offsets, so the loop finishes in linear total work.
+    fn resolve_earlier_cuts(
+        &self,
+        out: &mut String,
+        boundaries: &mut Vec<usize>,
+        earlier_cuts: &mut Vec<(usize, usize)>,
+        shadows: &mut Option<Shadows>,
+        mut tracker: Option<&mut RedactionTracker>,
+    ) {
+        let mut rounds = 0;
+        while !earlier_cuts.is_empty() && rounds < 32 {
+            rounds += 1;
+            let mut batch = std::mem::take(earlier_cuts);
+            batch.sort_unstable();
+            batch.dedup();
+            let mut spans = Vec::new();
+            let mut next_cuts = Vec::new();
+            for (k, target_idx) in batch {
+                if k >= out.len()
+                    || !out.is_char_boundary(k)
+                    || target_idx >= BUILTIN_PATTERNS.len()
+                {
+                    continue;
+                }
+                let pattern = &self.inner.patterns[target_idx];
+                if pattern.label == "aws_key" {
+                    let mut unused = Vec::new();
+                    for (s, e) in
+                        self.boundary_view_spans(out, &[k], target_idx, pattern, &mut unused)
+                    {
+                        spans.push((s, e, target_idx, pattern.label));
+                    }
+                    continue;
+                }
+                let Some(rule) = anchored_kv_rules()
+                    .iter()
+                    .find(|r| r.pattern_index == target_idx)
+                else {
+                    continue;
+                };
+                let off = if rule.keeps_quote {
+                    0
+                } else {
+                    leading_key_quote_len(&out[k..])
+                };
+                let start_at = k + off;
+                let slice = &out[start_at..];
+                let found = if pattern.captures {
+                    let Some(caps) = rule.re.captures(slice) else {
+                        continue;
+                    };
+                    let Some(whole) = caps.get(0) else {
+                        continue;
+                    };
+                    if let Some(value) = caps.name("value")
+                        && is_placeholder_value(&slice[..value.start()], value.as_str())
+                    {
+                        continue;
+                    }
+                    let secret = caps.name("secret").unwrap_or(whole);
+                    (
+                        start_at,
+                        start_at + whole.end(),
+                        start_at + secret.start(),
+                        start_at + secret.end(),
+                        caps.name("value").map(|v| start_at + v.start()),
+                    )
+                } else {
+                    let Some(m) = rule.re.find(slice) else {
+                        continue;
+                    };
+                    (
+                        start_at,
+                        start_at + m.end(),
+                        start_at + m.start(),
+                        start_at + m.end(),
+                        None,
+                    )
+                };
+                let (ws, we, ss, se, vs) = found;
+                let (trimmed, _) = self.trim_server_match(
+                    out,
+                    target_idx,
+                    pattern,
+                    ws,
+                    we,
+                    ss,
+                    se,
+                    vs,
+                    &mut next_cuts,
+                );
+                for (s, e) in trimmed {
+                    spans.push((s, e, target_idx, pattern.label));
+                }
+            }
+            // Only keep cuts strictly to the right of already-queued offsets.
+            next_cuts.retain(|&(k, idx)| k < out.len() && idx < BUILTIN_PATTERNS.len());
+            if spans.is_empty() {
+                break;
+            }
+            *out = redact_labeled_spans(
+                out,
+                spans,
+                boundaries,
+                Some(&mut next_cuts),
+                tracker.as_deref_mut(),
+            );
+            drop(shadows.take());
+            *shadows = Shadows::of(out);
+            *earlier_cuts = next_cuts;
+        }
+    }
+
     /// Collect all non-allowlisted spans of `text` matched by `pattern`,
     /// combining the transport-decoded views with the plain-text pass (and
     /// control-strip boundary slices when `boundaries` is non-empty) while
     /// preserving JSON value boundaries on JSON lines.
+    #[allow(clippy::too_many_arguments)]
     fn pattern_spans(
         &self,
         text: &str,
@@ -2313,6 +3351,7 @@ impl Sanitizer {
         json_lines: &mut JsonLines<'_>,
         pattern_index: usize,
         pattern: &Pattern,
+        discovered_cuts: &mut Vec<(usize, usize)>,
     ) -> Vec<(usize, usize)> {
         let mut spans = self.spans(
             text,
@@ -2320,6 +3359,7 @@ impl Sanitizer {
             shadows.map(|s| &s.fused),
             pattern_index,
             pattern,
+            discovered_cuts,
         );
         if let Some(shadows) = shadows {
             if let Some(decoded_only) = shadows.decoded_only.as_ref() {
@@ -2329,9 +3369,17 @@ impl Sanitizer {
                     Some(decoded_only),
                     pattern_index,
                     pattern,
+                    discovered_cuts,
                 ));
             }
-            let plain = self.spans(text, boundaries, None, pattern_index, pattern);
+            let plain = self.spans(
+                text,
+                boundaries,
+                None,
+                pattern_index,
+                pattern,
+                discovered_cuts,
+            );
             if !plain.is_empty() {
                 let view = SortedSpans::new(&spans);
                 let kept: Vec<_> = plain
@@ -2702,7 +3750,8 @@ impl Sanitizer {
                         })
             });
         }
-        self.boundary_view_spans(view, boundaries, pattern_index, pattern)
+        let mut unused_cuts = Vec::new();
+        self.boundary_view_spans(view, boundaries, pattern_index, pattern, &mut unused_cuts)
             .into_iter()
             .any(|(start, end)| !(slug_exempt && is_word_slug(&view[start..end])))
     }
@@ -2735,13 +3784,14 @@ impl Sanitizer {
     /// placeholder match so boundary callers can advance past exempt spans
     /// without quadratic rescanning.
     fn match_slice(&self, slice: &str, re: &Regex, pattern: &Pattern) -> SliceMatch {
-        let (whole_end, matched) = if pattern.captures {
+        let (whole_end, matched, value_start) = if pattern.captures {
             let Some(caps) = re.captures(slice) else {
                 return SliceMatch::None;
             };
             let Some(whole) = caps.get(0) else {
                 return SliceMatch::None;
             };
+            let value_start = caps.name("value").map(|v| v.start());
             if let Some(value) = caps.name("value")
                 && is_placeholder_value(&slice[whole.start()..value.start()], value.as_str())
             {
@@ -2749,12 +3799,16 @@ impl Sanitizer {
                     whole_end: whole.end(),
                 };
             }
-            (whole.end(), caps.name("secret").unwrap_or(whole))
+            (
+                whole.end(),
+                caps.name("secret").unwrap_or(whole),
+                value_start,
+            )
         } else {
             let Some(m) = re.find(slice) else {
                 return SliceMatch::None;
             };
-            (m.end(), m)
+            (m.end(), m, None)
         };
         if self.allowlisted(pattern.label, matched.as_str()) {
             SliceMatch::Exempt { whole_end }
@@ -2763,6 +3817,7 @@ impl Sanitizer {
                 start: matched.start(),
                 end: matched.end(),
                 whole_end,
+                value_start,
             }
         }
     }
@@ -2842,6 +3897,7 @@ impl Sanitizer {
         boundaries: &[usize],
         pattern_index: usize,
         pattern: &Pattern,
+        view_cuts: &mut Vec<(usize, usize)>,
     ) -> Vec<(usize, usize)> {
         if boundaries.is_empty() || pattern.boundary_mode == BoundaryMode::None {
             return Vec::new();
@@ -2876,9 +3932,21 @@ impl Sanitizer {
                                     start,
                                     end,
                                     whole_end,
+                                    value_start,
                                 } => {
-                                    out.push((b + start, b + end));
-                                    b + whole_end
+                                    let (mut trimmed, cut) = self.trim_server_match(
+                                        view,
+                                        pattern_index,
+                                        pattern,
+                                        b,
+                                        b + whole_end,
+                                        b + start,
+                                        b + end,
+                                        value_start.map(|v| b + v),
+                                        view_cuts,
+                                    );
+                                    out.append(&mut trimmed);
+                                    cut.unwrap_or(b + whole_end)
                                 }
                                 SliceMatch::Exempt { whole_end } => b + whole_end,
                                 SliceMatch::None => cmd_end,
@@ -2897,14 +3965,26 @@ impl Sanitizer {
                             start,
                             end,
                             whole_end,
+                            value_start,
                         } => {
-                            let abs_end = b + end;
-                            out.push((b + start, abs_end));
+                            let (mut trimmed, cut) = self.trim_server_match(
+                                view,
+                                pattern_index,
+                                pattern,
+                                b,
+                                b + whole_end,
+                                b + start,
+                                b + end,
+                                value_start.map(|v| b + v),
+                                view_cuts,
+                            );
+                            out.append(&mut trimmed);
                             // Keep boundaries inside the trailing overlap
                             // window so a slug-exempt path match cannot skip
                             // over a following key's boundary.
-                            let skip_before =
-                                (b + whole_end).saturating_sub(SLUG_OVERLAP_BACKTRACK);
+                            let skip_before = cut
+                                .unwrap_or(b + whole_end)
+                                .saturating_sub(SLUG_OVERLAP_BACKTRACK);
                             idx += 1;
                             while idx < boundaries.len() && boundaries[idx] < skip_before {
                                 idx += 1;
@@ -2952,9 +4032,21 @@ impl Sanitizer {
                                     start,
                                     end,
                                     whole_end,
+                                    value_start,
                                 } => {
-                                    out.push((b + start, b + end));
-                                    b + whole_end
+                                    let (mut trimmed, cut) = self.trim_server_match(
+                                        view,
+                                        pattern_index,
+                                        pattern,
+                                        b,
+                                        b + whole_end,
+                                        b + start,
+                                        b + end,
+                                        value_start.map(|v| b + v),
+                                        view_cuts,
+                                    );
+                                    out.append(&mut trimmed);
+                                    cut.unwrap_or(b + whole_end)
                                 }
                                 SliceMatch::Exempt { whole_end } => b + whole_end,
                                 SliceMatch::None => run_end,
@@ -2999,9 +4091,21 @@ impl Sanitizer {
                             start,
                             end,
                             whole_end,
+                            value_start,
                         } => {
-                            out.push((b + start, b + end));
-                            b + whole_end
+                            let (mut trimmed, cut) = self.trim_server_match(
+                                view,
+                                pattern_index,
+                                pattern,
+                                b,
+                                b + whole_end,
+                                b + start,
+                                b + end,
+                                value_start.map(|v| b + v),
+                                view_cuts,
+                            );
+                            out.append(&mut trimmed);
+                            cut.unwrap_or(b + whole_end)
                         }
                         SliceMatch::Exempt { whole_end } => b + whole_end,
                         SliceMatch::None => run_end,
@@ -3057,9 +4161,21 @@ impl Sanitizer {
                                 start: s,
                                 end: e,
                                 whole_end,
+                                value_start,
                             } => {
-                                out.push((start + s, start + e));
-                                matched_end = Some(start + whole_end);
+                                let (mut trimmed, cut) = self.trim_server_match(
+                                    view,
+                                    pattern_index,
+                                    pattern,
+                                    start,
+                                    start + whole_end,
+                                    start + s,
+                                    start + e,
+                                    value_start.map(|v| start + v),
+                                    view_cuts,
+                                );
+                                out.append(&mut trimmed);
+                                matched_end = Some(cut.unwrap_or(start + whole_end));
                                 break;
                             }
                             SliceMatch::Exempt { whole_end } => {
@@ -3324,6 +4440,236 @@ impl Sanitizer {
         out
     }
 
+    /// Whether `slice` begins with any built-in Tier-3 key/value secret (or an
+    /// existing redaction marker under a recognised key). Returns
+    /// `(pattern_index, whole_end)`, using `usize::MAX` for an already-redacted
+    /// or allowlisted second key so the first key still stops before it.
+    fn match_server_embedded_key(&self, slice: &str) -> Option<(usize, usize)> {
+        if let Some(marker_end) = embedded_redacted_marker_end(slice) {
+            return Some((usize::MAX, marker_end));
+        }
+        let inner_off = leading_key_quote_len(slice);
+        let inner = &slice[inner_off..];
+        let first_inner = inner.as_bytes().first().copied();
+        let first_slice = slice.as_bytes().first().copied();
+        for rule in anchored_kv_rules() {
+            if rule.requires_auth_prefix {
+                if !matches!(first_slice, Some(b'_' | b'"' | b'\'' | b'\\')) {
+                    continue;
+                }
+            } else if rule.requires_bearer_prefix {
+                if inner.len() < 6 || !inner.as_bytes()[..6].eq_ignore_ascii_case(b"bearer") {
+                    continue;
+                }
+            } else {
+                if rule.uppercase_only && !first_inner.is_some_and(|b| b.is_ascii_uppercase()) {
+                    continue;
+                }
+                if rule.requires_token_prefix
+                    && (inner.len() < 5 || !inner.as_bytes()[..5].eq_ignore_ascii_case(b"token"))
+                {
+                    continue;
+                }
+                if rule.requires_skb_prefix
+                    && (inner.len() < 15
+                        || !inner.as_bytes()[..15].eq_ignore_ascii_case(b"secret_key_base"))
+                {
+                    continue;
+                }
+            }
+            let off = if rule.keeps_quote { 0 } else { inner_off };
+            let pat = &self.inner.patterns[rule.pattern_index];
+            match self.match_slice(&slice[off..], &rule.re, pat) {
+                SliceMatch::Matched { whole_end, .. } => {
+                    return Some((rule.pattern_index, off + whole_end));
+                }
+                SliceMatch::Exempt { whole_end } => {
+                    return Some((usize::MAX, off + whole_end));
+                }
+                SliceMatch::None => {}
+            }
+        }
+        None
+    }
+
+    /// Re-verify a shortened server match on `view[whole_start..cut]`.
+    fn reverify_server_prefix(
+        &self,
+        view: &str,
+        pattern: &Pattern,
+        whole_start: usize,
+        cut: usize,
+    ) -> Option<(usize, usize)> {
+        if cut <= whole_start {
+            return None;
+        }
+        let prefix = &view[whole_start..cut];
+        match self.match_slice(prefix, &pattern.re, pattern) {
+            SliceMatch::Matched { start, end, .. } if start == 0 => {
+                Some((whole_start + start, whole_start + end))
+            }
+            SliceMatch::Matched { start, end, .. } if pattern.captures => {
+                // `secret` capture can start past `whole_start` (e.g.
+                // `--password=…`, `passphrase: …`, `.netrc`).
+                Some((whole_start + start, whole_start + end))
+            }
+            _ => None,
+        }
+    }
+
+    /// Trim a server match if its unquoted value or open-ended token tail ran
+    /// straight into another recognised key (#3353). Returns the redacted
+    /// spans for `pattern` and an optional resume offset strictly past
+    /// `whole_start` when a same-pattern key extends past `whole_end`.
+    #[allow(clippy::too_many_arguments)]
+    fn trim_server_match(
+        &self,
+        view: &str,
+        pattern_index: usize,
+        pattern: &Pattern,
+        whole_start: usize,
+        whole_end: usize,
+        secret_start: usize,
+        secret_end: usize,
+        value_start: Option<usize>,
+        view_cuts: &mut Vec<(usize, usize)>,
+    ) -> (Vec<(usize, usize)>, Option<usize>) {
+        match pattern.trim {
+            EmbeddedKeyTrim::None => {
+                let spans = if self.allowlisted(pattern.label, &view[secret_start..secret_end]) {
+                    Vec::new()
+                } else {
+                    vec![(secret_start, secret_end)]
+                };
+                (spans, None)
+            }
+            EmbeddedKeyTrim::TrailingKeyAtEnd => {
+                if secret_end < view.len() && starts_with_key_delimiter(&view[secret_end..]) {
+                    let closing_quote = closing_quote_before_delim(&view[secret_end..]);
+                    for k in
+                        embedded_key_starts_before(view, secret_start, secret_end, closing_quote)
+                            .into_iter()
+                            .flatten()
+                    {
+                        if k > secret_start
+                            && k < secret_end
+                            && let Some((target_idx, _)) =
+                                self.match_server_embedded_key(&view[k..])
+                        {
+                            view_cuts.push((k, target_idx));
+                            let spans = self
+                                .reverify_server_prefix(view, pattern, whole_start, k)
+                                .into_iter()
+                                .collect();
+                            return (spans, Some(k));
+                        }
+                    }
+                }
+                let spans = if self.allowlisted(pattern.label, &view[secret_start..secret_end]) {
+                    Vec::new()
+                } else {
+                    vec![(secret_start, secret_end)]
+                };
+                (spans, None)
+            }
+            EmbeddedKeyTrim::UnquotedValue => {
+                let Some(scan_start) = server_unquoted_scan_start(
+                    view,
+                    pattern,
+                    whole_start,
+                    whole_end,
+                    secret_start,
+                    value_start,
+                ) else {
+                    let spans = if self.allowlisted(pattern.label, &view[secret_start..secret_end])
+                    {
+                        Vec::new()
+                    } else {
+                        vec![(secret_start, secret_end)]
+                    };
+                    return (spans, None);
+                };
+                let sites = find_embedded_key_sites(view, scan_start, secret_end, true);
+                if sites.is_empty() {
+                    let spans = if self.allowlisted(pattern.label, &view[secret_start..secret_end])
+                    {
+                        Vec::new()
+                    } else {
+                        vec![(secret_start, secret_end)]
+                    };
+                    return (spans, None);
+                }
+                let mut emitted = Vec::new();
+                let mut right_end = secret_end;
+                let mut resume_at = None;
+                for i in (0..sites.len()).rev() {
+                    let is_last = i + 1 == sites.len();
+                    let limit = if is_last {
+                        view.len()
+                    } else {
+                        right_end
+                            .min(view.ceil_char_boundary(sites[i + 1].delim_pos.saturating_add(64)))
+                    };
+                    for k in sites[i].starts.into_iter().flatten() {
+                        if k < scan_start || k >= right_end {
+                            continue;
+                        }
+                        let Some((target_idx, m_end)) =
+                            self.match_server_embedded_key(&view[k..limit])
+                        else {
+                            continue;
+                        };
+                        if is_last && k + m_end > whole_end {
+                            right_end = k;
+                            if target_idx == pattern_index {
+                                resume_at = Some(k);
+                            } else {
+                                view_cuts.push((k, target_idx));
+                            }
+                        } else {
+                            if target_idx == pattern_index {
+                                if let Some(span) =
+                                    self.reverify_server_prefix(view, pattern, k, right_end)
+                                {
+                                    emitted.push(span);
+                                }
+                            } else {
+                                view_cuts.push((k, target_idx));
+                            }
+                            right_end = k;
+                        }
+                        break;
+                    }
+                }
+                if right_end == secret_end {
+                    let spans = if self.allowlisted(pattern.label, &view[secret_start..secret_end])
+                    {
+                        Vec::new()
+                    } else {
+                        vec![(secret_start, secret_end)]
+                    };
+                    return (spans, None);
+                }
+                if let Some(head) =
+                    self.reverify_server_prefix(view, pattern, whole_start, right_end)
+                {
+                    emitted.push(head);
+                } else if right_end >= scan_start + 20
+                    && view.is_char_boundary(scan_start + 20)
+                    && (view[scan_start..scan_start + 20].starts_with("AKIA")
+                        || view[scan_start..scan_start + 20].starts_with("ASIA"))
+                    && let Some(aws_idx) = self.inner.patterns[..CREDENTIAL_TIER_END]
+                        .iter()
+                        .position(|p| p.label == "aws_key")
+                {
+                    view_cuts.push((scan_start + 20, aws_idx));
+                }
+                emitted.reverse();
+                (emitted, resume_at)
+            }
+        }
+    }
+
     /// The spans of `text` one pattern matches, allowlisted matches left out:
     /// over `shadow` when there is one, each match mapped back to the span of
     /// `text` it covers, else over `text` itself. When `boundaries` is
@@ -3336,33 +4682,130 @@ impl Sanitizer {
         shadow: Option<&Shadow>,
         pattern_index: usize,
         pattern: &Pattern,
+        discovered_cuts: &mut Vec<(usize, usize)>,
     ) -> Vec<(usize, usize)> {
         let view = shadow.map_or(text, |shadow| shadow.text.as_str());
-        let matches: Vec<regex::Match<'_>> = if pattern.captures {
-            pattern
-                .re
-                .captures_iter(view)
-                .filter_map(|caps| {
-                    let whole = caps.get(0)?;
-                    if let Some(value) = caps.name("value")
-                        && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
-                    {
-                        return None;
-                    }
-                    Some(caps.name("secret").unwrap_or(whole))
-                })
+        let map_span = |start: usize, end: usize| match shadow {
+            Some(shadow) => shadow.original_span(text, start, end),
+            None => (start, end),
+        };
+        let mut out: Vec<(usize, usize)> = if pattern.trim == EmbeddedKeyTrim::None {
+            let matches: Vec<regex::Match<'_>> = if pattern.captures {
+                pattern
+                    .re
+                    .captures_iter(view)
+                    .filter_map(|caps| {
+                        let whole = caps.get(0)?;
+                        if let Some(value) = caps.name("value")
+                            && is_placeholder_value(
+                                &view[whole.start()..value.start()],
+                                value.as_str(),
+                            )
+                        {
+                            return None;
+                        }
+                        Some(caps.name("secret").unwrap_or(whole))
+                    })
+                    .collect()
+            } else {
+                pattern.re.find_iter(view).collect()
+            };
+            matches
+                .into_iter()
+                .filter(|m| !self.allowlisted(pattern.label, m.as_str()))
+                .map(|m| map_span(m.start(), m.end()))
                 .collect()
         } else {
-            pattern.re.find_iter(view).collect()
+            let mut spans = Vec::new();
+            let mut view_cuts = Vec::new();
+            let mut pos = 0;
+            let mut at_cut = false;
+            while pos < view.len() {
+                let found = if pattern.captures {
+                    let caps = if at_cut {
+                        let off = leading_key_quote_len(&view[pos..]);
+                        pattern
+                            .re
+                            .captures(&view[pos + off..])
+                            .map(|c| (pos + off, c))
+                    } else {
+                        pattern.re.captures_at(view, pos).map(|c| (0, c))
+                    };
+                    let Some((base, caps)) = caps else {
+                        if at_cut {
+                            at_cut = false;
+                            continue;
+                        }
+                        break;
+                    };
+                    let Some(whole) = caps.get(0) else {
+                        break;
+                    };
+                    let ws = base + whole.start();
+                    let we = base + whole.end();
+                    if let Some(value) = caps.name("value")
+                        && is_placeholder_value(&view[ws..base + value.start()], value.as_str())
+                    {
+                        pos = we.max(next_char_boundary(view, ws));
+                        at_cut = false;
+                        continue;
+                    }
+                    let secret = caps.name("secret").unwrap_or(whole);
+                    (
+                        ws,
+                        we,
+                        base + secret.start(),
+                        base + secret.end(),
+                        caps.name("value").map(|v| base + v.start()),
+                    )
+                } else {
+                    let found_m = if at_cut {
+                        let off = leading_key_quote_len(&view[pos..]);
+                        pattern.re.find(&view[pos + off..]).map(|m| (pos + off, m))
+                    } else {
+                        pattern.re.find_at(view, pos).map(|m| (0, m))
+                    };
+                    let Some((base, m)) = found_m else {
+                        if at_cut {
+                            at_cut = false;
+                            continue;
+                        }
+                        break;
+                    };
+                    let ws = base + m.start();
+                    let we = base + m.end();
+                    (ws, we, ws, we, None)
+                };
+                let (ws, we, ss, se, vs) = found;
+                let (trimmed, resume_at) = self.trim_server_match(
+                    view,
+                    pattern_index,
+                    pattern,
+                    ws,
+                    we,
+                    ss,
+                    se,
+                    vs,
+                    &mut view_cuts,
+                );
+                for (s, e) in trimmed {
+                    spans.push(map_span(s, e));
+                }
+                let min_next = next_char_boundary(view, ws);
+                if let Some(cut) = resume_at.filter(|&c| c >= min_next) {
+                    pos = cut;
+                    at_cut = true;
+                } else {
+                    pos = we.max(min_next);
+                    at_cut = false;
+                }
+            }
+            for (k, target_idx) in view_cuts {
+                let (orig, _) = map_span(k, k);
+                discovered_cuts.push((orig, target_idx));
+            }
+            spans
         };
-        let mut out: Vec<(usize, usize)> = matches
-            .into_iter()
-            .filter(|m| !self.allowlisted(pattern.label, m.as_str()))
-            .map(|m| match shadow {
-                Some(shadow) => shadow.original_span(text, m.start(), m.end()),
-                None => (m.start(), m.end()),
-            })
-            .collect();
         if !boundaries.is_empty() && pattern.boundary_mode != BoundaryMode::None {
             let mapped: Vec<usize>;
             let view_bounds = match shadow {
@@ -3372,11 +4815,19 @@ impl Sanitizer {
                 }
                 None => boundaries,
             };
-            let extra = self.boundary_view_spans(view, view_bounds, pattern_index, pattern);
-            out.extend(extra.into_iter().map(|(start, end)| match shadow {
-                Some(shadow) => shadow.original_span(text, start, end),
-                None => (start, end),
-            }));
+            let mut boundary_cuts = Vec::new();
+            let extra = self.boundary_view_spans(
+                view,
+                view_bounds,
+                pattern_index,
+                pattern,
+                &mut boundary_cuts,
+            );
+            out.extend(extra.into_iter().map(|(start, end)| map_span(start, end)));
+            for (k, target_idx) in boundary_cuts {
+                let (orig, _) = map_span(k, k);
+                discovered_cuts.push((orig, target_idx));
+            }
         }
         out
     }
@@ -7386,12 +8837,17 @@ mod tests {
         // A JSON-escaped line break, a key-body line, then a stripped escape
         // glued to a non-base64 character: a boundary on every line.
         let body_line = concat!(r"\nAAAAAAAAAAAAAAAAAAAA", "\x1b[0m_");
-        let shapes: [(&str, &str); 4] = [
+        let shapes: [(&str, &str); 8] = [
             ("", "a\"\x1b[0m"),
             // Escapes glued to credentials: every escape view redacts (#3346).
             ("", "\x1b[AKIAFAKEFAKEFAKEFAKE \x1bPASSWORD=x "),
             (concat!("-----BEGIN ", "PRIVATE KEY-----"), body_line),
             ("-----BEGIN CERT----- ", body_line),
+            // #3353: repeated glued key/value chains stay linear.
+            ("password=", "password:"),
+            ("password=", "password=FAKEfake0123"),
+            ("password=", "DB_PWD=/a"),
+            ("OPENAI_API_KEY=", "token:"),
         ];
         let time = |head: &str, unit: &str, bytes: usize, runs: usize| {
             let payload = format!("{head}{}", unit.repeat(bytes / unit.len()));
@@ -7798,13 +9254,20 @@ mod tests {
                     .map(|_| pieces[(next() % pieces.len() as u64) as usize])
                     .collect();
                 let (view, bounds) = split.strip_control_with_boundaries(&text);
-                let got =
-                    split.boundary_view_spans(&view, &bounds, index, &split.inner.patterns[index]);
+                let mut unused = Vec::new();
+                let got = split.boundary_view_spans(
+                    &view,
+                    &bounds,
+                    index,
+                    &split.inner.patterns[index],
+                    &mut unused,
+                );
                 let want = anchored.boundary_view_spans(
                     &view,
                     &bounds,
                     index,
                     &anchored.inner.patterns[index],
+                    &mut unused,
                 );
                 assert_eq!(got, want, "{pattern} on {text:?}");
                 assert_eq!(
@@ -7960,5 +9423,261 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 400, "only {checked} recorded cases");
+    }
+
+    /// #3353: unquoted key/value values stop before a glued recognised key so
+    /// both secrets are redacted instead of the first value swallowing the
+    /// second key, including backward Tier-3 chains, `scrub_json`,
+    /// client->server marker handoff, and false-cut controls.
+    #[test]
+    fn key_value_values_stop_before_a_glued_recognised_key() {
+        let sanitizer = s();
+        for (input, secrets, kept) in [
+            (
+                "password=FAKEfake0123456789onepassword: FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "password=FAKEfake0123456789onepassword:FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "password=FAKEfake0123456789onepassword=FAKEfake0123456789twopassword=FAKEfake0123456789three end",
+                vec![
+                    "FAKEfake0123456789one",
+                    "FAKEfake0123456789two",
+                    "FAKEfake0123456789three",
+                ],
+                vec![" end"],
+            ),
+            (
+                "password=FAKEfake0123456789one.\x1b[0mpassword: FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "password=FAKEfake0123456789one\x1bPASSWORD: FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "OPENAI_API_KEY=FAKEfake0123456789onetoken: FAKEfake0123456789FAKEfake012345 end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789FAKEfake012345"],
+                vec![" end"],
+            ),
+            (
+                "secret_key_base=FAKEfake0123456789oneMY_KEY=FAKEfake0123456789twotoken: FAKEfake0123456789FAKEfake012345 end",
+                vec![
+                    "FAKEfake0123456789one",
+                    "FAKEfake0123456789two",
+                    "FAKEfake0123456789FAKEfake012345",
+                ],
+                vec![" end"],
+            ),
+            (
+                "word\x07MY_KEY=FAKEfake0123456789onetoken: FAKEfake0123456789FAKEfake012345 end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789FAKEfake012345"],
+                vec![" end"],
+            ),
+            (
+                "word\x07token=FAKEfake0123456789onepassword: FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec!["word", " end"],
+            ),
+            (
+                "DB_PASS=FAKEfake0123456789onepassword: FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "password=FAKEfake0123456789oneDB_PASS= FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "Bearer FAKEfake0123456789onepassword: FAKEfake0123456789two end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "api_key=FAKEfake0123456789oneBearer FAKEfake0123456789FAKEfake012345 end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789FAKEfake012345"],
+                vec![" end"],
+            ),
+            (
+                "passphrase=AKIAFAKEFAKEFAKEFAKEtoken=FAKEfake0123456789FAKEfake012345 end",
+                vec!["FAKEFAKEFAKEFAKE", "FAKEfake0123456789FAKEfake012345"],
+                vec![" end"],
+            ),
+            (
+                "passphrase=AKIAFAKEFAKEFAKEFAKEMY_KEY=FAKEfake0123456789two end",
+                vec!["FAKEFAKEFAKEFAKE", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "sk-leak-0123456789abcdef0123\x07password: FAKEfake0123456789two end",
+                vec!["0123456789abcdef0123", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "OPENAI_API_KEY=FAKEfake0123456789one\"password\": \"FAKEfake0123456789two\" end",
+                vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+                vec![" end"],
+            ),
+            (
+                "OPENAI_API_KEY=FAKEfake0123456789onepassword=\"FAKEfake0123456789 two words\" end",
+                vec!["FAKEfake0123456789one", "two words"],
+                vec![" end"],
+            ),
+        ] {
+            let out = sanitizer.scrub(input);
+            for secret in &secrets {
+                assert!(!out.contains(secret), "{input:?} -> {out:?}");
+            }
+            for k in &kept {
+                assert!(out.contains(k), "{input:?} -> {out:?}");
+            }
+            assert_eq!(sanitizer.scrub(&out), out, "not idempotent: {input:?}");
+        }
+
+        // Short first value spared on pass 1 while the glued second secret is
+        // redacted; re-scrubbing folds the marker-adjacent prefix and stabilizes.
+        let short_glued = "password=abc.\x1b[1;31mpassword: FAKEfake0123456789two end";
+        let out1 = sanitizer.scrub(short_glued);
+        assert!(
+            !out1.contains("FAKEfake0123456789two") && out1.contains(" end"),
+            "{short_glued:?} -> {out1:?}"
+        );
+        let out2 = sanitizer.scrub(&out1);
+        assert_eq!(sanitizer.scrub(&out2), out2, "did not stabilize: {out2:?}");
+
+        // Adjacent server markers under `*_PASS` must stay intact and never
+        // split a second `[REDACTED:…]` marker.
+        let adjacent_markers = "DB_PASS=[REDACTED:bearer_token][REDACTED:env_secret]";
+        assert_eq!(sanitizer.scrub(adjacent_markers), adjacent_markers);
+        let repeated_pass = "DB_PASS=DB_PASS=Bearer FAKEfake0123456789aaaDB_PASS=MY_KEY=\x07";
+        let repeated_out = sanitizer.scrub(repeated_pass);
+        assert!(
+            !repeated_out.contains("FAKEfake0123456789aaa"),
+            "{repeated_out:?}"
+        );
+        assert!(!repeated_out.contains("]]"), "{repeated_out:?}");
+        assert_eq!(sanitizer.scrub(&repeated_out), repeated_out);
+
+        // Client->server handoff preserves whole markers without leaking or
+        // corrupting an already-redacted glued pair.
+        let client_out = "OPENAI_API_KEY=[REDACTED]password: [REDACTED] end";
+        let server_out = sanitizer.scrub(client_out);
+        assert_eq!(server_out, "[REDACTED:env_secret]password: [REDACTED] end");
+        assert_eq!(sanitizer.scrub(&server_out), server_out);
+
+        // `scrub_json` redacts glued keys inside string values and keeps JSON.
+        let doc = serde_json::json!({
+            "log": "password=FAKEfake0123456789onepassword: FAKEfake0123456789two end",
+            "ok": 1,
+        });
+        let scrubbed_doc = sanitizer.scrub_json(doc);
+        let log = scrubbed_doc["log"].as_str().unwrap();
+        assert!(
+            !log.contains("FAKEfake0123456789one")
+                && !log.contains("FAKEfake0123456789two")
+                && log.ends_with(" end"),
+            "{log:?}"
+        );
+        assert_eq!(scrubbed_doc["ok"], 1);
+
+        // False-cut controls: a single secret containing a key-shaped fragment
+        // without a valid following secret stays redacted whole.
+        for (input, fragments) in [
+            (
+                "password=FAKEfake0123456789Password:123 end",
+                vec!["FAKEfake0123456789", "Password"],
+            ),
+            (
+                "OPENAI_API_KEY=FAKEfake0123456789token=xyz end",
+                vec!["FAKEfake0123456789", "token=xyz"],
+            ),
+            (
+                "OPENAI_API_KEY=FAKEfake0123456789password=true end",
+                vec!["FAKEfake0123456789", "password=true"],
+            ),
+        ] {
+            let out = sanitizer.scrub(input);
+            for frag in fragments {
+                assert!(!out.contains(frag), "{input:?} -> {out:?}");
+            }
+            assert!(out.ends_with(" end"), "{input:?} -> {out:?}");
+        }
+
+        // Allowlist control: stopping before an allowlisted glued key redacts
+        // the first secret while keeping the allowlisted second key intact.
+        let with_allow = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["KEEP_ME_ALLOWED".into()],
+        })
+        .unwrap();
+        let out = with_allow.scrub("password=FAKEfake0123456789oneMY_KEY=KEEP_ME_ALLOWED end");
+        assert!(
+            !out.contains("FAKEfake0123456789one") && out.contains("KEEP_ME_ALLOWED"),
+            "{out:?}"
+        );
+
+        // Fuzz server scrub on random glued-key/escape/UTF-8 shapes: no panics,
+        // no corrupted markers, and idempotent on re-scrub.
+        let pieces = [
+            "password=",
+            "password: ",
+            "PASSWORD: ",
+            "token: ",
+            "OPENAI_API_KEY=",
+            "DB_PASS=",
+            "MY_KEY=",
+            "Bearer ",
+            "FAKEfake0123456789aaa",
+            "FAKEfake0123456789FAKEfake012345",
+            "sk-leak-0123456789abcdef0123",
+            "AKIAFAKEFAKEFAKEFAKE",
+            "abc",
+            ".",
+            "\x1b[0m",
+            "\x1b[1;31m",
+            "\x1b",
+            "\x07",
+            "é",
+            " ",
+        ];
+        let mut seed = 0x3353_5e4f_e400_0001u64;
+        for _ in 0..5_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let len = 2 + (seed % 6) as usize;
+            let mut input = String::new();
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                input.push_str(pieces[(seed as usize) % pieces.len()]);
+            }
+            let out = sanitizer.scrub(&input);
+            let out2 = sanitizer.scrub(&out);
+            for sample in [out.as_str(), out2.as_str()] {
+                let mut rest = sample;
+                while let Some(at) = rest.find("[REDACTED") {
+                    let tail = &rest[at..];
+                    let ok = tail.starts_with("[REDACTED:")
+                        && tail.find(']').is_some_and(|c| c > "[REDACTED:".len());
+                    assert!(ok, "broken marker in {input:?} -> {sample:?}");
+                    rest = &tail[1..];
+                }
+            }
+            assert_eq!(
+                sanitizer.scrub(&out2),
+                out2,
+                "did not stabilize: {input:?} -> {out:?} -> {out2:?}"
+            );
+        }
     }
 }
