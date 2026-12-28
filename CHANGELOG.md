@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced memory use during embedding backfill. The list of current pages
+  now holds only IDs and paths while waiting for the embedding provider.
+
 ### Fixed
 
 - Fixed three credential formats that were stored in clear: the password of a
