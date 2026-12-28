@@ -32,7 +32,7 @@ version in [`docs/changelog/`](docs/changelog/):
   server. (#3349)
 
 - Kept macOS menu bar command errors visible during health polling, so
-  failed service actions still show their LaunchAgent diagnostic.
+  failed service actions still show their LaunchAgent diagnostic. (#3409)
 
 ## [3.8.5] - 2026-12-27
 
