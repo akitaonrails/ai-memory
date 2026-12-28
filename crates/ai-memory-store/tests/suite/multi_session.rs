@@ -1354,6 +1354,18 @@ async fn page_history_keeps_the_overwritten_version_and_stays_in_scope() {
         .await
         .unwrap();
 
+    let mut candidates = Vec::new();
+    store
+        .reader
+        .visit_decay_candidates(ws, proj, |page| candidates.push(page.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        candidates,
+        [second],
+        "only the current version in this scope"
+    );
+
     let history = store
         .reader
         .page_versions(ws, proj, path.to_string(), 50, 0)

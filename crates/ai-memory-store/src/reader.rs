@@ -9078,12 +9078,7 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<Vec<DecayCandidate>> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, path, tier, pinned, updated_at, access_count, last_accessed_at, \
-                        frontmatter_json, expires_at, salience, compacted_at, title \
-                 FROM pages \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1",
-            )?;
+            let mut stmt = conn.prepare(DECAY_CANDIDATES_SQL)?;
             let rows = stmt.query_map(
                 params![workspace_id.as_bytes(), project_id.as_bytes()],
                 row_to_decay_candidate,
@@ -9095,6 +9090,73 @@ impl ReaderPool {
             Ok(out)
         })
         .await
+    }
+
+    /// Visit current pages in path order for sweep and dream planning (#3412).
+    /// Each batch releases its reader and WAL snapshot before scoring. A path
+    /// can be seen at most once. Rewrites ahead of the cursor can be visible,
+    /// while arrivals behind it or past the initial maximum wait for the next
+    /// pass. Callers that need one snapshot should use [`Self::decay_candidates`].
+    ///
+    /// Returns the number visited across all tiers, including pinned pages.
+    ///
+    /// # Errors
+    /// Propagates read errors. Callers must discard partial plans on error.
+    pub async fn visit_decay_candidates(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        mut visit: impl FnMut(&DecayCandidate),
+    ) -> StoreResult<usize> {
+        let end: Option<String> = self
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT max(path) FROM pages \
+                     WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1",
+                    params![workspace_id.as_bytes(), project_id.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        let Some(end) = end else { return Ok(0) };
+
+        // PagePath rejects empty paths. The unique partial index on
+        // (workspace_id, project_id, path) lets each read seek past the
+        // last path even if earlier rows have disappeared in the meantime.
+        let mut after = String::new();
+        let mut visited = 0;
+        while after < end {
+            let upper = end.clone();
+            let batch = self
+                .with_conn(move |conn| {
+                    let mut stmt = conn.prepare_cached(&format!(
+                        "{DECAY_CANDIDATES_SQL} AND path > ?3 AND path <= ?4 ORDER BY path LIMIT ?5"
+                    ))?;
+                    let rows = stmt.query_map(
+                        params![
+                            workspace_id.as_bytes(),
+                            project_id.as_bytes(),
+                            after,
+                            upper,
+                            DECAY_BATCH_SIZE
+                        ],
+                        row_to_decay_candidate,
+                    )?;
+                    let mut batch = Vec::new();
+                    for row in rows {
+                        batch.push(row??);
+                    }
+                    Ok(batch)
+                })
+                .await?;
+            let Some(last) = batch.last() else { break };
+            after = last.path.as_str().to_owned();
+            visited += batch.len();
+            for candidate in &batch {
+                visit(candidate);
+            }
+        }
+        Ok(visited)
     }
 
     /// Return `(PageId, PagePath)` for every `is_latest = 1` page under a
@@ -19060,6 +19122,12 @@ pub struct DecayTombstone {
     pub path: PagePath,
 }
 
+const DECAY_BATCH_SIZE: usize = 1024;
+const DECAY_CANDIDATES_SQL: &str = "SELECT id, path, tier, pinned, updated_at, access_count, last_accessed_at, \
+     frontmatter_json, expires_at, salience, compacted_at, title \
+    FROM pages \
+    WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1";
+
 fn row_to_decay_candidate(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<StoreResult<DecayCandidate>> {
@@ -20322,6 +20390,79 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(after.records[0].body, "concurrent observation");
+    }
+
+    #[tokio::test]
+    async fn decay_walk_releases_the_reader_and_resumes_by_latest_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("local").await.unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "app", None)
+            .await
+            .unwrap();
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let reader = super::ReaderPool::new(store.db_path(), 1).unwrap();
+        let count = super::DECAY_BATCH_SIZE + 1;
+        let insert = "INSERT INTO pages (id,workspace_id,project_id,path,title,tier,body,body_sha256,created_at,updated_at,is_latest) \
+                      VALUES (randomblob(16),?1,?2,?3,'title','episodic','',zeroblob(32),1,1,?4)";
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut expected = Vec::new();
+        for n in 0..count {
+            let path = format!("notes/{n:05}.md");
+            tx.execute(
+                insert,
+                rusqlite::params![ws.as_bytes(), project.as_bytes(), path, 1],
+            )
+            .unwrap();
+            expected.push(path);
+        }
+        for path in ["a.md", "zz.md"] {
+            tx.execute(
+                insert,
+                rusqlite::params![ws.as_bytes(), other.as_bytes(), path, 1],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        let mut seen = Vec::new();
+        let visited = reader
+            .visit_decay_candidates(ws, project, |page| {
+                if seen.is_empty() {
+                    assert_eq!(reader.inner.in_flight.available_permits(), 1);
+                    // A change behind the cursor must not shift the next batch,
+                    // and appending paths must not keep extending this sweep.
+                    conn.execute(
+                        "UPDATE pages SET is_latest = 0 WHERE path = ?1",
+                        [&expected[0]],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "UPDATE pages SET title = 'changed' WHERE path = ?1",
+                        [expected.last().unwrap()],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        insert,
+                        rusqlite::params![ws.as_bytes(), project.as_bytes(), "z.md", 1],
+                    )
+                    .unwrap();
+                } else if seen.len() == super::DECAY_BATCH_SIZE {
+                    assert_eq!(page.title, "changed");
+                }
+                seen.push(page.path.as_str().to_owned());
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(visited, count);
     }
 
     #[tokio::test]
