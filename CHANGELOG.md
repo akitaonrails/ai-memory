@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Kept the release heading link when viewing one version of the bundled
-  changelog as HTML or Markdown.
+  changelog as HTML or Markdown. (#3411)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
