@@ -18,7 +18,7 @@ version in [`docs/changelog/`](docs/changelog/):
   server (the start-up project or one made by an MCP write) used to land
   `open` whatever the setting said, so on a shared data dir it was readable
   by every DB user. The setting now takes effect before the start-up project
-  is created, on both transports. (#0000)
+  is created, on both transports. (#3400)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
