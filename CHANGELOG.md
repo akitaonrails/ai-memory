@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed the web search form dropping an explicit result limit when
+  changing filters or requesting a ranking explanation. The link to
+  search all projects also keeps the limit and the explanation setting.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

@@ -94,7 +94,9 @@ search: the same hybrid ranker and per-project read rule as a scoped
 ranks, raw scores, RRF contributions, fused score, authority, `trust_weight`,
 intent boost, rerank score, plus per-stream timings). `limit` clamps to `1..=100`, default
 `20`; without a scope it is the cross-project FTS5 search (default `50`), whose
-trace is the FTS time alone. Start
+trace is the FTS time alone. The form and the link to search all projects
+keep an explicit `limit` and the **Explain ranking** choice. If you omit
+`limit`, switching scope uses the new scope's default. Start
 with:
 
 ```http
