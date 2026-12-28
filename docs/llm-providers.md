@@ -181,8 +181,9 @@ Structured output uses a single `result` tool. Claude and Nova get
 model, so those models keep `auto` and may answer with the JSON as text, which
 is parsed the same way. Claude models that reject a non-default `temperature`
 or a forced tool on the Anthropic API get the same treatment here.
-`AI_MEMORY_LLM_REASONING_EFFORT` is not sent, and embeddings are unchanged:
-`bedrock` covers the chat provider only. In `[[llm_fallbacks]]`, `bedrock`
+`AI_MEMORY_LLM_REASONING_EFFORT` is not sent, nor is a task's or fallback
+entry's `reasoning_effort`, and embeddings are unchanged: `bedrock` covers the
+chat provider only. In `[[llm_fallbacks]]`, `bedrock`
 takes its key from `api_key_env` like `anthropic`, and its host from
 `base_url`, else the region.
 
@@ -210,7 +211,9 @@ defaults: `thinkingBudget: 0` on `gemini-2.5-flash` (including `-lite`),
 elsewhere so the model's own default applies. Set `llm_reasoning_effort = "low"`
 when running `gemini-4-hydrogen` or `gemini-4-neon` for consolidation or
 auto-improve so they do not spend their default `HIGH` thinking budget on every
-call. Thinking tokens count toward `maxOutputTokens`, so raising the effort on
+call. To lower it for one task only, set `reasoning_effort` in that task's
+`[llm.<task>]` profile instead (see
+[per-task reasoning effort](llm-provider-fallback.md#per-task-reasoning-effort)). Thinking tokens count toward `maxOutputTokens`, so raising the effort on
 structured workloads may require a larger output budget.
 
 Codex credential storage mode `file` is supported. `auto` works only when its
@@ -765,7 +768,8 @@ task uses its own provider and fallback chain only when the config declares an
 uses the global provider and its fallback chain. `[[llm_fallbacks]]`,
 `[llm.<task>]`, and `[[llm.<task>.fallbacks]]` also accept an optional `headers`
 map layered case-insensitively over global `llm_headers` for gateway routing or
-custom auth headers.
+custom auth headers, and an optional `reasoning_effort` that replaces
+`llm_reasoning_effort` for that task chain or candidate.
 
 Embeddings are optional and separate from the LLM provider. Set
 `AI_MEMORY_EMBEDDING_PROVIDER=openai`, `voyage`, `google`/`gemini`,

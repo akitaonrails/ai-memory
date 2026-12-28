@@ -233,8 +233,9 @@ log_level = "info"
 
 # Reasoning effort sent to the provider. Unset leaves the model default. Values:
 # none, minimal, low, medium, high, xhigh, max, ultra, persistent. Each provider
-# maps the value to its own request field. Env equivalent:
-# `AI_MEMORY_LLM_REASONING_EFFORT`.
+# maps the value to its own request field; Bedrock, Copilot and Cursor do not
+# send it. A task profile or a fallback entry below can replace it with its own
+# `reasoning_effort`. Env equivalent: `AI_MEMORY_LLM_REASONING_EFFORT`.
 #   llm_reasoning_effort = "medium"
 
 # Temperature pinned on every LLM chat request, replacing the value each
@@ -276,8 +277,9 @@ log_level = "info"
 # LLM chain. `headers` adds HTTP headers for that entry only, in the
 # `llm_headers` format; a header named in both takes the entry's value. Use it
 # when each key needs its own header value, such as Anthropic's
-# `anthropic-workspace-id`. There is no environment shorthand. See
-# docs/llm-provider-fallback.md.
+# `anthropic-workspace-id`. `reasoning_effort` replaces `llm_reasoning_effort`
+# for that entry only, with the same values. There is no environment
+# shorthand. See docs/llm-provider-fallback.md.
 #   [[llm_fallbacks]]
 #   provider    = "openai-compat"
 #   model       = "poolside/laguna-s-2.1-free"
@@ -520,15 +522,21 @@ ledger_retention_months = 0        # 0 = never delete hook event ledgers
 # OAuth, Codex and Cursor reject api_key_env and keep their native login.
 # A named variable that is missing fails serve startup. `headers` adds headers
 # for the task's primary over `llm_headers`, like a fallback entry's `headers`.
-# Timeout, compatibility options and reasoning effort remain global.
+# `reasoning_effort` replaces `llm_reasoning_effort` for the task's primary and
+# for each of its fallbacks that does not set its own. `none` is sent to the
+# provider, so it is not the same as unset. The key alone does not make a
+# profile: the table still needs `provider`. Timeout and compatibility options
+# remain global.
 #
 # Nested scalar environment overrides use double underscores, for example
-# AI_MEMORY_LLM__BOOTSTRAP__PROVIDER. Fallback lists are config-only.
+# AI_MEMORY_LLM__BOOTSTRAP__PROVIDER or
+# AI_MEMORY_LLM__BOOTSTRAP__REASONING_EFFORT. Fallback lists are config-only.
 #   [llm.bootstrap]
 #   provider = "openai-compat"
 #   model = "local-model"
 #   base_url = "http://127.0.0.1:49375/v1"
 #   api_key_env = "AI_MEMORY_LOCAL_ROUTER_TOKEN"
+#   reasoning_effort = "low"
 #
 #   [[llm.bootstrap.fallbacks]]
 #   provider = "gemini"

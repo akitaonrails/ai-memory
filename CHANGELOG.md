@@ -105,6 +105,12 @@ version in [`docs/changelog/`](docs/changelog/):
   `取消`. The `doctor` agent table now measures text in terminal columns, so
   Chinese text no longer misaligns it. The bundled web guides stay in English
   under `zh-CN`. (#3076, refs #2567)
+- Added `reasoning_effort` to `[llm.<task>]` profiles (env
+  `AI_MEMORY_LLM__<TASK>__REASONING_EFFORT`) and to each `[[llm_fallbacks]]` and
+  `[[llm.<task>.fallbacks]]` entry, so one task, such as `query_answer`, can
+  think less than the others without switching model. Each candidate sends its
+  own value, else its task's, else `llm_reasoning_effort`. Without the new key
+  nothing changes. (#3424)
 
 ### Changed
 

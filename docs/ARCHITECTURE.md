@@ -1996,7 +1996,9 @@ deadline.
 table (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
 `lint`, `profile`, `rerank`, `query_answer`) builds its own primary (including
 optional per-task `headers`, `#2553`) and `fallbacks` chain at startup with the
-same validation and credential rules.
+same validation and credential rules. Each candidate's reasoning effort is its
+own `reasoning_effort`, else the task's, else `llm_reasoning_effort`, fixed when
+the chain is built.
 `ai_memory_llm::LlmProviders::get(workload)` returns that chain or, for a task
 without a table, the shared default chain. A task chain never appends the
 global fallbacks or inherits the global endpoint, and a task table works with

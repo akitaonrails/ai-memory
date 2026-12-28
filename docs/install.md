@@ -3879,8 +3879,10 @@ Use `ai-memory auth status` to check whether a token is present and
 > do not set `AI_MEMORY_LLM_MODEL` for this backend. Consolidation / lint /
 > explore are summarisation tasks, so if the default reasoning is too heavy set
 > `AI_MEMORY_LLM_REASONING_EFFORT=none` or `low` instead, so hidden thought
-> tokens do not eat the JSON budget. Reserve high-effort reasoning for your
-> coding agent.
+> tokens do not eat the JSON budget. To change it for one task only, set
+> `reasoning_effort` in that task's `[llm.<task>]` profile
+> ([per-task reasoning effort](llm-provider-fallback.md#per-task-reasoning-effort)).
+> Reserve high-effort reasoning for your coding agent.
 
 ### Codex credential reuse
 
