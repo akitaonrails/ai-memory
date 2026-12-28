@@ -48,7 +48,8 @@ version in [`docs/changelog/`](docs/changelog/):
   version, hook event ledgers and pending proposal files: live pages get a new
   version through the wiki, older versions are redacted in place.
   `--value-stdin` also removes one exact value no rule matches, as typed,
-  JSON-escaped or percent-encoded. It is read from a pipe, never echoed, logged
+  JSON-escaped or percent-encoded, and in the lowercased copies kept by query
+  signals and entity names. It is read from a pipe, never echoed, logged
   or audited, and needs the root bearer on every install. Each applied run
   writes one audit-log row. After an apply the command scans again and exits 3
   while a copy may remain: matches left, a page path or project name that holds
