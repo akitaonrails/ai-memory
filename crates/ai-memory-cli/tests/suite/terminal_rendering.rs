@@ -967,6 +967,46 @@ async fn check_diff_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn rename_workstream_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
+    let (sent, mut seen) = tokio::sync::mpsc::channel(1);
+    let fixture = Fixture::start(|_| {
+        Router::new().route(
+            "/workstream/rename",
+            axum::routing::post(move |Json(request): Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.try_send(request).unwrap();
+                    Json(json!({"workstream_id": ID, "from": "old", "to": "new"}))
+                }
+            }),
+        )
+    })
+    .await;
+    let mut args = vec![
+        "rename-workstream",
+        "--workspace",
+        "ws",
+        "--project",
+        "proj",
+        "--from",
+        "old",
+        "--to",
+        "new",
+    ];
+    args.extend_from_slice(output_flags);
+
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    let request = seen.try_recv().expect("rename POST to reach the fixture");
+    assert_eq!(request["from"], "old");
+    assert_eq!(request["to"], "new");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 /// A popped message is already claimed and there is no unclaim, so a closed
 /// stdout must neither panic (exit 101) nor pass for success: the output goes
 /// to stderr and the command fails naming the claimed id (#3292).
