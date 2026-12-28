@@ -462,6 +462,20 @@ fn synthetic_read_probe(harness: ManagedHarness, probe_path: &Path) -> serde_jso
 /// `CaptureDisposition` maps to its own distinct status string; none are
 /// folded together.
 fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
+    native_memory_reports_with(home, cwd, |harness, repo_root| {
+        relocated_session_dir(harness, home, repo_root)
+    })
+}
+
+/// [`native_memory_reports`] with the relocation lookup passed in, for the
+/// same reason as [`scan_local_with`]: tests pass `|_, _| None` so a
+/// developer's `CLAUDE_CONFIG_DIR` cannot hide a fixture planted under a
+/// temporary `$HOME`. The lookup receives the resolved repository root.
+fn native_memory_reports_with(
+    home: &Path,
+    cwd: &Path,
+    session_dir_for: impl Fn(ManagedHarness, &Path) -> Option<PathBuf>,
+) -> Vec<NativeMemoryReport> {
     let repo_root =
         ai_memory_consolidate::discover_main_repo_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let Some(repo_root_str) = repo_root.to_str() else {
@@ -469,7 +483,7 @@ fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
     };
     let mut reports = Vec::new();
     for &harness in HARNESSES_WITH_KNOWN_NATIVE_MEMORY {
-        let session_dir = relocated_session_dir(harness, home, &repo_root);
+        let session_dir = session_dir_for(harness, &repo_root);
         let Some(memory_dir) = native_memory_dir(harness, home, &repo_root, session_dir.as_deref())
         else {
             continue;
@@ -2415,12 +2429,12 @@ mod tests {
 
     #[test]
     fn native_memory_reports_is_not_excluded_without_a_marker() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let memory_dir = claude_memory_fixture(home.path(), cwd.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.status, "not excluded");
         assert_eq!(claude.file_count, 1);
@@ -2428,8 +2442,8 @@ mod tests {
 
     #[test]
     fn native_memory_reports_is_excluded_when_the_marker_covers_it() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let memory_dir = claude_memory_fixture(home.path(), cwd.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
         // An absolute pattern naming the fixture's own (fake) home, so this
@@ -2444,7 +2458,7 @@ mod tests {
         )
         .unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.status, "excluded");
     }
@@ -2474,8 +2488,8 @@ mod tests {
 
     #[test]
     fn native_memory_reports_is_marker_invalid_for_a_broken_capture_table() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         claude_memory_fixture(home.path(), cwd.path());
         // The exact dropped-`#` shape found in practice: a stray token right
         // after a `[capture]` header.
@@ -2485,21 +2499,21 @@ mod tests {
         )
         .unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.status, "marker invalid");
     }
 
     #[test]
     fn native_memory_reports_file_count_ignores_subdirectories() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let memory_dir = claude_memory_fixture(home.path(), cwd.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
         std::fs::create_dir_all(memory_dir.join("a-subdirectory")).unwrap();
         std::fs::write(memory_dir.join("a-subdirectory/nested.md"), "y").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(
             claude.file_count, 1,
@@ -2533,19 +2547,19 @@ mod tests {
         let memory_dir = claude_memory_fixture(home.path(), repo.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
 
-        let reports = native_memory_reports(home.path(), &subdir);
+        let reports = native_memory_reports_with(home.path(), &subdir, |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.file_count, 1);
     }
 
     #[test]
     fn native_memory_reports_includes_antigravity_when_present() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let knowledge = antigravity_memory_fixture(home.path(), cwd.path());
         std::fs::write(knowledge.join("fact.md"), "x").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let ag = find_antigravity_report(&reports);
         assert_eq!(ag.status, "not excluded");
         assert_eq!(ag.file_count, 1);
@@ -2553,23 +2567,23 @@ mod tests {
 
     #[test]
     fn native_memory_reports_antigravity_counts_nested_artifacts() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let knowledge = antigravity_memory_fixture(home.path(), cwd.path());
         let item_dir = knowledge.join("item-1/artifacts");
         std::fs::create_dir_all(&item_dir).unwrap();
         std::fs::write(item_dir.join("summary.md"), "summary").unwrap();
         std::fs::write(knowledge.join("root-fact.md"), "fact").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let ag = find_antigravity_report(&reports);
         assert_eq!(ag.file_count, 2);
     }
 
     #[test]
     fn native_memory_reports_antigravity_excluded_when_marker_covers_it() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let knowledge = antigravity_memory_fixture(home.path(), cwd.path());
         std::fs::write(knowledge.join("fact.md"), "x").unwrap();
 
@@ -2586,7 +2600,7 @@ mod tests {
         )
         .unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let ag = find_antigravity_report(&reports);
         assert_eq!(ag.status, "excluded");
     }

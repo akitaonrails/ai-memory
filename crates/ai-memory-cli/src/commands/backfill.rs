@@ -773,6 +773,10 @@ fn acknowledged_items(ack: &HookBatchAck, items: &[&HookItem]) -> Result<Vec<usi
 /// every event, so retroactive text crosses the same trust boundary as live
 /// capture, and `capture` drops or strips tool events the checkout's
 /// `[capture] ignore_paths` excludes before anything is posted.
+///
+/// The session store resolves from `home` alone, never from the process
+/// environment, so a developer's `CLAUDE_CONFIG_DIR` cannot hide a fixture
+/// planted under a temporary `$HOME`.
 #[cfg(all(test, unix))]
 async fn import_one(
     endpoint: &ServerEndpoint,
@@ -783,7 +787,17 @@ async fn import_one(
     capture: &TranscriptCapture,
     session: &SessionRef,
 ) -> Result<usize> {
-    let session_dir = import_session_dir(home, cwd, session.harness);
+    let roots = LaunchRoots { home, cwd };
+    let session_dir = ai_memory_workstream::build_launch_plan_with_env_lookup(
+        session.harness,
+        None,
+        Vec::new(),
+        None,
+        |_| None,
+        Some(roots),
+    )
+    .ok()
+    .and_then(|plan| plan.session_dir);
     import_one_with_session_dir(
         endpoint,
         workspace,

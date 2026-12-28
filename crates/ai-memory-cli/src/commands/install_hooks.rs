@@ -15818,7 +15818,7 @@ model = "gpt-5"
     /// Claude Code reads the launch directory instead.
     #[test]
     fn project_claude_settings_local_resolves_where_claude_code_reads_it() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let repo = tmp.path().join("repo");
         let sub = repo.join("crates").join("x");
         std::fs::create_dir_all(&sub).unwrap();

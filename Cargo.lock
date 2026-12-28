@@ -310,6 +310,7 @@ name = "ai-memory-test-support"
 version = "3.8.5"
 dependencies = [
  "socket2",
+ "tempfile",
 ]
 
 [[package]]
