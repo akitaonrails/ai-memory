@@ -796,6 +796,7 @@ diag-run-launch-probe-timeout-ms-must-be-between = run.launch_probe_timeout_ms�
 diag-run-launch-probe-retries-must-be-between = run.launch_probe_retries（或 AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES）必须在 0 到 { $max } 之间，当前为 { $value0 }
 diag-ai-memory-run-launch-probe-timeout-ms-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS 必须为整数毫秒数
 diag-ai-memory-run-launch-probe-retries-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES 必须为 0、1 或 2
+diag-ai-memory-search-fts-turkish-fold-must-be = AI_MEMORY_SEARCH__FTS__TURKISH_FOLD 必须为 true 或 false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens 必须至少为 1
 diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens 必须至少为 1
 diag-profile-min-sessions-must-be-at = profile.min_sessions 必须至少为 1
