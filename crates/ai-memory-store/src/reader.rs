@@ -515,6 +515,28 @@ pub const FTS_HIGHLIGHT_START: &str = "\u{1e}";
 /// Closing delimiter paired with [`FTS_HIGHLIGHT_START`].
 pub const FTS_HIGHLIGHT_END: &str = "\u{1f}";
 
+/// Estimate the term count on the normalized expression, skipping the
+/// operators inserted between bare words. Never change the MATCH text.
+fn fts_terms(query: &str) -> impl Iterator<Item = &str> {
+    query
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "OR" | "AND" | "NOT"))
+}
+
+/// A lone ORDER BY rank lets FTS5 score and sort every match before the
+/// join discards old versions and out-of-scope pages. For long prompts
+/// (#3368), break ties by rowid so SQLite sorts the filtered hits instead.
+/// Keep the native rank order for shorter queries: the outer sort can
+/// build excerpts for rows that later fall out of the top candidates.
+fn page_fts_order(query: &str) -> &'static str {
+    const MIN_FILTER_FIRST_TERMS: usize = 128;
+    if fts_terms(query).nth(MIN_FILTER_FIRST_TERMS - 1).is_some() {
+        "pages_fts.rank, pages_fts.rowid"
+    } else {
+        "pages_fts.rank"
+    }
+}
+
 /// FTS5 snippet() scores candidate windows across the matches. On a dense
 /// page that dominates the search for a whole prompt (#3225). For long
 /// queries let FTS5 mark the matches once and keep the first body window.
@@ -526,14 +548,8 @@ struct FtsSnippet {
 
 impl FtsSnippet {
     fn new(query: &str, tokens: usize) -> Self {
-        // A cheap estimate on the normalized query, excluding the ORs
-        // inserted between bare words. This only selects the excerpt.
         const MAX_BEST_WINDOW_TERMS: usize = 12;
-        let first_match = query
-            .split_whitespace()
-            .filter(|word| !matches!(*word, "OR" | "AND" | "NOT"))
-            .nth(MAX_BEST_WINDOW_TERMS)
-            .is_some();
+        let first_match = fts_terms(query).nth(MAX_BEST_WINDOW_TERMS).is_some();
         Self {
             tokens,
             first_match,
@@ -4022,6 +4038,7 @@ impl ReaderPool {
                 readable_repository_filter("pages.project_id", caller, 4);
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4030,7 +4047,7 @@ impl ReaderPool {
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  WHERE pages_fts MATCH ?1 AND pages.is_latest = 1{not_expired}{visible} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?2",
                 not_expired = not_expired("pages", "?3"),
             );
@@ -4224,6 +4241,7 @@ impl ReaderPool {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4234,7 +4252,7 @@ impl ReaderPool {
                  JOIN projects ON projects.id = pages.project_id \
                  JOIN workspaces ON workspaces.id = pages.workspace_id \
                  WHERE pages_fts MATCH ?1 AND pages.is_latest = 1{not_expired}{visible}{kept} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?2",
                 not_expired = not_expired("pages", "?3"),
             );
@@ -4673,6 +4691,7 @@ impl ReaderPool {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4683,7 +4702,7 @@ impl ReaderPool {
                  WHERE pages_fts MATCH ?1 \
                    AND pages.workspace_id = ?2 \
                    AND pages.project_id = ?3{latest}{not_expired}{kept} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?4",
                 latest = latest_only("pages", include_superseded),
                 not_expired = not_expired("pages", "?5"),
@@ -4874,6 +4893,7 @@ impl ReaderPool {
             let limit_placeholder = 7 + kept_params.len();
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4886,7 +4906,7 @@ impl ReaderPool {
                    AND pages.project_id = ?3 \
                    AND pages.valid_from <= ?4 \
                    AND (pages.valid_to IS NULL OR pages.valid_to > ?5){not_expired}{kept} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?{limit_placeholder}",
                 not_expired = not_expired("pages", "?6"),
             );
@@ -20861,6 +20881,52 @@ mod tests {
         HandoffScope, HandoffState, NewHandoff, NewPage, NewSession, OwnerFilter, PageEvidence,
         PageEvidenceKind, PagePath, ProjectId, SessionId, Tier, WorkspaceId,
     };
+
+    #[test]
+    fn long_page_prompts_sort_after_filtering_without_changing_tied_hits() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pages(is_latest INTEGER);
+             CREATE VIRTUAL TABLE pages_fts USING fts5(body);
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<60)
+             INSERT INTO pages SELECT n%2 FROM ids;
+             INSERT INTO pages_fts(rowid, body)
+             SELECT rowid, 'alpha beta' FROM pages;",
+        )
+        .unwrap();
+
+        let run = |query: &str, order: &str| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT pages.rowid, pages_fts.rank, highlight(pages_fts, 0, '[', ']') \
+                     FROM pages_fts JOIN pages ON pages.rowid = pages_fts.rowid \
+                     WHERE pages_fts MATCH ?1 AND pages.is_latest = 1 ORDER BY {order} LIMIT 20"
+                ))
+                .unwrap();
+            let rows = stmt
+                .query_map([query], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            (rows, stmt.get_status(rusqlite::StatementStatus::Sort))
+        };
+        // A bare ORDER BY rank delegates the sort to FTS5. Only the
+        // outer SQLite sort increments this statement's sort counter.
+        let short = "alpha OR beta";
+        assert_eq!(run(short, super::page_fts_order(short)).1, 0);
+        let long = [short; 64].join(" OR ");
+        let (expected, _) = run(&long, "pages_fts.rank");
+        let (actual, sorts) = run(&long, super::page_fts_order(&long));
+        assert_eq!(actual.len(), 20);
+        assert_eq!(actual, expected);
+        assert_eq!(sorts, 1);
+    }
 
     #[test]
     fn named_handoff_listing_uses_owner_index_for_both_ranges() {
