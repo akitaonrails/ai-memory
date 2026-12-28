@@ -139,6 +139,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Sped up `ai-memory purge-session` and its preview on large stores. Migration
+  V133 adds an index, so neither reads the text of every transcript event while
+  other writes wait. (#3364)
 - `ai-memory purge-session` now also removes the messages the session sent and
   the transcript that `ai-memory run` imported for it. It used to leave both.
   The preview, the report, the CLI line, the web console and the TypeScript SDK
