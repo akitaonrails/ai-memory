@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Changed
 
 - Reduced memory use during embedding backfill. The list of current pages
-  now holds only IDs and paths while waiting for the embedding provider.
+  now holds only IDs and paths while waiting for the embedding provider. (#3434)
 
 ### Fixed
 
