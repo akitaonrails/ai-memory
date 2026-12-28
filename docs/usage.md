@@ -1231,7 +1231,10 @@ server.
 At `session-end`, the native Codex hook reads cumulative totals from the last
 4 MiB of the rollout named by `transcript_path` or `rollout_path`. If the path
 is missing, it looks up the session ID under the Codex home. The total can
-include responses beyond the live batch of up to 256 calls.
+include responses beyond the live batch of up to 256 calls. A usage record
+with no numeric token counters leaves the last measured total in place.
+When the rollout omits per-response usage, the hook calculates the change
+between consecutive valid totals.
 
 Pi sends cumulative session totals at `agent_end` and `session_shutdown`.
 Update both the server and client binary, run
