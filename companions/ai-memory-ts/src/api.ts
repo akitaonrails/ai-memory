@@ -269,6 +269,13 @@ export class ApiNamespace {
       scope = this.#core.scope(a.scope as Scope | undefined, where);
     }
 
+    // A variable passed to query() can also satisfy ApiSearchArgs. Neither
+    // HTTP endpoint can honor its historical cutoff.
+    const asOf = a["asOf"];
+    if (typeof asOf === "string" && asOf.trim() !== "") {
+      throw new ArgumentError(`${where}: use query with a single project for asOf`);
+    }
+
     const transport = this.#core.transport;
     if (scopes === undefined && a.query.length <= MAX_SEARCH_URL_LENGTH) {
       const query = {
